@@ -29,6 +29,10 @@ impl Generation {
         self.compaction_settings().enabled
     }
 
+    pub fn auto_retry_enabled(&self) -> bool {
+        self.retry_settings().enabled
+    }
+
     pub fn set_auto_compaction_enabled(&self, enabled: bool) {
         self.config
             .compaction_settings

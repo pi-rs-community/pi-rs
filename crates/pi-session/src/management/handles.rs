@@ -56,6 +56,10 @@ impl<'a> SessionConfig<'a> {
         self.session.current().auto_compaction_enabled()
     }
 
+    pub fn auto_retry_enabled(&self) -> bool {
+        self.session.current().auto_retry_enabled()
+    }
+
     pub fn scoped_models(&self) -> Vec<pi_plugin::ScopedModel> {
         self.session.current().scoped_models()
     }

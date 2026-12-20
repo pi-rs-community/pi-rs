@@ -286,6 +286,35 @@ impl Generation {
     /// session has no snapshot until its next model request. This is not billed usage.
     pub fn context_budget(&self) -> Option<pi_core::ContextBudget> {
         let request = self.runtime.agent().context_request_usage()?;
+        self.build_context_budget((*request).clone())
+    }
+
+    /// Returns the recorded [`pi_core::ContextBudget`] for the latest effective
+    /// request, or synthesizes a live local estimate from the active prompt,
+    /// active tool schemas, and active-branch context messages when no request
+    /// snapshot has been captured yet (fresh session, restored session, model
+    /// change, or post-compaction).
+    pub fn estimated_context_budget(&self) -> Option<pi_core::ContextBudget> {
+        if let Some(budget) = self.context_budget() {
+            return Some(budget);
+        }
+        let messages: Vec<pi_core::Message> = self
+            .context_updates
+            .current()
+            .ok()?
+            .runtime_messages()
+            .into_iter()
+            .filter(|message| !crate::history::is_interrupted_assistant(message))
+            .map(pi_core::Message::into_provider_message)
+            .collect();
+        let request = self.runtime.agent().estimate_context_request(&messages);
+        self.build_context_budget(request)
+    }
+
+    fn build_context_budget(
+        &self,
+        request: pi_core::ContextRequestUsage,
+    ) -> Option<pi_core::ContextBudget> {
         let (provider, model) = self.runtime.agent().model_selection();
         let settings = self
             .resolved_compaction_settings_for(&provider, &model)
@@ -302,7 +331,7 @@ impl Generation {
                     .saturating_sub(request.estimated_tokens)
                     .saturating_sub(reserve_tokens)
             }),
-            request: (*request).clone(),
+            request,
             context_window,
             reserve_tokens,
         })

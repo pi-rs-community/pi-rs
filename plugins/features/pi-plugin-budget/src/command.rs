@@ -359,7 +359,10 @@ impl Command for BudgetCommand {
         match self.execute_text(&arguments, active_provider.as_deref()) {
             Ok((message, footer_status)) => {
                 let _ = context.ui.notify(NoticeLevel::Info, message);
-                if matches!(context.ui.mode(), Ok(PresentationMode::Tui)) {
+                if matches!(
+                    context.ui.mode(),
+                    Ok(PresentationMode::Tui | PresentationMode::Rpc)
+                ) {
                     let _ = context.ui.notification(UiNotification::Status {
                         key: "budget".into(),
                         text: footer_status,

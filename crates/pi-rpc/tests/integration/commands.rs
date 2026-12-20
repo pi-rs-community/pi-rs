@@ -823,6 +823,15 @@ async fn preference_commands_persist_through_the_product_writer_and_return_empty
     assert_eq!(state["steeringMode"], "all");
     assert_eq!(state["followUpMode"], "all");
     assert_eq!(state["autoCompactionEnabled"], true);
+    assert_eq!(state["autoRetryEnabled"], false);
+    assert_eq!(
+        request(&session, json!({"type":"set_auto_retry","enabled":true})).await,
+        json!({"type":"response","command":"set_auto_retry","success":true})
+    );
+    assert_eq!(
+        success(&session, json!({"type":"get_state"})).await["autoRetryEnabled"],
+        true
+    );
     assert_eq!(
         success(&session, json!({"type":"clear_queue"})).await,
         json!({"steering":[],"followUp":[]})
@@ -1647,5 +1656,158 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
     );
     let post_state = success(&resumed, json!({"type": "get_state"})).await;
     assert!(post_state.get("pendingRecovery").is_none());
+    manager2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn get_session_stats_exposes_context_budget_before_after_and_on_restore() {
+    use pi_test_support::ScriptedTurn;
+
+    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        move |_request: SessionGenerationRequest| async move {
+            let runtime = PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                    "budget reply".to_string(),
+                )]))
+                .provider(Models(models(&["a"])))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "a".into(),
+                    thinking_level: ThinkingLevel::Off,
+                    system_prompt: "You are a concise coding assistant.".to_string(),
+                    ..AgentOptions::default()
+                })
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                SessionOptions::default()
+                    .context_window(100_000)
+                    .compaction(CompactionSettings {
+                        enabled: true,
+                        reserve_tokens: 7_000,
+                        ..CompactionSettings::default()
+                    }),
+            ))
+        },
+    ));
+    let session = create(&manager, directory.path()).await;
+
+    let before = success(&session, json!({"type": "get_session_stats"})).await;
+    let before_budget = before
+        .get("contextBudget")
+        .expect("fresh session should expose live estimated contextBudget");
+    assert_eq!(before_budget["contextWindow"], 100_000);
+    assert_eq!(before_budget["reserveTokens"], 7_000);
+    let before_categories = before_budget["request"]["categories"]
+        .as_array()
+        .expect("categories should be an array");
+    assert!(
+        before_categories.iter().any(|entry| {
+            entry["category"] == "systemPrompt" && entry["tokens"].as_u64().unwrap_or(0) > 0
+        }),
+        "fresh session should attribute systemPrompt tokens: {before_categories:?}"
+    );
+    assert!(
+        before_categories
+            .iter()
+            .any(|entry| entry["category"] == "messages" && entry["tokens"] == 0),
+        "fresh session should start with 0 message tokens: {before_categories:?}"
+    );
+
+    session.prompt("hello context budget").await.unwrap();
+
+    let after = success(&session, json!({"type": "get_session_stats"})).await;
+    let budget = after
+        .get("contextBudget")
+        .expect("get_session_stats should expose contextBudget after a model request");
+    assert_eq!(budget["contextWindow"], 100_000);
+    assert_eq!(budget["reserveTokens"], 7_000);
+    let estimated = budget["request"]["estimatedTokens"]
+        .as_u64()
+        .expect("estimatedTokens should be present");
+    assert!(estimated > 0);
+    assert_eq!(budget["freeTokens"], 100_000 - 7_000 - estimated);
+    let categories = budget["request"]["categories"]
+        .as_array()
+        .expect("categories should be an array");
+    assert!(
+        categories.iter().any(|entry| {
+            entry["category"] == "messages" && entry["tokens"].as_u64().unwrap_or(0) > 0
+        }),
+        "messages category should report non-zero tokens: {categories:?}"
+    );
+
+    manager.shutdown().await.unwrap();
+
+    // Open a persisted/restored store without sending any model turn: live
+    // fallback must still expose systemPrompt + historical messages immediately.
+    let restored_log = SessionStore::ephemeral(
+        SessionHeader::new("rpc-budget-restore"),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap();
+    append(
+        &restored_log,
+        json!({"role": "user", "content": "restored question for budget", "timestamp": 1}),
+    )
+    .await;
+    append(
+        &restored_log,
+        assistant("restored answer for budget", "stop"),
+    )
+    .await;
+    let manager2 = SessionManager::new(RepositorySessionFactory::new(
+        repo.clone(),
+        move |_request: SessionGenerationRequest| async move {
+            let runtime = PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::scripted([]))
+                .provider(Models(models(&["a"])))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "a".into(),
+                    thinking_level: ThinkingLevel::Off,
+                    system_prompt: "You are a concise coding assistant.".to_string(),
+                    ..AgentOptions::default()
+                })
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                SessionOptions::default()
+                    .context_window(100_000)
+                    .compaction(CompactionSettings {
+                        enabled: true,
+                        reserve_tokens: 7_000,
+                        ..CompactionSettings::default()
+                    }),
+            ))
+        },
+    ));
+    let reopened = manager2
+        .open_session(
+            pi_session::SessionSource::Store(restored_log),
+            OpenSessionOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        reopened.context_budget().is_none(),
+        "exact request-time context_budget stays None after restore"
+    );
+    let restored_stats = success(&reopened, json!({"type": "get_session_stats"})).await;
+    let restored_budget = restored_stats
+        .get("contextBudget")
+        .expect("restored session should immediately expose live contextBudget");
+    let restored_categories = restored_budget["request"]["categories"]
+        .as_array()
+        .expect("restored categories should be an array");
+    assert!(
+        restored_categories.iter().any(|entry| {
+            entry["category"] == "messages" && entry["tokens"].as_u64().unwrap_or(0) > 0
+        }),
+        "restored session should include historical messages in live contextBudget: {restored_categories:?}"
+    );
     manager2.shutdown().await.unwrap();
 }

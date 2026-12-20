@@ -99,7 +99,7 @@ pub fn session_event_json(
             if let Some(record) = result {
                 let document = generation
                     .history()
-                    .load()
+                    .shared_document()
                     .map_err(|error| error.to_string())?;
                 let mut result = compaction_result_json(&record, &document)?;
                 if let Some(tokens) = estimated_tokens_after {
@@ -160,7 +160,7 @@ pub fn session_event_json(
             }
             let document = generation
                 .history()
-                .load()
+                .shared_document()
                 .map_err(|error| error.to_string())?;
             json!({"type":"entry_appended","entry":session_entry_json(&entry, &document)?})
         }

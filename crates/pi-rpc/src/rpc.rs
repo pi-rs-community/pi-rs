@@ -617,7 +617,7 @@ async fn handle_command(
                 })?;
             let document = session
                 .history()
-                .load()
+                .shared_document()
                 .map_err(|error| error.to_string())?;
             let mut result = compaction_result_json(completed.record(), &document)?;
             result["estimatedTokensAfter"] = json!(completed.estimated_tokens_after());
@@ -717,7 +717,7 @@ async fn handle_command(
         RpcCommand::GetForkMessages { .. } => {
             let document = session
                 .history()
-                .load()
+                .shared_document()
                 .map_err(|error| error.to_string())?;
             let messages = document
                 .entries
@@ -733,13 +733,13 @@ async fn handle_command(
         RpcCommand::GetEntries { since, .. } => {
             let document = session
                 .history()
-                .load()
+                .shared_document()
                 .map_err(|error| error.to_string())?;
             let start = match since {
                 Some(id) => document
                     .entries
                     .iter()
-                    .position(|entry| entry.id == id)
+                    .rposition(|entry| entry.id == id)
                     .map(|index| index + 1)
                     .ok_or_else(|| format!("Entry not found: {id}"))?,
                 None => 0,
@@ -756,7 +756,7 @@ async fn handle_command(
         RpcCommand::GetTree { .. } => {
             let document = session
                 .history()
-                .load()
+                .shared_document()
                 .map_err(|error| error.to_string())?;
             Ok(Some(json!({
                 "tree":tree_json(&document)?,
@@ -1017,6 +1017,7 @@ fn state_json(session: &Session) -> Result<Value, String> {
         "sessionId": session.id(),
         "sessionName": snapshot.name,
         "autoCompactionEnabled": config.auto_compaction_enabled(),
+        "autoRetryEnabled": config.auto_retry_enabled(),
         "messageCount": session.context_messages().map_err(|error| error.to_string())?.len(),
         "pendingMessageCount": snapshot.queue.steering.len() + snapshot.queue.follow_up.len(),
         "pendingRecovery": snapshot.pending_recovery,
@@ -1093,7 +1094,7 @@ fn session_stats_json(session: &Session) -> Result<Value, String> {
     let location = session.location();
     let document = session
         .history()
-        .load()
+        .shared_document()
         .map_err(|error| error.to_string())?;
     let mut user_messages = 0usize;
     let mut assistant_messages = 0usize;
@@ -1154,35 +1155,69 @@ fn session_stats_json(session: &Session) -> Result<Value, String> {
             "percent":tokens.map(|tokens| tokens as f64 / context_window as f64 * 100.0),
         });
     }
+    if let Some(budget) = session.estimated_context_budget() {
+        let budget_value = serde_json::to_value(budget).map_err(|error| error.to_string())?;
+        value["contextBudget"] = omit_null_fields(budget_value);
+    }
     Ok(omit_null_fields(value))
 }
 
 fn tree_json(document: &SessionDocument) -> Result<Vec<Value>, String> {
-    fn children(document: &SessionDocument, parent: Option<&str>) -> Result<Vec<Value>, String> {
-        let mut entries = document
-            .entries
-            .iter()
-            .filter(|record| record.parent_id.as_deref() == parent)
-            .collect::<Vec<_>>();
-        if parent.is_some() {
+    // Pre-index children by parent_id and latest legacy label record by targetId
+    // in a single O(N) pass instead of scanning all entries per node (O(N^2)).
+    let mut children_by_parent: std::collections::HashMap<Option<&str>, Vec<&SessionRecord>> =
+        std::collections::HashMap::with_capacity(document.entries.len());
+    let mut latest_label_record: std::collections::HashMap<String, &SessionRecord> =
+        std::collections::HashMap::new();
+    let has_labels = !document.labels.is_empty();
+
+    for record in &document.entries {
+        children_by_parent
+            .entry(record.parent_id.as_deref())
+            .or_default()
+            .push(record);
+        if has_labels
+            && let SessionEntry::Custom(custom) = record.entry.as_ref()
+            && custom.custom_type == "pi.coding-agent.legacy.label"
+            && let Some(target_id) = custom
+                .data
+                .as_ref()
+                .and_then(|data| crate::json_wire::raw_json_value(data).ok())
+                .and_then(|data| {
+                    data.get("targetId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+        {
+            latest_label_record.insert(target_id, record);
+        }
+    }
+
+    for (parent, entries) in &mut children_by_parent {
+        if parent.is_some() && entries.len() > 1 {
             entries.sort_by_key(|record| record.timestamp_ms);
         }
-        entries.into_iter()
+    }
+
+    fn build_children(
+        document: &SessionDocument,
+        children_by_parent: &std::collections::HashMap<Option<&str>, Vec<&SessionRecord>>,
+        latest_label_record: &std::collections::HashMap<String, &SessionRecord>,
+        parent: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        let Some(entries) = children_by_parent.get(&parent) else {
+            return Ok(Vec::new());
+        };
+        entries
+            .iter()
             .map(|record| {
                 let mut node = json!({
                     "entry":session_entry_json(record, document)?,
-                    "children":children(document, Some(&record.id))?,
+                    "children":build_children(document, children_by_parent, latest_label_record, Some(&record.id))?,
                 });
                 if let Some(label) = document.labels.get(&record.id) {
                     node["label"] = json!(label);
-                    if let Some(change) = document.entries.iter().rev().find(|change| {
-                        matches!(change.entry.as_ref(), SessionEntry::Custom(custom)
-                            if custom.custom_type == "pi.coding-agent.legacy.label"
-                            && custom.data.as_ref()
-                                .and_then(|data| crate::json_wire::raw_json_value(data).ok())
-                                .and_then(|data| data.get("targetId").and_then(Value::as_str).map(ToOwned::to_owned))
-                                .as_deref() == Some(record.id.as_str()))
-                    }) {
+                    if let Some(change) = latest_label_record.get(&record.id) {
                         node["labelTimestamp"] = session_entry_json(change, document)?["timestamp"].clone();
                     }
                 }
@@ -1190,7 +1225,8 @@ fn tree_json(document: &SessionDocument) -> Result<Vec<Value>, String> {
             })
             .collect()
     }
-    children(document, None)
+
+    build_children(document, &children_by_parent, &latest_label_record, None)
 }
 
 fn user_entry_text(record: &SessionRecord) -> Option<String> {

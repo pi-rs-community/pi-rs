@@ -178,6 +178,12 @@ impl Session {
         self.current().context_budget()
     }
 
+    /// Recorded budget for the latest effective request, falling back to a live
+    /// estimate from the current prompt, active tools, and context messages.
+    pub fn estimated_context_budget(&self) -> Option<pi_core::ContextBudget> {
+        self.current().estimated_context_budget()
+    }
+
     /// Canonical session context before provider conversion, including opaque message extensions.
     pub fn context_messages(&self) -> Result<Vec<AgentMessage>, SessionError> {
         self.current().context_messages()

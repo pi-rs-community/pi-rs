@@ -95,7 +95,10 @@ impl Plugin for BudgetPlugin {
         context: &SessionPluginContext,
         event: &SessionStartEvent,
     ) -> std::result::Result<(), PluginError> {
-        if matches!(context.ui.mode(), Ok(pi_plugin::PresentationMode::Tui)) {
+        if matches!(
+            context.ui.mode(),
+            Ok(pi_plugin::PresentationMode::Tui | pi_plugin::PresentationMode::Rpc)
+        ) {
             let active_provider = active_provider_from_models(&context.models);
             let text = self.service.footer_status_text(active_provider.as_deref());
             if text.is_some() || event.reason == pi_plugin::SessionStartReason::Reload {
@@ -368,7 +371,10 @@ impl BudgetPlugin {
     }
 
     fn push_tui_status(&self, ui: &pi_plugin::UiContext, active_provider: Option<&str>) {
-        if matches!(ui.mode(), Ok(pi_plugin::PresentationMode::Tui)) {
+        if matches!(
+            ui.mode(),
+            Ok(pi_plugin::PresentationMode::Tui | pi_plugin::PresentationMode::Rpc)
+        ) {
             let text = self.service.footer_status_text(active_provider);
             let _ = ui.notification(pi_plugin::UiNotification::Status {
                 key: "budget".into(),
@@ -378,7 +384,10 @@ impl BudgetPlugin {
     }
 
     fn push_raw_tui_status(&self, ui: &pi_plugin::UiContext, text: Option<String>) {
-        if matches!(ui.mode(), Ok(pi_plugin::PresentationMode::Tui)) {
+        if matches!(
+            ui.mode(),
+            Ok(pi_plugin::PresentationMode::Tui | pi_plugin::PresentationMode::Rpc)
+        ) {
             let _ = ui.notification(pi_plugin::UiNotification::Status {
                 key: "budget".into(),
                 text,
@@ -829,10 +838,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn footer_status_emits_only_in_tui_mode_and_stays_silent_in_rpc_and_print() {
+    async fn footer_status_emits_in_tui_and_rpc_modes_and_stays_silent_in_print() {
         for (mode, expect_status) in [
             (PresentationMode::Tui, true),
-            (PresentationMode::Rpc, false),
+            (PresentationMode::Rpc, true),
             (PresentationMode::Print, false),
         ] {
             let service = make_service(30.0, 12.0);

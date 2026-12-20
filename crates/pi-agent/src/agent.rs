@@ -860,6 +860,84 @@ impl Agent {
             .clone()
     }
 
+    /// Estimates semantic context usage for the current prompt, active tools, and
+    /// provided messages without sending a model request or mutating
+    /// `context_request_usage()`.
+    pub fn estimate_context_request(&self, messages: &[Message]) -> pi_core::ContextRequestUsage {
+        let runtime = self.runtime();
+        let (model_id, snapshot_active_tools, thinking_level, state_contributions) = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.snapshot.model_id.clone(),
+                state.snapshot.active_tools.clone(),
+                state.snapshot.thinking_level,
+                Arc::clone(&state.prompt_contributions),
+            )
+        };
+        let prompt_state = self
+            .inner
+            .effective_prompt_state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .and_then(|state| state.with_active_tools(&snapshot_active_tools).ok())
+            .or_else(|| runtime.run_prompt(&snapshot_active_tools).ok().flatten());
+        let (system_prompt, active_tools, contributions) = if let Some(prompt) = prompt_state {
+            let mut contributions = prompt.contributions().to_vec();
+            if !state_contributions.is_empty() {
+                for contribution in state_contributions.iter() {
+                    if !contributions.contains(contribution) {
+                        contributions.push(contribution.clone());
+                    }
+                }
+            }
+            (
+                prompt.text().to_string(),
+                prompt.active_tools().to_vec(),
+                contributions,
+            )
+        } else {
+            let contributions = if !state_contributions.is_empty() {
+                state_contributions.as_ref().clone()
+            } else {
+                runtime.prompt_contributions.as_ref().clone()
+            };
+            (
+                self.effective_system_prompt(),
+                snapshot_active_tools,
+                contributions,
+            )
+        };
+        let tools = runtime
+            .registries()
+            .prepare_tool_loadout(&active_tools)
+            .map(|loadout| loadout.tools)
+            .unwrap_or_default();
+        let request = pi_plugin::ProviderRequest {
+            model: model_id,
+            model_spec: None,
+            system_prompt,
+            messages: messages.to_vec(),
+            tools,
+            thinking_level,
+            thinking_budgets: None,
+            max_output_tokens: None,
+            cache_retention: None,
+            headers: Default::default(),
+            sampling_params: Default::default(),
+            session_id: None,
+            service_tier: None,
+            thinking_display: None,
+            metadata_user_id: None,
+            deferred: false,
+        };
+        crate::context_usage::estimate_request(&request, runtime.registries(), &contributions)
+    }
+
     /// Last effective run prompt, including plugin contributions, without re-running hooks.
     pub fn effective_system_prompt(&self) -> String {
         let state = self

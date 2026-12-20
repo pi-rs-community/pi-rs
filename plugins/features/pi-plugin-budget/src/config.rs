@@ -109,6 +109,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetRule {
@@ -125,6 +129,8 @@ pub struct BudgetRule {
 #[serde(rename_all = "camelCase")]
 pub struct BudgetConfig {
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub track_usage: bool,
     pub warn_at: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
@@ -140,6 +146,7 @@ impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            track_usage: false,
             warn_at: DEFAULT_WARN_AT,
             timezone: None,
             unpriced_models: UnpricedPolicy::Warn,
@@ -156,6 +163,8 @@ struct RawBudgetConfig {
     _schema: Option<String>,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    track_usage: Option<bool>,
     #[serde(default)]
     warn_at: Option<f64>,
     #[serde(default)]
@@ -175,6 +184,7 @@ impl BudgetConfig {
         let has_rules = parsed.global.is_some() || !parsed.providers.is_empty();
         let config = Self {
             enabled: parsed.enabled.unwrap_or(has_rules),
+            track_usage: parsed.track_usage.unwrap_or(false),
             warn_at: parsed.warn_at.unwrap_or(DEFAULT_WARN_AT),
             timezone: parsed.timezone,
             unpriced_models: parsed.unpriced_models.unwrap_or_default(),
@@ -252,6 +262,12 @@ pub trait BudgetConfigStore: Send + Sync {
         &self,
         mutate: &mut dyn FnMut(&mut BudgetConfig) -> Result<(), String>,
     ) -> Result<BudgetConfig, String>;
+
+    /// Returns true when usage/token events should be recorded to the ledger,
+    /// including monitor-only mode (`trackUsage: true` without an active gate).
+    fn is_tracking_enabled(&self) -> bool {
+        matches!(self.load(), ConfigLoadState::Active { .. })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -295,6 +311,16 @@ impl BudgetConfigStore for InMemoryBudgetConfigStore {
         next.validate()?;
         *guard = Some(next.clone());
         Ok(next)
+    }
+
+    fn is_tracking_enabled(&self) -> bool {
+        let guard = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .is_some_and(|cfg| cfg.track_usage || (cfg.enabled && cfg.has_rules()))
     }
 }
 
@@ -526,6 +552,18 @@ impl BudgetConfigStore for FileBudgetConfigStore {
         };
         Ok(next)
     }
+
+    fn is_tracking_enabled(&self) -> bool {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.refresh_locked(&mut guard) {
+            ConfigLoadState::Active { .. } => true,
+            ConfigLoadState::FailedStartup(_) => false,
+            ConfigLoadState::Inactive => guard.last_valid.as_ref().is_some_and(|cfg| cfg.track_usage),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -687,5 +725,26 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), malformed);
         assert!(matches!(store.load(), ConfigLoadState::FailedStartup(_)));
+    }
+
+    #[test]
+    fn track_usage_defaults_false_omits_when_false_and_enables_tracking_without_gate() {
+        let legacy = BudgetConfig::from_json_str("{}").unwrap();
+        assert!(!legacy.enabled);
+        assert!(!legacy.track_usage);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("trackUsage"));
+
+        let monitor = BudgetConfig::from_json_str(r#"{"enabled":false,"trackUsage":true}"#).unwrap();
+        assert!(!monitor.enabled);
+        assert!(monitor.track_usage);
+        assert!(serde_json::to_string(&monitor).unwrap().contains("trackUsage"));
+
+        let store = InMemoryBudgetConfigStore::new(Some(monitor));
+        assert_eq!(store.load(), ConfigLoadState::Inactive);
+        assert!(store.is_tracking_enabled());
+
+        let disabled = InMemoryBudgetConfigStore::new(Some(legacy));
+        assert_eq!(disabled.load(), ConfigLoadState::Inactive);
+        assert!(!disabled.is_tracking_enabled());
     }
 }

@@ -440,7 +440,19 @@ impl BudgetService {
         }
 
         let (config, stale_warning) = match self.config_store.load() {
-            ConfigLoadState::Inactive => return BudgetPostUsageOutcome::default(),
+            ConfigLoadState::Inactive => {
+                if self.config_store.is_tracking_enabled() {
+                    self.record_usage_only(
+                        session_key,
+                        run_id,
+                        origin,
+                        provider_id,
+                        model_id,
+                        usage,
+                    );
+                }
+                return BudgetPostUsageOutcome::default();
+            }
             ConfigLoadState::FailedStartup(err) => {
                 return BudgetPostUsageOutcome {
                     warnings: vec![err],
@@ -471,21 +483,16 @@ impl BudgetService {
 
         let is_sub = !provider_id.is_empty() && self.subscriptions.is_subscription(provider_id);
         let now_ms = self.clock.now_ms();
-        let event = SpendEvent {
-            timestamp_ms: now_ms,
-            provider_id: provider_id.to_string(),
-            model_id: model_id.to_string(),
-            is_subscription: is_sub,
-            session_id: (!session_key.is_empty()).then(|| session_key.to_string()),
-            run_id: run_id.map(str::to_owned),
-            origin: origin.to_string(),
-            input_tokens: usage.input,
-            output_tokens: usage.output,
-            cache_read_tokens: usage.cache_read,
-            cache_write_tokens: usage.cache_write,
-            cost_usd: usage.cost.total.max(0.0),
-            cost_from_provider: usage.cost.total_from_provider == Some(true),
-        };
+        let event = self.build_spend_event(
+            now_ms,
+            session_key,
+            run_id,
+            origin,
+            provider_id,
+            model_id,
+            is_sub,
+            usage,
+        );
         if let Err(err) = store.record_spend(&event) {
             warnings.push(format!("Budget ledger write failed: {err}"));
             return BudgetPostUsageOutcome {
@@ -547,6 +554,61 @@ impl BudgetService {
             warnings,
             footer_status: self.footer_status_text(Some(provider_id)),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_spend_event(
+        &self,
+        now_ms: i64,
+        session_key: &str,
+        run_id: Option<&str>,
+        origin: &str,
+        provider_id: &str,
+        model_id: &str,
+        is_subscription: bool,
+        usage: &Usage,
+    ) -> SpendEvent {
+        SpendEvent {
+            timestamp_ms: now_ms,
+            provider_id: provider_id.to_string(),
+            model_id: model_id.to_string(),
+            is_subscription,
+            session_id: (!session_key.is_empty()).then(|| session_key.to_string()),
+            run_id: run_id.map(str::to_owned),
+            origin: origin.to_string(),
+            input_tokens: usage.input,
+            output_tokens: usage.output,
+            cache_read_tokens: usage.cache_read,
+            cache_write_tokens: usage.cache_write,
+            cost_usd: usage.cost.total.max(0.0),
+            cost_from_provider: usage.cost.total_from_provider == Some(true),
+        }
+    }
+
+    fn record_usage_only(
+        &self,
+        session_key: &str,
+        run_id: Option<&str>,
+        origin: &str,
+        provider_id: &str,
+        model_id: &str,
+        usage: &Usage,
+    ) {
+        let Ok(store) = self.ledger() else {
+            return;
+        };
+        let is_sub = !provider_id.is_empty() && self.subscriptions.is_subscription(provider_id);
+        let event = self.build_spend_event(
+            self.clock.now_ms(),
+            session_key,
+            run_id,
+            origin,
+            provider_id,
+            model_id,
+            is_sub,
+            usage,
+        );
+        let _ = store.record_spend(&event);
     }
 
     fn check_thresholds_after_spend(
@@ -1415,5 +1477,43 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn track_only_mode_records_spend_without_blocking_or_warnings() {
+        let now = ts("2026-12-10T10:00:00+08:00");
+        let cfg_store = Arc::new(InMemoryBudgetConfigStore::new(Some(BudgetConfig {
+            enabled: false,
+            track_usage: true,
+            ..Default::default()
+        })));
+        let ledger = Arc::new(InMemoryBudgetStore::new());
+        let service = BudgetService::new(
+            cfg_store,
+            Ok(ledger.clone()),
+            Arc::new(ManualClock::new(now)),
+            Arc::new(StaticSubscriptionClassifier),
+        );
+
+        let req = BudgetCheckRequest {
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet-4".into(),
+            model_cost: None,
+        };
+        assert!(service.check_pre_flight(&req).unwrap().is_none());
+
+        let outcome = service.record_usage_and_evaluate(
+            "session-1",
+            Some("run-1"),
+            "user",
+            "anthropic",
+            "claude-sonnet-4",
+            &usage_with_cost(1_500, 1.25, None),
+        );
+        assert!(outcome.warnings.is_empty());
+        assert!(outcome.footer_status.is_none());
+
+        let recorded = ledger.sum_spend(None, 0, now + 1_000).unwrap();
+        assert!((recorded - 1.25).abs() < 1e-9);
     }
 }
