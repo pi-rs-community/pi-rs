@@ -9,6 +9,7 @@ license.workspace = true
 async-trait.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
+pi-permissions.workspace = true
 pi-plugin.workspace = true
 pi-session.workspace = true
 serde = { workspace = true, features = ["derive"] }

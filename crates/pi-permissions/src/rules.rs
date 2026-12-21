@@ -109,6 +109,25 @@ impl PermissionRuleCounts {
     }
 }
 
+/// Declarative rule list bucket (`allow`, `ask`, or `deny`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionRuleBucket {
+    Allow,
+    Ask,
+    Deny,
+}
+
+impl PermissionRuleBucket {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+}
+
 /// Declarative tool permission rules evaluated strictly in `deny` > `ask` > `allow` order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -136,12 +155,41 @@ impl PermissionRuleSet {
 
     /// Appends a rule to `allow` if not already present (after trimming). Returns `true` if added.
     pub fn add_allow_rule(&mut self, rule: impl Into<String>) -> bool {
+        self.add_rule(PermissionRuleBucket::Allow, rule)
+    }
+
+    /// Appends a rule to `bucket` if not already present (after trimming). Returns `true` if added.
+    pub fn add_rule(&mut self, bucket: PermissionRuleBucket, rule: impl Into<String>) -> bool {
         let trimmed = rule.into().trim().to_owned();
-        if trimmed.is_empty() || self.allow.iter().any(|existing| existing.trim() == trimmed) {
+        if trimmed.is_empty() {
             return false;
         }
-        self.allow.push(trimmed);
+        let target = match bucket {
+            PermissionRuleBucket::Allow => &mut self.allow,
+            PermissionRuleBucket::Ask => &mut self.ask,
+            PermissionRuleBucket::Deny => &mut self.deny,
+        };
+        if target.iter().any(|existing| existing.trim() == trimmed) {
+            return false;
+        }
+        target.push(trimmed);
         true
+    }
+
+    /// Removes matching rules from `bucket` (after trimming). Returns `true` if any rule was removed.
+    pub fn remove_rule(&mut self, bucket: PermissionRuleBucket, rule: &str) -> bool {
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let target = match bucket {
+            PermissionRuleBucket::Allow => &mut self.allow,
+            PermissionRuleBucket::Ask => &mut self.ask,
+            PermissionRuleBucket::Deny => &mut self.deny,
+        };
+        let before = target.len();
+        target.retain(|existing| existing.trim() != trimmed);
+        target.len() != before
     }
 
     /// Returns the first matching rule string in `deny`, if any.
@@ -160,7 +208,7 @@ impl PermissionRuleSet {
     }
 }
 
-pub(super) fn match_allow_rules<'a>(
+pub fn match_allow_rules<'a>(
     rules: &'a [String],
     tool_name: &str,
     canonical_args: &Value,
@@ -171,7 +219,7 @@ pub(super) fn match_allow_rules<'a>(
     })
 }
 
-pub(super) fn match_restrict_rules<'a>(
+pub fn match_restrict_rules<'a>(
     rules: &'a [String],
     tool_name: &str,
     canonical_args: &Value,
@@ -333,7 +381,7 @@ impl PermissionRule {
     }
 }
 
-pub(super) fn canonicalize_rule_tool_name(raw: &str) -> String {
+pub fn canonicalize_rule_tool_name(raw: &str) -> String {
     let trimmed = raw.trim();
     match trimmed.to_ascii_lowercase().as_str() {
         "bash" => "bash".to_owned(),
@@ -352,7 +400,7 @@ pub(super) fn canonicalize_rule_tool_name(raw: &str) -> String {
     }
 }
 
-pub(super) fn extract_file_paths(tool: &str, canonical_args: &Value) -> Vec<String> {
+pub fn extract_file_paths(tool: &str, canonical_args: &Value) -> Vec<String> {
     let mut paths = Vec::new();
     for key in ["path", "file_path", "file", "dir", "directory", "target"] {
         if let Some(p) = canonical_args.get(key).and_then(Value::as_str) {
@@ -388,7 +436,7 @@ pub(super) fn extract_file_paths(tool: &str, canonical_args: &Value) -> Vec<Stri
     paths
 }
 
-pub(super) fn normalize_path_for_match(raw: &str) -> String {
+pub fn normalize_path_for_match(raw: &str) -> String {
     let replaced = raw.trim().replace('\\', "/");
     let stripped = replaced.strip_prefix("./").unwrap_or(&replaced);
     stripped.to_owned()
@@ -459,7 +507,7 @@ fn path_segments_glob_match(pattern: &str, path: &str) -> bool {
 }
 
 /// Linear-time glob matcher supporting `*` (0+ chars) and `?` (1 char).
-pub(super) fn wildcard_match(pattern: &str, text: &str) -> bool {
+pub fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -546,7 +594,7 @@ pub fn canonical_args_hash(value: &Value) -> String {
     canonical_args_hash_str(&canonical_json_string(value))
 }
 
-pub(crate) fn canonical_args_hash_str(canonical_json: &str) -> String {
+pub fn canonical_args_hash_str(canonical_json: &str) -> String {
     let digest = Sha256::digest(canonical_json.as_bytes());
     let mut hex = String::with_capacity(64);
     for byte in digest {

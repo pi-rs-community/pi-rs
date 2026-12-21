@@ -164,6 +164,7 @@ pub struct ProductSessionFactory {
     background_tasks: Arc<pi_tool_support::background::BackgroundTaskRegistry>,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     budget_origin_override: Option<String>,
+    permission_controller: Option<Arc<pi_permissions::InteractivePermissionController>>,
     daemon_native_only: bool,
     js_fallback_warned: Arc<AtomicBool>,
     shared_transport: Arc<Mutex<Option<CachedHostTransport>>>,
@@ -199,6 +200,7 @@ impl ProductSessionFactory {
             background_tasks: Arc::new(pi_tool_support::background::BackgroundTaskRegistry::new()),
             budget_service,
             budget_origin_override: None,
+            permission_controller: None,
             daemon_native_only: false,
             js_fallback_warned: Arc::new(AtomicBool::new(false)),
             shared_transport: Arc::new(Mutex::new(None)),
@@ -213,6 +215,16 @@ impl ProductSessionFactory {
     /// execution with a one-time startup diagnostic warning instead of failing session creation.
     pub fn with_daemon_native_only(mut self, enabled: bool) -> Self {
         self.daemon_native_only = enabled;
+        self
+    }
+
+    /// Attaches a shared live permission controller enforced across the user session
+    /// and every spawned subagent generation.
+    pub fn with_permission_controller(
+        mut self,
+        controller: Arc<pi_permissions::InteractivePermissionController>,
+    ) -> Self {
+        self.permission_controller = Some(controller);
         self
     }
 
@@ -591,6 +603,8 @@ impl SessionGenerationFactory for ProductSessionFactory {
             background_tasks: background_tasks_enabled.then_some(&self.background_tasks),
             budget_service: Some(&self.budget_service),
             budget_origin_override: self.budget_origin_override.as_deref(),
+            permission_controller: self.permission_controller.as_ref(),
+            is_subagent,
         };
         let (telemetry_override, telemetry_gate, telemetry_context) = prepare_telemetry(&config);
 

@@ -26,6 +26,7 @@ pub(crate) struct InteractiveRequestReceivers {
     pub(crate) tui_repaint: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) rpc_connection: Option<pi_rpc::ui::RpcConnection>,
     pub(crate) json_events: Option<json::JsonEventStream>,
+    pub(crate) permissions: Option<std::sync::Arc<pi_permissions::InteractivePermissionController>>,
 }
 
 pub(crate) struct CliShutdown<'a> {
@@ -145,7 +146,14 @@ pub(crate) async fn run_mode_with_shutdown(
         let connection = interactive_requests
             .rpc_connection
             .ok_or_else(|| "RPC connection unavailable".to_string())?;
-        return rpc::run_rpc_with_shutdown(session, connection, shutdown, rpc_signals).await;
+        return rpc::run_rpc_with_shutdown(
+            session,
+            connection,
+            shutdown,
+            rpc_signals,
+            interactive_requests.permissions,
+        )
+        .await;
     }
     if let Some(shutdown) = shutdown {
         let abort_session = session.clone();
@@ -217,7 +225,7 @@ async fn run_mode(
             let connection = interactive_requests
                 .rpc_connection
                 .ok_or_else(|| "RPC connection unavailable".to_string())?;
-            rpc::run_rpc(session, connection).await
+            rpc::run_rpc(session, connection, interactive_requests.permissions).await
         }
         CliMode::Acp => Err("ACP mode must start before creating a CLI session".to_string()),
         CliMode::Print { input, resume_run } => print::run_print(session, input, resume_run).await,

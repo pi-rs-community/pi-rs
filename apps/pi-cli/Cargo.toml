@@ -48,6 +48,7 @@ pi-acp.workspace = true
 pi-daemon = { workspace = true, optional = true }
 pi-plugin-feishu = { workspace = true, optional = true }
 pi-rpc.workspace = true
+pi-permissions.workspace = true
 pi-core.workspace = true
 pi-media.workspace = true
 pi-tool-support.workspace = true

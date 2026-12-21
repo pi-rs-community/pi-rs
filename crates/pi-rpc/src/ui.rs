@@ -5,7 +5,10 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::{NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
+use pi_permissions::{
+    InteractiveApprovalDecision, InteractiveApprovalPrompt, InteractiveApprovalRequest,
+};
+use pi_plugin::{AbortSignal, NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
 use pi_session::{GenerationHandle, PluginUiBridge};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt};
@@ -28,6 +31,7 @@ struct Pending {
 struct State {
     closed: bool,
     pending: HashMap<String, Pending>,
+    pending_permissions: HashMap<String, oneshot::Sender<InteractiveApprovalDecision>>,
 }
 
 /// A frontend bridge installed before session startup, so startup hooks may ask questions too.
@@ -100,12 +104,44 @@ impl RpcUiBridge {
         true
     }
 
-    pub(crate) fn cancel_pending(&self) {
-        self.state
+    /// Routes permission responses arriving on stdin while a turn is streaming.
+    fn permission_response(&self, value: &Value) -> bool {
+        if value["type"] != "permission_response" {
+            return false;
+        }
+        let Some(id) = value["id"].as_str() else {
+            return true;
+        };
+        let sender = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-            .clear();
+            .pending_permissions
+            .remove(id);
+        let Some(sender) = sender else {
+            return true;
+        };
+        let decision = match value["decision"].as_str() {
+            Some("allow_once" | "allowOnce") => InteractiveApprovalDecision::AllowOnce,
+            Some("allow_session" | "allowSession") => InteractiveApprovalDecision::AllowSession,
+            Some("allow_always" | "allowAlways") => InteractiveApprovalDecision::AllowAlways {
+                rule: value["rule"].as_str().map(ToOwned::to_owned),
+            },
+            _ => InteractiveApprovalDecision::Reject {
+                reason: value["reason"].as_str().map(ToOwned::to_owned),
+            },
+        };
+        let _ = sender.send(decision);
+        true
+    }
+
+    pub(crate) fn cancel_pending(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending.clear();
+        state.pending_permissions.clear();
     }
 
     fn close(&self) {
@@ -115,6 +151,96 @@ impl RpcUiBridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
         state.pending.clear();
+        state.pending_permissions.clear();
+    }
+}
+
+struct PermissionQuestion {
+    id: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl Drop for PermissionQuestion {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_permissions
+            .remove(&self.id);
+    }
+}
+
+#[async_trait]
+impl InteractiveApprovalPrompt for RpcUiBridge {
+    async fn prompt(
+        &self,
+        request: InteractiveApprovalRequest,
+        signal: AbortSignal,
+    ) -> InteractiveApprovalDecision {
+        let id = request.request_id.clone();
+        let (answer_tx, mut answer_rx) = oneshot::channel();
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed {
+                return InteractiveApprovalDecision::Reject {
+                    reason: Some("RPC connection closed.".to_owned()),
+                };
+            }
+            state.pending_permissions.insert(id.clone(), answer_tx);
+        }
+        let _guard = PermissionQuestion {
+            id: id.clone(),
+            state: self.state.clone(),
+        };
+
+        let mut payload = json!({
+            "type": "permission_request",
+            "id": id,
+            "toolCallId": request.tool_call_id,
+            "toolName": request.tool_name,
+            "args": request.args,
+            "summary": request.summary,
+            "risk": request.risk,
+            "mode": request.mode.as_str(),
+            "isSubagent": request.is_subagent,
+        });
+        if let Some(rule) = request.suggested_rule {
+            payload["suggestedRule"] = json!(rule);
+        }
+        if let Some(source) = request.source_session_id {
+            payload["sourceSessionId"] = json!(source);
+        }
+
+        tokio::select! {
+            biased;
+            () = signal.wait() => InteractiveApprovalDecision::Reject {
+                reason: Some("Tool permission request cancelled; operation was not executed.".to_owned()),
+            },
+            answer = &mut answer_rx => answer.unwrap_or_else(|_| InteractiveApprovalDecision::Reject {
+                reason: Some("Tool permission request cancelled.".to_owned()),
+            }),
+            written = self.output.emit(payload) => {
+                if written.is_err() {
+                    self.close();
+                    InteractiveApprovalDecision::Reject {
+                        reason: Some("RPC output closed.".to_owned()),
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        () = signal.wait() => InteractiveApprovalDecision::Reject {
+                            reason: Some("Tool permission request cancelled; operation was not executed.".to_owned()),
+                        },
+                        answer = answer_rx => answer.unwrap_or_else(|_| InteractiveApprovalDecision::Reject {
+                            reason: Some("Tool permission request cancelled.".to_owned()),
+                        }),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -344,6 +470,21 @@ async fn read_input(
         if frame.command_type() == "extension_ui_response" {
             match serde_json::from_slice::<Value>(frame.frame().as_bytes()) {
                 Ok(value) if bridge.response(&value) => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    if commands
+                        .send(Ok(RpcInput::Invalid(error.to_string())))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+        if frame.command_type() == "permission_response" {
+            match serde_json::from_slice::<Value>(frame.frame().as_bytes()) {
+                Ok(value) if bridge.permission_response(&value) => continue,
                 Ok(_) => {}
                 Err(error) => {
                     if commands
@@ -735,5 +876,151 @@ mod tests {
             pending.await.unwrap().unwrap(),
             Some(UiDialogResponse::Cancelled)
         );
+    }
+
+    #[tokio::test]
+    async fn permission_prompt_correlates_decisions_and_fails_closed_on_disconnect() {
+        let (input, mut client_input) = tokio::io::duplex(4096);
+        let (output, client_output) = tokio::io::duplex(4096);
+        let connection = RpcConnection::with_reader(
+            tokio::io::BufReader::new(input),
+            RpcOutput::with_writer(output),
+        );
+        let bridge = connection.ui_bridge();
+        let mut output = tokio::io::BufReader::new(client_output).lines();
+
+        let cases = [
+            (
+                "perm-1",
+                json!({"type":"permission_response","id":"perm-1","decision":"allow_once"}),
+                InteractiveApprovalDecision::AllowOnce,
+            ),
+            (
+                "perm-2",
+                json!({"type":"permission_response","id":"perm-2","decision":"allow_session"}),
+                InteractiveApprovalDecision::AllowSession,
+            ),
+            (
+                "perm-3",
+                json!({"type":"permission_response","id":"perm-3","decision":"allow_always","rule":"Bash(cargo test:*)"}),
+                InteractiveApprovalDecision::AllowAlways {
+                    rule: Some("Bash(cargo test:*)".into()),
+                },
+            ),
+            (
+                "perm-4",
+                json!({"type":"permission_response","id":"perm-4","decision":"reject","reason":"not now"}),
+                InteractiveApprovalDecision::Reject {
+                    reason: Some("not now".into()),
+                },
+            ),
+        ];
+
+        for (id, response_wire, expected) in cases {
+            let prompt_bridge = bridge.clone();
+            let (_abort, signal) = pi_core::AbortHandle::new();
+            let pending = tokio::spawn(async move {
+                prompt_bridge
+                    .prompt(
+                        InteractiveApprovalRequest {
+                            request_id: id.into(),
+                            tool_call_id: "call-1".into(),
+                            tool_name: "bash".into(),
+                            args: json!({"command": "cargo test"}),
+                            summary: "Run `cargo test`".into(),
+                            risk: pi_permissions::InteractiveApprovalRisk::Medium,
+                            suggested_rule: Some("Bash(cargo test:*)".into()),
+                            mode: pi_permissions::OwnerPermissionMode::Default,
+                            is_subagent: true,
+                            source_session_id: Some("child-1".into()),
+                        },
+                        signal,
+                    )
+                    .await
+            });
+            let request: Value =
+                serde_json::from_str(&output.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["type"], "permission_request");
+            assert_eq!(request["id"], id);
+            assert_eq!(request["toolName"], "bash");
+            assert_eq!(request["isSubagent"], true);
+            assert_eq!(request["suggestedRule"], "Bash(cargo test:*)");
+            assert_eq!(request["sourceSessionId"], "child-1");
+
+            // Unknown ID must be ignored without resolving the active prompt.
+            client_input
+                .write_all(
+                    b"{\"type\":\"permission_response\",\"id\":\"wrong-id\",\"decision\":\"allow_once\"}\n",
+                )
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert!(!pending.is_finished());
+
+            client_input
+                .write_all(format!("{response_wire}\n").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(pending.await.unwrap(), expected);
+        }
+
+        // AbortSignal cancellation must fail closed and release the slot.
+        let prompt_bridge = bridge.clone();
+        let (abort, signal) = pi_core::AbortHandle::new();
+        let pending = tokio::spawn(async move {
+            prompt_bridge
+                .prompt(
+                    InteractiveApprovalRequest {
+                        request_id: "perm-abort".into(),
+                        tool_call_id: "call-abort".into(),
+                        tool_name: "bash".into(),
+                        args: json!({"command": "rm -rf /tmp/x"}),
+                        summary: "Run rm".into(),
+                        risk: pi_permissions::InteractiveApprovalRisk::High,
+                        suggested_rule: None,
+                        mode: pi_permissions::OwnerPermissionMode::Default,
+                        is_subagent: false,
+                        source_session_id: None,
+                    },
+                    signal,
+                )
+                .await
+        });
+        let _ = output.next_line().await.unwrap().unwrap();
+        abort.abort();
+        assert!(matches!(
+            pending.await.unwrap(),
+            InteractiveApprovalDecision::Reject { .. }
+        ));
+        assert!(bridge.state.lock().unwrap().pending_permissions.is_empty());
+
+        // EOF/disconnect must also fail closed.
+        let prompt_bridge = bridge.clone();
+        let (_abort, signal) = pi_core::AbortHandle::new();
+        let pending = tokio::spawn(async move {
+            prompt_bridge
+                .prompt(
+                    InteractiveApprovalRequest {
+                        request_id: "perm-eof".into(),
+                        tool_call_id: "call-eof".into(),
+                        tool_name: "write".into(),
+                        args: json!({"path": "a.rs"}),
+                        summary: "Write a.rs".into(),
+                        risk: pi_permissions::InteractiveApprovalRisk::Medium,
+                        suggested_rule: None,
+                        mode: pi_permissions::OwnerPermissionMode::Default,
+                        is_subagent: false,
+                        source_session_id: None,
+                    },
+                    signal,
+                )
+                .await
+        });
+        let _ = output.next_line().await.unwrap().unwrap();
+        drop(client_input);
+        assert!(matches!(
+            pending.await.unwrap(),
+            InteractiveApprovalDecision::Reject { .. }
+        ));
     }
 }

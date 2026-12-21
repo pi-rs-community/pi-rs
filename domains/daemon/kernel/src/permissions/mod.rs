@@ -4,9 +4,9 @@ pub mod approval_types;
 pub mod gate_plugin;
 mod home_guard;
 pub mod policy;
-pub mod rules;
+pub use pi_permissions::rules;
 pub mod service;
-pub mod shell_classifier;
+pub use pi_permissions::shell_classifier;
 #[cfg(test)]
 mod tests;
 

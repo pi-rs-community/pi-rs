@@ -19,7 +19,7 @@ pub fn is_safe_readonly_shell_command(cmd: &str) -> bool {
         .all(is_safe_readonly_single_shell_command)
 }
 
-pub(super) fn matches_allowlisted_build_command(cmd: &str, allowlist: &[String]) -> bool {
+pub fn matches_allowlisted_build_command(cmd: &str, allowlist: &[String]) -> bool {
     let Some(cmd_tokens) = tokenize_simple_shell_words(cmd) else {
         return false;
     };
@@ -36,7 +36,7 @@ pub(super) fn matches_allowlisted_build_command(cmd: &str, allowlist: &[String])
     })
 }
 
-pub(super) fn suggest_safe_bash_allow_rule(cmd: &str) -> Option<String> {
+pub fn suggest_safe_bash_allow_rule(cmd: &str) -> Option<String> {
     let cleaned = strip_safe_dev_null_redirections(cmd)?;
     let tokens = tokenize_simple_shell_words(&cleaned)?;
     let (program, args) = tokens.split_first()?;
@@ -125,7 +125,7 @@ pub(super) fn suggest_safe_bash_allow_rule(cmd: &str) -> Option<String> {
     None
 }
 
-pub(super) fn extract_git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
+pub fn extract_git_subcommand(args: &[String]) -> Option<(&str, &[String])> {
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
@@ -141,7 +141,7 @@ pub(super) fn extract_git_subcommand(args: &[String]) -> Option<(&str, &[String]
     None
 }
 
-pub(super) fn unwrap_command_program(words: &[String]) -> Option<(&str, &[String])> {
+pub fn unwrap_command_program(words: &[String]) -> Option<(&str, &[String])> {
     let mut idx = 0;
     while idx < words.len() {
         let token = words[idx].as_str();
@@ -179,7 +179,7 @@ pub(super) fn unwrap_command_program(words: &[String]) -> Option<(&str, &[String
     None
 }
 
-pub(super) fn is_env_assignment_token(token: &str) -> bool {
+pub fn is_env_assignment_token(token: &str) -> bool {
     let Some((key, _)) = token.split_once('=') else {
         return false;
     };
@@ -190,11 +190,11 @@ pub(super) fn is_env_assignment_token(token: &str) -> bool {
         && !key.as_bytes()[0].is_ascii_digit()
 }
 
-pub(super) fn basename_of(path: &str) -> &str {
+pub fn basename_of(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-pub(super) fn bash_matches_restrict_pattern(cmd: &str, pattern: &str) -> bool {
+pub fn bash_matches_restrict_pattern(cmd: &str, pattern: &str) -> bool {
     let trimmed = cmd.trim();
     if bash_single_matches_pattern(trimmed, pattern) {
         return true;
@@ -204,7 +204,7 @@ pub(super) fn bash_matches_restrict_pattern(cmd: &str, pattern: &str) -> bool {
         .any(|seg| bash_single_matches_pattern(&seg, pattern))
 }
 
-pub(super) fn bash_matches_allow_pattern(cmd: &str, pattern: &str) -> bool {
+pub fn bash_matches_allow_pattern(cmd: &str, pattern: &str) -> bool {
     let pattern_has_compound = has_unquoted_shell_compound_ops(pattern);
     if pattern_has_compound {
         return bash_single_matches_pattern(cmd.trim(), pattern);
@@ -253,7 +253,7 @@ fn matches_word_boundary_prefix(text: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(char::is_whitespace))
 }
 
-pub(crate) fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
+pub fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
@@ -299,7 +299,7 @@ pub(crate) fn has_unquoted_shell_compound_ops(cmd: &str) -> bool {
     in_single || in_double
 }
 
-pub(crate) fn has_command_substitution(cmd: &str) -> bool {
+pub fn has_command_substitution(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     let mut in_single = false;
     let mut in_ansi_single = false;
@@ -377,7 +377,7 @@ pub(crate) fn has_command_substitution(cmd: &str) -> bool {
 
 /// Extracts every top-level command segment split on `&&`, `||`, `;`, `|`, `\n` plus any nested
 /// `$(...)`, `` `...` ``, `<(...)`, or `>(...)` substitutions (for `deny`, `ask`, and high-risk inspection).
-pub(super) fn extract_shell_segments(cmd: &str) -> Vec<String> {
+pub fn extract_shell_segments(cmd: &str) -> Vec<String> {
     let mut results = Vec::new();
     let mut queue = vec![cmd.to_owned()];
     let mut visited = 0usize;
@@ -399,7 +399,7 @@ pub(super) fn extract_shell_segments(cmd: &str) -> Vec<String> {
     results
 }
 
-pub(super) fn split_shell_outside_quotes(cmd: &str, delimiters: &[&str]) -> Vec<String> {
+pub fn split_shell_outside_quotes(cmd: &str, delimiters: &[&str]) -> Vec<String> {
     let bytes = cmd.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -506,7 +506,7 @@ pub(super) fn split_shell_outside_quotes(cmd: &str, delimiters: &[&str]) -> Vec<
     parts
 }
 
-pub(super) fn extract_command_substitutions(cmd: &str) -> Vec<String> {
+pub fn extract_command_substitutions(cmd: &str) -> Vec<String> {
     let bytes = cmd.as_bytes();
     let mut found = Vec::new();
     let mut in_single = false;
@@ -709,7 +709,7 @@ fn find_closing_backtick(bytes: &[u8], content_start: usize) -> Option<usize> {
     None
 }
 
-pub(super) fn loose_shell_words(segment: &str) -> Vec<String> {
+pub fn loose_shell_words(segment: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -935,7 +935,7 @@ fn is_safe_readonly_single_shell_command(cmd: &str) -> bool {
     }
 }
 
-pub(super) fn is_tail_follow_flag(arg: &str) -> bool {
+pub fn is_tail_follow_flag(arg: &str) -> bool {
     if arg == "--follow" || arg.starts_with("--follow=") {
         return true;
     }
@@ -1022,7 +1022,7 @@ fn is_safe_readonly_git_invocation(args: &[String]) -> bool {
 /// Strips only harmless standalone `/dev/null` output redirections (`>/dev/null`, `1>/dev/null`,
 /// `2>/dev/null`, `&>/dev/null`, `>>/dev/null`, and `2>&1`) outside quotes, failing closed on any
 /// other redirection or shell operator.
-pub(crate) fn strip_safe_dev_null_redirections(cmd: &str) -> Option<String> {
+pub fn strip_safe_dev_null_redirections(cmd: &str) -> Option<String> {
     let bytes = cmd.as_bytes();
     let mut out = String::with_capacity(cmd.len());
     let mut in_single = false;
@@ -1151,7 +1151,7 @@ fn match_safe_null_redirection(cmd: &str, start: usize) -> Option<usize> {
     }
 }
 
-pub(super) fn tokenize_simple_shell_words(cmd: &str) -> Option<Vec<String>> {
+pub fn tokenize_simple_shell_words(cmd: &str) -> Option<Vec<String>> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;

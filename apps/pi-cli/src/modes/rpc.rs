@@ -99,11 +99,14 @@ impl Drop for RpcSignals {
 pub(crate) async fn run_rpc(
     session: Session,
     connection: pi_rpc::ui::RpcConnection,
+    permissions: Option<Arc<pi_permissions::InteractivePermissionController>>,
 ) -> Result<(), String> {
-    pi_rpc::rpc::run_connection(
+    pi_rpc::rpc::run_connection_with_options(
         session,
         pi_plugin_session_transfer::export::export_html,
         connection,
+        std::future::pending(),
+        permissions,
     )
     .await
 }
@@ -113,8 +116,9 @@ pub(crate) async fn run_rpc_with_shutdown(
     connection: pi_rpc::ui::RpcConnection,
     shutdown: Option<PluginContextBinding>,
     rpc_signals: Option<&RpcSignals>,
+    permissions: Option<Arc<pi_permissions::InteractivePermissionController>>,
 ) -> Result<(), String> {
-    let rpc = pi_rpc::rpc::run_connection_with_shutdown(
+    let rpc = pi_rpc::rpc::run_connection_with_options(
         session.clone(),
         pi_plugin_session_transfer::export::export_html,
         connection,
@@ -124,6 +128,7 @@ pub(crate) async fn run_rpc_with_shutdown(
                 None => std::future::pending().await,
             }
         },
+        permissions,
     );
     tokio::select! {
         result = rpc => result,

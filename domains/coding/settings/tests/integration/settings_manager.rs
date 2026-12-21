@@ -1341,3 +1341,84 @@ fn expanded_tool_max_lines_defaults_validation_and_persistence() {
     assert_eq!(schema["properties"]["expandedToolMaxLines"]["maximum"], 500);
     assert_eq!(schema["properties"]["expandedToolMaxLines"]["default"], 24);
 }
+
+#[test]
+fn global_permission_rule_add_and_remove_across_buckets() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    let project_dir = root.path().join("project");
+    write_json(
+        &agent_dir.join("settings.json"),
+        json!({
+            "theme": "dark",
+            "permissions": {
+                "defaultMode": "default"
+            }
+        }),
+    );
+
+    let manager = SettingsManager::new(&agent_dir);
+    assert!(
+        manager
+            .add_global_permission_rule("allow", "Bash(git status:*)")
+            .unwrap()
+    );
+    // Duplicate add is a no-op returning Ok(false).
+    assert!(
+        !manager
+            .add_global_permission_rule("allow", "Bash(git status:*)")
+            .unwrap()
+    );
+    assert!(
+        manager
+            .add_global_permission_rule("ask", "Bash(git push:*)")
+            .unwrap()
+    );
+    assert!(
+        manager
+            .add_global_permission_rule("deny", "Bash(rm -rf /:*)")
+            .unwrap()
+    );
+    assert!(
+        manager
+            .add_global_permission_rule("invalid", "Read")
+            .is_err()
+    );
+
+    let loaded = manager.load(&SettingsContext::new(&project_dir, false));
+    assert_eq!(loaded.effective().theme.as_deref(), Some("dark"));
+    assert_eq!(
+        loaded.effective().permissions.default_mode.as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        loaded.effective().permissions.allow,
+        vec!["Bash(git status:*)"]
+    );
+    assert_eq!(loaded.effective().permissions.ask, vec!["Bash(git push:*)"]);
+    assert_eq!(
+        loaded.effective().permissions.deny,
+        vec!["Bash(rm -rf /:*)"]
+    );
+
+    assert!(
+        manager
+            .remove_global_permission_rule("ask", "Bash(git push:*)")
+            .unwrap()
+    );
+    assert!(
+        !manager
+            .remove_global_permission_rule("ask", "Bash(git push:*)")
+            .unwrap()
+    );
+    let after_remove = manager.load(&SettingsContext::new(&project_dir, false));
+    assert!(after_remove.effective().permissions.ask.is_empty());
+    assert_eq!(
+        after_remove.effective().permissions.allow,
+        vec!["Bash(git status:*)"]
+    );
+    assert_eq!(
+        after_remove.effective().permissions.deny,
+        vec!["Bash(rm -rf /:*)"]
+    );
+}

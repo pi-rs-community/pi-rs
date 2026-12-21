@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "pi"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -2971,7 +2971,7 @@ dependencies = [
 
 [[package]]
 name = "pi-acp"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "agent-client-protocol",
  "axum",
@@ -3011,7 +3011,7 @@ dependencies = [
 
 [[package]]
 name = "pi-bench"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "pi-agent",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "pi-cli"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "arboard",
  "async-trait",
@@ -3058,6 +3058,7 @@ dependencies = [
  "pi-js-plugin",
  "pi-mcp",
  "pi-media",
+ "pi-permissions",
  "pi-plugin",
  "pi-plugin-anthropic",
  "pi-plugin-bash",
@@ -3110,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "pi-coding"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3124,6 +3125,7 @@ dependencies = [
  "pi-js-plugin",
  "pi-mcp",
  "pi-media",
+ "pi-permissions",
  "pi-plugin",
  "pi-plugin-bash",
  "pi-plugin-budget",
@@ -3170,7 +3172,7 @@ dependencies = [
 
 [[package]]
 name = "pi-coding-eval"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "axum",
  "pi-coding",
@@ -3197,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "pi-daemon"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3248,6 +3250,7 @@ dependencies = [
  "fs2",
  "pi-agent",
  "pi-core",
+ "pi-permissions",
  "pi-plugin",
  "pi-runtime",
  "pi-session",
@@ -3267,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "pi-eval"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "pi",
@@ -3287,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "pi-eval-cli"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3308,7 +3311,7 @@ dependencies = [
 
 [[package]]
 name = "pi-js-package-manager"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "futures",
  "glob",
@@ -3347,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "pi-macros"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3356,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "pi-mcp"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3388,7 +3391,7 @@ dependencies = [
 
 [[package]]
 name = "pi-media"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -3398,7 +3401,7 @@ dependencies = [
 
 [[package]]
 name = "pi-napi"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "dotenvy",
@@ -3425,6 +3428,24 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "pi-permissions"
+version = "1.0.4"
+dependencies = [
+ "async-trait",
+ "pi-agent",
+ "pi-core",
+ "pi-plugin",
+ "pi-runtime",
+ "pi-session",
+ "pi-test-support",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3546,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-codemode"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3644,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-gateways"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "flate2",
@@ -3758,7 +3779,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-mcp"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -3790,7 +3811,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-memory"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3812,7 +3833,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-memory-hermes"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4057,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-starline"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "pi-core",
@@ -4099,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-tidy"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4115,7 +4136,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-tool-images"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "pi-core",
  "pi-media",
@@ -4125,7 +4146,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-tool-search"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "icu_segmenter",
@@ -4139,7 +4160,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-workspace"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "pi",
@@ -4218,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "pi-provider-catalog"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -4248,11 +4269,12 @@ dependencies = [
 
 [[package]]
 name = "pi-rpc"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "pi-agent",
  "pi-core",
+ "pi-permissions",
  "pi-plugin",
  "pi-plugin-prompts",
  "pi-plugin-skills",
@@ -4331,7 +4353,7 @@ dependencies = [
 
 [[package]]
 name = "pi-session-jsonl"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "async-trait",
  "pi-core",
@@ -4347,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "pi-settings"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "fs2",
  "serde",
@@ -4411,7 +4433,7 @@ dependencies = [
 
 [[package]]
 name = "pi-tui-support"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "pi-core",
  "serde",

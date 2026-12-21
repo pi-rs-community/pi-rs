@@ -4204,13 +4204,4 @@ mod approval_gate_tests {
             PolicyDecision::DeferForApproval { .. }
         ));
     }
-
-    impl PolicyDecision {
-        fn summary_or_empty(&self) -> String {
-            match self {
-                Self::DeferForApproval { summary } => summary.clone(),
-                _ => String::new(),
-            }
-        }
-    }
 }
