@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.5](https://github.com/pi-rs-community/pi-rs/compare/v1.0.4...v1.0.5) (2026-12-21)
+
+
+### Features
+
+* **mcp:** support in-memory ephemeral MCP servers via --mcp-server and PI_EPHEMERAL_MCP_SERVERS ([8351704](https://github.com/pi-rs-community/pi-rs/commit/8351704d77972f88271f47826ab70e1dcabcdbc8))
+* **permissions:** extract pi-permissions crate and add interactive RPC/CLI/TUI permission gate ([f9745e7](https://github.com/pi-rs-community/pi-rs/commit/f9745e7604fd749deb4377c7a0ec2ce05ead053f))
+* **plugin,session:** add ToolCapabilities/spec_for and system background notification queues ([1af5419](https://github.com/pi-rs-community/pi-rs/commit/1af54199a234c5017e9ca64603089a3ddb2888fd))
+
+
+### Miscellaneous Chores
+
+* set next release version to 1.0.5 ([b45b2b6](https://github.com/pi-rs-community/pi-rs/commit/b45b2b6e4320423676debc231e9a041732f4086d))
+
 ## [1.0.4](https://github.com/pi-rs-community/pi-rs/compare/v1.0.3...v1.0.4) (2026-12-20)
 
 
