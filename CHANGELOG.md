@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.6](https://github.com/pi-rs-community/pi-rs/compare/v1.0.5...v1.0.6) (2026-12-21)
+
+
+### Features
+
+* migrate Codemode to DJS and harden session Stop ([#28](https://github.com/pi-rs-community/pi-rs/issues/28)) ([2fd3d83](https://github.com/pi-rs-community/pi-rs/commit/2fd3d83023ff812e9dab06586b7a4779edd77f8c))
+
 ## [1.0.5](https://github.com/pi-rs-community/pi-rs/compare/v1.0.4...v1.0.5) (2026-12-21)
 
 
