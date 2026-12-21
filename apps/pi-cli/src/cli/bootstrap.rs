@@ -108,6 +108,9 @@ pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
     // MCP is a built-in extension in the Pi product. Explicit -e sources remain
     // independent when automatic/built-in extensions are disabled.
     config.load_mcp_config = !cli.no_mcp && !cli.no_extensions;
+    let ephemeral_env = std::env::var(pi_coding::EPHEMERAL_MCP_SERVERS_ENV).ok();
+    config.ephemeral_mcp_servers =
+        resolve_ephemeral_mcp_servers(ephemeral_env.as_deref(), &cli.mcp_servers)?;
     config.disable_tools = cli.no_tools;
     config.selected_tools = cli.tools.as_ref().map(|tools| {
         tools
@@ -125,6 +128,22 @@ pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
     config.discover_prompt_templates = !cli.no_prompt_templates;
     config.set_prompt_paths(cli.prompt_templates.iter().cloned());
     Ok(config)
+}
+
+fn resolve_ephemeral_mcp_servers(
+    env_raw: Option<&str>,
+    cli_specs: &[String],
+) -> Result<Vec<pi_coding::EphemeralMcpServer>, String> {
+    let mut servers = match env_raw {
+        Some(raw) => pi_coding::parse_ephemeral_mcp_env(raw)?,
+        None => Vec::new(),
+    };
+    for spec in cli_specs {
+        let parsed = pi_coding::parse_ephemeral_mcp_spec(spec)?;
+        servers.retain(|existing| existing.name != parsed.name);
+        servers.push(parsed);
+    }
+    Ok(servers)
 }
 
 pub(crate) async fn prepare_session_launch(
@@ -534,6 +553,32 @@ mod tests {
             config.selected_tools,
             Some(vec!["read".to_string(), "grep".to_string()])
         );
+    }
+
+    #[test]
+    fn ephemeral_mcp_flag_and_env_merge_without_writing_disk() {
+        let cli = Cli::try_parse_from([
+            "pi",
+            "--no-mcp",
+            "--mcp-server",
+            r#"pie_browser={"url":"http://127.0.0.1:43123/mcp","exposure":"direct"}"#,
+        ])
+        .unwrap();
+        let config = resolve_app_config(&cli).unwrap();
+        assert!(!config.load_mcp_config);
+        assert_eq!(config.ephemeral_mcp_servers.len(), 1);
+        assert_eq!(config.ephemeral_mcp_servers[0].name, "pie_browser");
+
+        let merged = super::resolve_ephemeral_mcp_servers(
+            Some(
+                r#"{"pie_browser":{"url":"http://127.0.0.1:1/mcp"},"extra":{"url":"http://127.0.0.1:2/mcp"}}"#,
+            ),
+            &[r#"pie_browser={"url":"http://127.0.0.1:99/mcp"}"#.to_owned()],
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 2);
+        let browser = merged.iter().find(|s| s.name == "pie_browser").unwrap();
+        assert!(browser.config_json.contains(":99/mcp"));
     }
 
     #[test]

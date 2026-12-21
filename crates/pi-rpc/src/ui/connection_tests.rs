@@ -962,6 +962,7 @@ async fn permission_commands_and_get_state_capabilities_work_over_rpc() {
     assert_eq!(state_resp["success"], true);
     assert_eq!(state_resp["data"]["permissionMode"], "default");
     assert_eq!(state_resp["data"]["capabilities"]["permissions"], true);
+    assert_eq!(state_resp["data"]["capabilities"]["ephemeralMcp"], true);
 
     // 2. set_permission_mode switches live mode and emits permission_mode_changed.
     input

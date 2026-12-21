@@ -495,7 +495,8 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let skip_subagent_mcp = is_subagent
             && subagent_overlay_excludes_mcp(
                 &generation_overlay,
-                !js_phase.extension_mcp_servers.is_empty(),
+                !js_phase.extension_mcp_servers.is_empty()
+                    || !config.ephemeral_mcp_servers.is_empty(),
             );
         let mcp_fut = async {
             if skip_subagent_mcp {

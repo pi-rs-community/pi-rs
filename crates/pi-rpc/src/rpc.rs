@@ -1148,10 +1148,14 @@ fn state_json(
         "pendingMessageCount": snapshot.queue.steering.len() + snapshot.queue.follow_up.len(),
         "pendingRecovery": snapshot.pending_recovery,
     }));
-    if let (Some(ctrl), Value::Object(map)) = (permissions, &mut state) {
-        map.insert("permissionMode".to_owned(), json!(ctrl.mode().as_str()));
-        map.insert("permissionRules".to_owned(), json!(ctrl.rules()));
-        map.insert("capabilities".to_owned(), json!({ "permissions": true }));
+    if let Value::Object(map) = &mut state {
+        let mut capabilities = json!({ "ephemeralMcp": true });
+        if let Some(ctrl) = permissions {
+            map.insert("permissionMode".to_owned(), json!(ctrl.mode().as_str()));
+            map.insert("permissionRules".to_owned(), json!(ctrl.rules()));
+            capabilities["permissions"] = json!(true);
+        }
+        map.insert("capabilities".to_owned(), capabilities);
     }
     Ok(state)
 }

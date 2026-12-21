@@ -144,6 +144,10 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) no_mcp: bool,
 
+    /// Inject an in-memory ephemeral MCP server (`NAME=JSON`) without writing to disk. May be repeated.
+    #[arg(long = "mcp-server", value_name = "NAME=JSON")]
+    pub(crate) mcp_servers: Vec<String>,
+
     /// Disable every tool for this run.
     #[arg(long)]
     pub(crate) no_tools: bool,
