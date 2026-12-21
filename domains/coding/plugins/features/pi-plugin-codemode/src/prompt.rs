@@ -60,11 +60,11 @@ impl CodemodeOptions {
 }
 
 const DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
-const DESCRIPTION_INTRO_WITH_BACKGROUND: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Nested tool calls inside codemode run synchronously and do not support `background: true`; to run long work in the background, set `background: true` on `codemode` itself (or use first line `// @options: {\"background\": true}`).\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000, \"background\": true}`";
+const DESCRIPTION_INTRO_WITH_BACKGROUND: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000, \"background\": true}`";
 
 pub(crate) const PROMPT_SNIPPET: &str = "Run JavaScript that calls other tools";
 pub(crate) const PROMPT_GUIDELINE: &str = "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.";
-pub(crate) const BACKGROUND_PROMPT_GUIDELINE: &str = "For long-running codemode scripts (CI watchers, builds, large multi-step batches), set background=true on codemode (or first line `// @options: {\"background\": true}`) rather than on nested tools inside the script, so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.";
+pub(crate) const BACKGROUND_PROMPT_GUIDELINE: &str = "For long-running codemode scripts (CI watchers, builds, large multi-step batches), set background=true (or first line `// @options: {\"background\": true}`) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.";
 
 fn describe_globals(options: &CodemodeOptions) -> String {
     let mut description = String::from(
@@ -385,8 +385,9 @@ mod tests {
         );
         assert!(
             descriptions[CODEMODE_TOOL_NAME]
-                .contains("Nested tool calls inside codemode run synchronously and do not support `background: true`")
-                && descriptions[CODEMODE_TOOL_NAME].contains("\"background\": true"),
+                .contains("\"timeout_ms\": 60000, \"background\": true")
+                && !descriptions[CODEMODE_TOOL_NAME]
+                    .contains("Nested tool calls inside codemode"),
             "unexpected codemode description: {}",
             descriptions[CODEMODE_TOOL_NAME]
         );

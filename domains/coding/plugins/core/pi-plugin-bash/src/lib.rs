@@ -232,13 +232,13 @@ pub fn with_background_shell_spec(mut tool: ToolSpec) -> ToolSpec {
             "background".into(),
             json!({
                 "type": "boolean",
-                "description": "Run this command in the background when it is long-running (CI watchers, builds, test suites, dev servers). After a brief startup check, returns a task ID and log file path immediately without blocking the conversation. You will be notified automatically when it finishes—do not poll in a sleep loop. Only supported on top-level tool calls (not inside nested calls such as codemode)."
+                "description": "Run this command in the background when it is long-running (CI watchers, builds, test suites, dev servers). After a brief startup check, returns a task ID and log file path immediately without blocking the conversation. You will be notified automatically when it finishes—do not poll in a sleep loop."
             }),
         );
         tool.parameters = raw_json(params);
     }
     tool.prompt_guidelines.push(
-        "Set background=true for long-running top-level commands (CI watchers, dev servers, large builds/tests) so they do not block user input; do not pass background=true inside nested tool calls (such as codemode). You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.".to_string(),
+        "Set background=true for long-running commands (CI watchers, dev servers, large builds/tests) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.".to_string(),
     );
     tool
 }

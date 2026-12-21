@@ -282,7 +282,7 @@ impl Tool for CodemodeTool {
                     "background".into(),
                     json!({
                         "type": "boolean",
-                        "description": "Run this script in the background when it is long-running (CI watchers, builds, large multi-step batches). Set this on codemode itself rather than on nested tools called inside the script. After a brief startup check, returns a task ID and log file path immediately without blocking the conversation. You will be notified automatically when it finishes—do not poll in a sleep loop."
+                        "description": "Run this script in the background when it is long-running (CI watchers, builds, large multi-step batches). After a brief startup check, returns a task ID and log file path immediately without blocking the conversation. You will be notified automatically when it finishes—do not poll in a sleep loop."
                     }),
                 );
             }
