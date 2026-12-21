@@ -925,9 +925,7 @@ impl SessionActivity {
                     .iter()
                     .chain(state.active_run.iter().flat_map(|run| run.pending.iter()))
                     .filter(|item| {
-                        !item.started
-                            && item.kind.is_some()
-                            && is_user_queue_message(&item.message)
+                        !item.started && item.kind.is_some() && is_user_queue_message(&item.message)
                     })
                     .map(|item| NewLaneRecord {
                         id: next_unique_id("queue-cancel"),

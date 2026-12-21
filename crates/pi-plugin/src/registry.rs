@@ -1194,20 +1194,21 @@ mod tests {
             }
 
             fn spec_for(&self, capabilities: crate::ToolCapabilities) -> pi_core::ToolSpec {
-                let (parameters, prompt_guidelines) =
-                    if capabilities.contains(crate::ToolCapabilities::DETACH_BACKGROUND) {
-                        (
+                let (parameters, prompt_guidelines) = if capabilities
+                    .contains(crate::ToolCapabilities::DETACH_BACKGROUND)
+                {
+                    (
                             br#"{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean"}},"required":["command"]}"#
                                 .as_slice(),
                             vec!["sync".into(), "background".into()],
                         )
-                    } else {
-                        (
+                } else {
+                    (
                             br#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#
                                 .as_slice(),
                             vec!["sync".into()],
                         )
-                    };
+                };
                 pi_core::ToolSpec {
                     name: "shell".into(),
                     label: "shell".into(),

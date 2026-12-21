@@ -759,8 +759,7 @@ fn codemode_loadout_consumes_bottom_up_nested_bash_spec_in_on_and_only_modes() {
         .iter()
         .find(|spec| spec.name == "bash")
         .expect("bash exposed in On mode");
-    let bash_on_params: serde_json::Value =
-        serde_json::from_str(bash_on.parameters.get()).unwrap();
+    let bash_on_params: serde_json::Value = serde_json::from_str(bash_on.parameters.get()).unwrap();
     assert!(bash_on_params["properties"].get("background").is_some());
     assert!(
         bash_on

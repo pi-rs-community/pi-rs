@@ -2115,11 +2115,9 @@ mod queue_edit_tests {
         // preserving system notification queues untouched.
         assert!(
             agent
-                .clear_identified_queues(
-                    &["u1".into(), "u2".into()],
-                    &["uf1".into()],
-                    || async { Ok::<(), ()>(()) },
-                )
+                .clear_identified_queues(&["u1".into(), "u2".into()], &["uf1".into()], || async {
+                    Ok::<(), ()>(())
+                },)
                 .await
                 .unwrap()
         );
@@ -2155,10 +2153,7 @@ mod queue_edit_tests {
             vec![sys1, sys2, user("user three", 7)],
             "system steering notifications must coalesce all-at-once alongside one user steer"
         );
-        assert_eq!(
-            adapter.drain_steering().await,
-            vec![user("user four", 8)]
-        );
+        assert_eq!(adapter.drain_steering().await, vec![user("user four", 8)]);
         assert_eq!(adapter.drain_follow_up().await, vec![sys_follow]);
         assert!(!agent.has_queued_messages());
     }
@@ -2185,8 +2180,16 @@ mod queue_edit_tests {
             details: None,
             timestamp_ms: 11,
         });
-        agent.enqueue_identified("sys-1".into(), sys1, crate::QueueDestination::SystemSteering);
-        agent.enqueue_identified("sys-2".into(), sys2, crate::QueueDestination::SystemSteering);
+        agent.enqueue_identified(
+            "sys-1".into(),
+            sys1,
+            crate::QueueDestination::SystemSteering,
+        );
+        agent.enqueue_identified(
+            "sys-2".into(),
+            sys2,
+            crate::QueueDestination::SystemSteering,
+        );
 
         let outcome = agent.continue_run().await.unwrap();
         assert_eq!(outcome.stop, crate::AgentLoopStop::Completed);

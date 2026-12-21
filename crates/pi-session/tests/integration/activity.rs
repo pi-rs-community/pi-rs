@@ -903,11 +903,15 @@ async fn custom_notifications_stay_out_of_user_queue_coalesce_and_survive_clear_
         } = update.event
         {
             assert!(
-                steering.iter().all(|s| !s.contains("bg-4") && !s.contains("bg-5")),
+                steering
+                    .iter()
+                    .all(|s| !s.contains("bg-4") && !s.contains("bg-5")),
                 "custom notification leaked into steering queue_update: {steering:?}"
             );
             assert!(
-                follow_up.iter().all(|s| !s.contains("bg-4") && !s.contains("bg-5")),
+                follow_up
+                    .iter()
+                    .all(|s| !s.contains("bg-4") && !s.contains("bg-5")),
                 "custom notification leaked into follow_up queue_update: {follow_up:?}"
             );
             assert!(
