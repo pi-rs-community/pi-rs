@@ -842,3 +842,135 @@ async fn isolated_session_suspends_at_tool_safepoint_and_resumes_in_place() {
 
     bounded(manager.shutdown()).await.unwrap();
 }
+
+#[tokio::test]
+async fn owner_stop_invalidates_preparing_grandchild_of_idle_child() {
+    let preparing = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        {
+            let preparing = Arc::clone(&preparing);
+            let release = Arc::clone(&release);
+            move |request: SessionGenerationRequest| {
+                let preparing = Arc::clone(&preparing);
+                let release = Arc::clone(&release);
+                async move {
+                    if request.storage_key.as_deref().is_some_and(|key| {
+                        key.split('/').filter(|part| *part == "isolated").count() == 2
+                    }) {
+                        preparing.notify_one();
+                        release.notified().await;
+                    }
+                    let runtime = request
+                        .generation_overlay
+                        .apply_to(PiRuntime::builder())
+                        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                            "done".into(),
+                        )]))
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            ..AgentOptions::default()
+                        })
+                        .build()?;
+                    Ok(PreparedSessionGeneration::new(
+                        runtime,
+                        SessionOptions::default(),
+                    ))
+                }
+            }
+        },
+    ));
+    let root = owner(&manager).await;
+    let child_id = bounded(root.children().launch(request())).await.unwrap();
+    bounded(root.children().wait(&child_id)).await.unwrap();
+    let child = manager
+        .sessions()
+        .into_iter()
+        .find(|session| session.id() != root.id())
+        .unwrap();
+    let launch = tokio::spawn({
+        let child = child.clone();
+        async move { child.children().launch(request()).await }
+    });
+    bounded(preparing.notified()).await;
+    root.abort();
+    release.notify_one();
+    assert!(matches!(
+        bounded(launch).await.unwrap(),
+        Err(pi_session::SessionManagerError::Session(
+            pi_session::SessionError::Cancelled(_)
+        ))
+    ));
+
+    release.notify_one();
+    let next = bounded(child.children().launch(request())).await.unwrap();
+    assert!(
+        !bounded(child.children().wait(&next))
+            .await
+            .unwrap()
+            .is_aborted()
+    );
+    bounded(manager.shutdown()).await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_abort_cascades_to_active_isolated_children_and_grandchildren() {
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        |request: SessionGenerationRequest| async move {
+            let runtime = request
+                .generation_overlay
+                .apply_to(PiRuntime::builder())
+                .provider(ScriptedProviderPlugin::scripted([
+                    ScriptedTurn::WaitForAbort,
+                ]))
+                .agent_options(AgentOptions {
+                    provider_id: ProviderId::new("scripted"),
+                    model_id: ModelId::new("test"),
+                    ..AgentOptions::default()
+                })
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                SessionOptions::default(),
+            ))
+        },
+    ));
+    let root = owner(&manager).await;
+    let child_id = bounded(root.children().launch(request())).await.unwrap();
+    let child_session = manager
+        .sessions()
+        .into_iter()
+        .find(|session| session.id() != root.id())
+        .expect("launched child session");
+    let grandchild_id = bounded(child_session.children().launch(request()))
+        .await
+        .unwrap();
+
+    let root_turn = tokio::spawn({
+        let root = root.clone();
+        async move { root.prompt("hold parent turn").await }
+    });
+    bounded(async {
+        while !root.snapshot().agent.is_running {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    bounded(root.abort_and_wait()).await;
+    bounded(root_turn).await.unwrap().unwrap();
+
+    let child_outcome = bounded(root.children().wait(&child_id)).await.unwrap();
+    let grandchild_outcome = bounded(child_session.children().wait(&grandchild_id))
+        .await
+        .unwrap();
+    assert!(child_outcome.is_aborted());
+    assert!(grandchild_outcome.is_aborted());
+    assert!(!root.snapshot().agent.is_running);
+    assert!(!child_session.snapshot().agent.is_running);
+
+    bounded(manager.shutdown()).await.unwrap();
+}

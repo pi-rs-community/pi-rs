@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pi_agent::{Agent, AgentLoopOutcome, AgentLoopStop};
-use pi_core::{AbortHandle, AgentEvent, ContentBlock, ImageContent, Message, UserMessage};
+use pi_core::{
+    AbortHandle, AbortSignal, AgentEvent, ContentBlock, ImageContent, Message, UserMessage,
+};
 
 use super::PromptOutcome;
 use super::selection_intent::ToolSelection;
@@ -296,17 +298,30 @@ impl SessionActivity {
         Ok(run_id)
     }
 
+    #[cfg(test)]
     pub(super) async fn enqueue_message(
         self: &Arc<Self>,
         agent: &Agent,
         message: Message,
         kind: QueueKind,
     ) -> Result<PromptOutcome, SessionError> {
+        self.enqueue_message_until_stop(agent, message, kind, Vec::new())
+            .await
+    }
+
+    pub(super) async fn enqueue_message_until_stop(
+        self: &Arc<Self>,
+        agent: &Agent,
+        message: Message,
+        kind: QueueKind,
+        stops: Vec<AbortSignal>,
+    ) -> Result<PromptOutcome, SessionError> {
         let display_text = message_display_text(&message);
         let entry = shared_entry_for_message(&message)?;
         self.enqueue(
             agent,
             None,
+            stops,
             QueuedInput {
                 kind,
                 display_text,
@@ -348,6 +363,7 @@ impl SessionActivity {
         self.enqueue(
             agent,
             target,
+            Vec::new(),
             QueuedInput {
                 kind,
                 display_text,
@@ -362,12 +378,16 @@ impl SessionActivity {
         self: &Arc<Self>,
         agent: &Agent,
         expected: Option<LiveDelivery>,
+        stops: Vec<AbortSignal>,
         input: QueuedInput,
     ) -> Result<PromptOutcome, SessionError> {
         let activity = Arc::clone(self);
         let agent = agent.clone();
         let handle = self.log.executor().spawn(async move {
             let _queue = activity.queue_gate.lock().await;
+            if stops.iter().any(AbortSignal::is_aborted) {
+                return Err(SessionError::Cancelled("session message"));
+            }
             let (idle_delivery, run_id) = {
                 let state = activity.lock();
                 let idle_delivery = input.kind != QueueKind::NextRun

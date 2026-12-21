@@ -9,7 +9,8 @@ use pi_core::session::SharedSessionRecord;
 
 use super::super::{PluginContextHandle, PluginContextResult};
 use crate::{
-    CustomMessageContent, CustomMessageInput, Message, ModelSelection, ThinkingLevel, Usage,
+    AbortSignal, CustomMessageContent, CustomMessageInput, Message, ModelSelection, ThinkingLevel,
+    Usage,
 };
 
 /// One out-of-band usage adjustment committed to the session journal via
@@ -465,10 +466,19 @@ impl IsolatedSessionHandle {
         &self,
         content: CustomMessageContent,
     ) -> PluginContextResult<IsolatedFollowUp> {
+        self.follow_up_until_stop(content, Vec::new()).await
+    }
+
+    /// Submits a follow-up bound to a previously captured owner Stop boundary.
+    pub async fn follow_up_until_stop(
+        &self,
+        content: CustomMessageContent,
+        stops: Vec<AbortSignal>,
+    ) -> PluginContextResult<IsolatedFollowUp> {
         let receipt = self
             .context
             .access()?
-            .follow_up_isolated_session(self.context.scope(), self.id.clone(), content)
+            .follow_up_isolated_session(self.context.scope(), self.id.clone(), content, stops)
             .await?;
         let turn = IsolatedSessionTurnHandle::new(
             self.id.clone(),
@@ -480,10 +490,18 @@ impl IsolatedSessionHandle {
 
     /// Resumes an idle or suspended isolated session in place without inserting a new user message.
     pub async fn continue_suspended(&self) -> PluginContextResult<IsolatedFollowUp> {
+        self.continue_suspended_until_stop(Vec::new()).await
+    }
+
+    /// Continues the child only if the original owner Stop boundary is still current.
+    pub async fn continue_suspended_until_stop(
+        &self,
+        stops: Vec<AbortSignal>,
+    ) -> PluginContextResult<IsolatedFollowUp> {
         let receipt = self
             .context
             .access()?
-            .continue_isolated_session(self.context.scope(), self.id.clone())
+            .continue_isolated_session(self.context.scope(), self.id.clone(), stops)
             .await?;
         let turn = IsolatedSessionTurnHandle::new(
             self.id.clone(),

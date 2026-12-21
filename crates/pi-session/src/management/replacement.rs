@@ -15,7 +15,7 @@ use super::generation::{
     PreparedSessionGeneration, SessionGenerationFactory, SessionGenerationOverlay,
     SessionGenerationRequest, SessionPersistenceSnapshot,
 };
-use super::latch::ManagedOwnerLatch;
+use super::latch::{ManagedOwnerLatch, SessionStop};
 use super::options::SessionPersistenceConfig;
 use super::runtime_scope::LiveRuntimeScope;
 use crate::runtime::{Generation, PreparedGeneration, SessionRecoveryPlan};
@@ -121,6 +121,7 @@ pub(crate) struct SessionSlotInner {
     runtime_scope: std::sync::Mutex<Arc<LiveRuntimeScope>>,
     persistence: std::sync::Mutex<SessionPersistenceSnapshot>,
     owner_latch: Option<Arc<ManagedOwnerLatch>>,
+    stop: Arc<SessionStop>,
     state: Arc<SessionSlotState>,
     shutdown_gate: tokio::sync::Mutex<()>,
     factory: Option<Arc<dyn SessionGenerationFactory>>,
@@ -525,6 +526,9 @@ impl SessionSlot {
                 current,
                 runtime_scope: std::sync::Mutex::new(runtime_scope),
                 persistence: std::sync::Mutex::new(persistence),
+                stop: owner_latch
+                    .as_ref()
+                    .map_or_else(Arc::default, |latch| Arc::clone(&latch.stop)),
                 owner_latch,
                 state: Arc::default(),
                 shutdown_gate: tokio::sync::Mutex::new(()),
@@ -570,6 +574,10 @@ impl SessionSlot {
         Arc::clone(&self.inner.state.submission_abort_epoch)
     }
 
+    pub(crate) fn stop_signal(&self) -> AbortSignal {
+        self.inner.stop.signal()
+    }
+
     fn runtime_scope_handle(&self) -> Arc<LiveRuntimeScope> {
         Arc::clone(
             &self
@@ -590,7 +598,10 @@ impl SessionSlot {
     fn replacement_owner_latch(&self) -> Option<Arc<ManagedOwnerLatch>> {
         let latch = self.inner.owner_latch.as_ref()?;
         match latch.weak_owner() {
-            Some(owner) => Some(Arc::new(ManagedOwnerLatch::published(owner))),
+            Some(owner) => Some(Arc::new(ManagedOwnerLatch::published(
+                owner,
+                Arc::clone(&self.inner.stop),
+            ))),
             None => Some(Arc::clone(latch)),
         }
     }
@@ -940,11 +951,13 @@ impl SessionSlot {
     }
 
     pub(crate) fn abort(&self) {
-        self.bump_submission_abort_epoch();
-        let session = self.session();
-        session.abort();
-        session.abort_compaction();
-        session.abort_shell();
+        self.inner.stop.rotate(|| {
+            self.bump_submission_abort_epoch();
+            let session = self.session();
+            session.abort();
+            session.abort_compaction();
+            session.abort_shell();
+        });
     }
 
     pub(crate) async fn shutdown(&self) -> Result<(), SessionError> {
@@ -958,7 +971,9 @@ impl SessionSlot {
             let _close = CloseObservation(self);
             return Ok(());
         }
-        self.bump_submission_abort_epoch();
+        self.inner
+            .stop
+            .rotate(|| self.bump_submission_abort_epoch());
         let _transition = current.begin_replacement().await?;
         let _close = CloseObservation(self);
         self.runtime_scope_handle().close();

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use pi_agent::QueueMode;
 use pi_core::{
-    CustomMessage, CustomMessageContent, CustomMessageInput, Message, ModelId, ModelSelection,
-    ProviderId, ThinkingLevel, Usage,
+    AbortSignal, CustomMessage, CustomMessageContent, CustomMessageInput, Message, ModelId,
+    ModelSelection, ProviderId, ThinkingLevel, Usage,
 };
 use pi_plugin::{
     IsolatedFollowUpReceipt, IsolatedMessageReceipt, IsolatedSessionId, IsolatedSessionOptions,
@@ -15,6 +15,7 @@ use pi_plugin::{
 };
 use serde_json::value::RawValue;
 
+use super::latch::wait_for_stop;
 use super::options::IntoSessionLocator;
 use super::replacement::SessionTarget;
 use super::{
@@ -351,12 +352,31 @@ impl<'a> IsolatedSessions<'a> {
         &self,
         request: IsolatedSessionRequest,
     ) -> Result<IsolatedSessionId, SessionManagerError> {
+        self.launch_until_stop(request, vec![self.session.stop_signal()])
+            .await
+    }
+
+    pub(crate) async fn launch_until_stop(
+        &self,
+        request: IsolatedSessionRequest,
+        stops: Vec<AbortSignal>,
+    ) -> Result<IsolatedSessionId, SessionManagerError> {
+        if stops.iter().any(AbortSignal::is_aborted) {
+            return Err(SessionError::Cancelled("isolated session launch").into());
+        }
         let manager = self.session.manager()?;
         // Isolated paths are UUID-derived, so child preparations may run in
         // parallel while session replacement, close, and shutdown remain
         // excluded by the write side of this gate.
-        let operation = Arc::clone(&manager.operation_gate).read_owned().await;
+        let operation = tokio::select! {
+            biased;
+            () = wait_for_stop(&stops) => return Err(SessionError::Cancelled("isolated session launch").into()),
+            operation = Arc::clone(&manager.operation_gate).read_owned() => operation,
+        };
         manager.ensure_open()?;
+        if stops.iter().any(AbortSignal::is_aborted) {
+            return Err(SessionError::Cancelled("isolated session launch").into());
+        }
         if !manager
             .sessions
             .lock()
@@ -427,21 +447,27 @@ impl<'a> IsolatedSessions<'a> {
             session_id: Some(child_session_id),
             created_at,
         };
-        let acquired = Arc::clone(&manager)
-            .acquire_with_guard(
-                operation,
-                SessionAcquisition {
-                    target,
-                    existing: ExistingSessionPolicy::Reject,
-                    generation_overlay: SessionGenerationOverlay::default()
-                        .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent)
-                        .with_allowed_tools(allowed_tools),
-                    initial_state: Some(initial_state),
-                    initial_context,
-                    unclaimed: UnclaimedSessionPolicy::Close,
-                },
-            )
-            .await?;
+        let preparation = Arc::clone(&manager).acquire_with_guard(
+            operation,
+            SessionAcquisition {
+                target,
+                existing: ExistingSessionPolicy::Reject,
+                generation_overlay: SessionGenerationOverlay::default()
+                    .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent)
+                    .with_allowed_tools(allowed_tools),
+                initial_state: Some(initial_state),
+                initial_context,
+                unclaimed: UnclaimedSessionPolicy::Close,
+            },
+        );
+        let acquired = tokio::select! {
+            biased;
+            () = wait_for_stop(&stops) => return Err(SessionError::Cancelled("isolated session launch").into()),
+            acquired = preparation => acquired?,
+        };
+        if stops.iter().any(AbortSignal::is_aborted) {
+            return Err(SessionError::Cancelled("isolated session launch").into());
+        }
         let (child, operation) = acquired.claim();
         if fresh_context {
             let origin = crate::SessionEntry::Custom(crate::CustomEntry {
@@ -460,11 +486,18 @@ impl<'a> IsolatedSessions<'a> {
                 ));
             }
         }
-        let pending = manager.isolated_sessions.begin_launch(
+        let pending = match manager.isolated_sessions.begin_launch(
             self.session.registration_id().to_owned(),
             child,
             request.input,
-        );
+            stops,
+        ) {
+            Ok(pending) => pending,
+            Err(child) => {
+                manager.close_session_tree_locked(&child).await?;
+                return Err(SessionError::Cancelled("isolated session launch").into());
+            }
+        };
         // Once the child and its initial turn are registered under this owner,
         // close/shutdown will drain them. Release the shared lifecycle gate
         // before waiting for turn admission so an idle freshness refresh on the
@@ -688,11 +721,21 @@ impl<'a> IsolatedSessions<'a> {
         id: &IsolatedSessionId,
         content: CustomMessageContent,
     ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
+        self.follow_up_until_stop(id, content, vec![self.session.stop_signal()])
+            .await
+    }
+
+    pub(crate) async fn follow_up_until_stop(
+        &self,
+        id: &IsolatedSessionId,
+        content: CustomMessageContent,
+        stops: Vec<AbortSignal>,
+    ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
         self.session
             .manager()
             .map_err(|error| PluginContextError::Failed(error.to_string()))?
             .isolated_sessions
-            .follow_up(self.session.registration_id(), id, content)
+            .follow_up(self.session.registration_id(), id, content, stops)
             .await
             .map_err(PluginContextError::Failed)
     }
@@ -701,11 +744,20 @@ impl<'a> IsolatedSessions<'a> {
         &self,
         id: &IsolatedSessionId,
     ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
+        self.continue_suspended_until_stop(id, vec![self.session.stop_signal()])
+            .await
+    }
+
+    pub(crate) async fn continue_suspended_until_stop(
+        &self,
+        id: &IsolatedSessionId,
+        stops: Vec<AbortSignal>,
+    ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
         self.session
             .manager()
             .map_err(|error| PluginContextError::Failed(error.to_string()))?
             .isolated_sessions
-            .continue_suspended(self.session.registration_id(), id)
+            .continue_suspended(self.session.registration_id(), id, stops)
             .await
             .map_err(PluginContextError::Failed)
     }

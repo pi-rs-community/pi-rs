@@ -346,9 +346,10 @@ impl SessionContextAccess for PiPluginContext {
         if let Ok(owner) = self.managed_session()
             && Arc::ptr_eq(&owner.current(), &generation)
         {
-            owner.bump_submission_abort_epoch();
+            owner.abort();
+        } else {
+            generation.abort();
         }
-        generation.abort();
         Ok(())
     }
 
@@ -375,10 +376,15 @@ impl SessionContextAccess for PiPluginContext {
         Ok(())
     }
 
+    fn stop_signal(&self) -> Option<pi_core::AbortSignal> {
+        self.managed_stop_signal()
+    }
+
     async fn send_message(
         &self,
         message: CustomMessageInput,
         options: SendMessageOptions,
+        stop: Option<pi_core::AbortSignal>,
     ) -> Result<(), PluginContextError> {
         let generation = self.session()?;
         let delivery = custom_delivery(message, options);
@@ -386,9 +392,11 @@ impl SessionContextAccess for PiPluginContext {
             && Arc::ptr_eq(&owner.current(), &generation)
         {
             owner
-                .dispatch_message(generation, delivery, &self.runtime)
+                .dispatch_message(generation, delivery, &self.runtime, stop)
                 .await
                 .map_err(delivery_failed)
+        } else if stop.is_some() {
+            Err(PluginContextError::Retired)
         } else {
             generation
                 .dispatch_message(delivery, &self.runtime)
@@ -408,7 +416,7 @@ impl SessionContextAccess for PiPluginContext {
             && Arc::ptr_eq(&owner.current(), &generation)
         {
             owner
-                .dispatch_message(Arc::clone(&generation), delivery, &self.runtime)
+                .dispatch_message(Arc::clone(&generation), delivery, &self.runtime, None)
                 .await
         } else {
             Arc::clone(&generation)
@@ -580,11 +588,16 @@ impl SessionContextAccess for PiPluginContext {
         &self,
         _scope: PluginContextScope,
         request: IsolatedSessionRequest,
+        mut stops: Vec<pi_core::AbortSignal>,
     ) -> Result<IsolatedSessionId, PluginContextError> {
-        self.wait_for_managed_session()
-            .await?
+        // Capture the actual owner cutoff even when the caller also supplies one
+        // or the generation is still awaiting managed publication.
+        let local_stop = self.managed_stop_signal();
+        let owner = self.wait_for_managed_session().await?;
+        stops.push(local_stop.unwrap_or_else(|| owner.stop_signal()));
+        owner
             .children()
-            .launch(request)
+            .launch_until_stop(request, stops)
             .await
             .map_err(context_failed)
     }
@@ -653,10 +666,13 @@ impl SessionContextAccess for PiPluginContext {
         _scope: PluginContextScope,
         id: IsolatedSessionId,
         content: CustomMessageContent,
+        mut stops: Vec<pi_core::AbortSignal>,
     ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
-        self.managed_session()?
+        let owner = self.managed_session()?;
+        stops.push(owner.stop_signal());
+        owner
             .children()
-            .follow_up(&id, content)
+            .follow_up_until_stop(&id, content, stops)
             .await
     }
 
@@ -664,10 +680,13 @@ impl SessionContextAccess for PiPluginContext {
         &self,
         _scope: PluginContextScope,
         id: IsolatedSessionId,
+        mut stops: Vec<pi_core::AbortSignal>,
     ) -> Result<IsolatedFollowUpReceipt, PluginContextError> {
-        self.managed_session()?
+        let owner = self.managed_session()?;
+        stops.push(owner.stop_signal());
+        owner
             .children()
-            .continue_suspended(&id)
+            .continue_suspended_until_stop(&id, stops)
             .await
     }
 

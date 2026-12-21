@@ -932,6 +932,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "djs-core"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+dependencies = [
+ "djs-libm",
+]
+
+[[package]]
+name = "djs-libm"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+
+[[package]]
+name = "djs-lzrc"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+
+[[package]]
+name = "djs-prelude"
+version = "0.0.0"
+source = "git+https://github.com/earendil-works/djs?rev=21eda41a0258f8a9501971e0ecf0936f5e5fecdc#21eda41a0258f8a9501971e0ecf0936f5e5fecdc"
+dependencies = [
+ "djs-core",
+ "djs-lzrc",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2939,7 +2966,7 @@ dependencies = [
 
 [[package]]
 name = "pi"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -2971,7 +2998,7 @@ dependencies = [
 
 [[package]]
 name = "pi-acp"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "agent-client-protocol",
  "axum",
@@ -3011,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "pi-bench"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "pi-agent",
@@ -3035,7 +3062,7 @@ dependencies = [
 
 [[package]]
 name = "pi-cli"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "arboard",
  "async-trait",
@@ -3111,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "pi-coding"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -3172,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "pi-coding-eval"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "axum",
  "pi-coding",
@@ -3199,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "pi-daemon"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -3270,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "pi-eval"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "pi",
@@ -3290,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "pi-eval-cli"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -3311,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "pi-js-package-manager"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "futures",
  "glob",
@@ -3350,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "pi-macros"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3359,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "pi-mcp"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -3391,7 +3418,7 @@ dependencies = [
 
 [[package]]
 name = "pi-media"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -3401,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "pi-napi"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "dotenvy",
@@ -3432,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "pi-permissions"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "pi-agent",
@@ -3567,10 +3594,12 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-codemode"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "djs-core",
+ "djs-prelude",
  "futures",
  "icu_collator",
  "icu_locale",
@@ -3579,7 +3608,6 @@ dependencies = [
  "pi-plugin-tool-search",
  "pi-tool-support",
  "pi-utils",
- "rquickjs",
  "ryu-js",
  "serde",
  "serde_json",
@@ -3665,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-gateways"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "flate2",
@@ -3779,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-mcp"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -3811,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-memory"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3833,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-memory-hermes"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4078,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-starline"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "pi-core",
@@ -4120,7 +4148,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-tidy"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4136,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-tool-images"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "pi-core",
  "pi-media",
@@ -4146,7 +4174,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-tool-search"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "icu_segmenter",
@@ -4160,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-workspace"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "pi",
@@ -4239,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "pi-provider-catalog"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -4269,7 +4297,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rpc"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "pi-agent",
@@ -4353,7 +4381,7 @@ dependencies = [
 
 [[package]]
 name = "pi-session-jsonl"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "async-trait",
  "pi-core",
@@ -4369,7 +4397,7 @@ dependencies = [
 
 [[package]]
 name = "pi-settings"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "fs2",
  "serde",
@@ -4433,7 +4461,7 @@ dependencies = [
 
 [[package]]
 name = "pi-tui-support"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "pi-core",
  "serde",
@@ -4943,15 +4971,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
-name = "relative-path"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efd67dfe9799ae99114bb9b722150079d2b907a178d66492f4402df6b84f4d68"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5069,35 +5088,6 @@ dependencies = [
  "libc",
  "rtoolbox",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rquickjs"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
-dependencies = [
- "rquickjs-core",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e1d41096cc0f517c0549e590c4aeca7ddde905b5e8db4a30b184210378f5bc5"
-dependencies = [
- "hashbrown 0.17.2",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
-dependencies = [
- "cc",
 ]
 
 [[package]]

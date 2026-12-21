@@ -404,7 +404,7 @@ pub async fn execute_context_notification(
     let access = context.access_for_adapter()?;
     match notification {
         ExtensionContextNotification::SendMessage { message, options } => {
-            access.send_message(message, options).await
+            access.send_message(message, options, None).await
         }
         ExtensionContextNotification::SendUserMessage { content, options } => {
             access.send_user_message(content, options).await
@@ -1013,6 +1013,7 @@ mod tests {
                 &self,
                 message: CustomMessageInput,
                 _options: SendMessageOptions,
+                _stop: Option<pi_core::AbortSignal>,
             ) -> Result<(), PluginContextError> {
                 tokio::task::yield_now().await;
                 self.events

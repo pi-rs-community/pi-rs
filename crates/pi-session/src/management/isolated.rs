@@ -18,12 +18,19 @@ use pi_plugin::{
 use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 
 use super::WeakSession;
+use crate::runtime::SessionSubmission;
 use crate::{
     AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, QueueKind, Session,
     SessionError, aggregate_document_usage, current_session_context_tokens, now_ms,
 };
 
 type IsolatedResult = Result<IsolatedSessionOutcome, String>;
+type TurnWaiter = watch::Receiver<Option<IsolatedResult>>;
+
+struct TurnAdmission {
+    abort_epoch: u64,
+    stops: Vec<AbortSignal>,
+}
 
 /// A read-only view of one live isolated session.
 ///
@@ -168,22 +175,21 @@ impl IsolatedSessionRun {
         }
     }
 
-    fn abort_active(&self) {
-        let turn = {
-            let state = self
-                .turns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .active
-                .as_ref()
-                .and_then(|id| state.turns.get(id))
-                .cloned()
-        };
-        if let Some(turn) = turn {
-            turn.abort.abort();
-            self.session.abort();
-        }
+    fn abort_active_local(&self) -> Option<TurnWaiter> {
+        let state = self
+            .turns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Even an idle child owns pending descendant work.
+        self.session.slot.abort();
+        state
+            .active
+            .as_ref()
+            .and_then(|id| state.turns.get(id))
+            .map(|turn| {
+                turn.abort.abort();
+                turn.result.clone()
+            })
     }
 
     fn turn(&self, id: &IsolatedSessionTurnId) -> Result<Arc<IsolatedTurnRun>, String> {
@@ -205,10 +211,10 @@ impl IsolatedSessionRun {
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        self.session.abort();
         for turn in &turns {
             turn.abort.abort();
         }
-        self.session.abort();
         for turn in turns {
             let mut task = turn.task.lock().await;
             if let Some(task) = task.as_mut() {
@@ -260,7 +266,15 @@ impl IsolatedSessionRegistry {
         owner_registration_id: String,
         session: Session,
         input: CustomMessageContent,
-    ) -> PendingIsolatedLaunch {
+        stops: Vec<AbortSignal>,
+    ) -> Result<PendingIsolatedLaunch, Session> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stops.iter().any(AbortSignal::is_aborted) {
+            return Err(session);
+        }
         let id = IsolatedSessionId::new(session.registration_id().to_owned());
         let initial_turn_id = IsolatedSessionTurnId::new(id.as_str());
         let run = Arc::new(IsolatedSessionRun {
@@ -268,10 +282,7 @@ impl IsolatedSessionRegistry {
             session,
             turns: Mutex::new(IsolatedTurnState::default()),
         });
-        self.sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), Arc::clone(&run));
+        sessions.insert(id.clone(), Arc::clone(&run));
 
         let (launch_abort, launch_signal) = AbortHandle::new();
         let launch_guard = LaunchGuard(Some(launch_abort));
@@ -286,14 +297,15 @@ impl IsolatedSessionRegistry {
                 initial_turn_id,
                 IsolatedTurnInput::Messages(vec![user_message(input)]),
                 Some(launch_signal),
+                stops,
             )
         };
-        PendingIsolatedLaunch {
+        Ok(PendingIsolatedLaunch {
             id,
             admitted,
             readiness,
             launch_guard,
-        }
+        })
     }
 
     #[cfg(test)]
@@ -303,7 +315,9 @@ impl IsolatedSessionRegistry {
         session: Session,
         input: CustomMessageContent,
     ) -> IsolatedSessionId {
-        self.begin_launch(owner_registration_id, session, input)
+        self.begin_launch(owner_registration_id, session, input, Vec::new())
+            .ok()
+            .expect("unguarded launch")
             .wait_until_live()
             .await
     }
@@ -406,10 +420,14 @@ impl IsolatedSessionRegistry {
         owner_registration_id: &str,
         id: &IsolatedSessionId,
         content: CustomMessageContent,
+        stops: Vec<AbortSignal>,
     ) -> Result<IsolatedFollowUpReceipt, String> {
         let run = self.owned_session(owner_registration_id, id)?;
         let message = user_message(content);
         let (turn_id, mut admitted, mut readiness) = loop {
+            if stops.iter().any(AbortSignal::is_aborted) {
+                return Err(SessionError::Cancelled("isolated follow-up").to_string());
+            }
             let active = run
                 .turns
                 .lock()
@@ -420,7 +438,11 @@ impl IsolatedSessionRegistry {
                 match run
                     .session
                     .current()
-                    .enqueue_message(clone_message(&message)?, QueueKind::FollowUp)
+                    .enqueue_message_until_stop(
+                        clone_message(&message)?,
+                        QueueKind::FollowUp,
+                        stops.clone(),
+                    )
                     .await
                 {
                     Ok(_) => {
@@ -441,6 +463,9 @@ impl IsolatedSessionRegistry {
             if state.active.is_some() {
                 continue;
             }
+            if stops.iter().any(AbortSignal::is_aborted) {
+                return Err(SessionError::Cancelled("isolated follow-up").to_string());
+            }
             let turn_id = IsolatedSessionTurnId::new(uuid::Uuid::now_v7().to_string());
             let mut messages = std::mem::take(&mut state.mailbox);
             messages.push(clone_message(&message)?);
@@ -450,6 +475,7 @@ impl IsolatedSessionRegistry {
                 turn_id.clone(),
                 IsolatedTurnInput::Messages(messages),
                 None,
+                stops,
             );
             break (turn_id, admitted, readiness);
         };
@@ -464,6 +490,7 @@ impl IsolatedSessionRegistry {
         &self,
         owner_registration_id: &str,
         id: &IsolatedSessionId,
+        stops: Vec<AbortSignal>,
     ) -> Result<IsolatedFollowUpReceipt, String> {
         let run = self.owned_session(owner_registration_id, id)?;
         let (turn_id, mut admitted, mut readiness) = {
@@ -471,6 +498,9 @@ impl IsolatedSessionRegistry {
                 .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if stops.iter().any(AbortSignal::is_aborted) {
+                return Err(SessionError::Cancelled("isolated resume").to_string());
+            }
             if state.active.is_some() {
                 return Err(format!(
                     "isolated session {} already has an active turn",
@@ -485,7 +515,7 @@ impl IsolatedSessionRegistry {
                 IsolatedTurnInput::Messages(mailbox)
             };
             let (admitted, readiness) =
-                start_turn_locked(&run, &mut state, turn_id.clone(), input, None);
+                start_turn_locked(&run, &mut state, turn_id.clone(), input, None, stops);
             (turn_id, admitted, readiness)
         };
         wait_until_turn_admitted(&mut admitted, &mut readiness).await;
@@ -535,19 +565,28 @@ impl IsolatedSessionRegistry {
         id: &IsolatedSessionId,
         turn_id: &IsolatedSessionTurnId,
     ) -> Result<(), String> {
-        let run = self.owned_session(owner_registration_id, id)?;
-        let turn = run.turn(turn_id)?;
-        turn.abort.abort();
-        let is_active = run
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let run = Self::owned_session_locked(&sessions, owner_registration_id, id)?;
+        let state = run
             .turns
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active
-            .as_ref()
-            == Some(turn_id);
-        if is_active {
-            run.session.abort();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let turn = state
+            .turns
+            .get(turn_id)
+            .ok_or_else(|| format!("unknown isolated session turn: {}", turn_id.as_str()))?;
+        if state.active.as_ref() == Some(turn_id) {
+            run.session.slot.abort();
+            Self::abort_descendants_locked(
+                &sessions,
+                run.session.registration_id(),
+                &mut Vec::new(),
+            );
         }
+        turn.abort.abort();
         Ok(())
     }
 
@@ -556,8 +595,13 @@ impl IsolatedSessionRegistry {
         owner_registration_id: &str,
         id: &IsolatedSessionId,
     ) -> Result<(), String> {
-        self.owned_session(owner_registration_id, id)?
-            .abort_active();
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let run = Self::owned_session_locked(&sessions, owner_registration_id, id)?;
+        let _ = run.abort_active_local();
+        Self::abort_descendants_locked(&sessions, run.session.registration_id(), &mut Vec::new());
         Ok(())
     }
 
@@ -596,6 +640,49 @@ impl IsolatedSessionRegistry {
             .filter(|run| run.owner_registration_id == owner_registration_id)
             .map(|run| run.session.clone())
             .collect()
+    }
+
+    pub(super) fn abort_tree(&self, root: &Session) -> Vec<TurnWaiter> {
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stopped = Vec::new();
+        if let Some(run) = sessions.get(&IsolatedSessionId::new(root.registration_id())) {
+            stopped.extend(run.abort_active_local());
+        } else {
+            root.slot.abort();
+        }
+        Self::abort_descendants_locked(&sessions, root.registration_id(), &mut stopped);
+        stopped
+    }
+
+    fn abort_descendants_locked(
+        sessions: &HashMap<IsolatedSessionId, Arc<IsolatedSessionRun>>,
+        root: &str,
+        stopped: &mut Vec<TurnWaiter>,
+    ) {
+        // Keep registration excluded until every registered owner has advanced its Stop.
+        let mut pending = vec![root];
+        while let Some(owner) = pending.pop() {
+            for run in sessions
+                .values()
+                .filter(|run| run.owner_registration_id == owner)
+            {
+                stopped.extend(run.abort_active_local());
+                pending.push(run.session.registration_id());
+            }
+        }
+    }
+
+    pub(super) async fn wait_stopped_turns(waiters: Vec<TurnWaiter>) {
+        for mut result in waiters {
+            while result.borrow().is_none() {
+                if result.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
     }
 
     pub(crate) async fn drain_all(&self) {
@@ -641,13 +728,21 @@ impl IsolatedSessionRegistry {
         owner_registration_id: &str,
         id: &IsolatedSessionId,
     ) -> Result<Arc<IsolatedSessionRun>, String> {
-        let run = self
+        let sessions = self
             .sessions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::owned_session_locked(&sessions, owner_registration_id, id).cloned()
+    }
+
+    fn owned_session_locked<'a>(
+        sessions: &'a HashMap<IsolatedSessionId, Arc<IsolatedSessionRun>>,
+        owner_registration_id: &str,
+        id: &IsolatedSessionId,
+    ) -> Result<&'a Arc<IsolatedSessionRun>, String> {
+        let run = sessions
             .get(id)
-            .cloned()
-            .ok_or_else(|| format!("unknown isolated session: {}", id.as_str()))?;
+            .ok_or_else(|| format!("unknown isolated session {}", id.as_str()))?;
         if run.owner_registration_id != owner_registration_id {
             return Err(format!(
                 "isolated session {} is not owned by the current session",
@@ -716,6 +811,7 @@ fn start_turn_locked(
     turn_id: IsolatedSessionTurnId,
     input: IsolatedTurnInput,
     launch_signal: Option<AbortSignal>,
+    stops: Vec<AbortSignal>,
 ) -> (
     watch::Receiver<bool>,
     watch::Receiver<Option<IsolatedResult>>,
@@ -726,16 +822,19 @@ fn start_turn_locked(
     let (abort, abort_signal) = AbortHandle::new();
     let (suspend, suspend_signal) = SuspendHandle::new();
     let session = run.session.clone();
-    let session_id = session.id();
+    let admission = TurnAdmission {
+        abort_epoch: session.submission_abort_epoch_value(),
+        stops,
+    };
     let prompt = OwnedTask(tokio::spawn(async move {
         run_prompt(
             session,
-            session_id,
             input,
             admitted_sender,
             launch_signal,
             abort_signal,
             suspend_signal,
+            admission,
         )
         .await
     }));
@@ -782,7 +881,7 @@ fn clear_active_turn(run: &Weak<IsolatedSessionRun>, turn_id: &IsolatedSessionTu
 
 async fn drain_runs(runs: Vec<Arc<IsolatedSessionRun>>) {
     for run in &runs {
-        run.abort_active();
+        run.session.abort();
     }
     for run in runs {
         run.drain().await;
@@ -812,13 +911,14 @@ async fn wait_until_turn_admitted(
 
 async fn run_prompt(
     session: Session,
-    session_id: String,
     input: IsolatedTurnInput,
     admitted: watch::Sender<bool>,
     launch_signal: Option<AbortSignal>,
     abort_signal: AbortSignal,
     suspend_signal: SuspendSignal,
+    admission: TurnAdmission,
 ) -> IsolatedResult {
+    let TurnAdmission { abort_epoch, stops } = admission;
     if launch_signal.as_ref().is_some_and(AbortSignal::is_aborted) {
         return Err("isolated session launch was cancelled".to_string());
     }
@@ -829,49 +929,48 @@ async fn run_prompt(
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
     let prompt_future = async {
-        match input {
-            IsolatedTurnInput::Messages(messages) => {
-                session
-                    .run_messages_with_receipt(messages, move || {
-                        admitted.send_replace(true);
-                    })
-                    .await
-            }
+        let input = match input {
+            IsolatedTurnInput::Messages(messages) => SessionSubmission::Messages(messages),
             IsolatedTurnInput::ContinueSuspended => {
                 let first_admitted = admitted.clone();
-                match session
-                    .continue_suspended_with_receipt(move || {
-                        first_admitted.send_replace(true);
-                    })
+                if let Some(outcome) = session
+                    .continue_suspended_with_receipt(
+                        move || {
+                            first_admitted.send_replace(true);
+                        },
+                        abort_epoch,
+                        &stops,
+                    )
                     .await?
                 {
-                    Some(outcome) => Ok(outcome),
-                    None => {
-                        session
-                            .run_messages_with_receipt(
-                                vec![user_message(CustomMessageContent::Text(
-                                    "Continue and complete your task from where you paused."
-                                        .to_owned(),
-                                ))],
-                                move || {
-                                    admitted.send_replace(true);
-                                },
-                            )
-                            .await
-                    }
+                    return Ok(Some(outcome));
                 }
+                SessionSubmission::Messages(vec![user_message(CustomMessageContent::Text(
+                    "Continue and complete your task from where you paused.".to_owned(),
+                ))])
             }
-        }
+        };
+        session
+            .run_submission_at_epoch(
+                input,
+                move || {
+                    admitted.send_replace(true);
+                },
+                abort_epoch,
+                &stops,
+            )
+            .await
     };
     let mut prompt = std::pin::pin!(prompt_future);
     let (result, launch_cancelled) = if let Some(ref launch_signal) = launch_signal {
         tokio::select! {
             biased;
             () = launch_signal.wait() => {
-                (finish_cancelled_prompt(&session, prompt.as_mut()).await, true)
+                session.abort();
+                (prompt.as_mut().await, true)
             }
             () = abort_signal.wait() => {
-                (finish_cancelled_prompt(&session, prompt.as_mut()).await, false)
+                (prompt.as_mut().await, false)
             }
             () = suspend_signal.wait() => {
                 let reason = suspend_signal
@@ -892,7 +991,7 @@ async fn run_prompt(
         tokio::select! {
             biased;
             () = abort_signal.wait() => {
-                (finish_cancelled_prompt(&session, prompt.as_mut()).await, false)
+                (prompt.as_mut().await, false)
             }
             () = suspend_signal.wait() => {
                 let reason = suspend_signal
@@ -913,26 +1012,33 @@ async fn run_prompt(
     if launch_cancelled {
         return Err("isolated session launch was cancelled".to_string());
     }
-    let outcome = result.map_err(|error| error.to_string())?;
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(SessionError::Cancelled(_)) => None,
+        Err(error) => return Err(error.to_string()),
+    };
     let after = session
         .current()
         .store()
         .shared_document()
         .map(|document| aggregate_document_usage(&document))
         .map_err(|error| error.to_string())?;
-    let stop = match outcome.stop {
-        AgentLoopStop::Aborted => IsolatedSessionStop::Aborted,
-        AgentLoopStop::Suspended => IsolatedSessionStop::Suspended {
+    let stop = match outcome.as_ref().map(|outcome| outcome.stop) {
+        None | Some(AgentLoopStop::Aborted) => IsolatedSessionStop::Aborted,
+        Some(AgentLoopStop::Suspended) => IsolatedSessionStop::Suspended {
             reason: outcome
-                .suspend_reason
+                .as_ref()
+                .and_then(|outcome| outcome.suspend_reason.clone())
                 .or_else(|| suspend_signal.reason())
                 .unwrap_or_else(|| SuspendReason::user_paused("Session suspended")),
         },
         _ => IsolatedSessionStop::Completed,
     };
     Ok(IsolatedSessionOutcome {
-        session_id,
-        messages: outcome.new_messages,
+        session_id: session.id(),
+        messages: outcome
+            .map(|outcome| outcome.new_messages)
+            .unwrap_or_default(),
         stop,
         usage: usage_delta(&after, &before),
     })
@@ -971,19 +1077,6 @@ fn usage_delta(after: &Usage, before: &Usage) -> Usage {
     }
 }
 
-async fn finish_cancelled_prompt<F: Future>(
-    session: &Session,
-    mut prompt: std::pin::Pin<&mut F>,
-) -> F::Output {
-    poll_fn(|context| {
-        session.abort();
-        let result = prompt.as_mut().poll(context);
-        session.abort();
-        result
-    })
-    .await
-}
-
 async fn finish_suspended_prompt<F: Future>(
     session: &Session,
     reason: SuspendReason,
@@ -1020,8 +1113,11 @@ async fn finish_suspended_prompt<F: Future>(
         }
     };
     match outcome {
-        SuspendWait::LaunchAborted => (finish_cancelled_prompt(session, prompt).await, true),
-        SuspendWait::TurnAborted => (finish_cancelled_prompt(session, prompt).await, false),
+        SuspendWait::LaunchAborted => {
+            session.abort();
+            (prompt.await, true)
+        }
+        SuspendWait::TurnAborted => (prompt.await, false),
         SuspendWait::Finished(result) => (result, false),
     }
 }

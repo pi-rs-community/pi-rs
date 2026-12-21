@@ -345,6 +345,52 @@ fn normalize_result(result: ToolResult, case: &Case) -> Value {
     actual
 }
 
+fn expected_for_engine(case: &Case) -> Value {
+    match case.name.as_str() {
+        // `djs` uses V8-style BigInt JSON serialization wording rather than QuickJS's wording.
+        "text-nested-bigint-rejects" => json!({
+            "isError": false,
+            "content": [
+                {"type": "text", "text": "Script completed\nWall time <elapsed> seconds\nOutput:\n"},
+                {"type": "text", "text": "{\"name\":\"TypeError\",\"message\":\"Do not know how to serialize a BigInt\"}"}
+            ],
+            "calls": [],
+            "savedImages": []
+        }),
+        "return-bigint-fails" => json!({
+            "isError": true,
+            "content": [
+                {"type": "text", "text": "Script failed\nWall time <elapsed> seconds\nOutput:\n"},
+                {"type": "text", "text": "before\nScript error:\nTypeError: Do not know how to serialize a BigInt\n\nNo tool calls were made."}
+            ],
+            "calls": [],
+            "savedImages": []
+        }),
+        // `djs` executes all scripts in strict mode (`sloppy mode` is an intentional non-goal):
+        // writing to frozen intrinsics throws `TypeError` (same as `builtins-frozen-strict`) and
+        // assigning to an undeclared global throws `ReferenceError`.
+        "builtins-frozen" => json!({
+            "isError": true,
+            "content": [
+                {"type": "text", "text": "Script failed\nWall time <elapsed> seconds\nOutput:\n"},
+                {"type": "text", "text": "Script error:\nTypeError: 'push' is read-only\n    at <anonymous> (codemode.js:1:30)\n\nNo tool calls were made."}
+            ],
+            "calls": [],
+            "savedImages": []
+        }),
+        "wrapper-sloppy-globals" => json!({
+            "isError": true,
+            "content": [
+                {"type": "text", "text": "Script failed\nWall time <elapsed> seconds\nOutput:\n"},
+                {"type": "text", "text": "Script error:\nReferenceError: 'globalLeak' is not defined\n    at <anonymous> (codemode.js:1:15)\n\nNo tool calls were made."}
+            ],
+            "calls": [],
+            "savedImages": []
+        }),
+        _ => case.expected.clone(),
+    }
+}
+
 #[tokio::test]
 async fn current_codemode_behavior() {
     let fixture: Fixture = deserialize(include_bytes!("fixtures/current-behavior.json"));
@@ -440,9 +486,10 @@ async fn current_codemode_behavior() {
         match result {
             Ok(result) => {
                 let actual = normalize_result(result, case);
-                if actual != case.expected {
+                let expected_val = expected_for_engine(case);
+                if actual != expected_val {
                     // Keep failures bounded even for the large-output cases.
-                    let expected = serde_json::to_string(&case.expected).unwrap();
+                    let expected = serde_json::to_string(&expected_val).unwrap();
                     let actual = serde_json::to_string(&actual).unwrap();
                     failures.push(format!(
                         "{}\n expected: {}\n actual: {}",

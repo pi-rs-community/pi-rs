@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -22,6 +24,9 @@ import {
   validateReleaseConfiguration,
   workspaceVersionPackageNames,
 } from "../scripts/release.js";
+import { finalizeReleaseAssets, stageStandaloneDocumentation } from "../scripts/release/native-build.js";
+import { stagePlatformPackage } from "../scripts/release/npm-stage.js";
+import { runCapture } from "../scripts/release/process.js";
 import { VERSION } from "../src/compat/index.js";
 import { supportedNativeTargets } from "../src/shared/native-target.js";
 
@@ -40,6 +45,76 @@ test("native artifacts follow absolute and workspace-relative Cargo target direc
       }
     }
   }
+});
+
+const djsLicenseNotice = new URL("../scripts/release/DJS-LICENSES.txt", import.meta.url);
+
+test("standalone archive staging includes the DJS and libm license notice", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-standalone-stage-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+
+  stageStandaloneDocumentation(directory);
+
+  assert.deepEqual(readFileSync(join(directory, "DJS-LICENSES.txt")), readFileSync(djsLicenseNotice));
+});
+
+test("npm native platform tarball includes the DJS notice and upstream contributor credits", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-native-package-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const target = supportedNativeTargets[0];
+  const configuration = validateReleaseConfiguration();
+  writeFileSync(join(directory, `pi-napi.${target.napiSuffix}.node`), "native binding fixture");
+
+  const staged = stagePlatformPackage(target, configuration, directory, directory);
+  const packArgs = ["pack", "--ignore-scripts", "--offline", "--cache", join(directory, "cache")];
+  const pack = process.env.npm_execpath
+    ? runCapture(process.execPath, [process.env.npm_execpath, ...packArgs], { cwd: staged })
+    : runCapture("npm", packArgs, { cwd: staged });
+  assert.equal(pack.status, 0, pack.stderr);
+  const tarball = join(staged, `pi-rs-cli-${target.napiSuffix}-${configuration.version}.tgz`);
+  const notice = runCapture("tar", ["-xOf", tarball, "package/DJS-LICENSES.txt"]);
+  assert.equal(notice.status, 0, notice.stderr);
+  assert.equal(notice.stdout, readFileSync(djsLicenseNotice, "utf8"));
+
+  const text = notice.stdout.replaceAll("\r\n", "\n");
+  // Independent expectations from the pinned libm source headers, not the copy source.
+  assert.ok(text.includes([
+    "crates/djs-libm/src/math/cbrt.rs",
+    "SPDX-License-Identifier: MIT",
+    "origin: core-math/src/binary64/cbrt/cbrt.c",
+    "Copyright (c) 2021-2022 Alexei Sibidanov.",
+    "Ported to Rust in 2025 by Trevor Gross.",
+  ].join("\n")), "missing CORE-MATH cbrt notice");
+  assert.ok(text.includes("crates/djs-libm/src/math/acos.rs (origin: FreeBSD /usr/src/lib/msun/src/e_acos.c)"));
+  assert.ok(text.includes([
+    "Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.",
+    "",
+    "Developed at SunSoft, a Sun Microsystems, Inc. business.",
+    "Permission to use, copy, modify, and distribute this",
+    "software is freely granted, provided that this notice",
+    "is preserved.",
+  ].join("\n")), "missing SunSoft permission notice");
+});
+
+test("GitHub assets include one checksummed DJS notice beside the bare native bindings", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "pi-github-assets-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const version = "1.0.6";
+  for (const target of supportedNativeTargets) {
+    const extension = target.platform === "win32" ? "zip" : "tar.gz";
+    writeFileSync(join(directory, `pi-${version}-${target.rustTarget}.${extension}`), "archive fixture");
+    writeFileSync(join(directory, `pi-napi.${target.napiSuffix}.node`), "native binding fixture");
+  }
+
+  finalizeReleaseAssets(directory, version);
+
+  const notice = readFileSync(join(directory, "DJS-LICENSES.txt"));
+  assert.deepEqual(notice, readFileSync(djsLicenseNotice));
+  const checksums = readFileSync(join(directory, "SHA256SUMS"), "utf8");
+  const digest = createHash("sha256").update(notice).digest("hex");
+  assert.deepEqual(checksums.split("\n").filter((line) => line.endsWith("  DJS-LICENSES.txt")), [
+    `${digest}  DJS-LICENSES.txt`,
+  ]);
 });
 
 test("release configuration keeps Cargo and npm product versions together", () => {

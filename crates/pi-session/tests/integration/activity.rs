@@ -177,6 +177,7 @@ impl Plugin for BoundaryDelivery {
                         trigger_turn: Some(true),
                         deliver_as: Some(MessageDelivery::FollowUp),
                     },
+                    None,
                 )
                 .await?;
             access
@@ -336,6 +337,7 @@ async fn background_delivery_reports_failure_when_its_generation_closes() {
                 trigger_turn: Some(false),
                 deliver_as: None,
             },
+            None,
         )
         .await
         .unwrap();
@@ -872,6 +874,7 @@ async fn custom_notifications_stay_out_of_user_queue_coalesce_and_survive_clear_
                     trigger_turn: Some(true),
                     deliver_as: None,
                 },
+                None,
             )
             .await
             .unwrap_or_else(|err| panic!("failed to send {id}: {err}"));
@@ -985,6 +988,7 @@ async fn edit_queue_reorders_user_steering_while_preserving_custom_notifications
                 trigger_turn: Some(true),
                 deliver_as: None,
             },
+            None,
         )
         .await
         .unwrap();

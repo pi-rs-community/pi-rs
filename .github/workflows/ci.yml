@@ -230,6 +230,9 @@ jobs:
           -p pi-plugin-grep -p pi-plugin-find -p pi-plugin-ls
           -p pi-tool-support -p pi-shell -p pi-media
 
+      - name: Test embedded DJS Codemode
+        run: cargo test --locked -p pi-plugin-codemode
+
       - name: Test session import filesystem behavior
         shell: bash
         run: |

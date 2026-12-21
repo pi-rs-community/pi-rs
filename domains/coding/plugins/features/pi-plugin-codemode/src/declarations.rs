@@ -75,10 +75,10 @@ pub(crate) fn describe_script_call(declared: &ToolSpec, nested: &ToolSpec) -> St
             .map(|name| format!("`{name}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        format!(" (top-level only, omit in codemode: {names})")
+        format!(" Top-level only (do not pass in codemode): {names}.")
     };
     format!(
-        "{}\n\nCodemode: `tools.{}(args)` resolves to {output}{omitted_note}.",
+        "{}\n\nCodemode: `tools.{}(args)` resolves to {output}.{omitted_note}",
         declared.description.trim(),
         identifier(&nested.name),
     )

@@ -59,12 +59,12 @@ impl CodemodeOptions {
     }
 }
 
-const DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
-const DESCRIPTION_INTRO_WITH_BACKGROUND: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000, \"background\": true}`";
+const DESCRIPTION_INTRO: &str = "Run JavaScript or TypeScript that calls other tools. The input is raw source (not JSON, no code fence), run as an async function body in a djs sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
+const DESCRIPTION_INTRO_WITH_BACKGROUND: &str = "Run JavaScript or TypeScript that calls other tools. The input is raw source (not JSON, no code fence), run as an async function body in a djs sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000, \"background\": true}` (use `background: true` only on `codemode` or top-level tools, never on nested `tools.*` calls)";
 
 pub(crate) const PROMPT_SNIPPET: &str = "Run JavaScript that calls other tools";
 pub(crate) const PROMPT_GUIDELINE: &str = "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.";
-pub(crate) const BACKGROUND_PROMPT_GUIDELINE: &str = "For long-running codemode scripts (CI watchers, builds, large multi-step batches), set background=true (or first line `// @options: {\"background\": true}`) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.";
+pub(crate) const BACKGROUND_PROMPT_GUIDELINE: &str = "For long-running codemode scripts (CI watchers, builds, large multi-step batches), set background=true on codemode itself (or first line `// @options: {\"background\": true}`), never on nested `tools.*` calls inside a script; to mix fast calls with background commands in one turn, invoke background shell calls directly at top level alongside a synchronous tool or codemode call. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.";
 
 fn describe_globals(options: &CodemodeOptions) -> String {
     let mut description = String::from(
@@ -292,6 +292,10 @@ mod tests {
         assert!(
             descriptions["read"].ends_with("Codemode: `tools.read(args)` resolves to a string.")
         );
+        assert!(
+            descriptions[CODEMODE_TOOL_NAME]
+                .starts_with("Run JavaScript or TypeScript that calls other tools. The input is raw source (not JSON, no code fence), run as an async function body in a djs sandbox:")
+        );
         assert!(!descriptions[CODEMODE_TOOL_NAME].contains("private-name"));
         assert!(!descriptions[CODEMODE_TOOL_NAME].contains("Nested tools:"));
         assert_eq!(direct.spec.description, "Run read.");
@@ -379,16 +383,23 @@ mod tests {
         );
         assert!(
             descriptions["deploy"]
-                .ends_with("Codemode: `tools.deploy(args)` resolves to a string (top-level only, omit in codemode: `background`, `interactive`)."),
+                .ends_with("Codemode: `tools.deploy(args)` resolves to a string. Top-level only (do not pass in codemode): `background`, `interactive`."),
             "unexpected deploy description: {}",
             descriptions["deploy"]
         );
         assert!(
             descriptions[CODEMODE_TOOL_NAME]
                 .contains("\"timeout_ms\": 60000, \"background\": true")
-                && !descriptions[CODEMODE_TOOL_NAME].contains("Nested tool calls inside codemode"),
+                && descriptions[CODEMODE_TOOL_NAME].contains(
+                    "use `background: true` only on `codemode` or top-level tools, never on nested `tools.*` calls"
+                ),
             "unexpected codemode description: {}",
             descriptions[CODEMODE_TOOL_NAME]
+        );
+        assert!(
+            BACKGROUND_PROMPT_GUIDELINE.contains("never on nested `tools.*` calls")
+                && BACKGROUND_PROMPT_GUIDELINE.contains("directly at top level"),
+            "unexpected background guideline: {BACKGROUND_PROMPT_GUIDELINE}"
         );
     }
 

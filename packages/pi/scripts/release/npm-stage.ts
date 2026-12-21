@@ -18,7 +18,7 @@ import {
   type NativeTarget,
 } from "../../src/shared/native-target.js";
 import { validateReleaseConfiguration, type ReleaseConfiguration } from "./config.js";
-import { releaseFileNames } from "./native-build.js";
+import { copyDjsLicenseNotice, djsLicenseNoticeName, finalizeReleaseAssets } from "./native-build.js";
 import {
   npmDirectory,
   npmRegistry,
@@ -35,7 +35,7 @@ import {
   writeJson,
 } from "./process.js";
 
-function stagePlatformPackage(
+export function stagePlatformPackage(
   target: NativeTarget,
   configuration: ReleaseConfiguration,
   artifactsDirectory: string,
@@ -49,6 +49,7 @@ function stagePlatformPackage(
     throw new Error(`Missing NAPI release artifact for ${target.rustTarget}: ${sourceArtifact}`);
   }
   copyFileSync(sourceArtifact, join(destination, artifactName));
+  copyDjsLicenseNotice(destination);
 
   const manifest: Record<string, unknown> = {
     name: nativePackageName(configuration.packageManifest.name, target),
@@ -59,7 +60,7 @@ function stagePlatformPackage(
     os: [target.platform],
     cpu: [target.arch],
     main: `./${artifactName}`,
-    files: [artifactName, "README.md"],
+    files: [artifactName, "README.md", djsLicenseNoticeName],
     publishConfig: { access: "public", registry: npmRegistry },
   };
   if (target.libc) manifest.libc = [target.libc];
@@ -270,7 +271,7 @@ export function assembleNpm(arguments_: string[]): void {
     );
   }
   writeChecksumManifest(tarballDirectory, tarballs);
-  writeChecksumManifest(artifactsDirectory, releaseFileNames(configuration.version));
+  finalizeReleaseAssets(artifactsDirectory, configuration.version);
   smokeInstalledNpmPackage(configuration, tarballDirectory);
   process.stdout.write(`Assembled npm release packages in ${destination}\n`);
 }

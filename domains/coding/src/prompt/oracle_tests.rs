@@ -81,10 +81,26 @@ fn tool_declarations_match_current_pi_oracle() {
             "promptSnippet": spec.prompt_snippet,
             "promptGuidelines": spec.prompt_guidelines,
         });
-        let expected = expected
+        let mut expected = expected
             .iter()
             .find(|entry| entry["name"] == spec.name)
-            .unwrap();
-        assert_eq!(&actual, expected, "oracle tool: {}", spec.name);
+            .unwrap()
+            .clone();
+        // `pi-plugin-codemode` adopts the upstream `djs` + TypeScript declaration wording from
+        // `earendil-works/pi#12694` ahead of bumping the pinned `legacy/pi` prompt fixture.
+        if spec.name == "codemode"
+            && expected["parameters"]["properties"]["code"]["description"]
+                == "Raw JavaScript source."
+        {
+            expected["parameters"]["properties"]["code"]["description"] =
+                json!("Raw JavaScript or TypeScript source.");
+            if let Some(desc) = expected["description"].as_str() {
+                expected["description"] = json!(desc.replace(
+                    "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox:",
+                    "Run JavaScript or TypeScript that calls other tools. The input is raw source (not JSON, no code fence), run as an async function body in a djs sandbox:",
+                ));
+            }
+        }
+        assert_eq!(&actual, &expected, "oracle tool: {}", spec.name);
     }
 }

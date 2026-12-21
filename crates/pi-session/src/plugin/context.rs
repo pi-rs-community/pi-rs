@@ -411,6 +411,16 @@ impl PiPluginContext {
         }
     }
 
+    pub(super) fn managed_stop_signal(&self) -> Option<pi_core::AbortSignal> {
+        let (_, _, latch) = self.bound_state();
+        if let Some(latch) = latch {
+            return Some(latch.stop.signal());
+        }
+        self.managed_session()
+            .ok()
+            .map(|session| session.stop_signal())
+    }
+
     pub(super) fn managed_session(&self) -> Result<Session, PluginContextError> {
         let (_, generation, owner_latch) = self.bound_state();
         if let Some(latch) = owner_latch {

@@ -1,8 +1,9 @@
 # pi-plugin-codemode
 
-`CodemodePlugin` registers `codemode`, a tool that runs JavaScript to compose other tools.
-The Rust host embeds native QuickJS using `rquickjs`; Node is not required. Each call gets a
-fresh VM and the current generation's scoped catalog. The generic nested-tool executor owns
+`CodemodePlugin` registers `codemode`, a tool that runs JavaScript or TypeScript to compose other tools.
+The Rust host embeds the pure-Rust `djs` engine (`djs-core` + `djs-prelude`); Node and C bindings
+are not required. Each call gets a fresh VM initialized from a sealed process-wide snapshot and
+the current generation's scoped catalog. The generic nested-tool executor owns
 argument preparation, validation, hooks, scheduling and cancellation. Nested results stay inside
 the script; the model sees only the outer result and the script's explicit output.
 
@@ -12,8 +13,8 @@ server with codemode exposure (the default) can append it at startup, reload or 
 selection intact. See [MCP configuration](../pi-plugin-mcp/README.md#codemode-scripts) for inheritance
 and child tool permissions. Children follow the same activation rule within their allowed catalog.
 
-Models supporting grammar-constrained tools submit raw JavaScript; other providers use
-`{ "code": "JavaScript source" }`. The code is an async function body, so both top-level `await`
+Models supporting grammar-constrained tools submit raw JavaScript or TypeScript source; other providers use
+`{ "code": "JavaScript or TypeScript source" }`. The code runs as a strict-mode async arrow function body with UTC local time, so both top-level `await`
 and `return` work:
 
 ```js
@@ -178,12 +179,13 @@ includes worker admission and tool calls. The process-wide worker limit defaults
 order, can cancel, and wait at most 60 seconds (or the remaining script deadline). Permits stay
 held until the native VM actually exits, even if its caller was already cancelled.
 
-The VM has a 256 MiB heap and 1 MiB stack guard on an explicitly sized 8 MiB native thread.
-Tool arguments, structured replies and stored values support 512 nested object/array levels (a
-root container counts as one). Bounded stack-growing JSON encoding/decoding protects the bridge;
+The VM has a 256 MiB arena heap with frozen built-in prototypes. Synchronous engine work
+runs on a shared blocking pool; a script waiting for tool replies does not occupy a thread.
+Tool arguments, structured replies and stored values support at least 512 nested object/array levels (a
+root container counts as one). Non-recursive JSON encoding/decoding protects the bridge;
 session JSONL documents use a separate 1024-level limit for persistence envelopes. There are no
 additional source-size, call-count,
-argument, reply, or catalog quotas. The frozen prelude limits production to 16 Mi UTF-16 code units
+argument, reply, or catalog quotas. The sandbox limits production to 16 Mi UTF-16 code units
 of text and base64 data and 100,000 output items. Exceeding that limit fails the script even if its
 exception is caught. Store values allow 256 Ki JSON characters each, with 1 Mi characters total
 counting keys plus serialized values; Unicode values are not rejected by a UTF-8 byte cap.
@@ -213,29 +215,31 @@ supplies the script discovery helpers, including each tool's prompt guidelines.
 `docs_path` points to the readable [script and model API reference](codemode.md). Product
 hosts can set it to their installed documentation path.
 
-Even unawaited tool calls start before script completion is observed. Pending calls are cancelled and given
-up to one second to finish their result hooks; completed usage is retained. The parent scheduler
+On ordinary script settlement, unawaited tool calls enter the pipeline before cleanup. On an
+external stop or timeout, calls that have not entered the pipeline do not start. Pending calls are
+cancelled and given up to one second to finish their result hooks; completed usage is retained. The parent scheduler
 also owns these pipelines, so dropping or cancelling the outer tool cannot detach them. Its
 bounded cleanup aborts and joins unfinished async pipelines before returning the parent result.
 Native tool code must cooperate with cancellation; the runtime cannot forcibly stop synchronous
 code that never yields.
 
-The VM exposes no Node, direct filesystem/network access, timers, or module loader. Its native
-QuickJS engine runs on a worker thread, not in an OS process or WebAssembly sandbox. Instruction
-interrupts and checks between promise jobs stop loops, while host futures and their cancellation
-signals stop pending tools. Native operations that do not poll interrupts can delay thread cleanup;
-the worker permit remains held until cleanup completes. The heap quota covers the VM, with
-the prelude limits retained output; it is not a process-wide RSS limit.
+The VM exposes no Node, direct filesystem/network access, timers, or module loader. DJS runs
+fuel-metered slices and supports interruption inside built-in calls. The host also checks for
+cancellation and deadlines at VM boundaries; synchronous compilation or other work may take
+longer to unwind. The sandbox uses engine-native determinism for replay (seeded PRNG, virtual UTC
+clock, strong `WeakRef` semantics, and frozen intrinsics). The 256 MiB arena quota covers the VM
+heap, not process-wide RSS.
 
 Current-behavior conformance targets coding-agent codemode and `packages/codemode` at Pi revision
 `800bd82733d8ef7bbface0d9dc687b9bb857af19`. Session-store persistence, disk reopen/resume and
 selected-branch replay are covered through the native session runtime; the standalone JavaScript
 package's separate durable sandbox API is not implemented. The script prelude,
 source options, output/results and discovery contracts follow that oracle. The implementation
-deliberately uses native QuickJS, not QuickJS-WASM: engine versions, available language intrinsics,
-engine-generated diagnostics/stack formatting, native-operation interruption and host timezone
-are not an engine-equivalence guarantee. `tests/current_behavior.rs` compares executable-oracle
-fixtures, normalizing only elapsed time, owned output paths and explicitly marked engine stack frames.
+deliberately uses DJS rather than QuickJS-WASM. Scripts run in strict mode, and the available
+language intrinsics, native-operation interruption and engine diagnostics differ. Interrupted scripts
+recorded with the old QuickJS sandbox cannot replay under the new fingerprint; settled session
+history and stored values are unaffected. `tests/current_behavior.rs` compares executable-oracle
+fixtures with explicit allowances for engine differences.
 The native JSON bridge requires Unicode scalar strings and checks an explicit structural depth
 before enabling stack-growing decoding. Lone UTF-16 surrogates and over-limit arguments/store
 writes fail explicitly as terminal sandbox errors; they cannot leave an execution waiting forever.

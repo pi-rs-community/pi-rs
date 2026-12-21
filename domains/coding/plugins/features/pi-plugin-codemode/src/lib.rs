@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! JavaScript tool composition in a fresh, resource-bounded native QuickJS VM.
-//! The host owns every tool invocation; JavaScript receives only JSON values.
+//! JavaScript and TypeScript tool composition in a fresh, resource-bounded deterministic `djs` VM.
+//! The host owns every tool invocation; scripts receive only JSON/string values.
 
 mod catalog;
 mod declarations;
+mod djs_engine;
 mod models;
 mod output;
 mod presentation;
@@ -19,8 +20,8 @@ mod workers;
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -48,12 +49,13 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use catalog::Catalog;
+use djs_engine::{ReplyValue, VmStep};
 use models::{ModelCalls, ModelRequest};
 use output::{Output, preview};
 use raw_bridge::RawBridge;
 use source::Source;
 use store::transaction::CodemodeStore;
-use vm::{Outcome, Reply, VmInput, VmMessage};
+use vm::{BlockingVm, ExecutionLimit, Outcome};
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
 pub const DEFAULT_MAX_BACKGROUND_TIMEOUT_SECS: u64 = 3_600;
@@ -268,7 +270,7 @@ impl Tool for CodemodeTool {
         let mut parameters = json!({
             "type": "object",
             "properties": {
-                "code": {"type": "string", "description": "Raw JavaScript source."}
+                "code": {"type": "string", "description": "Raw JavaScript or TypeScript source."}
             },
             "required": ["code"]
         });
@@ -439,21 +441,44 @@ where
     Ok(value)
 }
 
-struct CancelOnDrop {
-    abort: AbortHandle,
-    wake_tx: mpsc::Sender<VmMessage>,
-    wake_task: tokio::task::JoinHandle<()>,
-    fg_relay_task: Option<tokio::task::JoinHandle<()>>,
-}
+struct CancelOnDrop(AbortHandle);
+
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.abort.abort();
-        let _ = self.wake_tx.send(VmMessage::Wake);
-        self.wake_task.abort();
-        if let Some(relay) = self.fg_relay_task.take() {
-            relay.abort();
-        }
+        self.0.abort();
     }
+}
+
+/// Unpolled host calls follow the current deadline and caller across detachment.
+#[derive(Clone)]
+struct HostAdmission(Arc<Mutex<ExecutionLimit>>);
+
+impl HostAdmission {
+    fn limit(&self) -> ExecutionLimit {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn stopped(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stopped()
+    }
+
+    fn set_limit(&self, limit: ExecutionLimit) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = limit;
+    }
+}
+
+enum StepControl {
+    Continue,
+    Break(Outcome),
 }
 
 struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
@@ -547,7 +572,7 @@ fn divergence_tool_result(started: Instant, message: &str, calls: &[Value]) -> T
 async fn run(
     context: ToolContext,
     id: ToolCallId,
-    mut source: Source,
+    source: Source,
     live_catalog: Arc<Catalog>,
     live_store: CodemodeStore,
     updates: ToolUpdateSink,
@@ -558,6 +583,7 @@ async fn run(
     let script_summary = script_summary_text(&source.code);
     let request_background = source.background;
     let timeout = source.timeout;
+    let mut deadline = timeout.map(|timeout| started + timeout);
     let output_chars = source.output_chars;
 
     // Validate and atomically reserve background resources up front for explicit `background: true`,
@@ -701,18 +727,22 @@ async fn run(
         }
     }
 
-    let wait = timeout
-        .unwrap_or(Duration::from_secs(60))
-        .min(Duration::from_secs(60));
-    let permit = tokio::select! {
-        biased;
-        _ = context.signal().wait() => None,
-        permit = tokio::time::timeout(wait, options.workers.reserve()) => permit.ok(),
+    let admission_cap = Duration::from_secs(60);
+    let remaining = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+    let wait = remaining.map_or(admission_cap, |remaining| remaining.min(admission_cap));
+    let permit = if wait.is_zero() {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = context.signal().wait() => None,
+            permit = tokio::time::timeout(wait, options.workers.reserve()) => permit.ok(),
+        }
     };
     let Some(permit) = permit else {
         let error = if context.signal().is_aborted() {
             "Script aborted: Execution aborted".into()
-        } else if timeout.is_some_and(|timeout| timeout <= Duration::from_secs(60)) {
+        } else if remaining.is_some_and(|remaining| remaining <= admission_cap) {
             format!(
                 "Script timed out: Execution timed out after {} ms while waiting for a free codemode worker",
                 timeout.unwrap().as_millis()
@@ -741,96 +771,22 @@ async fn run(
             ..ToolResult::text("")
         });
     };
-    let permit_slot = workers::PermitSlot::new(permit);
-    // The coding-agent deadline includes admission. Match its rounded remaining
-    // timeout when reporting a timeout after a worker was acquired.
-    source.timeout = timeout.map(|timeout| {
-        Duration::from_millis(
-            ((timeout.as_secs_f64() - started.elapsed().as_secs_f64()) * 1000.0)
-                .round()
-                .max(1.0) as u64,
-        )
+    // Keep the exact admission-inclusive deadline and the existing rounded
+    // remaining-time diagnostic once a worker has been acquired.
+    let mut timeout = deadline.map(|at| {
+        let remaining = at.saturating_duration_since(Instant::now());
+        Duration::from_millis((remaining.as_secs_f64() * 1000.0).round().max(1.0) as u64)
     });
-    let mut timeout = source.timeout;
-    let mut deadline = timeout.map(|timeout| Instant::now() + timeout);
     let (vm_abort, vm_signal) = AbortHandle::new();
-    let fg_relay_task = {
-        let fg_signal = context.signal().clone();
-        let vm_abort = vm_abort.clone();
-        tokio::spawn(async move {
-            fg_signal.wait().await;
-            vm_abort.abort();
-        })
-    };
-    let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
-    let (replies_tx, replies) = mpsc::channel();
-    let wake_task = {
-        let wake_tx = replies_tx.clone();
-        let wake_signal = vm_signal.clone();
-        tokio::spawn(async move {
-            wake_signal.wait().await;
-            let _ = wake_tx.send(VmMessage::Wake);
-        })
-    };
-    let mut cancel = CancelOnDrop {
-        abort: vm_abort.clone(),
-        wake_tx: replies_tx.clone(),
-        wake_task,
-        fg_relay_task: Some(fg_relay_task),
-    };
-    let output = Arc::new(Mutex::new(Output::default()));
-    let input = VmInput {
-        source,
-        catalog: vm_catalog.clone(),
-        store: vm_store,
+    let cancel = CancelOnDrop(vm_abort);
+    let admission = HostAdmission(Arc::new(Mutex::new(ExecutionLimit {
         signal: vm_signal.clone(),
-        parent_signal: vm_signal.clone(),
-        output: output.clone(),
-        requests: requests_tx,
-        replies,
+        caller_signal: context.signal().clone(),
         deadline,
-        memory_limit: vm::MEMORY_LIMIT,
-        models: options.models,
-        deterministic: vm_deterministic,
-        globals_override: vm_globals_override,
-    };
-    // QuickJS checks native-stack distance itself, so run it on a single explicitly-sized
-    // OS thread delivering its Outcome over a oneshot channel (avoiding a double-hop
-    // Tokio blocking thread wrapping std::thread::spawn). The OS thread releases `permit_slot`
-    // on exit, so dropping this future cannot release admission while native execution is active,
-    // while detaching can atomically swap the foreground permit for a background permit.
-    let (worker_tx, mut worker) = tokio::sync::oneshot::channel();
-    let thread_permit_slot = permit_slot.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name("pi-codemode-vm".into())
-        .stack_size(vm::WORKER_STACK_SIZE)
-        .spawn(move || {
-            struct ReleasePermitOnExit(workers::PermitSlot);
-            impl Drop for ReleasePermitOnExit {
-                fn drop(&mut self) {
-                    self.0.release();
-                }
-            }
-            let _release = ReleasePermitOnExit(thread_permit_slot);
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| vm::execute(input)))
-                    .unwrap_or_else(|_| Outcome {
-                        error: Some("Script sandbox failed: Script worker panicked".into()),
-                        writes: None,
-                    });
-            let _ = worker_tx.send(outcome);
-        })
-    {
-        permit_slot.release();
-        let (err_tx, err_rx) = tokio::sync::oneshot::channel();
-        let _ = err_tx.send(Outcome {
-            error: Some(format!(
-                "Script sandbox failed: Script worker failed: {error}"
-            )),
-            writes: None,
-        });
-        worker = err_rx;
-    }
+        timeout,
+    })));
+    let output = Arc::new(Mutex::new(Output::default()));
+    let vm_globals = vm_globals_override.unwrap_or_else(|| vm::default_globals(options.models));
 
     // Arm the cooperative detachment trigger (startup probe for `background: true`, or
     // foreground `DetachSignal` for `Ctrl+B`).
@@ -860,9 +816,19 @@ async fn run(
     } else {
         (DetachSignal::none(), AbortOnDrop(None))
     };
+    let mut djs_vm_init = BlockingVm::new(
+        permit,
+        admission.limit(),
+        source.code,
+        vm_catalog.clone(),
+        vm_store,
+        output.clone(),
+        vm_globals,
+        vm_deterministic,
+    )
+    .await;
 
     let mut pending: FuturesUnordered<PendingCallFuture> = FuturesUnordered::new();
-    let closing = Arc::new(AtomicBool::new(false));
     let mut calls = Vec::<Value>::new();
     let mut usage = None;
     let model_calls = Arc::new(ModelCalls::default());
@@ -879,447 +845,324 @@ async fn run(
     let mut matched_admitted: HashSet<u32> = HashSet::new();
     let mut inflight_requests: BTreeMap<u32, vm::Request> = BTreeMap::new();
 
-    let mut outcome = 'event_loop: loop {
-        tokio::select! {
-            biased;
-            _ = context.signal().wait() => break Outcome { error: Some("Script aborted: Execution aborted".into()), writes: None },
-            _ = wait_until(deadline) => break Outcome { error: Some(vm::timeout_error(timeout)), writes: None },
-            () = detach_trigger.wait(), if !replaying && !detach_declined && bg_eligible.is_some() => {
-                let (session_id, registry) = bg_eligible.as_ref().expect("checked bg_eligible");
-                let slot = match reserved_slot.take() {
-                    Some(slot) => slot,
-                    None => match registry.try_reserve_slot(session_id) {
-                        Ok(slot) => slot,
-                        Err(message) => {
-                            let _ = context.ui.notify(NoticeLevel::Warning, message);
-                            detach_declined = true;
-                            continue;
-                        }
-                    },
-                };
-                let bg_permit = match reserved_bg_permit.take() {
-                    Some(permit) => permit,
-                    None => match options.background_workers.try_reserve() {
-                        Some(permit) => permit,
-                        None => {
-                            let _ = context.ui.notify(
-                                NoticeLevel::Warning,
-                                format!(
-                                    "Background codemode worker pool is full ({} active background scripts). Stop an existing task with bg_task before moving another script to background.",
-                                    options.background_workers.limit()
-                                ),
-                            );
-                            drop(slot);
-                            detach_declined = true;
-                            continue;
-                        }
-                    },
-                };
-                // 1. Swap worker reservation immediately so foreground codemode pool is freed.
-                permit_slot.replace(bg_permit);
-                // 2. Acknowledge detachment so ToolScheduler skips unstarted sibling tool calls.
-                context.detach_signal().acknowledge_detached();
-                // 3. Sever foreground Esc forwarding before foreground turn finishes.
-                if let Some(relay) = cancel.fg_relay_task.take() {
-                    relay.abort();
-                }
-                // 4. Close and delete replay journal (parent ToolResultMessage is about to settle).
-                if let Some((binding, log)) = active_log.take() {
-                    drop(log);
-                    let _ = binding.store.remove(&binding.key);
-                }
-                // 5. Detach nested lifetime onto vm_signal and extract reload-rebindable executor.
-                let nested_executor = context.nested_executor();
-                let detached_guard = context.detach_nested_lifetime(vm_signal.clone());
-                // 6. Upgrade to LiveRuntimeScope (fallback to static parts only in scope-less tests).
-                let scope_ctx = context.session.upgrade_to_scope().ok();
-                let fallback_parts = scope_ctx
-                    .is_none()
-                    .then(|| (context.session.clone(), context.models.clone()));
-                // 7. Enforce default 1h background timeout cap when script specified no timeout.
-                if deadline.is_none() {
-                    let cap = options.max_background_timeout;
-                    timeout = Some(cap);
-                    deadline = Some(Instant::now() + cap);
-                }
-                // 8. Create and attach real-time log file flushed immediately.
-                let (log_file, log_path) = output::create_background_log_file()
-                    .map_err(|error| ToolError::Execution(format!("failed to create codemode log file: {error}")))?;
-                let preamble = format_calls_log_preamble(&calls);
-                let initial_text = {
-                    let mut out = output
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    out.attach_log_file(log_file, &preamble);
-                    out.plain_text_snapshot()
-                };
-                let initial_tail = bound_tail(
-                    &initial_text,
-                    INITIAL_TAIL_MAX_LINES,
-                    INITIAL_TAIL_MAX_BYTES,
-                );
-                let preview_tail = bound_tail(
-                    &initial_text,
-                    PREVIEW_TAIL_MAX_LINES,
-                    PREVIEW_TAIL_MAX_BYTES,
-                );
-                let extra_detail = codemode_extra_detail(&calls);
-                // 9. Register in unified BackgroundTaskRegistry.
-                let registered = registry.register_task(
-                    session_id,
-                    &context.session,
-                    BackgroundTaskSpec {
-                        linked_tool_call_id: id.clone(),
-                        kind: "codemode".to_string(),
-                        subkind: "codemode".to_string(),
-                        summary: script_summary.clone(),
-                        started_at_ms: started_wall_ms,
-                        output_path: log_path.clone(),
-                        initial_tail: initial_tail.clone(),
-                        preview_tail,
-                        extra_detail: Some(extra_detail),
-                    },
-                    slot,
-                );
-                let bg_cancel_signal = registered.cancel_signal.clone();
-                let bg_cancel_relay = {
-                    let cancel_sig = bg_cancel_signal.clone();
-                    let vm_abort = vm_abort.clone();
-                    tokio::spawn(async move {
-                        cancel_sig.wait().await;
-                        vm_abort.abort();
-                    })
-                };
-                let task_id = registered.task_id.clone();
-                let initial_calls = calls.clone();
-                let fg_usage = usage.take();
-                let bg_handle = registered.handle.clone();
-                // 10. Drop foreground ToolContext before returning; move only scope-bound state
-                // into the background loop so G1's registries can be reclaimed after `/reload`.
-                drop(context);
-                let bg_worker = tokio::spawn(run_background_loop(BackgroundLoopState {
-                    task_handle: bg_handle.clone(),
-                    outer_id: id,
-                    scope_ctx,
-                    fallback_parts,
-                    nested_executor,
-                    detached_guard,
-                    bg_cancel_signal,
-                    bg_cancel_relay,
-                    cancel,
-                    vm_signal,
-                    requests,
-                    replies_tx,
-                    pending,
-                    worker,
-                    deadline,
-                    timeout,
-                    output,
-                    calls,
-                    vm_catalog,
-                    docs_path: options.docs_path,
-                    closing,
-                    model_calls,
-                    generated_images,
-                    model_call_count,
-                    vm_deterministic,
-                    started,
-                }));
-                bg_handle.attach_worker(bg_worker);
-                return Ok(format_detached_codemode_result(
-                    &task_id,
-                    &log_path,
-                    &initial_tail,
-                    &initial_calls,
-                    fg_usage,
-                ));
+    let mut outcome = match &mut djs_vm_init {
+        Err(early_outcome) => {
+            if replaying && !admission.stopped() {
+                replay_exited_early()
+            } else {
+                std::mem::take(early_outcome)
             }
-            Some(request) = requests.recv() => {
-                issued_count = issued_count.saturating_add(1);
-                let call_kind = if request.discovery || request.model_operation.is_some() {
-                    "global"
-                } else {
-                    "call"
-                };
-                let args_sha256 = replay::sha256_hex(
-                    request.arguments_json.as_deref().unwrap_or("undefined").as_bytes(),
-                );
+        }
+        Ok(djs_vm) => {
+            let mut vm_needs_step = true;
+            'event_loop: loop {
+                if let Some(stopped) = admission.limit().stop_outcome() {
+                    break 'event_loop stopped;
+                }
 
-                if replaying {
-                    let loaded = replay_state.as_mut().expect("replaying implies replay_state");
-                    let Some(admitted) = loaded.admitted.get(&request.id).cloned() else {
-                        break 'event_loop Outcome {
-                            error: Some(format!(
-                                "ReplayDivergence: unexpected nested request id {} (\"{}\") during replay",
-                                request.id, request.name
-                            )),
-                            writes: None,
-                        };
+                let detach_ready = !replaying
+                    && !detach_declined
+                    && bg_eligible.is_some()
+                    && detach_trigger.is_detached();
+
+                let mut vm_yielded = false;
+                if vm_needs_step && !detach_ready {
+                    vm_needs_step = false;
+                    let (requests, finished) = match djs_vm.step_slice(admission.limit()).await {
+                        Err(outcome) => break 'event_loop outcome,
+                        Ok(VmStep::Yield(requests)) => {
+                            vm_yielded = true;
+                            (requests, None)
+                        }
+                        Ok(VmStep::Waiting(requests)) => (requests, None),
+                        Ok(VmStep::Finished {
+                            outcome,
+                            trailing_requests,
+                        }) => (trailing_requests, Some(outcome)),
                     };
-                    if admitted.call_kind != call_kind
-                        || admitted.name != request.name
-                        || admitted.args_sha256 != args_sha256
-                    {
-                        break 'event_loop Outcome {
-                            error: Some(format!(
-                                "ReplayDivergence: nested request {} (\"{}\") diverged from recorded replay journal",
-                                request.id, request.name
-                            )),
-                            writes: None,
+                    for request in requests {
+                        if let Some(stopped) = admission.limit().stop_outcome() {
+                            break 'event_loop stopped;
+                        }
+                        if let StepControl::Break(early_outcome) = process_foreground_request(
+                            request,
+                            finished.is_none().then_some(&mut *djs_vm),
+                            &mut vm_needs_step,
+                            &mut issued_count,
+                            &mut replaying,
+                            &mut replay_state,
+                            &mut matched_admitted,
+                            &mut inflight_requests,
+                            &live_catalog,
+                            &vm_catalog,
+                            &id,
+                            &context,
+                            &options.docs_path,
+                            &admission,
+                            &model_calls,
+                            &generated_images,
+                            &mut model_call_count,
+                            &mut calls,
+                            &mut usage,
+                            &updates,
+                            &mut pending,
+                            &mut active_log,
+                            &mut next_delivery_seq,
+                        )
+                        .await?
+                        {
+                            break 'event_loop early_outcome;
+                        }
+                    }
+                    if let Some(outcome) = finished {
+                        break 'event_loop if replaying {
+                            replay_exited_early()
+                        } else {
+                            outcome
                         };
                     }
-                    matched_admitted.insert(request.id);
-                    if !loaded.settled_ids.contains(&request.id) {
-                        inflight_requests.insert(request.id, request);
+                    if vm_needs_step && !vm_yielded {
+                        continue 'event_loop;
                     }
+                }
 
-                    // Deliver all settled records whose high-water mark has been reached.
-                    while let Some(front) = loaded.settled.front() {
-                        if issued_count < front.issued_before_delivery {
-                            break;
-                        }
-                        if !matched_admitted.contains(&front.request_id) {
-                            break 'event_loop Outcome {
-                                error: Some(format!(
-                                    "ReplayDivergence: settled requestId {} ready before VM emitted it",
-                                    front.request_id
-                                )),
-                                writes: None,
-                            };
-                        }
-                        let settled = loaded.settled.pop_front().unwrap();
-                        if settled.call_record.as_ref().is_some_and(|rec| {
-                            rec["name"]
-                                .as_str()
-                                .is_some_and(|n| n.starts_with("models."))
-                        }) {
-                            model_call_count += 1;
-                        }
-                        if let Some(call_rec) = settled.call_record {
-                            calls.push(call_rec);
-                            publish(&updates, &calls);
-                        }
-                        // Add recorded usage once to final ToolResult without calling context.record_usage.
-                        add_usage(&mut usage, settled.usage.as_ref());
-                        if settled.generated_images_delta > 0 {
-                            generated_images
-                                .fetch_add(settled.generated_images_delta, Ordering::Relaxed);
-                        }
-                        let projected = settled.reply.into_projected();
-                        let reply_res = capture_reply_result(settled.request_id, projected);
-                        let _ = replies_tx.send(VmMessage::Reply(Reply {
-                            id: settled.request_id,
-                            result: reply_res,
-                            settled_at_ms: Some(settled.now_ms),
-                        }));
+                if !vm_yielded && !vm_needs_step && pending.is_empty() && !detach_ready {
+                    if replaying {
+                        break 'event_loop replay_exited_early();
                     }
+                    vm_needs_step = true;
+                    continue 'event_loop;
+                }
 
-                    // Once all settled records are drained, resolve any already-emitted mid-flight Admitted calls.
-                    if loaded.settled.is_empty() {
-                        let ready_ids: Vec<u32> = inflight_requests.keys().copied().collect();
-                        for req_id in ready_ids {
-                            let inflight_req = inflight_requests.remove(&req_id).unwrap();
-                            let admitted = &loaded.admitted[&req_id];
-                            let live_safe = if inflight_req.discovery {
-                                true
-                            } else if let Some(op) = inflight_req.model_operation {
-                                !op.is_inference()
-                            } else {
-                                live_catalog.tool_replay(&inflight_req.name)
-                                    == Some(ToolReplay::Safe)
-                            };
-                            if admitted.replay == ToolReplay::Safe && live_safe {
-                                dispatch_live_request(
-                                    inflight_req,
-                                    &id,
-                                    &context,
-                                    &vm_catalog,
-                                    &options.docs_path,
-                                    &vm_signal,
-                                    &closing,
-                                    &model_calls,
-                                    &generated_images,
-                                    &mut model_call_count,
-                                    &mut calls,
-                                    &updates,
-                                    &replies_tx,
-                                    &mut pending,
-                                    &mut active_log,
-                                    &mut next_delivery_seq,
-                                    issued_count,
-                                )?;
-                            } else {
-                                let err_msg = format!(
-                                    "Nested tool \"{}\" was interrupted by process termination and may have partially run",
-                                    admitted.name
-                                );
-                                let (display_name, display_args) = match inflight_req.model_operation {
-                                    Some(op) => (
-                                        format!("models.{}", op.name()),
-                                        models::reference_summary(&inflight_req.arguments),
-                                    ),
-                                    None => (
-                                        inflight_req.name.clone(),
-                                        inflight_req.arguments_json.clone().unwrap_or_default(),
-                                    ),
-                                };
-                                let call_rec = json!({
-                                    "id": ToolCallId::new(format!("{id}/?")),
-                                    "name": display_name,
-                                    "args": preview(&display_args, 200),
-                                    "status": "error",
-                                    "error": preview(&err_msg, 500),
-                                });
-                                calls.push(call_rec.clone());
-                                publish(&updates, &calls);
-                                let settled_now = now_ms();
-                                if let Some((_, log)) = &mut active_log {
-                                    log.append(&replay::ReplayRecord::Settled(
-                                        replay::SettledRecord {
-                                            delivery_seq: next_delivery_seq,
-                                            request_id: req_id,
-                                            issued_before_delivery: issued_count,
-                                            now_ms: settled_now,
-                                            reply: replay::SettledReply {
-                                                ok: false,
-                                                payload: Some(err_msg.clone()),
-                                            },
-                                            call_record: Some(call_rec),
-                                            usage: None,
-                                            generated_images_delta: 0,
-                                        },
-                                    ))?;
-                                    next_delivery_seq = next_delivery_seq.saturating_add(1);
+                tokio::select! {
+                    biased;
+                    _ = context.signal().wait() => break 'event_loop Outcome { error: Some("Script aborted: Execution aborted".into()), writes: None },
+                    _ = wait_until(deadline) => break 'event_loop Outcome { error: Some(vm::timeout_error(timeout)), writes: None },
+                    () = detach_trigger.wait(), if !replaying && !detach_declined && bg_eligible.is_some() => {
+                        let (session_id, registry) = bg_eligible.as_ref().expect("checked bg_eligible");
+                        let slot = match reserved_slot.take() {
+                            Some(slot) => slot,
+                            None => match registry.try_reserve_slot(session_id) {
+                                Ok(slot) => slot,
+                                Err(message) => {
+                                    let _ = context.ui.notify(NoticeLevel::Warning, message);
+                                    detach_declined = true;
+                                    if vm_yielded {
+                                        vm_needs_step = true;
+                                    }
+                                    continue;
                                 }
-                                let _ = replies_tx.send(VmMessage::Reply(Reply {
-                                    id: req_id,
-                                    result: Err(err_msg),
-                                    settled_at_ms: Some(settled_now),
-                                }));
-                            }
+                            },
+                        };
+                        let bg_permit = match reserved_bg_permit.take() {
+                            Some(permit) => permit,
+                            None => match options.background_workers.try_reserve() {
+                                Some(permit) => permit,
+                                None => {
+                                    let _ = context.ui.notify(
+                                        NoticeLevel::Warning,
+                                        format!(
+                                            "Background codemode worker pool is full ({} active background scripts). Stop an existing task with bg_task before moving another script to background.",
+                                            options.background_workers.limit()
+                                        ),
+                                    );
+                                    drop(slot);
+                                    detach_declined = true;
+                                    if vm_yielded {
+                                        vm_needs_step = true;
+                                    }
+                                    continue;
+                                }
+                            },
+                        };
+                        if let Some(stopped) = admission.limit().stop_outcome() {
+                            break 'event_loop stopped;
                         }
+                        // Swap only while the caller owns the idle VM between jobs.
+                        djs_vm.replace_permit(bg_permit);
+                        context.detach_signal().acknowledge_detached();
+                        // The parent ToolResultMessage is about to settle; close its journal.
+                        if let Some((binding, log)) = active_log.take() {
+                            drop(log);
+                            let _ = binding.store.remove(&binding.key);
+                        }
+                        // Detach nested lifetime onto vm_signal and extract reload-rebindable executor.
+                        let nested_executor = context.nested_executor();
+                        let detached_guard = context.detach_nested_lifetime(vm_signal.clone());
+                        // Upgrade to LiveRuntimeScope (fallback to static parts only in scope-less tests).
+                        let scope_ctx = context.session.upgrade_to_scope().ok();
+                        let fallback_parts = scope_ctx
+                            .is_none()
+                            .then(|| (context.session.clone(), context.models.clone()));
+                        // Enforce the default background timeout cap when the script specified no timeout.
+                        if deadline.is_none() {
+                            let cap = options.max_background_timeout;
+                            timeout = Some(cap);
+                            deadline = Some(Instant::now() + cap);
+                        }
+                        // Create and attach the real-time log file.
+                        let (log_file, log_path) = output::create_background_log_file()
+                            .map_err(|error| ToolError::Execution(format!("failed to create codemode log file: {error}")))?;
+                        let preamble = format_calls_log_preamble(&calls);
+                        let initial_text = {
+                            let mut out = output
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            out.attach_log_file(log_file, &preamble);
+                            out.plain_text_snapshot()
+                        };
+                        let initial_tail = bound_tail(
+                            &initial_text,
+                            INITIAL_TAIL_MAX_LINES,
+                            INITIAL_TAIL_MAX_BYTES,
+                        );
+                        let preview_tail = bound_tail(
+                            &initial_text,
+                            PREVIEW_TAIL_MAX_LINES,
+                            PREVIEW_TAIL_MAX_BYTES,
+                        );
+                        let extra_detail = codemode_extra_detail(&calls);
+                        // Register in the unified BackgroundTaskRegistry.
+                        let registered = registry.register_task(
+                            session_id,
+                            &context.session,
+                            BackgroundTaskSpec {
+                                linked_tool_call_id: id.clone(),
+                                kind: "codemode".to_string(),
+                                subkind: "codemode".to_string(),
+                                summary: script_summary.clone(),
+                                started_at_ms: started_wall_ms,
+                                output_path: log_path.clone(),
+                                initial_tail: initial_tail.clone(),
+                                preview_tail,
+                                extra_detail: Some(extra_detail),
+                            },
+                            slot,
+                        );
+                        let bg_cancel_signal = registered.cancel_signal.clone();
+                        admission.set_limit(ExecutionLimit {
+                            signal: vm_signal.clone(),
+                            caller_signal: bg_cancel_signal.clone(),
+                            deadline,
+                            timeout,
+                        });
+                        // Started nested pipelines must see a background stop even while
+                        // the event loop is joining a blocking VM job.
+                        let bg_cancel_relay = AbortOnDrop(Some(tokio::spawn({
+                            let stop = bg_cancel_signal.clone();
+                            let abort = cancel.0.clone();
+                            async move {
+                                stop.wait().await;
+                                abort.abort();
+                            }
+                        })));
+                        let task_id = registered.task_id.clone();
+                        let initial_calls = calls.clone();
+                        let fg_usage = usage.take();
+                        let bg_handle = registered.handle.clone();
+                        // Do not retain the foreground ToolContext beyond the pending calls that use it.
+                        drop(context);
+                        let Ok(djs_vm) = djs_vm_init else { unreachable!("initialized VM") };
+                        let bg_worker = tokio::spawn(run_background_loop(BackgroundLoopState {
+                            task_handle: bg_handle.clone(),
+                            outer_id: id,
+                            scope_ctx,
+                            fallback_parts,
+                            nested_executor,
+                            detached_guard,
+                            bg_cancel_signal,
+                            _bg_cancel_relay: bg_cancel_relay,
+                            cancel,
+                            djs_vm,
+                            vm_needs_step: vm_needs_step || vm_yielded,
+                            pending,
+                            deadline,
+                            timeout,
+                            output,
+                            calls,
+                            vm_catalog,
+                            docs_path: options.docs_path,
+                            admission,
+                            model_calls,
+                            generated_images,
+                            model_call_count,
+                            vm_deterministic,
+                            started,
+                        }));
+                        bg_handle.attach_worker(bg_worker);
+                        return Ok(format_detached_codemode_result(
+                            &task_id,
+                            &log_path,
+                            &initial_tail,
+                            &initial_calls,
+                            fg_usage,
+                        ));
                     }
-
-                    if loaded.settled.is_empty()
-                        && matched_admitted.len() == loaded.admitted.len()
-                        && inflight_requests.is_empty()
-                    {
-                        replaying = false;
+                    Some((index, request_id, elapsed, model, images_before, result)) = pending.next(), if !pending.is_empty() => {
+                        let images_after = generated_images.load(Ordering::Relaxed);
+                        let images_delta = images_after.saturating_sub(images_before);
+                        let step_usage = result
+                            .as_ref()
+                            .ok()
+                            .and_then(|nested| nested.result.usage.as_deref().cloned());
+                        record_completion(&mut calls, &mut usage, index, elapsed, &result, false, model);
+                        let fallback_name = index
+                            .and_then(|i| calls[i]["name"].as_str())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let need_replay_json = active_log.is_some();
+                        let (projected_for_log, reply_val) = match djs_vm.job(admission.limit(), move |_| {
+                            Ok(project_tool_completion(result, &fallback_name, model, need_replay_json))
+                        }).await {
+                            Ok(projected) => projected,
+                            Err(outcome) => break 'event_loop outcome,
+                        };
+                        if let Some(index) = index && let Err(error) = &reply_val {
+                            calls[index]["status"] = json!("error");
+                            calls[index]["error"] = json!(preview(error, 500));
+                        }
+                        publish(&updates, &calls);
+                        let settled_now = now_ms();
+                        if let Some((_, log)) = &mut active_log {
+                            log.append(&replay::ReplayRecord::Settled(replay::SettledRecord {
+                                delivery_seq: next_delivery_seq,
+                                request_id,
+                                issued_before_delivery: issued_count,
+                                now_ms: settled_now,
+                                reply: replay::SettledReply::from_projected(&projected_for_log),
+                                call_record: index.map(|i| calls[i].clone()),
+                                usage: step_usage,
+                                generated_images_delta: images_delta,
+                            }))?;
+                            next_delivery_seq = next_delivery_seq.saturating_add(1);
+                        }
+                        if let Err(err_outcome) = djs_vm.deliver_reply(
+                            admission.limit(),
+                            request_id,
+                            reply_val,
+                            vm_deterministic.map(|_| settled_now),
+                        ).await {
+                            break 'event_loop if replaying && !admission.stopped() {
+                                replay_exited_early()
+                            } else {
+                                err_outcome
+                            };
+                        }
+                        vm_needs_step = true;
                     }
-                    continue;
+                    () = tokio::task::yield_now(), if vm_yielded => {}
                 }
-
-                // Live Mode: persist Admitted BEFORE executing the nested call.
-                let replay_policy = if request.discovery {
-                    ToolReplay::Safe
-                } else if let Some(op) = request.model_operation {
-                    if op.is_inference() {
-                        ToolReplay::Never
-                    } else {
-                        ToolReplay::Safe
-                    }
-                } else {
-                    live_catalog
-                        .tool_replay(&request.name)
-                        .unwrap_or(ToolReplay::Never)
-                };
-                if let Some((_, log)) = &mut active_log {
-                    log.append(&replay::ReplayRecord::Admitted(replay::AdmittedRecord {
-                        request_id: request.id,
-                        call_kind: call_kind.to_owned(),
-                        name: request.name.clone(),
-                        args_sha256,
-                        replay: replay_policy,
-                    }))?;
+                if vm_yielded {
+                    vm_needs_step = true;
                 }
-                dispatch_live_request(
-                    request,
-                    &id,
-                    &context,
-                    &vm_catalog,
-                    &options.docs_path,
-                    &vm_signal,
-                    &closing,
-                    &model_calls,
-                    &generated_images,
-                    &mut model_call_count,
-                    &mut calls,
-                    &updates,
-                    &replies_tx,
-                    &mut pending,
-                    &mut active_log,
-                    &mut next_delivery_seq,
-                    issued_count,
-                )?;
-            }
-            Some((index, request_id, elapsed, model, images_before, result)) = pending.next(), if !pending.is_empty() => {
-                let images_after = generated_images.load(Ordering::Relaxed);
-                let images_delta = images_after.saturating_sub(images_before);
-                let step_usage = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|nested| nested.result.usage.as_deref().cloned());
-                record_completion(&mut calls, &mut usage, index, elapsed, &result, false, model);
-                let projected = project(result).map_err(|error| {
-                    if error.is_empty() {
-                        format!("Tool \"{}\" failed", index.and_then(|index| calls[index]["name"].as_str()).unwrap_or_default())
-                    } else { error }
-                }).map(|value| {
-                    if model {
-                        let envelope: Value = serde_json::from_str(&value).unwrap_or_default();
-                        (envelope["found"] == true).then(|| envelope["value"].to_string())
-                    } else { Some(value) }
-                });
-                if let Some(index) = index && let Err(error) = &projected {
-                    calls[index]["status"] = json!("error");
-                    calls[index]["error"] = json!(preview(error,500));
-                }
-                publish(&updates, &calls);
-                let settled_now = now_ms();
-                if let Some((_, log)) = &mut active_log {
-                    log.append(&replay::ReplayRecord::Settled(replay::SettledRecord {
-                        delivery_seq: next_delivery_seq,
-                        request_id,
-                        issued_before_delivery: issued_count,
-                        now_ms: settled_now,
-                        reply: replay::SettledReply::from_projected(&projected),
-                        call_record: index.map(|i| calls[i].clone()),
-                        usage: step_usage,
-                        generated_images_delta: images_delta,
-                    }))?;
-                    next_delivery_seq = next_delivery_seq.saturating_add(1);
-                }
-                let result = capture_reply_result(request_id, projected);
-                let _ = replies_tx.send(VmMessage::Reply(Reply {
-                    id: request_id,
-                    result,
-                    settled_at_ms: vm_deterministic.map(|_| settled_now),
-                }));
-            }
-            finished = &mut worker => {
-                let vm_outcome = finished.unwrap_or_else(|error| Outcome {
-                    error: Some(format!("Script sandbox failed: Script worker failed: {error}")),
-                    writes: None,
-                });
-                if replaying {
-                    break Outcome {
-                        error: Some(
-                            "ReplayDivergence: script exited before consuming recorded replay journal"
-                                .into(),
-                        ),
-                        writes: None,
-                    };
-                }
-                break vm_outcome;
             }
         }
     };
-    // The select drains queued requests and polls their pipelines before VM
-    // completion, so even an unawaited call starts and observes cancellation.
-    // Drain already-ready completions before cancellation so their hooks and
-    // usage are not lost merely because worker completion won the select.
-    closing.store(true, Ordering::Relaxed);
-    while let Some(Some((index, _, elapsed, model, _, result))) = pending.next().now_or_never() {
+    // Only ordinary settlement flushes unawaited calls. After an external stop,
+    // drain only started pipelines; each pending future also checks at first poll.
+    while !admission.stopped()
+        && let Some(Some((index, _, elapsed, model, _, result))) = pending.next().now_or_never()
+    {
         record_completion(
             &mut calls, &mut usage, index, elapsed, &result, false, model,
         );
@@ -1408,41 +1251,324 @@ type PendingCallOutcome = (
 type PendingCallFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = PendingCallOutcome> + Send>>;
 
+fn replay_exited_early() -> Outcome {
+    Outcome {
+        error: Some(
+            "ReplayDivergence: script exited before consuming recorded replay journal".into(),
+        ),
+        writes: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn dispatch_live_request(
+async fn process_foreground_request(
+    request: vm::Request,
+    mut djs_vm: Option<&mut BlockingVm>,
+    vm_needs_step: &mut bool,
+    issued_count: &mut u32,
+    replaying: &mut bool,
+    replay_state: &mut Option<Box<replay::LoadedReplayJournal>>,
+    matched_admitted: &mut HashSet<u32>,
+    inflight_requests: &mut BTreeMap<u32, vm::Request>,
+    live_catalog: &Arc<Catalog>,
+    vm_catalog: &Arc<Catalog>,
+    outer_id: &ToolCallId,
+    context: &ToolContext,
+    docs_path: &std::path::Path,
+    admission: &HostAdmission,
+    model_calls: &Arc<ModelCalls>,
+    generated_images: &Arc<AtomicUsize>,
+    model_call_count: &mut usize,
+    calls: &mut Vec<Value>,
+    usage: &mut Option<Usage>,
+    updates: &ToolUpdateSink,
+    pending: &mut FuturesUnordered<PendingCallFuture>,
+    active_log: &mut Option<(ReplayBinding, Box<dyn CodemodeReplayLog>)>,
+    next_delivery_seq: &mut u32,
+) -> Result<StepControl, ToolError> {
+    *issued_count = issued_count.saturating_add(1);
+    let call_kind = if request.discovery || request.model_operation.is_some() {
+        "global"
+    } else {
+        "call"
+    };
+    let args_sha256 = replay::sha256_hex(
+        request
+            .arguments_json
+            .as_deref()
+            .unwrap_or("undefined")
+            .as_bytes(),
+    );
+
+    if *replaying {
+        let loaded = replay_state
+            .as_mut()
+            .expect("replaying implies replay_state");
+        let Some(admitted) = loaded.admitted.get(&request.id).cloned() else {
+            return Ok(StepControl::Break(Outcome {
+                error: Some(format!(
+                    "ReplayDivergence: unexpected nested request id {} (\"{}\") during replay",
+                    request.id, request.name
+                )),
+                writes: None,
+            }));
+        };
+        if admitted.call_kind != call_kind
+            || admitted.name != request.name
+            || admitted.args_sha256 != args_sha256
+        {
+            return Ok(StepControl::Break(Outcome {
+                error: Some(format!(
+                    "ReplayDivergence: nested request {} (\"{}\") diverged from recorded replay journal",
+                    request.id, request.name
+                )),
+                writes: None,
+            }));
+        }
+        matched_admitted.insert(request.id);
+        if !loaded.settled_ids.contains(&request.id) {
+            inflight_requests.insert(request.id, request);
+        }
+
+        // Deliver all settled records whose high-water mark has been reached.
+        while let Some(front) = loaded.settled.front() {
+            if *issued_count < front.issued_before_delivery {
+                break;
+            }
+            if !matched_admitted.contains(&front.request_id) {
+                return Ok(StepControl::Break(Outcome {
+                    error: Some(format!(
+                        "ReplayDivergence: settled requestId {} ready before VM emitted it",
+                        front.request_id
+                    )),
+                    writes: None,
+                }));
+            }
+            let settled = loaded.settled.pop_front().unwrap();
+            if settled.call_record.as_ref().is_some_and(|rec| {
+                rec["name"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("models."))
+            }) {
+                *model_call_count += 1;
+            }
+            if let Some(call_rec) = settled.call_record {
+                calls.push(call_rec);
+                publish(updates, calls);
+            }
+            // Add recorded usage once to final ToolResult without calling context.record_usage.
+            add_usage(usage, settled.usage.as_ref());
+            if settled.generated_images_delta > 0 {
+                generated_images.fetch_add(settled.generated_images_delta, Ordering::Relaxed);
+            }
+            if let Some(vm) = djs_vm.as_deref_mut() {
+                let result = vm
+                    .job(admission.limit(), move |vm| {
+                        let projected = settled.reply.into_projected();
+                        let reply = projected_to_reply_value(settled.request_id, projected);
+                        vm.deliver_reply(settled.request_id, reply, Some(settled.now_ms))
+                    })
+                    .await;
+                if let Err(outcome) = result {
+                    return Ok(StepControl::Break(outcome));
+                }
+                *vm_needs_step = true;
+            }
+        }
+
+        // Once all settled records are drained, resolve any already-emitted mid-flight Admitted calls.
+        if loaded.settled.is_empty() {
+            let ready_ids: Vec<u32> = inflight_requests.keys().copied().collect();
+            for req_id in ready_ids {
+                let inflight_req = inflight_requests.remove(&req_id).unwrap();
+                let admitted = &loaded.admitted[&req_id];
+                let live_safe = if inflight_req.discovery {
+                    true
+                } else if let Some(op) = inflight_req.model_operation {
+                    !op.is_inference()
+                } else {
+                    live_catalog.tool_replay(&inflight_req.name) == Some(ToolReplay::Safe)
+                };
+                if admitted.replay == ToolReplay::Safe && live_safe {
+                    if let StepControl::Break(err_outcome) = dispatch_live_request(
+                        inflight_req,
+                        outer_id,
+                        context,
+                        vm_catalog,
+                        docs_path,
+                        admission,
+                        model_calls,
+                        generated_images,
+                        model_call_count,
+                        calls,
+                        updates,
+                        djs_vm.as_deref_mut(),
+                        vm_needs_step,
+                        pending,
+                        active_log,
+                        next_delivery_seq,
+                        *issued_count,
+                    )
+                    .await?
+                    {
+                        return Ok(StepControl::Break(err_outcome));
+                    }
+                } else {
+                    let err_msg = format!(
+                        "Nested tool \"{}\" was interrupted by process termination and may have partially run",
+                        admitted.name
+                    );
+                    let (display_name, display_args) = match inflight_req.model_operation {
+                        Some(op) => (
+                            format!("models.{}", op.name()),
+                            models::reference_summary(&inflight_req.arguments),
+                        ),
+                        None => (
+                            inflight_req.name.clone(),
+                            inflight_req.arguments_json.clone().unwrap_or_default(),
+                        ),
+                    };
+                    let call_rec = json!({
+                        "id": ToolCallId::new(format!("{outer_id}/?")),
+                        "name": display_name,
+                        "args": preview(&display_args, 200),
+                        "status": "error",
+                        "error": preview(&err_msg, 500),
+                    });
+                    calls.push(call_rec.clone());
+                    publish(updates, calls);
+                    let settled_now = now_ms();
+                    if let Some((_, log)) = active_log {
+                        log.append(&replay::ReplayRecord::Settled(replay::SettledRecord {
+                            delivery_seq: *next_delivery_seq,
+                            request_id: req_id,
+                            issued_before_delivery: *issued_count,
+                            now_ms: settled_now,
+                            reply: replay::SettledReply {
+                                ok: false,
+                                payload: Some(err_msg.clone()),
+                            },
+                            call_record: Some(call_rec),
+                            usage: None,
+                            generated_images_delta: 0,
+                        }))?;
+                        *next_delivery_seq = next_delivery_seq.saturating_add(1);
+                    }
+                    if let Some(vm) = djs_vm.as_deref_mut() {
+                        if let Err(outcome) = vm
+                            .deliver_reply(
+                                admission.limit(),
+                                req_id,
+                                Err(err_msg),
+                                Some(settled_now),
+                            )
+                            .await
+                        {
+                            return Ok(StepControl::Break(outcome));
+                        }
+                        *vm_needs_step = true;
+                    }
+                }
+            }
+        }
+
+        if loaded.settled.is_empty()
+            && matched_admitted.len() == loaded.admitted.len()
+            && inflight_requests.is_empty()
+        {
+            *replaying = false;
+        }
+        return Ok(StepControl::Continue);
+    }
+
+    // Live Mode: persist Admitted BEFORE executing the nested call.
+    let replay_policy = if request.discovery {
+        ToolReplay::Safe
+    } else if let Some(op) = request.model_operation {
+        if op.is_inference() {
+            ToolReplay::Never
+        } else {
+            ToolReplay::Safe
+        }
+    } else {
+        live_catalog
+            .tool_replay(&request.name)
+            .unwrap_or(ToolReplay::Never)
+    };
+    if let Some((_, log)) = active_log {
+        log.append(&replay::ReplayRecord::Admitted(replay::AdmittedRecord {
+            request_id: request.id,
+            call_kind: call_kind.to_owned(),
+            name: request.name.clone(),
+            args_sha256,
+            replay: replay_policy,
+        }))?;
+    }
+    dispatch_live_request(
+        request,
+        outer_id,
+        context,
+        vm_catalog,
+        docs_path,
+        admission,
+        model_calls,
+        generated_images,
+        model_call_count,
+        calls,
+        updates,
+        djs_vm,
+        vm_needs_step,
+        pending,
+        active_log,
+        next_delivery_seq,
+        *issued_count,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_live_request(
     request: vm::Request,
     outer_id: &ToolCallId,
     context: &ToolContext,
-    catalog: &Catalog,
+    catalog: &Arc<Catalog>,
     docs_path: &std::path::Path,
-    signal: &pi_core::AbortSignal,
-    closing: &Arc<AtomicBool>,
+    admission: &HostAdmission,
     model_calls: &Arc<ModelCalls>,
     generated_images: &Arc<AtomicUsize>,
     model_call_count: &mut usize,
     calls: &mut Vec<Value>,
     updates: &ToolUpdateSink,
-    replies_tx: &mpsc::Sender<VmMessage>,
+    djs_vm: Option<&mut BlockingVm>,
+    vm_needs_step: &mut bool,
     pending: &mut FuturesUnordered<PendingCallFuture>,
     active_log: &mut Option<(ReplayBinding, Box<dyn CodemodeReplayLog>)>,
     next_delivery_seq: &mut u32,
     issued_count: u32,
-) -> Result<(), ToolError> {
+) -> Result<StepControl, ToolError> {
     if request.discovery {
-        let projected = catalog
-            .query(
-                &request.name,
-                request.arguments_json.as_deref().unwrap_or("[]"),
-            )
-            .and_then(|json| {
-                serde_json::from_str::<Value>(&json).map_err(|error| error.to_string())
+        let Some(djs_vm) = djs_vm else {
+            // Discovery has no side effects; a terminal VM has no reply recipient.
+            return Ok(StepControl::Continue);
+        };
+        let catalog = Arc::clone(catalog);
+        let request_id = request.id;
+        let (projected, reply_val) = match djs_vm
+            .job(admission.limit(), move |_| {
+                let projected = project_discovery(&catalog, &request);
+                let reply = projected_to_reply_value(request.id, projected.clone());
+                Ok((projected, reply))
             })
-            .map(|envelope| (envelope["found"] == true).then(|| envelope["value"].to_string()));
+            .await
+        {
+            Ok(projection) => projection,
+            Err(outcome) => return Ok(StepControl::Break(outcome)),
+        };
         let settled_now = now_ms();
         if let Some((_, log)) = active_log {
             log.append(&replay::ReplayRecord::Settled(replay::SettledRecord {
                 delivery_seq: *next_delivery_seq,
-                request_id: request.id,
+                request_id,
                 issued_before_delivery: issued_count,
                 now_ms: settled_now,
                 reply: replay::SettledReply::from_projected(&projected),
@@ -1452,13 +1578,19 @@ fn dispatch_live_request(
             }))?;
             *next_delivery_seq = next_delivery_seq.saturating_add(1);
         }
-        let result = capture_reply_result(request.id, projected);
-        let _ = replies_tx.send(VmMessage::Reply(Reply {
-            id: request.id,
-            result,
-            settled_at_ms: active_log.as_ref().map(|_| settled_now),
-        }));
-        return Ok(());
+        if let Err(err_outcome) = djs_vm
+            .deliver_reply(
+                admission.limit(),
+                request_id,
+                reply_val,
+                active_log.as_ref().map(|_| settled_now),
+            )
+            .await
+        {
+            return Ok(StepControl::Break(err_outcome));
+        }
+        *vm_needs_step = true;
+        return Ok(StepControl::Continue);
     }
 
     let model_request = request
@@ -1506,15 +1638,15 @@ fn dispatch_live_request(
     };
 
     let context = context.clone();
-    let signal = signal.clone();
-    let closing = Arc::clone(closing);
+    let signal = admission.limit().signal;
+    let admission = admission.clone();
     let model_calls = Arc::clone(model_calls);
     let generated_images = Arc::clone(generated_images);
     let started = Instant::now();
     pending.push(Box::pin(async move {
         let model = request.model_operation.is_some();
         let images_before = generated_images.load(Ordering::Relaxed);
-        if closing.load(Ordering::Relaxed) {
+        if admission.stopped() {
             return (
                 index,
                 request.id,
@@ -1538,11 +1670,18 @@ fn dispatch_live_request(
                     .await
             }
             Some(Err(error)) => Err(error),
-            None => {
-                context
-                    .execute_tool(&request.name, request.raw_arguments, signal)
-                    .await
-            }
+            // Use the same scoped executor as ToolContext::execute_tool, but the
+            // start gate above follows the current caller rather than a retired one.
+            None => match context.nested_executor() {
+                Some(executor) => {
+                    executor
+                        .execute(&request.name, request.raw_arguments, signal)
+                        .await
+                }
+                None => Err(ToolError::Execution(
+                    "nested tool execution is unavailable in this context".into(),
+                )),
+            },
         };
         (
             index,
@@ -1553,7 +1692,7 @@ fn dispatch_live_request(
             result,
         )
     }));
-    Ok(())
+    Ok(StepControl::Continue)
 }
 
 fn record_completion(
@@ -1650,6 +1789,16 @@ fn text_of(result: &ToolResult) -> String {
         .join("\n")
 }
 
+fn project_discovery(catalog: &Catalog, request: &vm::Request) -> Result<Option<String>, String> {
+    catalog
+        .query(
+            &request.name,
+            request.arguments_json.as_deref().unwrap_or("[]"),
+        )
+        .and_then(|json| serde_json::from_str::<Value>(&json).map_err(|error| error.to_string()))
+        .map(|envelope| (envelope["found"] == true).then(|| envelope["value"].to_string()))
+}
+
 fn capture_reply_result(
     id: u32,
     result: Result<Option<String>, String>,
@@ -1662,22 +1811,79 @@ fn capture_reply_result(
     })
 }
 
-fn project(nested: Result<NestedToolResult, ToolError>) -> Result<String, String> {
-    let nested = nested.map_err(|error| match error {
-        ToolError::InvalidArguments(message) | ToolError::Execution(message) => message,
-        other => other.to_string(),
-    })?;
-    if let Some(structured) = nested.structured_content {
-        return Ok(structured.get().to_owned());
-    }
-    let value = {
-        let text = text_of(&nested.result);
-        if nested.result.is_error {
-            return Err(text);
+fn projected_to_reply_value(
+    id: u32,
+    result: Result<Option<String>, String>,
+) -> Result<ReplyValue, String> {
+    capture_reply_result(id, result).map(|opt| match opt {
+        Some(raw) => ReplyValue::Json(raw),
+        None => ReplyValue::Undefined,
+    })
+}
+
+fn project_tool_completion(
+    nested: Result<NestedToolResult, ToolError>,
+    fallback_tool_name: &str,
+    model: bool,
+    need_replay_json: bool,
+) -> (Result<Option<String>, String>, Result<ReplyValue, String>) {
+    let nested = match nested {
+        Ok(nested) => nested,
+        Err(error) => {
+            let mut message = match error {
+                ToolError::InvalidArguments(msg) | ToolError::Execution(msg) => msg,
+                other => other.to_string(),
+            };
+            if message.is_empty() {
+                message = format!("Tool \"{fallback_tool_name}\" failed");
+            }
+            return (Err(message.clone()), Err(message));
         }
-        Value::String(text)
     };
-    serde_json::to_string(&value).map_err(|error| error.to_string())
+    if let Some(structured) = nested.structured_content {
+        if model {
+            let envelope: Value = serde_json::from_str(structured.get()).unwrap_or_default();
+            if envelope["found"] == true {
+                let json_str = envelope["value"].to_string();
+                let reply_val = RawBridge::current()
+                    .capture_value(&json_str)
+                    .map(ReplyValue::Json)
+                    .map_err(|e| e.to_string());
+                let log_res = match &reply_val {
+                    Ok(_) => Ok(need_replay_json.then_some(json_str)),
+                    Err(e) => Err(e.clone()),
+                };
+                return (log_res, reply_val);
+            }
+            return (Ok(None), Ok(ReplyValue::Undefined));
+        }
+        let log_json = need_replay_json.then(|| structured.get().to_owned());
+        return (Ok(log_json), Ok(ReplyValue::Json(structured)));
+    }
+    let text = text_of(&nested.result);
+    if nested.result.is_error {
+        let message = if text.is_empty() {
+            format!("Tool \"{fallback_tool_name}\" failed")
+        } else {
+            text
+        };
+        return (Err(message.clone()), Err(message));
+    }
+    if model {
+        return (Ok(None), Ok(ReplyValue::Undefined));
+    }
+    let log_res = if need_replay_json {
+        match serde_json::to_string(&Value::String(text.clone())) {
+            Ok(encoded) => Ok(Some(encoded)),
+            Err(err) => {
+                let msg = err.to_string();
+                return (Err(msg.clone()), Err(msg));
+            }
+        }
+    } else {
+        Ok(None)
+    };
+    (log_res, Ok(ReplyValue::Text(text)))
 }
 
 fn raw(value: &impl Serialize) -> Arc<RawValue> {
@@ -1721,20 +1927,18 @@ struct BackgroundLoopState {
     nested_executor: Option<Arc<dyn NestedToolExecutor>>,
     detached_guard: Option<DetachedNestedGuard>,
     bg_cancel_signal: AbortSignal,
-    bg_cancel_relay: tokio::task::JoinHandle<()>,
+    _bg_cancel_relay: AbortOnDrop,
     cancel: CancelOnDrop,
-    vm_signal: AbortSignal,
-    requests: tokio::sync::mpsc::UnboundedReceiver<vm::Request>,
-    replies_tx: mpsc::Sender<VmMessage>,
+    djs_vm: BlockingVm,
+    vm_needs_step: bool,
     pending: FuturesUnordered<PendingCallFuture>,
-    worker: tokio::sync::oneshot::Receiver<Outcome>,
     deadline: Option<Instant>,
     timeout: Option<Duration>,
     output: Arc<Mutex<Output>>,
     calls: Vec<Value>,
     vm_catalog: Arc<Catalog>,
     docs_path: std::path::PathBuf,
-    closing: Arc<AtomicBool>,
+    admission: HostAdmission,
     model_calls: Arc<ModelCalls>,
     generated_images: Arc<AtomicUsize>,
     model_call_count: usize,
@@ -1764,28 +1968,79 @@ async fn run_background_loop(mut state: BackgroundLoopState) {
     let mut progress_tick = tokio::time::interval(Duration::from_millis(400));
     progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut outcome = loop {
+    let mut outcome = 'bg_loop: loop {
+        if state.bg_cancel_signal.is_aborted() {
+            break 'bg_loop Outcome {
+                error: Some("Script aborted: Execution aborted".into()),
+                writes: None,
+            };
+        }
+        if vm::expired(state.deadline) {
+            timed_out = true;
+            break 'bg_loop Outcome {
+                error: Some(vm::timeout_error(state.timeout)),
+                writes: None,
+            };
+        }
+
+        let mut vm_yielded = false;
+        if state.vm_needs_step {
+            state.vm_needs_step = false;
+            let (requests, finished) = match state.djs_vm.step_slice(state.admission.limit()).await
+            {
+                Err(outcome) => {
+                    timed_out = vm::expired(state.deadline);
+                    break 'bg_loop outcome;
+                }
+                Ok(VmStep::Yield(requests)) => {
+                    vm_yielded = true;
+                    (requests, None)
+                }
+                Ok(VmStep::Waiting(requests)) => (requests, None),
+                Ok(VmStep::Finished {
+                    outcome,
+                    trailing_requests,
+                }) => (trailing_requests, Some(outcome)),
+            };
+            for request in requests {
+                if let Some(stopped) = state.admission.limit().stop_outcome() {
+                    timed_out = vm::expired(state.deadline);
+                    break 'bg_loop stopped;
+                }
+                if let Err(outcome) =
+                    dispatch_background_request(request, &mut state, finished.is_some()).await
+                {
+                    timed_out = vm::expired(state.deadline);
+                    break 'bg_loop outcome;
+                }
+            }
+            if let Some(outcome) = finished {
+                break 'bg_loop outcome;
+            }
+            if state.vm_needs_step && !vm_yielded {
+                continue 'bg_loop;
+            }
+        }
+
+        if !vm_yielded && !state.vm_needs_step && state.pending.is_empty() {
+            state.vm_needs_step = true;
+            continue 'bg_loop;
+        }
+
         tokio::select! {
             biased;
             () = state.bg_cancel_signal.wait() => {
-                break Outcome {
+                break 'bg_loop Outcome {
                     error: Some("Script aborted: Execution aborted".into()),
                     writes: None,
                 };
             }
             () = wait_until(state.deadline) => {
                 timed_out = true;
-                break Outcome {
+                break 'bg_loop Outcome {
                     error: Some(vm::timeout_error(state.timeout)),
                     writes: None,
                 };
-            }
-            Some(request) = state.requests.recv() => {
-                dispatch_background_request(
-                    request,
-                    &mut state,
-                )
-                .await;
             }
             Some((index, request_id, elapsed, model, _images_before, result)) = state.pending.next(), if !state.pending.is_empty() => {
                 record_completion(
@@ -1797,27 +2052,21 @@ async fn run_background_loop(mut state: BackgroundLoopState) {
                     false,
                     model,
                 );
-                let projected = project(result).map_err(|error| {
-                    if error.is_empty() {
-                        format!(
-                            "Tool \"{}\" failed",
-                            index
-                                .and_then(|idx| state.calls[idx]["name"].as_str())
-                                .unwrap_or_default()
-                        )
-                    } else {
-                        error
+                let fallback_name = index
+                    .and_then(|idx| state.calls[idx]["name"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let reply_val = match state.djs_vm.job(state.admission.limit(), move |_| {
+                    Ok(project_tool_completion(result, &fallback_name, model, false).1)
+                }).await {
+                    Ok(reply) => reply,
+                    Err(outcome) => {
+                        timed_out = vm::expired(state.deadline);
+                        break 'bg_loop outcome;
                     }
-                }).map(|value| {
-                    if model {
-                        let envelope: Value = serde_json::from_str(&value).unwrap_or_default();
-                        (envelope["found"] == true).then(|| envelope["value"].to_string())
-                    } else {
-                        Some(value)
-                    }
-                });
+                };
                 if let Some(idx) = index {
-                    if let Err(error) = &projected {
+                    if let Err(error) = &reply_val {
                         state.calls[idx]["status"] = json!("error");
                         state.calls[idx]["error"] = json!(preview(error, 500));
                     }
@@ -1845,18 +2094,16 @@ async fn run_background_loop(mut state: BackgroundLoopState) {
                         .await;
                 }
                 let settled_now = now_ms();
-                let reply_res = capture_reply_result(request_id, projected);
-                let _ = state.replies_tx.send(VmMessage::Reply(Reply {
-                    id: request_id,
-                    result: reply_res,
-                    settled_at_ms: state.vm_deterministic.map(|_| settled_now),
-                }));
-            }
-            finished = &mut state.worker => {
-                break finished.unwrap_or_else(|error| Outcome {
-                    error: Some(format!("Script sandbox failed: Script worker failed: {error}")),
-                    writes: None,
-                });
+                if let Err(err_outcome) = state.djs_vm.deliver_reply(
+                    state.admission.limit(),
+                    request_id,
+                    reply_val,
+                    state.vm_deterministic.map(|_| settled_now),
+                ).await {
+                    timed_out = vm::expired(state.deadline);
+                    break 'bg_loop err_outcome;
+                }
+                state.vm_needs_step = true;
             }
             _ = progress_tick.tick() => {
                 let preview_tail = {
@@ -1875,12 +2122,16 @@ async fn run_background_loop(mut state: BackgroundLoopState) {
                     .update_progress(Some(preview_tail), None)
                     .await;
             }
+            () = tokio::task::yield_now(), if vm_yielded => {}
+        }
+        if vm_yielded {
+            state.vm_needs_step = true;
         }
     };
 
-    state.closing.store(true, Ordering::Relaxed);
-    while let Some(Some((index, _, elapsed, model, _, result))) =
-        state.pending.next().now_or_never()
+    while !state.admission.stopped()
+        && let Some(Some((index, _, elapsed, model, _, result))) =
+            state.pending.next().now_or_never()
     {
         record_completion(
             &mut state.calls,
@@ -1892,7 +2143,6 @@ async fn run_background_loop(mut state: BackgroundLoopState) {
             model,
         );
     }
-    state.bg_cancel_relay.abort();
     drop(state.cancel);
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
         while let Some((index, _, elapsed, model, _, result)) = state.pending.next().await {
@@ -2011,26 +2261,27 @@ async fn run_background_loop(mut state: BackgroundLoopState) {
         .await;
 }
 
-async fn dispatch_background_request(request: vm::Request, state: &mut BackgroundLoopState) {
+async fn dispatch_background_request(
+    request: vm::Request,
+    state: &mut BackgroundLoopState,
+    vm_finished: bool,
+) -> Result<(), Outcome> {
     if request.discovery {
-        let projected = state
-            .vm_catalog
-            .query(
-                &request.name,
-                request.arguments_json.as_deref().unwrap_or("[]"),
-            )
-            .and_then(|json| {
-                serde_json::from_str::<Value>(&json).map_err(|error| error.to_string())
-            })
-            .map(|envelope| (envelope["found"] == true).then(|| envelope["value"].to_string()));
-        let settled_now = now_ms();
-        let reply_res = capture_reply_result(request.id, projected);
-        let _ = state.replies_tx.send(VmMessage::Reply(Reply {
-            id: request.id,
-            result: reply_res,
-            settled_at_ms: state.vm_deterministic.map(|_| settled_now),
-        }));
-        return;
+        if !vm_finished {
+            let catalog = Arc::clone(&state.vm_catalog);
+            let deterministic = state.vm_deterministic.is_some();
+            state
+                .djs_vm
+                .job(state.admission.limit(), move |vm| {
+                    let projected = project_discovery(&catalog, &request);
+                    let settled_now = deterministic.then(now_ms);
+                    let reply_val = projected_to_reply_value(request.id, projected);
+                    vm.deliver_reply(request.id, reply_val, settled_now)
+                })
+                .await?;
+            state.vm_needs_step = true;
+        }
+        return Ok(());
     }
 
     let model_op = request.model_operation;
@@ -2096,15 +2347,15 @@ async fn dispatch_background_request(request: vm::Request, state: &mut Backgroun
     let scope_ctx = state.scope_ctx.clone();
     let fallback_parts = state.fallback_parts.clone();
     let docs_path = state.docs_path.clone();
-    let signal = state.vm_signal.clone();
-    let closing = Arc::clone(&state.closing);
+    let signal = state.admission.limit().signal;
+    let admission = state.admission.clone();
     let model_calls = Arc::clone(&state.model_calls);
     let generated_images = Arc::clone(&state.generated_images);
     let started = Instant::now();
     state.pending.push(Box::pin(async move {
         let model = model_op.is_some();
         let images_before = generated_images.load(Ordering::Relaxed);
-        if closing.load(Ordering::Relaxed) {
+        if admission.stopped() {
             return (
                 index,
                 request.id,
@@ -2118,6 +2369,7 @@ async fn dispatch_background_request(request: vm::Request, state: &mut Backgroun
             Some(operation) => {
                 match resolve_live_context_parts(scope_ctx.as_ref(), fallback_parts.as_ref()).await
                 {
+                    Ok(_) if admission.stopped() => Err(ToolError::Aborted),
                     Ok((live_session, live_models)) => {
                         match ModelRequest::prepare_with_models(
                             &live_models,
@@ -2164,6 +2416,7 @@ async fn dispatch_background_request(request: vm::Request, state: &mut Backgroun
             result,
         )
     }));
+    Ok(())
 }
 
 fn script_summary_text(code: &str) -> String {
@@ -2271,6 +2524,11 @@ fn format_detached_codemode_result(
     })));
     result
 }
+
+#[cfg(test)]
+use std::sync::mpsc;
+#[cfg(test)]
+use vm::{Reply, VmInput};
 
 #[cfg(test)]
 mod tests;
