@@ -1405,6 +1405,7 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
                             input: pi_core::CustomMessageContent::Text("hello child".into()),
                             options: IsolatedSessionOptions::default(),
                         },
+                        Vec::new(),
                     )
                     .await
             });
@@ -1576,6 +1577,7 @@ async fn owner_latch_drop_without_publish_unblocks_waiter() {
                         input: pi_core::CustomMessageContent::Text("never runs".into()),
                         options: IsolatedSessionOptions::default(),
                     },
+                    Vec::new(),
                 )
                 .await
         }
@@ -1763,6 +1765,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
                         input: pi_core::CustomMessageContent::Text("after publish".into()),
                         options: IsolatedSessionOptions::default(),
                     },
+                    Vec::new(),
                 )
                 .await
         }
@@ -2464,6 +2467,7 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
                 trigger_turn: Some(true),
                 deliver_as: None,
             },
+            None,
         )
         .await
         .unwrap();
@@ -2668,6 +2672,7 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
                             input: CustomMessageContent::Text("child of session2".into()),
                             options: IsolatedSessionOptions::default(),
                         },
+                        Vec::new(),
                     )
                     .await
             });
@@ -2833,6 +2838,7 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
                 input: CustomMessageContent::Text("must fail unbound".into()),
                 options: IsolatedSessionOptions::default(),
             },
+            Vec::new(),
         )
         .await;
     assert!(

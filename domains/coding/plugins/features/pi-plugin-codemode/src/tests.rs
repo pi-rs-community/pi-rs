@@ -296,15 +296,12 @@ async fn script_exit_and_timeout_drain_cancelled_pipelines_and_their_usage() {
         let executor = Arc::new(CancellationFinalizer {
             finalized: AtomicUsize::new(0),
         });
-        let result = codemode_tool()
-            .execute(
-                fake_context(signal, executor.clone()),
-                ToolCallId::new("script"),
-                super::raw(&json!({"code":code})),
-                ToolUpdateSink::channel().0,
-            )
-            .await
-            .unwrap();
+        let result = with_context_and_workers(
+            code,
+            Arc::new(workers::Workers::new(|| 1)),
+            fake_context(signal, executor.clone()),
+        )
+        .await;
         assert_eq!(result.is_error, expected_error, "{}", text_of(&result));
         assert_eq!(executor.finalized.load(Ordering::SeqCst), 1);
         assert_eq!(result.usage.unwrap().output, expected_usage);
@@ -369,6 +366,58 @@ async fn bridges_parallel_json_calls_structured_results_errors_and_usage() {
         .unwrap();
     assert!(!result.is_error);
     assert!(text_of(&result).contains("tool rejected"));
+}
+
+#[tokio::test]
+async fn settled_tool_rejections_serialize_error_details_without_changing_user_errors() {
+    let (_abort, signal) = AbortHandle::new();
+    let executor = Arc::new(FakeExecutor {
+        barrier: None,
+        started: AtomicUsize::new(0),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    });
+    let result = codemode_tool()
+        .execute(
+            fake_context(signal, executor),
+            ToolCallId::new("settled-tool-errors"),
+            super::raw(&json!({"code": r#"
+                const settled = await Promise.allSettled([
+                    tools.read({ value: "ok" }),
+                    tools.fail({}),
+                    tools.fail({ bad: 1n }),
+                ]);
+                for (const item of settled) text(item);
+                text(new Error("user error"));
+                text({
+                    isError: settled[1].reason instanceof Error,
+                    keys: Object.keys(settled[1].reason),
+                });
+                return settled;
+            "#})),
+            ToolUpdateSink::channel().0,
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", text_of(&result));
+    let output = text_of(&result);
+    assert!(
+        output.contains(
+            r#"{"status":"rejected","reason":{"name":"Error","message":"tool rejected"}}"#
+        ),
+        "expected tool rejection error details in output, got: {output}"
+    );
+    assert!(
+        output.contains(r#"{"status":"rejected","reason":{"name":"TypeError","message":"#),
+        "expected serialization rejection error details in output, got: {output}"
+    );
+    assert!(
+        output.contains("==> text 4/6 <==\n{}\n"),
+        "user-constructed Error must still serialize as {{}}, got: {output}"
+    );
+    assert!(
+        output.contains(r#"{"isError":true,"keys":[]}"#),
+        "tool rejection Error must keep instanceof Error and non-enumerable toJSON, got: {output}"
+    );
 }
 
 #[tokio::test]
@@ -484,6 +533,266 @@ async fn successful_return_cancels_unawaited_calls_without_artificial_call_quota
     assert!(!result.is_error, "{}", text_of(&result));
     assert_eq!(executor.started.load(Ordering::SeqCst), 130);
     assert!(text_of(&result).ends_with('0'));
+}
+
+#[tokio::test]
+async fn trailing_discovery_does_not_replace_return_or_exit() {
+    for terminal in ["return 'done';", "text('done'); exit();"] {
+        let (_abort, signal) = AbortHandle::new();
+        let executor = Arc::new(CancellationFinalizer {
+            finalized: AtomicUsize::new(0),
+        });
+        let result = with_context_and_workers(
+            &format!("searchTools('read'); tools.wait({{}}); {terminal}"),
+            Arc::new(workers::Workers::new(|| 1)),
+            fake_context(signal, executor.clone()),
+        )
+        .await;
+        assert!(!result.is_error, "{}", text_of(&result));
+        assert!(text_of(&result).contains("done"));
+        assert_eq!(executor.finalized.load(Ordering::SeqCst), 1);
+        assert_eq!(result.usage.unwrap().output, 3);
+    }
+}
+
+#[tokio::test]
+async fn external_stop_drains_started_call_without_starting_queued_calls() {
+    struct StopAtFirstCall {
+        abort: AbortHandle,
+        started: Mutex<Vec<String>>,
+        finalizer: CancellationFinalizer,
+    }
+
+    #[async_trait]
+    impl NestedToolExecutor for StopAtFirstCall {
+        async fn execute(
+            &self,
+            name: &str,
+            arguments: Arc<RawValue>,
+            signal: AbortSignal,
+        ) -> Result<NestedToolResult, ToolError> {
+            self.started.lock().unwrap().push(name.to_owned());
+            self.abort.abort();
+            self.finalizer.execute(name, arguments, signal).await
+        }
+    }
+
+    let (abort, signal) = AbortHandle::new();
+    let executor = Arc::new(StopAtFirstCall {
+        abort,
+        started: Mutex::default(),
+        finalizer: CancellationFinalizer {
+            finalized: AtomicUsize::new(0),
+        },
+    });
+    let result = with_context_and_workers(
+        "tools.wait({}); await tools.read({});",
+        Arc::new(workers::Workers::new(|| 1)),
+        fake_context(signal, executor.clone()),
+    )
+    .await;
+    assert!(text_of(&result).contains("Script aborted: Execution aborted"));
+    assert_eq!(&*executor.started.lock().unwrap(), &["wait"]);
+    assert_eq!(executor.finalizer.finalized.load(Ordering::SeqCst), 1);
+    assert_eq!(result.usage.unwrap().output, 3);
+}
+
+#[tokio::test]
+async fn deadline_does_not_start_queued_calls_during_cleanup() {
+    struct FinishAfterDeadline(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl NestedToolExecutor for FinishAfterDeadline {
+        async fn execute(
+            &self,
+            name: &str,
+            _arguments: Arc<RawValue>,
+            _signal: AbortSignal,
+        ) -> Result<NestedToolResult, ToolError> {
+            self.0.lock().unwrap().push(name.into());
+            if name == "read" {
+                // Cross the deadline inside a single host poll, before the async loop
+                // can advance to its next timer check or flush any queued calls.
+                std::thread::sleep(Duration::from_millis(550));
+            }
+            Ok(NestedToolResult {
+                call_id: ToolCallId::new(name),
+                result: ToolResult::text("finished"),
+                structured_content: None,
+            })
+        }
+    }
+    let (_abort, signal) = AbortHandle::new();
+    let executor = Arc::new(FinishAfterDeadline(Mutex::default()));
+    let result = with_context_and_workers(
+        "// @options: {\"timeout_ms\":500}\ntools.read({}); await tools.wait({});",
+        Arc::new(workers::Workers::new(|| 1)),
+        fake_context(signal, executor.clone()),
+    )
+    .await;
+    assert!(text_of(&result).contains("Script timed out: Execution timed out"));
+    assert_eq!(&*executor.0.lock().unwrap(), &["read"]);
+}
+
+fn single_blocking_lane_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+}
+
+async fn hold_blocking_lane() -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (release_lane, lane) = tokio::sync::oneshot::channel();
+    let (lane_started, ready) = tokio::sync::oneshot::channel();
+    let blocker = tokio::task::spawn_blocking(move || {
+        lane_started.send(()).unwrap();
+        let _ = lane.blocking_recv();
+    });
+    ready.await.unwrap();
+    (release_lane, blocker)
+}
+
+#[test]
+fn async_executor_stays_responsive_and_cancelled_vm_job_keeps_admission() {
+    single_blocking_lane_runtime().block_on(async {
+        // VM initialization should wait on the blocking pool, not run on the executor.
+        let (release_lane, blocker) = hold_blocking_lane().await;
+        let workers = Arc::new(workers::Workers::new(|| 1));
+        let (_abort, signal) = AbortHandle::new();
+        let executor = Arc::new(FakeExecutor {
+            barrier: None,
+            started: AtomicUsize::new(0),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let mut task = Box::pin(with_context_and_workers(
+            "return await tools.read({});",
+            workers.clone(),
+            fake_context(signal, executor.clone()),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut task => panic!("VM ran without a free blocking lane"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {},
+        }
+        let mut waiter = Box::pin(workers.reserve());
+        assert_eq!(executor.started.load(Ordering::SeqCst), 0);
+        assert!(waiter.as_mut().now_or_never().is_none());
+        drop(task);
+        assert!(
+            waiter.as_mut().now_or_never().is_none(),
+            "caller drop released the VM worker early"
+        );
+        release_lane.send(()).unwrap();
+        blocker.await.unwrap();
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(executor.started.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn queued_vm_initialization_reports_timeout_before_blocking_lane_releases() {
+    single_blocking_lane_runtime().block_on(async {
+        let (release_lane, blocker) = hold_blocking_lane().await;
+        let (_abort, signal) = AbortHandle::new();
+        let workers = Arc::new(workers::Workers::new(|| 1));
+        let mut task = Box::pin(with_workers(
+            "// @options: {\"timeout_ms\":100}\ntext('must not run');",
+            workers.clone(),
+            signal,
+        ));
+        assert!(task.as_mut().now_or_never().is_none());
+        assert!(
+            workers.try_reserve().is_none(),
+            "VM initialization must be queued"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("queued VM initialization must not wait for the blocking lane");
+        assert!(
+            result.is_error && text_of(&result).contains("Script timed out: Execution timed out")
+        );
+        assert!(!text_of(&result).contains("must not run"));
+        assert!(
+            workers.try_reserve().is_some(),
+            "the unclaimed job was destroyed"
+        );
+        release_lane.send(()).unwrap();
+        blocker.await.unwrap();
+    });
+}
+
+#[test]
+fn queued_vm_initialization_reports_abort_before_blocking_lane_releases() {
+    single_blocking_lane_runtime().block_on(async {
+        let (release_lane, blocker) = hold_blocking_lane().await;
+        let (abort, signal) = AbortHandle::new();
+        let workers = Arc::new(workers::Workers::new(|| 1));
+        let mut task = Box::pin(with_workers(
+            "text('must not run');",
+            workers.clone(),
+            signal,
+        ));
+        assert!(task.as_mut().now_or_never().is_none());
+        assert!(
+            workers.try_reserve().is_none(),
+            "VM initialization must be queued"
+        );
+        abort.abort();
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("queued VM initialization must not wait for the blocking lane");
+        assert!(result.is_error && text_of(&result).contains("Script aborted: Execution aborted"));
+        assert!(!text_of(&result).contains("must not run"));
+        assert!(
+            workers.try_reserve().is_some(),
+            "the unclaimed job was destroyed"
+        );
+        release_lane.send(()).unwrap();
+        blocker.await.unwrap();
+    });
+}
+
+#[test]
+fn queued_vm_reply_reports_timeout_before_blocking_lane_releases() {
+    single_blocking_lane_runtime().block_on(async {
+        let (_abort, signal) = AbortHandle::new();
+        let barrier = Arc::new(Barrier::new(2));
+        let executor = Arc::new(FakeExecutor {
+            barrier: Some(barrier.clone()),
+            started: AtomicUsize::new(0),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let workers = Arc::new(workers::Workers::new(|| 1));
+        let task = tokio::spawn(with_context_and_workers(
+            "// @options: {\"timeout_ms\":500}\ntext('before'); await tools.read({}); text('after reply');",
+            workers.clone(),
+            fake_context(signal, executor.clone()),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while executor.started.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("script must first enter the nested tool");
+        // The VM is parked on the host call. Occupy the lane before returning its reply.
+        let (release_lane, blocker) = hold_blocking_lane().await;
+        barrier.wait().await;
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await.expect("queued reply must not wait for the blocking lane").unwrap();
+        assert!(result.is_error && text_of(&result).contains("Script timed out: Execution timed out"));
+        assert!(text_of(&result).contains("before"));
+        assert!(!text_of(&result).contains("after reply"));
+        assert!(workers.try_reserve().is_some(), "the unclaimed job was destroyed");
+        release_lane.send(()).unwrap();
+        blocker.await.unwrap();
+    });
 }
 
 #[tokio::test]
@@ -663,13 +972,17 @@ fn codemode_loadout_changes_actual_registered_declarations_without_mutating_the_
 
 #[tokio::test]
 async fn canonical_prelude_keeps_sloppy_arrow_scope_and_frozen_intrinsics() {
-    let result = script("Array.prototype.push=()=>0; const a=[]; a.push(1); text(a); return [this===globalThis,typeof arguments];").await;
+    let result = script("let threw = false; try { Array.prototype.push=()=>0; } catch (e) { threw = e instanceof TypeError; } const a=[]; a.push(1); text(a); return [threw,this===globalThis,typeof arguments];").await;
     assert!(!result.is_error, "{}", text_of(&result));
     assert!(text_of(&result).contains("[1]"));
-    assert!(text_of(&result).contains("[true,\"undefined\"]"));
-    let result = script("globalLeak=3; return globalThis.globalLeak;").await;
-    assert!(!result.is_error);
-    assert!(text_of(&result).ends_with('3'));
+    assert!(text_of(&result).contains("[true,true,\"undefined\"]"));
+    let strict_leak = script("globalLeak=3; return globalThis.globalLeak;").await;
+    assert!(strict_leak.is_error, "{}", text_of(&strict_leak));
+    assert!(
+        text_of(&strict_leak).contains("ReferenceError"),
+        "{}",
+        text_of(&strict_leak)
+    );
     let shadowed =
         script("const tools = { custom: 1 }; let console = { ok: 2 }; return [tools.custom, console.ok, typeof globalThis.tools, typeof globalThis.console.log];").await;
     assert!(!shadowed.is_error, "{}", text_of(&shadowed));
@@ -1067,7 +1380,7 @@ async fn executes_source_containing_interior_nul_bytes_like_pi() {
     // output, store/load, and sloppy wrapper semantics must all behave like Pi.
     let rich = script(
         "// comment \0 ignored\n\
-         globalLeak = 7;\n\
+         globalThis.globalLeak = 7;\n\
          const pair = `你好\0世界`;\n\
          store('nul', 'a\0b');\n\
          text(pair);\n\
@@ -2308,6 +2621,7 @@ mod background_detach_tests {
             &self,
             message: CustomMessageInput,
             options: SendMessageOptions,
+            _stop: Option<pi_core::AbortSignal>,
         ) -> PluginContextResult<()> {
             self.state
                 .sent_messages
@@ -2998,4 +3312,119 @@ mod background_detach_tests {
         let _ = std::fs::remove_file(log1);
         let _ = std::fs::remove_file(log2);
     }
+}
+
+#[tokio::test]
+async fn executes_native_typescript_syntax_enums_namespaces_and_typed_tool_calls() {
+    let ts_code = r#"
+        interface ReadRequest {
+            readonly value: string;
+            limit?: number;
+        }
+        interface StructuredResponse {
+            structuredContent: { typed: boolean };
+        }
+        type Boxed<T> = { value: T; tag: "ok" };
+
+        enum StepStatus {
+            Pending = 1,
+            Done = 2,
+        }
+        const enum Label {
+            Prefix = "ts-codemode",
+        }
+
+        namespace Helpers {
+            export function wrap<T>(input: T): Boxed<T> {
+                return { value: input, tag: "ok" } satisfies Boxed<T>;
+            }
+        }
+
+        abstract class BaseCounter {
+            abstract total(): number;
+        }
+
+        class Counter extends BaseCounter {
+            constructor(
+                public readonly name: string,
+                private base: number = 10,
+            ) {
+                super();
+            }
+            override total(): number {
+                return this.base + StepStatus.Done;
+            }
+        }
+
+        const req = { value: "README.md" } satisfies ReadRequest;
+        const typedTools = tools as unknown as {
+            read(args: ReadRequest): Promise<string>;
+            structured(args: Record<string, unknown>): Promise<StructuredResponse>;
+        };
+        const [readOut, structOut]: [string, StructuredResponse] = await Promise.all([
+            typedTools.read(req),
+            typedTools.structured({ typed: true }),
+        ]);
+
+        const boxed = Helpers.wrap<string>(readOut!);
+        const counter = new Counter(Label.Prefix, 40);
+        store("ts_state", {
+            prefix: counter.name,
+            sum: counter.total(),
+            reverseEnum: StepStatus[StepStatus.Done],
+            toolEcho: boxed.value,
+            structuredOk: structOut.structuredContent.typed,
+        });
+        const loaded = load("ts_state") as {
+            prefix: string;
+            sum: number;
+            reverseEnum: string;
+            toolEcho: string;
+            structuredOk: boolean;
+        };
+        return loaded;
+    "#;
+
+    let (_abort, signal) = AbortHandle::new();
+    let executor = Arc::new(FakeExecutor {
+        barrier: None,
+        started: AtomicUsize::new(0),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    });
+    let result = codemode_tool()
+        .execute(
+            fake_context(signal, executor),
+            ToolCallId::new("ts-script"),
+            super::raw(&json!({ "code": ts_code })),
+            ToolUpdateSink::channel().0,
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", text_of(&result));
+    let out = text_of(&result);
+    assert!(out.contains(r#""prefix":"ts-codemode""#), "{out}");
+    assert!(out.contains(r#""sum":42"#), "{out}");
+    assert!(out.contains(r#""reverseEnum":"Done""#), "{out}");
+    assert!(out.contains(r#""toolEcho":"README.md""#), "{out}");
+    assert!(out.contains(r#""structuredOk":true"#), "{out}");
+}
+
+#[tokio::test]
+async fn typescript_preserves_error_line_numbers_with_options_header() {
+    let ts_error_code = "// @options: {\"timeout_ms\": 5000}\n\
+interface MultiLine {\n\
+    alpha: string;\n\
+    beta: number;\n\
+}\n\
+const item: MultiLine = { alpha: 'x', beta: 1 };\n\
+throw new Error(`boom:${item.alpha}`);";
+
+    let result = script(ts_error_code).await;
+    assert!(result.is_error, "{}", text_of(&result));
+    let out = text_of(&result);
+    assert!(out.contains("Error: boom:x"), "{out}");
+    assert!(
+        out.contains("codemode.js:7:"),
+        "expected line 7 in stack trace despite @options and erased TS interface, got:\n{out}"
+    );
 }

@@ -211,7 +211,7 @@ impl Generation {
         admitted: impl FnOnce() + Send,
     ) -> Result<Option<AgentLoopOutcome>, SessionError> {
         let operation = self.begin_submission_gate(ActivityPhase::Preparing).await;
-        self.execute_submission_locked(operation, submission, admitted)
+        self.execute_submission_locked(operation, submission, admitted, &[])
             .await
     }
 
@@ -220,9 +220,15 @@ impl Generation {
         _operation: ActivityGuard<'_>,
         submission: SessionSubmission,
         admitted: impl FnOnce() + Send,
+        stops: &[pi_core::AbortSignal],
     ) -> Result<Option<AgentLoopOutcome>, SessionError> {
         self.ensure_open()?;
         self.abandon_interrupted_locked().await?;
+        let cancelled =
+            || self.activity.is_aborted() || stops.iter().any(pi_core::AbortSignal::is_aborted);
+        if cancelled() {
+            return Err(SessionError::Cancelled("session input"));
+        }
         let (prepared, run_id) = match submission {
             SessionSubmission::Text {
                 display_text,
@@ -241,13 +247,13 @@ impl Generation {
                     PreparedTextSubmission::Handled => return Ok(None),
                     PreparedTextSubmission::Agent(prepared) => prepared,
                 };
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Err(SessionError::Cancelled("session input"));
                 }
                 // Pi runs input interception/expansion before pre-prompt checks.
                 // A handled input must not summarize or edit the previous turn.
                 self.compact_before_prompt().await?;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Ok(None);
                 }
                 let run_id = self
@@ -263,11 +269,11 @@ impl Generation {
             }
             SessionSubmission::Messages(messages) => {
                 self.compact_before_prompt().await?;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Ok(None);
                 }
                 let prepared = self.runtime.prepare_message_submission(messages).await;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Err(SessionError::Cancelled("session input"));
                 }
                 let run_id = self
@@ -278,14 +284,14 @@ impl Generation {
             }
             SessionSubmission::Queued => {
                 self.compact_before_prompt().await?;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Ok(None);
                 }
                 let Some((entry_id, message)) = self.activity.next_queued() else {
                     return Ok(None);
                 };
                 let prepared = self.runtime.prepare_message_submission(vec![message]).await;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Err(SessionError::Cancelled("queued input"));
                 }
                 let run_id = self
@@ -303,11 +309,11 @@ impl Generation {
                     return Ok(None);
                 }
                 self.compact_before_prompt().await?;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Ok(None);
                 }
                 let prepared = self.runtime.prepare_continuation_submission().await;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Err(SessionError::Cancelled("session continuation"));
                 }
                 let run_id = self
@@ -325,11 +331,11 @@ impl Generation {
                     return Ok(None);
                 }
                 self.compact_before_prompt().await?;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Ok(None);
                 }
                 let prepared = self.runtime.prepare_continuation_submission().await;
-                if self.activity.is_aborted() {
+                if cancelled() {
                     return Err(SessionError::Cancelled("session continuation"));
                 }
                 let run_id = self
@@ -504,9 +510,19 @@ impl Generation {
         message: Message,
         kind: QueueKind,
     ) -> Result<PromptOutcome, SessionError> {
+        self.enqueue_message_until_stop(message, kind, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn enqueue_message_until_stop(
+        &self,
+        message: Message,
+        kind: QueueKind,
+        stops: Vec<pi_core::AbortSignal>,
+    ) -> Result<PromptOutcome, SessionError> {
         self.ensure_open()?;
         self.activity
-            .enqueue_message(self.runtime.agent(), message, kind)
+            .enqueue_message_until_stop(self.runtime.agent(), message, kind, stops)
             .await
     }
 

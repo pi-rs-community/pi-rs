@@ -764,7 +764,7 @@ fn codemode_loadout_consumes_bottom_up_nested_bash_spec_in_on_and_only_modes() {
     assert!(
         bash_on
             .description
-            .contains("(top-level only, omit in codemode: `background`)"),
+            .contains("Top-level only (do not pass in codemode): `background`."),
         "unexpected bash description in On mode: {}",
         bash_on.description
     );

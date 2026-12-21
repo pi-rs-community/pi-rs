@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use pi_agent::AgentLoopOutcome;
-use pi_core::{CustomMessageInput, Message};
+use pi_core::{AbortSignal, CustomMessageInput, Message};
 use pi_plugin::{InputStreamingBehavior, IsolatedMessageReceipt, PluginContextError};
 use pi_runtime::PiRuntime;
 #[cfg(test)]
@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use super::handles::{
     IsolatedSessions, SessionCompaction, SessionConfig, SessionNavigation, SessionQueue,
 };
+use super::latch::wait_for_stop;
 use super::options::IntoSessionLocator;
 use super::replacement::SessionSlot;
 use super::{
@@ -317,11 +318,28 @@ impl Session {
         streaming_behavior: Option<InputStreamingBehavior>,
         receipt: impl FnOnce(PromptDisposition) + Send,
     ) -> Result<PromptOutcome, SessionError> {
+        self.prompt_at_epoch(input.into(), streaming_behavior, receipt, None)
+            .await
+    }
+
+    async fn prompt_at_epoch(
+        &self,
+        input: SessionInput,
+        streaming_behavior: Option<InputStreamingBehavior>,
+        receipt: impl FnOnce(PromptDisposition) + Send,
+        expected_epoch: Option<u64>,
+    ) -> Result<PromptOutcome, SessionError> {
+        if let Some(expected_epoch) = expected_epoch {
+            self.check_submission_epoch(expected_epoch)?;
+        }
         let generation = self.current();
-        let Some(submission) = generation.prepare_text_command(input.into()).await? else {
+        let Some(submission) = generation.prepare_text_command(input).await? else {
             receipt(PromptDisposition::Handled);
             return Ok(PromptOutcome::Handled);
         };
+        if let Some(expected_epoch) = expected_epoch {
+            self.check_submission_epoch(expected_epoch)?;
+        }
         let generation = self.current();
         if generation.is_summarizing() {
             return Err(SessionError::Runtime(
@@ -335,7 +353,7 @@ impl Session {
             receipt(outcome.disposition());
             return Ok(outcome);
         }
-        let abort_epoch = self.submission_abort_epoch_value();
+        let abort_epoch = expected_epoch.unwrap_or_else(|| self.submission_abort_epoch_value());
         let mut receipt = Some(receipt);
         let result = self
             .run_submission_at_epoch(
@@ -346,6 +364,7 @@ impl Session {
                     }
                 },
                 abort_epoch,
+                &[],
             )
             .await?;
         if let Some(receipt) = receipt {
@@ -411,10 +430,18 @@ impl Session {
         self.current().abandon_interrupted().await
     }
 
-    /// Cancels the current activity and waits for its settlement callbacks to finish.
+    /// Cancels the current activity (including active isolated children) and waits
+    /// for settlement callbacks and aborted child turns to finish.
     pub async fn abort_and_wait(&self) {
-        self.abort();
+        let stopped =
+            if let Some(manager) = self.manager.as_ref().and_then(std::sync::Weak::upgrade) {
+                manager.isolated_sessions.abort_tree(self)
+            } else {
+                self.slot.abort();
+                Vec::new()
+            };
         self.wait_for_idle().await;
+        super::isolated::IsolatedSessionRegistry::wait_stopped_turns(stopped).await;
     }
 
     /// Cancels an active auto-retry backoff wait.
@@ -438,12 +465,18 @@ impl Session {
         generation: Arc<Generation>,
         delivery: SessionDelivery,
         executor: &tokio::runtime::Handle,
+        stop: Option<AbortSignal>,
     ) -> Result<(), SessionError> {
+        let abort_epoch = self.submission_abort_epoch_value();
+        let quiet_cancel = stop.is_some();
+        let stops: Vec<_> = stop.into_iter().chain([self.stop_signal()]).collect();
+        self.check_submission_stop(abort_epoch, &stops)?;
         generation.ensure_open()?;
         match generation.plan_delivery(delivery)? {
-            DeliveryPlan::Enqueue { message, kind } => {
-                generation.enqueue_message(message, kind).await.map(|_| ())
-            }
+            DeliveryPlan::Enqueue { message, kind } => generation
+                .enqueue_message_until_stop(message, kind, stops)
+                .await
+                .map(|_| ()),
             DeliveryPlan::Append {
                 message,
                 wait: false,
@@ -451,7 +484,11 @@ impl Session {
             plan => {
                 let session = self.clone();
                 executor.spawn(async move {
-                    if let Err(error) = session.execute_delivery(generation, plan).await {
+                    if let Err(error) = session
+                        .execute_delivery(generation, plan, abort_epoch, &stops)
+                        .await
+                        && !(quiet_cancel && matches!(error, SessionError::Cancelled(_)))
+                    {
                         session
                             .current()
                             .notify_plugin(error.to_string(), crate::NoticeLevel::Error);
@@ -469,17 +506,37 @@ impl Session {
     ) -> Result<(), SessionError> {
         generation.ensure_open()?;
         let plan = generation.plan_delivery(delivery)?;
-        self.execute_delivery(generation, plan).await
+        self.execute_delivery(generation, plan, self.submission_abort_epoch_value(), &[])
+            .await
     }
 
     async fn execute_delivery(
         &self,
         generation: Arc<Generation>,
         plan: DeliveryPlan,
+        abort_epoch: u64,
+        stops: &[AbortSignal],
     ) -> Result<(), SessionError> {
+        self.check_submission_stop(abort_epoch, stops)?;
         match plan {
-            DeliveryPlan::Run(message) => self.run_messages(vec![message]).await.map(|_| ()),
-            DeliveryPlan::Submit(input) => self.prompt(input).await.map(|_| ()),
+            DeliveryPlan::Run(message) => self
+                .run_submission_at_epoch(
+                    SessionSubmission::Messages(vec![message]),
+                    || {},
+                    abort_epoch,
+                    stops,
+                )
+                .await
+                .map(|_| ()),
+            DeliveryPlan::Submit(input) => self
+                .prompt_at_epoch(
+                    input,
+                    Some(InputStreamingBehavior::Steer),
+                    |_| {},
+                    Some(abort_epoch),
+                )
+                .await
+                .map(|_| ()),
             plan => generation.execute_delivery(plan).await,
         }
     }
@@ -490,19 +547,14 @@ impl Session {
         &self,
         messages: Vec<Message>,
     ) -> Result<AgentLoopOutcome, SessionError> {
-        self.run_messages_with_receipt(messages, || {}).await
-    }
-
-    pub(crate) async fn run_messages_with_receipt(
-        &self,
-        messages: Vec<Message>,
-        admitted: impl FnOnce() + Send,
-    ) -> Result<AgentLoopOutcome, SessionError> {
-        let abort_epoch = self.submission_abort_epoch_value();
-        Ok(self
-            .run_submission_at_epoch(SessionSubmission::Messages(messages), admitted, abort_epoch)
-            .await?
-            .expect("structured input cannot be handled by text preprocessing"))
+        self.run_submission_at_epoch(
+            SessionSubmission::Messages(messages),
+            || {},
+            self.submission_abort_epoch_value(),
+            &[],
+        )
+        .await?
+        .ok_or(SessionError::Cancelled("session input"))
     }
 
     /// Explicitly run one durable next-run item, refreshing a stale idle generation first.
@@ -510,7 +562,7 @@ impl Session {
         let abort_epoch = self.submission_abort_epoch_value();
         Ok(
             match self
-                .run_submission_at_epoch(SessionSubmission::Queued, || {}, abort_epoch)
+                .run_submission_at_epoch(SessionSubmission::Queued, || {}, abort_epoch, &[])
                 .await?
             {
                 Some(outcome) => PromptOutcome::Agent(outcome),
@@ -535,7 +587,12 @@ impl Session {
         }
         Ok(
             match self
-                .run_submission_at_epoch(SessionSubmission::ContinueStopped, || {}, abort_epoch)
+                .run_submission_at_epoch(
+                    SessionSubmission::ContinueStopped,
+                    || {},
+                    abort_epoch,
+                    &[],
+                )
                 .await?
             {
                 Some(outcome) => PromptOutcome::Agent(outcome),
@@ -546,17 +603,24 @@ impl Session {
 
     /// Continues a cooperatively suspended session in place without inserting a new user message.
     pub async fn continue_suspended(&self) -> Result<PromptOutcome, SessionError> {
-        Ok(match self.continue_suspended_with_receipt(|| {}).await? {
-            Some(outcome) => PromptOutcome::Agent(outcome),
-            None => PromptOutcome::Handled,
-        })
+        Ok(
+            match self
+                .continue_suspended_with_receipt(|| {}, self.submission_abort_epoch_value(), &[])
+                .await?
+            {
+                Some(outcome) => PromptOutcome::Agent(outcome),
+                None => PromptOutcome::Handled,
+            },
+        )
     }
 
     pub(crate) async fn continue_suspended_with_receipt(
         &self,
         admitted: impl FnOnce() + Send,
+        abort_epoch: u64,
+        stops: &[AbortSignal],
     ) -> Result<Option<AgentLoopOutcome>, SessionError> {
-        let abort_epoch = self.submission_abort_epoch_value();
+        self.check_submission_stop(abort_epoch, stops)?;
         let generation = self.current();
         generation.ensure_open()?;
         if generation.is_summarizing() {
@@ -567,8 +631,13 @@ impl Session {
         if generation.accepts_live_messages() {
             return Err(SessionError::Busy);
         }
-        self.run_submission_at_epoch(SessionSubmission::ContinueSuspended, admitted, abort_epoch)
-            .await
+        self.run_submission_at_epoch(
+            SessionSubmission::ContinueSuspended,
+            admitted,
+            abort_epoch,
+            stops,
+        )
+        .await
     }
 
     /// Explicitly resumes an interrupted operation, refreshing a stale idle generation first.
@@ -605,26 +674,33 @@ impl Session {
         }
     }
 
-    async fn run_submission_at_epoch(
+    pub(super) async fn run_submission_at_epoch(
         &self,
         submission: SessionSubmission,
         admitted: impl FnOnce() + Send,
         abort_epoch: u64,
+        stops: &[AbortSignal],
     ) -> Result<Option<AgentLoopOutcome>, SessionError> {
         loop {
-            self.check_submission_epoch(abort_epoch)?;
+            self.check_submission_stop(abort_epoch, stops)?;
             let generation = self.current();
             if generation.is_idle()
                 && !generation.is_closed()
                 && generation.generation_is_stale()?
-                && self.refresh_for_submission(&generation).await?.is_some()
             {
-                continue;
+                let refreshed = tokio::select! {
+                    biased;
+                    () = wait_for_stop(stops) => return Err(SessionError::Cancelled("session input")),
+                    refreshed = self.refresh_for_submission(&generation) => refreshed?,
+                };
+                if refreshed.is_some() {
+                    continue;
+                }
             }
             let operation = generation
                 .begin_submission_gate(ActivityPhase::Preparing)
                 .await;
-            self.check_submission_epoch(abort_epoch)?;
+            self.check_submission_stop(abort_epoch, stops)?;
             if !Arc::ptr_eq(&self.current(), &generation) {
                 drop(operation);
                 continue;
@@ -636,8 +712,9 @@ impl Session {
                 drop(operation);
                 continue;
             }
+            self.check_submission_stop(abort_epoch, stops)?;
             return generation
-                .execute_submission_locked(operation, submission, admitted)
+                .execute_submission_locked(operation, submission, admitted, stops)
                 .await;
         }
     }
@@ -660,12 +737,22 @@ impl Session {
             .map_err(|error| SessionError::Runtime(error.to_string()))
     }
 
-    fn submission_abort_epoch_value(&self) -> u64 {
+    pub(super) fn submission_abort_epoch_value(&self) -> u64 {
         self.slot.submission_abort_epoch().load(Ordering::Acquire)
     }
 
     fn check_submission_epoch(&self, expected: u64) -> Result<(), SessionError> {
-        if self.submission_abort_epoch_value() != expected {
+        self.check_submission_stop(expected, &[])
+    }
+
+    fn check_submission_stop(
+        &self,
+        expected: u64,
+        stops: &[AbortSignal],
+    ) -> Result<(), SessionError> {
+        if self.submission_abort_epoch_value() != expected
+            || stops.iter().any(AbortSignal::is_aborted)
+        {
             Err(SessionError::Cancelled("session input"))
         } else {
             Ok(())
@@ -679,11 +766,17 @@ impl Session {
         &self,
         message: CustomMessageInput,
     ) -> Result<IsolatedMessageReceipt, PluginContextError> {
+        let abort_epoch = self.submission_abort_epoch_value();
+        let stop = self.stop_signal();
         let session = self.current();
         let message = Message::custom(message.into_message(crate::now_ms()));
         if session.accepts_live_messages() {
             match session
-                .enqueue_message(message.clone(), crate::QueueKind::Steer)
+                .enqueue_message_until_stop(
+                    message.clone(),
+                    crate::QueueKind::Steer,
+                    vec![stop.clone()],
+                )
                 .await
             {
                 Ok(crate::PromptOutcome::Queued { .. }) => {
@@ -698,7 +791,14 @@ impl Session {
         }
         let session_handle = self.clone();
         tokio::spawn(async move {
-            let _ = session_handle.run_messages(vec![message]).await;
+            let _ = session_handle
+                .run_submission_at_epoch(
+                    SessionSubmission::Messages(vec![message]),
+                    || {},
+                    abort_epoch,
+                    std::slice::from_ref(&stop),
+                )
+                .await;
         });
         Ok(IsolatedMessageReceipt {
             accepted_as: pi_plugin::IsolatedMessageDelivery::Mailbox,
@@ -847,7 +947,15 @@ impl Session {
     }
 
     pub fn abort(&self) {
-        self.slot.abort();
+        if let Some(manager) = self.manager.as_ref().and_then(std::sync::Weak::upgrade) {
+            let _ = manager.isolated_sessions.abort_tree(self);
+        } else {
+            self.slot.abort();
+        }
+    }
+
+    pub(crate) fn stop_signal(&self) -> AbortSignal {
+        self.slot.stop_signal()
     }
 
     /// Requests cooperative safepoint suspension of the active run without aborting in-flight tools.

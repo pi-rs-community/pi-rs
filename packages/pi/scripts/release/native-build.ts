@@ -33,6 +33,7 @@ import {
   runCapture,
   workspaceDirectory,
   writeChecksum,
+  writeChecksumManifest,
 } from "./process.js";
 
 export function cargoTargetDirectory(environment: NodeJS.ProcessEnv = process.env): string {
@@ -187,6 +188,25 @@ function smokeStandalone(binary: string, version: string, stageDirectory: string
   }
 }
 
+export const djsLicenseNoticeName = "DJS-LICENSES.txt";
+
+export function copyDjsLicenseNotice(directory: string): void {
+  copyFileSync(
+    new URL(`./${djsLicenseNoticeName}`, import.meta.url),
+    join(directory, djsLicenseNoticeName),
+  );
+}
+
+export function stageStandaloneDocumentation(stageDirectory: string): void {
+  copyDjsLicenseNotice(stageDirectory);
+  const documentationRoot = join(stageDirectory, "share", "pi-rs");
+  mkdirSync(documentationRoot, { recursive: true });
+  copyFileSync(join(packageDirectory, "README.md"), join(documentationRoot, "README.md"));
+  for (const child of ["docs", "examples"]) {
+    cpSync(join(packageDirectory, child), join(documentationRoot, child), { recursive: true });
+  }
+}
+
 function archiveStandalone(
   target: NativeTarget,
   version: string,
@@ -201,12 +221,7 @@ function archiveStandalone(
 
   try {
     copyFileSync(builtBinary, stagedBinary);
-    const documentationRoot = join(stageDirectory, "share", "pi-rs");
-    mkdirSync(documentationRoot, { recursive: true });
-    copyFileSync(join(packageDirectory, "README.md"), join(documentationRoot, "README.md"));
-    for (const child of ["docs", "examples"]) {
-      cpSync(join(packageDirectory, child), join(documentationRoot, child), { recursive: true });
-    }
+    stageStandaloneDocumentation(stageDirectory);
     if (target.platform !== "win32") chmodSync(stagedBinary, 0o755);
     stripArtifact(stagedBinary, target);
     signMacArtifact(stagedBinary, target);
@@ -268,11 +283,16 @@ export function buildDistribution(arguments_: string[]): void {
   process.stdout.write(`Created ${archive}\nCreated ${napiArtifact}\n`);
 }
 
-export function releaseFileNames(version: string): string[] {
+function releaseFileNames(version: string): string[] {
   return supportedNativeTargets.flatMap((target) => [
     target.platform === "win32"
       ? `pi-${version}-${target.rustTarget}.zip`
       : `pi-${version}-${target.rustTarget}.tar.gz`,
     `pi-napi.${target.napiSuffix}.node`,
   ]);
+}
+
+export function finalizeReleaseAssets(directory: string, version: string): void {
+  copyDjsLicenseNotice(directory);
+  writeChecksumManifest(directory, [...releaseFileNames(version), djsLicenseNoticeName]);
 }

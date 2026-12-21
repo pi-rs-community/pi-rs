@@ -220,10 +220,17 @@ pub trait SessionContextAccess: Send + Sync {
         unbound()
     }
 
+    /// Captures a signal invalidated by the next explicit Stop of the managed owner.
+    /// Hosts without managed sessions may return `None`.
+    fn stop_signal(&self) -> Option<AbortSignal> {
+        None
+    }
+
     async fn send_message(
         &self,
         _message: CustomMessageInput,
         _options: SendMessageOptions,
+        _stop: Option<AbortSignal>,
     ) -> PluginContextResult<()> {
         unbound()
     }
@@ -337,6 +344,7 @@ pub trait SessionContextAccess: Send + Sync {
         &self,
         _scope: PluginContextScope,
         _request: IsolatedSessionRequest,
+        _stops: Vec<pi_core::AbortSignal>,
     ) -> PluginContextResult<IsolatedSessionId> {
         unbound()
     }
@@ -390,6 +398,7 @@ pub trait SessionContextAccess: Send + Sync {
         _scope: PluginContextScope,
         _id: IsolatedSessionId,
         _content: CustomMessageContent,
+        _stops: Vec<AbortSignal>,
     ) -> PluginContextResult<IsolatedFollowUpReceipt> {
         unbound()
     }
@@ -398,6 +407,7 @@ pub trait SessionContextAccess: Send + Sync {
         &self,
         _scope: PluginContextScope,
         _id: IsolatedSessionId,
+        _stops: Vec<AbortSignal>,
     ) -> PluginContextResult<IsolatedFollowUpReceipt> {
         unbound()
     }

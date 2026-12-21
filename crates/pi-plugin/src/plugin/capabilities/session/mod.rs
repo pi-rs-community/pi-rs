@@ -205,14 +205,31 @@ macro_rules! impl_session_context {
                 self.handle.access()?.compact(options)
             }
 
+            /// Captures the managed session's current Stop boundary before crossing async work.
+            pub fn stop_signal(&self) -> PluginContextResult<Option<AbortSignal>> {
+                Ok(self.handle.access()?.stop_signal())
+            }
+
             /// Delivers a custom message through the session's live queue or next-run dispatcher.
             pub async fn send_message(
                 &self,
                 message: CustomMessageInput,
                 options: SendMessageOptions,
             ) -> PluginContextResult<()> {
-                let access = self.handle.access()?;
-                access.send_message(message, options).await
+                self.send_message_until_stop(message, options, None).await
+            }
+
+            /// Delivers a message bound to a previously captured Stop boundary.
+            pub async fn send_message_until_stop(
+                &self,
+                message: CustomMessageInput,
+                options: SendMessageOptions,
+                stop: Option<AbortSignal>,
+            ) -> PluginContextResult<()> {
+                self.handle
+                    .access()?
+                    .send_message(message, options, stop)
+                    .await
             }
 
             /// Appends an extension-defined entry to the canonical session
@@ -299,9 +316,19 @@ macro_rules! impl_session_context {
                 &self,
                 request: IsolatedSessionRequest,
             ) -> PluginContextResult<IsolatedSessionHandle> {
+                self.launch_isolated_session_until_stop(request, Vec::new())
+                    .await
+            }
+
+            /// Launches work bound to a previously captured Stop boundary.
+            pub async fn launch_isolated_session_until_stop(
+                &self,
+                request: IsolatedSessionRequest,
+                stops: Vec<AbortSignal>,
+            ) -> PluginContextResult<IsolatedSessionHandle> {
                 let access = self.handle.access()?;
                 let id = access
-                    .launch_isolated_session(self.handle.scope(), request)
+                    .launch_isolated_session(self.handle.scope(), request, stops)
                     .await?;
                 Ok(IsolatedSessionHandle::new(id, self.handle.clone()))
             }

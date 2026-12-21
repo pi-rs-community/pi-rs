@@ -1666,7 +1666,7 @@ Release becomes public only after the root publish is accepted or exactly recove
 verification command remains available for manual post-publication audit and release recovery.
 
 `packages/pi/src/shared/native-target.ts` is the one target vocabulary shared by release tooling and the
-Node loader. Supported artifacts currently cover macOS arm64/x64, Linux glibc arm64/x64, and
+Node loader. Supported artifacts currently cover macOS arm64, Linux glibc arm64/x64, and
 Windows MSVC arm64/x64. A target is publishable only when the matrix builds it on a matching host
 and runs both the standalone binary smoke and the Node -> NAPI -> Rust smoke. Linux musl is a
 separate future target rather than an alias for glibc.
@@ -1674,7 +1674,7 @@ separate future target rather than an alias for glibc.
 One tag produces two delivery adapters from the same Rust product:
 
 - GitHub Release archives contain the standalone `pi` binary. They support TUI, print, NDJSON, RPC,
-  native plugins, and restricted QuickJS codemode scripts. General JS/TS extensions require Node.
+  native plugins, and restricted DJS codemode scripts. General JS/TS extensions require Node.
 - The `@pi-rs/cli` npm root contains only JavaScript and declarations. Exact-version optional
   packages such as `@pi-rs/cli-darwin-arm64` and `@pi-rs/cli-linux-x64-gnu` each contain one NAPI
   artifact selected by OS, CPU, and libc. Platform packages publish first and the root package
@@ -1687,7 +1687,9 @@ npm staging is distinct from the private source package, preventing a developmen
 from bypassing matrix validation. The protected workflow uses npm Trusted Publishing directly;
 there is no long-lived npm token, and npm attaches provenance to the OIDC publication. Application
 archives and NAPI artifacts receive SHA-256 files, the assembled sets receive `SHA256SUMS`, and npm
-publish results must report the SHA-512 of each locally verified tarball. Conflict recovery and the
+publish results must report the SHA-512 of each locally verified tarball. `DJS-LICENSES.txt` is
+included in the standalone archives and each npm platform package, and checksummed beside the
+bare NAPI assets in the GitHub release. Conflict recovery and the
 standalone registry audit additionally require registry `dist.integrity` to equal that SHA-512.
 Linux glibc artifacts use native Ubuntu 24.04 x64 and arm64 runners, but their build steps run in a
 Debian 12 container so both architectures share a glibc 2.36 system-library baseline. The Release
@@ -3067,12 +3069,11 @@ Asynchronous catalog registration remains future work. The script executor is de
 `domains/coding/plugins/features/pi-plugin-codemode` provides the independent `CodemodePlugin`. The coding product
 registers it through a generation factory as an optional ordinary built-in selectable via `defaultTools`
 or `--tools`; MCP's configured auto-activation may append it at session startup as described above.
-The tool accepts `{ "code": "..." }` (additional fields are ignored), or raw JavaScript through
-its provider grammar. Scripts run in a globally evaluated parameterless async arrow (`async () => { ... }`)
-with `tools` and `console` installed as protected globals (so local `const`/`let` declarations can shadow
-them cleanly), top-level `await`/`return`, and ordinary non-strict JavaScript unless the script opts
-into strict mode. Both standalone and Node delivery adapters use the same Rust host and embedded
-QuickJS engine. General JS/TS extensions still use the separate Node host.
+The tool accepts `{ "code": "..." }` (additional fields are ignored), or raw JavaScript or
+TypeScript through its provider grammar. Scripts run in a strict-mode async arrow in UTC, with
+`tools` and `console` installed as protected globals that local declarations can shadow. Both
+standalone and Node delivery adapters use the same Rust host and embedded DJS engine. General
+JS/TS extensions still use the separate Node host.
 
 `pi-plugin::ToolContext` exposes a scoped nested catalog and `execute_tool` capability. The Agent
 scheduler supplies active direct tools and visible deferred tools from the captured immutable
@@ -3102,8 +3103,8 @@ The feature owns `tools`, `ALL_TOOLS`, `searchTools`, `describeTool`, `describeN
 `text`, `image`, `console`, `exit`, `store` and `load`. Coding enables the optional `models` facade;
 the plain plugin leaves it absent. Tool identifiers use first-registration-wins collisions, and
 namespace lookup normalizes names and registered aliases. Search reuses the generic BM25
-implementation; namespace descriptions expose negotiated instructions. The frozen JavaScript
-prelude owns observable helper semantics and protects shared intrinsics from script mutation.
+implementation; namespace descriptions expose negotiated instructions. The JavaScript shim owns
+observable helper semantics; the DJS base snapshot freezes intrinsics.
 Successful store changes append ordinary
 `codemode-store` custom entries (`set` and `delete`), reconstructed only from the selected branch.
 Failed or cancelled scripts keep partial output and do not commit their store changes. Reload
@@ -3158,16 +3159,16 @@ invocation-scoped `ToolContext::record_usage` ledger supplies completed usage wh
 replaces the parent with an abort result, without duplicating normal accounting. Generated image
 blocks require explicit `image(block)` output; otherwise the script result includes a reminder.
 
-The native QuickJS runtime uses a 256 MiB heap, a 1 MiB engine stack guard and an explicit 8 MiB
-OS worker-thread stack, with an interrupt handler for cancellation and deadlines. The existing
-blocking task joins that native thread; the worker permit stays in the thread until VM cleanup,
-so cancellation cannot detach it or admit replacement work prematurely. It exposes no Node, filesystem, network,
-timer or module loader globals. The process-wide worker limit defaults to two and reads
-`PI_CODEMODE_MAX_WORKERS` dynamically on admission/release; waiters are FIFO and cancellable.
-Admission waits at most 60 seconds, or the script's explicit deadline when shorter. Scripts have
-no default execution deadline; an explicit first-line `timeout_ms` includes admission and nested
-calls. Worker permits remain held until native cleanup finishes. Unawaited calls are started,
-then cancelled when the script settles, retaining the existing result-hook cleanup boundary.
+The pure-Rust DJS VM has a 256 MiB arena heap and is initialized from a sealed process-wide
+snapshot. Synchronous engine work runs on a shared blocking pool; the async host retains tool
+scheduling and does not occupy a worker thread while waiting for tool replies. The engine polls
+for cancellation and deadlines during metered work. The admission reservation stays with the VM
+until engine cleanup, even if the original caller drops. The sandbox exposes no Node, filesystem,
+network, timer or module loader globals. The process-wide worker limit defaults to two and reads
+`PI_CODEMODE_MAX_WORKERS` dynamically; waiters are FIFO, cancellable, and wait at most 60 seconds
+or the remaining explicit script deadline. An explicit first-line `timeout_ms` covers admission,
+VM work and nested calls. Unawaited calls enter the pipeline on ordinary settlement, but external
+abort or timeout closes admission before draining already-started calls through their result hooks.
 
 The previous Rust-only source, call-count, argument, reply and catalog quotas are removed.
 The prelude enforces the oracle's 16 Mi UTF-16 output-character and 100,000-item production limits,
@@ -3182,10 +3183,9 @@ loadout modes and TypeScript declarations share the same rendering policy as dis
 The executable oracle is fixed at legacy Pi `800bd82733d8ef7bbface0d9dc687b9bb857af19` (v1.8.0), covering
 coding-agent codemode and `packages/codemode`. Native session-store persistence, disk reopen/resume
 and selected-branch replay are tested separately; the standalone JavaScript durable sandbox API
-is not reproduced. Native QuickJS rather
-than QuickJS-WASM remains a deliberate architecture difference: engine versions, intrinsics,
-engine-generated diagnostics/stack formatting and host timezone are not promised identical.
-Interrupt-unaware native engine operations may delay cleanup, and the heap guard is not an RSS
+is not reproduced. DJS rather than QuickJS-WASM is a deliberate divergence: strict-mode script
+semantics, available intrinsics, engine diagnostics, and stack formatting are not identical.
+Synchronous operations that do not poll for interruption may delay VM cleanup. The heap guard is not an RSS
 or OS-isolation boundary. Rust JSON bridge values require Unicode scalar strings. Tool arguments,
 structured replies and store values support 512 object/array levels (root container depth one);
 shallow bridge wrappers get independent headroom. `pi-core::json` checks structural depth before
@@ -3199,14 +3199,13 @@ are accepted non-goals; invalid `@options` JSON keeps the Rust parser's diagnost
 representation/diagnostic differences are explicit, not an engine-parity claim.
 
 When running inside a persistent session (or with an injected `CodemodeReplayStore`), `CodemodeTool`
-declares `ToolReplay::Safe` and pairs deterministic QuickJS setup with a self-cleaning per-call
+declares `ToolReplay::Safe` and pairs deterministic DJS setup with a self-cleaning per-call
 scratch journal under `<session_dir>/.codemode-replay/<session_id>_<tool_call_id>.jsonl` (`0700`
 directory, `0600` file, symlink rejection, per-record `sync_data`, 7-day lazy GC, and
-`agent_settled` orphan cleanup). Before `lockdown()` freezes intrinsics, `prelude.js` deletes
-`WeakRef` and `FinalizationRegistry`, installs a Mulberry32 `Math.random` seeded from
-`(session_id, run_id, tool_call_id)`, and replaces `Date` and `performance.now()` with a monotonic
-virtual UTC clock (`getTimezoneOffset() === 0`, UTC-mapped local getters/setters/formatters) that
-advances only when host `settle()` deliveries supply `settled_at_ms`. On first run, `Header`
+`agent_settled` orphan cleanup). Replay uses DJS's seeded PRNG, virtual UTC clock, strong weak
+references, and frozen intrinsics. The virtual time advances monotonically when host replies
+supply `settled_at_ms`. A journal from the old QuickJS engine fails the sandbox fingerprint
+check rather than repeating its tool calls; settled session data does not change. On first run, `Header`
 freezes `codeSha256`, `sandbox_fingerprint`, `(seed, startedAtMs)`, `toolsSnapshot`,
 `namespacesSnapshot`, `globalsSnapshot`, and initial `storeSnapshot`; each nested call appends
 `Admitted(requestId, callKind, name, argsSha256, replay)` before host execution and
@@ -4493,8 +4492,11 @@ deadlocking, and live-turn readiness follows `Session` generation replacements.
 
 Isolated turn tasks have manager-owned, abort-on-drop supervisor handles. A prompt panic becomes
 an explicit retained terminal failure rather than an unobserved task exit. Launch cancellation and
-normal abort keep polling the same prompt to preserve its persistence and settlement cleanup;
-shutdown/close signal all relevant turns before joining any. A cancelled registry-drain future
+normal abort keep polling the same prompt to preserve its persistence and settlement cleanup.
+A managed Stop invalidates its captured admission signal before aborting activity, including for
+idle descendants that may be preparing a new child. Stop waits for the turn receivers captured by
+that sweep, not turns independently admitted afterward. Shutdown/close signal all relevant turns
+before joining any. A cancelled registry-drain future
 retains the handles and tree membership for another drain. Waiters capture only a result channel,
 not the manager or task owner, so waiting cannot prevent owner-drop cancellation. Explicit shutdown
 is the awaited cleanup contract; dropping the manager requests task cancellation only. Cooperative
@@ -4581,8 +4583,11 @@ truncation marker, and turn usage. Summary text is capped at 16 KiB before it ca
 context. Unless `spawn_agent(detached: true)` opted out, the report is delivered as a semantic
 `agent_settled` message and triggers or joins the parent's next run. A concurrent explicit
 `wait_agent` consumes the same snapshot as its synchronization result and suppresses duplicate
-automatic delivery. Parent-only `agent_settled` and `agent_message` records are excluded from forked
-child prefixes.
+automatic delivery. Launches, continuations and joined reports carry the managed parent's captured
+Stop signal through asynchronous preparation and actual admission. A delayed report uses its own
+turn's signal, not a later turn's. Native plugin ABI 52 adds these guarded session capabilities;
+native plugins must be rebuilt for this ABI. Parent-only `agent_settled` and `agent_message` records
+are excluded from forked child prefixes.
 
 Control operations require exact ids and direct ownership; prefixes and model-supplied arbitrary
 session ids are rejected. The runtime maps child session ids to launch records before the first
@@ -5284,11 +5289,12 @@ from first-class Rust Ratatui TUI plugins:
     `ProcessTree` (preserving Unix `ACTIVE_SHELL_PGIDS`), rolling `OutputCapture` temp log, and
     remaining timeout budget to a background worker registered in `BackgroundTaskRegistry`.
   - **Top-level `codemode` detachment (`pi-plugin-codemode`):**
-    Bare `CodemodeTool` / `CodemodeOptions::default()` (`background_tasks: false`) stays bit-for-bit
-    oracle-compatible with `legacy/pi`. When enabled in primary user TUI/RPC sessions, `codemode`
+    Bare `CodemodeTool` / `CodemodeOptions::default()` (`background_tasks: false`) does not enable
+    detachment. When enabled in primary user TUI/RPC sessions, `codemode`
     accepts optional `background?: boolean` (JSON parameter or `// @options: {"background": true}`)
-    with a 1500ms startup probe and responds to mid-execution `DetachSignal` (`Ctrl+B`, deferred
-    while `replaying == true`). Detaching atomically swaps the QuickJS thread's `PermitSlot` from
+    with a 1500ms startup probe and responds to mid-execution `DetachSignal` (`Ctrl+B`). Handoff
+    waits for the current VM job and is deferred while replaying. Detaching atomically swaps the
+    VM's admission reservation from
     `FOREGROUND_WORKERS` (default `2`) to `BACKGROUND_WORKERS` (default `4`,
     `PI_CODEMODE_MAX_BACKGROUND_WORKERS`) to prevent foreground starvation, severs the foreground
     `Esc` `CancelRelay`, deletes the active `CodemodeReplayLog`, enforces a default `1h` (`3600s`,
@@ -5297,8 +5303,8 @@ from first-class Rust Ratatui TUI plugins:
     `store::persist_with_session`, and post-detach `SessionContext::record_usage` through
     `ScopeContext::resolve_live()` across `/reload`.
   - **Deliberate `legacy/pi` divergence & Phase 2 reserved seams:** Bare `BashTool`,
-    `PowerShellTool`, and default `CodemodeOptions` remain oracle-exact with `legacy/pi`; configured
-    background execution is gated in `ProductSessionFactory` to
+    `PowerShellTool`, and default `CodemodeOptions` do not enable background execution by default.
+    Configured background execution is gated in `ProductSessionFactory` to
     `!is_subagent && matches!(presentation_mode, PresentationMode::Tui | PresentationMode::Rpc)`.
     Isolated `Subagent` sessions, single-shot `Print`/`Json` modes, and `domains/daemon` keep
     `background_tasks: false` (strictly synchronous) while `DetachSignal`, `CompletionDispatcher`,

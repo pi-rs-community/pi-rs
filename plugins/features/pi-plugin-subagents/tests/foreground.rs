@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -52,6 +53,32 @@ impl ProviderPlugin for TestModelCatalogPlugin {
     }
 }
 
+#[derive(Clone, Default)]
+struct AbortSettlementGate {
+    used: Arc<AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for AbortSettlementGate {
+    fn id(&self) -> PluginId {
+        PluginId::new("abort-settlement-gate")
+    }
+
+    async fn agent_settled(
+        &self,
+        _context: pi_plugin::AgentPluginContext,
+        event: pi_plugin::AgentSettledEvent,
+    ) -> Result<(), pi_plugin::PluginError> {
+        if event.aborted && !self.used.swap(true, Ordering::AcqRel) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct TestFactory {
     subagents: SubagentRuntime,
@@ -61,6 +88,8 @@ struct TestFactory {
     root_turns: Vec<ScriptedTurn>,
     child_turns: Vec<ScriptedTurn>,
     agent_paths: Vec<PathBuf>,
+    settle_abort: Option<(usize, AbortSettlementGate)>,
+    grandchild_turns: Option<Vec<ScriptedTurn>>,
 }
 
 impl TestFactory {
@@ -73,6 +102,8 @@ impl TestFactory {
             root_turns: Vec::new(),
             child_turns: child_turns.into_iter().collect(),
             agent_paths: Vec::new(),
+            settle_abort: None,
+            grandchild_turns: None,
         }
     }
 
@@ -109,6 +140,10 @@ impl SessionGenerationFactory for TestFactory {
             .count();
         let turns = if depth == 0 {
             self.root_turns.clone()
+        } else if depth > 1 {
+            self.grandchild_turns
+                .clone()
+                .unwrap_or_else(|| self.child_turns.clone())
         } else {
             self.child_turns.clone()
         };
@@ -158,9 +193,13 @@ impl SessionGenerationFactory for TestFactory {
                     )
                 },
             );
-        let runtime = request
-            .generation_overlay
-            .apply_to(PiRuntime::builder())
+        let mut builder = request.generation_overlay.apply_to(PiRuntime::builder());
+        if let Some((gate_depth, gate)) = &self.settle_abort
+            && *gate_depth == depth
+        {
+            builder = builder.plugin(gate.clone());
+        }
+        let runtime = builder
             .env(workspace_environment(workspace))
             .plugin_context(context_access)
             .provider(provider_plugin)
@@ -193,6 +232,16 @@ impl SessionGenerationFactory for TestFactory {
 }
 
 async fn invoke(root: &TestSession, name: &str, input: Value) -> pi_core::ToolResult {
+    try_invoke(root, name, input)
+        .await
+        .unwrap_or_else(|error| panic!("tool {name} failed: {error}"))
+}
+
+async fn try_invoke(
+    root: &TestSession,
+    name: &str,
+    input: Value,
+) -> Result<pi_core::ToolResult, pi_plugin::ToolError> {
     // The fixture retains its composed runtime; production Session exposes no mutable owner.
     let runtime = root
         .runtimes
@@ -223,7 +272,6 @@ async fn invoke(root: &TestSession, name: &str, input: Value) -> pi_core::ToolRe
     )
     .await
     .unwrap_or_else(|_| panic!("tool {name} must settle"))
-    .unwrap_or_else(|error| panic!("tool {name} failed: {error}"))
 }
 
 fn tool_text(result: &ToolResult) -> String {
@@ -2354,4 +2402,680 @@ async fn process_restart_reconciles_interrupted_followup_delta_without_double_co
         turn2_step1_usage.total_tokens
     );
     manager2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn parent_abort_interrupts_active_and_queued_subagents_without_waking_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let child_step_usage = sample_usage(3, 120, 0, 500, 0.015);
+    let spawn_calls = (0..9)
+        .map(|index| {
+            pi_core::ToolCall::new(
+                format!("spawn-{index}"),
+                "spawn_agent",
+                raw_json_value(&json!({
+                    "agent": "reviewer",
+                    "task": format!("parallel check {index}"),
+                })),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let factory = TestFactory::new([
+        ScriptedTurn::ToolCallsWithUsage(
+            vec![pi_core::ToolCall::new(
+                "child-ls",
+                "ls",
+                raw_json_value(&json!({})),
+            )],
+            child_step_usage.clone(),
+        ),
+        ScriptedTurn::WaitForAbort,
+        ScriptedTurn::Text("followup after parent abort succeeded".into()),
+    ])
+    .with_root_turns([
+        ScriptedTurn::ToolCalls(spawn_calls),
+        ScriptedTurn::WaitForAbort,
+        ScriptedTurn::Text("explicit next user turn".into()),
+        ScriptedTurn::Text("handled followup report".into()),
+    ]);
+    let providers = factory.providers.clone();
+    let (manager, root) = root(factory, &directory).await;
+
+    let parent_turn = tokio::spawn({
+        let root = root.clone();
+        async move { root.prompt("kick off subagents").await }
+    });
+
+    // Wait until the parent has spawned all 9 subagents (8 running + 1 queued) and is
+    // actively blocked on its second provider call, and at least one child has completed
+    // its first metered step before blocking on `WaitForAbort`.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let agent_ids = loop {
+        let root_requests = providers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(depth, _)| *depth == 0)
+            .map(|(_, provider)| provider.requests().len())
+            .sum::<usize>();
+        let child_requests = providers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(depth, _)| *depth > 0)
+            .map(|(_, provider)| provider.requests().len())
+            .sum::<usize>();
+        let listed = tool_details(&invoke(&root, "list_agents", json!({})).await);
+        let agents = listed["agents"].as_array().unwrap();
+        let running = agents
+            .iter()
+            .filter(|agent| agent["state"] == "running")
+            .count();
+        let queued = agents
+            .iter()
+            .filter(|agent| agent["state"] == "queued")
+            .count();
+        if root_requests >= 2 && child_requests >= 9 && running == 8 && queued == 1 {
+            break agents
+                .iter()
+                .map(|agent| agent["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for parent + subagents (root_requests={root_requests}, child_requests={child_requests}, running={running}, queued={queued})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+
+    // Abort the parent session (same path as RPC `abort` / Pie Stop / TUI Esc).
+    root.abort_and_wait().await;
+    parent_turn.await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // All 9 subagents (8 running + 1 queued) must settle to `interrupted` without
+    // injecting `agent_settled` reports or waking the aborted parent into another turn.
+    for id in &agent_ids {
+        wait_for_agent_state(&root, id, "interrupted").await;
+    }
+    assert!(
+        joined_reports(&root).is_empty(),
+        "aborted subagents must not emit agent_settled reports to an aborted parent: {:?}",
+        joined_reports(&root)
+    );
+    let root_requests_after_abort = providers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(depth, _)| *depth == 0)
+        .map(|(_, provider)| provider.requests().len())
+        .sum::<usize>();
+    assert_eq!(
+        root_requests_after_abort, 2,
+        "parent must not start a new provider turn after abort"
+    );
+    assert!(
+        !root.snapshot().agent.is_running,
+        "parent session must remain idle after abort"
+    );
+    let recorded_usage = wait_for_parent_tokens(&root, child_step_usage.total_tokens).await;
+    assert!(
+        recorded_usage.total_tokens >= child_step_usage.total_tokens,
+        "partial usage from aborted subagents must still be recorded on parent"
+    );
+
+    // Subsequent explicit user turns and child follow-ups must still work normally.
+    let next_outcome = root.prompt("continue with a new request").await.unwrap();
+    assert!(matches!(next_outcome, pi_session::PromptOutcome::Agent(_)));
+    let root_requests_after_next = providers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(depth, _)| *depth == 0)
+        .map(|(_, provider)| provider.requests().len())
+        .sum::<usize>();
+    assert_eq!(root_requests_after_next, 3);
+
+    // Reusing one of the interrupted (previously launched) children via followup_task succeeds.
+    let reusable_id = tool_details(&invoke(&root, "list_agents", json!({})).await)["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["childSessionId"].is_string())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    invoke(
+        &root,
+        "followup_task",
+        json!({"target": reusable_id, "task": "resume after abort"}),
+    )
+    .await;
+    let settled = wait_for_agent_state(&root, &reusable_id, "idle").await;
+    assert_eq!(
+        settled["lastReport"]["summary"],
+        "followup after parent abort succeeded"
+    );
+    let report_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let reports = joined_reports(&root);
+        if reports.len() == 1 {
+            assert_eq!(reports[0]["details"]["agentId"], reusable_id);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < report_deadline,
+            "expected post-abort followup to join parent context cleanly"
+        );
+        tokio::task::yield_now().await;
+    }
+    root.wait_for_idle().await;
+
+    manager.shutdown().await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct AdmissionCheckpointGate {
+    agent: Arc<Mutex<Option<String>>>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl AdmissionCheckpointGate {
+    fn arm(&self, agent: &str) {
+        *self.agent.lock().unwrap() = Some(agent.to_owned());
+    }
+
+    async fn wait_for_write(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), self.entered.notified())
+            .await
+            .expect("agent's Starting checkpoint must reach the real journal");
+    }
+}
+
+struct AdmissionGatedJournal {
+    inner: Box<dyn pi_session::SessionJournal>,
+    gate: AdmissionCheckpointGate,
+}
+
+#[async_trait]
+impl pi_session::SessionJournal for AdmissionGatedJournal {
+    fn location(&self) -> &pi_session::SessionLocation {
+        self.inner.location()
+    }
+
+    fn is_materialized(&self) -> bool {
+        self.inner.is_materialized()
+    }
+
+    async fn materialize(
+        &mut self,
+        header: &pi_session::SessionHeader,
+        backlog: &[pi_session::SessionMutation],
+    ) -> Result<bool, pi_session::HistoryError> {
+        self.inner.materialize(header, backlog).await
+    }
+
+    async fn append(
+        &mut self,
+        batch: &[pi_session::SessionMutation],
+        durability: pi_session::CommitDurability,
+    ) -> Result<(), pi_session::HistoryError> {
+        let block = {
+            let mut agent = self.gate.agent.lock().unwrap();
+            let block = agent.as_ref().is_some_and(|id| {
+                batch.iter().any(|mutation| {
+                    let pi_session::SessionMutation::Entry { record, .. } = mutation else {
+                        return false;
+                    };
+                    let pi_session::SessionEntry::Custom(entry) = record.entry.as_ref() else {
+                        return false;
+                    };
+                    if entry.custom_type != "pi.subagents.agent" {
+                        return false;
+                    }
+                    let data: Value =
+                        serde_json::from_str(entry.data.as_ref().unwrap().get()).unwrap();
+                    data["agentId"] == *id && data["patch"]["state"] == "starting"
+                })
+            });
+            if block {
+                agent.take();
+            }
+            block
+        };
+        if block {
+            self.gate.entered.notify_one();
+            self.gate.release.notified().await;
+        }
+        self.inner.append(batch, durability).await
+    }
+
+    async fn sync(&mut self) -> Result<(), pi_session::HistoryError> {
+        self.inner.sync().await
+    }
+}
+
+async fn root_with_admission_gate(
+    factory: TestFactory,
+    directory: &tempfile::TempDir,
+) -> (SessionManager, TestSession, AdmissionCheckpointGate) {
+    let runtimes = Arc::clone(&factory.runtimes);
+    let repo = InMemorySessionRepository::new();
+    let journal = repo
+        .create(&pi_session::SessionHeader::new("parent"))
+        .await
+        .unwrap();
+    let gate = AdmissionCheckpointGate::default();
+    let manager = SessionManager::new(RepositorySessionFactory::new(repo, factory));
+    let session = manager
+        .create_session(
+            pi_session::CreateSessionOptions::journal(Box::new(AdmissionGatedJournal {
+                inner: journal,
+                gate: gate.clone(),
+            }))
+            .with_cwd(directory.path())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    // Materialize the root before arming append gates (deferred journals buffer checkpoints).
+    session.prompt("materialize root").await.unwrap();
+    (manager, TestSession { session, runtimes }, gate)
+}
+
+#[tokio::test]
+async fn stop_cancels_a_queued_launch_after_fifo_admission_but_before_host_launch() {
+    let directory = tempfile::tempdir().unwrap();
+    let factory = TestFactory::new([ScriptedTurn::WaitForAbort])
+        .with_root_turns([ScriptedTurn::Text("root".into())]);
+    let providers = factory.providers.clone();
+    let (manager, root, gate) = root_with_admission_gate(factory, &directory).await;
+    let mut ids = Vec::new();
+    for index in 0..9 {
+        let result = invoke(
+            &root,
+            "spawn_agent",
+            json!({"agent":"reviewer","task":format!("old work {index}"),"detached":true}),
+        )
+        .await;
+        ids.push(
+            tool_details(&result)["agentId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    wait_for_agent_state(&root, &ids[8], "queued").await;
+    gate.arm(&ids[8]);
+    invoke(&root, "interrupt_agent", json!({"target": ids[0]})).await;
+    gate.wait_for_write().await;
+    root.abort();
+    gate.release.notify_one();
+    wait_for_agent_state(&root, &ids[8], "interrupted").await;
+    assert_eq!(
+        providers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(depth, _)| *depth == 1)
+            .count(),
+        8
+    );
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stop_rejects_reserved_follow_up_and_resume_before_host_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let factory = TestFactory::new([
+        ScriptedTurn::ToolCalls(vec![pi_core::ToolCall::new(
+            "wait-for-parent",
+            "wait_agent",
+            raw_json_value(&json!({"targets":["parent"],"mode":"any","timeoutMs":5000})),
+        )]),
+        ScriptedTurn::Text("resumed after Stop".into()),
+        ScriptedTurn::Text("next follow-up".into()),
+    ])
+    .with_root_turns([ScriptedTurn::Text("root".into())]);
+    let providers = factory.providers.clone();
+    let (manager, root, gate) = root_with_admission_gate(factory, &directory).await;
+    let spawn = tool_details(
+        &invoke(
+            &root,
+            "spawn_agent",
+            json!({"agent":"reviewer","task":"pause before Stop","detached":true}),
+        )
+        .await,
+    );
+    let id = spawn["agentId"].as_str().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !root.snapshot().activities.iter().any(|activity| {
+            activity.id.as_str() == id
+                && activity
+                    .status_bar_label
+                    .as_deref()
+                    .is_some_and(|label| label.contains("wait_agent"))
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    invoke(&root, "pause_agent", json!({"target":id})).await;
+    invoke(
+        &root,
+        "send_message",
+        json!({"target":id,"message":"reach the safepoint"}),
+    )
+    .await;
+    wait_for_agent_state(&root, id, "suspended").await;
+
+    for (tool, args, state, provider_requests) in [
+        ("resume_agent", json!({"target":id}), "suspended", 1),
+        (
+            "followup_task",
+            json!({"target":id,"task":"stale follow-up"}),
+            "idle",
+            2,
+        ),
+    ] {
+        gate.arm(id);
+        let request = tokio::spawn({
+            let root = root.clone();
+            async move { try_invoke(&root, tool, args).await }
+        });
+        gate.wait_for_write().await;
+        root.abort();
+        gate.release.notify_one();
+        let result = request.await.unwrap();
+        assert!(result.is_err(), "pre-Stop {tool} must be rejected");
+        wait_for_agent_state(&root, id, state).await;
+        assert_eq!(
+            providers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(depth, _)| *depth == 1)
+                .map(|(_, p)| p.requests().len())
+                .sum::<usize>(),
+            provider_requests
+        );
+        // The child remains reusable by independent work submitted after the cutoff.
+        // Explicitly interrupt another reserved request while its admission checkpoint
+        // is parked, then race Stop with completion of that same journal write.
+        gate.arm(id);
+        let args = if tool == "resume_agent" {
+            json!({"target":id})
+        } else {
+            json!({"target":id,"task":"interrupted at checkpoint"})
+        };
+        let request = tokio::spawn({
+            let root = root.clone();
+            async move { try_invoke(&root, tool, args).await }
+        });
+        gate.wait_for_write().await;
+        let interrupt = tokio::spawn({
+            let root = root.clone();
+            let id = id.to_string();
+            async move { invoke(&root, "interrupt_agent", json!({"target":id})).await }
+        });
+        wait_for_agent_state(&root, id, "interrupting").await;
+        root.abort();
+        gate.release.notify_one();
+        assert!(request.await.unwrap().is_err());
+        interrupt.await.unwrap();
+        wait_for_agent_state(&root, id, "interrupted").await;
+        assert_eq!(
+            providers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(depth, _)| *depth == 1)
+                .map(|(_, p)| p.requests().len())
+                .sum::<usize>(),
+            provider_requests
+        );
+        // An explicit interrupt settles instead of returning the old Suspended/Idle
+        // state; a new follow-up still obtains the released slot and same child.
+        invoke(
+            &root,
+            "followup_task",
+            json!({"target":id,"task":"fresh work"}),
+        )
+        .await;
+        wait_for_agent_state(&root, id, "idle").await;
+    }
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stopped_grandchild_usage_reaches_root_before_its_parent_turn_settles() {
+    let directory = tempfile::tempdir().unwrap();
+    let nested_profile = directory.path().join("nested.md");
+    std::fs::write(
+        &nested_profile,
+        "---\nname: nested\ndescription: delegate one leaf\nallowNestedSubagents: true\ntools: spawn_agent, wait_agent, read, grep, find, ls\n---\nDelegate once.",
+    ).unwrap();
+    let usage = sample_usage(7, 9, 0, 0, 0.02);
+    let gate = AbortSettlementGate::default();
+    let mut factory = TestFactory::new([
+        ScriptedTurn::ToolCalls(vec![pi_core::ToolCall::new(
+            "delegate-leaf",
+            "spawn_agent",
+            raw_json_value(&json!({"agent":"reviewer","task":"metered leaf","detached":true})),
+        )]),
+        ScriptedTurn::WaitForAbort,
+    ])
+    .with_root_turns([ScriptedTurn::WaitForAbort]);
+    factory.agent_paths.push(directory.path().to_path_buf());
+    factory.grandchild_turns = Some(vec![
+        ScriptedTurn::ToolCallsWithUsage(
+            vec![pi_core::ToolCall::new(
+                "metered-ls",
+                "ls",
+                raw_json_value(&json!({})),
+            )],
+            usage.clone(),
+        ),
+        ScriptedTurn::WaitForAbort,
+    ]);
+    factory.settle_abort = Some((2, gate.clone()));
+    let providers = factory.providers.clone();
+    let (manager, root) = root(factory, &directory).await;
+    let root_turn = tokio::spawn({
+        let root = root.clone();
+        async move { root.prompt("wait for the nested tree").await.unwrap() }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while providers.lock().unwrap()[0].1.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let middle = tool_details(
+        &invoke(
+            &root,
+            "spawn_agent",
+            json!({"agent":"nested","task":"delegate to a leaf","detached":true}),
+        )
+        .await,
+    );
+    let middle_id = middle["agentId"].as_str().unwrap();
+    wait_for_child_provider_requests(&providers, 4).await;
+
+    // The leaf's Stop is real but its hook has not returned; moving virtual time
+    // past the old grace period must not allow its parent's usage sample yet.
+    tokio::time::pause();
+    let stop = tokio::spawn({
+        let root = root.clone();
+        async move { root.abort_and_wait().await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let snapshot = tool_details(&invoke(&root, "list_agents", json!({})).await);
+    assert_eq!(
+        snapshot["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|agent| agent["id"] == middle_id)
+            .unwrap()["state"],
+        "running"
+    );
+    gate.release.notify_one();
+    stop.await.unwrap();
+    root_turn.await.unwrap();
+    assert_eq!(
+        pi_session::aggregate_document_usage(&root.history().load().unwrap()).total_tokens,
+        usage.total_tokens
+    );
+    assert!(joined_reports(&root).is_empty());
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_stop_does_not_let_late_child_settlement_cancel_new_queued_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let usage = sample_usage(4, 5, 0, 0, 0.02);
+    let mut factory = TestFactory::new([
+        ScriptedTurn::ToolCallsWithUsage(
+            vec![pi_core::ToolCall::new(
+                "metered-ls",
+                "ls",
+                raw_json_value(&json!({})),
+            )],
+            usage.clone(),
+        ),
+        ScriptedTurn::WaitForAbort,
+    ]);
+    let gate = AbortSettlementGate::default();
+    factory.settle_abort = Some((1, gate.clone()));
+    let providers = factory.providers.clone();
+    let (manager, root) = root(factory, &directory).await;
+    let old = tool_details(
+        &invoke(
+            &root,
+            "spawn_agent",
+            json!({"agent":"reviewer","task":"old work"}),
+        )
+        .await,
+    );
+    let old_id = old["agentId"].as_str().unwrap();
+    wait_for_child_provider_requests(&providers, 2).await;
+
+    root.abort();
+    tokio::time::timeout(std::time::Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    assert!(!root.snapshot().agent.is_running);
+    // The old turn still holds an active slot until its settlement hook exits.
+    let mut fresh = Value::Null;
+    for index in 0..8 {
+        fresh = tool_details(&invoke(&root, "spawn_agent", json!({"agent":"reviewer","task":format!("post-Stop work {index}"),"detached":true})).await);
+    }
+    assert_eq!(fresh["state"], "queued");
+    gate.release.notify_one();
+    wait_for_agent_state(&root, old_id, "interrupted").await;
+    wait_for_agent_state(&root, fresh["agentId"].as_str().unwrap(), "running").await;
+    assert_eq!(
+        wait_for_parent_tokens(&root, usage.total_tokens)
+            .await
+            .total_tokens,
+        usage.total_tokens
+    );
+    assert!(joined_reports(&root).is_empty());
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn detached_report_dispatch_cannot_start_a_parent_turn_after_stop() {
+    let directory = tempfile::tempdir().unwrap();
+    let factory = TestFactory::new([])
+        .with_root_turns([ScriptedTurn::Text("must not run for the old report".into())]);
+    let providers = factory.providers.clone();
+    let (manager, root) = root(factory, &directory).await;
+    let context =
+        pi_plugin::ContextParts::new(root.plugin_context(pi_plugin::PluginContextScope::Base));
+    // On this current-thread runtime the spawned dispatcher cannot run until we yield.
+    context
+        .session
+        .send_message(
+            pi_plugin::CustomMessageInput {
+                custom_type: "agent_settled".into(),
+                content: pi_core::CustomMessageContent::Text("stale report".into()),
+                display: true,
+                details: None,
+            },
+            pi_plugin::SendMessageOptions {
+                trigger_turn: Some(true),
+                deliver_as: None,
+            },
+        )
+        .await
+        .unwrap();
+    root.abort();
+    // A new explicit turn is admissible and must be the only provider request.
+    tokio::task::yield_now().await;
+    root.prompt("new work after Stop").await.unwrap();
+    root.wait_for_idle().await;
+    assert_eq!(providers.lock().unwrap()[0].1.requests().len(), 1);
+    assert!(joined_reports(&root).is_empty());
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn idle_parent_abort_interrupts_running_and_queued_subagents_without_waking_parent() {
+    let directory = tempfile::tempdir().unwrap();
+    let factory = TestFactory::new([ScriptedTurn::WaitForAbort])
+        .with_root_turns([ScriptedTurn::Text("must never wake idle parent".into())]);
+    let providers = factory.providers.clone();
+    let (manager, root) = root(factory, &directory).await;
+
+    let mut ids = Vec::new();
+    for index in 0..9 {
+        let spawn = invoke(
+            &root,
+            "spawn_agent",
+            json!({"agent": "reviewer", "task": format!("idle bg task {index}")}),
+        )
+        .await;
+        ids.push(
+            tool_details(&spawn)["agentId"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+
+    assert!(!root.snapshot().agent.is_running);
+    root.abort_and_wait().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    for id in &ids {
+        wait_for_agent_state(&root, id, "interrupted").await;
+    }
+    assert!(
+        joined_reports(&root).is_empty(),
+        "externally aborted subagents must not emit agent_settled reports: {:?}",
+        joined_reports(&root)
+    );
+    let root_requests = providers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(depth, _)| *depth == 0)
+        .map(|(_, provider)| provider.requests().len())
+        .sum::<usize>();
+    assert_eq!(
+        root_requests, 0,
+        "idle parent must not be woken by aborted background subagents"
+    );
+
+    manager.shutdown().await.unwrap();
 }

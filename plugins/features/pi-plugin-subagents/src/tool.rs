@@ -349,40 +349,25 @@ impl AgentTool {
                 }),
             ));
         }
-        let handle = match context.session.launch_isolated_session(request).await {
-            Ok(handle) => handle,
-            Err(error) => {
-                guard.cancel().await;
-                return Err(error.into());
-            }
-        };
-        let turn = match self
-            .runtime
-            .attach_handle(&owner, ticket.id(), handle.clone())
-            .await
-        {
-            Ok(turn) => turn,
-            Err(error) => {
-                let _ = handle.abort();
-                guard.cancel().await;
-                return Err(ToolError::Execution(error.to_string()));
-            }
-        };
-        let child_session_id = match self.runtime.child_session_id(&owner, ticket.id()) {
-            Ok(child_session_id) => child_session_id,
-            Err(error) => {
-                let _ = handle.abort();
-                guard.cancel().await;
-                return Err(ToolError::Execution(error.to_string()));
-            }
-        };
-        self.runtime.spawn_monitor(
+        // Once handed off, the owned launch keeps its receipt and monitors any admitted
+        // turn even if Stop drops the tool invocation waiting for that receipt.
+        let launch = self.runtime.spawn_starting_launch(
             owner.clone(),
             ticket.id().to_string(),
-            turn.clone(),
+            context.session,
+            request,
             profile.timeout,
         );
         guard.committed = true;
+        let handle = launch
+            .await
+            .map_err(|_| ToolError::Execution("agent launch was cancelled".into()))?
+            .map_err(ToolError::Execution)?;
+        let turn = handle.initial_turn();
+        let child_session_id = self
+            .runtime
+            .child_session_id(&owner, ticket.id())
+            .map_err(|error| ToolError::Execution(error.to_string()))?;
         let _ = updates.send(ToolUpdate {
             content: vec![pi_core::ContentBlock::Text(pi_core::TextContent::new(
                 format!("{} agent started", profile.name),

@@ -1,17 +1,64 @@
 //! Publication latch connecting a preparing generation's plugin contexts to its
 //! owning [`Session`] without storing management back-references on `Generation`.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use pi_core::{AbortHandle, AbortSignal};
 
 use tokio::sync::watch;
 
 use super::{Session, WeakSession};
+
+/// A slot-level Stop signal can be captured during startup, before the owner is published.
+/// Rotating it invalidates only work bound to the previous Stop boundary.
+pub(crate) struct SessionStop(Mutex<AbortHandle>);
+
+impl Default for SessionStop {
+    fn default() -> Self {
+        Self(Mutex::new(AbortHandle::new().0))
+    }
+}
+
+impl SessionStop {
+    pub(crate) fn signal(&self) -> AbortSignal {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .signal()
+    }
+
+    pub(super) fn rotate(&self, abort_local: impl FnOnce()) {
+        let mut handle = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        handle.abort();
+        abort_local();
+        *handle = AbortHandle::new().0;
+    }
+}
+
+pub(super) async fn wait_for_stop(stops: &[AbortSignal]) {
+    let mut waiters: Vec<_> = stops.iter().map(|stop| Box::pin(stop.wait())).collect();
+    std::future::poll_fn(|cx| {
+        if waiters
+            .iter_mut()
+            .any(|wait| wait.as_mut().poll(cx).is_ready())
+        {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
 
 /// Bridges a preparing generation's [`crate::PiPluginContext`] to its owning
 /// [`Session`] handle before initial publication completes.
 pub(crate) struct ManagedOwnerLatch {
     owner: OnceLock<WeakSession>,
     ready: watch::Sender<bool>,
+    pub(crate) stop: Arc<SessionStop>,
 }
 
 impl ManagedOwnerLatch {
@@ -22,13 +69,15 @@ impl ManagedOwnerLatch {
         Self {
             owner: OnceLock::new(),
             ready,
+            stop: Arc::default(),
         }
     }
 
     /// Creates an already-published latch for replacement generations whose
     /// owning [`Session`] is already registered.
-    pub(crate) fn published(owner: WeakSession) -> Self {
-        let latch = Self::new();
+    pub(crate) fn published(owner: WeakSession, stop: Arc<SessionStop>) -> Self {
+        let mut latch = Self::new();
+        latch.stop = stop;
         latch.publish(owner);
         latch
     }

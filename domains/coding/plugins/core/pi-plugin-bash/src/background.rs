@@ -351,6 +351,7 @@ mod tests {
             &self,
             message: CustomMessageInput,
             options: SendMessageOptions,
+            _stop: Option<pi_core::AbortSignal>,
         ) -> Result<(), PluginContextError> {
             if self.state.fail_send_message.load(Ordering::Acquire) {
                 return Err(PluginContextError::Retired);

@@ -1,5 +1,5 @@
 //! Process-wide worker admission. A reservation stays live until the native VM
-//! actually exits; cancellation of the async caller cannot free a still-running VM.
+//! is dropped; cancellation of the async caller cannot free a still-running VM.
 //!
 //! Foreground and background scripts use separate worker pools so detached
 //! background scripts cannot starve interactive foreground `codemode` calls.
@@ -65,42 +65,6 @@ pub(crate) struct Workers {
 pub(crate) struct Reservation {
     workers: Arc<Workers>,
     id: u64,
-}
-
-/// Shared holder for the worker reservation owned by a running QuickJS OS thread.
-///
-/// Swapping a foreground [`Reservation`] for a background [`Reservation`] on detach
-/// immediately frees the foreground slot while keeping the background slot pinned
-/// until the OS thread exits.
-#[derive(Clone)]
-pub(crate) struct PermitSlot(Arc<Mutex<Option<Reservation>>>);
-
-impl PermitSlot {
-    pub(crate) fn new(reservation: Reservation) -> Self {
-        Self(Arc::new(Mutex::new(Some(reservation))))
-    }
-
-    pub(crate) fn replace(&self, next: Reservation) {
-        let previous = {
-            let mut guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.replace(next)
-        };
-        drop(previous);
-    }
-
-    pub(crate) fn release(&self) {
-        let previous = {
-            let mut guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.take()
-        };
-        drop(previous);
-    }
 }
 
 impl Workers {
@@ -206,31 +170,5 @@ mod tests {
         let state = workers.state.lock().unwrap();
         assert!(state.active.is_empty());
         assert!(state.waiting.is_empty());
-    }
-
-    #[tokio::test]
-    async fn permit_slot_swap_to_background_immediately_frees_foreground_pool() {
-        let fg = Arc::new(Workers::new(|| 2));
-        let bg = Arc::new(Workers::new(|| 2));
-
-        let slot1 = PermitSlot::new(fg.reserve().await);
-        let slot2 = PermitSlot::new(fg.reserve().await);
-        // Foreground pool is saturated.
-        assert!(fg.try_reserve().is_none());
-
-        // Detach both scripts into the background pool.
-        slot1.replace(bg.try_reserve().expect("bg slot 1"));
-        slot2.replace(bg.try_reserve().expect("bg slot 2"));
-        assert!(bg.try_reserve().is_none());
-
-        // Foreground pool is immediately free for a 3rd script.
-        let fg3 = fg
-            .try_reserve()
-            .expect("foreground pool must be freed on swap");
-        drop(fg3);
-        slot1.release();
-        slot2.release();
-        assert!(fg.state.lock().unwrap().active.is_empty());
-        assert!(bg.state.lock().unwrap().active.is_empty());
     }
 }

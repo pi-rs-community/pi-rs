@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use pi_core::{ContentBlock, Message, PluginId};
 use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    RegisterContext,
+    AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin,
+    PluginError, RegisterContext,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -260,6 +260,19 @@ impl Plugin for SubagentsPlugin {
             system_prompt: Some(specialize(&event.system_prompt)),
             messages: Vec::new(),
         })
+    }
+
+    async fn agent_settled(
+        &self,
+        context: AgentPluginContext,
+        event: AgentSettledEvent,
+    ) -> Result<(), PluginError> {
+        if event.aborted {
+            self.runtime
+                .drain_stopped_monitors(&context.session.id()?)
+                .await;
+        }
+        Ok(())
     }
 
     async fn context(

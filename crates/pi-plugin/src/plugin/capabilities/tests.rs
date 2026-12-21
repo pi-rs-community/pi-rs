@@ -132,6 +132,7 @@ impl SessionContextAccess for StaticAccess {
         &self,
         _scope: PluginContextScope,
         _request: IsolatedSessionRequest,
+        _stops: Vec<pi_core::AbortSignal>,
     ) -> PluginContextResult<IsolatedSessionId> {
         Ok(IsolatedSessionId::new("isolated-1"))
     }
@@ -544,6 +545,7 @@ async fn async_write_capabilities_yield_and_complete_through_wrappers() {
             &self,
             message: crate::CustomMessageInput,
             _options: SendMessageOptions,
+            _stop: Option<pi_core::AbortSignal>,
         ) -> PluginContextResult<()> {
             tokio::task::yield_now().await;
             self.events

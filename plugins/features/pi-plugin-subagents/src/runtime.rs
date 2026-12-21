@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures::FutureExt;
 use pi_core::{
-    ContentBlock, CustomMessageContent, CustomMessageInput, Message, SuspendReason, ToolCallId,
-    ToolResult, Usage,
+    AbortHandle, AbortSignal, ContentBlock, CustomMessageContent, CustomMessageInput, Message,
+    SuspendReason, ToolCallId, ToolResult, Usage,
 };
 use pi_plugin::session::SharedSessionRecord;
 use pi_plugin::{
@@ -69,6 +70,8 @@ struct RuntimeInner {
 struct MonitorTask {
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     abort: tokio::task::AbortHandle,
+    stop: Option<AbortSignal>,
+    accounting: Arc<AtomicBool>,
 }
 
 impl Drop for MonitorTask {
@@ -87,6 +90,14 @@ impl MonitorTask {
             && tokio::time::timeout(grace, &mut *handle).await.is_err()
         {
             self.abort.abort();
+            let _ = handle.await;
+        }
+        task.take();
+    }
+
+    async fn wait(&self) {
+        let mut task = self.task.lock().await;
+        if let Some(handle) = task.as_mut() {
             let _ = handle.await;
         }
         task.take();
@@ -147,6 +158,10 @@ struct AgentRecord {
     usage: Usage,
     warnings: Vec<String>,
     submission_seq: u64,
+    owner_stop: Option<AbortSignal>,
+    recovery_stop: Option<AbortSignal>,
+    launch_abort: AbortHandle,
+    submission_gate: Arc<tokio::sync::Mutex<()>>,
     created_at: u64,
     updated_at: u64,
     spawn_tool_call_id: Option<ToolCallId>,
@@ -706,7 +721,13 @@ impl SubagentRuntime {
                 }
             }
         });
-        self.register_monitor(format!("progress:{agent_id}"), owner, task);
+        self.register_monitor(
+            format!("progress:{agent_id}"),
+            owner,
+            task,
+            None,
+            Arc::default(),
+        );
     }
 
     fn apply_progress_event(&self, agent_id: &str, event: IsolatedSessionProgressEvent) -> bool {
@@ -904,7 +925,7 @@ impl SubagentRuntime {
     }
 
     async fn install_recovery_state(&self, root_session_id: &str) -> Result<bool, String> {
-        let snapshot = {
+        let (snapshot, root_stop) = {
             let state = self.lock();
             if state.recovering_roots.contains(root_session_id)
                 || state
@@ -917,7 +938,12 @@ impl SubagentRuntime {
             let Some(root) = state.sessions.get(root_session_id) else {
                 return Ok(false);
             };
-            root.session.snapshot().map_err(|error| error.to_string())?
+            (
+                root.session.snapshot().map_err(|error| error.to_string())?,
+                root.session
+                    .stop_signal()
+                    .map_err(|error| error.to_string())?,
+            )
         };
         let mut recovered = recovery_agents(&snapshot)?;
         if recovered.is_empty() {
@@ -954,6 +980,7 @@ impl SubagentRuntime {
                         .assignments
                         .insert(child_session_id.clone(), persisted.id.clone());
                 }
+                let direct_child = persisted.parent_session_id == root_session_id;
                 state.agents.insert(
                     persisted.id.clone(),
                     AgentRecord {
@@ -979,6 +1006,10 @@ impl SubagentRuntime {
                         usage: persisted.usage,
                         warnings: persisted.warnings,
                         submission_seq: persisted.submission_seq,
+                        owner_stop: direct_child.then(|| root_stop.clone()).flatten(),
+                        recovery_stop: (!direct_child).then(|| root_stop.clone()).flatten(),
+                        launch_abort: AbortHandle::new().0,
+                        submission_gate: Arc::default(),
                         created_at: persisted.created_at,
                         updated_at: persisted.updated_at,
                         spawn_tool_call_id: None,
@@ -1205,26 +1236,39 @@ impl SubagentRuntime {
         let path = state
             .sessions
             .get(&id)
-            .and_then(|registered| registered.path.clone())
-            .or_else(|| {
-                session
-                    .path()
-                    .ok()
-                    .filter(|path| !path.as_os_str().is_empty())
-            });
+            .and_then(|registered| registered.path.clone());
+        let path = path.or_else(|| {
+            session
+                .path()
+                .ok()
+                .filter(|path| !path.as_os_str().is_empty())
+        });
         state.sessions.insert(id, OwnerSession { session, path });
         drop(state);
         self.wake();
     }
 
     pub(crate) fn register_session(&self, id: String, path: PathBuf, session: SessionContext) {
-        self.lock().sessions.insert(
+        let stop = session.stop_signal().ok().flatten();
+        let mut state = self.lock();
+        for agent in state
+            .agents
+            .values_mut()
+            .filter(|agent| agent.parent_session_id == id)
+        {
+            // Capture at startup, before reattachment returns to the recovery task.
+            if agent.recovery_stop.is_some() && agent.owner_stop.is_none() {
+                agent.owner_stop = stop.clone();
+            }
+        }
+        state.sessions.insert(
             id,
             OwnerSession {
                 session,
                 path: (!path.as_os_str().is_empty()).then_some(path),
             },
         );
+        drop(state);
         self.wake();
     }
 
@@ -1241,7 +1285,7 @@ impl SubagentRuntime {
                     runtime.restore_root(&root_id).await;
                 }
             });
-            self.register_monitor(monitor_id, owner, task);
+            self.register_monitor(monitor_id, owner, task, None, Arc::default());
         }
         Ok(())
     }
@@ -1268,6 +1312,8 @@ impl SubagentRuntime {
     ) -> Result<LaunchTicket, LaunchError> {
         let (id, depth, initial_state) = {
             let mut state = self.lock();
+            let owner_stop =
+                owner_stop_signal(&state, parent_session_id).map_err(LaunchError::Persistence)?;
             let (root_session_id, parent_agent_id, parent_depth, inherited_max_depth) =
                 if let Some(parent_id) = state.assignments.get(parent_session_id).cloned() {
                     let parent = state
@@ -1344,6 +1390,10 @@ impl SubagentRuntime {
                     usage: Usage::default(),
                     warnings: Vec::new(),
                     submission_seq,
+                    owner_stop,
+                    recovery_stop: None,
+                    launch_abort: AbortHandle::new().0,
+                    submission_gate: Arc::default(),
                     created_at: now,
                     updated_at: now,
                     spawn_tool_call_id: None,
@@ -1458,25 +1508,45 @@ impl SubagentRuntime {
             let mut state = self.lock();
             let agent = state
                 .agents
+                .get(id)
+                .filter(|agent| agent.parent_session_id == owner)
+                .ok_or_else(|| LaunchError::NotOwned(id.to_string()))?;
+            if !matches!(agent.state, AgentState::Starting | AgentState::Interrupting) {
+                return Err(LaunchError::LaunchCancelled(id.to_string()));
+            }
+            // A returned handle may already have billable work. Keep it and monitor
+            // its terminal result even if the owner stopped after admission.
+            let agent = state
+                .agents
                 .get_mut(id)
                 .filter(|agent| agent.parent_session_id == owner)
                 .ok_or_else(|| LaunchError::NotOwned(id.to_string()))?;
-            if agent.state != AgentState::Starting {
-                return Err(LaunchError::LaunchCancelled(id.to_string()));
-            }
             agent.handle = Some(handle.clone());
             agent.current_turn = Some(turn.clone());
             agent.pending_request = None;
-            agent.state = AgentState::Running;
+            if agent.state == AgentState::Starting {
+                agent.state = AgentState::Running;
+            }
             let now = now_ms();
             agent.updated_at = now;
             if agent.live.started_at_ms.is_none() {
                 agent.live.started_at_ms = Some(now);
             }
         }
-        self.checkpoint_agent(id)
-            .await
-            .map_err(LaunchError::Persistence)?;
+        if self
+            .lock()
+            .agents
+            .get(id)
+            .is_some_and(|agent| agent.state == AgentState::Interrupting)
+        {
+            let _ = turn.abort();
+        }
+        if let Err(error) = self.checkpoint_agent(id).await {
+            self.record_warnings(
+                id,
+                vec![format!("could not persist active launch: {error}")],
+            );
+        }
         self.spawn_progress_observer(owner.to_string(), id.to_string(), handle);
         self.wake();
         Ok(turn)
@@ -1589,29 +1659,18 @@ impl SubagentRuntime {
         }
     }
 
-    pub(crate) fn spawn_monitor(
+    async fn monitor_turn(
         &self,
-        owner: String,
-        agent_id: String,
+        id: &str,
         turn: IsolatedSessionTurnHandle,
         timeout: Option<Duration>,
     ) {
-        let weak = self.downgrade();
         let turn_id = turn.id().as_str().to_string();
-        let monitor_id = format!("{agent_id}:{turn_id}");
-        let monitor_agent_id = agent_id.clone();
-        let task = tokio::spawn(async move {
-            let result = AssertUnwindSafe(wait_for_turn(turn.clone(), timeout))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| Err("agent monitor panicked".to_string()));
-            if let Some(runtime) = weak.upgrade() {
-                runtime
-                    .complete_turn(&monitor_agent_id, &turn_id, result)
-                    .await;
-            }
-        });
-        self.register_monitor(monitor_id, owner, task);
+        let result = AssertUnwindSafe(wait_for_turn(turn, timeout))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err("agent monitor panicked".to_string()));
+        self.complete_turn(id, &turn_id, result).await;
     }
 
     pub(crate) async fn spawn_queued_launch(
@@ -1622,7 +1681,7 @@ impl SubagentRuntime {
         request: IsolatedSessionRequest,
         timeout: Option<Duration>,
     ) -> Result<(), LaunchError> {
-        {
+        let (stop, stops) = {
             let mut state = self.lock();
             let agent = state
                 .agents
@@ -1633,7 +1692,8 @@ impl SubagentRuntime {
             }
             agent.pending_request = Some(request.clone());
             agent.updated_at = now_ms();
-        }
+            (agent.owner_stop.clone(), launch_stops(agent))
+        };
         self.checkpoint_agent(&agent_id)
             .await
             .map_err(LaunchError::Persistence)?;
@@ -1643,46 +1703,132 @@ impl SubagentRuntime {
         let monitor_id = format!("launch:{agent_id}");
         let launch_agent_id = agent_id.clone();
         let launch_owner = owner.clone();
-        let task = tokio::spawn(async move {
+        let accounting = Arc::new(AtomicBool::new(false));
+        let admission_started = Arc::clone(&accounting);
+        let task = async move {
             let Some(runtime) = weak.upgrade() else {
                 return;
             };
-            if !runtime.wait_for_admission(&launch_agent_id).await {
+            if !runtime.wait_for_admission(&launch_agent_id, &stops).await {
                 return;
             }
-            let handle = match session.launch_isolated_session(request).await {
-                Ok(handle) => handle,
-                Err(error) => {
-                    runtime
-                        .fail_launch(&launch_agent_id, error.to_string())
-                        .await;
-                    return;
-                }
-            };
-            let turn = match runtime
-                .attach_handle(&launch_owner, &launch_agent_id, handle.clone())
+            // If Stop has already reached its accounting snapshot, the host
+            // will reject these original stops before admission.
+            admission_started.store(true, Ordering::Release);
+            if let Ok((_, turn)) = runtime
+                .launch_agent(&launch_owner, &launch_agent_id, session, request, stops)
                 .await
             {
-                Ok(turn) => turn,
-                Err(error) => {
-                    let _ = handle.initial_turn().abort();
-                    runtime
-                        .fail_launch(&launch_agent_id, error.to_string())
-                        .await;
-                    return;
-                }
-            };
-            let turn_id = turn.id().as_str().to_string();
-            let result = AssertUnwindSafe(wait_for_turn(turn, timeout))
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| Err("agent monitor panicked".to_string()));
-            runtime
-                .complete_turn(&launch_agent_id, &turn_id, result)
-                .await;
-        });
-        self.register_monitor(monitor_id, owner, task);
+                runtime.monitor_turn(&launch_agent_id, turn, timeout).await;
+            }
+        };
+        self.start_registered_monitor(monitor_id, owner, stop, accounting, task);
         Ok(())
+    }
+
+    pub(crate) fn spawn_starting_launch(
+        &self,
+        owner: String,
+        id: String,
+        session: SessionContext,
+        request: IsolatedSessionRequest,
+        timeout: Option<Duration>,
+    ) -> tokio::sync::oneshot::Receiver<Result<IsolatedSessionHandle, String>> {
+        let (ready, receiver) = tokio::sync::oneshot::channel();
+        let weak = self.downgrade();
+        let launch_owner = owner.clone();
+        let launch_id = id.clone();
+        let (stop, stops) = self
+            .lock()
+            .agents
+            .get(&id)
+            .map(|agent| (agent.owner_stop.clone(), launch_stops(agent)))
+            .unwrap_or_default();
+        let task = async move {
+            if let Some(runtime) = weak.upgrade() {
+                match runtime
+                    .launch_agent(&launch_owner, &launch_id, session, request, stops)
+                    .await
+                {
+                    Ok((handle, turn)) => {
+                        let _ = ready.send(Ok(handle));
+                        runtime.monitor_turn(&launch_id, turn, timeout).await;
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
+                }
+            }
+        };
+        self.start_registered_monitor(
+            format!("launch:{id}"),
+            owner,
+            stop,
+            Arc::new(AtomicBool::new(true)),
+            task,
+        );
+        receiver
+    }
+
+    async fn launch_agent(
+        &self,
+        owner: &str,
+        id: &str,
+        session: SessionContext,
+        request: IsolatedSessionRequest,
+        stops: Vec<AbortSignal>,
+    ) -> Result<(IsolatedSessionHandle, IsolatedSessionTurnHandle), String> {
+        {
+            let state = self.lock();
+            let agent = owned_agent(&state, owner, id).map_err(|error| error.to_string())?;
+            if !matches!(agent.state, AgentState::Starting | AgentState::Interrupting) {
+                return Err(LaunchError::LaunchCancelled(id.to_string()).to_string());
+            }
+        }
+        let result = session
+            .launch_isolated_session_until_stop(request, stops)
+            .await;
+        let handle = match result {
+            Ok(handle) => handle,
+            Err(error) => {
+                if self.is_agent_aborted(id) {
+                    self.interrupt_launch(
+                        id,
+                        "Agent interrupted because the parent session was stopped.",
+                    )
+                    .await;
+                } else {
+                    self.fail_launch(id, error.to_string()).await;
+                }
+                return Err(error.to_string());
+            }
+        };
+        let turn = match self.attach_handle(owner, id, handle.clone()).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                let _ = handle.initial_turn().abort();
+                return Err(error.to_string());
+            }
+        };
+        Ok((handle, turn))
+    }
+
+    fn start_registered_monitor(
+        &self,
+        id: String,
+        owner: String,
+        stop: Option<AbortSignal>,
+        accounting: Arc<AtomicBool>,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let (begin, registered) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if registered.await.is_ok() {
+                future.await;
+            }
+        });
+        self.register_monitor(id, owner, task, stop, accounting);
+        let _ = begin.send(());
     }
 
     fn register_monitor(
@@ -1690,6 +1836,8 @@ impl SubagentRuntime {
         monitor_id: String,
         owner: String,
         task: tokio::task::JoinHandle<()>,
+        stop: Option<AbortSignal>,
+        accounting: Arc<AtomicBool>,
     ) {
         let abort = task.abort_handle();
         let mut monitors = self
@@ -1705,15 +1853,23 @@ impl SubagentRuntime {
                 Arc::new(MonitorTask {
                     task: tokio::sync::Mutex::new(Some(task)),
                     abort,
+                    stop,
+                    accounting,
                 }),
             ),
         );
     }
 
-    async fn wait_for_admission(&self, id: &str) -> bool {
+    async fn wait_for_admission(&self, id: &str, stops: &[AbortSignal]) -> bool {
+        enum AdmissionDecision {
+            Admitted,
+            Aborted,
+            Wait,
+        }
+
         let mut changed = self.subscribe();
         loop {
-            let admitted = {
+            let decision = {
                 let mut state = self.lock();
                 let Some(agent) = state.agents.get(id) else {
                     return false;
@@ -1721,50 +1877,138 @@ impl SubagentRuntime {
                 if agent.state != AgentState::Queued {
                     return false;
                 }
-                let root = agent.root_session_id.clone();
-                let first_queued = state
-                    .agents
-                    .values()
-                    .filter(|candidate| {
-                        candidate.root_session_id == root && candidate.state == AgentState::Queued
-                    })
-                    .min_by(|left, right| {
-                        left.submission_seq
-                            .cmp(&right.submission_seq)
-                            .then_with(|| left.id.cmp(&right.id))
-                    })
-                    .map(|candidate| candidate.id.as_str());
-                let has_capacity =
-                    active_agents_for_root(&state, &root) < self.inner.limits.max_active_agents;
-                if first_queued == Some(id) && has_capacity {
+                if is_agent_owner_aborted(&state, agent)
+                    || stops.iter().any(AbortSignal::is_aborted)
+                {
                     let agent = state.agents.get_mut(id).expect("queued agent still exists");
-                    agent.state = AgentState::Starting;
-                    agent.updated_at = now_ms();
-                    true
+                    mark_agent_interrupted(
+                        agent,
+                        "Agent interrupted because the parent run was aborted.",
+                    );
+                    AdmissionDecision::Aborted
                 } else {
-                    false
+                    let root = agent.root_session_id.clone();
+                    let first_queued = state
+                        .agents
+                        .values()
+                        .filter(|candidate| {
+                            candidate.root_session_id == root
+                                && candidate.state == AgentState::Queued
+                        })
+                        .min_by(|left, right| {
+                            left.submission_seq
+                                .cmp(&right.submission_seq)
+                                .then_with(|| left.id.cmp(&right.id))
+                        })
+                        .map(|candidate| candidate.id.as_str());
+                    let has_capacity =
+                        active_agents_for_root(&state, &root) < self.inner.limits.max_active_agents;
+                    if first_queued == Some(id) && has_capacity {
+                        let agent = state.agents.get_mut(id).expect("queued agent still exists");
+                        agent.state = AgentState::Starting;
+                        agent.updated_at = now_ms();
+                        AdmissionDecision::Admitted
+                    } else {
+                        AdmissionDecision::Wait
+                    }
                 }
             };
-            if admitted {
-                if let Err(error) = self.checkpoint_agent(id).await {
-                    self.fail_launch(
-                        id,
-                        format!("could not persist queued-agent admission: {error}"),
-                    )
-                    .await;
+            match decision {
+                AdmissionDecision::Aborted => {
+                    let _ = self.checkpoint_agent(id).await;
+                    self.wake();
                     return false;
                 }
-                self.wake();
-                return true;
+                AdmissionDecision::Admitted => {
+                    if let Err(error) = self.checkpoint_agent(id).await {
+                        self.fail_launch(
+                            id,
+                            format!("could not persist queued-agent admission: {error}"),
+                        )
+                        .await;
+                        return false;
+                    }
+                    self.wake();
+                    return true;
+                }
+                AdmissionDecision::Wait => {}
             }
-            if changed.changed().await.is_err() {
-                return false;
+            tokio::select! {
+                () = wait_for_stop(stops) => {},
+                changed = changed.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                }
             }
         }
     }
 
-    async fn fail_launch(&self, id: &str, error: String) {
+    // The registered task owns the admitted turn through usage accounting; dropping
+    // a command/tool's readiness waiter must not abandon that work.
+    fn own_admission<T: Send + 'static>(
+        &self,
+        owner: String,
+        id: String,
+        stop: Option<AbortSignal>,
+        timeout: Option<Duration>,
+        admission: impl std::future::Future<
+            Output = Result<(T, Option<IsolatedSessionTurnHandle>), String>,
+        > + Send
+        + 'static,
+    ) -> tokio::sync::oneshot::Receiver<Result<T, String>> {
+        let (ready, receiver) = tokio::sync::oneshot::channel();
+        let weak = self.downgrade();
+        let task = async move {
+            match admission.await {
+                Ok((receipt, turn)) => {
+                    let _ = ready.send(Ok(receipt));
+                    if let Some(turn) = turn
+                        && let Some(runtime) = weak.upgrade()
+                    {
+                        runtime.monitor_turn(&id, turn, timeout).await;
+                    }
+                }
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            }
+        };
+        self.start_registered_monitor(
+            format!("admit:{}", Uuid::now_v7()),
+            owner,
+            stop,
+            Arc::new(AtomicBool::new(true)),
+            task,
+        );
+        receiver
+    }
+
+    fn is_agent_aborted(&self, id: &str) -> bool {
+        let state = self.lock();
+        state.agents.get(id).is_some_and(|agent| {
+            is_agent_owner_aborted(&state, agent) || agent.state == AgentState::Interrupting
+        })
+    }
+
+    async fn interrupt_launch(&self, id: &str, summary: &str) {
         {
+            let mut state = self.lock();
+            let Some(agent) = state.agents.get_mut(id) else {
+                return;
+            };
+            if agent.state == AgentState::Interrupted {
+                return;
+            }
+            mark_agent_interrupted(agent, summary);
+        }
+        self.abort_progress_monitor(id);
+        let _ = self.checkpoint_agent(id).await;
+        self.wake();
+    }
+
+    async fn fail_launch(&self, id: &str, error: String) {
+        let notification = {
             let mut state = self.lock();
             let Some(agent) = state.agents.get_mut(id) else {
                 return;
@@ -1784,10 +2028,13 @@ impl SubagentRuntime {
                 truncated,
                 usage: Usage::default(),
             });
-        }
+            TurnNotification::from_agent(agent)
+        };
         self.abort_progress_monitor(id);
         let _ = self.checkpoint_agent(id).await;
-        self.notify_parent_if_joined(id).await;
+        if let Some(notification) = notification {
+            self.notify_parent_if_joined(id, notification).await;
+        }
         self.wake();
     }
 
@@ -1797,8 +2044,22 @@ impl SubagentRuntime {
         id: &str,
         task: String,
     ) -> Result<(bool, String), String> {
+        let stop = owner_stop_signal(&self.lock(), owner)?;
+        let submission = self.lock_turn_submission(owner, id).await?;
+        self.follow_up_until_stop(owner, id, task, stop, submission)
+            .await
+    }
+
+    async fn follow_up_until_stop(
+        &self,
+        owner: &str,
+        id: &str,
+        task: String,
+        stop: Option<AbortSignal>,
+        submission: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(bool, String), String> {
         self.wait_for_recovered_handle(owner, id).await?;
-        let (handle, profile_timeout, reserved_state) = {
+        let (handle, profile_timeout, reserved_state, stops) = {
             let mut state = self.lock();
             let (should_reserve, root_session_id) = {
                 let agent = owned_agent(&state, owner, id)?;
@@ -1821,125 +2082,132 @@ impl SubagentRuntime {
                 .ok_or_else(|| LaunchError::NotLaunched(id.to_string()).to_string())?;
             let profile_timeout = agent.profile.timeout;
             let reserved_state = should_reserve.then_some(agent.state);
-            if should_reserve {
+            let local_stop = if should_reserve {
                 agent.state = AgentState::Starting;
                 agent.updated_at = now_ms();
-            }
-            (handle, profile_timeout, reserved_state)
+                agent.launch_abort = AbortHandle::new().0;
+                Some(agent.launch_abort.signal())
+            } else {
+                None
+            };
+            let stops = stop.iter().cloned().chain(local_stop).collect();
+            (handle, profile_timeout, reserved_state, stops)
         };
-        struct FollowUpReservationGuard<'a> {
-            runtime: &'a SubagentRuntime,
-            owner: String,
-            id: String,
-            previous: Option<AgentState>,
-        }
-
-        impl Drop for FollowUpReservationGuard<'_> {
-            fn drop(&mut self) {
-                let Some(previous) = self.previous.take() else {
-                    return;
-                };
-                let restored = {
-                    let mut state = self.runtime.lock();
-                    if let Ok(agent) = owned_agent_mut(&mut state, &self.owner, &self.id)
-                        && agent.state == AgentState::Starting
-                        && agent.current_turn.is_none()
-                    {
-                        agent.state = previous;
-                        agent.updated_at = now_ms();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if restored {
-                    self.runtime.wake();
-                }
-            }
-        }
-
-        let mut reservation_guard = FollowUpReservationGuard {
-            runtime: self,
+        let mut reservation_guard = TurnReservation {
+            runtime: self.clone(),
             owner: owner.to_string(),
             id: id.to_string(),
             previous: reserved_state,
         };
         if reserved_state.is_some() {
             if let Err(error) = self.checkpoint_agent(id).await {
-                let previous = reservation_guard.previous.take();
-                let restored = {
-                    let mut state = self.lock();
-                    if let Some(previous) = previous
-                        && let Ok(agent) = owned_agent_mut(&mut state, owner, id)
-                        && agent.state == AgentState::Starting
-                        && agent.current_turn.is_none()
-                    {
-                        agent.state = previous;
-                        agent.updated_at = now_ms();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if restored {
-                    self.wake();
-                }
+                drop(reservation_guard);
                 return Err(format!("could not persist follow-up admission: {error}"));
             }
             self.wake();
         }
-        let follow_up = match handle.follow_up(CustomMessageContent::Text(task)).await {
-            Ok(follow_up) => follow_up,
-            Err(error) => {
-                if let Some(previous) = reservation_guard.previous.take() {
-                    {
-                        let mut state = self.lock();
-                        if let Ok(agent) = owned_agent_mut(&mut state, owner, id)
-                            && agent.state == AgentState::Starting
-                            && agent.current_turn.is_none()
-                        {
-                            agent.state = previous;
-                            agent.updated_at = now_ms();
+        let runtime = self.clone();
+        let owned_parent = owner.to_string();
+        let owned_id = id.to_string();
+        self.own_admission(
+            owner.to_string(),
+            id.to_string(),
+            stop.clone(),
+            profile_timeout,
+            async move {
+                let owner = owned_parent.as_str();
+                let id = owned_id.as_str();
+                let _submission = submission;
+                let follow_up = match handle
+                    .follow_up_until_stop(CustomMessageContent::Text(task), stops)
+                    .await
+                {
+                    Ok(follow_up) => follow_up,
+                    Err(error) => {
+                        if reservation_guard.restore() {
+                            let _ = runtime.checkpoint_agent(id).await;
                         }
+                        return Err(error.to_string());
                     }
-                    let _ = self.checkpoint_agent(id).await;
-                    self.wake();
+                };
+                let turn_id = follow_up.receipt.turn_id.as_str().to_string();
+                if follow_up.receipt.started || reserved_state.is_some() {
+                    runtime
+                        .wait_until_old_turn_settles(owner, id, &turn_id)
+                        .await?;
+                    {
+                        let mut state = runtime.lock();
+                        let agent = owned_agent_mut(&mut state, owner, id)?;
+                        agent.current_turn = Some(follow_up.turn.clone());
+                        if agent.state != AgentState::Interrupting {
+                            agent.state = AgentState::Running;
+                        }
+                        agent.suspend_reason = None;
+                        agent.owner_stop = stop;
+                        agent.recovery_stop = None;
+                        let now = now_ms();
+                        agent.updated_at = now;
+                        agent.live.active_tool = None;
+                        agent.live.streaming_text.clear();
+                        agent.live.streaming_preview = None;
+                        agent.live.started_at_ms = Some(now);
+                    }
+                    reservation_guard.disarm();
+                    if runtime
+                        .lock()
+                        .agents
+                        .get(id)
+                        .is_some_and(|agent| agent.state == AgentState::Interrupting)
+                    {
+                        let _ = follow_up.turn.abort();
+                    }
+                    if let Err(error) = runtime.checkpoint_agent(id).await {
+                        runtime.record_warnings(
+                            id,
+                            vec![format!("could not persist active follow-up: {error}")],
+                        );
+                    }
+                    runtime.wake();
+                    runtime.spawn_progress_observer(owner.to_string(), id.to_string(), handle);
+                    return Ok(((follow_up.receipt.started, turn_id), Some(follow_up.turn)));
                 }
-                return Err(error.to_string());
+                reservation_guard.disarm();
+                Ok(((follow_up.receipt.started, turn_id), None))
+            },
+        )
+        .await
+        .map_err(|_| "subagent turn admission was cancelled".to_string())?
+    }
+
+    async fn lock_turn_submission(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        let gate = Arc::clone(&owned_agent(&self.lock(), owner, id)?.submission_gate);
+        Ok(gate.lock_owned().await)
+    }
+
+    async fn wait_until_old_turn_settles(
+        &self,
+        owner: &str,
+        id: &str,
+        turn: &str,
+    ) -> Result<(), String> {
+        let mut changed = self.subscribe();
+        loop {
+            let pending = owned_agent(&self.lock(), owner, id)?
+                .current_turn
+                .as_ref()
+                .is_some_and(|current| current.id().as_str() != turn);
+            if !pending {
+                return Ok(());
             }
-        };
-        let turn_id = follow_up.receipt.turn_id.as_str().to_string();
-        if follow_up.receipt.started || reserved_state.is_some() {
-            {
-                let mut state = self.lock();
-                let agent = owned_agent_mut(&mut state, owner, id)?;
-                agent.current_turn = Some(follow_up.turn.clone());
-                agent.state = AgentState::Running;
-                agent.suspend_reason = None;
-                let now = now_ms();
-                agent.updated_at = now;
-                agent.live.active_tool = None;
-                agent.live.streaming_text.clear();
-                agent.live.streaming_preview = None;
-                agent.live.started_at_ms = Some(now);
-            }
-            reservation_guard.previous = None;
-            if let Err(error) = self.checkpoint_agent(id).await {
-                let _ = follow_up.turn.abort();
-                return Err(format!("could not persist active follow-up: {error}"));
-            }
-            self.wake();
-            self.spawn_progress_observer(owner.to_string(), id.to_string(), handle);
-            self.spawn_monitor(
-                owner.to_string(),
-                id.to_string(),
-                follow_up.turn,
-                profile_timeout,
-            );
-        } else {
-            reservation_guard.previous = None;
+            changed
+                .changed()
+                .await
+                .map_err(|_| "subagent turn monitor closed".to_string())?;
         }
-        Ok((follow_up.receipt.started, turn_id))
     }
 
     async fn wait_for_recovered_handle(&self, owner: &str, id: &str) -> Result<(), String> {
@@ -2026,7 +2294,7 @@ impl SubagentRuntime {
         sender_session_id: &str,
         message: String,
     ) -> Result<Value, String> {
-        let (agent_id, parent_session_id, root_session_id, root, parent) = {
+        let (agent_id, parent_session_id, root_session_id, root, parent, stop) = {
             let state = self.lock();
             let agent_id = state.assignments.get(sender_session_id).ok_or_else(|| {
                 "target \"parent\" is available only inside an assigned agent".to_string()
@@ -2035,6 +2303,9 @@ impl SubagentRuntime {
                 .agents
                 .get(agent_id)
                 .ok_or_else(|| LaunchError::UnknownAgent(agent_id.clone()).to_string())?;
+            if is_agent_owner_aborted(&state, agent) {
+                return Err("parent session run was aborted".to_string());
+            }
             (
                 agent.id.clone(),
                 agent.parent_session_id.clone(),
@@ -2048,6 +2319,7 @@ impl SubagentRuntime {
                     .sessions
                     .get(&agent.parent_session_id)
                     .map(|registered| registered.session.clone()),
+                agent.owner_stop.clone(),
             )
         };
         let event = persist_message_event(
@@ -2058,9 +2330,17 @@ impl SubagentRuntime {
             &message,
         )
         .await?;
+        {
+            let state = self.lock();
+            if let Some(agent) = state.agents.get(&agent_id)
+                && is_agent_owner_aborted(&state, agent)
+            {
+                return Err("parent session run was aborted".to_string());
+            }
+        }
         let parent = parent.ok_or_else(|| "parent session is no longer available".to_string())?;
         parent
-            .send_message(
+            .send_message_until_stop(
                 CustomMessageInput {
                     custom_type: "agent_message".into(),
                     content: CustomMessageContent::Text(format!(
@@ -2073,6 +2353,7 @@ impl SubagentRuntime {
                     trigger_turn: Some(true),
                     deliver_as: Some(MessageDelivery::Steer),
                 },
+                stop,
             )
             .await
             .map_err(|error| format!("could not project collaboration message: {error}"))?;
@@ -2164,6 +2445,8 @@ impl SubagentRuntime {
         id: &str,
         task: Option<String>,
     ) -> Result<(bool, String), String> {
+        let stop = owner_stop_signal(&self.lock(), owner)?;
+        let submission = self.lock_turn_submission(owner, id).await?;
         self.wait_for_recovered_handle(owner, id).await?;
         enum ResumeMode {
             QueuedLaunch {
@@ -2175,6 +2458,7 @@ impl SubagentRuntime {
             ContinueInPlace {
                 handle: IsolatedSessionHandle,
                 profile_timeout: Option<Duration>,
+                stops: Vec<AbortSignal>,
             },
         }
         let mode = {
@@ -2212,6 +2496,9 @@ impl SubagentRuntime {
                 let timeout = agent.profile.timeout;
                 agent.state = AgentState::Queued;
                 agent.suspend_reason = None;
+                agent.owner_stop = stop.clone();
+                agent.recovery_stop = None;
+                agent.launch_abort = AbortHandle::new().0;
                 agent.updated_at = now_ms();
                 ResumeMode::QueuedLaunch {
                     session,
@@ -2238,9 +2525,16 @@ impl SubagentRuntime {
                 let profile_timeout = agent.profile.timeout;
                 agent.state = AgentState::Starting;
                 agent.updated_at = now_ms();
+                agent.launch_abort = AbortHandle::new().0;
+                let stops = stop
+                    .iter()
+                    .cloned()
+                    .chain([agent.launch_abort.signal()])
+                    .collect();
                 ResumeMode::ContinueInPlace {
                     handle,
                     profile_timeout,
+                    stops,
                 }
             }
         };
@@ -2262,106 +2556,93 @@ impl SubagentRuntime {
                 .map_err(|error| error.to_string())?;
                 Ok((true, id.to_string()))
             }
-            ResumeMode::FollowUp(task) => self.follow_up(owner, id, task).await,
+            ResumeMode::FollowUp(task) => {
+                self.follow_up_until_stop(owner, id, task, stop, submission)
+                    .await
+            }
             ResumeMode::ContinueInPlace {
                 handle,
                 profile_timeout,
+                stops,
             } => {
-                struct ResumeReservationGuard<'a> {
-                    runtime: &'a SubagentRuntime,
-                    owner: String,
-                    id: String,
-                    armed: bool,
-                }
-
-                impl Drop for ResumeReservationGuard<'_> {
-                    fn drop(&mut self) {
-                        if !self.armed {
-                            return;
-                        }
-                        let restored = {
-                            let mut state = self.runtime.lock();
-                            if let Ok(agent) = owned_agent_mut(&mut state, &self.owner, &self.id)
-                                && agent.state == AgentState::Starting
-                                && agent.current_turn.is_none()
-                            {
-                                agent.state = AgentState::Suspended;
-                                agent.updated_at = now_ms();
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if restored {
-                            self.runtime.wake();
-                        }
-                    }
-                }
-
-                let mut reservation_guard = ResumeReservationGuard {
-                    runtime: self,
+                let mut reservation_guard = TurnReservation {
+                    runtime: self.clone(),
                     owner: owner.to_string(),
                     id: id.to_string(),
-                    armed: true,
+                    previous: Some(AgentState::Suspended),
                 };
                 if let Err(error) = self.checkpoint_agent(id).await {
                     drop(reservation_guard);
                     return Err(format!("could not persist resume admission: {error}"));
                 }
                 self.wake();
-                let resumed = match handle.continue_suspended().await {
-                    Ok(resumed) => resumed,
-                    Err(error) => {
-                        reservation_guard.armed = false;
-                        {
-                            let mut state = self.lock();
-                            if let Ok(agent) = owned_agent_mut(&mut state, owner, id)
-                                && agent.state == AgentState::Starting
-                                && agent.current_turn.is_none()
-                            {
-                                agent.state = AgentState::Suspended;
-                                agent.updated_at = now_ms();
-                            }
-                        }
-                        let _ = self.checkpoint_agent(id).await;
-                        self.wake();
-                        return Err(error.to_string());
-                    }
-                };
-                let turn_id = resumed.receipt.turn_id.as_str().to_string();
-                {
-                    let mut state = self.lock();
-                    let agent = owned_agent_mut(&mut state, owner, id)?;
-                    agent.current_turn = Some(resumed.turn.clone());
-                    agent.state = AgentState::Running;
-                    agent.suspend_reason = None;
-                    let now = now_ms();
-                    agent.updated_at = now;
-                    agent.live.active_tool = None;
-                    agent.live.streaming_text.clear();
-                    agent.live.streaming_preview = None;
-                    agent.live.started_at_ms = Some(now);
-                }
-                reservation_guard.armed = false;
-                if let Err(error) = self.checkpoint_agent(id).await {
-                    let _ = resumed.turn.abort();
-                    return Err(format!("could not persist resumed turn: {error}"));
-                }
-                self.wake();
-                self.spawn_progress_observer(owner.to_string(), id.to_string(), handle);
-                self.spawn_monitor(
+                let runtime = self.clone();
+                let owned_parent = owner.to_string();
+                let owned_id = id.to_string();
+                self.own_admission(
                     owner.to_string(),
                     id.to_string(),
-                    resumed.turn,
+                    stop.clone(),
                     profile_timeout,
-                );
-                Ok((resumed.receipt.started, turn_id))
+                    async move {
+                        let owner = owned_parent.as_str();
+                        let id = owned_id.as_str();
+                        let _submission = submission;
+                        let resumed = match handle.continue_suspended_until_stop(stops).await {
+                            Ok(resumed) => resumed,
+                            Err(error) => {
+                                if reservation_guard.restore() {
+                                    let _ = runtime.checkpoint_agent(id).await;
+                                }
+                                return Err(error.to_string());
+                            }
+                        };
+                        let turn_id = resumed.receipt.turn_id.as_str().to_string();
+                        {
+                            let mut state = runtime.lock();
+                            let agent = owned_agent_mut(&mut state, owner, id)?;
+                            agent.current_turn = Some(resumed.turn.clone());
+                            if agent.state != AgentState::Interrupting {
+                                agent.state = AgentState::Running;
+                            }
+                            agent.suspend_reason = None;
+                            agent.owner_stop = stop;
+                            agent.recovery_stop = None;
+                            let now = now_ms();
+                            agent.updated_at = now;
+                            agent.live.active_tool = None;
+                            agent.live.streaming_text.clear();
+                            agent.live.streaming_preview = None;
+                            agent.live.started_at_ms = Some(now);
+                        }
+                        reservation_guard.disarm();
+                        if runtime
+                            .lock()
+                            .agents
+                            .get(id)
+                            .is_some_and(|agent| agent.state == AgentState::Interrupting)
+                        {
+                            let _ = resumed.turn.abort();
+                        }
+                        if let Err(error) = runtime.checkpoint_agent(id).await {
+                            runtime.record_warnings(
+                                id,
+                                vec![format!("could not persist resumed turn: {error}")],
+                            );
+                        }
+                        runtime.wake();
+                        runtime.spawn_progress_observer(owner.to_string(), id.to_string(), handle);
+                        Ok(((resumed.receipt.started, turn_id), Some(resumed.turn)))
+                    },
+                )
+                .await
+                .map_err(|_| "subagent turn admission was cancelled".to_string())?
             }
         }
     }
 
     pub(crate) async fn interrupt(&self, owner: &str, id: &str) -> Result<AgentSnapshot, String> {
-        let (turn, abort_launch, immediate) = {
+        let (turn, abort_launch, immediate, notification) = {
             let mut state = self.lock();
             let agent = owned_agent_mut(&mut state, owner, id)?;
             if agent.state == AgentState::Suspended {
@@ -2376,10 +2657,18 @@ impl SubagentRuntime {
                     truncated: false,
                     usage: Usage::default(),
                 });
-                (None, true, Some(snapshot(agent)))
-            } else if matches!(agent.state, AgentState::Queued | AgentState::Starting)
-                && agent.current_turn.is_none()
-            {
+                (
+                    None,
+                    true,
+                    Some(snapshot(agent)),
+                    TurnNotification::from_agent(agent),
+                )
+            } else if agent.state == AgentState::Starting && agent.current_turn.is_none() {
+                agent.launch_abort.abort();
+                agent.state = AgentState::Interrupting;
+                agent.updated_at = now_ms();
+                (None, false, None, None)
+            } else if agent.state == AgentState::Queued && agent.current_turn.is_none() {
                 agent.state = AgentState::Interrupted;
                 agent.suspend_reason = None;
                 agent.updated_at = now_ms();
@@ -2390,7 +2679,12 @@ impl SubagentRuntime {
                     truncated: false,
                     usage: Usage::default(),
                 });
-                (None, true, Some(snapshot(agent)))
+                (
+                    None,
+                    true,
+                    Some(snapshot(agent)),
+                    TurnNotification::from_agent(agent),
+                )
             } else {
                 let Some(turn) = agent
                     .current_turn
@@ -2401,7 +2695,7 @@ impl SubagentRuntime {
                 };
                 agent.state = AgentState::Interrupting;
                 agent.updated_at = now_ms();
-                (Some(turn), false, None)
+                (Some(turn), false, None, None)
             }
         };
         if abort_launch
@@ -2418,8 +2712,8 @@ impl SubagentRuntime {
             turn.abort().map_err(|error| error.to_string())?;
         }
         self.checkpoint_agent(id).await?;
-        if immediate.is_some() {
-            self.notify_parent_if_joined(id).await;
+        if let Some(notification) = notification {
+            self.notify_parent_if_joined(id, notification).await;
         }
         self.wake();
         if let Some(snapshot) = immediate {
@@ -2606,30 +2900,48 @@ impl SubagentRuntime {
         }
     }
 
+    /// Wait only for monitors whose real Stop boundary has been invalidated.
+    /// A settlement hook never cancels new work or manufactures a new cutoff.
+    pub(crate) async fn drain_stopped_monitors(&self, owner: &str) {
+        let tasks = self
+            .inner
+            .monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|(task_owner, task)| {
+                task_owner == owner
+                    && !task.abort.is_finished()
+                    && task.stop.as_ref().is_some_and(AbortSignal::is_aborted)
+                    && task.accounting.load(Ordering::Acquire)
+            })
+            .map(|(_, task)| Arc::clone(task))
+            .collect::<Vec<_>>();
+        // Child usage must be recorded before the owner's isolated turn samples its
+        // journal. No task here is owned by the current turn's own parent.
+        futures::future::join_all(tasks.iter().map(|task| task.wait())).await;
+    }
+
     pub(crate) fn close_owner(&self, owner: &str) {
-        let (handles, active_turn_agents) = {
+        let handles = {
             let mut state = self.lock();
             state.closing_owners.insert(owner.to_string());
             let mut handles = Vec::new();
-            let mut active_turn_agents = HashSet::new();
             for agent in state.agents.values() {
                 if (agent.parent_session_id == owner || agent.root_session_id == owner)
+                    && agent.state.is_active()
                     && let Some(turn) = agent.current_turn.as_ref()
                 {
-                    active_turn_agents.insert(agent.id.clone());
-                    if agent.state.is_active() {
-                        handles.push(turn.clone());
-                    }
+                    handles.push(turn.clone());
                 }
             }
-            (handles, active_turn_agents)
+            handles
         };
         for handle in handles {
             let _ = handle.abort();
         }
-        // Immediately cancel progress, recovery, and still-queued launch monitors, while
-        // letting active turn monitors settle their aborted turn checkpoint and `record_usage`
-        // call within `drain_monitors`'s bounded grace window.
+        // Stop observation and recovery immediately, but let launch/turn monitors
+        // finish their final checkpoint and accounting during the bounded drain.
         let immediate_abort = self
             .inner
             .monitors
@@ -2642,9 +2954,6 @@ impl SubagentRuntime {
                 }
                 if id.starts_with("progress:") || id.starts_with("recovery:") {
                     return true;
-                }
-                if let Some(agent_id) = id.strip_prefix("launch:") {
-                    return !active_turn_agents.contains(agent_id);
                 }
                 false
             })
@@ -2696,7 +3005,7 @@ impl SubagentRuntime {
     }
 
     async fn complete_turn(&self, id: &str, turn_id: &str, result: Result<TurnCompletion, String>) {
-        let (parent_handle, usage, owner_closing) = {
+        let (parent_handle, usage, notification) = {
             let mut state = self.lock();
             let Some(agent) = state.agents.get_mut(id) else {
                 return;
@@ -2704,6 +3013,7 @@ impl SubagentRuntime {
             if agent.current_turn.as_ref().map(|turn| turn.id().as_str()) != Some(turn_id) {
                 return;
             }
+            let prev_state = agent.state;
             let completion = result.unwrap_or_else(|error| TurnCompletion {
                 outcome: None,
                 state: AgentState::Failed,
@@ -2731,14 +3041,20 @@ impl SubagentRuntime {
                 usage: usage.clone(),
             });
             let owner = agent.parent_session_id.clone();
-            let owner_closing = state.closing_owners.contains(&owner);
+            let externally_aborted = completion.state == AgentState::Interrupted
+                && prev_state != AgentState::Interrupting;
+            let owner_aborted = is_agent_owner_aborted(&state, state.agents.get(id).unwrap());
             (
                 state
                     .sessions
                     .get(&owner)
                     .map(|registered| registered.session.clone()),
                 usage,
-                owner_closing,
+                if externally_aborted || owner_aborted {
+                    None
+                } else {
+                    TurnNotification::from_agent(&state.agents[id])
+                },
             )
         };
         self.abort_progress_monitor(id);
@@ -2755,19 +3071,24 @@ impl SubagentRuntime {
                 )
                 .await;
         }
-        if !owner_closing {
-            self.notify_parent_if_joined(id).await;
+        if let Some(notification) = notification {
+            self.notify_parent_if_joined(id, notification).await;
         }
         self.wake();
     }
 
-    async fn notify_parent_if_joined(&self, id: &str) {
+    async fn notify_parent_if_joined(
+        &self,
+        id: &str,
+        TurnNotification { report, stop }: TurnNotification,
+    ) {
         let notification = {
             let state = self.lock();
             let Some(agent) = state.agents.get(id) else {
                 return;
             };
             if agent.detached
+                || is_agent_owner_aborted(&state, agent)
                 || state
                     .active_waits
                     .get(&agent.parent_session_id)
@@ -2777,17 +3098,22 @@ impl SubagentRuntime {
             {
                 return;
             }
-            let Some(report) = agent.last_report.clone() else {
+            if stop.as_ref().is_some_and(AbortSignal::is_aborted) {
                 return;
-            };
+            }
             let Some(parent) = state.sessions.get(&agent.parent_session_id) else {
                 return;
             };
-            (parent.session.clone(), agent.profile.name.clone(), report)
+            (
+                parent.session.clone(),
+                agent.profile.name.clone(),
+                report,
+                stop,
+            )
         };
-        let (parent_session, agent_name, report) = notification;
+        let (parent_session, agent_name, report, stop) = notification;
         if let Err(error) = parent_session
-            .send_message(
+            .send_message_until_stop(
                 CustomMessageInput {
                     custom_type: "agent_settled".into(),
                     content: CustomMessageContent::Text(format!(
@@ -2804,8 +3130,10 @@ impl SubagentRuntime {
                     trigger_turn: Some(true),
                     deliver_as: None,
                 },
+                stop.clone(),
             )
             .await
+            && !stop.as_ref().is_some_and(AbortSignal::is_aborted)
         {
             if let Some(agent) = self.lock().agents.get_mut(id) {
                 agent
@@ -2815,6 +3143,65 @@ impl SubagentRuntime {
             let _ = self.checkpoint_agent(id).await;
             self.wake();
         }
+    }
+}
+
+struct TurnNotification {
+    report: AgentTaskReport,
+    stop: Option<AbortSignal>,
+}
+
+impl TurnNotification {
+    fn from_agent(agent: &AgentRecord) -> Option<Self> {
+        Some(Self {
+            report: agent.last_report.clone()?,
+            stop: agent.owner_stop.clone(),
+        })
+    }
+}
+
+struct TurnReservation {
+    runtime: SubagentRuntime,
+    owner: String,
+    id: String,
+    previous: Option<AgentState>,
+}
+
+impl TurnReservation {
+    fn disarm(&mut self) {
+        self.previous = None;
+    }
+
+    fn restore(&mut self) -> bool {
+        let Some(previous) = self.previous.take() else {
+            return false;
+        };
+        let mut state = self.runtime.lock();
+        let Ok(agent) = owned_agent_mut(&mut state, &self.owner, &self.id) else {
+            return false;
+        };
+        if agent.current_turn.is_some() {
+            return false;
+        }
+        match agent.state {
+            AgentState::Starting => {
+                agent.state = previous;
+                agent.updated_at = now_ms();
+            }
+            AgentState::Interrupting => {
+                mark_agent_interrupted(agent, "Agent interrupted before its next turn.")
+            }
+            _ => return false,
+        }
+        drop(state);
+        self.runtime.wake();
+        true
+    }
+}
+
+impl Drop for TurnReservation {
+    fn drop(&mut self) {
+        let _ = self.restore();
     }
 }
 
@@ -2883,6 +3270,61 @@ async fn wait_for_turn(
         suspend_reason,
         text,
     })
+}
+
+fn owner_stop_signal(
+    state: &RuntimeState,
+    session_id: &str,
+) -> Result<Option<AbortSignal>, String> {
+    state.sessions.get(session_id).map_or(Ok(None), |owner| {
+        owner
+            .session
+            .stop_signal()
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn launch_stops(agent: &AgentRecord) -> Vec<AbortSignal> {
+    agent
+        .owner_stop
+        .iter()
+        .chain(agent.recovery_stop.iter())
+        .cloned()
+        .chain([agent.launch_abort.signal()])
+        .collect()
+}
+
+async fn wait_for_stop(stops: &[AbortSignal]) {
+    let _ = futures::future::select_all(stops.iter().map(|stop| Box::pin(stop.wait()))).await;
+}
+
+fn is_agent_owner_aborted(state: &RuntimeState, agent: &AgentRecord) -> bool {
+    state.closing_owners.contains(&agent.parent_session_id)
+        || state.closing_owners.contains(&agent.root_session_id)
+        || agent
+            .owner_stop
+            .as_ref()
+            .is_some_and(AbortSignal::is_aborted)
+        || agent
+            .recovery_stop
+            .as_ref()
+            .is_some_and(AbortSignal::is_aborted)
+}
+
+fn mark_agent_interrupted(agent: &mut AgentRecord, summary: &str) {
+    agent.state = AgentState::Interrupted;
+    agent.suspend_reason = None;
+    agent.pending_request = None;
+    agent.updated_at = now_ms();
+    agent.live.active_tool = None;
+    agent.live.streaming_preview = None;
+    agent.last_report = Some(AgentTaskReport {
+        turn_id: None,
+        outcome: TaskOutcome::Interrupted,
+        summary: summary.to_string(),
+        truncated: false,
+        usage: Usage::default(),
+    });
 }
 
 fn owned_agent<'a>(
@@ -3818,6 +4260,7 @@ mod tests {
                 &self,
                 _scope: PluginContextScope,
                 _request: IsolatedSessionRequest,
+                _stops: Vec<pi_core::AbortSignal>,
             ) -> PluginContextResult<IsolatedSessionId> {
                 Ok(IsolatedSessionId::new("isolated-child-1"))
             }
@@ -3837,6 +4280,7 @@ mod tests {
                 &self,
                 message: CustomMessageInput,
                 _options: SendMessageOptions,
+                _stop: Option<pi_core::AbortSignal>,
             ) -> PluginContextResult<()> {
                 self.sent_messages.lock().unwrap().push(message);
                 Ok(())
@@ -4003,6 +4447,7 @@ mod tests {
                 &self,
                 _scope: PluginContextScope,
                 _request: IsolatedSessionRequest,
+                _stops: Vec<pi_core::AbortSignal>,
             ) -> PluginContextResult<IsolatedSessionId> {
                 Ok(IsolatedSessionId::new("isolated-child-1"))
             }
@@ -4148,6 +4593,7 @@ mod tests {
                 &self,
                 _scope: PluginContextScope,
                 _request: IsolatedSessionRequest,
+                _stops: Vec<pi_core::AbortSignal>,
             ) -> PluginContextResult<IsolatedSessionId> {
                 Ok(IsolatedSessionId::new("isolated-child-shutdown"))
             }
@@ -4198,6 +4644,7 @@ mod tests {
                 &self,
                 message: CustomMessageInput,
                 _options: SendMessageOptions,
+                _stop: Option<pi_core::AbortSignal>,
             ) -> PluginContextResult<()> {
                 self.sent_messages.lock().unwrap().push(message);
                 Ok(())
@@ -4225,7 +4672,14 @@ mod tests {
             .attach_handle("root", &agent_id, handle)
             .await
             .unwrap();
-        runtime.spawn_monitor("root".to_string(), agent_id.clone(), turn, None);
+        let tracked = runtime.own_admission(
+            "root".to_string(),
+            agent_id.clone(),
+            None,
+            None,
+            async move { Ok(((), Some(turn))) },
+        );
+        tracked.await.unwrap().unwrap();
         tokio::task::yield_now().await;
 
         runtime.close_owner("root");
@@ -4243,5 +4697,270 @@ mod tests {
             access.sent_messages.lock().unwrap().is_empty(),
             "shutdown must not emit a joined completion message to a closing parent"
         );
+    }
+
+    #[tokio::test]
+    async fn parent_abort_suppresses_raced_completion_and_send_message_and_keeps_owner_reusable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use async_trait::async_trait;
+        use pi_core::AbortHandle;
+        use pi_plugin::{
+            CustomEntryInput, CustomEntryReceipt, IsolatedSessionId, IsolatedSessionTurnId,
+            ModelsContextAccess, PluginContextEpoch, PluginContextResult, PluginContextScope,
+            SessionContextAccess, UiContextAccess,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct AbortRaceAccess {
+            usage_entered: Arc<Notify>,
+            usage_release: Arc<Notify>,
+            block_usage: Arc<AtomicBool>,
+            usage_recorded: Arc<Mutex<Vec<Usage>>>,
+            sent_messages: Arc<Mutex<Vec<CustomMessageInput>>>,
+            stop: Mutex<Option<AbortSignal>>,
+            aborted_turns: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ModelsContextAccess for AbortRaceAccess {}
+        impl UiContextAccess for AbortRaceAccess {}
+
+        #[async_trait]
+        impl SessionContextAccess for AbortRaceAccess {
+            fn stop_signal(&self) -> Option<AbortSignal> {
+                self.stop.lock().unwrap().clone()
+            }
+
+            fn session_id(&self) -> PluginContextResult<String> {
+                Ok("root".to_string())
+            }
+
+            fn session_snapshot(&self) -> PluginContextResult<SessionSnapshot> {
+                Ok(SessionSnapshot::new(
+                    "root".to_string(),
+                    PathBuf::new(),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    raw_json(&json!({"id":"root","version":4})),
+                ))
+            }
+
+            async fn append_entries(
+                &self,
+                _entries: Vec<CustomEntryInput>,
+            ) -> PluginContextResult<Vec<String>> {
+                Ok(vec!["checkpoint".to_string()])
+            }
+
+            async fn append_entry_with_receipt(
+                &self,
+                _entry: CustomEntryInput,
+            ) -> PluginContextResult<CustomEntryReceipt> {
+                Ok(CustomEntryReceipt {
+                    id: "evt-1".to_string(),
+                    sequence: 1,
+                    timestamp_ms: 1,
+                })
+            }
+
+            async fn launch_isolated_session(
+                &self,
+                _scope: PluginContextScope,
+                _request: IsolatedSessionRequest,
+                _stops: Vec<pi_core::AbortSignal>,
+            ) -> PluginContextResult<IsolatedSessionId> {
+                Ok(IsolatedSessionId::new(format!(
+                    "isolated-{}",
+                    Uuid::now_v7()
+                )))
+            }
+
+            async fn wait_for_isolated_session_turn(
+                &self,
+                _scope: PluginContextScope,
+                _id: IsolatedSessionId,
+                _turn_id: IsolatedSessionTurnId,
+            ) -> PluginContextResult<IsolatedSessionOutcome> {
+                Ok(IsolatedSessionOutcome {
+                    session_id: "child-session".into(),
+                    messages: Vec::new(),
+                    stop: IsolatedSessionStop::Completed,
+                    usage: Usage {
+                        input: 5,
+                        output: 25,
+                        total_tokens: 30,
+                        ..Usage::default()
+                    },
+                })
+            }
+
+            fn abort_isolated_session_turn(
+                &self,
+                _scope: PluginContextScope,
+                _id: IsolatedSessionId,
+                turn_id: IsolatedSessionTurnId,
+            ) -> PluginContextResult<()> {
+                self.aborted_turns
+                    .lock()
+                    .unwrap()
+                    .push(turn_id.as_str().to_string());
+                Ok(())
+            }
+
+            async fn record_usage(
+                &self,
+                usage: Usage,
+                _details: Option<Arc<serde_json::value::RawValue>>,
+            ) -> PluginContextResult<()> {
+                if self.block_usage.load(Ordering::SeqCst) {
+                    self.usage_entered.notify_one();
+                    self.usage_release.notified().await;
+                }
+                self.usage_recorded.lock().unwrap().push(usage);
+                Ok(())
+            }
+
+            async fn send_message(
+                &self,
+                message: CustomMessageInput,
+                _options: SendMessageOptions,
+                _stop: Option<pi_core::AbortSignal>,
+            ) -> PluginContextResult<()> {
+                self.sent_messages.lock().unwrap().push(message);
+                Ok(())
+            }
+        }
+
+        let access = Arc::new(AbortRaceAccess {
+            block_usage: Arc::new(AtomicBool::new(true)),
+            ..AbortRaceAccess::default()
+        });
+        let epoch = PluginContextEpoch::new(access.clone());
+        let session = epoch.context().session;
+        let runtime = SubagentRuntime::default();
+        runtime.bind_session("root".to_string(), session.clone());
+
+        let (run_abort, run_signal) = AbortHandle::new();
+        *access.stop.lock().unwrap() = Some(run_signal);
+
+        let ticket = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        let agent_id = ticket.id().to_string();
+        let handle = session
+            .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                "work".into(),
+            )))
+            .await
+            .unwrap();
+        let turn = runtime
+            .attach_handle("root", &agent_id, handle)
+            .await
+            .unwrap();
+        runtime
+            .bind_child(&agent_id, "child-session")
+            .await
+            .unwrap();
+        let turn_id = turn.id().as_str().to_string();
+
+        // Simulate a child that finished with `Completed` right before the parent aborted
+        // while `complete_turn` is mid-way through `record_usage`.
+        let complete_task = tokio::spawn({
+            let runtime = runtime.clone();
+            let agent_id = agent_id.clone();
+            async move {
+                runtime
+                    .complete_turn(
+                        &agent_id,
+                        &turn_id,
+                        Ok(TurnCompletion {
+                            outcome: Some(IsolatedSessionOutcome {
+                                session_id: "child-session".into(),
+                                messages: Vec::new(),
+                                stop: IsolatedSessionStop::Completed,
+                                usage: Usage {
+                                    input: 5,
+                                    output: 25,
+                                    total_tokens: 30,
+                                    ..Usage::default()
+                                },
+                            }),
+                            state: AgentState::Idle,
+                            suspend_reason: None,
+                            text: "raced answer".into(),
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        access.usage_entered.notified().await;
+        // Parent aborts synchronously before `complete_turn` reaches `notify_parent_if_joined`.
+        run_abort.abort();
+
+        // Child attempting `send_message(target: "parent")` while parent is aborted must fail
+        // without injecting an `agent_message`.
+        let send_err = runtime
+            .send_message("child-session", "parent", "late child update".into())
+            .await
+            .unwrap_err();
+        assert!(send_err.contains("aborted"), "{send_err}");
+
+        access.usage_release.notify_one();
+        complete_task.await.unwrap();
+
+        assert_eq!(access.usage_recorded.lock().unwrap().len(), 1);
+        assert!(
+            access.sent_messages.lock().unwrap().is_empty(),
+            "raced child completion must not emit agent_settled after parent abort"
+        );
+
+        // Drain parent abort and start a fresh parent run: subsequent child completions work normally.
+        access.block_usage.store(false, Ordering::SeqCst);
+        let (_next_abort, next_signal) = AbortHandle::new();
+        *access.stop.lock().unwrap() = Some(next_signal);
+
+        let next_ticket = runtime
+            .begin_launch("root", builtin_profile("delegate"), 2, false)
+            .await
+            .unwrap();
+        let next_id = next_ticket.id().to_string();
+        let next_handle = session
+            .launch_isolated_session(IsolatedSessionRequest::new(CustomMessageContent::Text(
+                "fresh work".into(),
+            )))
+            .await
+            .unwrap();
+        let next_turn = runtime
+            .attach_handle("root", &next_id, next_handle)
+            .await
+            .unwrap();
+        runtime
+            .complete_turn(
+                &next_id,
+                next_turn.id().as_str(),
+                Ok(TurnCompletion {
+                    outcome: Some(IsolatedSessionOutcome {
+                        session_id: "child-session-2".into(),
+                        messages: Vec::new(),
+                        stop: IsolatedSessionStop::Completed,
+                        usage: Usage::default(),
+                    }),
+                    state: AgentState::Idle,
+                    suspend_reason: None,
+                    text: "fresh report".into(),
+                }),
+            )
+            .await;
+
+        let sent = access.sent_messages.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].custom_type, "agent_settled");
     }
 }

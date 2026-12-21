@@ -12,12 +12,13 @@ futures.workspace = true
 icu_collator = "2.3.1"
 icu_locale = "2.1"
 ryu-js = "1.0"
+djs-core = { git = "https://github.com/earendil-works/djs", rev = "21eda41a0258f8a9501971e0ecf0936f5e5fecdc", default-features = false, features = ["embed", "unicode"] }
+djs-prelude = { git = "https://github.com/earendil-works/djs", rev = "21eda41a0258f8a9501971e0ecf0936f5e5fecdc", default-features = false, features = ["raw", "embed", "unicode"] }
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-plugin-tool-search.workspace = true
 pi-tool-support.workspace = true
 pi-utils.workspace = true
-rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 serde_json.workspace = true
 serde_stacker.workspace = true
 serde.workspace = true

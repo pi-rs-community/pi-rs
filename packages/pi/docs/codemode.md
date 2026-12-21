@@ -1,6 +1,6 @@
 # Codemode
 
-The `codemode` tool runs JavaScript that calls tools and non-LLM models. It runs an async function body in a QuickJS sandbox, so top-level `await` and `return` work. Calls still running when the script ends are cancelled.
+The `codemode` tool runs JavaScript or TypeScript that calls tools and non-LLM models. It runs an async function body in a [DJS](https://github.com/earendil-works/djs) sandbox, so top-level `await` and `return` work. Scripts run in strict mode with UTC local time. Calls still running when the script ends are cancelled.
 
 ## Scripts and tool results
 
@@ -18,7 +18,7 @@ An optional first line sets the output token budget and deadline:
 
 Scripts have no default deadline. `timeout_ms`, when set, includes waiting for a worker and all tool calls; image generation can take minutes. The default output budget is 10,000 estimated tokens (four UTF-16 code units per token). Truncated text keeps its beginning and end, and the result names a temporary file containing the complete output. Images are retained independently of the text budget.
 
-The native Rust host uses a 256 MiB VM heap and a 1 MiB engine stack guard on an 8 MiB worker thread. Tool arguments, structured replies and stored values support 512 nested object/array levels (the root container counts as one); session persistence has separate envelope headroom. Scripts may produce at most 16 Mi UTF-16 code units of text/image data and 100,000 output items; store values allow 256 Ki JSON characters each and 1 Mi characters total (keys included). There is no additional source, call-count, argument, or reply quota. `PI_CODEMODE_MAX_WORKERS` selects a positive integral process-wide worker limit (default 2), read on each admission; waiting is cancellable and lasts at most 60 seconds. The VM exposes no Node APIs, filesystem, network, timers, or module loading; use tools for I/O.
+The native Rust host uses a 256 MiB VM heap. It runs synchronous DJS work on a shared blocking pool, not on the async executor or on a dedicated thread per script. Tool arguments, structured replies and stored values support 512 nested object/array levels (the root container counts as one); session persistence has separate envelope headroom. Scripts may produce at most 16 Mi UTF-16 code units of text/image data and 100,000 output items; store values allow 256 Ki JSON characters each and 1 Mi characters total (keys included). There is no additional source, call-count, argument, or reply quota. `PI_CODEMODE_MAX_WORKERS` selects a positive integral process-wide worker limit (default 2), read on each admission; waiting is cancellable and lasts at most 60 seconds. The VM exposes no Node APIs, filesystem, network, timers, or module loading; use tools for I/O.
 
 ## Models
 
