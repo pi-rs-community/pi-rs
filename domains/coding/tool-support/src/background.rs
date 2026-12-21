@@ -360,14 +360,25 @@ impl BackgroundTaskHandle {
                 task.snapshot.extra_detail = Some(extra);
             }
             let snap = task.snapshot.clone();
+            let suppressed_wakeup = task.suppressed_wakeup;
             let activity = activity_snapshot(&snap);
-            let notification = if task.suppressed_wakeup {
+            let notification = if suppressed_wakeup {
                 None
             } else {
+                let mut remaining: Vec<(u64, String)> = entry
+                    .tasks
+                    .values()
+                    .filter(|t| t.snapshot.status.is_in_flight())
+                    .map(|t| (t.seq, t.snapshot.id.clone()))
+                    .collect();
+                remaining.sort_by_key(|(seq, _)| *seq);
+                let remaining_running: Vec<String> =
+                    remaining.into_iter().map(|(_, id)| id).collect();
                 Some(build_settled_notification(
                     &snap,
                     &outcome.settled_tail,
                     outcome.settled_summary_lines.as_deref(),
+                    &remaining_running,
                 ))
             };
             (activity, notification)
@@ -921,6 +932,7 @@ fn build_settled_notification(
     snapshot: &BackgroundTaskSnapshot,
     tail: &str,
     summary_lines: Option<&str>,
+    remaining_running: &[String],
 ) -> (CustomMessageInput, SendMessageOptions) {
     let elapsed_ms = snapshot
         .updated_at_ms
@@ -960,6 +972,14 @@ fn build_settled_notification(
         text.push('\n');
         text.push_str(extra.trim());
     }
+    if !remaining_running.is_empty() {
+        let count = remaining_running.len();
+        let noun = if count == 1 { "task" } else { "tasks" };
+        text.push_str(&format!(
+            "\nOther background {noun} still running ({count}): {}.",
+            remaining_running.join(", ")
+        ));
+    }
     if !tail.trim().is_empty() {
         text.push_str("\n\nRecent output (tail):\n");
         text.push_str(tail.trim_end());
@@ -976,6 +996,9 @@ fn build_settled_notification(
         "outputPath": snapshot.output_path,
         "previewTail": tail,
     });
+    if !remaining_running.is_empty() {
+        detail_obj["remainingRunning"] = json!(remaining_running);
+    }
     if snapshot.kind == "shell" {
         detail_obj["shell"] = json!(snapshot.subkind);
     }
@@ -1630,4 +1653,47 @@ pub fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settled_notification_includes_remaining_running_tasks_when_present() {
+        let snapshot = BackgroundTaskSnapshot {
+            id: "bg-4".into(),
+            linked_tool_call_id: ToolCallId::new("tc-4"),
+            kind: "shell".into(),
+            subkind: "bash".into(),
+            summary: "python3 analyze.py".into(),
+            status: ActivityStatus::Completed,
+            started_at_ms: 1_000,
+            updated_at_ms: 40_000,
+            output_path: PathBuf::from("/tmp/pi-bash-4.log"),
+            preview_tail: "ok".into(),
+            exit_code: Some(0),
+            timed_out: false,
+            extra_detail: None,
+        };
+        let remaining = vec!["bg-5".to_string(), "bg-6".to_string()];
+        let (msg, _) = build_settled_notification(&snapshot, "ok", None, &remaining);
+        let CustomMessageContent::Text(text) = msg.content else {
+            panic!("expected text content");
+        };
+        assert!(
+            text.contains("Other background tasks still running (2): bg-5, bg-6."),
+            "missing remaining-tasks note in text: {text}"
+        );
+        let details: Value = serde_json::from_str(msg.details.unwrap().get()).unwrap();
+        assert_eq!(details["remainingRunning"], json!(["bg-5", "bg-6"]));
+
+        let (solo_msg, _) = build_settled_notification(&snapshot, "ok", None, &[]);
+        let CustomMessageContent::Text(solo_text) = solo_msg.content else {
+            panic!("expected text content");
+        };
+        assert!(!solo_text.contains("still running"));
+        let solo_details: Value = serde_json::from_str(solo_msg.details.unwrap().get()).unwrap();
+        assert!(solo_details.get("remainingRunning").is_none());
+    }
 }

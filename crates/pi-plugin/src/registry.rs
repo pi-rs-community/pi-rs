@@ -356,7 +356,7 @@ impl RegistriesBuilder {
         let mut tools = HashMap::with_capacity(self.tools.len());
         let mut has_deferred_tools = false;
         for (name, (owner, tool)) in self.tools {
-            let spec = Arc::new(tool.spec());
+            let spec = Arc::new(tool.spec_for(crate::ToolCapabilities::TOP_LEVEL_DEFAULT));
             let discovery = self.tool_discovery.remove(&name).map(Arc::new);
             if discovery
                 .as_deref()
@@ -366,12 +366,23 @@ impl RegistriesBuilder {
             }
             let replay = tool.replay_policy();
             let model_only = tool.model_only();
+            let nested_spec = if model_only {
+                Arc::clone(&spec)
+            } else {
+                let candidate = tool.spec_for(crate::ToolCapabilities::NONE);
+                if candidate == *spec {
+                    Arc::clone(&spec)
+                } else {
+                    Arc::new(candidate)
+                }
+            };
             tools.insert(
                 name,
                 FrozenToolEntry {
                     owner,
                     tool,
                     spec,
+                    nested_spec,
                     discovery,
                     replay,
                     model_only,
@@ -409,6 +420,7 @@ struct FrozenToolEntry {
     owner: PluginId,
     tool: Arc<dyn Tool>,
     spec: Arc<crate::ToolSpec>,
+    nested_spec: Arc<crate::ToolSpec>,
     discovery: Option<Arc<crate::ToolDiscovery>>,
     replay: crate::ToolReplay,
     model_only: bool,
@@ -472,6 +484,11 @@ impl FrozenRegistries {
     /// Returns the frozen [`crate::ToolSpec`] captured once at generation freeze time.
     pub fn tool_spec(&self, name: &str) -> Option<&crate::ToolSpec> {
         self.tools.get(name).map(|entry| entry.spec.as_ref())
+    }
+
+    /// Returns the frozen nested [`crate::ToolSpec`] captured once at generation freeze time.
+    pub fn nested_tool_spec(&self, name: &str) -> Option<&crate::ToolSpec> {
+        self.tools.get(name).map(|entry| entry.nested_spec.as_ref())
     }
 
     /// Returns the frozen execution mode for `name` in O(1) without allocating a [`crate::ToolSpec`].
@@ -556,6 +573,7 @@ impl FrozenRegistries {
                         owner: entry.owner.clone(),
                         tool: scoped,
                         spec: Arc::clone(&entry.spec),
+                        nested_spec: Arc::clone(&entry.nested_spec),
                         discovery,
                         replay: entry.replay,
                         model_only: entry.model_only,
@@ -763,7 +781,7 @@ impl FrozenRegistries {
                     return None;
                 }
                 (!entry.model_only).then(|| crate::ToolInfo {
-                    spec: (*entry.spec).clone(),
+                    spec: (*entry.nested_spec).clone(),
                     discovery: discovery.clone(),
                     replay: entry.replay,
                 })
@@ -1162,6 +1180,185 @@ mod tests {
         assert_eq!(
             frozen.tool_owner("custom_only"),
             Some(&PluginId::new("js-extension"))
+        );
+    }
+
+    #[test]
+    fn frozen_registries_expose_capability_tailored_specs_and_preserve_them_when_scoped() {
+        struct CapabilityAwareTool;
+
+        #[async_trait::async_trait]
+        impl crate::Tool for CapabilityAwareTool {
+            fn spec(&self) -> pi_core::ToolSpec {
+                self.spec_for(crate::ToolCapabilities::TOP_LEVEL_DEFAULT)
+            }
+
+            fn spec_for(&self, capabilities: crate::ToolCapabilities) -> pi_core::ToolSpec {
+                let (parameters, prompt_guidelines) =
+                    if capabilities.contains(crate::ToolCapabilities::DETACH_BACKGROUND) {
+                        (
+                            br#"{"type":"object","properties":{"command":{"type":"string"},"background":{"type":"boolean"}},"required":["command"]}"#
+                                .as_slice(),
+                            vec!["sync".into(), "background".into()],
+                        )
+                    } else {
+                        (
+                            br#"{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}"#
+                                .as_slice(),
+                            vec!["sync".into()],
+                        )
+                    };
+                pi_core::ToolSpec {
+                    name: "shell".into(),
+                    label: "shell".into(),
+                    description: "Run shell command".into(),
+                    parameters: pi_core::json::parse_raw_value(parameters).unwrap(),
+                    output_schema: None,
+                    constrained_sampling: None,
+                    execution_mode: crate::ToolExecutionMode::Parallel,
+                    prompt_snippet: None,
+                    prompt_guidelines,
+                }
+            }
+
+            async fn execute(
+                &self,
+                _context: crate::ToolContext,
+                _tool_call_id: pi_core::ToolCallId,
+                _input: Arc<serde_json::value::RawValue>,
+                _updates: crate::ToolUpdateSink,
+            ) -> std::result::Result<pi_core::ToolResult, crate::ToolError> {
+                Ok(pi_core::ToolResult::text("ok"))
+            }
+        }
+
+        struct LoadoutInspector;
+
+        #[async_trait::async_trait]
+        impl crate::Tool for LoadoutInspector {
+            fn spec(&self) -> pi_core::ToolSpec {
+                pi_core::ToolSpec {
+                    name: "inspector".into(),
+                    label: "inspector".into(),
+                    description: "inspect".into(),
+                    parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#).unwrap(),
+                    output_schema: None,
+                    constrained_sampling: None,
+                    execution_mode: crate::ToolExecutionMode::Sequential,
+                    prompt_snippet: None,
+                    prompt_guidelines: Vec::new(),
+                }
+            }
+
+            fn model_only(&self) -> bool {
+                true
+            }
+
+            fn prepare_loadout(&self, loadout: &crate::ToolLoadout) -> crate::ToolLoadoutChanges {
+                let declared_shell = loadout
+                    .declared
+                    .iter()
+                    .find(|info| info.spec.name == "shell")
+                    .expect("declared shell");
+                let callable_shell = loadout
+                    .callable
+                    .iter()
+                    .find(|info| info.spec.name == "shell")
+                    .expect("callable shell");
+                assert!(declared_shell.spec.parameters.get().contains("background"));
+                assert!(!callable_shell.spec.parameters.get().contains("background"));
+                crate::ToolLoadoutChanges::default()
+            }
+
+            async fn execute(
+                &self,
+                _context: crate::ToolContext,
+                _tool_call_id: pi_core::ToolCallId,
+                _input: Arc<serde_json::value::RawValue>,
+                _updates: crate::ToolUpdateSink,
+            ) -> std::result::Result<pi_core::ToolResult, crate::ToolError> {
+                Ok(pi_core::ToolResult::text("ok"))
+            }
+        }
+
+        let mut builder = RegistriesBuilder::new();
+        builder
+            .register_tool(PluginId::new("test"), Arc::new(CapabilityAwareTool))
+            .unwrap();
+        builder
+            .register_tool(PluginId::new("test"), Arc::new(LoadoutInspector))
+            .unwrap();
+        let frozen = builder.freeze();
+        let active = vec!["shell".to_string(), "inspector".to_string()];
+
+        assert!(
+            frozen
+                .tool_spec("shell")
+                .unwrap()
+                .parameters
+                .get()
+                .contains("background")
+        );
+        assert!(
+            !frozen
+                .nested_tool_spec("shell")
+                .unwrap()
+                .parameters
+                .get()
+                .contains("background")
+        );
+        assert_eq!(
+            frozen.nested_tool_spec("shell").unwrap().prompt_guidelines,
+            vec!["sync"]
+        );
+
+        let nested = frozen.nested_tools(&active);
+        assert_eq!(nested.len(), 1);
+        assert!(!nested[0].spec.parameters.get().contains("background"));
+
+        let _ = frozen.prepare_tool_loadout(&active).unwrap();
+
+        let scoped = frozen.scope_tool_execution(&active, "scoped-test");
+        assert!(
+            scoped
+                .tool_spec("shell")
+                .unwrap()
+                .parameters
+                .get()
+                .contains("background")
+        );
+        assert!(
+            !scoped
+                .nested_tool_spec("shell")
+                .unwrap()
+                .parameters
+                .get()
+                .contains("background")
+        );
+        assert!(
+            !scoped.nested_tools(&active)[0]
+                .spec
+                .parameters
+                .get()
+                .contains("background")
+        );
+        assert!(
+            !scoped
+                .tool("shell")
+                .unwrap()
+                .spec_for(crate::ToolCapabilities::NONE)
+                .parameters
+                .get()
+                .contains("background")
+        );
+        assert!(
+            scoped
+                .tool("shell")
+                .unwrap()
+                .spec_for(crate::ToolCapabilities::DETACH_BACKGROUND)
+                .parameters
+                .get()
+                .contains("background")
         );
     }
 }

@@ -64,13 +64,43 @@ pub(crate) fn sample_with_name(tool: &ToolSpec, callable_name: &str) -> String {
     )
 }
 
-pub(crate) fn describe_script_call(tool: &ToolSpec) -> String {
+pub(crate) fn describe_script_call(declared: &ToolSpec, nested: &ToolSpec) -> String {
+    let output = describe_output(&nested.name, nested.output_schema.as_ref());
+    let omitted = omitted_top_level_params(declared, nested);
+    let omitted_note = if omitted.is_empty() {
+        String::new()
+    } else {
+        let names = omitted
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" (top-level only, omit in codemode: {names})")
+    };
     format!(
-        "{}\n\nCodemode: `tools.{}(args)` resolves to {}.",
-        tool.description.trim(),
-        identifier(&tool.name),
-        describe_output(&tool.name, tool.output_schema.as_ref())
+        "{}\n\nCodemode: `tools.{}(args)` resolves to {output}{omitted_note}.",
+        declared.description.trim(),
+        identifier(&nested.name),
     )
+}
+
+fn omitted_top_level_params(declared: &ToolSpec, nested: &ToolSpec) -> Vec<String> {
+    if declared.parameters.get() == nested.parameters.get() {
+        return Vec::new();
+    }
+    let declared_params = schema_value(&declared.parameters);
+    let nested_params = schema_value(&nested.parameters);
+    let Some(declared_props) = declared_params.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let nested_props = nested_params.get("properties").and_then(Value::as_object);
+    let mut omitted: Vec<String> = declared_props
+        .keys()
+        .filter(|key| nested_props.is_none_or(|props| !props.contains_key(*key)))
+        .cloned()
+        .collect();
+    omitted.sort();
+    omitted
 }
 
 fn output_type(schema: Option<&std::sync::Arc<RawValue>>) -> String {

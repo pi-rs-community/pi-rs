@@ -802,3 +802,221 @@ async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
     let snapshot = session.queue().clear().await.unwrap();
     assert_eq!(snapshot.follow_up, vec!["expanded-brief:queued"]);
 }
+
+struct BlockFirstSettlement {
+    calls: AtomicUsize,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[pi_plugin::plugin]
+impl Plugin for BlockFirstSettlement {
+    fn id(&self) -> PluginId {
+        PluginId::new("block-first-settlement")
+    }
+
+    async fn agent_before_settle(
+        &self,
+        _context: AgentPluginContext,
+        _: AgentBeforeSettleEvent,
+    ) -> Result<BoundaryResult, PluginError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(BoundaryResult::default())
+    }
+}
+
+#[tokio::test]
+async fn custom_notifications_stay_out_of_user_queue_coalesce_and_survive_clear_queue() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let provider = ScriptedProviderPlugin::scripted([
+        ScriptedTurn::Text("initial".into()),
+        ScriptedTurn::Text("handled both".into()),
+    ]);
+    let requests = provider.provider();
+    let (manager, session) = session(
+        provider,
+        BlockFirstSettlement {
+            calls: AtomicUsize::new(0),
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    )
+    .await;
+    let mut updates = session.subscribe_run();
+    let context = session.plugin_context(PluginContextScope::Command);
+    let access = context.access_for_adapter().unwrap();
+
+    let run = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("start").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+
+    // Two background task completion notifications arrive while the session is busy.
+    for (id, body) in [("bg-4", "bg-4 completed"), ("bg-5", "bg-5 completed")] {
+        access
+            .send_message(
+                CustomMessageInput {
+                    custom_type: "background_task_settled".into(),
+                    content: CustomMessageContent::Text(body.into()),
+                    display: true,
+                    details: None,
+                },
+                SendMessageOptions {
+                    trigger_turn: Some(true),
+                    deliver_as: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("failed to send {id}: {err}"));
+    }
+
+    // System notifications must not appear in the user-visible steering queue,
+    // while `has_pending_messages` still reflects pending agent work.
+    assert!(session.snapshot().queue.steering.is_empty());
+    assert!(session.snapshot().queue.follow_up.is_empty());
+    assert!(session.snapshot().queue.items.is_empty());
+    assert!(session.has_pending_messages());
+
+    // Queue a user steering message, verify only the user message is visible,
+    // and clear the user queue — system notifications must survive untouched.
+    session.steer("user steer").await.unwrap();
+    assert_eq!(session.snapshot().queue.steering, vec!["user steer"]);
+    let cleared = session.queue().clear().await.unwrap();
+    assert_eq!(cleared.steering, vec!["user steer"]);
+    assert!(session.snapshot().queue.steering.is_empty());
+    assert!(session.has_pending_messages());
+
+    // Verify no QueueUpdate ever leaked the custom notification text.
+    while let Ok(update) = updates.events.try_recv() {
+        if let AgentSessionEvent::QueueUpdate {
+            steering,
+            follow_up,
+            items,
+            ..
+        } = update.event
+        {
+            assert!(
+                steering.iter().all(|s| !s.contains("bg-4") && !s.contains("bg-5")),
+                "custom notification leaked into steering queue_update: {steering:?}"
+            );
+            assert!(
+                follow_up.iter().all(|s| !s.contains("bg-4") && !s.contains("bg-5")),
+                "custom notification leaked into follow_up queue_update: {follow_up:?}"
+            );
+            assert!(
+                items
+                    .iter()
+                    .all(|item| !item.text.contains("bg-4") && !item.text.contains("bg-5")),
+                "custom notification leaked into queue_update items: {items:?}"
+            );
+        }
+    }
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Both background notifications must coalesce into a single continuation turn
+    // even under default OneAtATime steering mode, and the cleared user steer is absent.
+    let recorded = requests.requests();
+    assert_eq!(recorded.len(), 2);
+    let second = serde_json::to_string(&recorded[1].messages).unwrap();
+    assert!(second.contains("bg-4 completed"));
+    assert!(second.contains("bg-5 completed"));
+    assert!(!second.contains("user steer"));
+    assert!(session.is_idle());
+    assert!(!session.has_pending_messages());
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn edit_queue_reorders_user_steering_while_preserving_custom_notifications() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let provider = ScriptedProviderPlugin::scripted([
+        ScriptedTurn::Text("initial".into()),
+        ScriptedTurn::Text("turn two".into()),
+        ScriptedTurn::Text("turn three".into()),
+    ]);
+    let requests = provider.provider();
+    let (manager, session) = session(
+        provider,
+        BlockFirstSettlement {
+            calls: AtomicUsize::new(0),
+            entered: entered.clone(),
+            release: release.clone(),
+        },
+    )
+    .await;
+    let context = session.plugin_context(PluginContextScope::Command);
+    let access = context.access_for_adapter().unwrap();
+
+    let run = tokio::spawn({
+        let session = session.clone();
+        async move { session.prompt("start").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+
+    access
+        .send_message(
+            CustomMessageInput {
+                custom_type: "background_task_settled".into(),
+                content: CustomMessageContent::Text("bg-1 settled".into()),
+                display: true,
+                details: None,
+            },
+            SendMessageOptions {
+                trigger_turn: Some(true),
+                deliver_as: None,
+            },
+        )
+        .await
+        .unwrap();
+    session.steer("first steer").await.unwrap();
+    session.steer("second steer").await.unwrap();
+
+    let items = session.snapshot().queue.items;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].text, "first steer");
+    assert_eq!(items[1].text, "second steer");
+
+    // Reorder the user steering items while a custom notification is pending.
+    session
+        .queue()
+        .move_item(&items[1].entry_id, Some(&items[0].entry_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.snapshot().queue.steering,
+        vec!["second steer", "first steer"]
+    );
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let recorded = requests.requests();
+    assert_eq!(recorded.len(), 3);
+    let second = serde_json::to_string(&recorded[1].messages).unwrap();
+    assert!(second.contains("bg-1 settled"));
+    assert!(second.contains("second steer"));
+    assert!(!second.contains("first steer"));
+    let third = serde_json::to_string(&recorded[2].messages).unwrap();
+    assert!(third.contains("first steer"));
+    manager.shutdown().await.unwrap();
+}

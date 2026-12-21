@@ -726,3 +726,64 @@ fn guidelines_are_ordered_and_deduplicated() {
     assert_eq!(prompt.matches("- x").count(), 1);
     assert!(prompt.find("Use bash for file operations").unwrap() < prompt.find("- x").unwrap());
 }
+
+#[test]
+fn codemode_loadout_consumes_bottom_up_nested_bash_spec_in_on_and_only_modes() {
+    use pi_plugin::RegistriesBuilder;
+    use pi_plugin_bash::{BackgroundTaskRegistry, BashToolOptions, ConfiguredBashPlugin};
+    use pi_plugin_codemode::{CodemodeMode, CodemodeOptions, ConfiguredCodemodePlugin};
+
+    let registry = Arc::new(BackgroundTaskRegistry::new());
+    let build_loadout = |mode: CodemodeMode| {
+        let bash_opts =
+            BashToolOptions::default().with_background_tasks(true, Arc::clone(&registry));
+        let cm_opts = CodemodeOptions {
+            mode,
+            ..CodemodeOptions::default()
+        }
+        .with_background_tasks(true, Arc::clone(&registry));
+        let (_, frozen) = RegistriesBuilder::new()
+            .register_plugins(vec![
+                Arc::new(ConfiguredBashPlugin::new(bash_opts)),
+                Arc::new(ConfiguredCodemodePlugin::new(cm_opts)),
+            ])
+            .unwrap();
+        frozen
+            .prepare_tool_loadout(&["bash".to_string(), "codemode".to_string()])
+            .unwrap()
+    };
+
+    let on_loadout = build_loadout(CodemodeMode::On);
+    let bash_on = on_loadout
+        .tools
+        .iter()
+        .find(|spec| spec.name == "bash")
+        .expect("bash exposed in On mode");
+    let bash_on_params: serde_json::Value =
+        serde_json::from_str(bash_on.parameters.get()).unwrap();
+    assert!(bash_on_params["properties"].get("background").is_some());
+    assert!(
+        bash_on
+            .description
+            .contains("(top-level only, omit in codemode: `background`)"),
+        "unexpected bash description in On mode: {}",
+        bash_on.description
+    );
+
+    let only_loadout = build_loadout(CodemodeMode::Only);
+    assert_eq!(only_loadout.hidden_tools, ["bash"]);
+    let cm_only = only_loadout
+        .tools
+        .iter()
+        .find(|spec| spec.name == "codemode")
+        .expect("codemode exposed in Only mode");
+    let bash_section = &cm_only.description[cm_only
+        .description
+        .find("### `bash`")
+        .expect("inlined bash section")..];
+    assert!(
+        !bash_section.contains("background"),
+        "nested bash declaration in Only mode leaked background: {bash_section}"
+    );
+    assert!(bash_section.contains("command: string"));
+}

@@ -12,8 +12,8 @@ use pi_core::{
     ToolUpdate,
 };
 use pi_plugin::{
-    Presentation, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolPresentationContext,
-    ToolPresenter, ToolUpdateSink,
+    Presentation, SessionExecutionOrigin, Tool, ToolCapabilities, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink,
 };
 use pi_shell::{
     MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ShellChunk, ShellOutcome, ShellRequest, TruncatedBy,
@@ -232,25 +232,38 @@ pub fn with_background_shell_spec(mut tool: ToolSpec) -> ToolSpec {
             "background".into(),
             json!({
                 "type": "boolean",
-                "description": "Run this command in the background when it is long-running (CI watchers, builds, test suites, dev servers). After a brief startup check, returns a task ID and log file path immediately without blocking the conversation. You will be notified automatically when it finishes—do not poll in a sleep loop."
+                "description": "Run this command in the background when it is long-running (CI watchers, builds, test suites, dev servers). After a brief startup check, returns a task ID and log file path immediately without blocking the conversation. You will be notified automatically when it finishes—do not poll in a sleep loop. Only supported on top-level tool calls (not inside nested calls such as codemode)."
             }),
         );
         tool.parameters = raw_json(params);
     }
     tool.prompt_guidelines.push(
-        "Set background=true for long-running commands (CI watchers, dev servers, large builds/tests) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.".to_string(),
+        "Set background=true for long-running top-level commands (CI watchers, dev servers, large builds/tests) so they do not block user input; do not pass background=true inside nested tool calls (such as codemode). You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.".to_string(),
     );
     tool
+}
+
+impl ConfiguredBashTool {
+    fn base_spec(&self) -> ToolSpec {
+        let mut spec = BashTool.spec();
+        if !self.options.expose_session_environment {
+            spec.prompt_guidelines.clear();
+        }
+        spec
+    }
 }
 
 #[async_trait]
 impl Tool for ConfiguredBashTool {
     fn spec(&self) -> ToolSpec {
-        let mut spec = BashTool.spec();
-        if !self.options.expose_session_environment {
-            spec.prompt_guidelines.clear();
-        }
-        if self.options.background_tasks {
+        self.spec_for(ToolCapabilities::TOP_LEVEL_DEFAULT)
+    }
+
+    fn spec_for(&self, capabilities: ToolCapabilities) -> ToolSpec {
+        let mut spec = self.base_spec();
+        if self.options.background_tasks
+            && capabilities.contains(ToolCapabilities::DETACH_BACKGROUND)
+        {
             spec = with_background_shell_spec(spec);
         }
         spec
@@ -335,7 +348,7 @@ pub async fn execute_shell_tool(
         }
         if context.is_nested() {
             return Err(invalid(
-                "Background execution is not supported inside nested tool calls",
+                "Background execution is not supported inside nested tool calls. Omit `background` here; to run in the background, set `background: true` on the outer `codemode` call or invoke the shell tool directly at top level.",
             ));
         }
         if context.session.execution_origin().ok() != Some(SessionExecutionOrigin::User) {

@@ -101,7 +101,7 @@ impl SessionActivity {
                 let recovered = state
                     .recovered_queue
                     .iter()
-                    .any(|item| item.target.id == entry_id);
+                    .any(|item| is_user_queue_message(&item.message) && item.target.id == entry_id);
                 let kind = if recovered {
                     QueueKind::NextRun
                 } else {
@@ -113,6 +113,7 @@ impl SessionActivity {
                                 .iter()
                                 .find(|item| {
                                     !item.started
+                                        && is_user_queue_message(&item.message)
                                         && item.target.id == entry_id
                                         && item.run_id.is_some()
                                 })
@@ -135,7 +136,11 @@ impl SessionActivity {
                 };
                 let original = pending
                     .iter()
-                    .filter(|item| !item.started && (recovered || item.kind == Some(kind)))
+                    .filter(|item| {
+                        !item.started
+                            && is_user_queue_message(&item.message)
+                            && (recovered || item.kind == Some(kind))
+                    })
                     .map(PendingSessionMessage::try_clone)
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut replacement = original
@@ -204,7 +209,10 @@ impl SessionActivity {
                 activity.log.append_records_batch(records).await?;
                 let _dispatch = activity.events.defer_observers();
                 let mut state = activity.lock();
-                state.recovered_queue = replacement;
+                state
+                    .recovered_queue
+                    .retain(|item| !is_user_queue_message(&item.message));
+                state.recovered_queue.extend(replacement);
                 activity.events.publish_queue(state.queue_snapshot());
             } else {
                 let destination = match kind {
@@ -241,7 +249,9 @@ impl SessionActivity {
                     .as_mut()
                     .expect("live queued input")
                     .pending;
-                pending.retain(|item| item.started || item.kind != Some(kind));
+                pending.retain(|item| {
+                    item.started || item.kind != Some(kind) || !is_user_queue_message(&item.message)
+                });
                 pending.extend(replacement);
                 activity.events.publish_queue(state.queue_snapshot());
             }

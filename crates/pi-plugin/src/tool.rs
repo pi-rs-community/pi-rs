@@ -10,6 +10,49 @@ use crate::{
     SessionContext, ToolCallId, ToolReplay, ToolResult, ToolSpec, ToolUpdate, UiContext,
 };
 
+/// Bitflags describing host and invocation capabilities available to a [`Tool`]
+/// when declaring its [`ToolSpec`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ToolCapabilities(u32);
+
+impl ToolCapabilities {
+    /// No optional invocation capabilities (for example nested composite calls).
+    pub const NONE: Self = Self(0);
+    /// The invocation surface supports cooperatively detaching an in-flight tool
+    /// into a session-managed background task (`DetachSignal`).
+    pub const DETACH_BACKGROUND: Self = Self(1 << 0);
+    /// Default capability set used when freezing top-level model-facing tool specs.
+    pub const TOP_LEVEL_DEFAULT: Self = Self::DETACH_BACKGROUND;
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn contains(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+impl std::ops::BitOr for ToolCapabilities {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
 /// Whether a tool is declared by default or loaded through discovery.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolExposure {
@@ -451,6 +494,10 @@ impl Tool for ScopedTool {
         self.inner.spec()
     }
 
+    fn spec_for(&self, capabilities: ToolCapabilities) -> ToolSpec {
+        self.inner.spec_for(capabilities)
+    }
+
     fn model_only(&self) -> bool {
         self.inner.model_only()
     }
@@ -519,6 +566,16 @@ pub enum ToolError {
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+
+    /// Returns the tool declaration tailored to the given invocation `capabilities`
+    /// (for example top-level declarations with [`ToolCapabilities::DETACH_BACKGROUND`]
+    /// vs. nested calls with [`ToolCapabilities::NONE`]).
+    ///
+    /// Defaults to `self.spec()`. Implementations overriding this method must keep
+    /// `ToolSpec.name` identical to `self.spec().name`.
+    fn spec_for(&self, _capabilities: ToolCapabilities) -> ToolSpec {
+        self.spec()
+    }
 
     /// Tools that control model-visible execution are not callable by other
     /// tools. This is enforced before preparation, including guessed names.
@@ -825,5 +882,20 @@ mod tests {
         });
         drop(drop_guard);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn tool_capabilities_bitflags_support_contains_union_and_difference() {
+        let none = ToolCapabilities::NONE;
+        let bg = ToolCapabilities::DETACH_BACKGROUND;
+        assert!(!none.contains(bg));
+        assert!(none.contains(none));
+        assert!(bg.contains(bg));
+        assert!(ToolCapabilities::TOP_LEVEL_DEFAULT.contains(bg));
+        assert_eq!((none | bg).bits(), bg.bits());
+        assert_eq!(bg.union(none), bg);
+        assert!(bg.intersects(bg));
+        assert!(!none.intersects(bg));
+        assert_eq!(bg.difference(bg), none);
     }
 }

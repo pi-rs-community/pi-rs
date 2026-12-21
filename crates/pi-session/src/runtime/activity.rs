@@ -415,6 +415,7 @@ impl SessionActivity {
                         .expect("queue_gate preserves active run during enqueue")
                         .pending
                 };
+                let is_user_queue = is_user_queue_message(&cloned_message);
                 pending.push(PendingSessionMessage {
                     kind: Some(input.kind),
                     run_id,
@@ -426,20 +427,13 @@ impl SessionActivity {
                 });
                 // Keep closing/clearing delivery excluded until the Agent has received
                 // this already-durable item. Product queue state precedes consumption.
-                activity.events.publish_queue(state.queue_snapshot());
-                match input.kind {
-                    _ if idle_delivery => {}
-                    QueueKind::Steer => agent.enqueue_identified(
-                        entry_id.clone(),
-                        input.message,
-                        pi_agent::QueueDestination::Steering,
-                    ),
-                    QueueKind::FollowUp => agent.enqueue_identified(
-                        entry_id.clone(),
-                        input.message,
-                        pi_agent::QueueDestination::FollowUp,
-                    ),
-                    QueueKind::NextRun => {}
+                if is_user_queue {
+                    activity.events.publish_queue(state.queue_snapshot());
+                }
+                if !idle_delivery
+                    && let Some(destination) = queue_destination(input.kind, &input.message)
+                {
+                    agent.enqueue_identified(entry_id.clone(), input.message, destination);
                 }
             }
             Ok(PromptOutcome::Queued {
@@ -511,6 +505,9 @@ impl SessionActivity {
             {
                 let _dispatch = activity.events.defer_observers();
                 let mut state = activity.lock();
+                let has_user_items = retained
+                    .iter()
+                    .any(|item| is_user_queue_message(&item.message));
                 state.recovered_queue.retain(|item| !item.deliver_on_prompt);
                 state
                     .active_run
@@ -520,16 +517,18 @@ impl SessionActivity {
                     .extend(retained);
                 // Only the journal identities/run association changed; the ordered
                 // steering/follow-up lists are still the same pending input.
-                activity.events.publish_queue_with_origin(
-                    state.queue_snapshot(),
-                    crate::QueueUpdateOrigin::Retimed,
-                );
+                if has_user_items {
+                    activity.events.publish_queue_with_origin(
+                        state.queue_snapshot(),
+                        crate::QueueUpdateOrigin::Retimed,
+                    );
+                }
                 for item in pending {
-                    let destination = match item.kind {
-                        Some(QueueKind::Steer) => pi_agent::QueueDestination::Steering,
-                        Some(QueueKind::FollowUp) => pi_agent::QueueDestination::FollowUp,
-                        _ => unreachable!("idle live delivery is steer or follow-up"),
-                    };
+                    let destination = queue_destination(
+                        item.kind.expect("idle live delivery has a queue"),
+                        &item.message,
+                    )
+                    .expect("idle live delivery is steer or follow-up");
                     agent.enqueue_identified(item.target.id, item.message, destination);
                 }
             }
@@ -568,10 +567,13 @@ impl SessionActivity {
         message: &Message,
         agent: &pi_agent::WeakAgent,
     ) -> Option<QueueSnapshot> {
-        if !matches!(message, Message::User(_)) {
+        let is_user = matches!(message, Message::User(_));
+        if !is_user && !matches!(message, Message::Custom(_)) {
             return None;
         }
-        self.run_flags.set_overflow_recovery_attempted(false);
+        if is_user {
+            self.run_flags.set_overflow_recovery_attempted(false);
+        }
         let _queue = self.queue_gate.lock().await;
         let _dispatch = self.events.defer_observers();
         let mut state = self.lock();
@@ -590,7 +592,7 @@ impl SessionActivity {
                     && pending_message_matches(pending, message)
             })?;
         pending.started = true;
-        let snapshot = pending.kind.is_some().then(|| state.queue_snapshot());
+        let snapshot = (is_user && pending.kind.is_some()).then(|| state.queue_snapshot());
         if let Some(ref queue) = snapshot {
             self.events.publish_queue(queue.clone());
         }
@@ -795,7 +797,10 @@ impl SessionActivity {
                         .position(|item| item.target.id == target_id)
                         .expect("queue_gate preserves matched pending item");
                     let pending = run.pending.remove(pos);
-                    (pending.kind.is_some() && !pending.started).then(|| state.queue_snapshot())
+                    (pending.kind.is_some()
+                        && !pending.started
+                        && is_user_queue_message(&pending.message))
+                    .then(|| state.queue_snapshot())
                 };
                 (record, queue)
             }
@@ -906,9 +911,11 @@ impl SessionActivity {
             let (has_active_run, cleared, cancellations, steering_ids, follow_up_ids) = {
                 let state = activity.lock();
                 if state.active_run.as_ref().is_some_and(|run| {
-                    run.pending
-                        .iter()
-                        .any(|item| !item.started && item.kind == Some(QueueKind::NextRun))
+                    run.pending.iter().any(|item| {
+                        !item.started
+                            && item.kind == Some(QueueKind::NextRun)
+                            && is_user_queue_message(&item.message)
+                    })
                 }) {
                     return Err(SessionError::Busy);
                 }
@@ -917,7 +924,11 @@ impl SessionActivity {
                     .recovered_queue
                     .iter()
                     .chain(state.active_run.iter().flat_map(|run| run.pending.iter()))
-                    .filter(|item| !item.started && item.kind.is_some())
+                    .filter(|item| {
+                        !item.started
+                            && item.kind.is_some()
+                            && is_user_queue_message(&item.message)
+                    })
                     .map(|item| NewLaneRecord {
                         id: next_unique_id("queue-cancel"),
                         lane: MAIN_LANE.to_string(),
@@ -932,7 +943,11 @@ impl SessionActivity {
                         .active_run
                         .iter()
                         .flat_map(|run| &run.pending)
-                        .filter(|item| !item.started && item.kind == Some(kind))
+                        .filter(|item| {
+                            !item.started
+                                && item.kind == Some(kind)
+                                && is_user_queue_message(&item.message)
+                        })
                         .map(|item| item.target.id.clone())
                         .collect()
                 };
@@ -967,10 +982,13 @@ impl SessionActivity {
             {
                 let _dispatch = activity.events.defer_observers();
                 let mut state = activity.lock();
-                state.recovered_queue.clear();
+                state
+                    .recovered_queue
+                    .retain(|item| !is_user_queue_message(&item.message));
                 if let Some(run) = &mut state.active_run {
-                    run.pending
-                        .retain(|item| item.started || item.kind.is_none());
+                    run.pending.retain(|item| {
+                        item.started || item.kind.is_none() || !is_user_queue_message(&item.message)
+                    });
                 }
                 let snapshot = state.queue_snapshot();
                 activity.events.publish_queue(snapshot);
@@ -1157,10 +1175,12 @@ impl SessionActivity {
                 None,
             )? {
                 item.deliver_on_prompt = true;
+                let destination = queue_destination(QueueKind::Steer, &item.message)
+                    .expect("steer has a live queue destination");
                 agent.enqueue_identified(
                     item.target.id.clone(),
                     clone_message(&item.message)?,
-                    pi_agent::QueueDestination::Steering,
+                    destination,
                 );
                 pending.push(item);
             }
@@ -1173,10 +1193,12 @@ impl SessionActivity {
                 None,
             )? {
                 item.deliver_on_prompt = true;
+                let destination = queue_destination(QueueKind::FollowUp, &item.message)
+                    .expect("follow-up has a live queue destination");
                 agent.enqueue_identified(
                     item.target.id.clone(),
                     clone_message(&item.message)?,
-                    pi_agent::QueueDestination::FollowUp,
+                    destination,
                 );
                 pending.push(item);
             }
@@ -1792,9 +1814,26 @@ fn recover_pending_queue(
         .collect()
 }
 
+fn is_user_queue_message(message: &Message) -> bool {
+    matches!(message, Message::User(_))
+}
+
+fn queue_destination(kind: QueueKind, message: &Message) -> Option<pi_agent::QueueDestination> {
+    match (kind, is_user_queue_message(message)) {
+        (QueueKind::Steer, true) => Some(pi_agent::QueueDestination::Steering),
+        (QueueKind::FollowUp, true) => Some(pi_agent::QueueDestination::FollowUp),
+        (QueueKind::Steer, false) => Some(pi_agent::QueueDestination::SystemSteering),
+        (QueueKind::FollowUp, false) => Some(pi_agent::QueueDestination::SystemFollowUp),
+        (QueueKind::NextRun, _) => None,
+    }
+}
+
 fn queue_snapshot<'a>(items: impl IntoIterator<Item = &'a PendingSessionMessage>) -> QueueSnapshot {
     let mut snapshot = QueueSnapshot::default();
-    for item in items.into_iter().filter(|item| !item.started) {
+    for item in items
+        .into_iter()
+        .filter(|item| !item.started && is_user_queue_message(&item.message))
+    {
         if let Some(kind) = item.kind {
             snapshot.items.push(crate::QueuedMessageSnapshot {
                 entry_id: item.target.id.clone(),

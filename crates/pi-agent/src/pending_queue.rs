@@ -14,6 +14,12 @@ pub enum QueueMode {
 pub enum QueueDestination {
     Steering,
     FollowUp,
+    /// System/plugin notifications delivered at the steering (tool/turn) boundary.
+    /// Always coalesced all-at-once and isolated from user queue clears/edits.
+    SystemSteering,
+    /// System/plugin notifications delivered at the follow-up (post-run) boundary.
+    /// Always coalesced all-at-once and isolated from user queue clears/edits.
+    SystemFollowUp,
 }
 
 #[derive(Debug, Default)]

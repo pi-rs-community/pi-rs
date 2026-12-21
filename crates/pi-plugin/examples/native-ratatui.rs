@@ -7,8 +7,8 @@
 //! `pi --native-plugin /absolute/path/to/libnative_ratatui.dylib`
 //! (use `.so` on Linux or `.dll` on Windows), then run `/demo-overlay`.
 //!
-//! Because `#[pi_plugin::native_plugin(ratatui)]` emits both `pi_plugin_create_v50` and
-//! `pi_plugin_create_tui_v50`, the same compiled library also loads cleanly in headless hosts
+//! Because `#[pi_plugin::native_plugin(ratatui)]` emits both `pi_plugin_create_v51` and
+//! `pi_plugin_create_tui_v51`, the same compiled library also loads cleanly in headless hosts
 //! (without `feature = "ratatui"`) where `/demo-overlay` gracefully degrades to a status message.
 
 use std::sync::{Arc, OnceLock};

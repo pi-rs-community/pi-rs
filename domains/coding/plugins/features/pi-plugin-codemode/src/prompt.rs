@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
@@ -60,10 +60,11 @@ impl CodemodeOptions {
 }
 
 const DESCRIPTION_INTRO: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`";
+const DESCRIPTION_INTRO_WITH_BACKGROUND: &str = "Run JavaScript that calls other tools. The input is raw JavaScript (not JSON, no code fence), run as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers.\n- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n- Nested tool calls inside codemode run synchronously and do not support `background: true`; to run long work in the background, set `background: true` on `codemode` itself (or use first line `// @options: {\"background\": true}`).\n- Optional first line: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000, \"background\": true}`";
 
 pub(crate) const PROMPT_SNIPPET: &str = "Run JavaScript that calls other tools";
 pub(crate) const PROMPT_GUIDELINE: &str = "Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.";
-pub(crate) const BACKGROUND_PROMPT_GUIDELINE: &str = "For long-running codemode scripts (CI watchers, builds, large multi-step batches), set background=true (or first line `// @options: {\"background\": true}`) so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.";
+pub(crate) const BACKGROUND_PROMPT_GUIDELINE: &str = "For long-running codemode scripts (CI watchers, builds, large multi-step batches), set background=true on codemode (or first line `// @options: {\"background\": true}`) rather than on nested tools inside the script, so they do not block user input. You will be notified automatically on completion—never poll in a sleep loop; use bg_task or read on the log file only if asked for progress or to stop a task.";
 
 fn describe_globals(options: &CodemodeOptions) -> String {
     let mut description = String::from(
@@ -86,7 +87,12 @@ struct CatalogEntry {
 
 /// Render against the original scoped catalog, never previously rewritten descriptions.
 pub(crate) fn description(tools: &[ToolInfo], options: &CodemodeOptions) -> String {
-    let mut sections = vec![DESCRIPTION_INTRO.into(), describe_globals(options)];
+    let intro = if options.background_tasks {
+        DESCRIPTION_INTRO_WITH_BACKGROUND
+    } else {
+        DESCRIPTION_INTRO
+    };
+    let mut sections = vec![intro.into(), describe_globals(options)];
     let mut groups = BTreeMap::<Option<String>, (Option<String>, Vec<CatalogEntry>)>::new();
     for tool in tools.iter().filter(|tool| {
         tool.spec.name != CODEMODE_TOOL_NAME && tool.discovery.exposure != ToolExposure::Deferred
@@ -196,15 +202,18 @@ pub(crate) fn prepare_descriptions(
     callable: &[ToolInfo],
     options: &CodemodeOptions,
 ) -> (BTreeMap<String, String>, Vec<String>) {
-    let callable_names = callable
+    let callable_by_name = callable
         .iter()
-        .map(|tool| tool.spec.name.as_str())
-        .collect::<HashSet<_>>();
+        .map(|tool| (tool.spec.name.as_str(), tool))
+        .collect::<HashMap<_, _>>();
     let mut descriptions = BTreeMap::new();
     if options.mode == CodemodeMode::On {
         for tool in declared {
-            if callable_names.contains(tool.spec.name.as_str()) {
-                descriptions.insert(tool.spec.name.clone(), describe_script_call(&tool.spec));
+            if let Some(nested) = callable_by_name.get(tool.spec.name.as_str()) {
+                descriptions.insert(
+                    tool.spec.name.clone(),
+                    describe_script_call(&tool.spec, &nested.spec),
+                );
             }
         }
     }
@@ -335,5 +344,90 @@ mod tests {
         assert!(!description.contains("### `b`"));
         assert!(description.contains("### `c`"));
         assert!(description.contains("## alpha (some tools not listed)"));
+    }
+
+    #[test]
+    fn on_mode_diffs_declared_vs_nested_params_and_notes_codemode_background_options() {
+        let mut declared_tool = tool("deploy", None);
+        declared_tool.spec.parameters = crate::raw(&json!({
+            "type": "object",
+            "properties": {
+                "target": { "type": "string" },
+                "interactive": { "type": "boolean" },
+                "background": { "type": "boolean" }
+            },
+            "required": ["target"]
+        }));
+        let mut nested_tool = declared_tool.clone();
+        nested_tool.spec.parameters = crate::raw(&json!({
+            "type": "object",
+            "properties": {
+                "target": { "type": "string" }
+            },
+            "required": ["target"]
+        }));
+
+        let options = CodemodeOptions {
+            mode: CodemodeMode::On,
+            background_tasks: true,
+            ..CodemodeOptions::default()
+        };
+        let (descriptions, _) = prepare_descriptions(
+            std::slice::from_ref(&declared_tool),
+            std::slice::from_ref(&nested_tool),
+            &options,
+        );
+        assert!(
+            descriptions["deploy"]
+                .ends_with("Codemode: `tools.deploy(args)` resolves to a string (top-level only, omit in codemode: `background`, `interactive`)."),
+            "unexpected deploy description: {}",
+            descriptions["deploy"]
+        );
+        assert!(
+            descriptions[CODEMODE_TOOL_NAME]
+                .contains("Nested tool calls inside codemode run synchronously and do not support `background: true`")
+                && descriptions[CODEMODE_TOOL_NAME].contains("\"background\": true"),
+            "unexpected codemode description: {}",
+            descriptions[CODEMODE_TOOL_NAME]
+        );
+    }
+
+    #[test]
+    fn only_mode_renders_nested_callable_spec_without_top_level_only_params() {
+        let mut declared_tool = tool("bash", None);
+        declared_tool.spec.parameters = crate::raw(&json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" },
+                "background": { "type": "boolean" }
+            },
+            "required": ["command"]
+        }));
+        let mut nested_tool = tool("bash", None);
+        nested_tool.spec.parameters = crate::raw(&json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string" }
+            },
+            "required": ["command"]
+        }));
+        let options = CodemodeOptions {
+            mode: CodemodeMode::Only,
+            background_tasks: true,
+            ..CodemodeOptions::default()
+        };
+        let (descriptions, hidden) = prepare_descriptions(
+            std::slice::from_ref(&declared_tool),
+            std::slice::from_ref(&nested_tool),
+            &options,
+        );
+        assert_eq!(hidden, ["bash"]);
+        let desc = &descriptions[CODEMODE_TOOL_NAME];
+        let bash_section = &desc[desc.find("### `bash`").expect("bash section")..];
+        assert!(
+            !bash_section.contains("background"),
+            "nested bash declaration leaked top-level param: {bash_section}"
+        );
+        assert!(bash_section.contains("command: string"));
     }
 }

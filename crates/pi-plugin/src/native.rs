@@ -9,6 +9,9 @@ pub use serde_json::Value as PluginOptionsValue;
 
 /// Version of the trusted Rust-ABI plugin contract.
 ///
+/// ABI 51 adds capability-tailored tool declarations (`ToolCapabilities`, `Tool::spec_for`,
+/// and `FrozenRegistries::nested_tool_spec`) so base tools own their capability-gated schemas
+/// bottom-up without coupling composite callers.
 /// ABI 50 adds `SessionUsageAdjustment`, `SessionContext::{usage, usage_adjustments}`,
 /// `IsolatedSessionHandle::usage`, and `SessionContextAccess::{session_usage,
 /// session_usage_adjustments, isolated_session_usage}` for canonical session/child
@@ -94,7 +97,7 @@ pub use serde_json::Value as PluginOptionsValue;
 /// tool argument preparation.
 /// Hosts must reject older artifacts before resolving their Rust-ABI
 /// constructors.
-pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 50;
+pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 51;
 /// Ratatui companion plugin ABI version.
 ///
 /// ABI 6 adds `TuiLifecycleEvent::UsageRecorded` so TUI plugins (such as statuslines)
@@ -234,7 +237,7 @@ pub struct NativePluginDescriptorV1 {
     pub id: NativeBytes,
     pub version: NativeBytes,
     pub build_fingerprint: NativeBytes,
-    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v50`;
+    /// Non-zero (`RATATUI_PLUGIN_ABI_VERSION`) when the library exports `pi_plugin_create_tui_v51`;
     /// `0` for non-Ratatui plugins. Always present to keep descriptor layout identical across features.
     pub ratatui_abi_version: u32,
     /// Exact Ratatui ABI build fingerprint when `ratatui_abi_version != 0`; empty otherwise.
@@ -243,7 +246,7 @@ pub struct NativePluginDescriptorV1 {
     /// `0` otherwise. Always present to keep descriptor layout identical across features.
     pub ratatui_layout_hash: u64,
     /// Non-zero (`CHANNEL_PLUGIN_ABI_VERSION`) when `kind == NativePluginKind::Channel as u32`
-    /// and the library exports `pi_channel_plugin_create_v50`; `0` otherwise.
+    /// and the library exports `pi_channel_plugin_create_v51`; `0` otherwise.
     /// Always present to keep descriptor layout identical across features.
     pub channel_abi_version: u32,
 }
@@ -257,23 +260,23 @@ unsafe impl Sync for NativePluginDescriptorV1 {}
 pub type PluginDescriptorFnV1 = unsafe extern "C" fn() -> *const NativePluginDescriptorV1;
 pub type PluginOptionsSchemaFnV1 = unsafe fn() -> String;
 
-pub type PluginCreateV50 =
+pub type PluginCreateV51 =
     fn(&PrepareContext, &PluginOptionsValue) -> Result<Option<Arc<dyn Plugin>>, PrepareError>;
 
 #[cfg(feature = "ratatui")]
-pub type PluginCreateTuiV50 =
+pub type PluginCreateTuiV51 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,
     ) -> Result<Option<(Arc<dyn Plugin>, Arc<dyn crate::ratatui::TuiPlugin>)>, PrepareError>;
 
-pub type ProviderPluginCreateV50 = fn(
+pub type ProviderPluginCreateV51 = fn(
     &PrepareContext,
     &PluginOptionsValue,
 ) -> Result<Option<Arc<dyn ProviderPlugin>>, PrepareError>;
 
 #[cfg(feature = "channel")]
-pub type ChannelPluginCreateV50 =
+pub type ChannelPluginCreateV51 =
     fn(
         &PrepareContext,
         &PluginOptionsValue,

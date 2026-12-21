@@ -717,7 +717,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(nested_err.to_string().contains("nested"));
+        let nested_msg = nested_err.to_string();
+        assert!(nested_msg.contains("nested"), "{nested_msg}");
+        assert!(nested_msg.contains("codemode"), "{nested_msg}");
 
         let sub_bound = mock_session(dir.path(), "sess-sub", SessionExecutionOrigin::Subagent);
         let sub_ctx = bound_tool_context(
@@ -1064,5 +1066,45 @@ mod tests {
             .handle_session_shutdown("sess-display", SessionShutdownReason::Quit)
             .await;
         let _ = std::fs::remove_file(log_path);
+    }
+
+    #[test]
+    fn configured_bash_nested_spec_omits_background() {
+        let registry = Arc::new(BackgroundTaskRegistry::new());
+        let options = crate::BashToolOptions::default().with_background_tasks(true, registry);
+        let (_, registries) = pi_plugin::RegistriesBuilder::new()
+            .register_plugins(vec![Arc::new(crate::ConfiguredBashPlugin::new(options))])
+            .unwrap();
+
+        let top_level = registries.tool_spec("bash").expect("bash top-level spec");
+        let top_params: Value = serde_json::from_str(top_level.parameters.get()).unwrap();
+        assert!(top_params["properties"].get("background").is_some());
+        assert!(
+            top_level
+                .prompt_guidelines
+                .iter()
+                .any(|line| line.contains("background=true"))
+        );
+
+        let nested = registries
+            .nested_tool_spec("bash")
+            .expect("bash nested spec");
+        let nested_params: Value = serde_json::from_str(nested.parameters.get()).unwrap();
+        assert!(nested_params["properties"].get("background").is_none());
+        assert!(nested_params["properties"].get("command").is_some());
+        assert!(
+            !nested
+                .prompt_guidelines
+                .iter()
+                .any(|line| line.contains("background=true"))
+        );
+
+        let tool = registries.tool("bash").expect("bash tool");
+        let sync_spec = tool.spec_for(pi_plugin::ToolCapabilities::NONE);
+        let sync_params: Value = serde_json::from_str(sync_spec.parameters.get()).unwrap();
+        assert!(sync_params["properties"].get("background").is_none());
+        let bg_spec = tool.spec_for(pi_plugin::ToolCapabilities::DETACH_BACKGROUND);
+        let bg_params: Value = serde_json::from_str(bg_spec.parameters.get()).unwrap();
+        assert!(bg_params["properties"].get("background").is_some());
     }
 }

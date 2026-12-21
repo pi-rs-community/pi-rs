@@ -6,8 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
-    Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
-    ToolPresenter, ToolUpdateSink,
+    Plugin, Presentation, RegisterContext, Tool, ToolCapabilities, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink,
 };
 use pi_plugin_bash::{
     BackgroundTaskRegistry, BashToolOptions, execute_shell_tool, shell_tool_spec,
@@ -162,8 +162,14 @@ impl Tool for PowerShellTool {
 #[async_trait]
 impl Tool for ConfiguredPowerShellTool {
     fn spec(&self) -> ToolSpec {
+        self.spec_for(ToolCapabilities::TOP_LEVEL_DEFAULT)
+    }
+
+    fn spec_for(&self, capabilities: ToolCapabilities) -> ToolSpec {
         let mut spec = powershell_spec(self.options.expose_session_environment);
-        if self.options.background_tasks {
+        if self.options.background_tasks
+            && capabilities.contains(ToolCapabilities::DETACH_BACKGROUND)
+        {
             spec = with_background_shell_spec(spec);
         }
         spec
@@ -652,5 +658,41 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("only available on Windows"));
+    }
+
+    #[test]
+    fn configured_powershell_nested_spec_omits_background() {
+        let registry = Arc::new(BackgroundTaskRegistry::new());
+        let options = PowerShellToolOptions::default().with_background_tasks(true, registry);
+        let (_, registries) = pi_plugin::RegistriesBuilder::new()
+            .register_plugins(vec![Arc::new(ConfiguredPowerShellPlugin::new(options))])
+            .unwrap();
+
+        let top_level = registries
+            .tool_spec("powershell")
+            .expect("powershell top-level spec");
+        let top_params: Value = serde_json::from_str(top_level.parameters.get()).unwrap();
+        assert!(top_params["properties"].get("background").is_some());
+
+        let nested = registries
+            .nested_tool_spec("powershell")
+            .expect("powershell nested spec");
+        let nested_params: Value = serde_json::from_str(nested.parameters.get()).unwrap();
+        assert!(nested_params["properties"].get("background").is_none());
+        assert!(nested_params["properties"].get("command").is_some());
+        assert!(
+            !nested
+                .prompt_guidelines
+                .iter()
+                .any(|line| line.contains("background=true"))
+        );
+
+        let tool = registries.tool("powershell").expect("powershell tool");
+        let sync_spec = tool.spec_for(ToolCapabilities::NONE);
+        let sync_params: Value = serde_json::from_str(sync_spec.parameters.get()).unwrap();
+        assert!(sync_params["properties"].get("background").is_none());
+        let bg_spec = tool.spec_for(ToolCapabilities::DETACH_BACKGROUND);
+        let bg_params: Value = serde_json::from_str(bg_spec.parameters.get()).unwrap();
+        assert!(bg_params["properties"].get("background").is_some());
     }
 }

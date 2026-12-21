@@ -257,7 +257,9 @@ impl WeakAgent {
     /// already-drained delivery is absent even before its message is committed.
     pub fn queued_message_ids(&self) -> Option<Vec<String>> {
         let inner = self.inner.upgrade()?;
-        let mut ids = inner.steering.identities();
+        let mut ids = inner.system_steering.identities();
+        ids.extend(inner.steering.identities());
+        ids.extend(inner.system_follow_up.identities());
         ids.extend(inner.follow_up.identities());
         Some(ids)
     }
@@ -373,6 +375,8 @@ struct AgentInner {
     active_run: Mutex<Option<ActiveRun>>,
     steering: Arc<PendingMessageQueue>,
     follow_up: Arc<PendingMessageQueue>,
+    system_steering: Arc<PendingMessageQueue>,
+    system_follow_up: Arc<PendingMessageQueue>,
     queue_edit_gate: Arc<tokio::sync::Mutex<()>>,
     listeners: Arc<RwLock<RegisteredListeners>>,
     next_subscription: AtomicU64,
@@ -390,6 +394,8 @@ struct AgentInner {
 struct QueueAdapter {
     steering: Arc<PendingMessageQueue>,
     follow_up: Arc<PendingMessageQueue>,
+    system_steering: Arc<PendingMessageQueue>,
+    system_follow_up: Arc<PendingMessageQueue>,
     queue_edit_gate: Arc<tokio::sync::Mutex<()>>,
     skip_next_steering_poll: AtomicBool,
 }
@@ -401,12 +407,16 @@ impl AgentMessageQueues for QueueAdapter {
         if self.skip_next_steering_poll.swap(false, Ordering::AcqRel) {
             return Vec::new();
         }
-        self.steering.drain()
+        let mut batch = self.system_steering.drain();
+        batch.extend(self.steering.drain());
+        batch
     }
 
     async fn drain_follow_up(&self) -> Vec<Message> {
         let _edit_gate = self.queue_edit_gate.lock().await;
-        self.follow_up.drain()
+        let mut batch = self.system_follow_up.drain();
+        batch.extend(self.follow_up.drain());
+        batch
     }
 }
 
@@ -507,6 +517,8 @@ impl Agent {
                 active_run: Mutex::new(None),
                 steering: Arc::new(PendingMessageQueue::new(options.steering_mode)),
                 follow_up: Arc::new(PendingMessageQueue::new(options.follow_up_mode)),
+                system_steering: Arc::new(PendingMessageQueue::new(QueueMode::All)),
+                system_follow_up: Arc::new(PendingMessageQueue::new(QueueMode::All)),
                 queue_edit_gate: Arc::new(tokio::sync::Mutex::new(())),
                 listeners: Arc::new(RwLock::new(Arc::from([]))),
                 next_subscription: AtomicU64::new(1),
@@ -689,6 +701,8 @@ impl Agent {
         let queue = match destination {
             crate::QueueDestination::Steering => &self.inner.steering,
             crate::QueueDestination::FollowUp => &self.inner.follow_up,
+            crate::QueueDestination::SystemSteering => &self.inner.system_steering,
+            crate::QueueDestination::SystemFollowUp => &self.inner.system_follow_up,
         };
         queue.enqueue_with_id(Some(id), message);
     }
@@ -711,6 +725,8 @@ impl Agent {
         let queue = match destination {
             crate::QueueDestination::Steering => &self.inner.steering,
             crate::QueueDestination::FollowUp => &self.inner.follow_up,
+            crate::QueueDestination::SystemSteering => &self.inner.system_steering,
+            crate::QueueDestination::SystemFollowUp => &self.inner.system_follow_up,
         };
         if !queue.matches_identities(expected) {
             return Ok(false);
@@ -720,10 +736,11 @@ impl Agent {
         Ok(true)
     }
 
-    /// Atomically clears both identified queues after an owner commit while
-    /// excluding queue draining across `.await`. Returns `Ok(false)` without
-    /// running `commit` if either queue no longer matches its expected
-    /// identities. On `Err`, both queues remain untouched.
+    /// Atomically clears both identified user queues after an owner commit while
+    /// excluding queue draining across `.await`. System notification queues
+    /// (`SystemSteering` / `SystemFollowUp`) are preserved untouched. Returns
+    /// `Ok(false)` without running `commit` if either user queue no longer
+    /// matches its expected identities. On `Err`, both queues remain untouched.
     pub async fn clear_identified_queues<E, F, Fut>(
         &self,
         expected_steering: &[String],
@@ -746,20 +763,28 @@ impl Agent {
         Ok(true)
     }
 
-    /// Inspect pending steering followed by follow-up messages without consuming them.
+    /// Inspect pending steering followed by follow-up messages (including
+    /// coalesced system notifications) without consuming them.
     pub fn peek_queued_messages(&self) -> Vec<Message> {
-        let mut messages = self.inner.steering.peek();
+        let mut messages = self.inner.system_steering.peek();
+        messages.extend(self.inner.steering.peek());
+        messages.extend(self.inner.system_follow_up.peek());
         messages.extend(self.inner.follow_up.peek());
         messages
     }
 
     pub fn has_queued_messages(&self) -> bool {
-        self.inner.steering.has_items() || self.inner.follow_up.has_items()
+        self.inner.system_steering.has_items()
+            || self.inner.steering.has_items()
+            || self.inner.system_follow_up.has_items()
+            || self.inner.follow_up.has_items()
     }
 
     pub fn clear_all_queues(&self) {
         self.inner.steering.clear();
         self.inner.follow_up.clear();
+        self.inner.system_steering.clear();
+        self.inner.system_follow_up.clear();
     }
 
     pub fn steering_mode(&self) -> QueueMode {
@@ -1210,6 +1235,8 @@ impl Agent {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.inner.steering.clear();
         self.inner.follow_up.clear();
+        self.inner.system_steering.clear();
+        self.inner.system_follow_up.clear();
         Ok(())
     }
 
@@ -1276,6 +1303,8 @@ impl Agent {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.inner.steering.clear();
         self.inner.follow_up.clear();
+        self.inner.system_steering.clear();
+        self.inner.system_follow_up.clear();
         Ok(())
     }
 
@@ -1332,7 +1361,8 @@ impl Agent {
                 };
                 if last_is_assistant {
                     let _edit_gate = self.inner.queue_edit_gate.lock().await;
-                    let steering = self.inner.steering.drain();
+                    let mut steering = self.inner.system_steering.drain();
+                    steering.extend(self.inner.steering.drain());
                     if !steering.is_empty() {
                         RunKind::Prompt {
                             messages: steering,
@@ -1342,7 +1372,8 @@ impl Agent {
                             skip_initial_steering_poll: true,
                         }
                     } else {
-                        let follow_up = self.inner.follow_up.drain();
+                        let mut follow_up = self.inner.system_follow_up.drain();
+                        follow_up.extend(self.inner.follow_up.drain());
                         if follow_up.is_empty() {
                             return Err(AgentError::Loop(
                                 "cannot continue from an assistant message".to_string(),
@@ -1508,6 +1539,8 @@ impl Agent {
         let queue_adapter: Arc<dyn AgentMessageQueues> = Arc::new(QueueAdapter {
             steering: Arc::clone(&self.inner.steering),
             follow_up: Arc::clone(&self.inner.follow_up),
+            system_steering: Arc::clone(&self.inner.system_steering),
+            system_follow_up: Arc::clone(&self.inner.system_follow_up),
             queue_edit_gate: Arc::clone(&self.inner.queue_edit_gate),
             skip_next_steering_poll: AtomicBool::new(matches!(
                 &kind,
@@ -1802,6 +1835,8 @@ mod queue_edit_tests {
         let adapter = QueueAdapter {
             steering: Arc::clone(&agent.inner.steering),
             follow_up: Arc::clone(&agent.inner.follow_up),
+            system_steering: Arc::clone(&agent.inner.system_steering),
+            system_follow_up: Arc::clone(&agent.inner.system_follow_up),
             queue_edit_gate: Arc::clone(&agent.inner.queue_edit_gate),
             skip_next_steering_poll: AtomicBool::new(false),
         };
@@ -2016,5 +2051,153 @@ mod queue_edit_tests {
             provider.requests().is_empty(),
             "pre-aborted run must never call the provider"
         );
+    }
+
+    #[tokio::test]
+    async fn system_queues_coalesce_all_at_once_and_survive_user_clear() {
+        let agent = test_agent();
+        assert_eq!(agent.steering_mode(), QueueMode::OneAtATime);
+
+        let sys1 = Message::custom(pi_core::CustomMessage {
+            custom_type: "background_task_settled".into(),
+            content: pi_core::CustomMessageContent::Text("bg-1 done".into()),
+            display: true,
+            details: None,
+            timestamp_ms: 1,
+        });
+        let sys2 = Message::custom(pi_core::CustomMessage {
+            custom_type: "background_task_settled".into(),
+            content: pi_core::CustomMessageContent::Text("bg-2 done".into()),
+            display: true,
+            details: None,
+            timestamp_ms: 2,
+        });
+        let sys_follow = Message::custom(pi_core::CustomMessage {
+            custom_type: "background_task_settled".into(),
+            content: pi_core::CustomMessageContent::Text("bg-3 follow".into()),
+            display: true,
+            details: None,
+            timestamp_ms: 3,
+        });
+
+        agent.enqueue_identified(
+            "sys-1".into(),
+            sys1.clone(),
+            crate::QueueDestination::SystemSteering,
+        );
+        agent.enqueue_identified(
+            "sys-2".into(),
+            sys2.clone(),
+            crate::QueueDestination::SystemSteering,
+        );
+        agent.enqueue_identified(
+            "sys-f".into(),
+            sys_follow.clone(),
+            crate::QueueDestination::SystemFollowUp,
+        );
+        agent.enqueue_identified(
+            "u1".into(),
+            user("user one", 4),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "u2".into(),
+            user("user two", 5),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "uf1".into(),
+            user("user follow", 6),
+            crate::QueueDestination::FollowUp,
+        );
+
+        // Clearing identified user queues only validates & clears user queues,
+        // preserving system notification queues untouched.
+        assert!(
+            agent
+                .clear_identified_queues(
+                    &["u1".into(), "u2".into()],
+                    &["uf1".into()],
+                    || async { Ok::<(), ()>(()) },
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            agent.peek_queued_messages(),
+            vec![sys1.clone(), sys2.clone(), sys_follow.clone()]
+        );
+
+        // Re-enqueue two user steering prompts under OneAtATime mode; draining
+        // coalesces ALL system steering notifications plus one user prompt.
+        agent.enqueue_identified(
+            "u3".into(),
+            user("user three", 7),
+            crate::QueueDestination::Steering,
+        );
+        agent.enqueue_identified(
+            "u4".into(),
+            user("user four", 8),
+            crate::QueueDestination::Steering,
+        );
+
+        let adapter = QueueAdapter {
+            steering: Arc::clone(&agent.inner.steering),
+            follow_up: Arc::clone(&agent.inner.follow_up),
+            system_steering: Arc::clone(&agent.inner.system_steering),
+            system_follow_up: Arc::clone(&agent.inner.system_follow_up),
+            queue_edit_gate: Arc::clone(&agent.inner.queue_edit_gate),
+            skip_next_steering_poll: AtomicBool::new(false),
+        };
+        let first_steer = adapter.drain_steering().await;
+        assert_eq!(
+            first_steer,
+            vec![sys1, sys2, user("user three", 7)],
+            "system steering notifications must coalesce all-at-once alongside one user steer"
+        );
+        assert_eq!(
+            adapter.drain_steering().await,
+            vec![user("user four", 8)]
+        );
+        assert_eq!(adapter.drain_follow_up().await, vec![sys_follow]);
+        assert!(!agent.has_queued_messages());
+    }
+
+    #[tokio::test]
+    async fn continue_run_drains_coalesced_system_steering_notifications() {
+        let (agent, provider) = scripted_continue_agent([
+            pi_test_support::ScriptedTurn::Text("initial".into()),
+            pi_test_support::ScriptedTurn::Text("handled both".into()),
+        ]);
+        agent.prompt("start").await.unwrap();
+
+        let sys1 = Message::custom(pi_core::CustomMessage {
+            custom_type: "background_task_settled".into(),
+            content: pi_core::CustomMessageContent::Text("bg-4 finished".into()),
+            display: true,
+            details: None,
+            timestamp_ms: 10,
+        });
+        let sys2 = Message::custom(pi_core::CustomMessage {
+            custom_type: "background_task_settled".into(),
+            content: pi_core::CustomMessageContent::Text("bg-5 finished".into()),
+            display: true,
+            details: None,
+            timestamp_ms: 11,
+        });
+        agent.enqueue_identified("sys-1".into(), sys1, crate::QueueDestination::SystemSteering);
+        agent.enqueue_identified("sys-2".into(), sys2, crate::QueueDestination::SystemSteering);
+
+        let outcome = agent.continue_run().await.unwrap();
+        assert_eq!(outcome.stop, crate::AgentLoopStop::Completed);
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "both notifications must coalesce into one continuation turn"
+        );
+        let state_json = serde_json::to_string(&agent.state().messages).unwrap();
+        assert!(state_json.contains("bg-4 finished"));
+        assert!(state_json.contains("bg-5 finished"));
     }
 }

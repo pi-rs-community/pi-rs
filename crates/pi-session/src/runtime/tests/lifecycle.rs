@@ -147,7 +147,20 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
     )
     .await
     .unwrap();
-    assert_eq!(reopened.snapshot().queue.follow_up, vec!["next run"]);
+    // Custom/extension messages stay out of the user-editable queue snapshot,
+    // while durable next-run recovery still restores them cleanly.
+    assert!(reopened.snapshot().queue.follow_up.is_empty());
+    assert!(reopened.has_pending_messages());
+    let (_, recovered_msg) = reopened
+        .activity
+        .next_queued()
+        .expect("recovered custom next-run message");
+    assert!(matches!(
+        recovered_msg,
+        Message::Custom(ref custom)
+            if custom.custom_type == "fixture-next"
+                && matches!(custom.content, CustomMessageContent::Text(ref text) if text == "next run")
+    ));
     reopened.prompt("continue again").await.unwrap();
     let requests = resumed_provider.requests();
     assert!(requests[0].messages.iter().any(|message| {

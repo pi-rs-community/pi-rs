@@ -350,6 +350,10 @@ impl Tool for DaemonBoundTool {
         self.inner.spec()
     }
 
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+        self.inner.spec_for(capabilities)
+    }
+
     fn model_only(&self) -> bool {
         self.inner.model_only()
     }
@@ -442,6 +446,10 @@ impl Tool for DaemonDynamicScheduleTool {
         self.prototype.spec()
     }
 
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+        self.prototype.spec_for(capabilities)
+    }
+
     fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
         self.prototype.validate_arguments(input)
     }
@@ -498,6 +506,10 @@ impl Tool for DaemonDynamicThreadContextTool {
         self.prototype.spec()
     }
 
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+        self.prototype.spec_for(capabilities)
+    }
+
     fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
         self.prototype.validate_arguments(input)
     }
@@ -550,6 +562,10 @@ impl DaemonDynamicWikiNoteSaveTool {
 impl Tool for DaemonDynamicWikiNoteSaveTool {
     fn spec(&self) -> ToolSpec {
         self.prototype.spec()
+    }
+
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+        self.prototype.spec_for(capabilities)
     }
 
     fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
