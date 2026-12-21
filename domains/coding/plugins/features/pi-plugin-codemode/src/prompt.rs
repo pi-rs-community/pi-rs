@@ -386,8 +386,7 @@ mod tests {
         assert!(
             descriptions[CODEMODE_TOOL_NAME]
                 .contains("\"timeout_ms\": 60000, \"background\": true")
-                && !descriptions[CODEMODE_TOOL_NAME]
-                    .contains("Nested tool calls inside codemode"),
+                && !descriptions[CODEMODE_TOOL_NAME].contains("Nested tool calls inside codemode"),
             "unexpected codemode description: {}",
             descriptions[CODEMODE_TOOL_NAME]
         );
