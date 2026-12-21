@@ -9,7 +9,10 @@ pub(crate) mod settings;
 pub(crate) mod trust;
 
 pub use config::expand_tilde_path;
-pub use config::{Config, default_agent_dir};
+pub use config::{
+    Config, EPHEMERAL_MCP_SERVERS_ENV, EphemeralMcpServer, default_agent_dir,
+    parse_ephemeral_mcp_env, parse_ephemeral_mcp_spec,
+};
 pub use disk_bridge::{
     AGENT_SCHEMAS_DIR_NAME, OfflineModelCatalogEntry, OfflineModelCatalogSnapshot,
     ResolvedCodingWorkspace, load_coding_workspace, load_offline_model_catalog, mcp_client_auth,

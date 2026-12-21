@@ -253,10 +253,27 @@ pub(crate) async fn prepare_coding_mcp(
     input: CodingMcpInput<'_>,
 ) -> Result<PreparedMcpSessionGeneration, SessionError> {
     let selection_binding = McpToolSelectionBinding::default();
-    let register_mcp_management =
-        input.config.load_mcp_config || !input.extension_servers.is_empty();
+    let mut extension_servers = input.extension_servers;
+    for ephemeral in &input.config.ephemeral_mcp_servers {
+        let raw = serde_json::value::RawValue::from_string(ephemeral.config_json.clone()).map_err(
+            |err| {
+                SessionError::Runtime(format!(
+                    "Invalid ephemeral MCP server `{}` JSON: {err}",
+                    ephemeral.name
+                ))
+            },
+        )?;
+        extension_servers.retain(|existing| existing.name != ephemeral.name);
+        extension_servers.push(pi_plugin_mcp::McpExtensionServerDefinition {
+            name: ephemeral.name.clone(),
+            config: Arc::from(raw),
+            source: PathBuf::from("<ephemeral-mcp>"),
+        });
+    }
 
-    if !input.config.load_mcp_config && !input.has_js_host {
+    let register_mcp_management = input.config.load_mcp_config || !extension_servers.is_empty();
+
+    if !input.config.load_mcp_config && !input.has_js_host && extension_servers.is_empty() {
         return Ok(PreparedMcpSessionGeneration {
             plugin: None,
             freshness: None,
@@ -284,7 +301,7 @@ pub(crate) async fn prepare_coding_mcp(
     .with_preserved_tool_selection(selected)
     .with_tool_selection_candidates(candidates)
     .with_tool_selection_reader(selection_binding.reader())
-    .with_extension_servers(input.extension_servers)
+    .with_extension_servers(extension_servers)
     .map_err(SessionError::Runtime)?;
 
     if let Some(host) = input.oauth_host {
@@ -1255,6 +1272,51 @@ mod tests {
             snapshot.diagnostics.is_empty(),
             "unexpected diagnostics: {:?}",
             snapshot.diagnostics
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_coding_mcp_loads_ephemeral_servers_without_disk_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("workspace");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+
+        let mut config = Config::new(cwd, agent_dir.clone());
+        config.load_mcp_config = false;
+        config
+            .ephemeral_mcp_servers
+            .push(crate::EphemeralMcpServer::new(
+                "pie_browser",
+                r#"{"url":"http://127.0.0.1:9/mcp","headers":{"Authorization":"Bearer test-tok"},"exposure":"direct"}"#,
+            ));
+
+        let overlay = pi_session::SessionGenerationOverlay::default();
+        let cache = pi_plugin_mcp::McpSessionCache::default();
+        let client_auth = mcp_client_auth(&agent_dir);
+        let prepared = prepare_coding_mcp(CodingMcpInput {
+            config: &config,
+            project_trusted: false,
+            has_js_host: false,
+            runtime_scope: pi_session::LiveRuntimeScopeId::new(),
+            generation_overlay: &overlay,
+            restored_configuration: None,
+            extension_servers: Vec::new(),
+            client_auth: &client_auth,
+            oauth_host: None,
+            session_cache: &cache,
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            prepared.plugin.is_some(),
+            "ephemeral MCP server must initialize MCP plugin even with load_mcp_config = false"
+        );
+        assert!(
+            !agent_dir.join("mcp.json").exists(),
+            "ephemeral MCP server must never persist mcp.json to disk"
         );
     }
 }

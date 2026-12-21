@@ -146,6 +146,42 @@ pub(crate) fn append_unique_nested_string_array(
     Ok((current, true))
 }
 
+pub(crate) fn remove_nested_string_array_item(
+    path: &Path,
+    object_key: &str,
+    field_key: &str,
+    item: &str,
+) -> Result<(Map<String, Value>, bool), SettingsError> {
+    if !path.exists() {
+        return Ok((Map::new(), false));
+    }
+    let guard = FileGuard::acquire(&lock_path(path))?;
+    let mut current = document::read(path)?;
+    let Some(object) = current.get_mut(object_key).and_then(Value::as_object_mut) else {
+        drop(guard);
+        return Ok((current, false));
+    };
+    let Some(array) = object.get_mut(field_key).and_then(Value::as_array_mut) else {
+        drop(guard);
+        return Ok((current, false));
+    };
+    let before = array.len();
+    array.retain(|entry| entry.as_str().map(str::trim) != Some(item));
+    if array.len() == before {
+        drop(guard);
+        return Ok((current, false));
+    }
+    if array.is_empty() {
+        object.remove(field_key);
+    }
+    if object.is_empty() {
+        current.remove(object_key);
+    }
+    persist(path, &current)?;
+    drop(guard);
+    Ok((current, true))
+}
+
 fn update_document(
     path: &Path,
     update: impl FnOnce(&mut Map<String, Value>) -> Result<(), SettingsError>,

@@ -1,11 +1,161 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt;
 use std::path::PathBuf;
 
 use pi_core::ThinkingLevel;
 use pi_js_package_manager::ResolveRequest as JsResolveRequest;
+use serde_json::Value;
 
 use crate::Features;
+
+/// Environment variable supplying in-memory ephemeral MCP server definitions
+/// (JSON object `{"name": {...}}` or JSON array `[{"name": "...", "config": {...}}]`).
+/// Never written to disk; ideal for session-scoped local bridges carrying bearer tokens.
+pub const EPHEMERAL_MCP_SERVERS_ENV: &str = "PI_EPHEMERAL_MCP_SERVERS";
+
+/// One in-memory ephemeral MCP server definition supplied via `--mcp-server` or
+/// `PI_EPHEMERAL_MCP_SERVERS`. Redacts its raw config payload in `Debug` output so
+/// session bearer tokens or auth headers never leak into diagnostic logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EphemeralMcpServer {
+    pub name: String,
+    pub config_json: String,
+}
+
+impl EphemeralMcpServer {
+    pub fn new(name: impl Into<String>, config_json: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            config_json: config_json.into(),
+        }
+    }
+}
+
+impl fmt::Debug for EphemeralMcpServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EphemeralMcpServer")
+            .field("name", &self.name)
+            .field("config_json", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Parses one `--mcp-server <NAME>=<JSON>` CLI specification.
+pub fn parse_ephemeral_mcp_spec(spec: &str) -> Result<EphemeralMcpServer, String> {
+    let Some((raw_name, raw_json)) = spec.split_once('=') else {
+        return Err("invalid `--mcp-server` value: expected `<NAME>=<JSON_OBJECT>`".to_owned());
+    };
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("invalid `--mcp-server` value: server name must not be empty".to_owned());
+    }
+    let parsed: Value = serde_json::from_str(raw_json)
+        .map_err(|err| format!("invalid `--mcp-server` JSON for `{name}`: {err}"))?;
+    if !parsed.is_object() {
+        return Err(format!(
+            "invalid `--mcp-server` JSON for `{name}`: expected a JSON object"
+        ));
+    }
+    Ok(EphemeralMcpServer::new(name, raw_json.trim()))
+}
+
+/// Parses `PI_EPHEMERAL_MCP_SERVERS` JSON into in-memory server definitions.
+///
+/// Accepts either:
+/// - a map `{ "<name>": { ...config... } }` (or `{ "mcpServers": { "<name>": { ... } } }`), or
+/// - an array `[ { "name": "<name>", "config": { ... } } ]`.
+pub fn parse_ephemeral_mcp_env(raw: &str) -> Result<Vec<EphemeralMcpServer>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("invalid `{EPHEMERAL_MCP_SERVERS_ENV}` JSON: {err}"))?;
+    match value {
+        Value::Object(mut map) => {
+            let entries = match map.remove("mcpServers") {
+                Some(Value::Object(inner)) if map.is_empty() => inner,
+                Some(other) if map.is_empty() => {
+                    return Err(format!(
+                        "invalid `{EPHEMERAL_MCP_SERVERS_ENV}`: `mcpServers` must be an object, got {}",
+                        json_kind_label(&other)
+                    ));
+                }
+                Some(other) => {
+                    map.insert("mcpServers".to_owned(), other);
+                    map
+                }
+                None => map,
+            };
+            let mut result = Vec::with_capacity(entries.len());
+            for (name, config) in entries {
+                let trimmed_name = name.trim();
+                if trimmed_name.is_empty() {
+                    return Err(format!(
+                        "invalid `{EPHEMERAL_MCP_SERVERS_ENV}`: server name must not be empty"
+                    ));
+                }
+                if !config.is_object() {
+                    return Err(format!(
+                        "invalid `{EPHEMERAL_MCP_SERVERS_ENV}` entry `{trimmed_name}`: expected a JSON object"
+                    ));
+                }
+                let encoded = serde_json::to_string(&config)
+                    .map_err(|err| format!("failed to encode `{trimmed_name}` config: {err}"))?;
+                result.push(EphemeralMcpServer::new(trimmed_name, encoded));
+            }
+            Ok(result)
+        }
+        Value::Array(items) => {
+            let mut result = Vec::with_capacity(items.len());
+            for (idx, item) in items.into_iter().enumerate() {
+                let Some(mut obj) = item.as_object().cloned() else {
+                    return Err(format!(
+                        "invalid `{EPHEMERAL_MCP_SERVERS_ENV}` entry #{idx}: expected an object"
+                    ));
+                };
+                let name = obj
+                    .remove("name")
+                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "invalid `{EPHEMERAL_MCP_SERVERS_ENV}` entry #{idx}: missing non-empty `name`"
+                        )
+                    })?;
+                let config = match obj.remove("config") {
+                    Some(cfg) if cfg.is_object() => cfg,
+                    Some(_) => {
+                        return Err(format!(
+                            "invalid `{EPHEMERAL_MCP_SERVERS_ENV}` entry `{name}`: `config` must be an object"
+                        ));
+                    }
+                    None => Value::Object(obj),
+                };
+                let encoded = serde_json::to_string(&config)
+                    .map_err(|err| format!("failed to encode `{name}` config: {err}"))?;
+                result.push(EphemeralMcpServer::new(name, encoded));
+            }
+            Ok(result)
+        }
+        other => Err(format!(
+            "invalid `{EPHEMERAL_MCP_SERVERS_ENV}`: expected JSON object or array, got {}",
+            json_kind_label(&other)
+        )),
+    }
+}
+
+fn json_kind_label(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
 
 /// Product host configuration shared by every Pi presentation adapter.
 ///
@@ -60,6 +210,9 @@ pub struct Config {
     pub load_workspace_config: bool,
     /// ACP clients supply their own transient MCP servers instead of local files.
     pub load_mcp_config: bool,
+    /// In-memory ephemeral MCP servers injected via `--mcp-server` or `PI_EPHEMERAL_MCP_SERVERS`.
+    /// Never persisted to disk.
+    pub ephemeral_mcp_servers: Vec<EphemeralMcpServer>,
     /// Controls whether local JSONL session journals call `sync_data()` on every
     /// commit (`Strict`) or only at external side-effect / turn boundaries (`Boundary`).
     pub session_sync_policy: pi_session_jsonl::SyncPolicy,
@@ -113,6 +266,7 @@ impl Config {
             additional_dirs: Vec::new(),
             load_workspace_config: true,
             load_mcp_config: true,
+            ephemeral_mcp_servers: Vec::new(),
             session_sync_policy: pi_session_jsonl::SyncPolicy::Boundary,
             extension_flag_values: BTreeMap::new(),
         }
@@ -211,4 +365,47 @@ pub fn expand_tilde_path(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_mcp_parsing_and_debug_redaction() {
+        let parsed = parse_ephemeral_mcp_spec(
+            r#"pie_browser={"url":"http://127.0.0.1:4242/mcp","headers":{"Authorization":"Bearer secret-token"},"exposure":"direct"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "pie_browser");
+        let debug_text = format!("{parsed:?}");
+        assert!(debug_text.contains("pie_browser"));
+        assert!(!debug_text.contains("secret-token"));
+        assert!(debug_text.contains("<redacted>"));
+
+        assert!(parse_ephemeral_mcp_spec("missing-equals").is_err());
+        assert!(parse_ephemeral_mcp_spec("= {}").is_err());
+        assert!(parse_ephemeral_mcp_spec("foo=[]").is_err());
+
+        let from_map = parse_ephemeral_mcp_env(
+            r#"{"pie_browser":{"url":"http://127.0.0.1:9000/mcp","exposure":"direct"}}"#,
+        )
+        .unwrap();
+        assert_eq!(from_map.len(), 1);
+        assert_eq!(from_map[0].name, "pie_browser");
+
+        let from_wrapped = parse_ephemeral_mcp_env(
+            r#"{"mcpServers":{"pie_browser":{"url":"http://127.0.0.1:9000/mcp"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(from_wrapped.len(), 1);
+        assert_eq!(from_wrapped[0].name, "pie_browser");
+
+        let from_array = parse_ephemeral_mcp_env(
+            r#"[{"name":"pie_browser","config":{"url":"http://127.0.0.1:9000/mcp"}}]"#,
+        )
+        .unwrap();
+        assert_eq!(from_array.len(), 1);
+        assert_eq!(from_array[0].name, "pie_browser");
+    }
 }

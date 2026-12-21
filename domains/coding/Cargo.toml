@@ -26,6 +26,7 @@ pi-core.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
 pi-media.workspace = true
+pi-permissions.workspace = true
 pi-plugin.workspace = true
 pi-plugin-bash.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }

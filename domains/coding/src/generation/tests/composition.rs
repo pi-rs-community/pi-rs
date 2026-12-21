@@ -73,6 +73,8 @@ fn build_runtime_with_codex_credentials(
         background_tasks: None,
         budget_service: None,
         budget_origin_override: None,
+        is_subagent: false,
+        permission_controller: None,
     }
     .build_runtime(RuntimeBuildInput {
         config,
@@ -119,6 +121,8 @@ async fn build_runtime_with_first_party_memory(
         background_tasks: None,
         budget_service: None,
         budget_origin_override: None,
+        is_subagent: false,
+        permission_controller: None,
     }
     .build_runtime(RuntimeBuildInput {
         config,
@@ -176,6 +180,8 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                 background_tasks: None,
                 budget_service: None,
                 budget_origin_override: None,
+                is_subagent: false,
+                permission_controller: None,
             };
             let catalog_config = load_provider_catalog_config(&config, &settings.values, None);
             let runtime = components
@@ -1347,6 +1353,8 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             background_tasks: None,
             budget_service: None,
             budget_origin_override: None,
+            is_subagent: false,
+            permission_controller: None,
         }
         .build_runtime(RuntimeBuildInput {
             config,
@@ -1885,6 +1893,8 @@ fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
             background_tasks: Some(&registry),
             budget_service: None,
             budget_origin_override: None,
+            is_subagent: false,
+            permission_controller: None,
         }
         .build_runtime(RuntimeBuildInput {
             config,

@@ -293,6 +293,14 @@ async fn run(
         None => Arc::new(plugin_ui),
     };
 
+    let permission_controller = build_interactive_permission_controller(
+        &cli,
+        &ui_settings.effective().permissions,
+        &cli_mode,
+        settings.clone(),
+        rpc_ui.clone(),
+    )?;
+
     let initial_workspace = if !matches!(cli_mode, CliMode::Acp) && launch.resumed_journal.is_none()
     {
         Some(pi_coding::load_coding_workspace(&config)?)
@@ -305,7 +313,8 @@ async fn run(
         tui::ratatui_host::tui_overlay_channel();
     let mut factory = ProductSessionFactory::new(config, trust.service.clone(), settings)
         .with_plugin_context(cli_mode.presentation_mode(), plugin_context_binding.clone())
-        .with_plugin_ui_bridge(plugin_ui);
+        .with_plugin_ui_bridge(plugin_ui)
+        .with_permission_controller(Arc::clone(&permission_controller));
     if matches!(cli_mode, CliMode::Tui { .. }) {
         factory = factory
             .with_mcp_oauth_host(Arc::new(commands::mcp_oauth::NativeMcpOAuthHost::default()))
@@ -438,6 +447,7 @@ async fn run(
                 tui_repaint,
                 rpc_connection,
                 json_events,
+                permissions: Some(permission_controller),
             },
             agent_dir,
             CliShutdown {
@@ -464,6 +474,66 @@ async fn run(
 #[doc(hidden)]
 pub mod bench_support {
     pub use crate::tui::bench_support::*;
+}
+
+fn build_interactive_permission_controller(
+    cli: &Cli,
+    settings_perms: &pi_settings::PermissionsSettings,
+    cli_mode: &CliMode,
+    settings: SettingsManager,
+    rpc_ui: Option<Arc<pi_rpc::ui::RpcUiBridge>>,
+) -> Result<Arc<pi_permissions::InteractivePermissionController>, String> {
+    let settings_mode = match settings_perms.default_mode.as_deref() {
+        Some(raw) => Some(raw.parse::<pi_permissions::OwnerPermissionMode>()?),
+        None => None,
+    };
+    let cli_override = match cli.permission_mode.as_deref() {
+        Some(raw) => Some(raw.parse::<pi_permissions::OwnerPermissionMode>()?),
+        None => None,
+    };
+    // Preserve backward-compatible CLI default (`bypass`) when neither `--permission-mode`
+    // nor `settings.json` `permissions.defaultMode` is explicitly configured.
+    let initial_mode = cli_override
+        .or(settings_mode)
+        .unwrap_or(pi_permissions::OwnerPermissionMode::Bypass);
+    let initial_rules = pi_permissions::PermissionRuleSet {
+        deny: settings_perms.deny.clone(),
+        ask: settings_perms.ask.clone(),
+        allow: settings_perms.allow.clone(),
+    };
+    let fail_closed_without_ui = !matches!(cli_mode, CliMode::Tui { .. } | CliMode::Rpc);
+    let mut controller =
+        pi_permissions::InteractivePermissionController::new(initial_mode, initial_rules)
+            .with_rule_store(Arc::new(SettingsPermissionRuleStore(settings)))
+            .with_fail_closed_without_ui(fail_closed_without_ui);
+    if let Some(bridge) = rpc_ui {
+        controller = controller.with_approver(bridge);
+    }
+    Ok(Arc::new(controller))
+}
+
+struct SettingsPermissionRuleStore(SettingsManager);
+
+impl pi_permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
+    fn add_rule(
+        &self,
+        bucket: pi_permissions::PermissionRuleBucket,
+        rule: &str,
+    ) -> Result<bool, String> {
+        self.0
+            .add_global_permission_rule(bucket.as_str(), rule)
+            .map_err(|error| error.to_string())
+    }
+
+    fn remove_rule(
+        &self,
+        bucket: pi_permissions::PermissionRuleBucket,
+        rule: &str,
+    ) -> Result<bool, String> {
+        self.0
+            .remove_global_permission_rule(bucket.as_str(), rule)
+            .map_err(|error| error.to_string())
+    }
 }
 
 fn format_non_tui_plugin_diagnostics(

@@ -6,6 +6,7 @@ members = [
     "crates/pi-core",
     "crates/pi-macros",
     "crates/pi-plugin",
+    "crates/pi-permissions",
     "crates/pi-media",
     "crates/pi-agent",
     "crates/pi-runtime",
@@ -119,6 +120,7 @@ pi = { path = "crates/pi" }
 pi-core = { path = "crates/pi-core" }
 pi-macros = { path = "crates/pi-macros" }
 pi-plugin = { path = "crates/pi-plugin" }
+pi-permissions = { path = "crates/pi-permissions" }
 pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
 pi-runtime = { path = "crates/pi-runtime" }

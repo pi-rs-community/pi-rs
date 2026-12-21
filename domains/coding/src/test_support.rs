@@ -46,6 +46,7 @@ pub(crate) fn app_config(agent_dir: &std::path::Path, model: Option<&str>) -> Co
         additional_dirs: Vec::new(),
         load_workspace_config: true,
         load_mcp_config: true,
+        ephemeral_mcp_servers: Vec::new(),
         session_sync_policy: crate::SyncPolicy::Boundary,
         extension_flag_values: std::collections::BTreeMap::new(),
     }

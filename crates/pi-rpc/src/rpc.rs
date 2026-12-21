@@ -11,6 +11,7 @@ use std::task::Poll;
 
 use pi_agent::QueueMode;
 use pi_core::{ContentBlock, ImageContent, Message, ModelSpec, StopReason, ThinkingLevel};
+use pi_permissions::{InteractivePermissionController, OwnerPermissionMode, PermissionRuleBucket};
 use pi_session::{
     ForkPosition, PromptDisposition, Session, SessionDocument, SessionEntry, SessionInput,
     SessionManagerError, SessionRecord, SessionReplacement, ShellExecutionOptions,
@@ -129,8 +130,29 @@ enum RpcCommand {
         restart_limit: Option<u32>,
     },
     AbandonInterrupted {},
+    GetPermissionMode {},
+    SetPermissionMode {
+        mode: OwnerPermissionMode,
+    },
+    GetPermissionRules {},
+    AddPermissionRule {
+        bucket: PermissionRuleBucket,
+        rule: String,
+        #[serde(default = "default_persist_true")]
+        persist: bool,
+    },
+    RemovePermissionRule {
+        bucket: PermissionRuleBucket,
+        rule: String,
+        #[serde(default = "default_persist_true")]
+        persist: bool,
+    },
     #[serde(other)]
     Unknown,
+}
+
+fn default_persist_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -198,6 +220,11 @@ impl RpcCommand {
             Self::GetCommands { .. } => "get_commands",
             Self::ResumeInterrupted { .. } => "resume_interrupted",
             Self::AbandonInterrupted { .. } => "abandon_interrupted",
+            Self::GetPermissionMode { .. } => "get_permission_mode",
+            Self::SetPermissionMode { .. } => "set_permission_mode",
+            Self::GetPermissionRules { .. } => "get_permission_rules",
+            Self::AddPermissionRule { .. } => "add_permission_rule",
+            Self::RemovePermissionRule { .. } => "remove_permission_rule",
         }
     }
 }
@@ -222,8 +249,20 @@ pub async fn run_connection(
 pub async fn run_connection_with_shutdown(
     session: Session,
     export_html: HtmlExporter,
+    connection: crate::ui::RpcConnection,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
+    run_connection_with_options(session, export_html, connection, shutdown, None).await
+}
+
+/// Runs the RPC connection with an optional live [`InteractivePermissionController`]
+/// exposed through `get_state`, `get_permission_mode`, `set_permission_mode`, and rule commands.
+pub async fn run_connection_with_options(
+    session: Session,
+    export_html: HtmlExporter,
     mut connection: crate::ui::RpcConnection,
     shutdown: impl Future<Output = ()>,
+    permissions: Option<Arc<InteractivePermissionController>>,
 ) -> Result<(), String> {
     let output = connection.bridge.output.clone();
     connection
@@ -263,8 +302,16 @@ pub async fn run_connection_with_shutdown(
             let input = line?;
             let command_session = session.clone();
             let command_bridge = connection.bridge.clone();
+            let command_permissions = permissions.clone();
             let mut command = Box::pin(async move {
-                handle_line(command_session, command_bridge, input, export_html).await
+                handle_line(
+                    command_session,
+                    command_bridge,
+                    input,
+                    export_html,
+                    command_permissions,
+                )
+                .await
             });
             // Pi starts each async handler as its input line arrives. Poll once before
             // spawning so synchronous queries enqueue their responses before EOF can
@@ -296,6 +343,7 @@ async fn handle_line(
     bridge: Arc<crate::ui::RpcUiBridge>,
     input: crate::ui::RpcInput,
     export_html: HtmlExporter,
+    permissions: Option<Arc<InteractivePermissionController>>,
 ) -> Result<(), String> {
     let output = &bridge.output;
     let frame = match input {
@@ -311,7 +359,10 @@ async fn handle_line(
         }
     };
     let request_id = frame.id().cloned();
-    if frame.command_type() == "extension_ui_response" {
+    if matches!(
+        frame.command_type(),
+        "extension_ui_response" | "permission_response"
+    ) {
         return Ok(());
     }
     let fallback_id = match request_id.as_ref() {
@@ -338,6 +389,7 @@ async fn handle_line(
                 export_html,
                 Some(output.clone()),
                 request_id.clone(),
+                permissions.as_deref(),
             )
             .await
         }
@@ -405,7 +457,7 @@ pub async fn dispatch(
     if let RpcCommand::Bash { id, .. } = &mut command {
         *id = fallback_id.clone();
     }
-    dispatch_command(session, command, fallback_id, export_html, None, None).await
+    dispatch_command(session, command, fallback_id, export_html, None, None, None).await
 }
 
 async fn dispatch_command(
@@ -415,9 +467,11 @@ async fn dispatch_command(
     export_html: HtmlExporter,
     prompt_output: Option<RpcOutput>,
     raw_id: Option<RpcRequestId>,
+    permissions: Option<&InteractivePermissionController>,
 ) -> Option<Value> {
     let name = command.name();
     let sent = Arc::new(AtomicBool::new(false));
+    let event_output = prompt_output.clone();
     let receipt: Option<PromptReceipt> = if matches!(&command, RpcCommand::Prompt { .. }) {
         prompt_output.map(|output| {
             let sent = sent.clone();
@@ -436,7 +490,15 @@ async fn dispatch_command(
     } else {
         None
     };
-    let result = handle_command(session, command, export_html, receipt).await;
+    let result = handle_command(
+        session,
+        command,
+        export_html,
+        receipt,
+        permissions,
+        event_output.as_ref(),
+    )
+    .await;
     if sent.load(Ordering::Acquire) {
         return None;
     }
@@ -451,6 +513,8 @@ async fn handle_command(
     command: RpcCommand,
     export_html: HtmlExporter,
     receipt: Option<PromptReceipt>,
+    permissions: Option<&InteractivePermissionController>,
+    event_output: Option<&RpcOutput>,
 ) -> Result<Option<Value>, String> {
     match command {
         RpcCommand::Unknown => Err("Unknown command".into()),
@@ -518,7 +582,7 @@ async fn handle_command(
                 json!({"cancelled":replacement_cancelled(replacement)}),
             ))
         }
-        RpcCommand::GetState { .. } => Ok(Some(state_json(session)?)),
+        RpcCommand::GetState { .. } => Ok(Some(state_json(session, permissions)?)),
         RpcCommand::SetModel {
             provider, model_id, ..
         } => {
@@ -886,6 +950,65 @@ async fn handle_command(
                 .map_err(session_error_message)?;
             Ok(Some(json!({"abandoned": abandoned})))
         }
+        RpcCommand::GetPermissionMode {} => {
+            let ctrl = permissions
+                .ok_or_else(|| "Permission engine is not enabled for this session".to_owned())?;
+            Ok(Some(json!({
+                "mode": ctrl.mode().as_str(),
+                "rules": ctrl.rules(),
+                "capabilities": { "permissions": true },
+            })))
+        }
+        RpcCommand::SetPermissionMode { mode } => {
+            let ctrl = permissions
+                .ok_or_else(|| "Permission engine is not enabled for this session".to_owned())?;
+            let previous = ctrl.set_mode(mode);
+            if let Some(output) = event_output {
+                let _ = output.enqueue(json!({
+                    "type": "permission_mode_changed",
+                    "mode": mode.as_str(),
+                    "previousMode": previous.as_str(),
+                }));
+            }
+            Ok(Some(json!({
+                "mode": mode.as_str(),
+                "previousMode": previous.as_str(),
+            })))
+        }
+        RpcCommand::GetPermissionRules {} => {
+            let ctrl = permissions
+                .ok_or_else(|| "Permission engine is not enabled for this session".to_owned())?;
+            Ok(Some(json!({
+                "mode": ctrl.mode().as_str(),
+                "rules": ctrl.rules(),
+            })))
+        }
+        RpcCommand::AddPermissionRule {
+            bucket,
+            rule,
+            persist,
+        } => {
+            let ctrl = permissions
+                .ok_or_else(|| "Permission engine is not enabled for this session".to_owned())?;
+            let added = ctrl.add_rule(bucket, &rule, persist)?;
+            Ok(Some(json!({
+                "added": added,
+                "rules": ctrl.rules(),
+            })))
+        }
+        RpcCommand::RemovePermissionRule {
+            bucket,
+            rule,
+            persist,
+        } => {
+            let ctrl = permissions
+                .ok_or_else(|| "Permission engine is not enabled for this session".to_owned())?;
+            let removed = ctrl.remove_rule(bucket, &rule, persist)?;
+            Ok(Some(json!({
+                "removed": removed,
+                "rules": ctrl.rules(),
+            })))
+        }
     }
 }
 
@@ -997,7 +1120,10 @@ fn session_input(text: String, images: Vec<ImageContent>) -> SessionInput {
     }
 }
 
-fn state_json(session: &Session) -> Result<Value, String> {
+fn state_json(
+    session: &Session,
+    permissions: Option<&InteractivePermissionController>,
+) -> Result<Value, String> {
     let snapshot = session.snapshot();
     let location = session.location();
     let config = session.config();
@@ -1006,7 +1132,7 @@ fn state_json(session: &Session) -> Result<Value, String> {
         .model(&snapshot.agent.provider_id, &snapshot.agent.model_id)
         .map(|model| model_json(&model))
         .transpose()?;
-    Ok(omit_null_fields(json!({
+    let mut state = omit_null_fields(json!({
         "model": model,
         "thinkingLevel": snapshot.agent.thinking_level,
         "isStreaming": snapshot.agent.is_running,
@@ -1021,7 +1147,17 @@ fn state_json(session: &Session) -> Result<Value, String> {
         "messageCount": session.context_messages().map_err(|error| error.to_string())?.len(),
         "pendingMessageCount": snapshot.queue.steering.len() + snapshot.queue.follow_up.len(),
         "pendingRecovery": snapshot.pending_recovery,
-    })))
+    }));
+    if let Value::Object(map) = &mut state {
+        let mut capabilities = json!({ "ephemeralMcp": true });
+        if let Some(ctrl) = permissions {
+            map.insert("permissionMode".to_owned(), json!(ctrl.mode().as_str()));
+            map.insert("permissionRules".to_owned(), json!(ctrl.rules()));
+            capabilities["permissions"] = json!(true);
+        }
+        map.insert("capabilities".to_owned(), capabilities);
+    }
+    Ok(state)
 }
 
 fn available_thinking_levels(session: &Session) -> Vec<ThinkingLevel> {

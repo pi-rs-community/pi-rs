@@ -43,6 +43,11 @@ pub(crate) struct Cli {
         value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub(crate) acp_permission_timeout: u64,
 
+    /// Tool permission mode (`default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`).
+    /// Defaults to `settings.json` `permissions.defaultMode` or `bypass`.
+    #[arg(long, value_name = "MODE")]
+    pub(crate) permission_mode: Option<String>,
+
     /// Use the terminal alternate screen. This is the default.
     #[arg(long)]
     pub(crate) fullscreen: bool,
@@ -138,6 +143,10 @@ pub(crate) struct Cli {
     /// Disable configured MCP servers for this run.
     #[arg(long)]
     pub(crate) no_mcp: bool,
+
+    /// Inject an in-memory ephemeral MCP server (`NAME=JSON`) without writing to disk. May be repeated.
+    #[arg(long = "mcp-server", value_name = "NAME=JSON")]
+    pub(crate) mcp_servers: Vec<String>,
 
     /// Disable every tool for this run.
     #[arg(long)]

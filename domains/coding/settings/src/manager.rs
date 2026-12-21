@@ -525,7 +525,24 @@ impl SettingsManager {
     /// Preserves all unrelated settings and existing `permissions` entries. Returns `Ok(true)`
     /// if the rule was added, or `Ok(false)` if an identical rule was already present.
     pub fn add_global_allow_permission_rule(&self, rule: &str) -> Result<bool, SettingsError> {
+        self.add_global_permission_rule("allow", rule)
+    }
+
+    /// Atomically appends a rule to global `permissions.<bucket>` (`allow`, `ask`, or `deny`).
+    pub fn add_global_permission_rule(
+        &self,
+        bucket: &str,
+        rule: &str,
+    ) -> Result<bool, SettingsError> {
         let path = self.global_path();
+        if !matches!(bucket, "allow" | "ask" | "deny") {
+            let error = SettingsError::InvalidDocument {
+                path: path.clone(),
+                message: format!("invalid permission rule bucket `{bucket}`"),
+            };
+            self.record_write_error(SettingsScope::Global, &path, &error);
+            return Err(error);
+        }
         let trimmed = rule.trim();
         if trimmed.is_empty() {
             let error = SettingsError::InvalidDocument {
@@ -535,10 +552,43 @@ impl SettingsManager {
             self.record_write_error(SettingsScope::Global, &path, &error);
             return Err(error);
         }
-        match store::append_unique_nested_string_array(&path, "permissions", "allow", trimmed) {
+        match store::append_unique_nested_string_array(&path, "permissions", bucket, trimmed) {
             Ok((document, added)) => {
                 self.record_write_outcome(SettingsScope::Global, path, Ok(document))?;
                 Ok(added)
+            }
+            Err(error) => {
+                self.record_write_error(SettingsScope::Global, &path, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically removes a rule from global `permissions.<bucket>` (`allow`, `ask`, or `deny`).
+    pub fn remove_global_permission_rule(
+        &self,
+        bucket: &str,
+        rule: &str,
+    ) -> Result<bool, SettingsError> {
+        let path = self.global_path();
+        if !matches!(bucket, "allow" | "ask" | "deny") {
+            let error = SettingsError::InvalidDocument {
+                path: path.clone(),
+                message: format!("invalid permission rule bucket `{bucket}`"),
+            };
+            self.record_write_error(SettingsScope::Global, &path, &error);
+            return Err(error);
+        }
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        match store::remove_nested_string_array_item(&path, "permissions", bucket, trimmed) {
+            Ok((document, removed)) => {
+                if removed {
+                    self.record_write_outcome(SettingsScope::Global, path, Ok(document))?;
+                }
+                Ok(removed)
             }
             Err(error) => {
                 self.record_write_error(SettingsScope::Global, &path, &error);

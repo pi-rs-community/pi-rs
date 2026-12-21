@@ -934,3 +934,109 @@ async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releas
     drop(connection);
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn permission_commands_and_get_state_capabilities_work_over_rpc() {
+    let (connection, mut input, mut output) = connection(8192);
+    let bridge = connection.ui_bridge();
+    let (manager, session) = managed(bridge.clone(), 0).await;
+    let permissions = Arc::new(pi_permissions::InteractivePermissionController::new(
+        pi_permissions::OwnerPermissionMode::Default,
+        pi_permissions::PermissionRuleSet::default(),
+    ));
+    let running = tokio::spawn(crate::rpc::run_connection_with_options(
+        session,
+        export_html,
+        connection,
+        std::future::pending::<()>(),
+        Some(permissions.clone()),
+    ));
+
+    // 1. get_state advertises capabilities.permissions = true and initial mode.
+    input
+        .write_all(b"{\"id\":\"s1\",\"type\":\"get_state\"}\n")
+        .await
+        .unwrap();
+    let state_resp = record(&mut output).await;
+    assert_eq!(state_resp["id"], "s1");
+    assert_eq!(state_resp["success"], true);
+    assert_eq!(state_resp["data"]["permissionMode"], "default");
+    assert_eq!(state_resp["data"]["capabilities"]["permissions"], true);
+    assert_eq!(state_resp["data"]["capabilities"]["ephemeralMcp"], true);
+
+    // 2. set_permission_mode switches live mode and emits permission_mode_changed.
+    input
+        .write_all(b"{\"id\":\"m1\",\"type\":\"set_permission_mode\",\"mode\":\"plan\"}\n")
+        .await
+        .unwrap();
+    let mut frames = vec![record(&mut output).await, record(&mut output).await];
+    let changed = frames
+        .iter()
+        .find(|f| f["type"] == "permission_mode_changed")
+        .expect("expected permission_mode_changed event");
+    assert_eq!(changed["mode"], "plan");
+    assert_eq!(changed["previousMode"], "default");
+    let mode_resp = frames
+        .drain(..)
+        .find(|f| f["id"] == "m1")
+        .expect("expected set_permission_mode response");
+    assert_eq!(mode_resp["success"], true);
+    assert_eq!(mode_resp["data"]["mode"], "plan");
+    assert_eq!(
+        permissions.mode(),
+        pi_permissions::OwnerPermissionMode::Plan
+    );
+
+    // 3. add_permission_rule and remove_permission_rule update live rules.
+    input
+        .write_all(
+            b"{\"id\":\"r1\",\"type\":\"add_permission_rule\",\"bucket\":\"allow\",\"rule\":\"Bash(git status:*)\",\"persist\":false}\n",
+        )
+        .await
+        .unwrap();
+    let add_resp = record(&mut output).await;
+    assert_eq!(add_resp["id"], "r1");
+    assert_eq!(add_resp["success"], true);
+    assert_eq!(add_resp["data"]["added"], true);
+    assert_eq!(
+        add_resp["data"]["rules"]["allow"],
+        json!(["Bash(git status:*)"])
+    );
+
+    input
+        .write_all(b"{\"id\":\"r2\",\"type\":\"get_permission_rules\"}\n")
+        .await
+        .unwrap();
+    let rules_resp = record(&mut output).await;
+    assert_eq!(rules_resp["id"], "r2");
+    assert_eq!(rules_resp["data"]["mode"], "plan");
+    assert_eq!(
+        rules_resp["data"]["rules"]["allow"],
+        json!(["Bash(git status:*)"])
+    );
+
+    input
+        .write_all(
+            b"{\"id\":\"r3\",\"type\":\"remove_permission_rule\",\"bucket\":\"allow\",\"rule\":\"Bash(git status:*)\",\"persist\":false}\n",
+        )
+        .await
+        .unwrap();
+    let remove_resp = record(&mut output).await;
+    assert_eq!(remove_resp["id"], "r3");
+    assert_eq!(remove_resp["success"], true);
+    assert_eq!(remove_resp["data"]["removed"], true);
+    assert!(
+        remove_resp["data"]["rules"]
+            .get("allow")
+            .is_none_or(|v| v == &json!([]))
+    );
+    assert!(permissions.rules().allow.is_empty());
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}

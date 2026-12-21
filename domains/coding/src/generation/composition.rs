@@ -181,6 +181,8 @@ pub(super) struct GenerationComponents<'a> {
     pub background_tasks: Option<&'a Arc<BackgroundTaskRegistry>>,
     pub budget_service: Option<&'a Arc<pi_plugin_budget::BudgetService>>,
     pub budget_origin_override: Option<&'a str>,
+    pub permission_controller: Option<&'a Arc<pi_permissions::InteractivePermissionController>>,
+    pub is_subagent: bool,
 }
 
 pub(super) struct RuntimeBuildInput<'a> {
@@ -607,6 +609,13 @@ impl GenerationComponents<'_> {
                     })
                 });
             }
+        }
+        if let Some(controller) = self.permission_controller {
+            let controller = Arc::clone(controller);
+            let is_subagent = self.is_subagent;
+            builder = builder.plugin_factory(move || {
+                pi_permissions::InteractivePermissionGate::new(Arc::clone(&controller), is_subagent)
+            });
         }
         if let Some(budget_service) = self.budget_service
             && !native_descriptors
