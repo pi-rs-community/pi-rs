@@ -137,6 +137,11 @@ async fn dispatch_ipc_request(
                 .webhook_addr_probe
                 .as_ref()
                 .and_then(|probe| probe());
+            let remote_gateway = state
+                .options
+                .remote_gateway_probe
+                .as_ref()
+                .and_then(|probe| probe());
 
             let status = DaemonStatusReport {
                 pid: std::process::id(),
@@ -144,6 +149,7 @@ async fn dispatch_ipc_request(
                 uptime_ms,
                 socket_path: state.socket_path.clone(),
                 webhook_listen_addr,
+                remote_gateway,
                 channel_generation: state.channel_driver.generation(),
                 active_channels: state.channel_driver.channel_ids(),
                 channel_diagnostics: state.channel_driver.diagnostics(),
@@ -499,6 +505,54 @@ async fn dispatch_ipc_request(
                 &format!("set signal rule `{trimmed}` paused={paused}"),
             );
             Ok(IpcResponse::SignalUpdated { signal: updated })
+        }
+        IpcRequest::RemotePair { role } => {
+            let issued = state.remote_auth.issue_pairing_code(role, now_ms)?;
+            let remote_gateway = state
+                .options
+                .remote_gateway_probe
+                .as_ref()
+                .and_then(|probe| probe());
+            let pairing_uri = crate::build_remote_pairing_uri(
+                &issued.host_id,
+                &issued.code,
+                issued.expires_at_ms,
+                remote_gateway.as_ref(),
+            );
+            log_daemon_event(
+                &state.options.log_writer,
+                ChannelLogLevel::Info,
+                "daemon.remote_auth",
+                &format!(
+                    "issued 6-digit remote device pairing code (role={}, expires_at_ms={})",
+                    issued.role.as_str(),
+                    issued.expires_at_ms
+                ),
+            );
+            Ok(IpcResponse::RemotePaired {
+                report: Box::new(crate::RemotePairReport {
+                    host_id: issued.host_id,
+                    code: issued.code,
+                    role: issued.role,
+                    issued_at_ms: issued.issued_at_ms,
+                    expires_at_ms: issued.expires_at_ms,
+                    remote_gateway,
+                    pairing_uri,
+                }),
+            })
+        }
+        IpcRequest::RemoteDevicesList { include_revoked } => {
+            let devices = state.remote_auth.list_devices(include_revoked)?;
+            Ok(IpcResponse::RemoteDevices { devices })
+        }
+        IpcRequest::RemoteDeviceRevoke { device_id } => {
+            let revoked = state.remote_auth.revoke_device(&device_id, now_ms)?;
+            if revoked
+                && let Some(ref hook) = state.options.remote_device_revoked_hook
+            {
+                hook(&device_id);
+            }
+            Ok(IpcResponse::RemoteDeviceRevoked { device_id, revoked })
         }
     }
 }

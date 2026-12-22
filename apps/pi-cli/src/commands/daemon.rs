@@ -14,9 +14,11 @@ use pi_daemon::{
     ChannelFactoryReloadFn, DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient,
     DaemonLogOptions, DaemonLogWriter, DaemonSessionHost, DaemonSessionRunner, DaemonStore,
     DreamOutcomeStatus, DreamingConfig, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH, EXIT_INVALID_INPUT,
-    GlobalTimerTicker, LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions,
-    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, PrivateDaemonDir,
-    ReloadCommitFn, SignalConfig, SignalConfigReloadFn, SignalRouter, SupervisorOptions,
+    GlobalTimerTicker, InteractiveSessionManager, LOCAL_WEBHOOK_CHANNEL_ID,
+    LocalWebhookChannelPlugin, LocalWebhookOptions, OwnerPermissionMode, PairingService,
+    PermissionConfig, PermissionRuleSet, PrivateDaemonDir, ReloadCommitFn, RemoteAuthService,
+    RemoteDeviceRole, RemoteGateway, RemoteGatewayConfig, RemoteGatewayRuntimeInfo,
+    RemoteTlsConfig, SignalConfig, SignalConfigReloadFn, SignalRouter, SupervisorOptions,
     WorkerExit, exit_code_for_daemon_error, load_signals_config, redact_sensitive_text,
     run_supervisor_with_options,
 };
@@ -32,9 +34,56 @@ use pi_settings::{SettingsContext, SettingsManager};
 use serde_json::json;
 
 use crate::cli::{
-    Cli, DaemonCommand, DaemonDreamSubcommand, DaemonWorktreeCommand,
+    Cli, DaemonCommand, DaemonDevicesCommand, DaemonDreamSubcommand, DaemonWorktreeCommand,
     evaluate_noninteractive_project_trust, resolve_app_config,
 };
+
+#[derive(Debug, Clone, Default)]
+struct RemoteStartOptions {
+    addr: Option<SocketAddr>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    routes: Vec<String>,
+    allow_roots: Vec<PathBuf>,
+}
+
+impl RemoteStartOptions {
+    fn validate(&self) -> Result<(), String> {
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err(
+                "both `--remote-tls-cert` and `--remote-tls-key` must be provided together"
+                    .to_owned(),
+            );
+        }
+        if self.addr.is_none()
+            && (self.tls_cert.is_some() || !self.routes.is_empty() || !self.allow_roots.is_empty())
+        {
+            return Err(
+                "`--remote-addr` is required when using `--remote-tls-*`, `--remote-route`, or `--remote-allow-root`"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    fn to_gateway_config(&self, agent_dir: &Path) -> Option<RemoteGatewayConfig> {
+        let bind_addr = self.addr?;
+        let tls = match (&self.tls_cert, &self.tls_key) {
+            (Some(cert), Some(key)) => Some(RemoteTlsConfig {
+                cert_pem_path: cert.clone(),
+                key_pem_path: key.clone(),
+            }),
+            _ => None,
+        };
+        Some(RemoteGatewayConfig {
+            bind_addr,
+            advertised_routes: self.routes.clone(),
+            allowed_roots: self.allow_roots.clone(),
+            blobs_dir: agent_dir.join("daemon").join("remote-blobs"),
+            tls,
+        })
+    }
+}
 
 const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,16 +96,30 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             webhook_secret,
             idle_ttl_ms,
             permission_mode,
+            remote_addr,
+            remote_tls_cert,
+            remote_tls_key,
+            remote_routes,
+            remote_allow_roots,
             direct,
             json,
         } => {
             let parsed_mode = parse_optional_permission_mode(permission_mode.as_deref())?;
+            let remote = RemoteStartOptions {
+                addr: *remote_addr,
+                tls_cert: remote_tls_cert.clone(),
+                tls_key: remote_tls_key.clone(),
+                routes: remote_routes.clone(),
+                allow_roots: remote_allow_roots.clone(),
+            };
+            remote.validate()?;
             run_start(
                 cli,
                 *webhook_addr,
                 webhook_secret.as_deref(),
                 *idle_ttl_ms,
                 parsed_mode,
+                remote,
                 *direct,
                 *json,
             )
@@ -69,8 +132,21 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             webhook_secret,
             idle_ttl_ms,
             permission_mode,
+            remote_addr,
+            remote_tls_cert,
+            remote_tls_key,
+            remote_routes,
+            remote_allow_roots,
         } => {
             let parsed_mode = parse_optional_permission_mode(permission_mode.as_deref())?;
+            let remote = RemoteStartOptions {
+                addr: *remote_addr,
+                tls_cert: remote_tls_cert.clone(),
+                tls_key: remote_tls_key.clone(),
+                routes: remote_routes.clone(),
+                allow_roots: remote_allow_roots.clone(),
+            };
+            remote.validate()?;
             run_foreground(
                 cli,
                 *no_supervisor,
@@ -79,6 +155,7 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
                 webhook_secret.as_deref(),
                 *idle_ttl_ms,
                 parsed_mode,
+                remote,
             )
             .await
         }
@@ -90,9 +167,16 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
         DaemonCommand::Reload { json } => run_reload(cli, *json).await,
         DaemonCommand::Pair {
             channel_id,
+            device,
+            role,
             list,
             json,
-        } => run_pair(cli, channel_id.as_deref(), *list, *json).await,
+        } => run_pair(cli, channel_id.as_deref(), *device, role, *list, *json).await,
+        DaemonCommand::Devices {
+            command,
+            include_revoked,
+            json,
+        } => run_devices(cli, command.as_ref(), *include_revoked, *json).await,
         DaemonCommand::Handoff {
             session,
             to,
@@ -396,12 +480,14 @@ fn format_startup_failure_diagnostic(captured_stderr: String, log_path: &Path) -
         .join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_start(
     cli: &Cli,
     webhook_addr: Option<SocketAddr>,
     webhook_secret: Option<&str>,
     idle_ttl_ms: Option<u64>,
     permission_mode: Option<OwnerPermissionMode>,
+    remote: RemoteStartOptions,
     direct: bool,
     json_output: bool,
 ) -> Result<i32, String> {
@@ -411,7 +497,8 @@ async fn run_start(
             && (webhook_addr.is_some()
                 || webhook_secret.is_some()
                 || idle_ttl_ms.is_some()
-                || permission_mode.is_some())
+                || permission_mode.is_some()
+                || remote.addr.is_some())
         {
             eprintln!(
                 "note: delegating to installed OS service; pass `--direct` to start with one-off CLI overrides"
@@ -494,6 +581,21 @@ async fn run_start(
     if let Some(mode) = permission_mode {
         cmd.arg("--permission-mode").arg(mode.as_str());
     }
+    if let Some(addr) = remote.addr {
+        cmd.arg("--remote-addr").arg(addr.to_string());
+    }
+    if let Some(ref cert) = remote.tls_cert {
+        cmd.arg("--remote-tls-cert").arg(cert);
+    }
+    if let Some(ref key) = remote.tls_key {
+        cmd.arg("--remote-tls-key").arg(key);
+    }
+    for route in &remote.routes {
+        cmd.arg("--remote-route").arg(route);
+    }
+    for root in &remote.allow_roots {
+        cmd.arg("--remote-allow-root").arg(root);
+    }
     if let Some(secret) = webhook_secret {
         cmd.env("PI_DAEMON_WEBHOOK_SECRET", secret);
     }
@@ -524,6 +626,7 @@ async fn run_start(
     let stderr_capture = child.stderr.take().map(StartupStderrCapture::spawn);
 
     let expect_webhook = webhook_secret.is_some_and(|s| !s.trim().is_empty());
+    let expect_remote = remote.addr.is_some();
     let deadline = Instant::now() + STARTUP_WAIT_TIMEOUT;
 
     loop {
@@ -567,6 +670,7 @@ async fn run_start(
 
         if let Ok(status) = client.status().await
             && (!expect_webhook || status.webhook_listen_addr.is_some())
+            && (!expect_remote || status.remote_gateway.is_some())
         {
             drop(stderr_capture);
             if json_output {
@@ -581,6 +685,12 @@ async fn run_start(
                     status.socket_path.display(),
                     status.active_channels.join(", ")
                 );
+                if let Some(ref rg) = status.remote_gateway {
+                    println!(
+                        "  Remote gateway: {}://{}",
+                        rg.scheme, rg.listen_addr
+                    );
+                }
             }
             return Ok(0);
         }
@@ -1345,6 +1455,7 @@ impl ChannelDiscoveryConfig {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_foreground(
     cli: &Cli,
     no_supervisor: bool,
@@ -1353,6 +1464,7 @@ async fn run_foreground(
     webhook_secret: Option<&str>,
     idle_ttl_ms: Option<u64>,
     permission_mode: Option<OwnerPermissionMode>,
+    remote: RemoteStartOptions,
 ) -> Result<i32, String> {
     let config = resolve_app_config(cli)?;
     let webhook_secret_owned = webhook_secret
@@ -1393,6 +1505,7 @@ async fn run_foreground(
         let sup_sig = supervisor_signal.clone();
         let log_slot = Arc::clone(&shared_log_writer);
         let secrets = known_secrets.clone();
+        let remote_for_worker = remote.clone();
         move |attempt: usize| {
             let config = config.clone();
             let webhook_secret_owned = webhook_secret_for_worker.clone();
@@ -1400,6 +1513,7 @@ async fn run_foreground(
             let sup_sig = sup_sig.clone();
             let log_slot = Arc::clone(&log_slot);
             let secrets = secrets.clone();
+            let remote_opts = remote_for_worker.clone();
             async move {
                 let exit = WorkerExit::from_result(
                     run_single_daemon_worker(
@@ -1408,6 +1522,7 @@ async fn run_foreground(
                         webhook_secret_owned,
                         idle_ttl_ms,
                         permission_mode,
+                        remote_opts,
                         eng_stop,
                         sup_sig,
                         Arc::clone(&log_slot),
@@ -1498,6 +1613,7 @@ async fn run_single_daemon_worker(
     webhook_secret: Option<String>,
     idle_ttl_ms: Option<u64>,
     permission_mode_override: Option<OwnerPermissionMode>,
+    remote: RemoteStartOptions,
     active_engine_stop: Arc<Mutex<Option<AbortHandle>>>,
     supervisor_signal: pi_plugin::AbortSignal,
     shared_log_writer: Arc<Mutex<Option<Arc<DaemonLogWriter>>>>,
@@ -1610,6 +1726,11 @@ async fn run_single_daemon_worker(
     runner = runner.with_signal_router(Arc::clone(&signal_router));
     let rule_persister = runner.rule_persister();
     let (channel_reload_fn, signal_reload_fn, reload_commit_fn) = discovery.reload_hooks();
+    let remote_auth = RemoteAuthService::new(store.clone());
+    let shared_remote_info: Arc<Mutex<Option<RemoteGatewayRuntimeInfo>>> =
+        Arc::new(Mutex::new(None));
+    let shared_remote_ws: Arc<Mutex<Option<Arc<pi_daemon::remote::ws::ActiveWsRegistry>>>> =
+        Arc::new(Mutex::new(None));
     let mut engine_options = DaemonEngineOptions {
         prepare_context,
         channel_reload_fn: Some(channel_reload_fn),
@@ -1628,6 +1749,27 @@ async fn run_single_daemon_worker(
                     .rev()
                     .filter_map(Weak::upgrade)
                     .find_map(|plugin| plugin.local_addr())
+            }
+        })),
+        remote_gateway_probe: Some(Arc::new({
+            let shared_remote_info = Arc::clone(&shared_remote_info);
+            move || {
+                shared_remote_info
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }
+        })),
+        remote_auth: Some(remote_auth.clone()),
+        remote_device_revoked_hook: Some(Arc::new({
+            let shared_remote_ws = Arc::clone(&shared_remote_ws);
+            move |device_id: &str| {
+                if let Some(ref registry) = *shared_remote_ws
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                {
+                    registry.revoke_device(device_id);
+                }
             }
         })),
         permission_mode_probe: Some(Arc::new({
@@ -1664,7 +1806,8 @@ async fn run_single_daemon_worker(
     let ticker = GlobalTimerTicker::new(Arc::new(runner.timer_source()), runner.inbox().clone());
     runner = runner.with_timer_ticker(ticker.clone());
 
-    let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
+    let runner_arc = Arc::new(runner);
+    let host: Arc<dyn DaemonSessionHost> = Arc::clone(&runner_arc) as Arc<dyn DaemonSessionHost>;
     let bound = DaemonEngine::bind_with_dir(
         daemon_dir,
         store,
@@ -1673,6 +1816,41 @@ async fn run_single_daemon_worker(
         Some(ticker),
         engine_options,
     )?;
+
+    let remote_gateway_handle = if let Some(gw_cfg) = remote.to_gateway_config(&agent_dir) {
+        let mut interactive = InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner_arc));
+        if let Some(ms) = idle_ttl_ms {
+            interactive = interactive.with_idle_ttl(Duration::from_millis(ms));
+        }
+        let handle = RemoteGateway::spawn(
+            gw_cfg,
+            remote_auth,
+            Arc::new(interactive),
+            Some(bound.live_events_sender()),
+        )
+        .await?;
+        let info = handle.runtime_info();
+        *shared_remote_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info.clone());
+        *shared_remote_ws
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.active_ws_registry());
+        log_writer.write_entry(
+            ChannelLogLevel::Info,
+            "daemon.remote_gateway",
+            &format!(
+                "remote gateway listening on {}://{} (routes=[{}])",
+                info.scheme,
+                info.listen_addr,
+                info.routes.join(", ")
+            ),
+        );
+        Some(handle)
+    } else {
+        None
+    };
+
     let _ = super::daemon_service::clear_service_error(&agent_dir);
 
     let stop_handle = bound.stop_handle();
@@ -1684,6 +1862,15 @@ async fn run_single_daemon_worker(
     }
 
     let res = bound.run().await;
+    if let Some(handle) = remote_gateway_handle {
+        handle.shutdown().await;
+    }
+    *shared_remote_info
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *shared_remote_ws
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *active_engine_stop
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
@@ -1749,6 +1936,15 @@ async fn run_status(cli: &Cli, json_output: bool) -> Result<i32, String> {
         }
         if let Some(addr) = status.webhook_listen_addr {
             println!("  Webhook listener:    http://{addr}");
+        }
+        if let Some(ref rg) = status.remote_gateway {
+            println!("  Remote gateway:      {}://{}", rg.scheme, rg.listen_addr);
+            if !rg.routes.is_empty() {
+                println!("  Remote routes:       {}", rg.routes.join(", "));
+            }
+            if let Some(ref pin) = rg.cert_spki_fingerprint {
+                println!("  Remote TLS pin:      {pin}");
+            }
         }
         println!(
             "  Inbox:               {} pending, {} running, {} completed",
@@ -2084,11 +2280,49 @@ async fn run_reload(cli: &Cli, json_output: bool) -> Result<i32, String> {
 async fn run_pair(
     cli: &Cli,
     channel_id: Option<&str>,
+    device: bool,
+    role: &str,
     list: bool,
     json_output: bool,
 ) -> Result<i32, String> {
     let agent_dir = resolve_agent_dir_only(cli)?;
     let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+    if device {
+        if list {
+            return run_devices(cli, None, false, json_output).await;
+        }
+        let parsed_role = role
+            .parse::<RemoteDeviceRole>()
+            .map_err(|err| err.to_string())?;
+        let report = client
+            .remote_pair(parsed_role)
+            .await
+            .map_err(|err| format_ipc_error(&agent_dir, err))?;
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!(
+                "Remote device pairing code (role `{}`): {}",
+                report.role.as_str(),
+                report.code
+            );
+            println!("  Host ID:     {}", report.host_id);
+            println!("  Pairing URI: {}", report.pairing_uri);
+            if let Some(ref gw) = report.remote_gateway {
+                println!("  Gateway:     {}://{}", gw.scheme, gw.listen_addr);
+            } else {
+                println!(
+                    "  Note:        remote gateway is not listening (restart daemon with `--remote-addr <addr>`)."
+                );
+            }
+            println!("  Valid for:   10 minutes (max 5 failed attempts).");
+        }
+        return Ok(0);
+    }
 
     let effective_list = list || channel_id.is_none();
     let report = client
@@ -2116,6 +2350,95 @@ async fn run_pair(
         }
     }
     Ok(0)
+}
+
+async fn run_devices(
+    cli: &Cli,
+    command: Option<&DaemonDevicesCommand>,
+    include_revoked: bool,
+    json_output: bool,
+) -> Result<i32, String> {
+    let agent_dir = resolve_agent_dir_only(cli)?;
+    let client = DaemonIpcClient::for_agent_dir(&agent_dir);
+
+    match command {
+        None => {
+            let devices = client
+                .remote_devices_list(include_revoked)
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            print_remote_devices(&devices, json_output)?;
+            Ok(0)
+        }
+        Some(DaemonDevicesCommand::List {
+            include_revoked: sub_revoked,
+            json: sub_json,
+        }) => {
+            let devices = client
+                .remote_devices_list(*sub_revoked || include_revoked)
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            print_remote_devices(&devices, *sub_json || json_output)?;
+            Ok(0)
+        }
+        Some(DaemonDevicesCommand::Revoke {
+            device_id,
+            json: sub_json,
+        }) => {
+            let revoked = client
+                .remote_device_revoke(device_id)
+                .await
+                .map_err(|err| format_ipc_error(&agent_dir, err))?;
+            if *sub_json || json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "deviceId": device_id,
+                        "revoked": revoked,
+                    }))
+                    .map_err(|e| e.to_string())?
+                );
+            } else if revoked {
+                println!("Revoked remote device `{device_id}`.");
+            } else {
+                println!("Remote device `{device_id}` was not active or not found.");
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn print_remote_devices(
+    devices: &[pi_daemon::RemoteDeviceRecord],
+    json_output: bool,
+) -> Result<(), String> {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "devices": devices }))
+                .map_err(|e| e.to_string())?
+        );
+    } else if devices.is_empty() {
+        println!("No paired remote devices.");
+    } else {
+        println!("Paired remote devices ({}):", devices.len());
+        for dev in devices {
+            let status = if dev.revoked_at_ms.is_some() {
+                "revoked"
+            } else {
+                "active"
+            };
+            println!(
+                "  - {}  {} ({}, role={}, {})",
+                dev.device_id,
+                dev.device_name,
+                dev.platform.as_str(),
+                dev.role.as_str(),
+                status
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn run_handoff(
@@ -2700,5 +3023,92 @@ mod tests {
             load_wiki_memory_config(dir.path(), loaded.dreaming_fallback.as_ref()).unwrap();
         assert_eq!(wiki_cfg.dreaming.interval_ms, 120_000);
         assert_eq!(wiki_cfg.dreaming.min_idle_ms, 5_000);
+    }
+
+    #[test]
+    fn parses_remote_gateway_and_device_management_cli_flags() {
+        let (start_args, start_ext) = split_extension_flags(vec![
+            "daemon".to_owned(),
+            "start".to_owned(),
+            "--remote-addr".to_owned(),
+            "127.0.0.1:7432".to_owned(),
+            "--remote-route".to_owned(),
+            "https://mybox.ts.net".to_owned(),
+            "--direct".to_owned(),
+        ]);
+        assert!(start_ext.is_empty());
+        let parsed_start = Cli::try_parse_pi_from(start_args).expect("parse daemon start --remote");
+        assert!(matches!(
+            parsed_start.command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Start {
+                    remote_addr: Some(addr),
+                    ref remote_routes,
+                    direct: true,
+                    ..
+                }
+            }) if addr == "127.0.0.1:7432".parse::<SocketAddr>().unwrap()
+                && remote_routes == &vec!["https://mybox.ts.net".to_owned()]
+        ));
+
+        let (pair_args, pair_ext) = split_extension_flags(vec![
+            "daemon".to_owned(),
+            "pair".to_owned(),
+            "--device".to_owned(),
+            "--role".to_owned(),
+            "approver".to_owned(),
+            "--json".to_owned(),
+        ]);
+        assert!(pair_ext.is_empty());
+        let parsed_pair = Cli::try_parse_pi_from(pair_args).expect("parse daemon pair --device");
+        assert!(matches!(
+            parsed_pair.command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Pair {
+                    device: true,
+                    ref role,
+                    json: true,
+                    ..
+                }
+            }) if role == "approver"
+        ));
+
+        let (dev_args, dev_ext) = split_extension_flags(vec![
+            "daemon".to_owned(),
+            "devices".to_owned(),
+            "revoke".to_owned(),
+            "dev_123".to_owned(),
+            "--json".to_owned(),
+        ]);
+        assert!(dev_ext.is_empty());
+        let parsed_dev = Cli::try_parse_pi_from(dev_args).expect("parse daemon devices revoke");
+        assert!(matches!(
+            parsed_dev.command,
+            Some(CliCommand::Daemon {
+                command: DaemonCommand::Devices {
+                    command: Some(DaemonDevicesCommand::Revoke {
+                        ref device_id,
+                        json: true,
+                    }),
+                    ..
+                }
+            }) if device_id == "dev_123"
+        ));
+
+        // Validation catches incomplete TLS pairs and remote options without --remote-addr.
+        let half_tls = RemoteStartOptions {
+            addr: Some("127.0.0.1:0".parse().unwrap()),
+            tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+            tls_key: None,
+            ..Default::default()
+        };
+        assert!(half_tls.validate().is_err());
+
+        let orphan_route = RemoteStartOptions {
+            addr: None,
+            routes: vec!["https://example.ts.net".to_owned()],
+            ..Default::default()
+        };
+        assert!(orphan_route.validate().is_err());
     }
 }

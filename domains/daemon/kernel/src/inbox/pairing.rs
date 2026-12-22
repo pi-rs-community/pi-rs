@@ -386,7 +386,7 @@ pub(crate) fn bind_owner_in_tx(
     Ok(())
 }
 
-fn draw_unique_six_digit_code(
+pub(crate) fn draw_unique_six_digit_code(
     tx: &Transaction<'_>,
     channel_id: &str,
 ) -> Result<String, DaemonError> {

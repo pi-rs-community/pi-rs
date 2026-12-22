@@ -357,6 +357,21 @@ pub(crate) enum DaemonCommand {
         /// Owner permission mode (`default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`). Defaults to `settings.json` `permissions.defaultMode` or `auto`.
         #[arg(long, env = "PI_DAEMON_PERMISSION_MODE")]
         permission_mode: Option<String>,
+        /// Optional bind address enabling the unified HTTPS/WSS Remote Gateway (e.g. `127.0.0.1:7432` or a Tailscale IP; disabled by default).
+        #[arg(long, env = "PI_DAEMON_REMOTE_ADDR")]
+        remote_addr: Option<std::net::SocketAddr>,
+        /// Optional TLS certificate PEM path for native HTTPS/WSS on the Remote Gateway.
+        #[arg(long, env = "PI_DAEMON_REMOTE_TLS_CERT")]
+        remote_tls_cert: Option<PathBuf>,
+        /// Optional TLS private key PEM path for native HTTPS/WSS on the Remote Gateway.
+        #[arg(long, env = "PI_DAEMON_REMOTE_TLS_KEY")]
+        remote_tls_key: Option<PathBuf>,
+        /// Advertised client route URLs embedded in remote pairing URIs (repeatable or comma-separated).
+        #[arg(long = "remote-route", env = "PI_DAEMON_REMOTE_ROUTES", value_delimiter = ',')]
+        remote_routes: Vec<String>,
+        /// Optional workspace root directories allowed for remote clients (repeatable).
+        #[arg(long = "remote-allow-root")]
+        remote_allow_roots: Vec<PathBuf>,
         /// Bypass any installed OS service (`launchd` / `systemd --user`) and spawn a direct unmanaged daemon process.
         #[arg(long)]
         direct: bool,
@@ -384,6 +399,21 @@ pub(crate) enum DaemonCommand {
         /// Owner permission mode (`default`, `accept-edits`, `auto`, `plan`, `dont-ask`, or `bypass`). Defaults to `settings.json` `permissions.defaultMode` or `auto`.
         #[arg(long, env = "PI_DAEMON_PERMISSION_MODE")]
         permission_mode: Option<String>,
+        /// Optional bind address enabling the unified HTTPS/WSS Remote Gateway (e.g. `127.0.0.1:7432`).
+        #[arg(long, env = "PI_DAEMON_REMOTE_ADDR")]
+        remote_addr: Option<std::net::SocketAddr>,
+        /// Optional TLS certificate PEM path for native HTTPS/WSS on the Remote Gateway.
+        #[arg(long, env = "PI_DAEMON_REMOTE_TLS_CERT")]
+        remote_tls_cert: Option<PathBuf>,
+        /// Optional TLS private key PEM path for native HTTPS/WSS on the Remote Gateway.
+        #[arg(long, env = "PI_DAEMON_REMOTE_TLS_KEY")]
+        remote_tls_key: Option<PathBuf>,
+        /// Advertised client route URLs embedded in remote pairing URIs (repeatable or comma-separated).
+        #[arg(long = "remote-route", env = "PI_DAEMON_REMOTE_ROUTES", value_delimiter = ',')]
+        remote_routes: Vec<String>,
+        /// Optional workspace root directories allowed for remote clients (repeatable).
+        #[arg(long = "remote-allow-root")]
+        remote_allow_roots: Vec<PathBuf>,
     },
     /// Install, start, restart, inspect, or uninstall the OS user service (`launchd` / `systemd --user`).
     Service {
@@ -408,14 +438,31 @@ pub(crate) enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Issue a 6-digit owner pairing code or list existing owner pairings.
+    /// Issue a 6-digit owner pairing code (for an IM channel or `--device` remote client) or list existing pairings.
     Pair {
-        /// Channel identifier (e.g. `feishu`, `local-webhook`). Omit with `--list` to inspect pairings.
+        /// Channel identifier (e.g. `feishu`, `local-webhook`). Omit with `--list` to inspect pairings, or pass `--device` for remote Pie clients.
         channel_id: Option<String>,
+        /// Issue a 6-digit pairing code and `pie-pair://v1` URI for pairing a remote Pie (iOS/macOS) client.
+        #[arg(long)]
+        device: bool,
+        /// Role assigned to the paired remote device when `--device` is set (`owner`, `approver`, or `observer`).
+        #[arg(long, default_value = "owner")]
+        role: String,
         /// List existing owner pairings without issuing a code.
         #[arg(long)]
         list: bool,
         /// Render pairing output as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List or revoke paired remote Pie (iOS/macOS) devices.
+    Devices {
+        #[command(subcommand)]
+        command: Option<DaemonDevicesCommand>,
+        /// Include previously revoked devices when listing.
+        #[arg(long)]
+        include_revoked: bool,
+        /// Render device output as machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
@@ -479,6 +526,28 @@ pub(crate) enum DaemonCommand {
     Signals {
         #[command(subcommand)]
         command: DaemonSignalsCommand,
+    },
+}
+
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, Subcommand)]
+pub(crate) enum DaemonDevicesCommand {
+    /// List paired remote client devices.
+    List {
+        /// Include revoked devices.
+        #[arg(long)]
+        include_revoked: bool,
+        /// Render device list as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke a paired remote client device and immediately disconnect its active sockets.
+    Revoke {
+        /// Device ID (`dev_...`) to revoke.
+        device_id: String,
+        /// Render revocation output as machine-readable JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 

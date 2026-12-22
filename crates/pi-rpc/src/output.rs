@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
-#[cfg(test)]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -40,8 +39,8 @@ enum Destination {
         tx: std::sync::mpsc::Sender<StdoutFrame>,
         cancelled: Arc<AtomicBool>,
     },
-    #[cfg(test)]
     Writer(Box<dyn AsyncWrite + Unpin + Send>),
+    Channel(mpsc::UnboundedSender<Vec<u8>>),
 }
 
 impl Drop for Destination {
@@ -50,8 +49,7 @@ impl Drop for Destination {
             Self::Stdout { cancelled, .. } => {
                 cancelled.store(true, Ordering::Relaxed);
             }
-            #[cfg(test)]
-            Self::Writer(_) => {}
+            Self::Writer(_) | Self::Channel(_) => {}
         }
     }
 }
@@ -106,7 +104,6 @@ impl Destination {
                         .map_err(|_| "RPC output closed".to_string())
                 }
             }
-            #[cfg(test)]
             Self::Writer(writer) => async {
                 if !bytes.is_empty() {
                     writer.write_all(&bytes).await?;
@@ -115,6 +112,19 @@ impl Destination {
             }
             .await
             .map_err(|error: std::io::Error| error.to_string()),
+            Self::Channel(tx) => {
+                if bytes.is_empty() {
+                    if tx.is_closed() {
+                        Err("RPC output closed".to_string())
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    let frame = bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec();
+                    tx.send(frame)
+                        .map_err(|_| "RPC output closed".to_string())
+                }
+            }
         }
     }
 }
@@ -180,16 +190,31 @@ impl RpcOutput {
         Self::with_destination(Destination::stdout())
     }
 
-    #[cfg(test)]
     pub(crate) fn with_writer(writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
         Self::with_destination(Destination::Writer(Box::new(writer)))
+    }
+
+    pub(crate) fn with_channel(tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+        Self::with_destination(Destination::Channel(tx))
     }
 
     fn with_destination(mut destination: Destination) -> Self {
         let (sender, mut receiver) = mpsc::unbounded_channel::<Write>();
         let (closing, closed) = watch::channel(false);
+        let coalesce = !matches!(destination, Destination::Channel(_));
         let worker = tokio::spawn(async move {
             while let Some(first) = receiver.recv().await {
+                if !coalesce {
+                    let result = destination.write(first.bytes, first.completion.is_some()).await;
+                    let failed = result.is_err();
+                    if let Some(completion) = first.completion {
+                        let _ = completion.send(result);
+                    }
+                    if failed {
+                        break;
+                    }
+                    continue;
+                }
                 let mut batch = first.bytes;
                 let mut completions = Vec::new();
                 if let Some(completion) = first.completion {

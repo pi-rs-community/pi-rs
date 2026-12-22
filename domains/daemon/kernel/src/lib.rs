@@ -12,6 +12,7 @@ pub mod inbox;
 pub mod memory;
 pub mod outbox;
 pub mod permissions;
+pub mod remote_auth;
 pub mod runtime;
 pub mod signals;
 pub mod storage;
@@ -60,11 +61,18 @@ pub use permissions::{
     intersect_permission_mode, is_safe_readonly_shell_command,
     resume_prompt_for_approval_resolution, suggest_allow_rule,
 };
+pub use remote_auth::{
+    AuthenticatedRemoteDevice, DEFAULT_REMOTE_DEVICE_TTL_MS, DEFAULT_WS_TICKET_TTL_MS,
+    IssuedRemotePairingCode, PairedRemoteDevice, REMOTE_DEVICE_CHANNEL_ID, REMOTE_HOST_ID_META_KEY,
+    RemoteAuthService, RemoteDevicePlatform, RemoteDeviceRecord, RemoteDeviceRole,
+    RemoteGatewayRuntimeInfo, RemotePairReport, RemoteScope, WsTicketGrant,
+    build_remote_pairing_uri,
+};
 pub use runtime::{
     BoundDaemonEngine, ChannelFactoryReloadFn, DaemonControlContext, DaemonEngine,
     DaemonEngineOptions, DaemonSessionHost, HostClaimOutcome, LiveEventSink, PermissionModeProbe,
-    PermissionRulesProbe, ReloadCommitFn, SignalConfigReloadFn, SpawnedDaemonEngine,
-    WebhookAddrProbe,
+    PermissionRulesProbe, ReloadCommitFn, RemoteDeviceRevokedHook, RemoteGatewayInfoProbe,
+    SignalConfigReloadFn, SpawnedDaemonEngine, WebhookAddrProbe,
     ipc::{
         DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
         DaemonIpcClient, DaemonLiveEvent, DaemonPairReport, DaemonReloadReport,

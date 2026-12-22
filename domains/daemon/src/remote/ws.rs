@@ -1,0 +1,910 @@
+//! Multiplexed WebSocket session handler (`/v1/ws`) with one-time ticket auth,
+//! per-method scope enforcement, `epoch + fromSeqExclusive` catch-up, and slow-consumer isolation.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use futures::{SinkExt, StreamExt};
+use pi_daemon_kernel::{
+    AuthenticatedRemoteDevice, DaemonLiveEvent, DaemonSessionHost, RemoteScope,
+};
+use pi_plugin::channel::{ApprovalAction, ThreadKey};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc, watch};
+use uuid::Uuid;
+
+use crate::interactive::{SessionHubEvent, SessionProfile, SubscribePlan};
+use crate::remote::RemoteGatewayState;
+use crate::remote::protocol::{ApiErrorBody, WsClientFrame, WsServerFrame};
+use crate::remote::workspace_api::expand_command_blob_ids;
+
+const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_OUTBOUND_QUEUE_CAPACITY: usize = 256;
+const WS_RPC_COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WsConnectQuery {
+    #[serde(default)]
+    ticket: Option<String>,
+}
+
+type DeviceWsEntries = Vec<(Uuid, watch::Sender<bool>)>;
+
+/// Tracks active WebSocket connections per `device_id` so device revocation cuts them immediately.
+#[derive(Default)]
+pub struct ActiveWsRegistry {
+    connections: Mutex<HashMap<String, DeviceWsEntries>>,
+}
+
+impl ActiveWsRegistry {
+    pub fn register(&self, device_id: &str) -> (ActiveWsGuard, watch::Receiver<bool>) {
+        let conn_id = Uuid::now_v7();
+        let (tx, rx) = watch::channel(false);
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(device_id.to_owned())
+            .or_default()
+            .push((conn_id, tx));
+        (
+            ActiveWsGuard {
+                device_id: device_id.to_owned(),
+                conn_id,
+            },
+            rx,
+        )
+    }
+
+    pub fn unregister(&self, guard: &ActiveWsGuard) {
+        let mut map = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(list) = map.get_mut(&guard.device_id) {
+            list.retain(|(id, _)| *id != guard.conn_id);
+            if list.is_empty() {
+                map.remove(&guard.device_id);
+            }
+        }
+    }
+
+    pub fn revoke_device(&self, device_id: &str) -> usize {
+        let removed = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(device_id)
+            .unwrap_or_default();
+        let count = removed.len();
+        for (_, tx) in removed {
+            let _ = tx.send(true);
+        }
+        count
+    }
+
+    pub fn shutdown_all(&self) {
+        let all: Vec<(Uuid, watch::Sender<bool>)> = self
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .flat_map(|(_, v)| v)
+            .collect();
+        for (_, tx) in all {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+pub struct ActiveWsGuard {
+    device_id: String,
+    conn_id: Uuid,
+}
+
+pub(super) async fn ws_handler(
+    ws: WebSocketUpgrade,
+    Query(query): Query<WsConnectQuery>,
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> Response {
+    let header_ticket = extract_subprotocol_ticket(&headers);
+    let ticket_candidate = header_ticket.or(query.ticket);
+
+    let pre_auth = if let Some(ticket) = ticket_candidate {
+        let now_ms = pi_utils::time::unix_timestamp_ms();
+        match state.auth.consume_ws_ticket(&ticket, now_ms) {
+            Ok(Some(auth)) => Some(auth),
+            Ok(None) => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ApiErrorBody::new(
+                        "invalid_ticket",
+                        "invalid, expired, or already-used WebSocket ticket",
+                    )),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiErrorBody::new("auth_error", err.to_string())),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    ws.on_upgrade(move |socket| handle_socket(socket, state, pre_auth))
+}
+
+fn extract_subprotocol_ticket(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("sec-websocket-protocol")?.to_str().ok()?;
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if let Some(ticket) = trimmed.strip_prefix("pi-ticket.")
+            && !ticket.is_empty()
+        {
+            return Some(ticket.to_owned());
+        }
+    }
+    None
+}
+
+async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<RemoteGatewayState>,
+    pre_auth: Option<AuthenticatedRemoteDevice>,
+) {
+    let (mut ws_sink, mut ws_stream) = socket.split();
+
+    let auth = match pre_auth {
+        Some(auth) => auth,
+        None => match authenticate_first_frame(&mut ws_stream, &state).await {
+            Ok(auth) => auth,
+            Err((code, message)) => {
+                let err_frame = WsServerFrame::Error {
+                    req_id: None,
+                    code: code.to_owned(),
+                    message,
+                };
+                if let Ok(text) = serde_json::to_string(&err_frame) {
+                    let _ = ws_sink.send(WsMessage::Text(text.into())).await;
+                }
+                let _ = ws_sink.send(WsMessage::Close(None)).await;
+                return;
+            }
+        },
+    };
+
+    let (guard, mut revoke_rx) = state.active_ws.register(&auth.device_id);
+    let (out_tx, mut out_rx) = mpsc::channel::<WsServerFrame>(WS_OUTBOUND_QUEUE_CAPACITY);
+    let (slow_abort_tx, mut slow_abort_rx) = watch::channel(false);
+
+    let host_id = state
+        .auth
+        .ensure_host_id(pi_utils::time::unix_timestamp_ms())
+        .unwrap_or_default();
+    let _ = out_tx.try_send(WsServerFrame::AuthOk {
+        host_id,
+        device_id: auth.device_id.clone(),
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        granted_scopes: auth.scopes.clone(),
+    });
+
+    let mut gateway_shutdown_rx = state.shutdown_rx.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = revoke_rx.changed() => {
+                    if *revoke_rx.borrow() {
+                        let frame = WsServerFrame::Error {
+                            req_id: None,
+                            code: "auth_revoked".to_owned(),
+                            message: "device credentials revoked".to_owned(),
+                        };
+                        if let Ok(text) = serde_json::to_string(&frame) {
+                            let _ = ws_sink.send(WsMessage::Text(text.into())).await;
+                        }
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                }
+                _ = gateway_shutdown_rx.changed() => {
+                    if *gateway_shutdown_rx.borrow() {
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                }
+                _ = slow_abort_rx.changed() => {
+                    if *slow_abort_rx.borrow() {
+                        let frame = WsServerFrame::Error {
+                            req_id: None,
+                            code: "slow_consumer".to_owned(),
+                            message: "client outbound buffer saturated; reconnect to resume".to_owned(),
+                        };
+                        if let Ok(text) = serde_json::to_string(&frame) {
+                            let _ = ws_sink.send(WsMessage::Text(text.into())).await;
+                        }
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                }
+                maybe_frame = out_rx.recv() => {
+                    let Some(frame) = maybe_frame else {
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    };
+                    let Ok(text) = serde_json::to_string(&frame) else {
+                        continue;
+                    };
+                    if ws_sink.send(WsMessage::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut subscriptions: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut reader_shutdown_rx = state.shutdown_rx.clone();
+
+    loop {
+        let next_msg = tokio::select! {
+            biased;
+            _ = reader_shutdown_rx.changed() => {
+                if *reader_shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            msg = ws_stream.next() => msg,
+        };
+
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
+
+        let raw_text = match msg {
+            WsMessage::Text(text) => text.to_string(),
+            WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+            WsMessage::Close(_) => break,
+            WsMessage::Binary(_) => {
+                let _ = try_enqueue(
+                    &out_tx,
+                    &slow_abort_tx,
+                    WsServerFrame::Error {
+                        req_id: None,
+                        code: "unsupported_frame".to_owned(),
+                        message: "binary WebSocket frames are not supported on /v1/ws".to_owned(),
+                    },
+                );
+                continue;
+            }
+        };
+
+        let frame = match serde_json::from_str::<WsClientFrame>(&raw_text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                if !try_enqueue(
+                    &out_tx,
+                    &slow_abort_tx,
+                    WsServerFrame::Error {
+                        req_id: None,
+                        code: "invalid_frame".to_owned(),
+                        message: format!("malformed WebSocket JSON frame: {err}"),
+                    },
+                ) {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        match frame {
+            WsClientFrame::Auth { .. } => {
+                let _ = try_enqueue(
+                    &out_tx,
+                    &slow_abort_tx,
+                    WsServerFrame::Error {
+                        req_id: None,
+                        code: "already_authenticated".to_owned(),
+                        message: "WebSocket session is already authenticated".to_owned(),
+                    },
+                );
+            }
+            WsClientFrame::Ping { ts } => {
+                if !try_enqueue(
+                    &out_tx,
+                    &slow_abort_tx,
+                    WsServerFrame::Pong {
+                        ts,
+                        server_ts: pi_utils::time::unix_timestamp_ms(),
+                    },
+                ) {
+                    break;
+                }
+            }
+            WsClientFrame::Unsubscribe { req_id, session_id } => {
+                if let Some(handle) = subscriptions.remove(&session_id) {
+                    handle.abort();
+                }
+                let _ = try_enqueue(
+                    &out_tx,
+                    &slow_abort_tx,
+                    WsServerFrame::Unsubscribed { req_id, session_id },
+                );
+            }
+            WsClientFrame::Subscribe {
+                req_id,
+                session_id,
+                epoch,
+                from_seq_exclusive,
+            } => {
+                if !auth.has_scope(RemoteScope::SessionRead) {
+                    let _ = try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::Error {
+                            req_id,
+                            code: "forbidden".to_owned(),
+                            message: "missing required scope `session:read`".to_owned(),
+                        },
+                    );
+                    continue;
+                }
+
+                if let Some(prev) = subscriptions.remove(&session_id) {
+                    prev.abort();
+                }
+
+                match subscribe_session(
+                    &state,
+                    req_id.clone(),
+                    &session_id,
+                    epoch,
+                    from_seq_exclusive,
+                    out_tx.clone(),
+                    slow_abort_tx.clone(),
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        subscriptions.insert(session_id, handle);
+                    }
+                    Err(err) => {
+                        let _ = try_enqueue(
+                            &out_tx,
+                            &slow_abort_tx,
+                            WsServerFrame::Error {
+                                req_id,
+                                code: "subscribe_failed".to_owned(),
+                                message: err.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            WsClientFrame::RpcCommand {
+                req_id,
+                session_id,
+                mut command,
+            } => {
+                let needed_scope = required_scope_for_rpc_command(&command);
+                if !auth.has_scope(needed_scope) {
+                    let _ = try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::Error {
+                            req_id: Some(req_id),
+                            code: "forbidden".to_owned(),
+                            message: format!("missing required scope `{needed_scope:?}`"),
+                        },
+                    );
+                    continue;
+                }
+
+                if let Err(err) = expand_command_blob_ids(&state.blobs_dir, &mut command) {
+                    let _ = try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::Error {
+                            req_id: Some(req_id),
+                            code: "invalid_blob".to_owned(),
+                            message: err.to_string(),
+                        },
+                    );
+                    continue;
+                }
+
+                let state_clone = Arc::clone(&state);
+                let out_clone = out_tx.clone();
+                let slow_clone = slow_abort_tx.clone();
+                tokio::spawn(async move {
+                    match state_clone.interactive.open_or_get_session(&session_id).await {
+                        Ok(entry) => {
+                            match entry.send_rpc_command(command, WS_RPC_COMMAND_TIMEOUT).await {
+                                Ok(response) => {
+                                    let _ = try_enqueue(
+                                        &out_clone,
+                                        &slow_clone,
+                                        WsServerFrame::RpcResponse {
+                                            req_id,
+                                            session_id,
+                                            response,
+                                        },
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = try_enqueue(
+                                        &out_clone,
+                                        &slow_clone,
+                                        WsServerFrame::Error {
+                                            req_id: Some(req_id),
+                                            code: "rpc_failed".to_owned(),
+                                            message: err.to_string(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = try_enqueue(
+                                &out_clone,
+                                &slow_clone,
+                                WsServerFrame::Error {
+                                    req_id: Some(req_id),
+                                    code: "session_unavailable".to_owned(),
+                                    message: err.to_string(),
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            WsClientFrame::RpcRaw {
+                session_id,
+                payload,
+            } => {
+                if !auth.has_scope(RemoteScope::ApprovalDecide) {
+                    let _ = try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::Error {
+                            req_id: None,
+                            code: "forbidden".to_owned(),
+                            message: "missing required scope `approval:decide`".to_owned(),
+                        },
+                    );
+                    continue;
+                }
+                match state.interactive.get_live_session(&session_id).await {
+                    Some(entry) => {
+                        if let Err(err) = entry.send_rpc_raw(payload, &auth.device_name) {
+                            let _ = try_enqueue(
+                                &out_tx,
+                                &slow_abort_tx,
+                                WsServerFrame::Error {
+                                    req_id: None,
+                                    code: "rpc_raw_failed".to_owned(),
+                                    message: err.to_string(),
+                                },
+                            );
+                        }
+                    }
+                    None => {
+                        let _ = try_enqueue(
+                            &out_tx,
+                            &slow_abort_tx,
+                            WsServerFrame::Error {
+                                req_id: None,
+                                code: "session_not_loaded".to_owned(),
+                                message: format!("interactive session `{session_id}` is not active"),
+                            },
+                        );
+                    }
+                }
+            }
+            WsClientFrame::DaemonApproval {
+                req_id,
+                approval_id,
+                action,
+                note,
+            } => {
+                if !auth.has_scope(RemoteScope::ApprovalDecide) {
+                    let _ = try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::Error {
+                            req_id,
+                            code: "forbidden".to_owned(),
+                            message: "missing required scope `approval:decide`".to_owned(),
+                        },
+                    );
+                    continue;
+                }
+                match resolve_daemon_approval_action(
+                    &state,
+                    &approval_id,
+                    &action,
+                    note,
+                    &auth.device_id,
+                ) {
+                    Ok(status) => {
+                        let _ = try_enqueue(
+                            &out_tx,
+                            &slow_abort_tx,
+                            WsServerFrame::DaemonApprovalResolved {
+                                req_id,
+                                approval_id,
+                                status,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        let _ = try_enqueue(
+                            &out_tx,
+                            &slow_abort_tx,
+                            WsServerFrame::Error {
+                                req_id,
+                                code: "approval_failed".to_owned(),
+                                message: err.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for (_, handle) in subscriptions {
+        handle.abort();
+    }
+    drop(out_tx);
+    state.active_ws.unregister(&guard);
+    let _ = writer_task.await;
+}
+
+async fn authenticate_first_frame(
+    ws_stream: &mut futures::stream::SplitStream<WebSocket>,
+    state: &Arc<RemoteGatewayState>,
+) -> Result<AuthenticatedRemoteDevice, (&'static str, String)> {
+    let first = tokio::time::timeout(WS_AUTH_TIMEOUT, ws_stream.next())
+        .await
+        .map_err(|_| ("auth_timeout", "timed out waiting for initial auth frame".to_owned()))?;
+    let Some(Ok(WsMessage::Text(text))) = first else {
+        return Err((
+            "auth_required",
+            "expected initial JSON `auth` frame with one-time `ticket`".to_owned(),
+        ));
+    };
+    let parsed = serde_json::from_str::<WsClientFrame>(&text).map_err(|err| {
+        (
+            "invalid_frame",
+            format!("malformed initial auth frame: {err}"),
+        )
+    })?;
+    let WsClientFrame::Auth { ticket } = parsed else {
+        return Err((
+            "auth_required",
+            "first WebSocket frame must be `{\"type\":\"auth\",\"ticket\":\"...\"}`".to_owned(),
+        ));
+    };
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    match state.auth.consume_ws_ticket(&ticket, now_ms) {
+        Ok(Some(auth)) => Ok(auth),
+        Ok(None) => Err((
+            "invalid_ticket",
+            "invalid, expired, or already-used WebSocket ticket".to_owned(),
+        )),
+        Err(err) => Err(("auth_error", err.to_string())),
+    }
+}
+
+async fn subscribe_session(
+    state: &Arc<RemoteGatewayState>,
+    req_id: Option<String>,
+    session_id: &str,
+    epoch: Option<u64>,
+    from_seq_exclusive: Option<u64>,
+    out_tx: mpsc::Sender<WsServerFrame>,
+    slow_abort_tx: watch::Sender<bool>,
+) -> Result<tokio::task::JoinHandle<()>, pi_daemon_kernel::DaemonError> {
+    // Check if the session is currently managed by the background Always-On daemon runner.
+    if state.interactive.get_live_session(session_id).await.is_none()
+        && let Some(runner) = state.interactive.daemon_runner()
+    {
+        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let is_bg = runner
+            .list_sessions(now_ms)
+            .await
+            .ok()
+            .is_some_and(|list| list.iter().any(|s| s.session_id == session_id));
+        if is_bg {
+            let snapshot = runner.session_snapshot(session_id, now_ms).await?;
+            let sub_id = snapshot.session_id.clone();
+            let _ = try_enqueue(
+                &out_tx,
+                &slow_abort_tx,
+                WsServerFrame::SubscribedSnapshot {
+                    req_id,
+                    session_id: sub_id.clone(),
+                    profile: SessionProfile::Background,
+                    epoch: 0,
+                    seq: 0,
+                    snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                },
+            );
+
+            let maybe_rx = state
+                .daemon_live_events_tx
+                .as_ref()
+                .map(|tx| tx.subscribe());
+            let handle = tokio::spawn(async move {
+                let Some(mut rx) = maybe_rx else {
+                    std::future::pending::<()>().await;
+                    return;
+                };
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) if ev.session_id() == sub_id => {
+                            let val = serde_json::to_value(&ev).unwrap_or(Value::Null);
+                            if !try_enqueue(
+                                &out_tx,
+                                &slow_abort_tx,
+                                WsServerFrame::DaemonEvent {
+                                    session_id: sub_id.clone(),
+                                    event: val,
+                                },
+                            ) {
+                                break;
+                            }
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+            return Ok(handle);
+        }
+    }
+
+    // Standard interactive session path with `epoch + fromSeqExclusive` ring buffer replay.
+    let entry = state.interactive.open_or_get_session(session_id).await?;
+    let sub_guard = entry.acquire_subscriber_guard();
+    let plan = entry
+        .hub()
+        .subscribe_with_cursor(epoch, from_seq_exclusive);
+
+    let (mut rx, mut last_sent_seq) = match plan {
+        SubscribePlan::Replay {
+            epoch,
+            events,
+            current_seq,
+            rx,
+        } => {
+            let _ = try_enqueue(
+                &out_tx,
+                &slow_abort_tx,
+                WsServerFrame::SubscribedReplay {
+                    req_id,
+                    session_id: entry.session_id().to_owned(),
+                    epoch,
+                    replayed_count: events.len(),
+                    current_seq,
+                },
+            );
+            for ev in events {
+                let _ = try_enqueue(
+                    &out_tx,
+                    &slow_abort_tx,
+                    WsServerFrame::RpcEvent {
+                        session_id: entry.session_id().to_owned(),
+                        epoch,
+                        seq: ev.seq,
+                        payload: ev.payload,
+                    },
+                );
+            }
+            (rx, current_seq)
+        }
+        SubscribePlan::NeedSnapshot { rx, .. } => {
+            let (snap_epoch, snap_seq, snapshot) = entry.snapshot().await?;
+            let _ = try_enqueue(
+                &out_tx,
+                &slow_abort_tx,
+                WsServerFrame::SubscribedSnapshot {
+                    req_id,
+                    session_id: entry.session_id().to_owned(),
+                    profile: SessionProfile::Interactive,
+                    epoch: snap_epoch,
+                    seq: snap_seq,
+                    snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                },
+            );
+            (rx, snap_seq)
+        }
+    };
+
+    let entry_clone = Arc::clone(&entry);
+    let handle = tokio::spawn(async move {
+        let _guard = sub_guard;
+        loop {
+            match rx.recv().await {
+                Ok(SessionHubEvent::RpcEvent {
+                    session_id,
+                    epoch,
+                    seq,
+                    payload,
+                }) => {
+                    if seq <= last_sent_seq {
+                        continue;
+                    }
+                    last_sent_seq = seq;
+                    if !try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::RpcEvent {
+                            session_id,
+                            epoch,
+                            seq,
+                            payload,
+                        },
+                    ) {
+                        break;
+                    }
+                }
+                Ok(SessionHubEvent::InteractionResolved {
+                    session_id,
+                    interaction_id,
+                    resolved_by_device,
+                }) => {
+                    if !try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::InteractionResolved {
+                            session_id,
+                            interaction_id,
+                            resolved_by_device,
+                        },
+                    ) {
+                        break;
+                    }
+                }
+                Ok(SessionHubEvent::SessionClosed { session_id, reason }) => {
+                    let _ = try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::SessionClosed { session_id, reason },
+                    );
+                    break;
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Ok((snap_epoch, snap_seq, snapshot)) = entry_clone.snapshot().await {
+                        last_sent_seq = snap_seq;
+                        if !try_enqueue(
+                            &out_tx,
+                            &slow_abort_tx,
+                            WsServerFrame::SubscribedSnapshot {
+                                req_id: None,
+                                session_id: entry_clone.session_id().to_owned(),
+                                profile: SessionProfile::Interactive,
+                                epoch: snap_epoch,
+                                seq: snap_seq,
+                                snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                            },
+                        ) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    Ok(handle)
+}
+
+fn try_enqueue(
+    tx: &mpsc::Sender<WsServerFrame>,
+    slow_abort_tx: &watch::Sender<bool>,
+    frame: WsServerFrame,
+) -> bool {
+    match tx.try_send(frame) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            let _ = slow_abort_tx.send(true);
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+pub(super) fn required_scope_for_rpc_command(command: &Value) -> RemoteScope {
+    let cmd_type = command.get("type").and_then(Value::as_str).unwrap_or("");
+    match cmd_type {
+        "get_state"
+        | "get_messages"
+        | "get_tree"
+        | "get_entries"
+        | "get_runs"
+        | "get_commands"
+        | "get_available_models"
+        | "get_available_thinking_levels"
+        | "get_fork_messages"
+        | "get_last_assistant_text"
+        | "get_session_stats"
+        | "get_permission_mode"
+        | "get_permission_rules" => RemoteScope::SessionRead,
+        "set_permission_mode" | "add_permission_rule" | "remove_permission_rule" => {
+            RemoteScope::PermissionMode
+        }
+        _ => RemoteScope::SessionWrite,
+    }
+}
+
+pub(super) fn resolve_daemon_approval_action(
+    state: &RemoteGatewayState,
+    approval_id: &str,
+    action: &str,
+    note: Option<String>,
+    device_id: &str,
+) -> Result<String, pi_daemon_kernel::DaemonError> {
+    let Some(runner) = state.interactive.daemon_runner() else {
+        return Err(pi_daemon_kernel::DaemonError::InvalidInput(
+            "background daemon approval service is not enabled".to_owned(),
+        ));
+    };
+    let parsed_action = match action.trim().to_ascii_lowercase().as_str() {
+        "approve" | "allow_once" => ApprovalAction::Approve,
+        "approve_session" | "allow_session" => ApprovalAction::ApproveForSession,
+        "reject" => ApprovalAction::Reject { reason: note },
+        "revise" => ApprovalAction::Revise {
+            instruction: note.unwrap_or_default(),
+        },
+        other => {
+            return Err(pi_daemon_kernel::DaemonError::InvalidInput(format!(
+                "unsupported approval action `{other}`"
+            )));
+        }
+    };
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let actor = format!("remote:{device_id}");
+    let (resolution, _wake_receipt) = runner.approvals().resolve_and_enqueue_ipc_wake(
+        approval_id,
+        parsed_action,
+        &actor,
+        |resolved| {
+            runner
+                .thread_for_session(&resolved.session_id)
+                .or_else(|| resolved.thread.clone())
+                .unwrap_or_else(|| {
+                    ThreadKey::new("remote", format!("session:{}", resolved.session_id))
+                })
+        },
+        now_ms,
+    )?;
+    if let Some(ref tx) = state.daemon_live_events_tx {
+        let _ = tx.send(DaemonLiveEvent::ApprovalResolved {
+            session_id: resolution.approval.session_id.clone(),
+            approval: Box::new(resolution.approval.clone()),
+        });
+    }
+    let status = json!(resolution.approval.status)
+        .as_str()
+        .unwrap_or("resolved")
+        .to_owned();
+    Ok(status)
+}

@@ -1,0 +1,762 @@
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures::{SinkExt, StreamExt};
+use pi_coding::Features;
+use pi_daemon::{
+    DaemonStore, InteractiveSessionManager, PrivateDaemonDir, RemoteAuthService,
+    RemoteDevicePlatform, RemoteDeviceRole, RemoteGateway, RemoteGatewayConfig,
+};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, oneshot};
+use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
+
+use crate::common::{
+    MockOpenAiServer, ScriptedTurn, base_coding_config, init_git_repo_with_files, write_models_json,
+};
+
+fn test_http_client() -> reqwest::Client {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::new()
+}
+
+async fn pair_device_http(
+    http: &reqwest::Client,
+    base_url: &str,
+    auth: &RemoteAuthService,
+    role: RemoteDeviceRole,
+    name: &str,
+    platform: RemoteDevicePlatform,
+) -> (String, String) {
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let issued = auth.issue_pairing_code(role, now_ms).expect("issue code");
+    let resp = http
+        .post(format!("{base_url}/v1/auth/pair/redeem"))
+        .json(&json!({
+            "code": issued.code,
+            "deviceName": name,
+            "platform": platform,
+        }))
+        .send()
+        .await
+        .expect("redeem request");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.expect("redeem json");
+    let device_id = body["device"]["deviceId"].as_str().unwrap().to_owned();
+    let token = body["deviceToken"].as_str().unwrap().to_owned();
+    (device_id, token)
+}
+
+async fn mint_ticket(http: &reqwest::Client, base_url: &str, token: &str) -> String {
+    let resp = http
+        .post(format!("{base_url}/v1/auth/ws-ticket"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("ws-ticket request");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.expect("ws-ticket json");
+    body["ticket"].as_str().unwrap().to_owned()
+}
+
+type WsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+async fn connect_ws_first_frame_auth(ws_url: &str, ticket: &str) -> (WsStream, Value) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .expect("connect ws");
+    ws.send(TungsteniteMsg::Text(
+        json!({ "type": "auth", "ticket": ticket })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send auth frame");
+    let auth_ok = recv_ws_json(&mut ws).await;
+    assert_eq!(auth_ok["type"], "auth_ok", "unexpected auth frame: {auth_ok}");
+    (ws, auth_ok)
+}
+
+async fn recv_ws_json(ws: &mut WsStream) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(TungsteniteMsg::Text(text))) => {
+                    return serde_json::from_str::<Value>(&text).expect("valid ws json");
+                }
+                Some(Ok(TungsteniteMsg::Ping(_) | TungsteniteMsg::Pong(_))) => continue,
+                other => panic!("unexpected ws message: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for ws json frame")
+}
+
+#[tokio::test]
+async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
+    let entered = Arc::new(Notify::new());
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let mock = MockOpenAiServer::start(vec![ScriptedTurn::BarrierReply {
+        entered: Arc::clone(&entered),
+        release: Arc::new(Mutex::new(Some(release_rx))),
+        content: "Finished after mobile reconnect!",
+    }])
+    .await;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    // 1. Pair device and confirm bearer works.
+    let (_device_id, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "iPhone 17 Pro",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+
+    // 2. Mint one-time WS ticket and verify second use is rejected on WS upgrade (401).
+    let ticket1 = mint_ticket(&http, &base_url, &token).await;
+    let (mut ws1, _auth_ok) = connect_ws_first_frame_auth(&ws_url, &ticket1).await;
+    let replay_err = tokio_tungstenite::connect_async(format!("{ws_url}?ticket={ticket1}"))
+        .await
+        .expect_err("reused ws ticket must be rejected");
+    match replay_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), 401);
+        }
+        other => panic!("expected HTTP 401 on reused ws ticket, got {other:?}"),
+    }
+
+    // 3. Create interactive session via REST.
+    let create_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({ "cwd": repo_dir }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::OK);
+    let created: Value = create_resp.json().await.unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+    let initial_epoch = created["epoch"].as_u64().unwrap();
+
+    // 4. Subscribe on WS #1 (snapshot sync).
+    ws1.send(TungsteniteMsg::Text(
+        json!({
+            "type": "subscribe",
+            "reqId": "sub-1",
+            "sessionId": session_id,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let snap = recv_ws_json(&mut ws1).await;
+    assert_eq!(snap["type"], "subscribed_snapshot");
+    assert_eq!(snap["epoch"], initial_epoch);
+    let mut last_seq = snap["seq"].as_u64().unwrap();
+
+    // 5. Send prompt; wait until LLM call enters barrier, record at least one live event, then DROP WS #1!
+    ws1.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "cmd-prompt",
+            "sessionId": session_id,
+            "command": {
+                "type": "prompt",
+                "message": "say hello"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    entered.notified().await;
+    // Drain the initial response / agent_start events before simulating mobile background drop.
+    let mut saw_prompt_response = false;
+    while !saw_prompt_response || last_seq == 0 {
+        let frame = recv_ws_json(&mut ws1).await;
+        if frame["type"] == "rpc_response" && frame["reqId"] == "cmd-prompt" {
+            saw_prompt_response = true;
+            assert_eq!(frame["response"]["success"], true);
+        } else if frame["type"] == "rpc_event" {
+            last_seq = frame["seq"].as_u64().unwrap();
+        }
+    }
+    let disconnect_seq = last_seq;
+    // Simulate sudden iOS disconnect while the agent turn is still running.
+    let _ = ws1.close(None).await;
+    drop(ws1);
+
+    // 6. Release the LLM barrier so the turn completes while ZERO clients are connected!
+    release_tx.send(()).unwrap();
+    // Wait briefly for the hosted session to settle.
+    let entry = interactive.get_live_session(&session_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), entry.session().wait_for_idle())
+        .await
+        .expect("session should complete turn even with no clients attached");
+
+    // 7. Reconnect on WS #2 with `(initial_epoch, fromSeqExclusive: disconnect_seq)` and assert replay!
+    let ticket2 = mint_ticket(&http, &base_url, &token).await;
+    let (mut ws2, _) = connect_ws_first_frame_auth(&ws_url, &ticket2).await;
+    ws2.send(TungsteniteMsg::Text(
+        json!({
+            "type": "subscribe",
+            "reqId": "sub-2",
+            "sessionId": session_id,
+            "epoch": initial_epoch,
+            "fromSeqExclusive": disconnect_seq,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let replay_hdr = recv_ws_json(&mut ws2).await;
+    assert_eq!(
+        replay_hdr["type"], "subscribed_replay",
+        "expected replay frame, got: {replay_hdr}"
+    );
+    let replayed_count = replay_hdr["replayedCount"].as_u64().unwrap() as usize;
+    assert!(
+        replayed_count > 0,
+        "expected missed turn events to be replayed"
+    );
+
+    let mut seen_seqs = Vec::new();
+    let mut saw_settled = false;
+    for _ in 0..replayed_count {
+        let ev = recv_ws_json(&mut ws2).await;
+        assert_eq!(ev["type"], "rpc_event");
+        let seq = ev["seq"].as_u64().unwrap();
+        seen_seqs.push(seq);
+        if ev["payload"]["type"] == "agent_settled" {
+            saw_settled = true;
+        }
+    }
+    assert!(
+        seen_seqs.windows(2).all(|w| w[1] == w[0] + 1),
+        "replayed seqs must be strictly contiguous: {seen_seqs:?}"
+    );
+    assert_eq!(seen_seqs[0], disconnect_seq + 1);
+    assert!(saw_settled, "replayed events must include agent_settled");
+
+    // 8. Subscribing with a mismatched epoch must fall back to full snapshot containing the answer.
+    ws2.send(TungsteniteMsg::Text(
+        json!({
+            "type": "subscribe",
+            "reqId": "sub-3",
+            "sessionId": session_id,
+            "epoch": initial_epoch + 99,
+            "fromSeqExclusive": 1,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let fallback_snap = recv_ws_json(&mut ws2).await;
+    assert_eq!(fallback_snap["type"], "subscribed_snapshot");
+    let snap_text = fallback_snap["snapshot"]["messages"].to_string();
+    assert!(
+        snap_text.contains("Finished after mobile reconnect!"),
+        "fallback snapshot missing final assistant reply: {snap_text}"
+    );
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_gateway_enforces_scopes_broadcasts_to_multi_clients_and_kicks_revoked_device() {
+    let mock = MockOpenAiServer::start(vec![ScriptedTurn::Reply("Broadcasted reply!")]).await;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "MacBook",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+    let (observer_id, observer_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Observer,
+        "iPad Viewer",
+        RemoteDevicePlatform::Ipados,
+    )
+    .await;
+
+    // Observer cannot create sessions (403 Forbidden).
+    let forbidden_create = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&observer_token)
+        .json(&json!({ "cwd": repo_dir }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_create.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Owner creates session.
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "cwd": repo_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    // Connect both Owner and Observer over WS and subscribe to the same session.
+    let owner_ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let observer_ticket = mint_ticket(&http, &base_url, &observer_token).await;
+    let (mut owner_ws, _) = connect_ws_first_frame_auth(&ws_url, &owner_ticket).await;
+    let (mut observer_ws, _) = connect_ws_first_frame_auth(&ws_url, &observer_ticket).await;
+
+    for ws in [&mut owner_ws, &mut observer_ws] {
+        ws.send(TungsteniteMsg::Text(
+            json!({ "type": "subscribe", "reqId": "s", "sessionId": session_id })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let snap = recv_ws_json(ws).await;
+        assert_eq!(snap["type"], "subscribed_snapshot");
+    }
+
+    // Observer sending mutating `prompt` over WS must receive `error: forbidden`.
+    observer_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": "obs-prompt",
+                "sessionId": session_id,
+                "command": { "type": "prompt", "message": "should fail" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let obs_err = recv_ws_json(&mut observer_ws).await;
+    assert_eq!(obs_err["type"], "error");
+    assert_eq!(obs_err["code"], "forbidden");
+
+    // Owner sends `prompt` -> Observer receives the live `rpc_event` stream including `agent_settled`.
+    owner_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": "own-prompt",
+                "sessionId": session_id,
+                "command": { "type": "prompt", "message": "broadcast test" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    loop {
+        let ev = recv_ws_json(&mut observer_ws).await;
+        if ev["type"] == "rpc_event" && ev["payload"]["type"] == "agent_settled" {
+            break;
+        }
+    }
+
+    // Revoke Observer device -> active WebSocket immediately receives `auth_revoked` and HTTP returns 401.
+    assert!(
+        auth.revoke_device(&observer_id, pi_utils::time::unix_timestamp_ms())
+            .unwrap()
+    );
+    assert_eq!(gateway.revoke_device_connections(&observer_id), 1);
+    let kicked = recv_ws_json(&mut observer_ws).await;
+    assert_eq!(kicked["type"], "error");
+    assert_eq!(kicked["code"], "auth_revoked");
+
+    let after_revoke = http
+        .get(format!("{base_url}/v1/host/info"))
+        .bearer_auth(&observer_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_gateway_git_files_confinement_and_blobs_work_end_to_end() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    let outside_secret = sandbox.path().join("outside-secret.txt");
+    fs::write(&outside_secret, "TOP SECRET").unwrap();
+
+    init_git_repo_with_files(
+        &repo_dir,
+        &[("src/lib.rs", "pub fn answer() -> i32 { 41 }\n")],
+        "initial commit",
+    );
+    // Modify tracked file so git status + diff return real changes.
+    fs::write(
+        repo_dir.join("src/lib.rs"),
+        "pub fn answer() -> i32 { 42 }\n",
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![repo_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), interactive, None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let http = test_http_client();
+    let (_dev_id, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "iPhone",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+
+    // 1. Projects list discovers `repo_dir`.
+    let projects: Value = http
+        .get(format!("{base_url}/v1/projects"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = projects["projects"][0]["id"].as_str().unwrap().to_owned();
+
+    // 2. Git status & diff return our modified `src/lib.rs`.
+    let status: Value = http
+        .get(format!("{base_url}/v1/workspaces/{ws_id}/git/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["isGitRepo"], true);
+    assert_eq!(status["files"][0]["path"], "src/lib.rs");
+
+    let diff: Value = http
+        .get(format!("{base_url}/v1/workspaces/{ws_id}/git/diff"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(diff["diff"].as_str().unwrap().contains("+pub fn answer() -> i32 { 42 }"));
+
+    // 3. File tree, content, and search work inside root, while traversal outside root is rejected.
+    let content: Value = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/files/content?path=src/lib.rs"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(content["content"].as_str().unwrap().contains("42"));
+
+    let traversal = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/files/content?path=../outside-secret.txt"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(traversal.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Blob upload + download round-trip.
+    let raw_bytes = b"hello-mobile-attachment";
+    let uploaded: Value = http
+        .post(format!("{base_url}/v1/blobs"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "mimeType": "image/png",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(raw_bytes),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let blob_id = uploaded["blobId"].as_str().unwrap();
+    let downloaded = http
+        .get(format!("{base_url}/v1/blobs/{blob_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&downloaded[..], raw_bytes);
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolves_after_reconnect() {
+    let mock = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![(
+            "call_write_1",
+            "write",
+            json!({ "path": "hello.txt", "content": "approved from iphone\n" }),
+        )]),
+        ScriptedTurn::Reply("File written after approval!"),
+    ])
+    .await;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (_dev_id, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "iPhone",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+
+    // Create interactive session in `default` permission mode so `write` requires explicit approval.
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({ "cwd": repo_dir, "permissionMode": "default" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    // Client #1 subscribes and triggers the `write` tool call, sees `permission_request`, then DROPS!
+    let t1 = mint_ticket(&http, &base_url, &token).await;
+    let (mut ws1, _) = connect_ws_first_frame_auth(&ws_url, &t1).await;
+    ws1.send(TungsteniteMsg::Text(
+        json!({ "type": "subscribe", "reqId": "s1", "sessionId": session_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_ws_json(&mut ws1).await;
+
+    ws1.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "p1",
+            "sessionId": session_id,
+            "command": { "type": "prompt", "message": "create hello.txt" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let perm_id = loop {
+        let ev = recv_ws_json(&mut ws1).await;
+        if ev["type"] == "rpc_event" && ev["payload"]["type"] == "permission_request" {
+            break ev["payload"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+    // Drop Client #1 WITHOUT answering the permission prompt!
+    let _ = ws1.close(None).await;
+    drop(ws1);
+
+    // Verify `GET /v1/approvals` still reports the unanswered interactive permission request.
+    let approvals: Value = http
+        .get(format!("{base_url}/v1/approvals"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approvals["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(approvals["approvals"][0]["id"], perm_id);
+    assert_eq!(approvals["approvals"][0]["kind"], "permission_request");
+
+    // Client #2 reconnects (fresh snapshot), sees pendingPermissions, and approves it!
+    let t2 = mint_ticket(&http, &base_url, &token).await;
+    let (mut ws2, _) = connect_ws_first_frame_auth(&ws_url, &t2).await;
+    ws2.send(TungsteniteMsg::Text(
+        json!({ "type": "subscribe", "reqId": "s2", "sessionId": session_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let snap = recv_ws_json(&mut ws2).await;
+    assert_eq!(snap["type"], "subscribed_snapshot");
+    let pending_perms = snap["snapshot"]["pendingPermissions"].as_array().unwrap();
+    assert_eq!(pending_perms.len(), 1);
+    assert_eq!(pending_perms[0]["id"], perm_id);
+
+    ws2.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_raw",
+            "sessionId": session_id,
+            "payload": {
+                "type": "permission_response",
+                "id": perm_id,
+                "decision": "allow_once"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    // Wait for turn settlement and verify the file was written!
+    loop {
+        let ev = recv_ws_json(&mut ws2).await;
+        if ev["type"] == "rpc_event" && ev["payload"]["type"] == "agent_settled" {
+            break;
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("hello.txt")).unwrap(),
+        "approved from iphone\n"
+    );
+
+    gateway.shutdown().await;
+}

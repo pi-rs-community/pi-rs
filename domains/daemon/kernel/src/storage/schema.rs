@@ -3,7 +3,7 @@ use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use crate::DaemonError;
 
 /// Current `PRAGMA user_version` for `state.db`.
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 6;
 
 const SCHEMA_V1_DDL: &str = "
 CREATE TABLE IF NOT EXISTS daemon_meta (
@@ -234,6 +234,24 @@ CREATE INDEX IF NOT EXISTS idx_signal_card_handoffs_thread
     ON signal_card_handoffs(signal_thread_key, consumed_at_ms);
 ";
 
+const SCHEMA_V6_DDL: &str = "
+CREATE TABLE IF NOT EXISTS remote_devices (
+    device_id TEXT PRIMARY KEY,
+    device_name TEXT NOT NULL,
+    platform TEXT NOT NULL CHECK (platform IN ('ios', 'ipados', 'macos', 'cli', 'other')),
+    role TEXT NOT NULL CHECK (role IN ('owner', 'approver', 'observer')),
+    scopes_json TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL,
+    last_used_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_devices_active
+    ON remote_devices(revoked_at_ms, expires_at_ms);
+";
+
 pub(super) fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -279,6 +297,10 @@ pub(super) fn initialize_or_migrate(conn: &mut Connection) -> Result<(), DaemonE
                     .map_err(classify_sqlite_error)?;
             }
         }
+    }
+    if user_version < 6 {
+        tx.execute_batch(SCHEMA_V6_DDL)
+            .map_err(classify_sqlite_error)?;
     }
     if user_version < SCHEMA_VERSION {
         tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))

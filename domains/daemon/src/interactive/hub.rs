@@ -1,0 +1,340 @@
+//! Monotonic `epoch + seq` ring buffer and live broadcast hub for interactive remote sessions.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use serde_json::Value;
+use tokio::sync::broadcast;
+
+/// Maximum sequenced RPC events retained in memory per active session.
+pub const MAX_RING_EVENTS: usize = 2_000;
+
+/// Maximum approximate JSON payload bytes retained in memory per active session (8 MiB).
+pub const MAX_RING_BYTES: usize = 8 * 1024 * 1024;
+
+const BROADCAST_CAPACITY: usize = 1_024;
+
+/// One sequenced unsolicited RPC event frame cached for incremental reconnect replay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequencedRpcEvent {
+    pub seq: u64,
+    pub payload: Value,
+}
+
+/// Live fan-out events published to all clients subscribed to a session.
+#[derive(Debug, Clone)]
+pub enum SessionHubEvent {
+    RpcEvent {
+        session_id: String,
+        epoch: u64,
+        seq: u64,
+        payload: Value,
+    },
+    InteractionResolved {
+        session_id: String,
+        interaction_id: String,
+        resolved_by_device: String,
+    },
+    SessionClosed {
+        session_id: String,
+        reason: String,
+    },
+}
+
+/// Linearizable catch-up plan returned atomically when a client subscribes to a session.
+pub enum SubscribePlan {
+    /// Cursor matched `epoch` and fell inside the retained ring buffer: replay `events` then stream `rx`.
+    Replay {
+        epoch: u64,
+        events: Vec<SequencedRpcEvent>,
+        current_seq: u64,
+        rx: broadcast::Receiver<SessionHubEvent>,
+    },
+    /// First subscribe, daemon/session `epoch` changed, or cursor fell behind ring buffer:
+    /// send full snapshot at `(epoch, current_seq)` then stream `rx` filtering `seq > current_seq`.
+    NeedSnapshot {
+        epoch: u64,
+        current_seq: u64,
+        rx: broadcast::Receiver<SessionHubEvent>,
+    },
+}
+
+struct StoredEvent {
+    seq: u64,
+    payload: Value,
+    approx_bytes: usize,
+}
+
+struct RingState {
+    next_seq: u64,
+    ring: VecDeque<StoredEvent>,
+    ring_bytes: usize,
+}
+
+/// Thread-safe per-session event sequencer, bounded ring buffer, and broadcast fan-out.
+pub struct SessionBroadcastHub {
+    session_id: String,
+    epoch: u64,
+    max_events: usize,
+    max_bytes: usize,
+    state: Mutex<RingState>,
+    tx: broadcast::Sender<SessionHubEvent>,
+}
+
+impl SessionBroadcastHub {
+    pub fn new(session_id: impl Into<String>, epoch: u64) -> Self {
+        Self::with_limits(session_id, epoch, MAX_RING_EVENTS, MAX_RING_BYTES)
+    }
+
+    pub fn with_limits(
+        session_id: impl Into<String>,
+        epoch: u64,
+        max_events: usize,
+        max_bytes: usize,
+    ) -> Self {
+        let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
+        Self {
+            session_id: session_id.into(),
+            epoch,
+            max_events: max_events.max(1),
+            max_bytes: max_bytes.max(1024),
+            state: Mutex::new(RingState {
+                next_seq: 1,
+                ring: VecDeque::new(),
+                ring_bytes: 0,
+            }),
+            tx,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_seq
+            .saturating_sub(1)
+    }
+
+    /// Assigns the next monotonic `seq`, caches the frame in the bounded ring buffer, and broadcasts it.
+    pub fn publish_rpc_event(&self, payload: Value) -> u64 {
+        let approx_bytes = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(64);
+        let seq = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let seq = state.next_seq;
+            state.next_seq = state.next_seq.saturating_add(1);
+            state.ring.push_back(StoredEvent {
+                seq,
+                payload: payload.clone(),
+                approx_bytes,
+            });
+            state.ring_bytes = state.ring_bytes.saturating_add(approx_bytes);
+            while state.ring.len() > self.max_events
+                || (state.ring.len() > 1 && state.ring_bytes > self.max_bytes)
+            {
+                if let Some(evicted) = state.ring.pop_front() {
+                    state.ring_bytes = state.ring_bytes.saturating_sub(evicted.approx_bytes);
+                } else {
+                    break;
+                }
+            }
+            seq
+        };
+
+        let _ = self.tx.send(SessionHubEvent::RpcEvent {
+            session_id: self.session_id.clone(),
+            epoch: self.epoch,
+            seq,
+            payload,
+        });
+        seq
+    }
+
+    pub fn publish_interaction_resolved(
+        &self,
+        interaction_id: impl Into<String>,
+        resolved_by_device: impl Into<String>,
+    ) {
+        let _ = self.tx.send(SessionHubEvent::InteractionResolved {
+            session_id: self.session_id.clone(),
+            interaction_id: interaction_id.into(),
+            resolved_by_device: resolved_by_device.into(),
+        });
+    }
+
+    pub fn publish_closed(&self, reason: impl Into<String>) {
+        let _ = self.tx.send(SessionHubEvent::SessionClosed {
+            session_id: self.session_id.clone(),
+            reason: reason.into(),
+        });
+    }
+
+    /// Atomically subscribes to live events and computes whether `(client_epoch, from_seq_exclusive)`
+    /// can be caught up from the ring buffer or requires a full snapshot.
+    pub fn subscribe_with_cursor(
+        &self,
+        client_epoch: Option<u64>,
+        from_seq_exclusive: Option<u64>,
+    ) -> SubscribePlan {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Subscribe BEFORE inspecting the ring buffer so zero events can slip between
+        // buffered catch-up and live broadcast delivery.
+        let rx = self.tx.subscribe();
+        let current_seq = state.next_seq.saturating_sub(1);
+
+        let (Some(epoch), Some(from_seq)) = (client_epoch, from_seq_exclusive) else {
+            return SubscribePlan::NeedSnapshot {
+                epoch: self.epoch,
+                current_seq,
+                rx,
+            };
+        };
+
+        if epoch != self.epoch || from_seq > current_seq {
+            return SubscribePlan::NeedSnapshot {
+                epoch: self.epoch,
+                current_seq,
+                rx,
+            };
+        }
+
+        if from_seq == current_seq {
+            return SubscribePlan::Replay {
+                epoch: self.epoch,
+                events: Vec::new(),
+                current_seq,
+                rx,
+            };
+        }
+
+        let oldest_retained = state.ring.front().map(|item| item.seq);
+        let Some(oldest) = oldest_retained else {
+            return SubscribePlan::NeedSnapshot {
+                epoch: self.epoch,
+                current_seq,
+                rx,
+            };
+        };
+
+        // We need every event in `(from_seq, current_seq]`, so the first missing sequence
+        // (`from_seq + 1`) must still be retained in the ring buffer.
+        if from_seq.saturating_add(1) < oldest {
+            return SubscribePlan::NeedSnapshot {
+                epoch: self.epoch,
+                current_seq,
+                rx,
+            };
+        }
+
+        let events = state
+            .ring
+            .iter()
+            .filter(|item| item.seq > from_seq)
+            .map(|item| SequencedRpcEvent {
+                seq: item.seq,
+                payload: item.payload.clone(),
+            })
+            .collect();
+
+        SubscribePlan::Replay {
+            epoch: self.epoch,
+            events,
+            current_seq,
+            rx,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn replay_returns_exact_delta_and_empty_when_caught_up() {
+        let hub = SessionBroadcastHub::with_limits("sess-1", 7, 10, 64 * 1024);
+        assert_eq!(hub.publish_rpc_event(json!({"n": 1})), 1);
+        assert_eq!(hub.publish_rpc_event(json!({"n": 2})), 2);
+        assert_eq!(hub.publish_rpc_event(json!({"n": 3})), 3);
+
+        match hub.subscribe_with_cursor(Some(7), Some(1)) {
+            SubscribePlan::Replay {
+                epoch,
+                events,
+                current_seq,
+                ..
+            } => {
+                assert_eq!(epoch, 7);
+                assert_eq!(current_seq, 3);
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].seq, 2);
+                assert_eq!(events[1].seq, 3);
+            }
+            SubscribePlan::NeedSnapshot { .. } => panic!("expected replay"),
+        }
+
+        match hub.subscribe_with_cursor(Some(7), Some(3)) {
+            SubscribePlan::Replay {
+                events,
+                current_seq,
+                ..
+            } => {
+                assert_eq!(current_seq, 3);
+                assert!(events.is_empty());
+            }
+            SubscribePlan::NeedSnapshot { .. } => panic!("expected empty replay"),
+        }
+    }
+
+    #[test]
+    fn epoch_mismatch_and_ring_overflow_fall_back_to_snapshot() {
+        let hub = SessionBroadcastHub::with_limits("sess-1", 4, 3, 64 * 1024);
+        for n in 1..=5 {
+            hub.publish_rpc_event(json!({"n": n}));
+        }
+        // Retained sequences are [3, 4, 5].
+
+        // Wrong epoch always triggers snapshot.
+        assert!(matches!(
+            hub.subscribe_with_cursor(Some(3), Some(4)),
+            SubscribePlan::NeedSnapshot {
+                epoch: 4,
+                current_seq: 5,
+                ..
+            }
+        ));
+
+        // Cursor at 1 misses seq 2 (evicted) -> must snapshot.
+        assert!(matches!(
+            hub.subscribe_with_cursor(Some(4), Some(1)),
+            SubscribePlan::NeedSnapshot {
+                epoch: 4,
+                current_seq: 5,
+                ..
+            }
+        ));
+
+        // Cursor at 2 needs [3, 4, 5] which are all still retained -> replay succeeds.
+        match hub.subscribe_with_cursor(Some(4), Some(2)) {
+            SubscribePlan::Replay { events, .. } => {
+                let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+                assert_eq!(seqs, vec![3, 4, 5]);
+            }
+            SubscribePlan::NeedSnapshot { .. } => panic!("expected replay from seq 2"),
+        }
+    }
+}

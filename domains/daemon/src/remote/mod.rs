@@ -1,0 +1,990 @@
+//! Unified `axum` HTTPS/WSS Remote Gateway v1 hosted inside `pi-daemon`.
+//!
+//! Exposes pairing, short-lived one-time WebSocket tickets, scoped REST endpoints
+//! (projects, sessions, root-confined Git/files, blobs, approvals, models), and
+//! multiplexed `/v1/ws` live session streaming with `epoch + fromSeqExclusive` replay.
+
+pub mod protocol;
+pub mod workspace_api;
+pub mod ws;
+
+use std::fmt::Write as _;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use base64::Engine as _;
+use pi_coding::load_offline_model_catalog;
+use pi_daemon_kernel::{
+    AuthenticatedRemoteDevice, DaemonError, DaemonLiveEvent, RemoteAuthService,
+    RemoteGatewayRuntimeInfo, RemoteScope, build_remote_pairing_uri,
+};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, watch};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+
+use crate::interactive::{
+    CreateInteractiveSessionRequest, InteractiveSessionManager, SessionProfile,
+};
+use crate::remote::protocol::{
+    ApiErrorBody, ApprovalsListResponse, BlobUploadJsonRequest, DeleteSessionResponse,
+    DevicesListResponse, FileContentQuery, FileSearchQuery, FileSearchResponse, FileTreeQuery,
+    GitCommitRequest, GitDiffQuery, GitHunkRequest, GitWorktreesResponse, HostInfoResponse,
+    IssuePairRequest, ModelsResponse, OpenSessionResponse, ProjectsResponse, RedeemPairRequest,
+    RedeemPairResponse, SessionsResponse, UnifiedApprovalItem, WsTicketResponse,
+};
+use crate::remote::workspace_api::{
+    discover_projects, git_apply_hunk, git_commit, git_diff, git_status, git_worktrees,
+    list_file_tree, load_blob, read_file_content, resolve_allowed_workspace_root, save_blob,
+    search_files,
+};
+use crate::remote::ws::{ActiveWsRegistry, ws_handler};
+
+/// Wire protocol version advertised by `/v1/host/info`.
+pub const REMOTE_PROTOCOL_VERSION: u32 = 1;
+
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Optional TLS certificate/key pair for serving native HTTPS/WSS directly.
+#[derive(Debug, Clone)]
+pub struct RemoteTlsConfig {
+    pub cert_pem_path: PathBuf,
+    pub key_pem_path: PathBuf,
+}
+
+/// Configuration for binding and running [`RemoteGateway`].
+#[derive(Debug, Clone)]
+pub struct RemoteGatewayConfig {
+    pub bind_addr: SocketAddr,
+    pub advertised_routes: Vec<String>,
+    pub allowed_roots: Vec<PathBuf>,
+    pub blobs_dir: PathBuf,
+    pub tls: Option<RemoteTlsConfig>,
+}
+
+impl RemoteGatewayConfig {
+    pub fn loopback_ephemeral(agent_dir: &Path) -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            advertised_routes: Vec::new(),
+            allowed_roots: Vec::new(),
+            blobs_dir: agent_dir.join("daemon").join("remote-blobs"),
+            tls: None,
+        }
+    }
+}
+
+/// Shared state injected into every `axum` handler in the Remote Gateway.
+pub struct RemoteGatewayState {
+    pub auth: RemoteAuthService,
+    pub interactive: Arc<InteractiveSessionManager>,
+    pub active_ws: Arc<ActiveWsRegistry>,
+    pub blobs_dir: PathBuf,
+    pub allowed_roots: Vec<PathBuf>,
+    pub runtime_info: RemoteGatewayRuntimeInfo,
+    pub daemon_live_events_tx: Option<broadcast::Sender<DaemonLiveEvent>>,
+    pub shutdown_rx: watch::Receiver<bool>,
+}
+
+/// Handle to a spawned [`RemoteGateway`] background server.
+pub struct RemoteGatewayHandle {
+    runtime_info: RemoteGatewayRuntimeInfo,
+    active_ws: Arc<ActiveWsRegistry>,
+    interactive: Arc<InteractiveSessionManager>,
+    shutdown_tx: watch::Sender<bool>,
+    server_task: tokio::task::JoinHandle<()>,
+    evict_task: tokio::task::JoinHandle<()>,
+}
+
+impl RemoteGatewayHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.runtime_info.listen_addr
+    }
+
+    pub fn runtime_info(&self) -> RemoteGatewayRuntimeInfo {
+        self.runtime_info.clone()
+    }
+
+    pub fn interactive(&self) -> &Arc<InteractiveSessionManager> {
+        &self.interactive
+    }
+
+    pub fn active_ws_registry(&self) -> Arc<ActiveWsRegistry> {
+        Arc::clone(&self.active_ws)
+    }
+
+    /// Immediately closes any open WebSocket connections belonging to a revoked device.
+    pub fn revoke_device_connections(&self, device_id: &str) -> usize {
+        self.active_ws.revoke_device(device_id)
+    }
+
+    /// Signals graceful gateway shutdown and closes all active interactive sessions & sockets.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        self.active_ws.shutdown_all();
+        self.interactive.shutdown_all().await;
+        self.evict_task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.server_task).await;
+    }
+}
+
+/// Builder / launcher for the `pi-daemon` Remote Gateway v1 HTTP+WSS server.
+pub struct RemoteGateway;
+
+impl RemoteGateway {
+    /// Binds the TCP (or TLS) listener and spawns the `axum` server and idle-eviction loop.
+    pub async fn spawn(
+        config: RemoteGatewayConfig,
+        auth: RemoteAuthService,
+        interactive: Arc<InteractiveSessionManager>,
+        daemon_live_events_tx: Option<broadcast::Sender<DaemonLiveEvent>>,
+    ) -> Result<RemoteGatewayHandle, DaemonError> {
+        fs::create_dir_all(&config.blobs_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&config.blobs_dir, fs::Permissions::from_mode(0o700));
+        }
+
+        let tls_bundle = match &config.tls {
+            Some(tls_cfg) => Some(load_tls_acceptor(tls_cfg)?),
+            None => None,
+        };
+
+        let tcp_listener = TcpListener::bind(config.bind_addr).await?;
+        let local_addr = tcp_listener.local_addr()?;
+        let scheme = if tls_bundle.is_some() { "https" } else { "http" };
+        let cert_spki_fingerprint = tls_bundle.as_ref().map(|(_, fp)| fp.clone());
+        let routes = if config.advertised_routes.is_empty() {
+            vec![format!("{scheme}://{local_addr}")]
+        } else {
+            config.advertised_routes.clone()
+        };
+
+        let runtime_info = RemoteGatewayRuntimeInfo {
+            listen_addr: local_addr,
+            scheme: scheme.to_owned(),
+            cert_spki_fingerprint,
+            routes,
+        };
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let active_ws = Arc::new(ActiveWsRegistry::default());
+        let state = Arc::new(RemoteGatewayState {
+            auth,
+            interactive: Arc::clone(&interactive),
+            active_ws: Arc::clone(&active_ws),
+            blobs_dir: config.blobs_dir,
+            allowed_roots: config.allowed_roots,
+            runtime_info: runtime_info.clone(),
+            daemon_live_events_tx,
+            shutdown_rx: shutdown_rx.clone(),
+        });
+
+        let router = build_router(state);
+
+        let mut serve_shutdown = shutdown_rx.clone();
+        let graceful = async move {
+            while !*serve_shutdown.borrow_and_update() {
+                if serve_shutdown.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+
+        let server_task = match tls_bundle {
+            Some((acceptor, _)) => {
+                let tls_listener = RustlsTcpListener {
+                    listener: tcp_listener,
+                    acceptor,
+                };
+                tokio::spawn(async move {
+                    let _ = axum::serve(tls_listener, router)
+                        .with_graceful_shutdown(graceful)
+                        .await;
+                })
+            }
+            None => tokio::spawn(async move {
+                let _ = axum::serve(tcp_listener, router)
+                    .with_graceful_shutdown(graceful)
+                    .await;
+            }),
+        };
+
+        let evict_interactive = Arc::clone(&interactive);
+        let mut evict_shutdown = shutdown_rx;
+        let evict_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = evict_shutdown.changed() => {
+                        if *evict_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let _ = evict_interactive.evict_idle_sessions().await;
+                    }
+                }
+            }
+        });
+
+        Ok(RemoteGatewayHandle {
+            runtime_info,
+            active_ws,
+            interactive,
+            shutdown_tx,
+            server_task,
+            evict_task,
+        })
+    }
+}
+
+/// Builds the full `axum::Router` for Remote Gateway v1 (exposed for in-process router tests too).
+pub fn build_router(state: Arc<RemoteGatewayState>) -> Router {
+    Router::new()
+        .route("/v1/health", get(health_handler))
+        .route("/v1/host/info", get(host_info_handler))
+        .route("/v1/auth/pair/redeem", post(pair_redeem_handler))
+        .route("/v1/auth/pair/issue", post(pair_issue_handler))
+        .route("/v1/auth/ws-ticket", post(ws_ticket_handler))
+        .route("/v1/auth/devices", get(devices_list_handler))
+        .route("/v1/auth/devices/{device_id}", delete(device_revoke_handler))
+        .route("/v1/projects", get(projects_list_handler))
+        .route("/v1/sessions", get(sessions_list_handler).post(sessions_create_handler))
+        .route("/v1/sessions/{session_id}", delete(session_delete_handler))
+        .route(
+            "/v1/sessions/{session_id}/takeover",
+            post(session_takeover_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/git/status",
+            get(git_status_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/git/diff",
+            get(git_diff_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/git/hunk",
+            post(git_hunk_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/git/commit",
+            post(git_commit_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/git/worktrees",
+            get(git_worktrees_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/files/tree",
+            get(files_tree_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/files/content",
+            get(files_content_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/files/search",
+            get(files_search_handler),
+        )
+        .route("/v1/blobs", post(blob_upload_handler))
+        .route("/v1/blobs/{blob_id}", get(blob_download_handler))
+        .route("/v1/approvals", get(approvals_list_handler))
+        .route("/v1/models", get(models_list_handler))
+        .route("/v1/ws", get(ws_handler))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Auth & Scope Helpers
+// ---------------------------------------------------------------------------
+
+type ApiResult<T> = Result<T, (StatusCode, Json<ApiErrorBody>)>;
+
+fn api_error(
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+) -> (StatusCode, Json<ApiErrorBody>) {
+    (status, Json(ApiErrorBody::new(code, message)))
+}
+
+fn daemon_err_to_api(err: DaemonError) -> (StatusCode, Json<ApiErrorBody>) {
+    match err {
+        DaemonError::InvalidInput(msg) => api_error(StatusCode::BAD_REQUEST, "invalid_input", msg),
+        DaemonError::InsecurePath(msg) => api_error(StatusCode::FORBIDDEN, "insecure_path", msg),
+        other => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            other.to_string(),
+        ),
+    }
+}
+
+fn require_bearer(
+    headers: &HeaderMap,
+    state: &RemoteGatewayState,
+    required_scope: Option<RemoteScope>,
+) -> ApiResult<AuthenticatedRemoteDevice> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing Bearer authorization header",
+            )
+        })?;
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let auth = state
+        .auth
+        .authenticate_bearer(raw, now_ms)
+        .map_err(daemon_err_to_api)?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "device token is invalid, expired, or revoked",
+            )
+        })?;
+    if let Some(scope) = required_scope
+        && !auth.has_scope(scope)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            format!("missing required scope `{scope:?}`"),
+        ));
+    }
+    Ok(auth)
+}
+
+fn build_host_info(state: &RemoteGatewayState) -> Result<HostInfoResponse, DaemonError> {
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let host_id = state.auth.ensure_host_id(now_ms)?;
+    let hostname = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "pi-host".to_owned());
+    let mut capabilities = vec![
+        "remote_transport".to_owned(),
+        "interactive_rpc".to_owned(),
+        "ws_multiplex".to_owned(),
+        "seq_replay".to_owned(),
+        "git_read".to_owned(),
+        "git_write".to_owned(),
+        "files_read".to_owned(),
+        "blobs".to_owned(),
+    ];
+    if state.interactive.daemon_runner().is_some() {
+        capabilities.push("daemon_background_sync".to_owned());
+    }
+    Ok(HostInfoResponse {
+        host_id,
+        hostname,
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: REMOTE_PROTOCOL_VERSION,
+        capabilities,
+        cert_spki_fingerprint: state.runtime_info.cert_spki_fingerprint.clone(),
+        routes: state.runtime_info.routes.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Route Handlers
+// ---------------------------------------------------------------------------
+
+async fn health_handler() -> Json<Value> {
+    Json(json!({ "ok": true, "protocolVersion": REMOTE_PROTOCOL_VERSION }))
+}
+
+async fn host_info_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<HostInfoResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead))?;
+    let info = build_host_info(&state).map_err(daemon_err_to_api)?;
+    Ok(Json(info))
+}
+
+async fn pair_redeem_handler(
+    State(state): State<Arc<RemoteGatewayState>>,
+    Json(req): Json<RedeemPairRequest>,
+) -> ApiResult<Json<RedeemPairResponse>> {
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let paired = state
+        .auth
+        .redeem_pairing_code(&req.code, &req.device_name, req.platform, now_ms)
+        .map_err(daemon_err_to_api)?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_pairing_code",
+                "pairing code is invalid, expired, or locked out",
+            )
+        })?;
+    let host_info = build_host_info(&state).map_err(daemon_err_to_api)?;
+    Ok(Json(RedeemPairResponse {
+        host_id: paired.host_id,
+        device: paired.device,
+        device_token: paired.device_token,
+        host_info,
+    }))
+}
+
+async fn pair_issue_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+    Json(req): Json<IssuePairRequest>,
+) -> ApiResult<Json<Value>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::AdminPair))?;
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let issued = state
+        .auth
+        .issue_pairing_code(req.role, now_ms)
+        .map_err(daemon_err_to_api)?;
+    let pairing_uri = build_remote_pairing_uri(
+        &issued.host_id,
+        &issued.code,
+        issued.expires_at_ms,
+        Some(&state.runtime_info),
+    );
+    Ok(Json(json!({
+        "hostId": issued.host_id,
+        "code": issued.code,
+        "role": issued.role,
+        "issuedAtMs": issued.issued_at_ms,
+        "expiresAtMs": issued.expires_at_ms,
+        "pairingUri": pairing_uri,
+    })))
+}
+
+async fn ws_ticket_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<WsTicketResponse>> {
+    let auth = require_bearer(&headers, &state, None)?;
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let grant = state.auth.mint_ws_ticket(&auth, now_ms);
+    Ok(Json(WsTicketResponse {
+        ticket: grant.ticket,
+        expires_at_ms: grant.expires_at_ms,
+        device_id: grant.device_id,
+        scopes: grant.scopes,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DevicesListQuery {
+    #[serde(default)]
+    include_revoked: bool,
+}
+
+async fn devices_list_handler(
+    headers: HeaderMap,
+    Query(query): Query<DevicesListQuery>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<DevicesListResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead))?;
+    let devices = state
+        .auth
+        .list_devices(query.include_revoked)
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(DevicesListResponse { devices }))
+}
+
+async fn device_revoke_handler(
+    headers: HeaderMap,
+    AxumPath(device_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<Value>> {
+    let auth = require_bearer(&headers, &state, None)?;
+    if auth.device_id != device_id && !auth.has_scope(RemoteScope::AdminPair) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "revoking another device requires `admin:pair` scope",
+        ));
+    }
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let revoked = state
+        .auth
+        .revoke_device(&device_id, now_ms)
+        .map_err(daemon_err_to_api)?;
+    let disconnected = if revoked {
+        state.active_ws.revoke_device(&device_id)
+    } else {
+        0
+    };
+    Ok(Json(json!({
+        "deviceId": device_id,
+        "revoked": revoked,
+        "disconnectedSockets": disconnected,
+    })))
+}
+
+async fn projects_list_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<ProjectsResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead))?;
+    let projects = discover_projects(&state.interactive, &state.allowed_roots).await;
+    Ok(Json(ProjectsResponse { projects }))
+}
+
+async fn sessions_list_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<SessionsResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let sessions = state
+        .interactive
+        .list_unified_sessions(now_ms)
+        .await
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(SessionsResponse { sessions }))
+}
+
+async fn sessions_create_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+    Json(req): Json<CreateInteractiveSessionRequest>,
+) -> ApiResult<Json<OpenSessionResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    if !state.allowed_roots.is_empty() {
+        let canonical = fs::canonicalize(&req.cwd).map_err(|err| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_cwd",
+                format!("project directory unavailable: {err}"),
+            )
+        })?;
+        let allowed = state.allowed_roots.iter().any(|root| {
+            fs::canonicalize(root)
+                .map(|r| canonical.starts_with(&r))
+                .unwrap_or(false)
+        });
+        if !allowed {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "root_not_allowed",
+                "requested cwd is outside the host's configured allowed_roots",
+            ));
+        }
+    }
+    let entry = state
+        .interactive
+        .create_session(req)
+        .await
+        .map_err(daemon_err_to_api)?;
+    let (epoch, seq, snapshot) = entry.snapshot().await.map_err(daemon_err_to_api)?;
+    Ok(Json(OpenSessionResponse {
+        session_id: entry.session_id().to_owned(),
+        epoch,
+        seq,
+        snapshot,
+    }))
+}
+
+async fn session_delete_handler(
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<DeleteSessionResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let deleted = state
+        .interactive
+        .delete_session(&session_id)
+        .await
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(DeleteSessionResponse {
+        session_id,
+        deleted,
+    }))
+}
+
+async fn session_takeover_handler(
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<OpenSessionResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let entry = state
+        .interactive
+        .takeover_background_session(&session_id)
+        .await
+        .map_err(daemon_err_to_api)?;
+    let (epoch, seq, snapshot) = entry.snapshot().await.map_err(daemon_err_to_api)?;
+    Ok(Json(OpenSessionResponse {
+        session_id: entry.session_id().to_owned(),
+        epoch,
+        seq,
+        snapshot,
+    }))
+}
+
+async fn git_status_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<crate::remote::protocol::GitStatusResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let status = git_status(&workspace_id, &root)
+        .await
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(status))
+}
+
+async fn git_diff_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<GitDiffQuery>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<crate::remote::protocol::GitDiffResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let scope = query.scope.as_deref().unwrap_or("uncommitted");
+    let diff = git_diff(
+        &workspace_id,
+        &root,
+        scope,
+        query.file.as_deref(),
+        query.base.as_deref(),
+        query.max_bytes,
+    )
+    .await
+    .map_err(daemon_err_to_api)?;
+    Ok(Json(diff))
+}
+
+async fn git_hunk_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+    Json(req): Json<GitHunkRequest>,
+) -> ApiResult<Json<Value>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitWrite))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    git_apply_hunk(&root, &req.action, &req.patch)
+        .await
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn git_commit_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+    Json(req): Json<GitCommitRequest>,
+) -> ApiResult<Json<crate::remote::protocol::GitCommitResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitWrite))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let res = git_commit(&root, &req.message, req.stage_all)
+        .await
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(res))
+}
+
+async fn git_worktrees_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<GitWorktreesResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let worktrees = git_worktrees(&root).await.map_err(daemon_err_to_api)?;
+    Ok(Json(GitWorktreesResponse { worktrees }))
+}
+
+async fn files_tree_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<FileTreeQuery>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<crate::remote::protocol::FileTreeResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let tree = list_file_tree(
+        &workspace_id,
+        &root,
+        query.path.as_deref(),
+        query.max_depth.unwrap_or(2),
+        query.max_entries.unwrap_or(500),
+    )
+    .map_err(daemon_err_to_api)?;
+    Ok(Json(tree))
+}
+
+async fn files_content_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<FileContentQuery>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<crate::remote::protocol::FileContentResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let content = read_file_content(
+        &workspace_id,
+        &root,
+        &query.path,
+        query.start_line,
+        query.end_line,
+        query.max_bytes,
+    )
+    .map_err(daemon_err_to_api)?;
+    Ok(Json(content))
+}
+
+async fn files_search_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<FileSearchQuery>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<FileSearchResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let matches = search_files(&root, &query.q, query.limit.unwrap_or(50))
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(FileSearchResponse {
+        workspace_id,
+        query: query.q,
+        matches,
+    }))
+}
+
+async fn blob_upload_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+    Json(req): Json<BlobUploadJsonRequest>,
+) -> ApiResult<Json<crate::remote::protocol::BlobUploadResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(req.data_base64.trim())
+        .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_base64", err.to_string()))?;
+    let uploaded = save_blob(&state.blobs_dir, &bytes, &req.mime_type).map_err(daemon_err_to_api)?;
+    Ok(Json(uploaded))
+}
+
+async fn blob_download_handler(
+    headers: HeaderMap,
+    AxumPath(blob_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Response> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
+    let (mime, bytes) = load_blob(&state.blobs_dir, &blob_id).map_err(daemon_err_to_api)?;
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .body(Body::from(bytes))
+        .map_err(|err| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "response_build_failed",
+                err.to_string(),
+            )
+        })?;
+    Ok(response)
+}
+
+async fn approvals_list_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<ApprovalsListResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let mut approvals = Vec::new();
+
+    // 1. Background Always-On daemon pending approvals.
+    if let Some(runner) = state.interactive.daemon_runner()
+        && let Ok(bg_list) = runner.approvals().list_pending_approvals(None, now_ms)
+    {
+        for item in bg_list {
+            approvals.push(UnifiedApprovalItem {
+                id: item.approval_id.clone(),
+                session_id: item.session_id.clone(),
+                profile: SessionProfile::Background,
+                kind: "daemon_approval".to_owned(),
+                payload: serde_json::to_value(item).unwrap_or(Value::Null),
+            });
+        }
+    }
+
+    // 2. Live interactive sessions' pending permission & extension UI prompts.
+    let sessions = state
+        .interactive
+        .list_unified_sessions(now_ms)
+        .await
+        .map_err(daemon_err_to_api)?;
+    for summary in sessions {
+        if summary.profile != SessionProfile::Interactive || !summary.in_memory {
+            continue;
+        }
+        if let Some(entry) = state.interactive.get_live_session(&summary.session_id).await {
+            let pending = entry.ui_bridge().pending_requests_snapshot();
+            for perm in pending.permissions {
+                let id = perm["id"].as_str().unwrap_or_default().to_owned();
+                approvals.push(UnifiedApprovalItem {
+                    id,
+                    session_id: summary.session_id.clone(),
+                    profile: SessionProfile::Interactive,
+                    kind: "permission_request".to_owned(),
+                    payload: perm,
+                });
+            }
+            for dialog in pending.extension_ui {
+                let id = dialog["id"].as_str().unwrap_or_default().to_owned();
+                approvals.push(UnifiedApprovalItem {
+                    id,
+                    session_id: summary.session_id.clone(),
+                    profile: SessionProfile::Interactive,
+                    kind: "extension_ui_request".to_owned(),
+                    payload: dialog,
+                });
+            }
+        }
+    }
+
+    Ok(Json(ApprovalsListResponse { approvals }))
+}
+
+async fn models_list_handler(
+    headers: HeaderMap,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<ModelsResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead))?;
+    let snapshot = load_offline_model_catalog(state.interactive.base_config());
+    let models = json!(
+        snapshot
+            .entries
+            .into_iter()
+            .map(|e| json!({
+                "provider": e.provider,
+                "id": e.id,
+                "name": e.name,
+                "reasoning": e.reasoning,
+            }))
+            .collect::<Vec<_>>()
+    );
+    Ok(Json(ModelsResponse { models }))
+}
+
+// ---------------------------------------------------------------------------
+// Optional Native Rustls Listener
+// ---------------------------------------------------------------------------
+
+struct RustlsTcpListener {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+}
+
+impl axum::serve::Listener for RustlsTcpListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (tcp_stream, addr) = match self.listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = tcp_stream.set_nodelay(true);
+            match tokio::time::timeout(Duration::from_secs(10), self.acceptor.accept(tcp_stream))
+                .await
+            {
+                Ok(Ok(tls_stream)) => return (tls_stream, addr),
+                Ok(Err(_)) | Err(_) => continue,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+fn load_tls_acceptor(cfg: &RemoteTlsConfig) -> Result<(TlsAcceptor, String), DaemonError> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cfg.cert_pem_path)
+        .map_err(|err| {
+            DaemonError::InvalidInput(format!(
+                "failed reading TLS cert {}: {err}",
+                cfg.cert_pem_path.display()
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| DaemonError::InvalidInput(format!("invalid TLS cert PEM: {err}")))?;
+    let leaf = certs.first().ok_or_else(|| {
+        DaemonError::InvalidInput("TLS certificate file contained no certificates".to_owned())
+    })?;
+    let digest = Sha256::digest(leaf.as_ref());
+    let mut fp = String::from("sha256:");
+    for byte in digest {
+        let _ = write!(fp, "{byte:02x}");
+    }
+
+    let key = PrivateKeyDer::from_pem_file(&cfg.key_pem_path).map_err(|err| {
+        DaemonError::InvalidInput(format!(
+            "failed reading TLS private key {}: {err}",
+            cfg.key_pem_path.display()
+        ))
+    })?;
+
+    #[allow(deprecated)]
+    let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(crypto_provider)
+    .with_safe_default_protocol_versions()
+    .map_err(|err| DaemonError::InvalidInput(format!("TLS protocol setup failed: {err}")))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|err| DaemonError::InvalidInput(format!("TLS cert/key mismatch: {err}")))?;
+
+    Ok((TlsAcceptor::from(Arc::new(server_config)), fp))
+}

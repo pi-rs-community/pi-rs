@@ -6,6 +6,8 @@
 //! lazy Git worktrees, and unattended tool confinement.
 
 pub mod host;
+pub mod interactive;
+pub mod remote;
 
 pub use host::{
     ActiveDaemonSessionInfo, CodingDaemonSessionRunner, CodingTimerSource,
@@ -14,5 +16,15 @@ pub use host::{
     WikiDreamStatusSnapshot, WorkspaceEnterMode, WorkspaceEnterTool, apply_staging_run_in_store,
     auto_classifier_config_from_settings, build_wiki_status_snapshot, discard_staging_run_in_store,
     permission_config_from_settings, rollback_wiki_in_store,
+};
+pub use interactive::{
+    CreateInteractiveSessionRequest, DEFAULT_INTERACTIVE_IDLE_TTL, InteractiveSessionEntry,
+    InteractiveSessionManager, InteractiveSessionSnapshot, MAX_RING_BYTES, MAX_RING_EVENTS,
+    SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent, SessionProfile, SubscribePlan,
+    SubscriberGuard, UnifiedSessionSummary,
+};
+pub use remote::{
+    REMOTE_PROTOCOL_VERSION, RemoteGateway, RemoteGatewayConfig, RemoteGatewayHandle,
+    RemoteGatewayState, RemoteTlsConfig,
 };
 pub use pi_daemon_kernel::*;

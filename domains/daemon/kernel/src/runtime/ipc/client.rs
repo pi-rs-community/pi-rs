@@ -524,4 +524,47 @@ impl DaemonIpcClient {
             ))),
         }
     }
+
+    pub async fn remote_pair(
+        &self,
+        role: crate::RemoteDeviceRole,
+    ) -> Result<crate::RemotePairReport, DaemonError> {
+        match self.request(&IpcRequest::RemotePair { role }).await? {
+            IpcResponse::RemotePaired { report } => Ok(*report),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for RemotePair: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn remote_devices_list(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<crate::RemoteDeviceRecord>, DaemonError> {
+        match self
+            .request(&IpcRequest::RemoteDevicesList { include_revoked })
+            .await?
+        {
+            IpcResponse::RemoteDevices { devices } => Ok(devices),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for RemoteDevicesList: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn remote_device_revoke(
+        &self,
+        device_id: impl Into<String>,
+    ) -> Result<bool, DaemonError> {
+        let device_id = device_id.into();
+        match self
+            .request(&IpcRequest::RemoteDeviceRevoke { device_id })
+            .await?
+        {
+            IpcResponse::RemoteDeviceRevoked { revoked, .. } => Ok(revoked),
+            other => Err(DaemonError::InvalidInput(format!(
+                "unexpected IPC response for RemoteDeviceRevoke: {other:?}"
+            ))),
+        }
+    }
 }

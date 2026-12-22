@@ -57,6 +57,8 @@ pub struct DaemonStatusReport {
     pub socket_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_listen_addr: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_gateway: Option<crate::RemoteGatewayRuntimeInfo>,
     pub channel_generation: u64,
     pub active_channels: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -577,6 +579,21 @@ pub enum IpcRequest {
         rule_id: String,
         paused: bool,
     },
+    RemotePair {
+        #[serde(default = "default_remote_owner_role")]
+        role: crate::RemoteDeviceRole,
+    },
+    RemoteDevicesList {
+        #[serde(default)]
+        include_revoked: bool,
+    },
+    RemoteDeviceRevoke {
+        device_id: String,
+    },
+}
+
+fn default_remote_owner_role() -> crate::RemoteDeviceRole {
+    crate::RemoteDeviceRole::Owner
 }
 
 /// NDJSON response or stream frame emitted over `<agent_dir>/daemon/daemon.sock`.
@@ -645,6 +662,16 @@ pub enum IpcResponse {
     },
     SignalUpdated {
         signal: crate::SignalRuleStatusSnapshot,
+    },
+    RemotePaired {
+        report: Box<crate::RemotePairReport>,
+    },
+    RemoteDevices {
+        devices: Vec<crate::RemoteDeviceRecord>,
+    },
+    RemoteDeviceRevoked {
+        device_id: String,
+        revoked: bool,
     },
 }
 
@@ -725,6 +752,16 @@ impl<'de> Deserialize<'de> for IpcResponse {
             SignalUpdated {
                 signal: crate::SignalRuleStatusSnapshot,
             },
+            RemotePaired {
+                report: Box<crate::RemotePairReport>,
+            },
+            RemoteDevices {
+                devices: Vec<crate::RemoteDeviceRecord>,
+            },
+            RemoteDeviceRevoked {
+                device_id: String,
+                revoked: bool,
+            },
         }
 
         let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
@@ -783,6 +820,11 @@ impl<'de> Deserialize<'de> for IpcResponse {
                     }
                     NonStreamResponse::Signals { signals } => Self::Signals { signals },
                     NonStreamResponse::SignalUpdated { signal } => Self::SignalUpdated { signal },
+                    NonStreamResponse::RemotePaired { report } => Self::RemotePaired { report },
+                    NonStreamResponse::RemoteDevices { devices } => Self::RemoteDevices { devices },
+                    NonStreamResponse::RemoteDeviceRevoked { device_id, revoked } => {
+                        Self::RemoteDeviceRevoked { device_id, revoked }
+                    }
                 })
             }
         }

@@ -69,6 +69,13 @@ pub type ReloadCommitFn = Arc<dyn Fn() + Send + Sync>;
 /// Dynamic query closure returning the bound `local-webhook` loopback address, when active.
 pub type WebhookAddrProbe = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
 
+/// Dynamic query closure returning live remote gateway listener info, when active.
+pub type RemoteGatewayInfoProbe =
+    Arc<dyn Fn() -> Option<crate::RemoteGatewayRuntimeInfo> + Send + Sync>;
+
+/// Callback invoked after a paired remote device is revoked so active sockets can be dropped.
+pub type RemoteDeviceRevokedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Dynamic query closure returning the currently active [`crate::OwnerPermissionMode`].
 pub type PermissionModeProbe = Arc<dyn Fn() -> crate::OwnerPermissionMode + Send + Sync>;
 
@@ -307,6 +314,9 @@ pub struct DaemonEngineOptions {
     pub signal_reload_fn: Option<SignalConfigReloadFn>,
     pub reload_commit_fn: Option<ReloadCommitFn>,
     pub webhook_addr_probe: Option<WebhookAddrProbe>,
+    pub remote_gateway_probe: Option<RemoteGatewayInfoProbe>,
+    pub remote_auth: Option<crate::RemoteAuthService>,
+    pub remote_device_revoked_hook: Option<RemoteDeviceRevokedHook>,
     pub permission_mode_probe: Option<PermissionModeProbe>,
     pub permission_rules_probe: Option<PermissionRulesProbe>,
     pub rule_persister: Option<crate::RulePersister>,
@@ -347,6 +357,9 @@ impl Default for DaemonEngineOptions {
             signal_reload_fn: None,
             reload_commit_fn: None,
             webhook_addr_probe: None,
+            remote_gateway_probe: None,
+            remote_auth: None,
+            remote_device_revoked_hook: None,
             permission_mode_probe: None,
             permission_rules_probe: None,
             rule_persister: None,
@@ -1188,6 +1201,7 @@ pub(super) struct EngineSharedState {
     pub(super) last_ordinary_activity_ms: AtomicI64,
     pub(super) socket_path: PathBuf,
     pub(super) pairing: PairingService,
+    pub(super) remote_auth: crate::RemoteAuthService,
     pub(super) inbox: DurableInbox,
     pub(super) outbox: DurableOutbox,
     pub(super) outbox_dispatcher: OutboxDispatcher,
@@ -1362,6 +1376,10 @@ impl BoundDaemonEngine {
 
     pub fn stop_handle(&self) -> AbortHandle {
         self.state.stop_handle.clone()
+    }
+
+    pub fn live_events_sender(&self) -> broadcast::Sender<DaemonLiveEvent> {
+        self.state.live_events_tx.clone()
     }
 
     pub fn spawn(self) -> SpawnedDaemonEngine {
@@ -1918,11 +1936,16 @@ impl DaemonEngine {
 
             let (stop_handle, stop_signal) = AbortHandle::new();
             let (live_events_tx, _) = broadcast::channel(512);
+            let remote_auth = options
+                .remote_auth
+                .clone()
+                .unwrap_or_else(|| crate::RemoteAuthService::new(inbox.store().clone()));
             let state = Arc::new(EngineSharedState {
                 started_at_ms: now_ms,
                 last_ordinary_activity_ms: AtomicI64::new(now_ms),
                 socket_path: sock_path,
                 pairing,
+                remote_auth,
                 inbox,
                 outbox,
                 outbox_dispatcher,

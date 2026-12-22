@@ -909,6 +909,30 @@ impl DaemonSessionRunner {
         &self.home_dir
     }
 
+    pub fn base_config(&self) -> &Config {
+        &self.base_config
+    }
+
+    pub fn project_trust(&self) -> &ProjectTrustService {
+        &self.project_trust
+    }
+
+    pub fn settings(&self) -> &SettingsManager {
+        &self.settings
+    }
+
+    pub fn budget_service(&self) -> &Arc<pi_plugin_budget::BudgetService> {
+        &self.budget_service
+    }
+
+    pub fn js_plugin_host(&self) -> Option<&Arc<dyn JsPluginHost>> {
+        self.js_plugin_host.as_ref()
+    }
+
+    pub fn mcp_oauth_host(&self) -> Option<&Arc<dyn pi_mcp::McpOAuthHost>> {
+        self.mcp_oauth_host.as_ref()
+    }
+
     pub fn home_memory(&self) -> &DaemonHomeMemory {
         &self.home_memory
     }

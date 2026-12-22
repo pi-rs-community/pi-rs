@@ -475,12 +475,12 @@ fn migrate_v4_to_v5_adds_signal_tables_and_columns_idempotently() {
     }
 
     let store = DaemonStore::open(&dir).expect("migrate v4 state.db to v5");
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
     assert_eq!(
         store
             .schema_version()
             .expect("read migrated schema version"),
-        5
+        SCHEMA_VERSION
     );
 
     let assert_table_and_cols = |conn: &mut Connection| -> Result<(), DaemonError> {
@@ -532,7 +532,10 @@ fn migrate_v4_to_v5_adds_signal_tables_and_columns_idempotently() {
     drop(store);
 
     let reopened = DaemonStore::open(&dir).expect("idempotent v4->v5 migration");
-    assert_eq!(reopened.schema_version().expect("schema version"), 5);
+    assert_eq!(
+        reopened.schema_version().expect("schema version"),
+        SCHEMA_VERSION
+    );
     reopened
         .with_conn(assert_table_and_cols)
         .expect("verify idempotent v5 tables and columns");
@@ -914,4 +917,40 @@ fn inspect_readonly_works_alongside_live_daemon_lock_and_rejects_corruption_or_s
             "expected InsecurePath, got {sym_err:?}"
         );
     }
+}
+
+#[test]
+fn migrates_v5_state_db_to_v6_adding_remote_devices_idempotently() {
+    let sandbox = tempfile::tempdir().expect("create tempdir");
+    let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
+    let store = DaemonStore::open(&dir).expect("open store");
+    // Simulate a v5 database without remote_devices.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TABLE remote_devices; PRAGMA user_version = 5;")
+                .map_err(classify_sqlite_error)
+        })
+        .expect("rewind to v5");
+    drop(store);
+
+    let migrated = DaemonStore::open(&dir).expect("migrate v5 -> v6");
+    let version: i32 = migrated
+        .with_conn(|conn| {
+            conn.query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .map_err(classify_sqlite_error)
+        })
+        .expect("read user_version");
+    assert_eq!(version, SCHEMA_VERSION);
+
+    let has_table: bool = migrated
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'remote_devices');",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(classify_sqlite_error)
+        })
+        .expect("check remote_devices table");
+    assert!(has_table);
 }

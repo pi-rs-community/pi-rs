@@ -43,6 +43,7 @@ docs/
 !/docs/mcp-post-auth-gap-matrix.md
 !/docs/legacy-pi-core-divergences.md
 !/docs/legacy-pi-core-conformance.md
+!/docs/remote-gateway-design.md
 !/docs/superpowers/
 /docs/superpowers/*
 !/docs/superpowers/specs/
