@@ -213,7 +213,6 @@ async fn hook_replacement_executes_without_second_validation_and_observers_keep_
             ToolExecutionMode::Sequential,
             signal,
             events.clone(),
-            1,
         )
         .await
         .unwrap();

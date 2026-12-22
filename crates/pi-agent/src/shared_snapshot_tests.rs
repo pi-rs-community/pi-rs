@@ -130,9 +130,16 @@ async fn hook_replacement_context_restore_and_reset_preserve_retained_history() 
     agent.prompt("new input").await.unwrap();
     let before = before_replacement.lock().unwrap().take().unwrap();
     let completed = agent.state();
-    assert!(
-        matches!(before.last(), Some(Message::Assistant(message)) if message.content == vec![ContentBlock::Text(TextContent::new("original response"))])
-    );
+    assert!(matches!(
+        before.last(),
+        Some(Message::Assistant(message))
+            if message.content
+                == vec![ContentBlock::Text(TextContent {
+                    text: "original response".to_string(),
+                    text_signature: None,
+                    phase: Some(pi_core::TextPhase::FinalAnswer),
+                })]
+    ));
     assert!(
         matches!(completed.messages.last(), Some(Message::Assistant(message)) if message.content == vec![ContentBlock::Text(TextContent::new("replacement"))])
     );

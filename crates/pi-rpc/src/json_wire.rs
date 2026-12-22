@@ -54,8 +54,17 @@ pub fn session_header_json(header: &SessionHeader) -> Result<Value, String> {
 pub fn session_event_json(
     event: AgentSessionEvent,
     generation: &GenerationHandle,
+    run_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
-    let value = match event {
+    let attach_run_id = match &event {
+        AgentSessionEvent::Agent(event) => !matches!(
+            event.as_ref(),
+            AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
+        ),
+        AgentSessionEvent::AgentEnd { .. } | AgentSessionEvent::AgentSettled { .. } => true,
+        _ => false,
+    };
+    let mut value = match event {
         AgentSessionEvent::Agent(event) => {
             let Some(value) = agent_event_json(*event)? else {
                 return Ok(None);
@@ -194,6 +203,12 @@ pub fn session_event_json(
         | AgentSessionEvent::BashExecutionEnd { .. } => return Ok(None),
         _ => return Ok(None),
     };
+    if attach_run_id
+        && let Some(run_id) = run_id
+        && let Value::Object(map) = &mut value
+    {
+        map.insert("runId".to_string(), json!(run_id));
+    }
     Ok(Some(value))
 }
 

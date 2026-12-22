@@ -1,8 +1,7 @@
 //! [`TidyTranscriptMiddleware`] block cache, error dedupe, and transcript layout orchestration.
-
-//! Whole-turn folding, `"pi-tidy:turn"` session persistence, LLM/tool timing & metrics,
-//! final reply framing, anchored sub-agent delegate notices, and [`TidyTranscriptMiddleware`]
-//! matching `Andy8647/pi-tidy` (`turns/turn-state.ts`, `turns/turn-view.ts`, `turns/delegate-notices.ts`).
+//!
+//! Whole-turn folding backed by durable session run projections, LLM/tool timing & metrics,
+//! final reply framing, and anchored sub-agent delegate notices.
 
 use std::any::Any;
 use std::collections::hash_map::DefaultHasher;
@@ -1315,14 +1314,18 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                             if fold_groups {
                                 let (group, next_global) = collect_tool_group(&cfg, entries, idx);
                                 if let Some(mut group) = group {
-                                    if let Some(fidx) = final_idx {
-                                        group.entries.retain(|e| match e {
-                                            GroupEntry::Carrier { index, .. }
-                                            | GroupEntry::Tool { index } => *index < fidx,
-                                        });
-                                        group.tool_indices.retain(|&ti| ti < fidx);
-                                        group.member_indices.retain(|&mi| mi < fidx);
-                                    }
+                                    let max_turn_idx =
+                                        process_indices.last().copied().unwrap_or(idx);
+                                    let limit_excl = final_idx.map_or(max_turn_idx + 1, |fidx| {
+                                        fidx.min(max_turn_idx + 1)
+                                    });
+                                    group.entries.retain(|e| match e {
+                                        GroupEntry::Carrier { index, .. }
+                                        | GroupEntry::Tool { index } => *index < limit_excl,
+                                    });
+                                    group.tool_indices.retain(|&ti| ti < limit_excl);
+                                    group.member_indices.retain(|&mi| mi < limit_excl);
+                                    let clamped_next = next_global.min(limit_excl);
                                     if !group.tool_indices.is_empty() {
                                         let is_open =
                                             self.ui_state.group_is_open(&group.key, cfg.group_open);
@@ -1349,7 +1352,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                                         step_emitted = true;
                                         turn_prev_open_group = is_open;
                                         while p < process_indices.len()
-                                            && process_indices[p] < next_global
+                                            && process_indices[p] < clamped_next
                                         {
                                             p += 1;
                                         }
@@ -1733,38 +1736,40 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
                         AgentEvent::ToolExecutionStart { tool_call_id, .. } => {
                             rt.turn_store.tool_start(tool_call_id.as_str(), now_ms);
                         }
-                        AgentEvent::ToolExecutionEnd { tool_call_id, .. } => {
-                            rt.turn_store.tool_end(tool_call_id.as_str(), now_ms);
+                        AgentEvent::ToolExecutionEnd {
+                            tool_call_id,
+                            duration_ms,
+                            ..
+                        } => {
+                            rt.turn_store
+                                .tool_end(tool_call_id.as_str(), now_ms, *duration_ms);
                         }
                         _ => {}
                     }
                 }
             }
-            TuiLifecycleEvent::AgentSettled { aborted, entries } => {
+            TuiLifecycleEvent::AgentSettled {
+                aborted,
+                run_id,
+                run,
+                entries,
+            } => {
                 if let Ok(mut rt) = self.ui_state.runtime.write() {
-                    rt.turn_store.settle(entries, aborted, now_ms);
+                    rt.turn_store.settle(aborted, run_id, run, entries, now_ms);
                 }
                 self.ui_state.bump_revision();
             }
-            TuiLifecycleEvent::EntryAppended { entry, .. } => {
-                let restored = self
-                    .ui_state
-                    .runtime
-                    .write()
-                    .ok()
-                    .is_some_and(|mut rt| rt.turn_store.restore_session_entry(entry));
-                if restored {
-                    self.ui_state.bump_revision();
-                }
-            }
-            TuiLifecycleEvent::SessionLoaded {
-                session_entries, ..
-            } => {
+            TuiLifecycleEvent::EntryAppended { .. } => {}
+            TuiLifecycleEvent::SessionLoaded { runs, .. } => {
                 if let Ok(mut rt) = self.ui_state.runtime.write() {
                     rt.turn_store.clear();
-                    for entry in session_entries {
-                        rt.turn_store.restore_session_entry(entry);
-                    }
+                    rt.turn_store.replace_runs(runs);
+                }
+                self.ui_state.bump_revision();
+            }
+            TuiLifecycleEvent::RunsSynced { runs } => {
+                if let Ok(mut rt) = self.ui_state.runtime.write() {
+                    rt.turn_store.replace_runs(runs);
                 }
                 self.ui_state.bump_revision();
             }
@@ -1788,8 +1793,7 @@ impl TranscriptMiddleware for TidyTranscriptMiddleware {
 #[cfg(test)]
 mod tests {
     use super::super::render::format_turn_metrics;
-    use super::super::state::{SavedTurn, TurnLlmMetrics, union_ms};
-    use super::*;
+    use super::super::state::{TurnLlmMetrics, union_ms};
 
     #[test]
     fn union_ms_merges_overlapping_intervals() {
@@ -1815,23 +1819,5 @@ mod tests {
             "TTFT 420ms · 125 tok/s"
         );
         assert_eq!(format_turn_metrics(TurnLlmMetrics::default()), "");
-    }
-
-    #[test]
-    fn saved_turn_roundtrips_camel_case_wire_format() {
-        let saved = SavedTurn {
-            keys: vec!["user:1::".into(), "assistant:2:openai:gpt-5".into()],
-            started_at: 1_000,
-            ended_at: 13_000,
-            outcome: TurnOutcome::Completed,
-            tool_ms: Some(4_500),
-        };
-        let json = serde_json::to_value(&saved).unwrap();
-        assert_eq!(json["startedAt"], 1_000);
-        assert_eq!(json["endedAt"], 13_000);
-        assert_eq!(json["outcome"], "completed");
-        assert_eq!(json["toolMs"], 4_500);
-        let parsed: SavedTurn = serde_json::from_value(json).unwrap();
-        assert_eq!(parsed, saved);
     }
 }

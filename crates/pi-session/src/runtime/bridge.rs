@@ -59,6 +59,13 @@ pub(super) fn attach(session: &Arc<Generation>) {
                     .as_ref()
                     .and_then(|committed| committed.configuration.as_ref())
                     .map(|_| state.clone());
+                // Snapshot the originating run before the event can be queued
+                // for consumers. Deltas are already correlated by stream/call.
+                let run_id = if matches!(event, AgentEvent::ToolExecutionUpdate { .. }) {
+                    None
+                } else {
+                    activity.run_id()
+                };
                 match project_product_user_event(event, display.as_deref()) {
                     AgentEvent::AgentEnd { messages } => {
                         let settings = *retry_settings
@@ -72,9 +79,9 @@ pub(super) fn attach(session: &Arc<Generation>) {
                                 |message| session.classify_assistant_error(message),
                             )
                         });
-                        events.publish_agent_end(messages, will_retry, state);
+                        events.publish_agent_end(messages, will_retry, state, run_id);
                     }
-                    event => events.publish_agent(event, state),
+                    event => events.publish_agent(event, state, run_id),
                 }
                 if let Some(committed) = committed {
                     if let Some(queue) = committed.queue {

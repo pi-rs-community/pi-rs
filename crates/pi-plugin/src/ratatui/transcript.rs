@@ -1,6 +1,7 @@
 //! Transcript layout middleware, widget renderers, lifecycle events, and reusable host services.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ratatui_core::style::Color;
@@ -102,7 +103,29 @@ pub enum TranscriptEntryKind {
     },
 }
 
-/// Auxiliary metadata tracked per transcript entry (timestamps, model, usage, error flags).
+/// Lifecycle status of a durable conversation run exposed to Ratatui plugins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TranscriptRunOutcome {
+    Running,
+    Completed,
+    Aborted,
+    Failed,
+    Declined,
+}
+
+/// Read-only projection of one durable conversation run reconstructed from the session journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptRunSummary {
+    pub run_id: String,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub outcome: TranscriptRunOutcome,
+    pub entry_ids: Vec<String>,
+    /// Durable tool execution start timestamps (ms since Unix epoch) keyed by `tool_call_id`.
+    pub tool_start_times: BTreeMap<String, i64>,
+}
+
+/// Auxiliary metadata tracked per transcript entry (timestamps, model, usage, run ownership, error flags).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TranscriptEntryMeta {
     pub timestamp_ms: Option<i64>,
@@ -116,6 +139,14 @@ pub struct TranscriptEntryMeta {
     pub expanded: bool,
     pub skill_has_trailing_user: bool,
     pub message_key: Option<String>,
+    /// Durable session entry ID when backed by a persisted session record.
+    pub entry_id: Option<String>,
+    /// Durable conversation run ID owning this entry, when known.
+    pub run_id: Option<String>,
+    /// Durable tool execution start timestamp (ms since Unix epoch) for `Tool` entries.
+    pub tool_started_at_ms: Option<i64>,
+    /// Normalized semantic phase of assistant text (`Commentary` vs `FinalAnswer`), when known.
+    pub text_phase: Option<pi_core::TextPhase>,
 }
 
 /// Read-only view of one transcript item handed to Ratatui plugins.
@@ -384,9 +415,12 @@ pub enum TuiResetReason {
 pub enum TuiLifecycleEvent<'a> {
     /// Live streaming agent event (`MessageStart`, `MessageUpdate`, `MessageEnd`, `ToolExecutionStart`, etc.).
     Agent(&'a AgentEvent),
-    /// Emitted when a session turn settles (including abort/error outcomes), paired with current entries.
+    /// Emitted when a session run settles (including abort/error outcomes), paired with current entries
+    /// and optional durable run metadata projected from the session journal.
     AgentSettled {
         aborted: bool,
+        run_id: Option<&'a str>,
+        run: Option<&'a TranscriptRunSummary>,
         entries: &'a [TranscriptEntry],
     },
     /// Emitted when a new session entry is appended (including delayed background custom entries).
@@ -397,8 +431,11 @@ pub enum TuiLifecycleEvent<'a> {
     /// Emitted when a session history is loaded or resumed.
     SessionLoaded {
         session_entries: &'a [SessionEntryView],
+        runs: &'a [TranscriptRunSummary],
         entries: &'a [TranscriptEntry],
     },
+    /// Emitted when durable conversation run projections are synchronized (for example after tree changes).
+    RunsSynced { runs: &'a [TranscriptRunSummary] },
     /// Emitted when out-of-band provider usage (for example from a subagent or
     /// background task) is committed to the session usage ledger.
     UsageRecorded(&'a crate::Usage),
@@ -454,8 +491,7 @@ pub trait TranscriptMiddleware: Send + Sync {
     /// Receives live agent, settled-turn, appended-entry, session-load, and reset lifecycle events.
     fn on_tui_event(&self, _event: TuiLifecycleEvent<'_>, _now_ms: i64) {}
 
-    /// Drains any queued host effects produced during [`Self::on_tui_event`] (e.g. persisting a
-    /// `"pi-tidy:turn"` custom session entry after `AgentSettled`).
+    /// Drains any queued host effects produced during [`Self::on_tui_event`].
     fn drain_effects(&self) -> Vec<TuiEffect> {
         Vec::new()
     }

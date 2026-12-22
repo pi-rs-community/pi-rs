@@ -763,6 +763,10 @@ pub(in crate::tui) fn build_single_transcript_entry(
             expanded,
             skill_has_trailing_user: m.skill_has_trailing_user,
             message_key: m.message_key.clone(),
+            entry_id: m.entry_id.clone(),
+            run_id: m.run_id.clone(),
+            tool_started_at_ms: m.tool_started_at_ms,
+            text_phase: m.text_phase,
         })
         .unwrap_or(TranscriptEntryMeta {
             expanded,
@@ -954,6 +958,42 @@ pub(in crate::tui) fn build_layout_env<'a>(
         expanded_tool_max_lines: app.effective_expanded_tool_max_lines(),
         env: &app.session.runtime_env,
     }
+}
+
+/// Summarizes durable conversation runs (`OperationKind::Run`) on the main lane
+/// into domain-neutral [`pi_plugin::ratatui::TranscriptRunSummary`] views.
+pub(in crate::tui) fn summarize_transcript_runs(
+    document: &pi_session::SessionDocument,
+) -> Vec<pi_plugin::ratatui::TranscriptRunSummary> {
+    pi_session::summarize_main_lane_runs(document)
+        .into_iter()
+        .filter(|run| run.kind == pi_session::OperationKind::Run)
+        .map(|run| {
+            let outcome = match run.outcome {
+                pi_session::RunOutcome::Running => {
+                    pi_plugin::ratatui::TranscriptRunOutcome::Running
+                }
+                pi_session::RunOutcome::Completed => {
+                    pi_plugin::ratatui::TranscriptRunOutcome::Completed
+                }
+                pi_session::RunOutcome::Aborted => {
+                    pi_plugin::ratatui::TranscriptRunOutcome::Aborted
+                }
+                pi_session::RunOutcome::Failed => pi_plugin::ratatui::TranscriptRunOutcome::Failed,
+                pi_session::RunOutcome::Declined => {
+                    pi_plugin::ratatui::TranscriptRunOutcome::Declined
+                }
+            };
+            pi_plugin::ratatui::TranscriptRunSummary {
+                run_id: run.run_id,
+                started_at_ms: run.started_at,
+                finished_at_ms: run.finished_at,
+                outcome,
+                entry_ids: run.entry_ids,
+                tool_start_times: run.tool_start_times,
+            }
+        })
+        .collect()
 }
 
 /// Converts a `SharedSessionRecord` into a [`SessionEntryView`] for [`pi_plugin::ratatui::TuiLifecycleEvent`].

@@ -1040,3 +1040,89 @@ async fn permission_commands_and_get_state_capabilities_work_over_rpc() {
         .unwrap();
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn get_state_projects_workspace_metadata_when_present() {
+    let (connection, mut input, mut output) = connection(8192);
+    let bridge = connection.ui_bridge();
+    let dir = tempfile::tempdir().unwrap();
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let bridge = bridge.clone();
+        async move {
+            let context = Arc::new(pi_session::PiPluginContext::new(
+                pi_plugin::PresentationMode::Rpc,
+                pi_session::PluginContextBinding::new(),
+            ));
+            let runtime = PiRuntime::builder()
+                .plugin_context(context.clone())
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            let mut options = SessionOptions::default();
+            options.retry.enabled = false;
+            Ok(PreparedSessionGeneration::new(runtime, options)
+                .bind_plugin_context(context)
+                .bind_generation(move |generation| {
+                    bridge.bind_generation(&generation);
+                }))
+        }
+    });
+
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        "pi-rs.workspace".to_owned(),
+        json!({
+            "schemaVersion": 1,
+            "primaryRoot": "primary",
+            "executionDir": dir.path(),
+            "roots": [
+                { "id": "primary", "name": "app", "path": dir.path() },
+                { "id": "shared", "name": "shared", "path": "/work/shared", "description": "Shared lib" }
+            ]
+        }),
+    );
+    metadata.insert("pi-rs.workspace-preset".to_owned(), json!("fullstack"));
+    metadata.insert("pi-rs.workspace-confine".to_owned(), json!(true));
+    let options = CreateSessionOptions::ephemeral().metadata(metadata);
+    let session = manager.create_session(options).await.unwrap();
+
+    let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
+    input
+        .write_all(b"{\"id\":\"ws1\",\"type\":\"get_state\"}\n")
+        .await
+        .unwrap();
+    let state_resp = record(&mut output).await;
+    assert_eq!(state_resp["id"], "ws1");
+    assert_eq!(state_resp["success"], true);
+    assert_eq!(state_resp["data"]["capabilities"]["workspace"], true);
+    assert_eq!(state_resp["data"]["workspace"]["presetName"], "fullstack");
+    assert_eq!(state_resp["data"]["workspace"]["confineToRoots"], true);
+    assert_eq!(state_resp["data"]["workspace"]["primaryRoot"], "primary");
+    assert_eq!(
+        state_resp["data"]["workspace"]["executionDir"],
+        json!(dir.path())
+    );
+    assert_eq!(
+        state_resp["data"]["workspace"]["roots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        state_resp["data"]["workspace"]["roots"][1]["description"],
+        "Shared lib"
+    );
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}

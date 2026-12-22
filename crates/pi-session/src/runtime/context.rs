@@ -642,10 +642,12 @@ impl Generation {
                 message: message.clone(),
             },
             self.runtime.agent().state(),
+            None,
         );
         self.events.publish_agent(
             pi_core::AgentEvent::MessageEnd { message },
             self.runtime.agent().state(),
+            None,
         );
         Ok(committed.record.id.clone())
     }

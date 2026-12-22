@@ -553,7 +553,6 @@ async fn run_loop(
                         config.tool_execution,
                         signal.clone(),
                         Arc::clone(&events),
-                        now_ms(),
                     )
                     .await
                     .map_err(|error| AgentLoopError::ToolScheduling(error.to_string()))?;
@@ -827,7 +826,6 @@ async fn run_loop(
                             config.tool_execution,
                             signal.clone(),
                             Arc::clone(&events),
-                            now_ms(),
                         )
                         .await
                         .map_err(|error| AgentLoopError::ToolScheduling(error.to_string()))?
@@ -941,6 +939,7 @@ impl AssistantResponseStamp {
                 Some((self.started.elapsed().as_secs_f64() * 1000.0).round() as u64);
         }
         message.thinking_level = Some(self.thinking_level);
+        message.normalize_text_phases();
         message
     }
 }

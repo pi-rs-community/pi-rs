@@ -4073,3 +4073,307 @@ fn tidy_plugin_end_to_end_wheel_scrolls_standalone_and_level3_tools_with_chainin
         "collapsing Level-3 tool must reset scroll offset via TuiEffect::ResetScroll"
     );
 }
+
+#[test]
+fn replay_projects_durable_runs_tool_starts_text_phase_and_forwards_agent_settled_aborted() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use pi_core::{
+        AssistantMessage, ContentBlock, Message, ModelId, PluginId, ProviderId, StopReason,
+        TextContent, TextPhase, ToolCall, ToolCallId, ToolReplay, ToolResultMessage, Usage,
+        UserMessage,
+        session::{AgentMessage, ProvisionedEntry, SessionEntry},
+    };
+    use pi_plugin::ratatui::{
+        NextTranscriptLayout, TranscriptEntry, TranscriptLayout, TranscriptMiddleware,
+        TranscriptRunOutcome, TranscriptRunSummary, TuiHost, TuiLayoutEnv, TuiLifecycleEvent,
+        TuiPlugin, TuiRegisterContext, TuiRegistryBuilder,
+    };
+    use pi_session::{
+        LaneRecord, LaneRecordEntry, MAIN_LANE, OperationIntent, OperationOutcome, SessionDocument,
+        SessionHeader, SessionRecord, SessionStats, StepKind,
+    };
+
+    use crate::tui::ratatui_host::summarize_transcript_runs;
+    use crate::tui::transcript::{RunReplayContext, push_history_record_with_meta_in_runs};
+
+    let user_msg = Message::User(Arc::new(UserMessage::text("inspect", 1_000)));
+    let asst_tool_msg = Message::Assistant(Arc::new(AssistantMessage {
+        duration_ms: Some(1_000),
+        thinking_level: None,
+        provider_thinking_level: None,
+        content: vec![
+            ContentBlock::Text(TextContent {
+                text: "Checking file...".into(),
+                text_signature: None,
+                phase: Some(TextPhase::Commentary),
+            }),
+            ContentBlock::tool_call(ToolCall {
+                id: ToolCallId::new("call-read-1"),
+                name: "read".into(),
+                namespace: None,
+                arguments: serde_json::value::RawValue::from_string(r#"{"path":"a.rs"}"#.into())
+                    .unwrap()
+                    .into(),
+                thought_signature: None,
+            }),
+        ],
+        api: "responses".into(),
+        provider: ProviderId::new("openai"),
+        model: ModelId::new("gpt-5"),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::ToolUse,
+        error_message: None,
+        deferred: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp_ms: 2_000,
+    }));
+    let tool_res_msg = Message::ToolResult(Arc::new(ToolResultMessage {
+        duration_ms: None,
+        tool_call_id: ToolCallId::new("call-read-1"),
+        tool_name: "read".into(),
+        content: vec![ContentBlock::Text(TextContent::new("fn main() {}"))],
+        details: None,
+        usage: None,
+        added_tool_names: None,
+        is_error: false,
+        timestamp_ms: 5_500,
+    }));
+    let asst_final_msg = Message::Assistant(Arc::new(AssistantMessage {
+        duration_ms: Some(1_500),
+        thinking_level: None,
+        provider_thinking_level: None,
+        content: vec![ContentBlock::Text(TextContent {
+            text: "Looks good.".into(),
+            text_signature: None,
+            phase: Some(TextPhase::FinalAnswer),
+        })],
+        api: "responses".into(),
+        provider: ProviderId::new("openai"),
+        model: ModelId::new("gpt-5"),
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: Usage::default(),
+        stop_reason: StopReason::Stop,
+        error_message: None,
+        deferred: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp_ms: 6_000,
+    }));
+
+    let make_session_record =
+        |id: &str, seq: u64, parent_id: Option<&str>, ts: i64, msg: Message| {
+            Arc::new(SessionRecord {
+                id: id.into(),
+                seq,
+                parent_id: parent_id.map(str::to_string),
+                timestamp_ms: ts,
+                entry: Arc::new(SessionEntry::message(
+                    AgentMessage::from_message(msg).unwrap(),
+                )),
+                raw: None,
+            })
+        };
+    let records = vec![
+        make_session_record("e-u1", 1, None, 1_000, user_msg.clone()),
+        make_session_record("e-a1", 2, Some("e-u1"), 2_000, asst_tool_msg),
+        make_session_record("e-t1", 3, Some("e-a1"), 5_500, tool_res_msg),
+        make_session_record("e-a2", 4, Some("e-t1"), 6_000, asst_final_msg),
+    ];
+    let lane_records = vec![
+        Arc::new(LaneRecord {
+            id: "run-1".into(),
+            seq: 1,
+            lane: MAIN_LANE.into(),
+            timestamp_ms: 1_000,
+            record: Arc::new(LaneRecordEntry::OperationStarted {
+                source_leaf_id: None,
+                intent: OperationIntent::Run {
+                    original_prompt: Vec::new(),
+                    initial_messages: vec![ProvisionedEntry {
+                        id: "e-u1".into(),
+                        entry: Arc::new(SessionEntry::message(
+                            AgentMessage::from_message(user_msg).unwrap(),
+                        )),
+                    }],
+                    system_prompt_override: None,
+                    resume_data: None,
+                },
+            }),
+        }),
+        Arc::new(LaneRecord {
+            id: "step-1".into(),
+            seq: 2,
+            lane: MAIN_LANE.into(),
+            timestamp_ms: 2_000,
+            record: Arc::new(LaneRecordEntry::StepAttempt {
+                run_id: "run-1".into(),
+                step: StepKind::Assistant,
+                attempt: 1,
+                result_entry_id: "e-a1".into(),
+                compaction_reason: None,
+            }),
+        }),
+        Arc::new(LaneRecord {
+            id: "tool-1".into(),
+            seq: 3,
+            lane: MAIN_LANE.into(),
+            timestamp_ms: 3_500,
+            record: Arc::new(LaneRecordEntry::ToolStarted {
+                run_id: "run-1".into(),
+                assistant_entry_id: "e-a1".into(),
+                tool_index: 0,
+                tool_call_id: "call-read-1".into(),
+                tool_name: "read".into(),
+                effective_args: serde_json::value::RawValue::from_string("{}".into())
+                    .unwrap()
+                    .into(),
+                result_entry_id: "e-t1".into(),
+                replay: ToolReplay::Safe,
+            }),
+        }),
+        Arc::new(LaneRecord {
+            id: "step-2".into(),
+            seq: 4,
+            lane: MAIN_LANE.into(),
+            timestamp_ms: 6_000,
+            record: Arc::new(LaneRecordEntry::StepAttempt {
+                run_id: "run-1".into(),
+                step: StepKind::Assistant,
+                attempt: 1,
+                result_entry_id: "e-a2".into(),
+                compaction_reason: None,
+            }),
+        }),
+        Arc::new(LaneRecord {
+            id: "fin-1".into(),
+            seq: 5,
+            lane: MAIN_LANE.into(),
+            timestamp_ms: 8_000,
+            record: Arc::new(LaneRecordEntry::OperationFinished {
+                run_id: "run-1".into(),
+                outcome: OperationOutcome::Completed,
+                error: None,
+            }),
+        }),
+    ];
+    let doc = SessionDocument {
+        header: SessionHeader::new("sess-runs"),
+        entries: records.clone(),
+        records: lane_records,
+        lanes: Vec::new(),
+        log: Vec::new(),
+        name: None,
+        labels: HashMap::new(),
+        stats: SessionStats::default(),
+    };
+
+    let summarized_runs = summarize_transcript_runs(&doc);
+    assert_eq!(summarized_runs.len(), 1);
+    assert_eq!(summarized_runs[0].run_id, "run-1");
+    assert_eq!(summarized_runs[0].started_at_ms, 1_000);
+    assert_eq!(summarized_runs[0].finished_at_ms, Some(8_000));
+    assert_eq!(summarized_runs[0].outcome, TranscriptRunOutcome::Completed);
+
+    let run_ctx = RunReplayContext::from_runs(&summarized_runs);
+    let mut items = Vec::new();
+    let mut meta = HashMap::new();
+    for record in &records {
+        push_history_record_with_meta_in_runs(&mut items, &mut meta, record, Some(&run_ctx), None);
+    }
+    // Expected items: [0: User, 1: Assistant(Commentary), 2: Tool(read), 3: Assistant(FinalAnswer)]
+    assert_eq!(items.len(), 4);
+    assert_eq!(meta[&0].entry_id.as_deref(), Some("e-u1"));
+    assert_eq!(meta[&0].run_id.as_deref(), Some("run-1"));
+    assert_eq!(meta[&1].text_phase, Some(TextPhase::Commentary));
+    assert_eq!(meta[&1].run_id.as_deref(), Some("run-1"));
+    assert_eq!(meta[&2].run_id.as_deref(), Some("run-1"));
+    assert_eq!(meta[&2].tool_started_at_ms, Some(3_500));
+    assert_eq!(meta[&2].timestamp_ms, Some(5_500));
+    assert_eq!(meta[&2].duration_ms, Some(2_000));
+    assert_eq!(meta[&3].text_phase, Some(TextPhase::FinalAnswer));
+    assert_eq!(meta[&3].run_id.as_deref(), Some("run-1"));
+
+    // Verify `AgentSettled` forwards real `aborted: true`, `run_id`, and durable `run` summary.
+    type SettledCapture = (bool, Option<String>, Option<TranscriptRunSummary>);
+    #[derive(Default)]
+    struct CaptureMiddleware {
+        settled: Mutex<Option<SettledCapture>>,
+    }
+    impl TranscriptMiddleware for CaptureMiddleware {
+        fn layout(
+            &self,
+            entries: &[TranscriptEntry],
+            env: &TuiLayoutEnv<'_>,
+            host: &dyn TuiHost,
+            next: NextTranscriptLayout<'_>,
+        ) -> TranscriptLayout {
+            next(entries, env, host)
+        }
+
+        fn on_tui_event(&self, event: TuiLifecycleEvent<'_>, _now_ms: i64) {
+            if let TuiLifecycleEvent::AgentSettled {
+                aborted,
+                run_id,
+                run,
+                ..
+            } = event
+            {
+                *self.settled.lock().unwrap() =
+                    Some((aborted, run_id.map(str::to_string), run.cloned()));
+            }
+        }
+    }
+
+    struct CapturePlugin(Arc<CaptureMiddleware>);
+    impl TuiPlugin for CapturePlugin {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_transcript_middleware(Arc::clone(&self.0) as Arc<dyn TranscriptMiddleware>);
+            Ok(())
+        }
+    }
+
+    let capture = Arc::new(CaptureMiddleware::default());
+    let mut reg_builder = TuiRegistryBuilder::new();
+    reg_builder
+        .register_plugin(
+            PluginId::new("capture"),
+            &CapturePlugin(Arc::clone(&capture)),
+            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        )
+        .expect("register capture plugin");
+
+    let mut app = App::for_test();
+    app.host.tui_registry = Arc::new(reg_builder.freeze());
+    app.session.active_run_id = Some("run-abort".into());
+    let aborted_run = TranscriptRunSummary {
+        run_id: "run-abort".into(),
+        started_at_ms: 10_000,
+        finished_at_ms: Some(12_000),
+        outcome: TranscriptRunOutcome::Aborted,
+        entry_ids: Vec::new(),
+        tool_start_times: std::collections::BTreeMap::new(),
+    };
+    app.apply_session_event_with_runs(
+        pi_session::AgentSessionEvent::AgentSettled { aborted: true },
+        Some("run-abort".into()),
+        Some(vec![aborted_run.clone()]),
+    );
+
+    let recorded = capture
+        .settled
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("AgentSettled must reach middleware");
+    assert!(recorded.0);
+    assert_eq!(recorded.1.as_deref(), Some("run-abort"));
+    assert_eq!(recorded.2, Some(aborted_run));
+}

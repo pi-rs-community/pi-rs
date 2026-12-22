@@ -175,7 +175,6 @@ async fn run(
             mode,
             signal,
             observed,
-            1,
         )
         .await
         .unwrap()
@@ -641,7 +640,6 @@ async fn external_parent_abort_finalizes_nested_hook_once_and_bounds_stalled_cle
             ToolExecutionMode::Parallel,
             signal,
             observed.clone(),
-            1,
         );
         let (batch, ()) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(execution, async {
@@ -877,7 +875,6 @@ async fn detached_nested_executor_rebinds_generation_drops_g1_and_pins_env_and_w
                 ToolExecutionMode::Parallel,
                 run_signal,
                 observed.clone(),
-                1,
             )
             .await
             .unwrap();
@@ -1061,7 +1058,6 @@ async fn detached_inflight_nested_call_survives_foreground_abort_and_cancels_on_
             ToolExecutionMode::Parallel,
             run_signal,
             observed,
-            1,
         )
         .await
         .unwrap();

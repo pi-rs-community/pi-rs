@@ -256,6 +256,10 @@ expand the public Rust Interface.
 snapshot and either `Replacement` or `Lagged`. A replacement increments the epoch even on reload
 of the same session ID. Revisions are monotonic within an epoch and can have gaps from direct
 snapshot refreshes. Event revision assignment and broadcast publication share one lock.
+Run-bearing events also carry the originating durable run ID in their envelope, set by the
+publisher rather than read from the current generation at delivery. Stream and tool deltas
+remain correlated by stream/call. RPC and NDJSON project the captured ID as `runId` on run
+events, and TUI settlement selects only the summary for that run.
 The observer prefers a published replacement over queued old-generation events and filters
 revisions already represented by its subscription/reset snapshot. It uses the existing watch
 channel without a forwarding task or another transcript reducer. Closing the managed handle wakes
@@ -5344,10 +5348,14 @@ from first-class Rust Ratatui TUI plugins:
   vertical rhythm, side-by-side split diffs, Markdown/LaTeX transforms, inline hex color swatches,
   ruled code blocks and blockquote copy chips, 3-level tool & carrier-thinking groups with pinned
   tools and background job status, whole-turn folding (`collapseTurns`) with continuous open-turn
-  rails and wire-compatible `"pi-tidy:turn"` `SessionEntry::Custom` persistence, mouse hover
+  rails derived from durable run summaries (Ratatui ABI 7), mouse hover
   `TuiSpot`s (OSC 22 pointer), full-buffer `TuiCopyFilter`, `/tidy turn [number|last]`, scoped
   `/tidy [global|project] ...` subcommands with smart project-override default resolution, and the
   live-preview 30-setting `/tidy` / `/tidy settings` `TuiOverlay` with inline `Tab` scope switching.
+  Tool-result timestamps capture each tool's execution completion, independently of the
+  source-ordered result-message delivery. Tidy anchors measured durations at completion and
+  unions overlapping intervals without counting time spent waiting after a tool intent.
+  Legacy results stamped at batch start fall back to intent start plus measured duration.
 - **Self-contained Starline plugin (`plugins/tui/pi-plugin-starline`):** First-party Ratatui
   plugin wired into `pi-coding` behind `features = ["ratatui"]` alongside `pi-plugin-tidy` (default
   `enabled: false` in `<agent_dir>/starline.json` + trusted `<cwd>/.pi/starline.json`; toggled via

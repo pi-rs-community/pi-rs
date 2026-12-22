@@ -228,7 +228,7 @@ fn serialize_system_content<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match content {
         [] => serializer.serialize_str(""),
-        [ContentBlock::Text(text)] if text.text_signature.is_none() => {
+        [ContentBlock::Text(text)] if text.text_signature.is_none() && text.phase.is_none() => {
             serializer.serialize_str(&text.text)
         }
         blocks => blocks.serialize(serializer),
@@ -440,6 +440,53 @@ impl AssistantMessage {
             })
             .collect()
     }
+
+    /// Populates normalized semantic [`TextPhase`] values on assistant text
+    /// blocks that do not already carry an explicit phase.
+    ///
+    /// - Explicit provider phase embedded in `text_signature` (e.g. OpenAI
+    ///   Responses API `{"v":1,"id":"...","phase":"commentary"|"final_answer"}`)
+    ///   takes precedence.
+    /// - Remaining text blocks in messages containing tool calls or ending with
+    ///   [`StopReason::ToolUse`] are marked [`TextPhase::Commentary`].
+    /// - Remaining text blocks in normally completed messages without tool
+    ///   calls ([`StopReason::Stop`] / [`StopReason::Length`]) are marked
+    ///   [`TextPhase::FinalAnswer`].
+    ///
+    /// Returns `true` if any text block's `phase` was updated.
+    pub fn normalize_text_phases(&mut self) -> bool {
+        let has_tool_call = self
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall(_)));
+        let fallback_phase = if has_tool_call || self.stop_reason == StopReason::ToolUse {
+            Some(TextPhase::Commentary)
+        } else if matches!(self.stop_reason, StopReason::Stop | StopReason::Length) {
+            Some(TextPhase::FinalAnswer)
+        } else {
+            None
+        };
+
+        let mut changed = false;
+        for block in &mut self.content {
+            let ContentBlock::Text(text) = block else {
+                continue;
+            };
+            if text.phase.is_some() {
+                continue;
+            }
+            let resolved = text
+                .text_signature
+                .as_deref()
+                .and_then(TextPhase::from_text_signature)
+                .or(fallback_phase);
+            if resolved.is_some() {
+                text.phase = resolved;
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -583,6 +630,7 @@ impl<'de> Deserialize<'de> for ContentBlock {
                 let mut kind: Option<BlockKind> = None;
                 let mut text: Option<String> = None;
                 let mut text_signature: Option<Option<String>> = None;
+                let mut phase: Option<Option<TextPhase>> = None;
                 let mut thinking: Option<String> = None;
                 let mut thinking_signature: Option<Option<String>> = None;
                 let mut redacted: Option<Option<bool>> = None;
@@ -624,6 +672,12 @@ impl<'de> Deserialize<'de> for ContentBlock {
                                 return Err(serde::de::Error::duplicate_field("textSignature"));
                             }
                             text_signature = Some(map.next_value()?);
+                        }
+                        "phase" if matches!(kind, None | Some(BlockKind::Text)) => {
+                            if phase.is_some() {
+                                return Err(serde::de::Error::duplicate_field("phase"));
+                            }
+                            phase = Some(map.next_value()?);
                         }
                         "thinking" if matches!(kind, None | Some(BlockKind::Thinking)) => {
                             if thinking.is_some() {
@@ -695,6 +749,7 @@ impl<'de> Deserialize<'de> for ContentBlock {
                     BlockKind::Text => Ok(ContentBlock::Text(TextContent {
                         text: text.ok_or_else(|| serde::de::Error::missing_field("text"))?,
                         text_signature: text_signature.flatten(),
+                        phase: phase.flatten(),
                     })),
                     BlockKind::Thinking => Ok(ContentBlock::Thinking(ThinkingContent {
                         thinking: thinking
@@ -723,12 +778,45 @@ impl<'de> Deserialize<'de> for ContentBlock {
     }
 }
 
+/// Semantic phase of an assistant text block: interim pre-tool commentary vs.
+/// a completed user-facing final answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextPhase {
+    Commentary,
+    FinalAnswer,
+}
+
+impl TextPhase {
+    /// Extracts a semantic phase embedded inside a Responses API JSON
+    /// `textSignature` (e.g. `{"v":1,"id":"msg_1","phase":"commentary"}`).
+    pub fn from_text_signature(signature: &str) -> Option<Self> {
+        let trimmed = signature.trim();
+        if !trimmed.starts_with('{') || !trimmed.contains("phase") {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct SignaturePhase<'a> {
+            #[serde(default)]
+            phase: Option<&'a str>,
+        }
+        let parsed: SignaturePhase<'_> = serde_json::from_str(trimmed).ok()?;
+        match parsed.phase? {
+            "commentary" => Some(Self::Commentary),
+            "final_answer" => Some(Self::FinalAnswer),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextContent {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TextPhase>,
 }
 
 impl TextContent {
@@ -736,6 +824,7 @@ impl TextContent {
         Self {
             text: text.into(),
             text_signature: None,
+            phase: None,
         }
     }
 }
@@ -886,5 +975,95 @@ mod tests {
                 "redacted":true
             })
         );
+    }
+
+    #[test]
+    fn text_phase_round_trips_and_normalizes_assistant_blocks() {
+        let plain = ContentBlock::Text(TextContent::new("plain"));
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({"type":"text","text":"plain"})
+        );
+        let decoded_plain: ContentBlock =
+            serde_json::from_value(serde_json::json!({"type":"text","text":"plain"})).unwrap();
+        assert_eq!(decoded_plain, plain);
+
+        let commentary = ContentBlock::Text(TextContent {
+            text: "Checking files".to_string(),
+            text_signature: Some(r#"{"v":1,"id":"msg_1","phase":"commentary"}"#.to_string()),
+            phase: Some(TextPhase::Commentary),
+        });
+        let wire = serde_json::to_value(&commentary).unwrap();
+        assert_eq!(wire["phase"], "commentary");
+        let round_trip: ContentBlock = serde_json::from_value(wire).unwrap();
+        assert_eq!(round_trip, commentary);
+
+        // Normalize mixed signature + stopReason blocks without clobbering explicit phases.
+        let mut assistant = AssistantMessage {
+            duration_ms: None,
+            thinking_level: None,
+            provider_thinking_level: None,
+            content: vec![
+                ContentBlock::Text(TextContent {
+                    text: "Step note".to_string(),
+                    text_signature: Some(
+                        r#"{"v":1,"id":"msg_1","phase":"commentary"}"#.to_string(),
+                    ),
+                    phase: None,
+                }),
+                ContentBlock::Text(TextContent::new("Done.")),
+            ],
+            api: "openai-responses".to_string(),
+            provider: ProviderId::new("openai"),
+            model: ModelId::new("gpt-5"),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp_ms: 1,
+        };
+        assert!(assistant.normalize_text_phases());
+        assert!(matches!(
+            &assistant.content[0],
+            ContentBlock::Text(TextContent {
+                phase: Some(TextPhase::Commentary),
+                ..
+            })
+        ));
+        assert!(matches!(
+            &assistant.content[1],
+            ContentBlock::Text(TextContent {
+                phase: Some(TextPhase::FinalAnswer),
+                ..
+            })
+        ));
+        // Idempotent second call
+        assert!(!assistant.normalize_text_phases());
+
+        // Assistant message with tool call + buggy StopReason::Stop still marks commentary.
+        let mut buggy_tool_msg = assistant.clone();
+        buggy_tool_msg.content = vec![
+            ContentBlock::Text(TextContent::new("Inspecting")),
+            ContentBlock::tool_call(ToolCall {
+                id: ToolCallId::new("call_1"),
+                name: "read".to_string(),
+                arguments: crate::json::parse_raw_value(b"{}").unwrap(),
+                thought_signature: None,
+                namespace: None,
+            }),
+        ];
+        assert!(buggy_tool_msg.normalize_text_phases());
+        assert!(matches!(
+            &buggy_tool_msg.content[0],
+            ContentBlock::Text(TextContent {
+                phase: Some(TextPhase::Commentary),
+                ..
+            })
+        ));
     }
 }

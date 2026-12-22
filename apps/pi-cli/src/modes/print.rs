@@ -202,10 +202,9 @@ mod tests {
         }))
         .unwrap();
         if !text.is_empty() {
-            message.content.push(ContentBlock::Text(TextContent {
-                text: text.to_string(),
-                text_signature: None,
-            }));
+            message
+                .content
+                .push(ContentBlock::Text(TextContent::new(text)));
         }
         message.stop_reason = stop_reason;
         message.error_message = error_message.map(str::to_string);

@@ -51,18 +51,16 @@ fn compute_group_align(entries: &[TranscriptEntry], group: &ToolGroup) -> GroupA
     let mut note = 0usize;
     let mut duration = 0usize;
     for &idx in &group.tool_indices {
-        let Some(TranscriptEntry {
-            kind:
-                TranscriptEntryKind::Tool {
-                    name: tool_name,
-                    output,
-                    render_result,
-                    state,
-                    started_elapsed_ms,
-                    ..
-                },
+        let Some(entry) = entries.get(idx) else {
+            continue;
+        };
+        let TranscriptEntryKind::Tool {
+            name: tool_name,
+            output,
+            render_result,
+            state,
             ..
-        }) = entries.get(idx)
+        } = &entry.kind
         else {
             continue;
         };
@@ -81,7 +79,7 @@ fn compute_group_align(entries: &[TranscriptEntry], group: &ToolGroup) -> GroupA
             }
         }
         note = note.max(UnicodeWidthStr::width(n.as_str()));
-        if let Some(ms) = tool_duration_ms(state, *started_elapsed_ms, render_result.as_ref())
+        if let Some(ms) = tool_duration_ms(entry)
             && ms > 0.0
         {
             duration = duration.max(UnicodeWidthStr::width(format_group_duration(ms).as_str()));
@@ -373,21 +371,19 @@ fn build_tool_row_lines(
     icons: bool,
     ascii: bool,
 ) -> Vec<Line<'static>> {
-    let Some(TranscriptEntry {
-        kind:
-            TranscriptEntryKind::Tool {
-                id,
-                name,
-                detail,
-                input,
-                output,
-                render_result,
-                state,
-                started_elapsed_ms,
-                ..
-            },
+    let Some(entry) = entries.get(index) else {
+        return Vec::new();
+    };
+    let TranscriptEntryKind::Tool {
+        id,
+        name,
+        detail,
+        input,
+        output,
+        render_result,
+        state,
         ..
-    }) = entries.get(index)
+    } = &entry.kind
     else {
         return Vec::new();
     };
@@ -559,7 +555,7 @@ fn build_tool_row_lines(
         .map(|ns| format!("{} failed", ns.failed))
         .unwrap_or_default();
     let duration = if cfg.show_duration
-        && let Some(ms) = tool_duration_ms(state, *started_elapsed_ms, render_result.as_ref())
+        && let Some(ms) = tool_duration_ms(entry)
         && ms > 0.0
     {
         format_group_duration(ms)
@@ -1013,22 +1009,14 @@ pub(crate) fn render_tool_group_block(
                 }
             }
             GroupEntry::Tool { index } => {
-                let Some(TranscriptEntry {
-                    kind:
-                        TranscriptEntryKind::Tool {
-                            id,
-                            name,
-                            state,
-                            started_elapsed_ms,
-                            ..
-                        },
-                    ..
-                }) = entries.get(*index)
-                else {
+                let Some(entry) = entries.get(*index) else {
+                    continue;
+                };
+                let TranscriptEntryKind::Tool { id, name, .. } = &entry.kind else {
                     continue;
                 };
                 if !open {
-                    let running_long_enough = tool_running_age_ms(state, *started_elapsed_ms)
+                    let running_long_enough = tool_running_age_ms(entry, env.now_ms)
                         .is_some_and(|age| age >= RUNNING_ROW_DELAY_MS);
                     let job_long_enough = activity_for_tool(cfg, env, id).is_some_and(|a| {
                         a.status.is_in_flight()

@@ -1,4 +1,4 @@
-//! Turn folding, turn metrics/persistence, delegate notices, and [`TidyTranscriptMiddleware`].
+//! Turn folding, durable run turn metrics, delegate notices, and [`TidyTranscriptMiddleware`].
 
 mod derive;
 mod middleware;

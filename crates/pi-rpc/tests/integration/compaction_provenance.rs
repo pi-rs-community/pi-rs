@@ -97,7 +97,8 @@ async fn current_oracle_invisible_cut_survives_live_persisted_rpc_replay_and_for
         let generation = session.current_generation();
         while let Ok(event) = events.events.try_recv() {
             if matches!(&event.event, AgentSessionEvent::CompactionEnd { .. }) {
-                end = session_event_json(event.event, &generation).unwrap();
+                end =
+                    session_event_json(event.event, &generation, event.run_id.as_deref()).unwrap();
             }
         }
         assert_eq!(end.unwrap()["result"]["firstKeptEntryId"], boundary);

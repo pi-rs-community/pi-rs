@@ -390,7 +390,7 @@ impl Generation {
             .activity
             .finish_run(self.runtime.agent(), &run_id, &result)
             .await;
-        self.emit_agent_settled().await;
+        self.emit_agent_settled(run_id).await;
         self.cache_warmer.on_agent_settled(self.log.leaf_id());
         let (telemetry_outcome, telemetry_error) = match (&result, &finish_result) {
             (Ok(outcome), Ok(())) if outcome.stop == AgentLoopStop::Aborted => {
@@ -739,11 +739,11 @@ impl Generation {
             .expect("structured input cannot be handled by text preprocessing"))
     }
 
-    pub(super) async fn emit_agent_settled(&self) {
+    pub(super) async fn emit_agent_settled(&self, run_id: String) {
         let aborted = self.activity.is_aborted();
         self.runtime.dispatch_agent_settled(aborted).await;
         self.events
-            .publish_agent_settled(self.runtime.agent().state(), aborted);
+            .publish_agent_settled(self.runtime.agent().state(), aborted, run_id);
     }
 
     pub(super) async fn finish_prompt_locked(

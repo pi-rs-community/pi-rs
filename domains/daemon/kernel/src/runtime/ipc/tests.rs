@@ -1852,10 +1852,7 @@ async fn recovered_assistant_error_and_abort_followed_by_clean_turn_complete_as_
             duration_ms: None,
             thinking_level: None,
             provider_thinking_level: None,
-            content: vec![ContentBlock::Text(TextContent {
-                text: text.to_owned(),
-                text_signature: None,
-            })],
+            content: vec![ContentBlock::Text(TextContent::new(text))],
             api: "openai-completions".to_owned(),
             provider: ProviderId::new("test"),
             model: ModelId::new("test-model"),

@@ -36,8 +36,9 @@ pub use transcript::{
     AttachmentTransform, MessageWidgetRenderer, NextMessageWidget, NextToolWidget,
     NextTranscriptLayout, RenderedBlock, RenderedView, ToolWidgetRenderer,
     TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta,
-    TranscriptLayout, TranscriptMiddleware, TranscriptShellState, TranscriptToolState, TuiHost,
-    TuiLayoutEnv, TuiLifecycleEvent, TuiResetReason,
+    TranscriptLayout, TranscriptMiddleware, TranscriptRunOutcome, TranscriptRunSummary,
+    TranscriptShellState, TranscriptToolState, TuiHost, TuiLayoutEnv, TuiLifecycleEvent,
+    TuiResetReason,
 };
 
 /// Ergonomic imports for Ratatui TUI plugin authors.
@@ -48,13 +49,13 @@ pub mod prelude {
         PopoverOutsideClick, RenderedBlock, RenderedView, ScrollClipMeta, ScrollClippedView,
         StatefulWidget, ThemeBgToken, ThemeToken, ToolWidgetRenderer, TranscriptAssistantSegment,
         TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta, TranscriptLayout,
-        TranscriptMiddleware, TranscriptShellState, TranscriptToolState, TuiAppearance,
-        TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEditorHint, TuiEffect, TuiHost, TuiHoverBand,
-        TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv, TuiLifecycleEvent, TuiMouseButton,
-        TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayLauncher, TuiOverlayPlacement,
-        TuiOverlayUpdate, TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext,
-        TuiRepaintHandle, TuiResetReason, TuiScrollRegion, TuiSpot, TuiSpotEvent, TuiSpotHover,
-        TuiSpotKey, TuiTheme, Widget,
+        TranscriptMiddleware, TranscriptRunOutcome, TranscriptRunSummary, TranscriptShellState,
+        TranscriptToolState, TuiAppearance, TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEditorHint,
+        TuiEffect, TuiHost, TuiHoverBand, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv,
+        TuiLifecycleEvent, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
+        TuiOverlayLauncher, TuiOverlayPlacement, TuiOverlayUpdate, TuiPlugin, TuiRegionPlacement,
+        TuiRegionWidget, TuiRegisterContext, TuiRepaintHandle, TuiResetReason, TuiScrollRegion,
+        TuiSpot, TuiSpotEvent, TuiSpotHover, TuiSpotKey, TuiTheme, Widget,
     };
     pub use ratatui_core::buffer::Buffer;
     pub use ratatui_core::layout::{Alignment, Constraint, Direction, Layout, Rect};

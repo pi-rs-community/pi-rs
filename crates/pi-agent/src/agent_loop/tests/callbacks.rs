@@ -527,6 +527,7 @@ async fn explicit_stream_wins_and_continue_uses_the_configured_default() {
     let outcome = harness.continue_run().await.unwrap();
     let mut expected = text_response("fallback");
     expected.thinking_level = Some(ThinkingLevel::Off);
+    expected.normalize_text_phases();
     assert_eq!(outcome.new_messages, [Message::assistant(expected)]);
     assert_eq!(harness.provider.requests().len(), 1);
     assert_eq!(fallback.requests()[0].messages, [user("Continue")]);

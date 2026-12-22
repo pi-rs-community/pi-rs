@@ -330,15 +330,6 @@ impl TidyUiState {
         let Ok(mut rt) = self.runtime.write() else {
             return Vec::new();
         };
-        let mut out = std::mem::take(&mut rt.pending_effects);
-        for saved in rt.turn_store.drain_pending_persist() {
-            if let Ok(data) = serde_json::to_value(&saved) {
-                out.push(TuiEffect::PersistCustomEntry {
-                    custom_type: super::turns::TURN_ENTRY_TYPE.to_string(),
-                    data,
-                });
-            }
-        }
-        out
+        std::mem::take(&mut rt.pending_effects)
     }
 }

@@ -16,6 +16,7 @@ mod provenance;
 mod raw_json;
 mod reducer;
 mod repository;
+mod runs;
 mod state;
 mod system_snapshot;
 mod transcript;
@@ -60,6 +61,7 @@ pub use reducer::{
     validate_record_log,
 };
 pub use repository::{InMemorySessionRepository, SessionRepository};
+pub use runs::{RunOutcome, RunSummary, summarize_main_lane_runs, summarize_runs};
 pub use state::{IntoJournalMessage, PreparedFork, SessionState, ValidatedBatch};
 pub use system_snapshot::current_system_snapshot;
 pub use types::*;

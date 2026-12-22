@@ -31,12 +31,12 @@ use crate::tui::session_catalog::{
 use crate::tui::terminal::{ScrollInputNormalizer, TerminalAppearance};
 use crate::tui::text_selection::ScreenSelection;
 use crate::tui::transcript::{
-    AssistantSegment, EditPreviewJob, ShellState, ToolEditPreviewEntry, ToolState, TranscriptItem,
-    TranscriptItemMeta, TranscriptMetaStore, TranscriptStore, assistant_context_usage,
-    assistant_error, assistant_meta, assistant_segments, compute_tool_edit_preview,
-    format_tool_input, format_tool_result, latest_context_usage, parse_skill_block,
-    push_history_record_with_meta, session_entry_token_usage, summarize_tool_args, thinking_text,
-    tool_result_text, user_text,
+    AssistantSegment, EditPreviewJob, RunReplayContext, ShellState, ToolEditPreviewEntry,
+    ToolState, TranscriptItem, TranscriptItemMeta, TranscriptMetaStore, TranscriptStore,
+    assistant_context_usage, assistant_error, assistant_meta, assistant_segments,
+    compute_tool_edit_preview, format_tool_input, format_tool_result, latest_context_usage,
+    parse_skill_block, push_history_record_with_meta_in_runs, session_entry_token_usage,
+    summarize_tool_args, thinking_text, tool_result_text, user_text,
 };
 use crate::tui::{extensions, footer, keybindings, settings_view, theme};
 
@@ -748,6 +748,7 @@ pub(in crate::tui) struct SessionMirror {
     pub(in crate::tui) context_tokens: Option<u64>,
     pub(in crate::tui) last_context_messages: Option<Arc<Vec<Message>>>,
     pub(in crate::tui) is_running: bool,
+    pub(in crate::tui) active_run_id: Option<String>,
     pub(in crate::tui) compacting: bool,
     pub(in crate::tui) activities: crate::tui::presentation::ActivityState,
     pub(in crate::tui) runtime_env: pi_core::Environment,
@@ -883,6 +884,8 @@ impl App {
         let activities =
             crate::tui::presentation::ActivityState::from_snapshots(&snapshot.activities);
         let mut loaded_session_views = Vec::new();
+        let mut loaded_runs = Vec::new();
+        let active_run_id = session.active_run_id();
         let mut session_tokens = 0;
         let mut session_usage = pi_core::Usage::default();
         let mut latest_cache_hit_rate = None;
@@ -891,8 +894,16 @@ impl App {
         if let Ok(document) = session.history().load()
             && let Ok(branch) = document.branch()
         {
+            loaded_runs = crate::tui::ratatui_host::summarize_transcript_runs(&document);
+            let run_ctx = RunReplayContext::from_runs(&loaded_runs);
             for record in &branch {
-                push_history_record_with_meta(&mut transcript, &mut transcript_meta, record);
+                push_history_record_with_meta_in_runs(
+                    &mut transcript,
+                    &mut transcript_meta,
+                    record,
+                    Some(&run_ctx),
+                    None,
+                );
                 if tui_registry.has_tui_event_listeners()
                     && let Some(view) =
                         crate::tui::ratatui_host::session_record_to_entry_view(record)
@@ -942,10 +953,13 @@ impl App {
             .and_then(|message| {
                 let thinking = thinking_text(&message.content);
                 let segments = assistant_segments(&message.content);
+                let mut item_meta = assistant_meta(&message);
                 let text = assistant_text(&Message::Assistant(Arc::new(message)))?;
                 if text.is_empty() && thinking.is_empty() {
                     return None;
                 }
+                let idx = transcript.len();
+                item_meta.run_id = active_run_id.clone();
                 transcript.push(TranscriptItem::Assistant {
                     thinking,
                     text,
@@ -953,7 +967,8 @@ impl App {
                     streaming: true,
                     error: None,
                 });
-                Some(transcript.len() - 1)
+                transcript_meta.insert(idx, item_meta);
+                Some(idx)
             });
         let bash_line = snapshot.bash.as_ref().map(|bash| {
             transcript.push(TranscriptItem::Shell {
@@ -1033,6 +1048,7 @@ impl App {
                 context_tokens,
                 last_context_messages: Some(Arc::clone(&snapshot.agent.messages)),
                 is_running: snapshot.agent.is_running,
+                active_run_id,
                 compacting,
                 activities,
                 runtime_env,
@@ -1124,6 +1140,7 @@ impl App {
             let effects = app.host.tui_registry.dispatch_tui_event(
                 pi_plugin::ratatui::TuiLifecycleEvent::SessionLoaded {
                     session_entries: &loaded_session_views,
+                    runs: &loaded_runs,
                     entries: &entries,
                 },
                 now_ms,
@@ -1168,6 +1185,7 @@ impl App {
                 context_tokens: None,
                 last_context_messages: None,
                 is_running: false,
+                active_run_id: None,
                 compacting: false,
                 activities: crate::tui::presentation::ActivityState::default(),
                 runtime_env: pi_core::Environment::empty(),
@@ -2254,9 +2272,24 @@ impl App {
             .map_or(0, |started_at| started_at.elapsed().as_secs())
     }
 
+    #[cfg(test)]
     pub(in crate::tui) fn apply_session_event(&mut self, event: AgentSessionEvent) {
+        self.apply_session_event_with_runs(event, None, None);
+    }
+
+    pub(in crate::tui) fn apply_session_event_with_runs(
+        &mut self,
+        event: AgentSessionEvent,
+        event_run_id: Option<String>,
+        synced_runs: Option<Vec<pi_plugin::ratatui::TranscriptRunSummary>>,
+    ) {
         match event {
             AgentSessionEvent::Agent(event) => {
+                if matches!(event.as_ref(), AgentEvent::AgentStart) {
+                    self.session.active_run_id = event_run_id;
+                } else if let Some(rid) = event_run_id {
+                    self.session.active_run_id = Some(rid);
+                }
                 if self.host.tui_registry.has_tui_event_listeners() {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let effects = self.host.tui_registry.dispatch_tui_event(
@@ -2268,6 +2301,11 @@ impl App {
                 self.apply_agent_event(*event);
             }
             AgentSessionEvent::AgentEnd { messages, .. } => {
+                if self.session.active_run_id.is_none()
+                    && let Some(rid) = event_run_id
+                {
+                    self.session.active_run_id = Some(rid);
+                }
                 let agent_event = AgentEvent::AgentEnd { messages };
                 if self.host.tui_registry.has_tui_event_listeners() {
                     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -2279,7 +2317,7 @@ impl App {
                 }
                 self.apply_agent_event(agent_event);
             }
-            AgentSessionEvent::AgentSettled { .. } => {
+            AgentSessionEvent::AgentSettled { aborted } => {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 self.transcript.awaiting_assistant = false;
                 self.transcript.working_started_at = None;
@@ -2290,12 +2328,54 @@ impl App {
                     *streaming = false;
                 }
                 self.session.is_running = false;
+                let settled_run_id = event_run_id.or(self.session.active_run_id.take());
+                let settled_run = settled_run_id.as_deref().and_then(|rid| {
+                    synced_runs
+                        .as_deref()?
+                        .iter()
+                        .rev()
+                        .find(|run| run.run_id == rid)
+                });
+                if let Some(run) = settled_run {
+                    let entry_set: std::collections::HashSet<&str> =
+                        run.entry_ids.iter().map(String::as_str).collect();
+                    for idx in (0..self.transcript.items.len()).rev() {
+                        let matches_entry = self
+                            .transcript
+                            .meta
+                            .get(&idx)
+                            .and_then(|m| m.entry_id.as_deref())
+                            .is_some_and(|eid| entry_set.contains(eid));
+                        let tool_start = match &self.transcript.items[idx] {
+                            TranscriptItem::Tool { id, .. } => {
+                                run.tool_start_times.get(id.as_str()).copied()
+                            }
+                            _ => None,
+                        };
+                        if matches_entry || tool_start.is_some() {
+                            self.transcript.meta.update_if_changed(idx, |m| {
+                                if matches_entry && m.run_id.as_deref() != Some(run.run_id.as_str())
+                                {
+                                    m.run_id = Some(run.run_id.clone());
+                                }
+                                if let Some(start_ms) = tool_start {
+                                    m.tool_started_at_ms = Some(start_ms);
+                                    if m.run_id.is_none() {
+                                        m.run_id = Some(run.run_id.clone());
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
                 if self.host.tui_registry.has_tui_event_listeners() {
                     let effects =
                         crate::tui::layout_cache::with_synced_mw_entries(self, |entries| {
                             self.host.tui_registry.dispatch_tui_event(
                                 pi_plugin::ratatui::TuiLifecycleEvent::AgentSettled {
-                                    aborted: false,
+                                    aborted,
+                                    run_id: settled_run_id.as_deref(),
+                                    run: settled_run,
                                     entries,
                                 },
                                 now_ms,
@@ -2335,6 +2415,10 @@ impl App {
                 self.status = error_message.unwrap_or_else(|| "Compaction complete".to_string());
             }
             AgentSessionEvent::EntryAppended { entry, .. } => {
+                let effective_run_id = event_run_id
+                    .as_deref()
+                    .or(self.session.active_run_id.as_deref());
+                let entry_id = (!entry.id.is_empty()).then(|| entry.id.clone());
                 let is_custom_role_message = matches!(
                     entry.entry.as_ref(),
                     SessionEntry::Message(msg) if msg.message.role() == "custom"
@@ -2348,11 +2432,14 @@ impl App {
                             | SessionEntry::BranchSummary(_)
                     )
                 {
-                    self.transcript
-                        .items
-                        .push_history_record_with_meta(&mut self.transcript.meta, &entry);
+                    self.transcript.items.push_history_record_with_run_meta(
+                        &mut self.transcript.meta,
+                        &entry,
+                        effective_run_id,
+                    );
                 }
                 if let SessionEntry::Message(msg_entry) = entry.entry.as_ref() {
+                    let mut spliced_skill_user = false;
                     if let Some(display) = msg_entry.message.display_text()
                         && let Some(Message::User(user)) = msg_entry.message.as_standard()
                         && let Some((name, content, user_message)) =
@@ -2361,6 +2448,7 @@ impl App {
                             |item| matches!(item, TranscriptItem::User(text) if text == display),
                         )
                     {
+                        spliced_skill_user = true;
                         let had_user = user_message.is_some();
                         let ts = (user.timestamp_ms > 0)
                             .then_some(user.timestamp_ms)
@@ -2378,19 +2466,133 @@ impl App {
                             TranscriptItemMeta {
                                 timestamp_ms: ts,
                                 skill_has_trailing_user: had_user,
+                                entry_id: entry_id.clone(),
+                                run_id: effective_run_id.map(str::to_string),
                                 ..Default::default()
                             },
                         );
+                        if had_user {
+                            self.transcript.meta.insert(
+                                pos + 1,
+                                TranscriptItemMeta {
+                                    timestamp_ms: ts,
+                                    entry_id: entry_id.clone(),
+                                    run_id: effective_run_id.map(str::to_string),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                         self.transcript.overrides_revision =
                             self.transcript.overrides_revision.wrapping_add(1);
                     }
-                    if let Some(Message::Assistant(assistant)) = msg_entry.message.as_standard() {
-                        let prompt_tokens = assistant.usage.input
-                            + assistant.usage.cache_read
-                            + assistant.usage.cache_write;
-                        self.session.latest_cache_hit_rate = (prompt_tokens > 0).then(|| {
-                            (assistant.usage.cache_read as f64 / prompt_tokens as f64) * 100.0
-                        });
+                    if let Some(standard) = msg_entry.message.as_standard() {
+                        match standard {
+                            Message::User(_) if !spliced_skill_user => {
+                                if let Some(pos) =
+                                    (0..self.transcript.items.len()).rev().find(|&idx| {
+                                        matches!(
+                                            self.transcript.items[idx],
+                                            TranscriptItem::User(_)
+                                        ) && self
+                                            .transcript
+                                            .meta
+                                            .get(&idx)
+                                            .is_none_or(|m| m.entry_id.is_none())
+                                    })
+                                {
+                                    self.transcript.meta.update_if_changed(pos, |m| {
+                                        m.entry_id = entry_id.clone();
+                                        if m.run_id.is_none() {
+                                            m.run_id = effective_run_id.map(str::to_string);
+                                        }
+                                    });
+                                }
+                            }
+                            Message::Assistant(assistant) => {
+                                let prompt_tokens = assistant.usage.input
+                                    + assistant.usage.cache_read
+                                    + assistant.usage.cache_write;
+                                self.session.latest_cache_hit_rate =
+                                    (prompt_tokens > 0).then(|| {
+                                        (assistant.usage.cache_read as f64 / prompt_tokens as f64)
+                                            * 100.0
+                                    });
+                                if let Some(pos) =
+                                    (0..self.transcript.items.len()).rev().find(|&idx| {
+                                        matches!(
+                                            self.transcript.items[idx],
+                                            TranscriptItem::Assistant { .. }
+                                        ) && self
+                                            .transcript
+                                            .meta
+                                            .get(&idx)
+                                            .is_none_or(|m| m.entry_id.is_none())
+                                    })
+                                {
+                                    self.transcript.meta.update_if_changed(pos, |m| {
+                                        m.entry_id = entry_id.clone();
+                                        if m.run_id.is_none() {
+                                            m.run_id = effective_run_id.map(str::to_string);
+                                        }
+                                    });
+                                }
+                                for call in assistant.tool_calls() {
+                                    if let Some(pos) =
+                                        (0..self.transcript.items.len()).rev().find(|&idx| {
+                                            matches!(
+                                                &self.transcript.items[idx],
+                                                TranscriptItem::Tool { id, .. } if id == &call.id
+                                            )
+                                        })
+                                    {
+                                        self.transcript.meta.update_if_changed(pos, |m| {
+                                            if m.entry_id.is_none() {
+                                                m.entry_id = entry_id.clone();
+                                            }
+                                            if m.run_id.is_none() {
+                                                m.run_id = effective_run_id.map(str::to_string);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                            Message::ToolResult(result) => {
+                                if let Some(pos) =
+                                    (0..self.transcript.items.len()).rev().find(|&idx| {
+                                        matches!(
+                                            &self.transcript.items[idx],
+                                            TranscriptItem::Tool { id, .. }
+                                                if id == &result.tool_call_id
+                                        )
+                                    })
+                                {
+                                    let finish_ts = (result.timestamp_ms > 0)
+                                        .then_some(result.timestamp_ms)
+                                        .or_else(|| {
+                                            (entry.timestamp_ms > 0).then_some(entry.timestamp_ms)
+                                        });
+                                    self.transcript.meta.update_if_changed(pos, |m| {
+                                        if m.entry_id.is_none() {
+                                            m.entry_id = entry_id.clone();
+                                        }
+                                        if m.run_id.is_none() {
+                                            m.run_id = effective_run_id.map(str::to_string);
+                                        }
+                                        if finish_ts.is_some() {
+                                            m.timestamp_ms = finish_ts;
+                                        }
+                                        m.is_error = result.is_error;
+                                        m.duration_ms =
+                                            result.duration_ms.or(m.duration_ms).or_else(|| {
+                                                m.tool_started_at_ms.zip(m.timestamp_ms).and_then(
+                                                    |(s, e)| (e >= s).then_some((e - s) as u64),
+                                                )
+                                            });
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 if let Some(usage) = pi_session::session_entry_usage(&entry.entry) {
@@ -2438,6 +2640,15 @@ impl App {
             AgentSessionEvent::TreeChanged { document } => {
                 self.session.cache_miss_tracker = CacheMissTracker::from_document(&document);
                 self.session.last_cache_warming_notice = None;
+                if self.host.tui_registry.has_tui_event_listeners() {
+                    let runs = crate::tui::ratatui_host::summarize_transcript_runs(&document);
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let effects = self.host.tui_registry.dispatch_tui_event(
+                        pi_plugin::ratatui::TuiLifecycleEvent::RunsSynced { runs: &runs },
+                        now_ms,
+                    );
+                    self.host.pending_tui_effects.extend(effects);
+                }
             }
             AgentSessionEvent::CacheWarmed { usage, note } => {
                 let now_ms = chrono::Utc::now().timestamp_millis();
@@ -2590,6 +2801,7 @@ impl App {
                         idx,
                         TranscriptItemMeta {
                             timestamp_ms: ts,
+                            run_id: self.session.active_run_id.clone(),
                             ..Default::default()
                         },
                     );
@@ -2615,6 +2827,7 @@ impl App {
                     if meta.model.is_none() && !self.session.model.is_empty() {
                         meta.model = Some(self.session.model.clone());
                     }
+                    meta.run_id = self.session.active_run_id.clone();
                     self.transcript.meta.insert(idx, meta);
                     self.transcript.streaming_assistant = Some(idx);
                 }
@@ -2687,7 +2900,8 @@ impl App {
                 let thinking = thinking_text(&message.content);
                 let segments = assistant_segments(&message.content);
                 let error = assistant_error(&message);
-                let final_meta = assistant_meta(&message);
+                let mut final_meta = assistant_meta(&message);
+                final_meta.run_id = self.session.active_run_id.clone();
                 if let Some(index) = self.transcript.streaming_assistant.take() {
                     if text.trim().is_empty()
                         && thinking.is_empty()
@@ -2709,6 +2923,14 @@ impl App {
                         *current_segments = segments;
                         *streaming = false;
                         *current_error = error;
+                        if let Some(prev) = self.transcript.meta.get(&index) {
+                            if final_meta.entry_id.is_none() {
+                                final_meta.entry_id = prev.entry_id.clone();
+                            }
+                            if final_meta.run_id.is_none() {
+                                final_meta.run_id = prev.run_id.clone();
+                            }
+                        }
                         self.transcript.meta.insert(index, final_meta);
                     }
                 } else if !text.trim().is_empty() || !thinking.is_empty() || error.is_some() {
@@ -2725,7 +2947,7 @@ impl App {
                 for call in message.tool_calls() {
                     let arguments = serde_json::from_str(call.arguments.get()).unwrap_or_default();
                     self.maybe_compute_edit_preview(&call.id, &call.name, &arguments);
-                    self.upsert_tool(
+                    let _ = self.upsert_tool(
                         call.id,
                         call.name,
                         summarize_tool_args(&arguments),
@@ -2740,13 +2962,14 @@ impl App {
                 tool_name,
                 args,
             } => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
                 self.transcript.awaiting_assistant = false;
                 self.transcript
                     .tool_started_at
                     .insert(tool_call_id.clone(), Instant::now());
                 let args = serde_json::from_str(args.get()).unwrap_or_default();
                 self.maybe_compute_edit_preview(&tool_call_id, &tool_name, &args);
-                self.upsert_tool(
+                let idx = self.upsert_tool(
                     tool_call_id,
                     tool_name.clone(),
                     summarize_tool_args(&args),
@@ -2754,6 +2977,13 @@ impl App {
                     None,
                     ToolState::Running,
                 );
+                let active_run_id = self.session.active_run_id.clone();
+                self.transcript.meta.update_if_changed(idx, |m| {
+                    m.tool_started_at_ms.get_or_insert(now_ms);
+                    if m.run_id.is_none() {
+                        m.run_id = active_run_id;
+                    }
+                });
                 self.status = format!("Running {tool_name}…");
             }
             AgentEvent::ToolExecutionEnd {
@@ -2761,19 +2991,22 @@ impl App {
                 tool_name,
                 result,
                 is_error,
+                duration_ms,
                 ..
             } => {
-                let duration_ms = self
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let observed_duration_ms = self
                     .transcript
                     .tool_started_at
                     .remove(&tool_call_id)
                     .map(|started| started.elapsed().as_secs_f64() * 1_000.0);
+                let duration_ms = duration_ms.map(|ms| ms as f64).or(observed_duration_ms);
                 let state = if is_error {
                     ToolState::Failed(tool_result_text(&result))
                 } else {
                     ToolState::Succeeded
                 };
-                self.upsert_tool(
+                let idx = self.upsert_tool(
                     tool_call_id.clone(),
                     tool_name.clone(),
                     None,
@@ -2781,6 +3014,17 @@ impl App {
                     Some(format_tool_result(&result)),
                     state,
                 );
+                let active_run_id = self.session.active_run_id.clone();
+                self.transcript.meta.update_if_changed(idx, |m| {
+                    m.timestamp_ms = Some(now_ms);
+                    m.is_error = is_error;
+                    if let Some(ms) = duration_ms.filter(|v| v.is_finite() && *v >= 0.0) {
+                        m.duration_ms = Some(ms.round() as u64);
+                    }
+                    if m.run_id.is_none() {
+                        m.run_id = active_run_id;
+                    }
+                });
                 self.set_tool_render_result(
                     &tool_call_id,
                     serde_json::json!({
@@ -2851,17 +3095,18 @@ impl App {
         input: Option<String>,
         output: Option<String>,
         state: ToolState,
-    ) {
-        if let Some(TranscriptItem::Tool {
+    ) -> usize {
+        if let Some(idx) = self.transcript.items.iter().rposition(
+            |item| matches!(item, TranscriptItem::Tool { id: current_id, .. } if current_id == &id),
+        ) && let Some(TranscriptItem::Tool {
             name: current_name,
             detail: current_detail,
             input: current_input,
             output: current_output,
             state: current_state,
             ..
-        }) = self.transcript.items.find_last_mut(
-            |item| matches!(item, TranscriptItem::Tool { id: current_id, .. } if current_id == &id),
-        ) {
+        }) = self.transcript.items.get_mut(idx)
+        {
             *current_name = name;
             if detail.is_some() {
                 *current_detail = detail;
@@ -2873,8 +3118,17 @@ impl App {
                 *current_output = output;
             }
             *current_state = state;
-            return;
+            let active_run_id = self.session.active_run_id.clone();
+            if active_run_id.is_some() {
+                self.transcript.meta.update_if_changed(idx, |m| {
+                    if m.run_id.is_none() {
+                        m.run_id = active_run_id;
+                    }
+                });
+            }
+            return idx;
         }
+        let idx = self.transcript.items.len();
         self.transcript.items.push(TranscriptItem::Tool {
             render_result: None,
             id,
@@ -2884,6 +3138,16 @@ impl App {
             output,
             state,
         });
+        if let Some(run_id) = self.session.active_run_id.clone() {
+            self.transcript.meta.insert(
+                idx,
+                TranscriptItemMeta {
+                    run_id: Some(run_id),
+                    ..Default::default()
+                },
+            );
+        }
+        idx
     }
 
     fn set_tool_render_result(&mut self, id: &ToolCallId, result: serde_json::Value) {

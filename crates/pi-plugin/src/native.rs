@@ -101,6 +101,9 @@ pub use serde_json::Value as PluginOptionsValue;
 pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 52;
 /// Ratatui companion plugin ABI version.
 ///
+/// ABI 7 adds durable run projections (`TranscriptRunSummary`, `TranscriptRunOutcome`),
+/// `TranscriptEntryMeta::{entry_id, run_id, tool_started_at_ms, text_phase}`,
+/// `TuiLifecycleEvent::RunsSynced`, and durable run context on `SessionLoaded` / `AgentSettled`.
 /// ABI 6 adds `TuiLifecycleEvent::UsageRecorded` so TUI plugins (such as statuslines)
 /// observe live out-of-band usage adjustments without waiting for the next assistant turn.
 /// ABI 5 adds `ActivityStatus::{Suspending, Suspended}` to `TuiLayoutEnv::activities`.
@@ -117,7 +120,7 @@ pub const NATIVE_PLUGIN_ABI_VERSION: u32 = 52;
 /// handle_mouse, on_tui_event}`), anchored popover overlays (`TuiOverlayPlacement`),
 /// `TuiEditorHint`, `TuiHost::extension_statuses`, and additional `TuiEffect` host actions
 /// (`OpenUrl`, `RunCommand`, `RequestRepaintAfterMs`).
-pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 6;
+pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 7;
 /// Daemon touchpoint channel plugin ABI version.
 ///
 /// ABI 5 adds [`crate::channel::InboundKind::ObservedSignal`] for passive channel-observed signals.

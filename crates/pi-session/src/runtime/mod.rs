@@ -260,6 +260,10 @@ impl Generation {
         }
     }
 
+    pub(crate) fn active_run_id(&self) -> Option<String> {
+        self.activity.run_id()
+    }
+
     /// Generation-bound capabilities for host and plugin adapters.
     pub(crate) fn plugin_context(
         &self,

@@ -551,9 +551,13 @@ impl StreamAssemblerState {
                 if require_finished && !ended {
                     return Err(AssemblerError::OpenBlock(index));
                 }
+                let phase = signature
+                    .as_deref()
+                    .and_then(pi_core::TextPhase::from_text_signature);
                 Ok(ContentBlock::Text(TextContent {
                     text: text.clone(),
                     text_signature: signature.clone(),
+                    phase,
                 }))
             }
             PartialBlock::Thinking {

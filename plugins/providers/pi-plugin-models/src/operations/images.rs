@@ -135,10 +135,7 @@ pub(super) fn parse_chat_response(response: &Value, cost: &ModelCost) -> ParsedI
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
         {
-            output.push(ContentBlock::Text(TextContent {
-                text: text.into(),
-                text_signature: None,
-            }));
+            output.push(ContentBlock::Text(TextContent::new(text)));
         }
         for image in message
             .get("images")

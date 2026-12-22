@@ -93,6 +93,10 @@ pub(in crate::tui) struct TranscriptItemMeta {
     pub(in crate::tui) is_error: bool,
     pub(in crate::tui) skill_has_trailing_user: bool,
     pub(in crate::tui) message_key: Option<String>,
+    pub(in crate::tui) entry_id: Option<String>,
+    pub(in crate::tui) run_id: Option<String>,
+    pub(in crate::tui) tool_started_at_ms: Option<i64>,
+    pub(in crate::tui) text_phase: Option<pi_core::TextPhase>,
 }
 
 /// Monotonically versioned transcript item store enabling O(1) cache validation and O(1) per-item
@@ -236,14 +240,21 @@ impl TranscriptStore {
         self.bump_generation();
     }
 
-    pub(in crate::tui) fn push_history_record_with_meta(
+    pub(in crate::tui) fn push_history_record_with_run_meta(
         &mut self,
         meta: &mut TranscriptMetaStore,
         record: &pi_session::SessionRecord,
+        fallback_run_id: Option<&str>,
     ) {
         let start_len = self.items.len();
         let mut temp_meta = HashMap::new();
-        push_history_record_with_meta(&mut self.items, &mut temp_meta, record);
+        push_history_record_with_meta_in_runs(
+            &mut self.items,
+            &mut temp_meta,
+            record,
+            None,
+            fallback_run_id,
+        );
         let new_len = self.items.len();
         for _ in start_len..new_len {
             let v = self.alloc_version();
@@ -360,6 +371,30 @@ impl TranscriptMetaStore {
         self.bump_generation();
     }
 
+    /// Updates metadata at `index`, bumping version/generation only when a field changes.
+    pub(in crate::tui) fn update_if_changed(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut TranscriptItemMeta),
+    ) -> bool {
+        let existed = self.entries.contains_key(&index);
+        let current = self
+            .entries
+            .get(&index)
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default();
+        let mut updated = current.clone();
+        f(&mut updated);
+        if existed && updated == current {
+            return false;
+        }
+        if !existed && updated == TranscriptItemMeta::default() {
+            return false;
+        }
+        self.insert(index, updated);
+        true
+    }
+
     /// Bumps the per-item metadata version (and store generation) without altering
     /// unrelated entries, used for single-item fold/preview updates.
     pub(in crate::tui) fn bump_version_at(&mut self, index: usize) {
@@ -433,6 +468,53 @@ pub(in crate::tui) fn stop_reason_key(reason: StopReason) -> &'static str {
     }
 }
 
+/// Pre-indexed run lookup built from durable `summarize_main_lane_runs` summaries for history replay.
+#[derive(Debug, Default)]
+pub(in crate::tui) struct RunReplayContext<'a> {
+    pub(in crate::tui) entry_to_run: HashMap<&'a str, &'a str>,
+    pub(in crate::tui) tool_start_times: HashMap<&'a str, i64>,
+}
+
+impl<'a> RunReplayContext<'a> {
+    pub(in crate::tui) fn from_runs(runs: &'a [pi_plugin::ratatui::TranscriptRunSummary]) -> Self {
+        let mut entry_to_run = HashMap::new();
+        let mut tool_start_times = HashMap::new();
+        for run in runs {
+            for entry_id in &run.entry_ids {
+                entry_to_run.insert(entry_id.as_str(), run.run_id.as_str());
+            }
+            for (call_id, &started_at) in &run.tool_start_times {
+                tool_start_times.insert(call_id.as_str(), started_at);
+            }
+        }
+        Self {
+            entry_to_run,
+            tool_start_times,
+        }
+    }
+}
+
+pub(in crate::tui) fn assistant_text_phase(
+    assistant: &pi_core::AssistantMessage,
+) -> Option<pi_core::TextPhase> {
+    let mut last_phase = None;
+    for block in &assistant.content {
+        if let ContentBlock::Text(text) = block
+            && !text.text.trim().is_empty()
+        {
+            let resolved = text.phase.or_else(|| {
+                text.text_signature
+                    .as_deref()
+                    .and_then(pi_core::TextPhase::from_text_signature)
+            });
+            if resolved.is_some() {
+                last_phase = resolved;
+            }
+        }
+    }
+    last_phase
+}
+
 pub(in crate::tui) fn assistant_meta(assistant: &pi_core::AssistantMessage) -> TranscriptItemMeta {
     let ts = (assistant.timestamp_ms > 0).then_some(assistant.timestamp_ms);
     let provider =
@@ -453,6 +535,7 @@ pub(in crate::tui) fn assistant_meta(assistant: &pi_core::AssistantMessage) -> T
             model.as_deref().unwrap_or("")
         )
     });
+    let text_phase = assistant_text_phase(assistant);
     TranscriptItemMeta {
         timestamp_ms: ts,
         provider,
@@ -464,14 +547,25 @@ pub(in crate::tui) fn assistant_meta(assistant: &pi_core::AssistantMessage) -> T
         is_error,
         skill_has_trailing_user: false,
         message_key,
+        entry_id: None,
+        run_id: None,
+        tool_started_at_ms: None,
+        text_phase,
     }
 }
 
-pub(in crate::tui) fn push_history_record_with_meta(
+pub(in crate::tui) fn push_history_record_with_meta_in_runs(
     transcript: &mut Vec<TranscriptItem>,
     meta: &mut HashMap<usize, TranscriptItemMeta>,
     record: &pi_session::SessionRecord,
+    run_ctx: Option<&RunReplayContext<'_>>,
+    fallback_run_id: Option<&str>,
 ) {
+    let entry_id = (!record.id.is_empty()).then(|| record.id.clone());
+    let run_id = run_ctx
+        .and_then(|ctx| ctx.entry_to_run.get(record.id.as_str()).copied())
+        .or(fallback_run_id)
+        .map(str::to_string);
     let start_len = transcript.len();
     push_history_record(transcript, record);
     let record_ts = (record.timestamp_ms > 0).then_some(record.timestamp_ms);
@@ -490,54 +584,142 @@ pub(in crate::tui) fn push_history_record_with_meta(
                                 TranscriptItem::SkillInvocation { .. }
                             )
                         {
+                            let has_trailing_user = pushed >= 2
+                                && matches!(
+                                    transcript.get(start_len + 1),
+                                    Some(TranscriptItem::User(_))
+                                );
                             meta.insert(
                                 start_len,
                                 TranscriptItemMeta {
                                     timestamp_ms: ts,
-                                    skill_has_trailing_user: pushed >= 2
-                                        && matches!(
-                                            transcript.get(start_len + 1),
-                                            Some(TranscriptItem::User(_))
-                                        ),
+                                    skill_has_trailing_user: has_trailing_user,
+                                    entry_id: entry_id.clone(),
+                                    run_id: run_id.clone(),
                                     ..Default::default()
                                 },
                             );
+                            if has_trailing_user {
+                                meta.insert(
+                                    start_len + 1,
+                                    TranscriptItemMeta {
+                                        timestamp_ms: ts,
+                                        entry_id,
+                                        run_id,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
                         } else if pushed >= 1 {
                             meta.insert(
                                 start_len,
                                 TranscriptItemMeta {
                                     timestamp_ms: ts,
+                                    entry_id,
+                                    run_id,
                                     ..Default::default()
                                 },
                             );
                         }
                     }
-                    Message::Assistant(assistant)
-                        if start_len < transcript.len()
-                            && matches!(
-                                transcript[start_len],
-                                TranscriptItem::Assistant { .. }
-                            ) =>
-                    {
-                        let mut item_meta = assistant_meta(assistant);
-                        if item_meta.timestamp_ms.is_none() {
-                            item_meta.timestamp_ms = record_ts;
+                    Message::Assistant(assistant) => {
+                        for (idx, item) in transcript.iter().enumerate().skip(start_len) {
+                            match item {
+                                TranscriptItem::Assistant { .. } => {
+                                    let mut item_meta = assistant_meta(assistant);
+                                    if item_meta.timestamp_ms.is_none() {
+                                        item_meta.timestamp_ms = record_ts;
+                                    }
+                                    item_meta.entry_id = entry_id.clone();
+                                    item_meta.run_id = run_id.clone();
+                                    meta.insert(idx, item_meta);
+                                }
+                                TranscriptItem::Tool { id, .. } => {
+                                    let tool_started_at_ms = run_ctx
+                                        .and_then(|ctx| ctx.tool_start_times.get(id.as_str()))
+                                        .copied();
+                                    meta.insert(
+                                        idx,
+                                        TranscriptItemMeta {
+                                            entry_id: entry_id.clone(),
+                                            run_id: run_id.clone(),
+                                            tool_started_at_ms,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
                         }
-                        meta.insert(start_len, item_meta);
+                    }
+                    Message::ToolResult(result) => {
+                        if let Some(target_idx) = transcript.iter().rposition(|item| {
+                            matches!(item, TranscriptItem::Tool { id, .. } if id == &result.tool_call_id)
+                        }) {
+                            let finish_ts = (result.timestamp_ms > 0)
+                                .then_some(result.timestamp_ms)
+                                .or(record_ts);
+                            let existing = meta.entry(target_idx).or_default();
+                            if existing.tool_started_at_ms.is_none() {
+                                existing.tool_started_at_ms = run_ctx
+                                    .and_then(|ctx| {
+                                        ctx.tool_start_times.get(result.tool_call_id.as_str())
+                                    })
+                                    .copied();
+                            }
+                            if existing.entry_id.is_none() {
+                                existing.entry_id = entry_id;
+                            }
+                            if existing.run_id.is_none() {
+                                existing.run_id = run_id;
+                            }
+                            existing.timestamp_ms = finish_ts;
+                            existing.is_error = result.is_error;
+                            existing.duration_ms = result.duration_ms.or_else(|| {
+                                existing
+                                    .tool_started_at_ms
+                                    .zip(finish_ts)
+                                    .and_then(|(s, e)| (e >= s).then_some((e - s) as u64))
+                            });
+                        }
+                    }
+                    Message::Custom(_) if start_len < transcript.len() => {
+                        meta.insert(
+                            start_len,
+                            TranscriptItemMeta {
+                                timestamp_ms: record_ts,
+                                entry_id,
+                                run_id,
+                                ..Default::default()
+                            },
+                        );
                     }
                     _ => {}
                 }
+            } else if start_len < transcript.len() {
+                meta.insert(
+                    start_len,
+                    TranscriptItemMeta {
+                        timestamp_ms: record_ts,
+                        entry_id,
+                        run_id,
+                        ..Default::default()
+                    },
+                );
             }
         }
         SessionEntry::CustomMessage(_)
         | SessionEntry::Compaction(_)
         | SessionEntry::BranchSummary(_)
+        | SessionEntry::Custom(_)
             if start_len < transcript.len() =>
         {
             meta.insert(
                 start_len,
                 TranscriptItemMeta {
                     timestamp_ms: record_ts,
+                    entry_id,
+                    run_id,
                     ..Default::default()
                 },
             );

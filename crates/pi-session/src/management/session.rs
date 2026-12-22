@@ -221,6 +221,11 @@ impl Session {
         self.current().snapshot()
     }
 
+    /// Returns the durable `run_id` of the currently running operation, if any.
+    pub fn active_run_id(&self) -> Option<String> {
+        self.current().active_run_id()
+    }
+
     /// Read-only queries over the current generation's journal.
     pub fn history(&self) -> SessionHistory {
         self.current().history()

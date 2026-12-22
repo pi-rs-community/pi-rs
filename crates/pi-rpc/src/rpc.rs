@@ -105,6 +105,10 @@ enum RpcCommand {
     GetEntries {
         since: Option<String>,
     },
+    GetRuns {
+        #[serde(default)]
+        since: Option<String>,
+    },
     GetTree {},
     NavigateTree {
         entry_id: String,
@@ -211,6 +215,7 @@ impl RpcCommand {
             Self::CloneSession { .. } => "clone",
             Self::GetForkMessages { .. } => "get_fork_messages",
             Self::GetEntries { .. } => "get_entries",
+            Self::GetRuns { .. } => "get_runs",
             Self::GetTree { .. } => "get_tree",
             Self::NavigateTree { .. } => "navigate_tree",
             Self::SetLabel { .. } => "set_label",
@@ -817,6 +822,24 @@ async fn handle_command(
                 "leafId":document.leaf_id(pi_session::MAIN_LANE).map_err(|error| error.to_string())?,
             })))
         }
+        RpcCommand::GetRuns { since, .. } => {
+            let document = session
+                .history()
+                .shared_document()
+                .map_err(|error| error.to_string())?;
+            let all_runs = pi_session::summarize_main_lane_runs(&document);
+            let start = match since {
+                Some(id) => all_runs
+                    .iter()
+                    .rposition(|run| run.run_id == id)
+                    .map(|index| index + 1)
+                    .ok_or_else(|| format!("Run not found: {id}"))?,
+                None => 0,
+            };
+            Ok(Some(json!({
+                "runs": &all_runs[start..],
+            })))
+        }
         RpcCommand::GetTree { .. } => {
             let document = session
                 .history()
@@ -1149,7 +1172,10 @@ fn state_json(
         "pendingRecovery": snapshot.pending_recovery,
     }));
     if let Value::Object(map) = &mut state {
-        let mut capabilities = json!({ "ephemeralMcp": true });
+        let mut capabilities = json!({ "ephemeralMcp": true, "workspace": true, "runs": true });
+        if let Some(workspace) = workspace_state_json(session) {
+            map.insert("workspace".to_owned(), workspace);
+        }
         if let Some(ctrl) = permissions {
             map.insert("permissionMode".to_owned(), json!(ctrl.mode().as_str()));
             map.insert("permissionRules".to_owned(), json!(ctrl.rules()));
@@ -1158,6 +1184,46 @@ fn state_json(
         map.insert("capabilities".to_owned(), capabilities);
     }
     Ok(state)
+}
+
+fn workspace_state_json(session: &Session) -> Option<Value> {
+    let header = session.history().header();
+    let raw = header.metadata.as_deref()?;
+    let metadata: serde_json::Map<String, Value> = serde_json::from_str(raw.get()).ok()?;
+    let workspace_obj = metadata.get("pi-rs.workspace").and_then(Value::as_object);
+    let preset_name = metadata
+        .get("pi-rs.workspace-preset")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let confine_to_roots = metadata
+        .get("pi-rs.workspace-confine")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if workspace_obj.is_none() && preset_name.is_none() {
+        return None;
+    }
+
+    let mut projected = serde_json::Map::new();
+    if let Some(name) = preset_name {
+        projected.insert("presetName".to_owned(), Value::String(name.to_owned()));
+    }
+    if confine_to_roots {
+        projected.insert("confineToRoots".to_owned(), Value::Bool(true));
+    }
+    if let Some(spec) = workspace_obj {
+        if let Some(primary_root) = spec.get("primaryRoot").cloned() {
+            projected.insert("primaryRoot".to_owned(), primary_root);
+        }
+        if let Some(execution_dir) = spec.get("executionDir").cloned() {
+            projected.insert("executionDir".to_owned(), execution_dir);
+        }
+        if let Some(roots) = spec.get("roots").cloned() {
+            projected.insert("roots".to_owned(), roots);
+        }
+    }
+    Some(Value::Object(projected))
 }
 
 fn available_thinking_levels(session: &Session) -> Vec<ThinkingLevel> {

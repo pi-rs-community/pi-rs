@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use pi_utils::time::unix_timestamp_ms as now_ms;
+
 use futures::stream::{FuturesUnordered, StreamExt};
 use pi_core::{
     AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachHandle, DetachSignal,
@@ -194,6 +196,7 @@ struct FinalizedToolCall {
     call: ToolCall,
     result: ToolResult,
     duration_ms: Option<u64>,
+    finished_at_ms: i64,
     suspend: Option<SuspendReason>,
 }
 
@@ -288,7 +291,6 @@ impl ToolScheduler {
         mode: ToolExecutionMode,
         signal: AbortSignal,
         events: Arc<dyn AgentEventSink>,
-        timestamp_ms: i64,
     ) -> Result<ExecutedToolBatch, SchedulerError> {
         let force_sequential = mode == ToolExecutionMode::Sequential
             || calls.iter().any(|call| {
@@ -315,7 +317,6 @@ impl ToolScheduler {
                     signal,
                     detach_signal,
                     events,
-                    timestamp_ms,
                 )
                 .await
         } else {
@@ -330,7 +331,6 @@ impl ToolScheduler {
                     detach_handle,
                     detach_signal,
                     events,
-                    timestamp_ms,
                 )
                 .await
         }
@@ -346,7 +346,6 @@ impl ToolScheduler {
         mode: ToolExecutionMode,
         signal: AbortSignal,
         events: Arc<dyn AgentEventSink>,
-        timestamp_ms: i64,
     ) -> Result<ExecutedRecoveryToolBatch, SchedulerError> {
         let force_sequential = mode == ToolExecutionMode::Sequential
             || plans.iter().any(|plan| match plan {
@@ -378,7 +377,6 @@ impl ToolScheduler {
                     signal,
                     detach_signal,
                     events,
-                    timestamp_ms,
                 )
                 .await
         } else {
@@ -393,7 +391,6 @@ impl ToolScheduler {
                     detach_handle,
                     detach_signal,
                     events,
-                    timestamp_ms,
                 )
                 .await
         }
@@ -409,7 +406,6 @@ impl ToolScheduler {
         signal: AbortSignal,
         detach_signal: DetachSignal,
         events: Arc<dyn AgentEventSink>,
-        timestamp_ms: i64,
     ) -> Result<ExecutedRecoveryToolBatch, SchedulerError> {
         let mut messages = Vec::with_capacity(plans.len());
         let mut new_messages = Vec::new();
@@ -513,7 +509,7 @@ impl ToolScheduler {
                         suspended = finalized.suspend.clone();
                     }
                     let message = self
-                        .emit_result_message(&finalized, &signal, Arc::clone(&events), timestamp_ms)
+                        .emit_result_message(&finalized, &signal, Arc::clone(&events))
                         .await?;
                     if !message.is_error
                         && let Some(names) = &message.added_tool_names
@@ -550,7 +546,6 @@ impl ToolScheduler {
         detach_handle: DetachHandle,
         detach_signal: DetachSignal,
         events: Arc<dyn AgentEventSink>,
-        timestamp_ms: i64,
     ) -> Result<ExecutedRecoveryToolBatch, SchedulerError> {
         enum SlotOutcome {
             Settled {
@@ -685,6 +680,7 @@ impl ToolScheduler {
                     call,
                     result: skipped_detached_tool_result(),
                     duration_ms: None,
+                    finished_at_ms: now_ms(),
                     suspend: None,
                 };
                 self.emit_end(&finalized, &signal, Arc::clone(&events))
@@ -733,7 +729,7 @@ impl ToolScheduler {
                         suspended = finalized.suspend.clone();
                     }
                     let message = self
-                        .emit_result_message(&finalized, &signal, Arc::clone(&events), timestamp_ms)
+                        .emit_result_message(&finalized, &signal, Arc::clone(&events))
                         .await?;
                     new_messages.push(message.clone());
                     messages.push(message);
@@ -884,7 +880,6 @@ impl ToolScheduler {
         signal: AbortSignal,
         detach_signal: DetachSignal,
         events: Arc<dyn AgentEventSink>,
-        timestamp_ms: i64,
     ) -> Result<ExecutedToolBatch, SchedulerError> {
         let mut messages = Vec::with_capacity(calls.len());
         let mut all_terminate = !calls.is_empty();
@@ -930,7 +925,7 @@ impl ToolScheduler {
                 suspended = finalized.suspend.clone();
             }
             let message = self
-                .emit_result_message(&finalized, &signal, Arc::clone(&events), timestamp_ms)
+                .emit_result_message(&finalized, &signal, Arc::clone(&events))
                 .await?;
             if !message.is_error
                 && let Some(names) = &message.added_tool_names
@@ -962,7 +957,6 @@ impl ToolScheduler {
         detach_handle: DetachHandle,
         detach_signal: DetachSignal,
         events: Arc<dyn AgentEventSink>,
-        timestamp_ms: i64,
     ) -> Result<ExecutedToolBatch, SchedulerError> {
         let call_count = calls.len();
         let mut outcomes: Vec<Option<FinalizedToolCall>> = (0..call_count).map(|_| None).collect();
@@ -1043,6 +1037,7 @@ impl ToolScheduler {
                     call,
                     result: skipped_detached_tool_result(),
                     duration_ms: None,
+                    finished_at_ms: now_ms(),
                     suspend: None,
                 };
                 self.emit_end(&finalized, &signal, Arc::clone(&events))
@@ -1084,7 +1079,7 @@ impl ToolScheduler {
                 suspended = finalized.suspend.clone();
             }
             messages.push(
-                self.emit_result_message(&finalized, &signal, Arc::clone(&events), timestamp_ms)
+                self.emit_result_message(&finalized, &signal, Arc::clone(&events))
                     .await?,
             );
         }
@@ -1121,7 +1116,6 @@ impl ToolScheduler {
         finalized: &FinalizedToolCall,
         signal: &AbortSignal,
         events: Arc<dyn AgentEventSink>,
-        timestamp_ms: i64,
     ) -> Result<ToolResultMessage, SchedulerError> {
         let message = ToolResultMessage {
             duration_ms: finalized.duration_ms,
@@ -1136,7 +1130,7 @@ impl ToolScheduler {
                 .clone()
                 .filter(|names| !names.is_empty()),
             is_error: finalized.result.is_error,
-            timestamp_ms,
+            timestamp_ms: finalized.finished_at_ms,
         };
         events
             .emit(
@@ -1410,6 +1404,7 @@ impl ToolScheduler {
                                 "Failed to persist tool start intent: {error}"
                             )),
                             duration_ms: None,
+                            finished_at_ms: now_ms(),
                             suspend: None,
                         });
                     }
@@ -1435,7 +1430,7 @@ impl ToolScheduler {
             mut result,
             run_after_hook,
             interrupted,
-            duration_ms,
+            execution_timing,
             suspend,
         ) = match prepared {
             PreparedToolCall::Immediate {
@@ -1494,7 +1489,7 @@ impl ToolScheduler {
                         aborted_result,
                         true,
                         true,
-                        Some(0),
+                        Some((0, now_ms())),
                         None,
                     )
                 } else if !intent_recorded
@@ -1518,6 +1513,7 @@ impl ToolScheduler {
                             "Failed to persist tool start intent: {error}"
                         )),
                         duration_ms: None,
+                        finished_at_ms: now_ms(),
                         suspend: None,
                     };
                 } else {
@@ -1562,6 +1558,7 @@ impl ToolScheduler {
                     };
                     // Match Pi's rounded execution-only duration: preparation and result
                     // hooks are outside it, as are updates drained after the tool settles.
+                    let finished_at_ms = now_ms();
                     let duration_ms =
                         u64::try_from((started_at.elapsed().as_nanos() + 500_000) / 1_000_000)
                             .unwrap_or(u64::MAX);
@@ -1597,12 +1594,17 @@ impl ToolScheduler {
                         result,
                         true,
                         interrupted,
-                        Some(duration_ms),
+                        Some((duration_ms, finished_at_ms)),
                         None,
                     )
                 }
             }
         };
+
+        let (duration_ms, finished_at_ms) = execution_timing.map_or_else(
+            || (None, now_ms()),
+            |(duration_ms, finished_at_ms)| (Some(duration_ms), finished_at_ms),
+        );
 
         if run_after_hook {
             result = self
@@ -1633,6 +1635,7 @@ impl ToolScheduler {
             call,
             result,
             duration_ms,
+            finished_at_ms,
             suspend,
         }
     }
@@ -2016,7 +2019,6 @@ mod tests {
                     mode,
                     signal,
                     events.clone(),
-                    1,
                 )
                 .await
                 .unwrap();
@@ -2063,7 +2065,6 @@ mod tests {
                     mode,
                     signal,
                     events,
-                    1,
                 )
                 .await
                 .unwrap();
@@ -2076,6 +2077,67 @@ mod tests {
                     .is_some_and(|details| details.wire_eq(&raw_json("{}")))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_result_timestamps_track_individual_completions() {
+        #[derive(Default)]
+        struct EndEvents(Mutex<Vec<(ToolCallId, i64)>>);
+
+        #[async_trait]
+        impl AgentEventSink for EndEvents {
+            async fn emit(
+                &self,
+                event: AgentEvent,
+                _: AbortSignal,
+            ) -> Result<AgentEvent, crate::EventError> {
+                if let AgentEvent::ToolExecutionEnd { tool_call_id, .. } = &event {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push((tool_call_id.clone(), pi_utils::time::unix_timestamp_ms()));
+                    // The next immediate tool future won't be polled until this
+                    // callback returns. Separate the two completions on the wall clock.
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Ok(event)
+            }
+        }
+
+        let scheduler = scheduler(Arc::default());
+        let (_abort, signal) = AbortHandle::new();
+        let events = Arc::new(EndEvents::default());
+        let before = pi_utils::time::unix_timestamp_ms();
+        let result = scheduler
+            .execute_batch(
+                &RunId::new("tool-timestamps"),
+                &assistant(),
+                context(),
+                vec![
+                    ToolCall::new("first", "one", raw_json("{}")),
+                    ToolCall::new("second", "two", raw_json("{}")),
+                ],
+                ToolExecutionMode::Parallel,
+                signal,
+                events.clone(),
+            )
+            .await
+            .unwrap();
+
+        let ends = events.0.lock().unwrap();
+        assert_eq!(ends.len(), 2);
+        let timestamp = |id: &ToolCallId| {
+            result
+                .messages
+                .iter()
+                .find(|msg| &msg.tool_call_id == id)
+                .unwrap()
+                .timestamp_ms
+        };
+        let (first, first_end) = &ends[0];
+        let (second, second_end) = &ends[1];
+        assert!((before..=*first_end).contains(&timestamp(first)));
+        assert!((*first_end + 1..=*second_end).contains(&timestamp(second)));
     }
 
     #[tokio::test]
@@ -2100,7 +2162,6 @@ mod tests {
                 ToolExecutionMode::Sequential,
                 signal,
                 events,
-                1,
             )
             .await
             .unwrap();
@@ -2148,7 +2209,6 @@ mod tests {
                 ToolExecutionMode::Sequential,
                 signal,
                 events,
-                1,
             )
             .await
             .unwrap();
@@ -2198,7 +2258,6 @@ mod tests {
                 ToolExecutionMode::Sequential,
                 signal,
                 events,
-                1,
             )
             .await
             .unwrap();
@@ -2257,7 +2316,6 @@ mod tests {
                 ToolExecutionMode::Parallel,
                 signal,
                 events,
-                1,
             )
             .await
             .unwrap();
@@ -2352,7 +2410,6 @@ mod tests {
             ToolExecutionMode::Sequential,
             signal,
             events,
-            1,
         );
         tokio::pin!(batch);
         tokio::select! {
@@ -2414,7 +2471,6 @@ mod tests {
                     ToolExecutionMode::Sequential,
                     signal,
                     events,
-                    1,
                 )
                 .await
                 .unwrap();
@@ -2525,7 +2581,6 @@ mod tests {
                 ToolExecutionMode::Parallel,
                 signal,
                 events,
-                1,
             )
             .await
             .unwrap();
@@ -2611,7 +2666,6 @@ mod tests {
                     ToolExecutionMode::Sequential,
                     signal,
                     events,
-                    1,
                 )
                 .await
                 .unwrap()
@@ -2678,7 +2732,6 @@ mod tests {
                     ToolExecutionMode::Sequential,
                     signal,
                     events,
-                    1,
                 )
                 .await
                 .unwrap()
@@ -2768,7 +2821,6 @@ mod tests {
                 ToolExecutionMode::Parallel,
                 signal,
                 events,
-                1,
             )
             .await
             .unwrap();
@@ -2806,7 +2858,6 @@ mod tests {
                 ToolExecutionMode::Parallel,
                 signal,
                 events,
-                1,
             )
             .await
             .unwrap();
@@ -2937,7 +2988,6 @@ mod tests {
                 ToolExecutionMode::Parallel,
                 signal,
                 events,
-                1,
             )
             .await
             .unwrap();

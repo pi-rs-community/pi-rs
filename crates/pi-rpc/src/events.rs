@@ -141,13 +141,15 @@ impl SessionEventObserver for RpcSessionObserver {
                 "type":"extension_ui_request", "id":uuid::Uuid::now_v7().to_string(),
                 "method":"notify", "message":message, "notifyType":level,
             })),
-            event => match session_event_json(event.clone(), &generation) {
-                Ok(value) => value,
-                Err(error) => Some(json!({
-                    "type":"extension_error", "extensionPath":"pi-rs/json-wire",
-                    "event":"projection", "error":error,
-                })),
-            },
+            payload => {
+                match session_event_json(payload.clone(), &generation, event.run_id.as_deref()) {
+                    Ok(value) => value,
+                    Err(error) => Some(json!({
+                        "type":"extension_error", "extensionPath":"pi-rs/json-wire",
+                        "event":"projection", "error":error,
+                    })),
+                }
+            }
         };
         if let Some(value) = value {
             self.output.enqueue(value)?;

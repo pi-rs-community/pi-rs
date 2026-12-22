@@ -386,8 +386,12 @@ async fn session_cancellation_and_manual_compaction_match_rpc_responses() {
                 native_compaction_entry = true;
                 assert_eq!(*origin, pi_session::EntryAppendOrigin::Compaction);
             }
-            if let Some(event) =
-                pi_rpc::json_wire::session_event_json(event.event, &generation).unwrap()
+            if let Some(event) = pi_rpc::json_wire::session_event_json(
+                event.event,
+                &generation,
+                event.run_id.as_deref(),
+            )
+            .unwrap()
             {
                 wire_events.push(event);
             }
@@ -1057,7 +1061,8 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
         entry.id
     );
     assert_eq!(
-        pi_rpc::json_wire::session_event_json(event.event, &generation).unwrap(),
+        pi_rpc::json_wire::session_event_json(event.event, &generation, event.run_id.as_deref())
+            .unwrap(),
         None
     );
     // The adapter must use provenance, not a blanket model_change payload filter.
@@ -1066,7 +1071,7 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
         origin: pi_session::EntryAppendOrigin::Explicit,
     };
     assert_eq!(
-        pi_rpc::json_wire::session_event_json(explicit, &generation)
+        pi_rpc::json_wire::session_event_json(explicit, &generation, None)
             .unwrap()
             .unwrap()["entry"]["type"],
         "model_change"
@@ -1078,9 +1083,10 @@ async fn configuration_stays_in_history_and_native_updates_without_extra_rpc_ent
         .await
         .unwrap();
     let event = native.events.recv().await.unwrap();
-    let wire = pi_rpc::json_wire::session_event_json(event.event, &generation)
-        .unwrap()
-        .unwrap();
+    let wire =
+        pi_rpc::json_wire::session_event_json(event.event, &generation, event.run_id.as_deref())
+            .unwrap()
+            .unwrap();
     assert_eq!(wire["type"], "entry_appended");
     assert_eq!(wire["entry"]["id"], id);
     assert_eq!(wire["entry"]["data"], json!({"keep":false}));
@@ -1112,7 +1118,9 @@ async fn custom_message_provenance_keeps_history_and_emits_only_message_lifecycl
         if let pi_session::AgentSessionEvent::EntryAppended { entry, .. } = &event.event {
             entries.push(entry.id.clone());
         }
-        if let Some(wire) = pi_rpc::json_wire::session_event_json(event.event, &generation).unwrap()
+        if let Some(wire) =
+            pi_rpc::json_wire::session_event_json(event.event, &generation, event.run_id.as_deref())
+                .unwrap()
         {
             wires.push(wire);
         }
@@ -1186,9 +1194,13 @@ async fn shell_message_provenance_keeps_history_without_an_extra_entry_notificat
             entries.push(entry.id.clone());
         }
         assert_ne!(
-            pi_rpc::json_wire::session_event_json(event.event, &generation)
-                .unwrap()
-                .map(|value| value["type"].clone()),
+            pi_rpc::json_wire::session_event_json(
+                event.event,
+                &generation,
+                event.run_id.as_deref()
+            )
+            .unwrap()
+            .map(|value| value["type"].clone()),
             Some(json!("entry_appended"))
         );
     }
@@ -1810,4 +1822,95 @@ async fn get_session_stats_exposes_context_budget_before_after_and_on_restore() 
         "restored session should include historical messages in live contextBudget: {restored_categories:?}"
     );
     manager2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn get_runs_and_persisted_messages_expose_run_boundaries_and_normalized_phase() {
+    let directory = tempfile::tempdir().unwrap();
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        InMemorySessionRepository::new(),
+        move |_req: SessionGenerationRequest| async move {
+            let runtime = PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::scripted([
+                    pi_test_support::ScriptedTurn::Text("first answer".into()),
+                    pi_test_support::ScriptedTurn::Text("second answer".into()),
+                ]))
+                .provider(Models(models(&["a"])))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "a".into(),
+                    thinking_level: ThinkingLevel::Off,
+                    ..AgentOptions::default()
+                })
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                SessionOptions::default(),
+            ))
+        },
+    ));
+    let session = create(&manager, directory.path()).await;
+
+    let state = success(&session, json!({"type": "get_state"})).await;
+    assert_eq!(state["capabilities"]["runs"], true);
+
+    // Do not drain the queue until both runs have settled. The live generation
+    // no longer identifies the run that published any individual event.
+    let generation = session.current_generation();
+    let mut events = session.subscribe_run().events;
+    session.prompt("hello").await.unwrap();
+    session.prompt("follow up").await.unwrap();
+
+    let all_runs = success(&session, json!({"type": "get_runs"})).await;
+    let runs = all_runs["runs"].as_array().expect("runs array");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["kind"], "run");
+    assert_eq!(runs[0]["outcome"], "completed");
+    assert!(runs[0]["startedAt"].as_i64().is_some());
+    assert!(runs[0]["finishedAt"].as_i64().is_some());
+    assert!(!runs[0]["entryIds"].as_array().unwrap().is_empty());
+
+    let first_run_id = runs[0]["runId"].as_str().unwrap().to_string();
+    let second_run_id = runs[1]["runId"].as_str().unwrap().to_string();
+    assert_ne!(first_run_id, second_run_id);
+
+    let mut observed = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Some(wire) =
+            pi_rpc::json_wire::session_event_json(event.event, &generation, event.run_id.as_deref())
+                .unwrap()
+            && let Some(kind @ ("agent_start" | "agent_end" | "agent_settled")) =
+                wire["type"].as_str()
+        {
+            observed.push((kind.to_owned(), wire["runId"].clone()));
+        }
+    }
+    let expected: Vec<_> = [&first_run_id, &second_run_id]
+        .into_iter()
+        .flat_map(|run_id| {
+            ["agent_start", "agent_end", "agent_settled"]
+                .map(|kind| (kind.to_owned(), json!(run_id)))
+        })
+        .collect();
+    assert_eq!(
+        observed, expected,
+        "buffered events retain their originating run"
+    );
+
+    let delta_runs = success(&session, json!({"type": "get_runs", "since": first_run_id})).await;
+    let delta = delta_runs["runs"].as_array().unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0]["runId"], second_run_id);
+
+    let messages = success(&session, json!({"type": "get_messages"})).await;
+    let assistant_phases: Vec<&str> = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .filter_map(|m| m["content"][0]["phase"].as_str())
+        .collect();
+    assert_eq!(assistant_phases, vec!["final_answer", "final_answer"]);
+
+    manager.shutdown().await.unwrap();
 }

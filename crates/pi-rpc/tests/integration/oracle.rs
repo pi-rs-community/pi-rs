@@ -52,7 +52,7 @@ async fn tool_event_results_preserve_legacy_structured_content() {
             }
         };
         assert_eq!(
-            session_event_json(AgentSessionEvent::Agent(Box::new(event)), &generation)
+            session_event_json(AgentSessionEvent::Agent(Box::new(event)), &generation, None)
                 .unwrap()
                 .unwrap(),
             case["expected"],

@@ -1,27 +1,20 @@
-//! Turn persistence records (`pi-tidy:turn`), LLM step metrics, and [`TurnStore`].
+//! Durable run-backed turn state, live LLM step metrics, and [`TurnStore`].
 
-//! Whole-turn folding, `"pi-tidy:turn"` session persistence, LLM/tool timing & metrics,
-//! final reply framing, anchored sub-agent delegate notices, and [`TidyTranscriptMiddleware`]
-//! matching `Andy8647/pi-tidy` (`turns/turn-state.ts`, `turns/turn-view.ts`, `turns/delegate-notices.ts`).
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use std::collections::{HashMap, HashSet};
+use pi_plugin::ratatui::{
+    TranscriptEntry, TranscriptEntryKind, TranscriptRunOutcome, TranscriptRunSummary,
+};
 
-use pi_plugin::ratatui::{TranscriptEntry, TranscriptEntryKind};
-use pi_plugin::{SessionEntryKind, SessionEntryView};
-use serde::{Deserialize, Serialize};
-
-/// Wire-compatible custom session entry type matching TS `pi-tidy:turn`.
-pub(crate) const TURN_ENTRY_TYPE: &str = "pi-tidy:turn";
-
-/// Completion outcome for one agent turn (wire-compatible with TS `TurnOutcome`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Completion outcome for one rendered agent turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnOutcome {
     Running,
     Completed,
     Interrupted,
     Error,
     Incomplete,
+    Declined,
     Unknown,
 }
 
@@ -33,24 +26,25 @@ impl TurnOutcome {
             Self::Interrupted => "interrupted",
             Self::Error => "error",
             Self::Incomplete => "incomplete",
+            Self::Declined => "declined",
             Self::Unknown => "unknown",
         }
     }
 }
 
-/// Wire-compatible custom entry payload written to session JSONL under `"pi-tidy:turn"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SavedTurn {
-    pub(crate) keys: Vec<String>,
-    pub(crate) started_at: i64,
-    pub(crate) ended_at: i64,
-    pub(crate) outcome: TurnOutcome,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) tool_ms: Option<i64>,
+impl From<TranscriptRunOutcome> for TurnOutcome {
+    fn from(outcome: TranscriptRunOutcome) -> Self {
+        match outcome {
+            TranscriptRunOutcome::Running => Self::Running,
+            TranscriptRunOutcome::Completed => Self::Completed,
+            TranscriptRunOutcome::Aborted => Self::Interrupted,
+            TranscriptRunOutcome::Failed => Self::Error,
+            TranscriptRunOutcome::Declined => Self::Declined,
+        }
+    }
 }
 
-/// Live per-step LLM timing and throughput sample (not persisted; live session display only).
+/// Live per-step LLM timing and throughput sample (in-memory live session display).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TurnLlmStepMetrics {
     pub(crate) ttft_ms: Option<f64>,
@@ -66,7 +60,25 @@ pub(crate) struct TurnLlmMetrics {
     pub(crate) tps: Option<f64>,
 }
 
-/// Computes the union duration (ms) of possibly overlapping `[start, end]` intervals (TS `unionMs`).
+/// Projects the measured execution, not the time spent waiting after the
+/// durable intent (which can include downtime before recovery). Legacy batch
+/// timestamps at/before that intent cannot represent completion.
+pub(crate) fn tool_execution_interval(
+    start: Option<i64>,
+    end: Option<i64>,
+    duration: Option<i64>,
+) -> Option<(i64, i64)> {
+    match (start, end, duration) {
+        (Some(start), end, Some(duration)) if end.is_none_or(|end| end <= start) => {
+            Some((start, start.saturating_add(duration)))
+        }
+        (_, Some(end), Some(duration)) => Some((end.saturating_sub(duration), end)),
+        (Some(start), Some(end), None) if end >= start => Some((start, end)),
+        _ => None,
+    }
+}
+
+/// Computes the union duration (ms) of possibly overlapping `[start, end]` intervals.
 pub(crate) fn union_ms(intervals: &[(i64, i64)]) -> i64 {
     if intervals.is_empty() {
         return 0;
@@ -90,12 +102,15 @@ pub(crate) fn union_ms(intervals: &[(i64, i64)]) -> i64 {
 /// Session-scoped turn tracking store mounted inside [`TidyUiState`].
 #[derive(Debug, Default)]
 pub(crate) struct TurnStore {
-    pub(crate) saved_turns: Vec<SavedTurn>,
-    /// Index mapping each message key to the latest matching index in `saved_turns` (O(1) lookup).
-    saved_turns_by_key: HashMap<String, usize>,
-    pub(crate) pending_persist: Vec<SavedTurn>,
+    /// Durable conversation runs keyed by `run_id`.
+    runs: HashMap<String, TranscriptRunSummary>,
+    /// Reverse lookup mapping durable session `entry_id` -> `run_id`.
+    run_id_by_entry: HashMap<String, String>,
+    /// Durable tool start timestamps (`tool_call_id` -> start epoch ms).
+    tool_start_times: HashMap<String, i64>,
     pub(crate) active_started_at_ms: Option<i64>,
     pub(crate) active_tool_starts: HashMap<String, i64>,
+    pub(crate) active_tool_start_log: BTreeMap<String, i64>,
     pub(crate) active_tool_intervals: Vec<(i64, i64)>,
     pub(crate) pending_request_at_ms: Option<i64>,
     pub(crate) pending_first_token_at_ms: Option<i64>,
@@ -108,11 +123,12 @@ pub(crate) struct TurnStore {
 
 impl TurnStore {
     pub(crate) fn clear(&mut self) {
-        self.saved_turns.clear();
-        self.saved_turns_by_key.clear();
-        self.pending_persist.clear();
+        self.runs.clear();
+        self.run_id_by_entry.clear();
+        self.tool_start_times.clear();
         self.active_started_at_ms = None;
         self.active_tool_starts.clear();
+        self.active_tool_start_log.clear();
         self.active_tool_intervals.clear();
         self.pending_request_at_ms = None;
         self.pending_first_token_at_ms = None;
@@ -122,12 +138,49 @@ impl TurnStore {
         self.open_notices.clear();
     }
 
+    /// Replaces the durable run projection index (used on session load and tree navigation).
+    pub(crate) fn replace_runs(&mut self, runs: &[TranscriptRunSummary]) {
+        self.runs.clear();
+        self.run_id_by_entry.clear();
+        self.tool_start_times.clear();
+        for run in runs {
+            self.upsert_run(run);
+        }
+    }
+
+    /// Inserts or updates a single durable run projection and updates entry/tool lookup indices.
+    pub(crate) fn upsert_run(&mut self, run: &TranscriptRunSummary) {
+        for entry_id in &run.entry_ids {
+            if !entry_id.is_empty() {
+                self.run_id_by_entry
+                    .insert(entry_id.clone(), run.run_id.clone());
+            }
+        }
+        for (call_id, &started_at) in &run.tool_start_times {
+            self.tool_start_times.insert(call_id.clone(), started_at);
+        }
+        self.runs.insert(run.run_id.clone(), run.clone());
+    }
+
+    pub(crate) fn run(&self, run_id: &str) -> Option<&TranscriptRunSummary> {
+        self.runs.get(run_id)
+    }
+
+    pub(crate) fn run_id_for_entry(&self, entry_id: &str) -> Option<&str> {
+        self.run_id_by_entry.get(entry_id).map(String::as_str)
+    }
+
+    pub(crate) fn tool_start_time(&self, tool_call_id: &str) -> Option<i64> {
+        self.tool_start_times.get(tool_call_id).copied()
+    }
+
     pub(crate) fn begin(&mut self, now_ms: i64) {
         if self.active_started_at_ms.is_some() {
             return;
         }
         self.active_started_at_ms = Some(now_ms);
         self.active_tool_starts.clear();
+        self.active_tool_start_log.clear();
         self.active_tool_intervals.clear();
         self.pending_request_at_ms = None;
         self.pending_first_token_at_ms = None;
@@ -187,122 +240,75 @@ impl TurnStore {
     pub(crate) fn tool_start(&mut self, id: &str, now_ms: i64) {
         self.begin(now_ms);
         self.active_tool_starts.insert(id.to_string(), now_ms);
+        self.active_tool_start_log
+            .entry(id.to_string())
+            .or_insert(now_ms);
     }
 
-    pub(crate) fn tool_end(&mut self, id: &str, now_ms: i64) {
+    pub(crate) fn tool_end(&mut self, id: &str, now_ms: i64, duration_ms: Option<u64>) {
         if let Some(start) = self.active_tool_starts.remove(id) {
-            self.active_tool_intervals.push((start, now_ms));
+            let duration = duration_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
+            // Live start and end are observed by the UI, not execution clocks.
+            // Anchor a measured duration at the observed end when available.
+            let start = duration.is_none().then_some(start);
+            if let Some(interval) = tool_execution_interval(start, Some(now_ms), duration) {
+                self.active_tool_intervals.push(interval);
+            }
         }
-    }
-
-    fn push_saved_turn(&mut self, saved: SavedTurn) {
-        let idx = self.saved_turns.len();
-        for key in &saved.keys {
-            self.saved_turns_by_key.insert(key.clone(), idx);
-        }
-        self.saved_turns.push(saved);
-    }
-
-    /// Finds the most recently saved turn matching any key in `msg_keys` in O(|msg_keys|).
-    pub(crate) fn find_saved_turn(&self, msg_keys: &HashSet<String>) -> Option<&SavedTurn> {
-        let best_idx = msg_keys
-            .iter()
-            .filter_map(|key| self.saved_turns_by_key.get(key).copied())
-            .max()?;
-        self.saved_turns.get(best_idx)
     }
 
     pub(crate) fn settle(
         &mut self,
-        entries: &[TranscriptEntry],
         aborted: bool,
+        run_id: Option<&str>,
+        run: Option<&TranscriptRunSummary>,
+        entries: &[TranscriptEntry],
         now_ms: i64,
-    ) -> Option<SavedTurn> {
-        let started_at = self.active_started_at_ms.take()?;
-        let mut intervals = std::mem::take(&mut self.active_tool_intervals);
-        for (_, start) in self.active_tool_starts.drain() {
-            intervals.push((start, now_ms));
-        }
-        let tool_ms = union_ms(&intervals);
+    ) {
+        let started_at = self.active_started_at_ms.take();
+        self.active_tool_starts.clear();
+        self.active_tool_intervals.clear();
+        let tool_start_log = std::mem::take(&mut self.active_tool_start_log);
         self.pending_request_at_ms = None;
         self.pending_first_token_at_ms = None;
         self.pending_step_key = None;
 
-        let segment_start = find_trailing_turn_start(entries);
-        let mut keys = Vec::new();
-        let mut last_stop_reason: Option<&str> = None;
-        let mut has_assistant = false;
-        let mut earliest_ts = started_at;
-        for entry in entries.iter().skip(segment_start) {
-            if let Some(key) = item_message_key(entry) {
-                if matches!(
-                    entry.kind,
-                    TranscriptEntryKind::User { .. } | TranscriptEntryKind::SkillInvocation { .. }
-                ) && let Some(ts) = entry.meta.timestamp_ms
-                {
-                    earliest_ts = earliest_ts.min(ts);
-                }
-                keys.push(key);
-            }
-            if matches!(entry.kind, TranscriptEntryKind::Assistant { .. }) {
-                has_assistant = true;
-                if let Some(reason) = entry.meta.stop_reason.as_deref() {
-                    last_stop_reason = Some(reason);
-                }
-            }
+        if let Some(summary) = run {
+            self.upsert_run(summary);
+            return;
         }
-        if !has_assistant && keys.is_empty() {
-            return None;
-        }
-        let outcome = if aborted || last_stop_reason == Some("aborted") {
-            TurnOutcome::Interrupted
-        } else if last_stop_reason == Some("error") {
-            TurnOutcome::Error
-        } else if last_stop_reason == Some("length") {
-            TurnOutcome::Incomplete
-        } else {
-            TurnOutcome::Completed
-        };
-        let saved = SavedTurn {
-            keys,
-            started_at: earliest_ts,
-            ended_at: now_ms.max(earliest_ts),
-            outcome,
-            tool_ms: Some(tool_ms),
-        };
-        self.push_saved_turn(saved.clone());
-        self.pending_persist.push(saved.clone());
-        Some(saved)
-    }
 
-    pub(crate) fn restore_session_entry(&mut self, entry: &SessionEntryView) -> bool {
-        if *entry.kind() != SessionEntryKind::Custom {
-            return false;
+        if let Some(rid) = run_id {
+            let entry_ids: Vec<String> = entries
+                .iter()
+                .filter(|e| e.meta.run_id.as_deref() == Some(rid))
+                .filter_map(|e| e.meta.entry_id.clone())
+                .collect();
+            let earliest_entry_ts = entries
+                .iter()
+                .filter(|e| e.meta.run_id.as_deref() == Some(rid))
+                .filter_map(|e| e.meta.timestamp_ms)
+                .min();
+            let started_at_ms = match (started_at, earliest_entry_ts) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => now_ms,
+            };
+            let outcome = if aborted {
+                TranscriptRunOutcome::Aborted
+            } else {
+                TranscriptRunOutcome::Completed
+            };
+            self.upsert_run(&TranscriptRunSummary {
+                run_id: rid.to_string(),
+                started_at_ms,
+                finished_at_ms: Some(now_ms.max(started_at_ms)),
+                outcome,
+                entry_ids,
+                tool_start_times: tool_start_log,
+            });
         }
-        let raw_str = entry.raw().get();
-        if !raw_str.contains(TURN_ENTRY_TYPE) {
-            return false;
-        }
-        let Ok(raw) = serde_json::from_str::<serde_json::Value>(raw_str) else {
-            return false;
-        };
-        let custom_type = raw
-            .get("customType")
-            .or_else(|| raw.get("custom_type"))
-            .and_then(serde_json::Value::as_str);
-        if custom_type != Some(TURN_ENTRY_TYPE) {
-            return false;
-        }
-        let Some(data) = raw.get("data") else {
-            return false;
-        };
-        if let Ok(saved) = serde_json::from_value::<SavedTurn>(data.clone())
-            && saved.ended_at >= saved.started_at
-        {
-            self.push_saved_turn(saved);
-            return true;
-        }
-        false
     }
 
     pub(crate) fn toggle_turn(&mut self, turn_key: &str, currently_folded: bool) -> bool {
@@ -319,34 +325,9 @@ impl TurnStore {
             true
         }
     }
-
-    pub(crate) fn drain_pending_persist(&mut self) -> Vec<SavedTurn> {
-        std::mem::take(&mut self.pending_persist)
-    }
 }
 
-pub(super) fn find_trailing_turn_start(entries: &[TranscriptEntry]) -> usize {
-    for idx in (0..entries.len()).rev() {
-        let is_paired_user = idx > 0
-            && matches!(entries[idx].kind, TranscriptEntryKind::User { .. })
-            && matches!(
-                entries[idx - 1].kind,
-                TranscriptEntryKind::SkillInvocation { .. }
-            )
-            && entries[idx - 1].meta.skill_has_trailing_user;
-        if !is_paired_user
-            && matches!(
-                entries[idx].kind,
-                TranscriptEntryKind::User { .. } | TranscriptEntryKind::SkillInvocation { .. }
-            )
-        {
-            return idx;
-        }
-    }
-    0
-}
-
-/// Wire-compatible message key matching TS `turn-state.ts::messageKey`.
+/// Stable per-message lookup key for live step metrics and fallback turn identity.
 pub(crate) fn item_message_key(entry: &TranscriptEntry) -> Option<String> {
     if let Some(ref k) = entry.meta.message_key {
         return Some(k.clone());

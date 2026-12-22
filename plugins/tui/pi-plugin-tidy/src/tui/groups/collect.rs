@@ -743,11 +743,16 @@ pub(super) fn spinner_glyph(animation_frame: usize, ascii: bool) -> &'static str
     frames[animation_frame % frames.len()]
 }
 
-pub(super) fn tool_duration_ms(
-    state: &TranscriptToolState,
-    started_elapsed_ms: Option<u64>,
-    render_result: Option<&serde_json::Value>,
-) -> Option<f64> {
+pub(super) fn tool_duration_ms(entry: &TranscriptEntry) -> Option<f64> {
+    let TranscriptEntryKind::Tool {
+        state,
+        started_elapsed_ms,
+        render_result,
+        ..
+    } = &entry.kind
+    else {
+        return None;
+    };
     if matches!(
         state,
         TranscriptToolState::Pending | TranscriptToolState::Running
@@ -755,23 +760,46 @@ pub(super) fn tool_duration_ms(
         return None;
     }
     render_result
+        .as_ref()
         .and_then(|r| r.get("durationMs"))
         .and_then(serde_json::Value::as_f64)
         .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| entry.meta.duration_ms.map(|ms| ms as f64))
+        .or_else(|| {
+            entry
+                .meta
+                .tool_started_at_ms
+                .zip(entry.meta.timestamp_ms)
+                .and_then(|(s, e)| (e >= s).then_some((e - s) as f64))
+        })
         .or_else(|| started_elapsed_ms.map(|ms| ms as f64))
 }
 
-pub(super) fn tool_running_age_ms(
-    state: &TranscriptToolState,
-    started_elapsed_ms: Option<u64>,
-) -> Option<u64> {
+pub(super) fn tool_running_age_ms(entry: &TranscriptEntry, now_ms: i64) -> Option<u64> {
+    let TranscriptEntryKind::Tool {
+        state,
+        started_elapsed_ms,
+        ..
+    } = &entry.kind
+    else {
+        return None;
+    };
     if !matches!(
         state,
         TranscriptToolState::Pending | TranscriptToolState::Running
     ) {
         return None;
     }
-    Some(started_elapsed_ms.unwrap_or(RUNNING_ROW_DELAY_MS))
+    Some(
+        started_elapsed_ms
+            .or_else(|| {
+                entry
+                    .meta
+                    .tool_started_at_ms
+                    .map(|start| now_ms.saturating_sub(start).max(0) as u64)
+            })
+            .unwrap_or(RUNNING_ROW_DELAY_MS),
+    )
 }
 
 pub(crate) fn thought_is_live(
@@ -871,7 +899,8 @@ pub(crate) fn build_group_summary(
 ) -> (GroupSummary, Option<u64>) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut nested_map: HashMap<String, HashMap<String, usize>> = HashMap::new();
-    let mut duration_ms = 0.0_f64;
+    let mut tool_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut duration_fallback_ms = 0.0_f64;
     let mut running: Option<String> = None;
     let mut failed = 0usize;
     let mut nested_failed = 0usize;
@@ -895,18 +924,16 @@ pub(crate) fn build_group_summary(
                 }
             }
             GroupEntry::Tool { index } => {
-                let Some(TranscriptEntry {
-                    kind:
-                        TranscriptEntryKind::Tool {
-                            id,
-                            name,
-                            render_result,
-                            state,
-                            started_elapsed_ms,
-                            ..
-                        },
+                let Some(entry) = entries.get(*index) else {
+                    continue;
+                };
+                let TranscriptEntryKind::Tool {
+                    id,
+                    name,
+                    render_result,
+                    state,
                     ..
-                }) = entries.get(*index)
+                } = &entry.kind
                 else {
                     continue;
                 };
@@ -954,12 +981,27 @@ pub(crate) fn build_group_summary(
                     }
                 }
 
-                if let Some(ms) =
-                    tool_duration_ms(state, *started_elapsed_ms, render_result.as_ref())
-                {
-                    duration_ms += ms;
+                if !is_partial {
+                    let start_ms = entry.meta.tool_started_at_ms;
+                    let end_ms = entry.meta.timestamp_ms.or_else(|| {
+                        render_result
+                            .as_ref()
+                            .and_then(|r| r.get("timestamp"))
+                            .and_then(serde_json::Value::as_i64)
+                            .filter(|&ts| ts > 0)
+                    });
+                    let dur_ms = tool_duration_ms(entry);
+                    if let Some(interval) = super::super::turns::tool_execution_interval(
+                        start_ms,
+                        end_ms,
+                        dur_ms.map(|d| d.round() as i64),
+                    ) {
+                        tool_intervals.push(interval);
+                    } else if let Some(d) = dur_ms {
+                        duration_fallback_ms += d;
+                    }
                 }
-                if let Some(age) = tool_running_age_ms(state, *started_elapsed_ms) {
+                if let Some(age) = tool_running_age_ms(entry, env.now_ms) {
                     if age >= RUNNING_ROW_DELAY_MS {
                         if running.is_none() {
                             running = Some(name.clone());
@@ -971,6 +1013,12 @@ pub(crate) fn build_group_summary(
             }
         }
     }
+
+    let duration_ms = if !tool_intervals.is_empty() {
+        super::super::turns::union_ms(&tool_intervals) as f64 + duration_fallback_ms
+    } else {
+        duration_fallback_ms
+    };
 
     let breakdown = sorted_counts(counts);
     let nested = nested_map
@@ -1003,10 +1051,17 @@ pub(crate) fn collect_tool_group(
     let mut group_entries = Vec::new();
     let mut tool_indices = Vec::new();
     let mut member_indices = Vec::new();
+    let mut group_run_id: Option<&str> = None;
     let mut cursor = start;
 
     while cursor < entries.len() {
         let entry = &entries[cursor];
+        if let Some(next_rid) = entry.meta.run_id.as_deref()
+            && let Some(current_rid) = group_run_id
+            && current_rid != next_rid
+        {
+            break;
+        }
         if is_hidden_job_notification(cfg, entry)
             || matches!(
                 entry.kind,
@@ -1022,6 +1077,9 @@ pub(crate) fn collect_tool_group(
         }
         match &entry.kind {
             TranscriptEntryKind::Tool { .. } if !is_pinned_tool(cfg, entry) => {
+                if group_run_id.is_none() {
+                    group_run_id = entry.meta.run_id.as_deref();
+                }
                 tool_indices.push(cursor);
                 member_indices.push(cursor);
                 group_entries.push(GroupEntry::Tool { index: cursor });
@@ -1031,6 +1089,9 @@ pub(crate) fn collect_tool_group(
                 let role =
                     classify_assistant(entry, entries.get(cursor + 1), !tool_indices.is_empty());
                 if role == AssistantRole::Carrier {
+                    if group_run_id.is_none() {
+                        group_run_id = entry.meta.run_id.as_deref();
+                    }
                     let runs = thinking_runs(entry);
                     member_indices.push(cursor);
                     group_entries.push(GroupEntry::Carrier {

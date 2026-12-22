@@ -123,7 +123,7 @@ async fn replacements_coalesce_and_never_relabel_old_generation_events() {
     );
 
     handle.notify_plugin("new event".into(), NoticeLevel::Info);
-    let SessionUpdate::Event { version, event } = next(&mut observation).await else {
+    let SessionUpdate::Event { version, event, .. } = next(&mut observation).await else {
         panic!("expected event")
     };
     assert_eq!(version.epoch, 2);
@@ -180,7 +180,8 @@ async fn failed_and_cancelled_replacements_keep_the_current_epoch_and_stream() {
     assert!(
         matches!(next(&mut observation).await, SessionUpdate::Event {
         version: pi_session::SessionVersion { epoch: 0, .. },
-        event: AgentSessionEvent::PluginNotice { message, .. }
+        event: AgentSessionEvent::PluginNotice { message, .. },
+        run_id: None,
     } if message == "still active")
     );
     assert!(observation.current_generation().ptr_eq(&first));
@@ -262,6 +263,7 @@ async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
     let SessionUpdate::Event {
         version: next_version,
         event,
+        ..
     } = next(&mut observation).await
     else {
         panic!("expected live event")

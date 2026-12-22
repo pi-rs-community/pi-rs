@@ -28,6 +28,7 @@ pub enum SessionResetReason {
 pub enum SessionUpdate {
     Event {
         version: SessionVersion,
+        run_id: Option<Arc<str>>,
         event: AgentSessionEvent,
     },
     Reset {
@@ -113,6 +114,7 @@ impl SessionObservation {
                         self.version.revision = event.revision;
                         return Some(SessionUpdate::Event {
                             version: self.version,
+                            run_id: event.run_id,
                             event: event.event,
                         });
                     }
@@ -167,6 +169,7 @@ impl SessionObservation {
                     self.version.revision = event.revision;
                     return Some(SessionUpdate::Event {
                         version: self.version,
+                        run_id: event.run_id,
                         event: event.event,
                     });
                 }

@@ -215,6 +215,9 @@ pub struct AgentSessionSnapshot {
 #[derive(Debug, Clone)]
 pub struct RevisionedAgentSessionEvent {
     pub revision: u64,
+    /// Durable operation ID captured at publication, when this is a run event.
+    /// High-frequency message/tool deltas are correlated by their stream/call.
+    pub run_id: Option<Arc<str>>,
     pub event: AgentSessionEvent,
 }
 
@@ -379,10 +382,19 @@ impl AgentSessionEventHub {
         );
     }
 
-    pub(crate) fn publish_agent(&self, event: AgentEvent, agent: AgentStateSnapshot) {
-        self.publish(AgentSessionEvent::Agent(Box::new(event)), |snapshot| {
-            snapshot.agent = agent;
-        });
+    pub(crate) fn publish_agent(
+        &self,
+        event: AgentEvent,
+        agent: AgentStateSnapshot,
+        run_id: Option<String>,
+    ) {
+        self.publish_with_run(
+            AgentSessionEvent::Agent(Box::new(event)),
+            run_id,
+            |snapshot| {
+                snapshot.agent = agent;
+            },
+        );
     }
 
     /// Publishes a streaming delta without cloning `AgentStateSnapshot` when the
@@ -413,7 +425,7 @@ impl AgentSessionEventHub {
         let Some(agent) = load_agent() else {
             return false;
         };
-        self.publish_agent(event, agent);
+        self.publish_agent(event, agent, None);
         true
     }
 
@@ -422,20 +434,29 @@ impl AgentSessionEventHub {
         messages: Vec<Message>,
         will_retry: bool,
         agent: AgentStateSnapshot,
+        run_id: Option<String>,
     ) {
-        self.publish(
+        self.publish_with_run(
             AgentSessionEvent::AgentEnd {
                 messages,
                 will_retry,
             },
+            run_id,
             |snapshot| snapshot.agent = agent,
         );
     }
 
-    pub(crate) fn publish_agent_settled(&self, agent: AgentStateSnapshot, aborted: bool) {
-        self.publish(AgentSessionEvent::AgentSettled { aborted }, |snapshot| {
-            snapshot.agent = agent;
-        });
+    pub(crate) fn publish_agent_settled(
+        &self,
+        agent: AgentStateSnapshot,
+        aborted: bool,
+        run_id: String,
+    ) {
+        self.publish_with_run(
+            AgentSessionEvent::AgentSettled { aborted },
+            Some(run_id),
+            |snapshot| snapshot.agent = agent,
+        );
     }
 
     pub(crate) fn publish_entry(&self, entry: SharedSessionRecord, origin: EntryAppendOrigin) {
@@ -626,7 +647,11 @@ impl AgentSessionEventHub {
     ) -> RevisionedAgentSessionEvent {
         let event = AgentSessionEvent::PluginNotice { message, level };
         let revision = self.publish(event.clone(), |_| {});
-        RevisionedAgentSessionEvent { revision, event }
+        RevisionedAgentSessionEvent {
+            revision,
+            run_id: None,
+            event,
+        }
     }
 
     pub(crate) fn publish_thinking(&self, level: ThinkingLevel, agent: AgentStateSnapshot) {
@@ -711,6 +736,15 @@ impl AgentSessionEventHub {
         event: AgentSessionEvent,
         update: impl FnOnce(&mut AgentSessionSnapshot),
     ) -> u64 {
+        self.publish_with_run(event, None, update)
+    }
+
+    fn publish_with_run(
+        &self,
+        event: AgentSessionEvent,
+        run_id: Option<String>,
+        update: impl FnOnce(&mut AgentSessionSnapshot),
+    ) -> u64 {
         let mut snapshot = self
             .snapshot
             .write()
@@ -720,7 +754,11 @@ impl AgentSessionEventHub {
         // Revision assignment and publication have the same order, including
         // concurrent queue, shell and plugin producers.
         let revision = snapshot.revision;
-        let event = RevisionedAgentSessionEvent { revision, event };
+        let event = RevisionedAgentSessionEvent {
+            revision,
+            run_id: run_id.map(Arc::from),
+            event,
+        };
         let dispatch = self.observers.enqueue(&event);
         let _ = self.sender.send(event);
         drop(snapshot);

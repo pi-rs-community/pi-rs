@@ -1,19 +1,20 @@
 //! Self-contained Ratatui parity test suite for `pi-plugin-tidy` against a mock [`TuiHost`]
 //! and [`Buffer`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use pi_core::{PluginId, ToolCallId};
+use pi_core::{PluginId, TextPhase, ToolCallId};
 use pi_plugin::ratatui::buffer::Buffer;
 use pi_plugin::ratatui::layout::Rect;
 use pi_plugin::ratatui::text::{Line, Span};
 use pi_plugin::ratatui::{
     DefaultTuiTheme, DiffRenderRequest, MarkdownContext, MarkdownOpts, RenderedBlock, RenderedView,
     ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
-    TranscriptEntryMeta, TranscriptLayout, TranscriptShellState, TranscriptToolState, TuiCopyRange,
-    TuiEffect, TuiHost, TuiKeyCode, TuiKeyEvent, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlay,
-    TuiOverlayLauncher, TuiOverlayUpdate, TuiRegistry, TuiRegistryBuilder, TuiSpotEvent, TuiTheme,
+    TranscriptEntryMeta, TranscriptLayout, TranscriptRunOutcome, TranscriptRunSummary,
+    TranscriptShellState, TranscriptToolState, TuiCopyRange, TuiEffect, TuiHost, TuiKeyCode,
+    TuiKeyEvent, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlay, TuiOverlayLauncher, TuiOverlayUpdate,
+    TuiRegistry, TuiRegistryBuilder, TuiSpotEvent, TuiTheme,
 };
 use pi_plugin::{
     ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, Environment, Plugin,
@@ -28,7 +29,6 @@ use crate::config::{
 };
 use crate::tui::chrome::{ACTION_COPY_CHIP, ACTION_GROUP_HEADER, ACTION_NESTED_FOLD_ROW};
 use crate::tui::settings_overlay::TidySettingsOverlay;
-use crate::tui::turns::TURN_ENTRY_TYPE;
 
 struct TestActivities(Vec<ActivitySnapshot>);
 
@@ -786,6 +786,8 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
             },
             meta: TranscriptEntryMeta {
                 timestamp_ms: Some(1_000),
+                entry_id: Some("entry-u1".into()),
+                run_id: Some("run-1".into()),
                 ..Default::default()
             },
         },
@@ -803,6 +805,8 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
             meta: TranscriptEntryMeta {
                 timestamp_ms: Some(2_000),
                 has_tool_calls: true,
+                entry_id: Some("entry-a1".into()),
+                run_id: Some("run-1".into()),
                 ..Default::default()
             },
         },
@@ -823,7 +827,14 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
                 preview_diff: None,
                 has_extension_override: false,
             },
-            meta: TranscriptEntryMeta::default(),
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(3_000),
+                duration_ms: Some(500),
+                entry_id: Some("entry-t1".into()),
+                run_id: Some("run-1".into()),
+                tool_started_at_ms: Some(2_500),
+                ..Default::default()
+            },
         },
         TranscriptEntry {
             index: 3,
@@ -844,12 +855,28 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
                 model: Some("claude-sonnet-4".into()),
                 duration_ms: Some(1_000),
                 output_tokens: Some(100),
+                entry_id: Some("entry-a2".into()),
+                run_id: Some("run-1".into()),
+                text_phase: Some(TextPhase::FinalAnswer),
                 ..Default::default()
             },
         },
     ];
 
-    // Simulate live turn start & settle to verify PersistCustomEntry `"pi-tidy:turn"`.
+    // Simulate live turn start & settle backed by a durable `TranscriptRunSummary` (no custom entry persistence).
+    let settled_run = TranscriptRunSummary {
+        run_id: "run-1".into(),
+        started_at_ms: 1_000,
+        finished_at_ms: Some(6_000),
+        outcome: TranscriptRunOutcome::Completed,
+        entry_ids: vec![
+            "entry-u1".into(),
+            "entry-a1".into(),
+            "entry-t1".into(),
+            "entry-a2".into(),
+        ],
+        tool_start_times: BTreeMap::from([("tool-1".into(), 2_500)]),
+    };
     reg.dispatch_tui_event(
         TuiLifecycleEvent::Agent(&pi_core::AgentEvent::TurnStart),
         1_000,
@@ -857,15 +884,18 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
     let effects = reg.dispatch_tui_event(
         TuiLifecycleEvent::AgentSettled {
             aborted: false,
+            run_id: Some("run-1"),
+            run: Some(&settled_run),
             entries: &entries,
         },
         6_000,
     );
-    assert!(effects.iter().any(|e| matches!(
-        e,
-        TuiEffect::PersistCustomEntry { custom_type, data }
-            if custom_type == TURN_ENTRY_TYPE && data["outcome"] == "completed"
-    )));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, TuiEffect::PersistCustomEntry { .. })),
+        "tidy should rely on durable session runs instead of persisting custom turn entries: {effects:?}"
+    );
 
     let host = MockHost::new(Arc::clone(&reg), entries);
     let layout = host.run_layout();
@@ -3747,4 +3777,681 @@ fn error_notice_is_not_mislabeled_as_info_when_dedupe_errors_is_off() {
         assert!(!text.contains("──"), "{raw:?}: {text}");
         assert!(!text.contains("╭─"), "{raw:?}: {text}");
     }
+}
+
+#[test]
+fn async_wakeup_run_splits_turns_without_swallowing_previous_reply_or_idle_gap() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        collapse_turns: TidyCollapseTurns::AfterRun,
+        ..TidyConfig::default()
+    });
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "review".into(),
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(1_000),
+                entry_id: Some("entry-u1".into()),
+                run_id: Some("run-1".into()),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("call-spawn"),
+                name: "spawn_agent".into(),
+                detail: Some("reviewer".into()),
+                input: Some(json!({"agent": "reviewer"}).to_string()),
+                output: Some("spawned".into()),
+                render_result: Some(json!({"isError": false})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(4_000),
+                entry_id: Some("entry-t1".into()),
+                run_id: Some("run-1".into()),
+                tool_started_at_ms: Some(2_000),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 2,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "Spawned reviewer in background.".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text(
+                    "Spawned reviewer in background.".into(),
+                )],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(10_000),
+                duration_ms: Some(2_000),
+                stop_reason: Some("stop".into()),
+                entry_id: Some("entry-a1".into()),
+                run_id: Some("run-1".into()),
+                text_phase: Some(TextPhase::FinalAnswer),
+                ..Default::default()
+            },
+        },
+        // Async subagent wake-up 488s later (no User message in between):
+        TranscriptEntry {
+            index: 3,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Custom {
+                entry: json!({
+                    "customType": "agent_settled",
+                    "content": "reviewer finished",
+                    "timestamp": 500_000
+                }),
+                fallback: "[agent_settled]\nreviewer finished".into(),
+                is_message: true,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(500_000),
+                entry_id: Some("entry-sub-1".into()),
+                run_id: Some("run-2".into()),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 4,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("call-read"),
+                name: "read".into(),
+                detail: Some("src/lib.rs".into()),
+                input: Some(json!({"path": "src/lib.rs"}).to_string()),
+                output: Some("ok".into()),
+                render_result: Some(json!({"isError": false})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(503_000),
+                entry_id: Some("entry-t2".into()),
+                run_id: Some("run-2".into()),
+                tool_started_at_ms: Some(501_000),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 5,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "Reviewer approved all changes.".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text(
+                    "Reviewer approved all changes.".into(),
+                )],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(504_000),
+                duration_ms: Some(2_000),
+                stop_reason: Some("stop".into()),
+                entry_id: Some("entry-a2".into()),
+                run_id: Some("run-2".into()),
+                text_phase: Some(TextPhase::FinalAnswer),
+                ..Default::default()
+            },
+        },
+    ];
+
+    let runs = vec![
+        TranscriptRunSummary {
+            run_id: "run-1".into(),
+            started_at_ms: 1_000,
+            finished_at_ms: Some(12_000),
+            outcome: TranscriptRunOutcome::Completed,
+            entry_ids: vec!["entry-u1".into(), "entry-t1".into(), "entry-a1".into()],
+            tool_start_times: BTreeMap::from([("call-spawn".into(), 2_000)]),
+        },
+        TranscriptRunSummary {
+            run_id: "run-2".into(),
+            started_at_ms: 500_000,
+            finished_at_ms: Some(506_000),
+            outcome: TranscriptRunOutcome::Completed,
+            entry_ids: vec!["entry-sub-1".into(), "entry-t2".into(), "entry-a2".into()],
+            tool_start_times: BTreeMap::from([("call-read".into(), 501_000)]),
+        },
+    ];
+    reg.dispatch_tui_event(
+        TuiLifecycleEvent::SessionLoaded {
+            session_entries: &[],
+            runs: &runs,
+            entries: &entries,
+        },
+        600_000,
+    );
+
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let text = layout_text(&host.run_layout());
+    assert!(text.contains("▸ took 11s"), "first run duration:\n{text}");
+    assert!(
+        text.contains("Spawned reviewer in background."),
+        "first run final reply must stay visible:\n{text}"
+    );
+    assert!(
+        text.contains("▸ took 6s"),
+        "second run must exclude idle gap:\n{text}"
+    );
+    assert!(
+        text.contains("Reviewer approved all changes."),
+        "second run final reply must stay visible:\n{text}"
+    );
+    assert!(
+        !text.contains("8m"),
+        "idle gap between runs must not inflate duration:\n{text}"
+    );
+}
+
+#[test]
+fn parallel_tool_intervals_from_run_summary_use_union_ms_on_replay() {
+    assert_parallel_tool_interval_union(false, 0, false);
+}
+
+#[test]
+fn legacy_parallel_tool_timestamps_replay_with_interval_union() {
+    assert_parallel_tool_interval_union(true, 0, false);
+}
+
+#[test]
+fn recovered_tools_do_not_count_the_gap_from_the_original_intent() {
+    assert_parallel_tool_interval_union(false, 1_000, false);
+}
+
+#[test]
+fn live_tool_timing_excludes_the_wait_before_execution() {
+    assert_parallel_tool_interval_union(false, 1_000, true);
+}
+
+fn assert_parallel_tool_interval_union(
+    legacy_batch_timestamps: bool,
+    intent_lead_ms: i64,
+    live: bool,
+) {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        collapse_turns: TidyCollapseTurns::AfterRun,
+        group_tools: true,
+        ..TidyConfig::default()
+    });
+    let make_tool = |index: usize, id: &str, start_ms: i64, end_ms: i64| {
+        let timestamp_ms = if legacy_batch_timestamps {
+            2_000
+        } else {
+            end_ms
+        };
+        TranscriptEntry {
+            index,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new(id),
+                name: "read".into(),
+                detail: Some(format!("{id}.rs")),
+                input: Some(json!({"path": format!("{id}.rs")}).to_string()),
+                output: Some("fn x() {}".into()),
+                render_result: Some(json!({"isError": false, "timestamp": timestamp_ms})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(timestamp_ms),
+                duration_ms: Some((end_ms - start_ms) as u64),
+                tool_started_at_ms: Some(start_ms - intent_lead_ms),
+                entry_id: Some(format!("entry-{id}")),
+                run_id: Some("run-par".into()),
+                ..Default::default()
+            },
+        }
+    };
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "read 3 files".into(),
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(1_000),
+                entry_id: Some("entry-u".into()),
+                run_id: Some("run-par".into()),
+                ..Default::default()
+            },
+        },
+        // Overlapping parallel tools: [2000, 5000] (3s), [2500, 6000] (3.5s), [3000, 4500] (1.5s)
+        // Union = [2000, 6000] = 4s; naive sum would be 8s.
+        make_tool(1, "t1", 2_000, 5_000),
+        make_tool(2, "t2", 2_500, 6_000),
+        make_tool(3, "t3", 3_000, 4_500),
+        TranscriptEntry {
+            index: 4,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "Read all three.".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text("Read all three.".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(6_500),
+                duration_ms: Some(1_500),
+                stop_reason: Some("stop".into()),
+                entry_id: Some("entry-a".into()),
+                run_id: Some("run-par".into()),
+                text_phase: Some(TextPhase::FinalAnswer),
+                ..Default::default()
+            },
+        },
+    ];
+    let runs = vec![TranscriptRunSummary {
+        run_id: "run-par".into(),
+        started_at_ms: 1_000,
+        finished_at_ms: (!live).then_some(8_000),
+        outcome: if live {
+            TranscriptRunOutcome::Running
+        } else {
+            TranscriptRunOutcome::Completed
+        },
+        entry_ids: vec![
+            "entry-u".into(),
+            "entry-t1".into(),
+            "entry-t2".into(),
+            "entry-t3".into(),
+            "entry-a".into(),
+        ],
+        tool_start_times: BTreeMap::from([
+            ("t1".into(), 2_000 - intent_lead_ms),
+            ("t2".into(), 2_500 - intent_lead_ms),
+            ("t3".into(), 3_000 - intent_lead_ms),
+        ]),
+    }];
+    reg.dispatch_tui_event(
+        TuiLifecycleEvent::SessionLoaded {
+            session_entries: &[],
+            runs: &runs,
+            entries: &entries,
+        },
+        10_000,
+    );
+
+    if live {
+        for entry in &entries[1..4] {
+            let TranscriptEntryKind::Tool { id, name, .. } = &entry.kind else {
+                unreachable!("tool fixture");
+            };
+            reg.dispatch_tui_event(
+                TuiLifecycleEvent::Agent(&pi_core::AgentEvent::ToolExecutionStart {
+                    tool_call_id: id.clone(),
+                    tool_name: name.clone(),
+                    args: pi_core::json::parse_raw_value(b"{}").unwrap(),
+                }),
+                entry.meta.tool_started_at_ms.unwrap(),
+            );
+        }
+        // All tools start before any finishes; end events follow completion order.
+        for index in [3, 1, 2] {
+            let entry = &entries[index];
+            let TranscriptEntryKind::Tool { id, name, .. } = &entry.kind else {
+                unreachable!("tool fixture");
+            };
+            reg.dispatch_tui_event(
+                TuiLifecycleEvent::Agent(&pi_core::AgentEvent::ToolExecutionEnd {
+                    tool_call_id: id.clone(),
+                    tool_name: name.clone(),
+                    result: Box::new(pi_core::ToolResult::text("done")),
+                    is_error: false,
+                    duration_ms: entry.meta.duration_ms,
+                }),
+                entry.meta.timestamp_ms.unwrap(),
+            );
+        }
+    }
+    let mut host = MockHost::new(Arc::clone(&reg), entries);
+    host.is_running = live;
+    host.now_ms = 8_000;
+    let text = layout_text(&host.run_layout());
+    if live {
+        assert!(text.contains("4.0s"), "tool group duration:\n{text}");
+    } else {
+        assert!(text.contains("▸ took 7s"), "{text}");
+    }
+    assert!(
+        text.contains("tools 4s"),
+        "overlapping parallel tools should union to 4s, not sum to 8s:\n{text}"
+    );
+}
+
+#[test]
+fn tool_groups_split_across_run_boundaries_when_collapse_turns_is_off() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        collapse_turns: TidyCollapseTurns::Off,
+        group_tools: true,
+        ..TidyConfig::default()
+    });
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("t1"),
+                name: "read".into(),
+                detail: Some("a.rs".into()),
+                input: Some(json!({"path": "a.rs"}).to_string()),
+                output: Some("a".into()),
+                render_result: Some(json!({"isError": false})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                run_id: Some("run-1".into()),
+                tool_started_at_ms: Some(1_000),
+                timestamp_ms: Some(2_000),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("t2"),
+                name: "read".into(),
+                detail: Some("b.rs".into()),
+                input: Some(json!({"path": "b.rs"}).to_string()),
+                output: Some("b".into()),
+                render_result: Some(json!({"isError": false})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                run_id: Some("run-2".into()),
+                tool_started_at_ms: Some(10_000),
+                timestamp_ms: Some(11_000),
+                ..Default::default()
+            },
+        },
+    ];
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let layout = host.run_layout();
+    let text = layout_text(&layout);
+    assert_eq!(
+        layout.blocks.len(),
+        2,
+        "expected 2 separate tool groups:\n{text}"
+    );
+    assert_eq!(text.matches("1 call").count(), 2, "{text}");
+    assert!(!text.contains("2 calls"), "{text}");
+}
+
+#[test]
+fn text_phase_commentary_and_aborted_run_outcome_do_not_frame_as_final_reply() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        collapse_turns: TidyCollapseTurns::AfterRun,
+        ..TidyConfig::default()
+    });
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "refactor module".into(),
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(1_000),
+                entry_id: Some("u1".into()),
+                run_id: Some("run-abort".into()),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "Let me inspect the files first...".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text(
+                    "Let me inspect the files first...".into(),
+                )],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(2_000),
+                duration_ms: Some(500),
+                stop_reason: Some("stop".into()),
+                entry_id: Some("a1".into()),
+                run_id: Some("run-abort".into()),
+                text_phase: Some(TextPhase::Commentary),
+                ..Default::default()
+            },
+        },
+    ];
+    let run = TranscriptRunSummary {
+        run_id: "run-abort".into(),
+        started_at_ms: 1_000,
+        finished_at_ms: Some(4_000),
+        outcome: TranscriptRunOutcome::Aborted,
+        entry_ids: vec!["u1".into(), "a1".into()],
+        tool_start_times: BTreeMap::new(),
+    };
+    reg.dispatch_tui_event(
+        TuiLifecycleEvent::SessionLoaded {
+            session_entries: &[],
+            runs: &[run],
+            entries: &entries,
+        },
+        5_000,
+    );
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let text = layout_text(&host.run_layout());
+    assert!(text.contains("▸ took 3s"), "{text}");
+    assert!(text.contains("interrupted"), "{text}");
+    assert!(
+        !text.contains("Let me inspect the files first..."),
+        "aborted commentary must stay folded rather than framed as a final reply:\n{text}"
+    );
+}
+
+#[test]
+fn steering_user_within_same_run_splits_segments_with_accurate_timing() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        collapse_turns: TidyCollapseTurns::AfterRun,
+        ..TidyConfig::default()
+    });
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "start task".into(),
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(1_000),
+                entry_id: Some("u1".into()),
+                run_id: Some("run-steer".into()),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("t1"),
+                name: "read".into(),
+                detail: Some("a.rs".into()),
+                input: Some(json!({"path": "a.rs"}).to_string()),
+                output: Some("a".into()),
+                render_result: Some(json!({"isError": false})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(4_000),
+                entry_id: Some("et1".into()),
+                run_id: Some("run-steer".into()),
+                tool_started_at_ms: Some(2_000),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 2,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "Read a.rs.".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text("Read a.rs.".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(5_000),
+                duration_ms: Some(2_000),
+                stop_reason: Some("stop".into()),
+                entry_id: Some("a1".into()),
+                run_id: Some("run-steer".into()),
+                text_phase: Some(TextPhase::FinalAnswer),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 3,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::User {
+                text: "actually also check b.rs".into(),
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(10_000),
+                entry_id: Some("u2".into()),
+                run_id: Some("run-steer".into()),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 4,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("t2"),
+                name: "read".into(),
+                detail: Some("b.rs".into()),
+                input: Some(json!({"path": "b.rs"}).to_string()),
+                output: Some("b".into()),
+                render_result: Some(json!({"isError": false})),
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(14_000),
+                entry_id: Some("et2".into()),
+                run_id: Some("run-steer".into()),
+                tool_started_at_ms: Some(11_000),
+                ..Default::default()
+            },
+        },
+        TranscriptEntry {
+            index: 5,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Assistant {
+                text: "Checked b.rs too.".into(),
+                thinking: String::new(),
+                segments: vec![TranscriptAssistantSegment::Text("Checked b.rs too.".into())],
+                streaming: false,
+                error: None,
+            },
+            meta: TranscriptEntryMeta {
+                timestamp_ms: Some(17_000),
+                duration_ms: Some(3_000),
+                stop_reason: Some("stop".into()),
+                entry_id: Some("a2".into()),
+                run_id: Some("run-steer".into()),
+                text_phase: Some(TextPhase::FinalAnswer),
+                ..Default::default()
+            },
+        },
+    ];
+    let run = TranscriptRunSummary {
+        run_id: "run-steer".into(),
+        started_at_ms: 1_000,
+        finished_at_ms: Some(20_000),
+        outcome: TranscriptRunOutcome::Completed,
+        entry_ids: vec![
+            "u1".into(),
+            "et1".into(),
+            "a1".into(),
+            "u2".into(),
+            "et2".into(),
+            "a2".into(),
+        ],
+        tool_start_times: BTreeMap::from([("t1".into(), 2_000), ("t2".into(), 11_000)]),
+    };
+    reg.dispatch_tui_event(
+        TuiLifecycleEvent::SessionLoaded {
+            session_entries: &[],
+            runs: &[run],
+            entries: &entries,
+        },
+        25_000,
+    );
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let text = layout_text(&host.run_layout());
+    assert!(text.contains("▸ took 6s"), "first steered segment:\n{text}");
+    assert!(
+        text.contains("▸ took 10s"),
+        "second steered segment:\n{text}"
+    );
+    assert!(text.contains("Read a.rs."), "{text}");
+    assert!(text.contains("Checked b.rs too."), "{text}");
 }

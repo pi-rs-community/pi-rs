@@ -72,7 +72,7 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         details: Some(crate::test_raw_json(
             serde_json::json!({"source": "extension"}),
         )),
-        timestamp_ms: now_ms(),
+        timestamp_ms: 1,
     };
 
     let custom_id = session.append_custom_message(custom.clone()).await.unwrap();
@@ -81,6 +81,21 @@ async fn extension_messages_and_entries_update_live_and_resumed_session_state() 
         .await
         .unwrap();
     assert_eq!(session.snapshot().name.as_deref(), Some("Core  session"));
+    // The custom entry stores its payload, not the caller's timestamp.
+    // Live/restored history uses the authoritative journal record timestamp.
+    let record_timestamp = session
+        .store()
+        .load()
+        .unwrap()
+        .entries
+        .iter()
+        .find(|record| record.id == custom_id)
+        .unwrap()
+        .timestamp_ms;
+    let custom = CustomMessage {
+        timestamp_ms: record_timestamp,
+        ..custom
+    };
     assert!(
         session
             .runtime()

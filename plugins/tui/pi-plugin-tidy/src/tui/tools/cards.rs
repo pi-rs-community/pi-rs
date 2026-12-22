@@ -125,6 +125,14 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
             .and_then(|r| r.get("durationMs"))
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
+            .or_else(|| entry.meta.duration_ms.map(|ms| ms as f64))
+            .or_else(|| {
+                entry
+                    .meta
+                    .tool_started_at_ms
+                    .zip(entry.meta.timestamp_ms)
+                    .and_then(|(s, e)| (e >= s).then_some((e - s) as f64))
+            })
             .or_else(|| started_elapsed_ms.map(|ms| ms as f64));
         let result_text = extract_result_text(output.as_deref(), render_result.as_ref());
 

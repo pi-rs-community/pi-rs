@@ -1,21 +1,21 @@
-//! Turn segmentation, delegate notice attribution, and fold-state derivation.
-
-//! Whole-turn folding, `"pi-tidy:turn"` session persistence, LLM/tool timing & metrics,
-//! final reply framing, anchored sub-agent delegate notices, and [`TidyTranscriptMiddleware`]
-//! matching `Andy8647/pi-tidy` (`turns/turn-state.ts`, `turns/turn-view.ts`, `turns/delegate-notices.ts`).
+//! Turn segmentation, delegate notice attribution, and fold-state derivation driven by
+//! durable session run projections (`TranscriptRunSummary`) and normalized `TextPhase`.
 
 use std::collections::{HashMap, HashSet};
 
+use pi_core::TextPhase;
 use pi_plugin::ratatui::{
-    TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptToolState,
-    TuiLayoutEnv,
+    TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptRunOutcome,
+    TranscriptToolState, TuiLayoutEnv,
 };
 
 use crate::config::{TidyCollapseTurns, TidyConfig};
 use crate::extension_notice::DELEGATE_NOTICE_TYPE;
 use crate::nested_calls::nested_call_ids;
 
-use super::state::{TurnLlmMetrics, TurnOutcome, TurnStore, item_message_key, union_ms};
+use super::state::{
+    TurnLlmMetrics, TurnOutcome, TurnStore, item_message_key, tool_execution_interval, union_ms,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct DelegateRun {
@@ -94,6 +94,16 @@ pub(super) fn assistant_has_thinking(entry: &TranscriptEntry) -> bool {
         || segments.iter().any(
             |seg| matches!(seg, TranscriptAssistantSegment::Thinking(t) if !t.trim().is_empty()),
         )
+}
+
+fn entry_run_id<'a>(turn_store: &'a TurnStore, entry: &'a TranscriptEntry) -> Option<&'a str> {
+    entry.meta.run_id.as_deref().or_else(|| {
+        entry
+            .meta
+            .entry_id
+            .as_deref()
+            .and_then(|eid| turn_store.run_id_for_entry(eid))
+    })
 }
 
 fn parse_delegate_notice(
@@ -178,6 +188,7 @@ pub(crate) fn derive_turns(
     }
 
     struct RawTurn {
+        run_id: Option<String>,
         root_index: Option<usize>,
         item_indices: Vec<usize>,
         has_assistant: bool,
@@ -198,17 +209,24 @@ pub(crate) fn derive_turns(
             entry.kind,
             TranscriptEntryKind::User { .. } | TranscriptEntryKind::SkillInvocation { .. }
         ) {
-            let should_open_new = raw_turns
-                .last()
-                .is_none_or(|t| t.has_assistant || t.root_index.is_some());
+            let rid = entry_run_id(turn_store, entry).map(str::to_string);
+            let should_open_new = raw_turns.last().is_none_or(|t| {
+                t.has_assistant
+                    || t.root_index.is_some()
+                    || (t.run_id.is_some() && rid.is_some() && t.run_id != rid)
+            });
             if should_open_new {
                 raw_turns.push(RawTurn {
+                    run_id: rid,
                     root_index: Some(idx),
                     item_indices: Vec::new(),
                     has_assistant: false,
                 });
             } else if let Some(last) = raw_turns.last_mut() {
                 last.root_index = Some(idx);
+                if last.run_id.is_none() {
+                    last.run_id = rid;
+                }
             }
             continue;
         }
@@ -221,19 +239,49 @@ pub(crate) fn derive_turns(
         ) {
             continue;
         }
-        if raw_turns.is_empty() {
+        let rid = entry_run_id(turn_store, entry);
+        let run_changed = match (raw_turns.last(), rid) {
+            (Some(last), Some(next_rid)) => last
+                .run_id
+                .as_deref()
+                .is_some_and(|prev_rid| prev_rid != next_rid),
+            _ => false,
+        };
+        if raw_turns.is_empty() || run_changed {
             raw_turns.push(RawTurn {
+                run_id: rid.map(str::to_string),
                 root_index: None,
                 item_indices: Vec::new(),
                 has_assistant: false,
             });
         }
         let turn = raw_turns.last_mut().unwrap();
+        if turn.run_id.is_none()
+            && let Some(next_rid) = rid
+        {
+            turn.run_id = Some(next_rid.to_string());
+        }
         if matches!(entry.kind, TranscriptEntryKind::Assistant { .. }) {
             turn.has_assistant = true;
         }
         turn.item_indices.push(idx);
     }
+
+    let raw_turns: Vec<RawTurn> = raw_turns
+        .into_iter()
+        .filter(|raw| !raw.item_indices.is_empty())
+        .collect();
+    if raw_turns.is_empty() {
+        return result;
+    }
+
+    let mut segments_per_run: HashMap<String, usize> = HashMap::new();
+    for raw in &raw_turns {
+        if let Some(ref rid) = raw.run_id {
+            *segments_per_run.entry(rid.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut seen_segments_in_run: HashMap<String, usize> = HashMap::new();
 
     let now_ms = env.now_ms;
     let total_raw = raw_turns.len();
@@ -241,9 +289,20 @@ pub(crate) fn derive_turns(
     let mut ordinal_counter = 0usize;
 
     for (raw_idx, raw) in raw_turns.into_iter().enumerate() {
-        if raw.item_indices.is_empty() {
-            continue;
-        }
+        let (seg_in_run, total_in_run) = match raw.run_id.as_deref() {
+            Some(rid) => {
+                let count = segments_per_run.get(rid).copied().unwrap_or(1);
+                let seen = seen_segments_in_run.entry(rid.to_string()).or_insert(0);
+                let cur = *seen;
+                *seen += 1;
+                (cur, count)
+            }
+            None => (0, 1),
+        };
+        let is_first_in_run = seg_in_run == 0;
+        let is_last_in_run = seg_in_run + 1 == total_in_run;
+        let matched_run = raw.run_id.as_deref().and_then(|rid| turn_store.run(rid));
+
         let mut first_assistant_index = None;
         let mut last_assistant_index = None;
         let mut latest_text_index = None;
@@ -252,23 +311,16 @@ pub(crate) fn derive_turns(
         let mut text_assistant_count = 0usize;
         let mut any_thinking = false;
         let mut any_error_stop = false;
-        let mut msg_keys: HashSet<String> = HashSet::new();
         let mut llm_intervals: Vec<(i64, i64)> = Vec::new();
+        let mut tool_intervals: Vec<(i64, i64)> = Vec::new();
         let mut tool_dur_fallback_ms = 0.0_f64;
         let mut has_tool_dur_fallback = false;
+        let mut earliest_tool_start_ms: Option<i64> = None;
+        let mut latest_tool_end_ms: Option<i64> = None;
         let mut has_streaming = false;
-
-        if let Some(root_idx) = raw.root_index
-            && let Some(k) = item_message_key(&entries[root_idx])
-        {
-            msg_keys.insert(k);
-        }
 
         for &idx in &raw.item_indices {
             let entry = &entries[idx];
-            if let Some(k) = item_message_key(entry) {
-                msg_keys.insert(k);
-            }
             match &entry.kind {
                 TranscriptEntryKind::Assistant {
                     streaming, error, ..
@@ -309,20 +361,54 @@ pub(crate) fn derive_turns(
                 } => {
                     tool_indices.push(idx);
                     tool_ids.push(id.as_str().to_string());
-                    if matches!(
+                    let is_in_flight = matches!(
                         state,
                         TranscriptToolState::Pending | TranscriptToolState::Running
-                    ) {
+                    );
+                    if is_in_flight {
                         has_streaming = true;
                     }
-                    if let Some(ms) = render_result
+                    let start_ms = entry
+                        .meta
+                        .tool_started_at_ms
+                        .or_else(|| {
+                            matched_run.and_then(|r| r.tool_start_times.get(id.as_str()).copied())
+                        })
+                        .or_else(|| turn_store.tool_start_time(id.as_str()));
+                    if let Some(s) = start_ms {
+                        earliest_tool_start_ms =
+                            Some(earliest_tool_start_ms.map_or(s, |cur| cur.min(s)));
+                    }
+                    let dur_f64 = render_result
                         .as_ref()
                         .and_then(|r| r.get("durationMs"))
                         .and_then(serde_json::Value::as_f64)
                         .filter(|v| v.is_finite() && *v >= 0.0)
-                    {
-                        tool_dur_fallback_ms += ms;
-                        has_tool_dur_fallback = true;
+                        .or_else(|| entry.meta.duration_ms.map(|ms| ms as f64));
+                    let dur_i64 = dur_f64.map(|v| v.round() as i64);
+                    if is_in_flight {
+                        if let Some(s) = start_ms {
+                            tool_intervals.push((s, now_ms.max(s)));
+                        }
+                    } else {
+                        let end_ms = entry.meta.timestamp_ms.or_else(|| {
+                            render_result
+                                .as_ref()
+                                .and_then(|r| r.get("timestamp"))
+                                .and_then(serde_json::Value::as_i64)
+                                .filter(|&ts| ts > 0)
+                        });
+                        let interval = tool_execution_interval(start_ms, end_ms, dur_i64);
+                        if let Some(end) = interval.map(|(_, end)| end).or(end_ms) {
+                            latest_tool_end_ms =
+                                Some(latest_tool_end_ms.map_or(end, |cur| cur.max(end)));
+                        }
+                        if let Some(interval) = interval {
+                            tool_intervals.push(interval);
+                        } else if let Some(ms) = dur_f64 {
+                            tool_dur_fallback_ms += ms;
+                            has_tool_dur_fallback = true;
+                        }
                     }
                 }
                 _ => {}
@@ -330,25 +416,15 @@ pub(crate) fn derive_turns(
         }
 
         let is_last_turn = raw_idx + 1 == total_raw;
+        let run_is_terminal = matched_run
+            .is_some_and(|r| r.outcome != TranscriptRunOutcome::Running)
+            || !is_last_in_run;
         let is_live_turn = is_last_turn
-            && (env.is_running || has_streaming || turn_store.active_started_at_ms.is_some());
-
-        let matched_saved = if !is_live_turn {
-            turn_store.find_saved_turn(&msg_keys)
-        } else {
-            None
-        };
-
-        let final_reply_index = last_assistant_index.filter(|&last_idx| {
-            let entry = &entries[last_idx];
-            if !assistant_has_text(entry) {
-                return false;
-            }
-            if entry.meta.has_tool_calls {
-                return false;
-            }
-            !tool_indices.iter().any(|&ti| ti > last_idx)
-        });
+            && !run_is_terminal
+            && (env.is_running
+                || has_streaming
+                || turn_store.active_started_at_ms.is_some()
+                || matched_run.is_some_and(|r| r.outcome == TranscriptRunOutcome::Running));
 
         let last_stop =
             last_assistant_index.and_then(|idx| entries[idx].meta.stop_reason.as_deref());
@@ -361,62 +437,130 @@ pub(crate) fn derive_turns(
 
         let outcome = if is_live_turn {
             TurnOutcome::Running
-        } else if let Some(saved) = matched_saved {
-            saved.outcome
+        } else if last_stop == Some("length") {
+            TurnOutcome::Incomplete
+        } else if let Some(run) = matched_run
+            && is_last_in_run
+            && run.outcome != TranscriptRunOutcome::Running
+        {
+            match run.outcome {
+                TranscriptRunOutcome::Completed => {
+                    if last_stop == Some("error") || last_has_err {
+                        TurnOutcome::Error
+                    } else if last_stop == Some("aborted") {
+                        TurnOutcome::Interrupted
+                    } else {
+                        TurnOutcome::Completed
+                    }
+                }
+                other => TurnOutcome::from(other),
+            }
         } else if last_stop == Some("error") || last_has_err {
             TurnOutcome::Error
         } else if last_stop == Some("aborted") {
             TurnOutcome::Interrupted
-        } else if last_stop == Some("length") {
-            TurnOutcome::Incomplete
-        } else if final_reply_index.is_some() || !tool_indices.is_empty() {
+        } else if last_assistant_index.is_some() || !tool_indices.is_empty() {
             TurnOutcome::Completed
         } else {
             TurnOutcome::Unknown
         };
 
-        let started_at_ms = if is_live_turn {
+        let is_eligible_final_reply = |candidate_idx: usize| -> bool {
+            let entry = &entries[candidate_idx];
+            if !assistant_has_text(entry) {
+                return false;
+            }
+            if entry.meta.has_tool_calls || entry.meta.stop_reason.as_deref() == Some("toolUse") {
+                return false;
+            }
+            if tool_indices.iter().any(|&ti| ti > candidate_idx) {
+                return false;
+            }
+            match entry.meta.text_phase {
+                Some(TextPhase::FinalAnswer) => true,
+                Some(TextPhase::Commentary) => {
+                    outcome == TurnOutcome::Completed
+                        && matches!(
+                            entry.meta.stop_reason.as_deref(),
+                            None | Some("stop" | "length")
+                        )
+                }
+                None => true,
+            }
+        };
+
+        let final_reply_index = last_assistant_index
+            .filter(|&last_idx| is_eligible_final_reply(last_idx))
+            .or_else(|| {
+                // If the trailing assistant entry carries no text and did not fail (e.g. an empty
+                // thinking-only tail), allow an earlier explicit `FinalAnswer` with no later tools.
+                let last_failed =
+                    last_has_err || matches!(last_stop, Some("error" | "aborted" | "length"));
+                if last_failed {
+                    return None;
+                }
+                latest_text_index.filter(|&idx| {
+                    entries[idx].meta.text_phase == Some(TextPhase::FinalAnswer)
+                        && is_eligible_final_reply(idx)
+                })
+            });
+
+        let started_at_ms = if is_first_in_run && let Some(run) = matched_run {
+            Some(run.started_at_ms)
+        } else if is_live_turn {
             turn_store.active_started_at_ms.or_else(|| {
                 raw.root_index
                     .and_then(|ri| entries[ri].meta.timestamp_ms)
                     .or_else(|| first_assistant_index.and_then(|ai| entries[ai].meta.timestamp_ms))
+                    .or(earliest_tool_start_ms)
             })
         } else {
-            matched_saved.map(|s| s.started_at).or_else(|| {
-                raw.root_index
-                    .and_then(|ri| entries[ri].meta.timestamp_ms)
-                    .or_else(|| first_assistant_index.and_then(|ai| entries[ai].meta.timestamp_ms))
-            })
+            raw.root_index
+                .and_then(|ri| entries[ri].meta.timestamp_ms)
+                .or_else(|| first_assistant_index.and_then(|ai| entries[ai].meta.timestamp_ms))
+                .or(earliest_tool_start_ms)
         };
 
         let ended_at_ms = if is_live_turn {
             None
+        } else if is_last_in_run && let Some(finished) = matched_run.and_then(|r| r.finished_at_ms)
+        {
+            Some(finished)
         } else {
-            matched_saved.map(|s| s.ended_at).or_else(|| {
-                last_assistant_index.and_then(|ai| {
-                    let m = &entries[ai].meta;
-                    m.timestamp_ms
-                        .map(|ts| ts.saturating_add(m.duration_ms.unwrap_or(0) as i64))
-                })
-            })
+            let last_asst_end = last_assistant_index.and_then(|ai| {
+                let m = &entries[ai].meta;
+                m.timestamp_ms
+                    .map(|ts| ts.saturating_add(m.duration_ms.unwrap_or(0) as i64))
+            });
+            match (last_asst_end, latest_tool_end_ms) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
         };
 
-        let tool_ms = if is_live_turn {
+        let tool_ms = if tool_indices.is_empty() {
+            Some(0)
+        } else if is_live_turn {
             let mut intervals = turn_store.active_tool_intervals.clone();
             for &start in turn_store.active_tool_starts.values() {
-                intervals.push((start, now_ms));
+                intervals.push((start, now_ms.max(start)));
+            }
+            if intervals.is_empty() {
+                intervals.extend(tool_intervals);
             }
             if intervals.is_empty() && has_tool_dur_fallback {
                 Some(tool_dur_fallback_ms.round() as i64)
             } else {
                 Some(union_ms(&intervals))
             }
-        } else if tool_indices.is_empty() {
-            Some(0)
+        } else if !tool_intervals.is_empty() {
+            Some(union_ms(&tool_intervals))
+        } else if has_tool_dur_fallback {
+            Some(tool_dur_fallback_ms.round() as i64)
         } else {
-            matched_saved
-                .and_then(|s| s.tool_ms)
-                .or_else(|| has_tool_dur_fallback.then(|| tool_dur_fallback_ms.round() as i64))
+            None
         };
 
         if is_live_turn && let Some(req_at) = turn_store.pending_request_at_ms {
@@ -464,16 +608,27 @@ pub(crate) fn derive_turns(
 
         let has_process = matches!(
             outcome,
-            TurnOutcome::Error | TurnOutcome::Interrupted | TurnOutcome::Incomplete
+            TurnOutcome::Error
+                | TurnOutcome::Interrupted
+                | TurnOutcome::Incomplete
+                | TurnOutcome::Declined
         ) || !tool_indices.is_empty()
             || any_error_stop
             || any_thinking
             || text_assistant_count > 1;
 
-        let turn_key = first_assistant_index
-            .and_then(|ai| item_message_key(&entries[ai]))
-            .or_else(|| raw.root_index.and_then(|ri| item_message_key(&entries[ri])))
-            .unwrap_or_else(|| format!("turn:{}", raw.item_indices[0]));
+        let turn_key = if let Some(ref rid) = raw.run_id {
+            if total_in_run == 1 {
+                format!("run:{rid}")
+            } else {
+                format!("run:{rid}:{seg_in_run}")
+            }
+        } else {
+            first_assistant_index
+                .and_then(|ai| item_message_key(&entries[ai]))
+                .or_else(|| raw.root_index.and_then(|ri| item_message_key(&entries[ri])))
+                .unwrap_or_else(|| format!("turn:{}", raw.item_indices[0]))
+        };
 
         if has_process {
             ordinal_counter += 1;

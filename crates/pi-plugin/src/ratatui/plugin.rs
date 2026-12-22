@@ -722,22 +722,30 @@ impl TuiRegistry {
     pub fn dispatch_tui_event(&self, event: TuiLifecycleEvent<'_>, now_ms: i64) -> Vec<TuiEffect> {
         let clone_event = || match &event {
             TuiLifecycleEvent::Agent(e) => TuiLifecycleEvent::Agent(e),
-            TuiLifecycleEvent::AgentSettled { aborted, entries } => {
-                TuiLifecycleEvent::AgentSettled {
-                    aborted: *aborted,
-                    entries,
-                }
-            }
+            TuiLifecycleEvent::AgentSettled {
+                aborted,
+                run_id,
+                run,
+                entries,
+            } => TuiLifecycleEvent::AgentSettled {
+                aborted: *aborted,
+                run_id: *run_id,
+                run: *run,
+                entries,
+            },
             TuiLifecycleEvent::EntryAppended { entry, entries } => {
                 TuiLifecycleEvent::EntryAppended { entry, entries }
             }
             TuiLifecycleEvent::SessionLoaded {
                 session_entries,
+                runs,
                 entries,
             } => TuiLifecycleEvent::SessionLoaded {
                 session_entries,
+                runs,
                 entries,
             },
+            TuiLifecycleEvent::RunsSynced { runs } => TuiLifecycleEvent::RunsSynced { runs },
             TuiLifecycleEvent::UsageRecorded(usage) => TuiLifecycleEvent::UsageRecorded(usage),
             TuiLifecycleEvent::Reset(reason) => TuiLifecycleEvent::Reset(*reason),
         };

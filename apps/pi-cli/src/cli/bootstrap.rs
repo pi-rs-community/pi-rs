@@ -657,6 +657,57 @@ mod tests {
     }
 
     #[test]
+    fn cwd_override_with_workspace_preset_isolates_primary_while_retaining_supplemental_roots() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canonical = fs::canonicalize(root.path()).unwrap();
+        let agent_dir = root_canonical.join("agent");
+        let main_repo = root_canonical.join("main-repo");
+        let worktree_dir = root_canonical.join("worktree-branch");
+        let shared_repo = root_canonical.join("shared-repo");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&main_repo).unwrap();
+        fs::create_dir_all(&worktree_dir).unwrap();
+        fs::create_dir_all(&shared_repo).unwrap();
+        fs::write(
+            agent_dir.join("workspaces.json"),
+            serde_json::to_vec(&json!([
+                {
+                    "name": "fullstack",
+                    "primaryRoot": main_repo,
+                    "roots": [
+                        { "name": "shared", "path": shared_repo }
+                    ]
+                }
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let parsed = cli(&[
+            "--agent-dir",
+            agent_dir.to_str().unwrap(),
+            "--cwd",
+            worktree_dir.to_str().unwrap(),
+            "--workspace",
+            "fullstack",
+        ]);
+        let config = resolve_app_config(&parsed).unwrap();
+        assert_eq!(config.cwd, worktree_dir);
+        assert_eq!(config.workspace_preset.as_deref(), Some("fullstack"));
+
+        let resolved = pi_coding::load_coding_workspace(&config).unwrap();
+        assert_eq!(resolved.spec.cwd(), worktree_dir.as_path());
+        assert_eq!(resolved.spec.primary_root().path, worktree_dir);
+        let root_paths: Vec<_> = resolved
+            .spec
+            .roots()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(root_paths, vec![worktree_dir, shared_repo]);
+    }
+
+    #[test]
     fn workspace_preset_settings_feed_config_and_tui_settings_state() {
         let root = tempfile::tempdir().unwrap();
         let root_canonical = fs::canonicalize(root.path()).unwrap();

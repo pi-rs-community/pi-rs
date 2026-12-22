@@ -30,8 +30,8 @@ pub use events::AgentEvent;
 pub use ids::{ModelId, PluginId, ProviderId, RunId, ToolCallId};
 pub use message::{
     AssistantMessage, ContentBlock, CustomMessage, CustomMessageContent, CustomMessageInput,
-    DeferredHandle, ImageContent, Message, SystemMessage, TextContent, ThinkingContent, ToolCall,
-    ToolResultMessage, UserMessage,
+    DeferredHandle, ImageContent, Message, SystemMessage, TextContent, TextPhase, ThinkingContent,
+    ToolCall, ToolResultMessage, UserMessage,
 };
 pub use model::{
     ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions, ModelInput,

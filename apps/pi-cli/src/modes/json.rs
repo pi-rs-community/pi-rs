@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use super::{poll_observation_now, shell_command};
 
-type BoundEventSender = mpsc::UnboundedSender<(GenerationHandle, AgentSessionEvent)>;
+type BoundEventSender = mpsc::UnboundedSender<(GenerationHandle, RevisionedAgentSessionEvent)>;
 
 #[derive(Default)]
 struct JsonEventStreamState {
@@ -89,7 +89,7 @@ impl JsonEventStream {
         current: &GenerationHandle,
     ) -> (
         JsonEventStreamGuard,
-        mpsc::UnboundedReceiver<(GenerationHandle, AgentSessionEvent)>,
+        mpsc::UnboundedReceiver<(GenerationHandle, RevisionedAgentSessionEvent)>,
     ) {
         self.bind_generation(current);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -145,7 +145,7 @@ impl SessionEventObserver for JsonGenerationObserver {
         if let Some(sender) = sender
             && let Some(generation) = self.generation.upgrade()
         {
-            let _ = sender.send((generation, event.event.clone()));
+            let _ = sender.send((generation, event.clone()));
         }
         Ok(())
     }
@@ -215,12 +215,12 @@ async fn run_json_with_emitter(
             tokio::select! {
                 biased;
                 Some((generation, event)) = events.recv() => {
-                    emit_wire_event(&generation, event, emit_fn)?;
+                    emit_wire_event(&generation, event.event, event.run_id.as_deref(), emit_fn)?;
                 }
                 result = &mut worker => {
                     result.map_err(|error| error.to_string())?;
                     while let Ok((generation, event)) = events.try_recv() {
-                        emit_wire_event(&generation, event, emit_fn)?;
+                        emit_wire_event(&generation, event.event, event.run_id.as_deref(), emit_fn)?;
                     }
                     break;
                 }
@@ -264,9 +264,12 @@ fn handle_json_update(
     emit_fn: &mut impl FnMut(Value),
 ) -> Result<(), String> {
     match update {
-        SessionUpdate::Event { event, .. } => {
-            emit_wire_event(&observation.current_generation(), event, emit_fn)
-        }
+        SessionUpdate::Event { event, run_id, .. } => emit_wire_event(
+            &observation.current_generation(),
+            event,
+            run_id.as_deref(),
+            emit_fn,
+        ),
         SessionUpdate::Reset {
             reason: SessionResetReason::Replacement,
             ..
@@ -281,9 +284,10 @@ fn handle_json_update(
 fn emit_wire_event(
     generation: &GenerationHandle,
     event: AgentSessionEvent,
+    run_id: Option<&str>,
     emit_fn: &mut impl FnMut(Value),
 ) -> Result<(), String> {
-    if let Some(value) = session_event_json(event, generation)? {
+    if let Some(value) = session_event_json(event, generation, run_id)? {
         emit_fn(value);
     }
     Ok(())

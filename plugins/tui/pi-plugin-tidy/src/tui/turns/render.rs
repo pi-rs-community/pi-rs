@@ -1,9 +1,5 @@
 //! Turn summary cards, open-turn rails, final reply framing, and anchored delegate notices.
 
-//! Whole-turn folding, `"pi-tidy:turn"` session persistence, LLM/tool timing & metrics,
-//! final reply framing, anchored sub-agent delegate notices, and [`TidyTranscriptMiddleware`]
-//! matching `Andy8647/pi-tidy` (`turns/turn-state.ts`, `turns/turn-view.ts`, `turns/delegate-notices.ts`).
-
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;

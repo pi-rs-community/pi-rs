@@ -540,7 +540,7 @@ async fn run_loop(
                 let mut check_resume_after_events = false;
                 for _ in 0..MAX_DRAINED_SESSION_UPDATES {
                     match next_update {
-                        Some(SessionUpdate::Event { event, .. }) => {
+                        Some(SessionUpdate::Event { event, run_id, .. }) => {
                             if let Some(status) = program_status.handle_session_event(&event) {
                                 let _ = terminal.set_auto_program_status(status);
                             }
@@ -558,8 +558,26 @@ async fn run_loop(
                             ) {
                                 check_resume_after_events = true;
                             }
+                            let synced_runs = if matches!(
+                                event,
+                                pi_session::AgentSessionEvent::AgentSettled { .. }
+                            ) {
+                                session
+                                    .history()
+                                    .shared_document()
+                                    .ok()
+                                    .map(|doc| {
+                                        crate::tui::ratatui_host::summarize_transcript_runs(&doc)
+                                    })
+                            } else {
+                                None
+                            };
                             app.viewport.screen_selection = None;
-                            app.apply_session_event(event);
+                            app.apply_session_event_with_runs(
+                                event,
+                                run_id.map(|id| id.to_string()),
+                                synced_runs,
+                            );
                             applied_events = true;
                         }
                         Some(SessionUpdate::Reset { version, reason: SessionResetReason::Replacement, snapshot }) => {

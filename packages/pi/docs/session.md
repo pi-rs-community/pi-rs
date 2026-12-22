@@ -93,8 +93,10 @@ all `async fn`:
 ## Session ownership and read views
 
 Long-lived frontends use `Session::observe()` for the initial `AgentSessionSnapshot` and subsequent
-`SessionUpdate` values. `Event` carries an `AgentSessionEvent` and `(epoch, revision)`; `Reset`
-supplies an authoritative `AgentSessionSnapshot` after replacement or lag. Reload increments the
+`SessionUpdate` values. `Event` carries an `AgentSessionEvent`, `(epoch, revision)`, and a durable
+`run_id` on run-bearing events. The publisher captures that ID; it does not change if another
+run starts before delivery. Streaming deltas are correlated by stream or tool call.
+`Reset` supplies an authoritative `AgentSessionSnapshot` after replacement or lag. Reload increments the
 epoch even when the session ID stays the same. `SessionObservation` handles subscription switching
 and revision filtering; frontends own their presentation. `observation.snapshot()` is the baseline
 from subscription or the last reset, not a continuously reduced view; `observation.current_generation()`

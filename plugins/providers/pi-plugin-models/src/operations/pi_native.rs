@@ -200,10 +200,7 @@ pub(super) fn parse_image_response(body: &Value) -> Result<Vec<ContentBlock>, Pr
                         "Pi Image returned an invalid text block at index {index}"
                     )));
                 };
-                output.push(ContentBlock::Text(TextContent {
-                    text: text.to_owned(),
-                    text_signature: None,
-                }));
+                output.push(ContentBlock::Text(TextContent::new(text)));
             }
             Some("image") => {
                 let data = item_obj

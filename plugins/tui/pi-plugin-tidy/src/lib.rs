@@ -7,8 +7,8 @@
 //!   bash highlighter, diff context trimmer, Nerd Font icons, and headless `Presentation` IR
 //!   presenters.
 //! - **TUI build (`features = ["ratatui"]`):** implements [`pi_plugin::ratatui::TuiPlugin`],
-//!   registering `TidyTranscriptMiddleware` (whole-turn folding, `"pi-tidy:turn"` session
-//!   persistence, 3-level tool & thinking groups, error dedupe, anchored delegate notices,
+//!   registering `TidyTranscriptMiddleware` (whole-turn folding driven by durable session run
+//!   projections, 3-level tool & thinking groups, error dedupe, anchored delegate notices,
 //!   final-reply/user/shell/summary/skill framing), `TidyToolWidgetRenderer`,
 //!   `TidyMessageWidgetRenderer`, `TidyMarkdownMiddleware` (hex swatches, LaTeX environments,
 //!   code-block rules & copy chips, blockquote copy chips), `TidyCopyFilter`, and the live-preview

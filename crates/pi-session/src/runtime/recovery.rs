@@ -822,7 +822,7 @@ impl Generation {
             .activity
             .finish_run(self.runtime.agent(), &run_id, &result)
             .await;
-        self.emit_agent_settled().await;
+        self.emit_agent_settled(run_id).await;
         match (result, finish_result) {
             (Ok(outcome), Ok(())) => Ok(ResumeOutcome::Completed(Some(outcome))),
             (Err(error), _) => Err(error),
