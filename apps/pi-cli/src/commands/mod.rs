@@ -10,6 +10,8 @@ pub(crate) mod daemon_ops;
 pub(crate) mod daemon_service;
 #[cfg(feature = "daemon")]
 pub(crate) mod daemon_signals;
+#[cfg(feature = "daemon")]
+pub(crate) mod qr;
 pub(crate) mod doctor;
 pub(crate) mod mcp;
 pub(crate) mod mcp_oauth;

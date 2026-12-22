@@ -24,7 +24,8 @@ pub use interactive::{
     SubscriberGuard, UnifiedSessionSummary,
 };
 pub use remote::{
-    REMOTE_PROTOCOL_VERSION, RemoteGateway, RemoteGatewayConfig, RemoteGatewayHandle,
-    RemoteGatewayState, RemoteTlsConfig,
+    BonjourAdvertisement, REMOTE_PROTOCOL_VERSION, RemoteGateway, RemoteGatewayConfig,
+    RemoteGatewayHandle, RemoteGatewayState, RemoteTlsConfig, ensure_self_signed_tls,
+    generate_self_signed_p256_pem,
 };
 pub use pi_daemon_kernel::*;

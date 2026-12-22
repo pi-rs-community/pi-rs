@@ -366,6 +366,12 @@ pub(crate) enum DaemonCommand {
         /// Optional TLS private key PEM path for native HTTPS/WSS on the Remote Gateway.
         #[arg(long, env = "PI_DAEMON_REMOTE_TLS_KEY")]
         remote_tls_key: Option<PathBuf>,
+        /// Automatically generate and persist a self-signed ECDSA P-256 TLS certificate under `<agent-dir>/daemon/remote-tls/` for zero-config HTTPS/WSS with QR certificate pinning.
+        #[arg(long, env = "PI_DAEMON_REMOTE_TLS_AUTO")]
+        remote_tls_auto: bool,
+        /// Disable LAN Bonjour / mDNS (`_pie-daemon._tcp`) advertisement when binding a non-loopback `--remote-addr`.
+        #[arg(long, env = "PI_DAEMON_REMOTE_NO_BONJOUR")]
+        remote_no_bonjour: bool,
         /// Advertised client route URLs embedded in remote pairing URIs (repeatable or comma-separated).
         #[arg(long = "remote-route", env = "PI_DAEMON_REMOTE_ROUTES", value_delimiter = ',')]
         remote_routes: Vec<String>,
@@ -408,6 +414,12 @@ pub(crate) enum DaemonCommand {
         /// Optional TLS private key PEM path for native HTTPS/WSS on the Remote Gateway.
         #[arg(long, env = "PI_DAEMON_REMOTE_TLS_KEY")]
         remote_tls_key: Option<PathBuf>,
+        /// Automatically generate and persist a self-signed ECDSA P-256 TLS certificate under `<agent-dir>/daemon/remote-tls/` for zero-config HTTPS/WSS with QR certificate pinning.
+        #[arg(long, env = "PI_DAEMON_REMOTE_TLS_AUTO")]
+        remote_tls_auto: bool,
+        /// Disable LAN Bonjour / mDNS (`_pie-daemon._tcp`) advertisement when binding a non-loopback `--remote-addr`.
+        #[arg(long, env = "PI_DAEMON_REMOTE_NO_BONJOUR")]
+        remote_no_bonjour: bool,
         /// Advertised client route URLs embedded in remote pairing URIs (repeatable or comma-separated).
         #[arg(long = "remote-route", env = "PI_DAEMON_REMOTE_ROUTES", value_delimiter = ',')]
         remote_routes: Vec<String>,

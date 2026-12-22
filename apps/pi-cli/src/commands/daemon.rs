@@ -43,6 +43,8 @@ struct RemoteStartOptions {
     addr: Option<SocketAddr>,
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
+    tls_auto: bool,
+    no_bonjour: bool,
     routes: Vec<String>,
     allow_roots: Vec<PathBuf>,
 }
@@ -55,33 +57,55 @@ impl RemoteStartOptions {
                     .to_owned(),
             );
         }
+        if self.tls_auto && self.tls_cert.is_some() {
+            return Err(
+                "`--remote-tls-auto` cannot be combined with `--remote-tls-cert` / `--remote-tls-key`"
+                    .to_owned(),
+            );
+        }
         if self.addr.is_none()
-            && (self.tls_cert.is_some() || !self.routes.is_empty() || !self.allow_roots.is_empty())
+            && (self.tls_cert.is_some()
+                || self.tls_auto
+                || self.no_bonjour
+                || !self.routes.is_empty()
+                || !self.allow_roots.is_empty())
         {
             return Err(
-                "`--remote-addr` is required when using `--remote-tls-*`, `--remote-route`, or `--remote-allow-root`"
+                "`--remote-addr` is required when using `--remote-tls-*`, `--remote-no-bonjour`, `--remote-route`, or `--remote-allow-root`"
                     .to_owned(),
             );
         }
         Ok(())
     }
 
-    fn to_gateway_config(&self, agent_dir: &Path) -> Option<RemoteGatewayConfig> {
-        let bind_addr = self.addr?;
+    fn to_gateway_config(
+        &self,
+        agent_dir: &Path,
+    ) -> Result<Option<RemoteGatewayConfig>, pi_daemon::DaemonError> {
+        let Some(bind_addr) = self.addr else {
+            return Ok(None);
+        };
         let tls = match (&self.tls_cert, &self.tls_key) {
             (Some(cert), Some(key)) => Some(RemoteTlsConfig {
                 cert_pem_path: cert.clone(),
                 key_pem_path: key.clone(),
             }),
+            _ if self.tls_auto => {
+                let mut san_entries = self.routes.clone();
+                san_entries.push(bind_addr.ip().to_string());
+                Some(pi_daemon::ensure_self_signed_tls(agent_dir, &san_entries)?)
+            }
             _ => None,
         };
-        Some(RemoteGatewayConfig {
+        let advertise_bonjour = !self.no_bonjour && !bind_addr.ip().is_loopback();
+        Ok(Some(RemoteGatewayConfig {
             bind_addr,
             advertised_routes: self.routes.clone(),
             allowed_roots: self.allow_roots.clone(),
             blobs_dir: agent_dir.join("daemon").join("remote-blobs"),
             tls,
-        })
+            advertise_bonjour,
+        }))
     }
 }
 
@@ -99,6 +123,8 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             remote_addr,
             remote_tls_cert,
             remote_tls_key,
+            remote_tls_auto,
+            remote_no_bonjour,
             remote_routes,
             remote_allow_roots,
             direct,
@@ -109,6 +135,8 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
                 addr: *remote_addr,
                 tls_cert: remote_tls_cert.clone(),
                 tls_key: remote_tls_key.clone(),
+                tls_auto: *remote_tls_auto,
+                no_bonjour: *remote_no_bonjour,
                 routes: remote_routes.clone(),
                 allow_roots: remote_allow_roots.clone(),
             };
@@ -135,6 +163,8 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
             remote_addr,
             remote_tls_cert,
             remote_tls_key,
+            remote_tls_auto,
+            remote_no_bonjour,
             remote_routes,
             remote_allow_roots,
         } => {
@@ -143,6 +173,8 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
                 addr: *remote_addr,
                 tls_cert: remote_tls_cert.clone(),
                 tls_key: remote_tls_key.clone(),
+                tls_auto: *remote_tls_auto,
+                no_bonjour: *remote_no_bonjour,
                 routes: remote_routes.clone(),
                 allow_roots: remote_allow_roots.clone(),
             };
@@ -589,6 +621,12 @@ async fn run_start(
     }
     if let Some(ref key) = remote.tls_key {
         cmd.arg("--remote-tls-key").arg(key);
+    }
+    if remote.tls_auto {
+        cmd.arg("--remote-tls-auto");
+    }
+    if remote.no_bonjour {
+        cmd.arg("--remote-no-bonjour");
     }
     for route in &remote.routes {
         cmd.arg("--remote-route").arg(route);
@@ -1817,7 +1855,7 @@ async fn run_single_daemon_worker(
         engine_options,
     )?;
 
-    let remote_gateway_handle = if let Some(gw_cfg) = remote.to_gateway_config(&agent_dir) {
+    let remote_gateway_handle = if let Some(gw_cfg) = remote.to_gateway_config(&agent_dir)? {
         let mut interactive = InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner_arc));
         if let Some(ms) = idle_ttl_ms {
             interactive = interactive.with_idle_ttl(Duration::from_millis(ms));
@@ -2305,6 +2343,9 @@ async fn run_pair(
                 serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
             );
         } else {
+            if let Some(qr) = super::qr::render_terminal_qr(&report.pairing_uri) {
+                println!("{qr}");
+            }
             println!(
                 "Remote device pairing code (role `{}`): {}",
                 report.role.as_str(),
@@ -2314,6 +2355,9 @@ async fn run_pair(
             println!("  Pairing URI: {}", report.pairing_uri);
             if let Some(ref gw) = report.remote_gateway {
                 println!("  Gateway:     {}://{}", gw.scheme, gw.listen_addr);
+                if let Some(ref pin) = gw.cert_spki_fingerprint {
+                    println!("  TLS Pin:     {pin}");
+                }
             } else {
                 println!(
                     "  Note:        remote gateway is not listening (restart daemon with `--remote-addr <addr>`)."
@@ -3110,5 +3154,14 @@ mod tests {
             ..Default::default()
         };
         assert!(orphan_route.validate().is_err());
+
+        let conflicting_tls = RemoteStartOptions {
+            addr: Some("127.0.0.1:0".parse().unwrap()),
+            tls_cert: Some(PathBuf::from("/tmp/cert.pem")),
+            tls_key: Some(PathBuf::from("/tmp/key.pem")),
+            tls_auto: true,
+            ..Default::default()
+        };
+        assert!(conflicting_tls.validate().is_err());
     }
 }

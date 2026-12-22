@@ -42,6 +42,7 @@ pi-settings.workspace = true
 pi-utils.workspace = true
 pi-workspace = { workspace = true, features = ["plugin", "session"] }
 regex = "1.13.1"
+ring = "0.17.14"
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

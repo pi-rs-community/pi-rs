@@ -4,9 +4,14 @@
 //! (projects, sessions, root-confined Git/files, blobs, approvals, models), and
 //! multiplexed `/v1/ws` live session streaming with `epoch + fromSeqExclusive` replay.
 
+pub mod bonjour;
 pub mod protocol;
+pub mod tls_auto;
 pub mod workspace_api;
 pub mod ws;
+
+pub use bonjour::BonjourAdvertisement;
+pub use tls_auto::{ensure_self_signed_tls, generate_self_signed_p256_pem};
 
 use std::fmt::Write as _;
 use std::fs;
@@ -74,6 +79,7 @@ pub struct RemoteGatewayConfig {
     pub allowed_roots: Vec<PathBuf>,
     pub blobs_dir: PathBuf,
     pub tls: Option<RemoteTlsConfig>,
+    pub advertise_bonjour: bool,
 }
 
 impl RemoteGatewayConfig {
@@ -84,6 +90,7 @@ impl RemoteGatewayConfig {
             allowed_roots: Vec::new(),
             blobs_dir: agent_dir.join("daemon").join("remote-blobs"),
             tls: None,
+            advertise_bonjour: false,
         }
     }
 }
@@ -108,6 +115,7 @@ pub struct RemoteGatewayHandle {
     shutdown_tx: watch::Sender<bool>,
     server_task: tokio::task::JoinHandle<()>,
     evict_task: tokio::task::JoinHandle<()>,
+    bonjour: Option<BonjourAdvertisement>,
 }
 
 impl RemoteGatewayHandle {
@@ -134,6 +142,9 @@ impl RemoteGatewayHandle {
 
     /// Signals graceful gateway shutdown and closes all active interactive sessions & sockets.
     pub async fn shutdown(self) {
+        if let Some(bonjour) = self.bonjour {
+            bonjour.stop();
+        }
         let _ = self.shutdown_tx.send(true);
         self.active_ws.shutdown_all();
         self.interactive.shutdown_all().await;
@@ -178,8 +189,24 @@ impl RemoteGateway {
         let runtime_info = RemoteGatewayRuntimeInfo {
             listen_addr: local_addr,
             scheme: scheme.to_owned(),
-            cert_spki_fingerprint,
+            cert_spki_fingerprint: cert_spki_fingerprint.clone(),
             routes,
+        };
+
+        let bonjour = if config.advertise_bonjour {
+            let service_name = std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .unwrap_or_else(|_| "pi-daemon".to_owned());
+            let host_id = auth.ensure_host_id(pi_utils::time::unix_timestamp_ms())?;
+            BonjourAdvertisement::start(
+                &service_name,
+                local_addr.port(),
+                &host_id,
+                scheme,
+                cert_spki_fingerprint.as_deref(),
+            )
+        } else {
+            None
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -251,6 +278,7 @@ impl RemoteGateway {
             shutdown_tx,
             server_task,
             evict_task,
+            bonjour,
         })
     }
 }
