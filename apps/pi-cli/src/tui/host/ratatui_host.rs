@@ -973,7 +973,7 @@ pub(in crate::tui) fn summarize_transcript_runs(
                 pi_session::RunOutcome::Running => {
                     pi_plugin::ratatui::TranscriptRunOutcome::Running
                 }
-                pi_session::RunOutcome::Completed => {
+                pi_session::RunOutcome::Completed | pi_session::RunOutcome::Suspended => {
                     pi_plugin::ratatui::TranscriptRunOutcome::Completed
                 }
                 pi_session::RunOutcome::Aborted => {

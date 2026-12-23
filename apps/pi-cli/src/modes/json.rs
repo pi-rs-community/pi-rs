@@ -169,7 +169,9 @@ async fn run_json_with_emitter(
 ) -> Result<(), String> {
     let worker = async {
         if resume_run {
-            if session.pending_recovery().is_some() {
+            if session.can_continue_suspended() {
+                let _ = session.continue_suspended().await?;
+            } else if session.pending_recovery().is_some() {
                 if let ResumeOutcome::CircuitBroken { attempts, .. } =
                     session.resume_interrupted(ReplayOptions::default()).await?
                 {

@@ -61,7 +61,10 @@ pub fn session_event_json(
             event.as_ref(),
             AgentEvent::MessageUpdate { .. } | AgentEvent::ToolExecutionUpdate { .. }
         ),
-        AgentSessionEvent::AgentEnd { .. } | AgentSessionEvent::AgentSettled { .. } => true,
+        AgentSessionEvent::AgentEnd { .. }
+        | AgentSessionEvent::AgentSettled { .. }
+        | AgentSessionEvent::SuspendRequested { .. }
+        | AgentSessionEvent::SessionSuspended { .. } => true,
         _ => false,
     };
     let mut value = match event {
@@ -77,6 +80,12 @@ pub fn session_event_json(
         } => json!({"type":"agent_end","messages":messages,"willRetry":will_retry}),
         AgentSessionEvent::AgentSettled { aborted } => {
             json!({"type":"agent_settled", "aborted":aborted})
+        }
+        AgentSessionEvent::SuspendRequested { reason } => {
+            json!({"type":"suspend_requested", "reason":reason})
+        }
+        AgentSessionEvent::SessionSuspended { reason } => {
+            json!({"type":"session_suspended", "reason":reason})
         }
         AgentSessionEvent::QueueUpdate {
             origin,

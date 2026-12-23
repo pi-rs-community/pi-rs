@@ -148,6 +148,7 @@ async fn started_delivery_keeps_its_journal_identity_until_commit_and_restores_o
                 agent,
                 &run,
                 &Err(SessionError::Runtime("delivery interrupted".into())),
+                None,
             )
             .await
             .unwrap();
@@ -950,6 +951,7 @@ async fn message_started_serializes_with_concurrent_edit_queue_and_never_commits
                 stop: AgentLoopStop::Completed,
                 suspend_reason: None,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -1168,6 +1170,7 @@ async fn finish_run_keeps_pending_messages_visible_during_slow_journal_io() {
                     &agent,
                     &run_id,
                     &Err(SessionError::Runtime("interrupted".into())),
+                    None,
                 )
                 .await
         }
@@ -1258,6 +1261,7 @@ async fn finish_run_publishes_cleared_queue_snapshot_when_requeue_write_fails() 
                     &agent,
                     &run_id,
                     &Err(SessionError::Runtime("interrupted".into())),
+                    None,
                 )
                 .await
         }

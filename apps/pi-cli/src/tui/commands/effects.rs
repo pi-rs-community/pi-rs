@@ -54,13 +54,19 @@ pub(in crate::tui) fn spawn_effect(
         app.transcript.working_started_at = Some(Instant::now());
         app.status = "Working...".to_string();
     } else if is_continue
-        && (app.session.pending_recovery.is_some()
+        && (app.session.suspended.is_some()
+            || session.can_continue_suspended()
+            || app.session.pending_recovery.is_some()
             || session.has_pending_messages()
             || session.can_continue_stopped())
     {
         app.transcript.awaiting_assistant = true;
         app.transcript.working_started_at = Some(Instant::now());
-        app.status = "Resuming interrupted run...".to_string();
+        app.status = if app.session.suspended.is_some() || session.can_continue_suspended() {
+            "Resuming paused run...".to_string()
+        } else {
+            "Resuming interrupted run...".to_string()
+        };
     }
     let epoch = app.session.epoch;
     tokio::spawn(async move {
@@ -138,7 +144,34 @@ pub(in crate::tui) async fn run_effect(
         }
         return Ok("Reloaded complete session generation".to_string());
     }
+    if input == "/pause" || input.starts_with("/pause ") {
+        let reason_arg = input.strip_prefix("/pause").map(str::trim).unwrap_or("");
+        let summary = if reason_arg.is_empty() {
+            "Paused by user"
+        } else {
+            reason_arg
+        };
+        return if session.suspend(pi_core::SuspendReason::user_paused(summary)) {
+            Ok("Pausing after current step...".to_string())
+        } else if session.is_suspending() {
+            Ok("Pause already requested; waiting for safepoint...".to_string())
+        } else if session.suspended_reason().is_some() {
+            Ok("Session is already paused (/continue to resume)".to_string())
+        } else {
+            Ok("No active run to pause".to_string())
+        };
+    }
     if input == "/continue" {
+        if session.can_continue_suspended() {
+            let outcome = session
+                .continue_suspended()
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok(match outcome {
+                PromptOutcome::Handled => "No paused run to continue".to_string(),
+                other => prompt_outcome_status(other),
+            });
+        }
         if session.pending_recovery().is_some() {
             return match session
                 .resume_interrupted(pi_session::ReplayOptions::default())

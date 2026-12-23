@@ -244,6 +244,7 @@ impl SessionFixture {
                     run_id,
                     outcome: OperationOutcome::Completed,
                     error: None,
+                    suspend_reason: None,
                 }),
             }))?;
         }

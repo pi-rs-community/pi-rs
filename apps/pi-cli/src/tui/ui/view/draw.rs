@@ -924,9 +924,11 @@ pub(in crate::tui) fn draw_context_panel(
     } else if suggestions.is_empty() {
         let mut queue_lines = Vec::new();
         let show_recovery = !app.session.is_running && app.session.pending_recovery.is_some();
+        let show_suspended =
+            !app.session.is_running && !show_recovery && app.session.suspended.is_some();
         let has_queue =
             !app.session.queue.steering.is_empty() || !app.session.queue.follow_up.is_empty();
-        if show_recovery || has_queue {
+        if show_recovery || show_suspended || has_queue {
             queue_lines.push(Line::default());
         }
         if !app.session.is_running
@@ -934,6 +936,11 @@ pub(in crate::tui) fn draw_context_panel(
         {
             let warn = active_theme.fg(theme::FgToken::Warning);
             queue_lines.push(pending_recovery_banner_line(recovery, warn, dim));
+        } else if show_suspended
+            && let Some(ref reason) = app.session.suspended
+        {
+            let warn = active_theme.fg(theme::FgToken::Warning);
+            queue_lines.push(suspended_banner_line(reason, warn, dim));
         }
         if has_queue {
             for text in &app.session.queue.steering {
@@ -976,6 +983,26 @@ pub(in crate::tui) fn draw_context_panel(
         return;
     };
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn suspended_banner_line(
+    reason: &pi_core::SuspendReason,
+    warn_style: Style,
+    dim_style: Style,
+) -> Line<'static> {
+    let summary = reason.summary.trim();
+    let label = if summary.is_empty() {
+        " ‖ Paused".to_string()
+    } else {
+        format!(" ‖ Paused: {summary}")
+    };
+    Line::from(vec![
+        Span::styled(label, warn_style),
+        Span::styled(
+            " · /continue to resume · enter prompt to start fresh",
+            dim_style,
+        ),
+    ])
 }
 
 fn pending_recovery_banner_line(

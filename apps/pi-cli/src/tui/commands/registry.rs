@@ -53,10 +53,16 @@ pub(in crate::tui) const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
         help_description: "list or open sessions",
     },
     BuiltinSlashCommand {
+        invocation: "/pause",
+        argument_hint: Some("[reason]"),
+        completion_description: "pause active run at safepoint",
+        help_description: "pause the active run cleanly after the current step",
+    },
+    BuiltinSlashCommand {
         invocation: "/continue",
         argument_hint: None,
-        completion_description: "continue interrupted run",
-        help_description: "continue an interrupted run with safe tool replay",
+        completion_description: "continue paused or interrupted run",
+        help_description: "continue a paused, interrupted, or stopped run",
     },
     BuiltinSlashCommand {
         invocation: "/reload",

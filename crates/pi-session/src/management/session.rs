@@ -150,6 +150,12 @@ impl Session {
         self.current().is_idle()
     }
 
+    /// Returns whether an admitted run is actively in flight (including pre-`agent_start`
+    /// hooks such as `before_agent_start`).
+    pub fn has_active_run(&self) -> bool {
+        self.current().accepts_live_messages()
+    }
+
     /// Returns whether any product message queue contains pending input.
     pub fn has_pending_messages(&self) -> bool {
         self.current().has_pending_messages()
@@ -579,6 +585,15 @@ impl Session {
     /// Continues a settled session whose last turn stopped via manual abort or error,
     /// refreshing a stale idle generation first.
     pub async fn continue_stopped(&self) -> Result<PromptOutcome, SessionError> {
+        self.continue_stopped_on_admission(|| {}).await
+    }
+
+    /// Continues a settled stopped session, invoking `admitted` before the run
+    /// starts streaming so callers (e.g. RPC) can acknowledge admission immediately.
+    pub async fn continue_stopped_on_admission(
+        &self,
+        admitted: impl FnOnce() + Send,
+    ) -> Result<PromptOutcome, SessionError> {
         let abort_epoch = self.submission_abort_epoch_value();
         let generation = self.current();
         generation.ensure_open()?;
@@ -594,7 +609,7 @@ impl Session {
             match self
                 .run_submission_at_epoch(
                     SessionSubmission::ContinueStopped,
-                    || {},
+                    admitted,
                     abort_epoch,
                     &[],
                 )
@@ -608,9 +623,18 @@ impl Session {
 
     /// Continues a cooperatively suspended session in place without inserting a new user message.
     pub async fn continue_suspended(&self) -> Result<PromptOutcome, SessionError> {
+        self.continue_suspended_on_admission(|| {}).await
+    }
+
+    /// Continues a cooperatively suspended session, invoking `admitted` before the
+    /// resumed run starts streaming so callers (e.g. RPC) can acknowledge immediately.
+    pub async fn continue_suspended_on_admission(
+        &self,
+        admitted: impl FnOnce() + Send,
+    ) -> Result<PromptOutcome, SessionError> {
         Ok(
             match self
-                .continue_suspended_with_receipt(|| {}, self.submission_abort_epoch_value(), &[])
+                .continue_suspended_with_receipt(admitted, self.submission_abort_epoch_value(), &[])
                 .await?
             {
                 Some(outcome) => PromptOutcome::Agent(outcome),
@@ -966,6 +990,26 @@ impl Session {
     /// Requests cooperative safepoint suspension of the active run without aborting in-flight tools.
     pub fn suspend(&self, reason: pi_core::SuspendReason) -> bool {
         self.current().suspend(reason)
+    }
+
+    /// Returns the structured reason if this session is currently paused at a resumable safepoint.
+    pub fn suspended_reason(&self) -> Option<pi_core::SuspendReason> {
+        self.current().suspended_reason()
+    }
+
+    /// Returns whether a cooperative safepoint pause has been requested for the active run.
+    pub fn is_suspending(&self) -> bool {
+        self.current().is_suspending()
+    }
+
+    /// Returns whether this session is paused at a safepoint and can resume via [`Self::continue_suspended`].
+    pub fn can_continue_suspended(&self) -> bool {
+        self.current().can_continue_suspended()
+    }
+
+    /// Clears the paused banner state without mutating conversation history.
+    pub fn clear_suspended(&self) {
+        self.current().clear_suspended();
     }
 
     /// Requests cooperative background detachment of active tools in the current batch without

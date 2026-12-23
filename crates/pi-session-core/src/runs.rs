@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use pi_core::SuspendReason;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
 pub enum RunOutcome {
     Running,
     Completed,
+    Suspended,
     Aborted,
     Failed,
     Declined,
@@ -25,6 +27,7 @@ impl From<OperationOutcome> for RunOutcome {
     fn from(outcome: OperationOutcome) -> Self {
         match outcome {
             OperationOutcome::Completed => Self::Completed,
+            OperationOutcome::Suspended => Self::Suspended,
             OperationOutcome::Aborted => Self::Aborted,
             OperationOutcome::Failed => Self::Failed,
             OperationOutcome::Declined => Self::Declined,
@@ -46,6 +49,8 @@ pub struct RunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
     pub outcome: RunOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_reason: Option<SuspendReason>,
     #[serde(default)]
     pub entry_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -91,6 +96,7 @@ pub fn summarize_runs(document: &SessionDocument, lane: Option<&str>) -> Vec<Run
                         started_at: record.timestamp_ms,
                         finished_at: None,
                         outcome: RunOutcome::Running,
+                        suspend_reason: None,
                         entry_ids: Vec::new(),
                         tool_start_times: BTreeMap::new(),
                     });
@@ -158,11 +164,15 @@ pub fn summarize_runs(document: &SessionDocument, lane: Option<&str>) -> Vec<Run
                 }
             }
             LaneRecordEntry::OperationFinished {
-                run_id, outcome, ..
+                run_id,
+                outcome,
+                suspend_reason,
+                ..
             } => {
                 if let Some(&idx) = index_by_id.get(run_id) {
                     runs[idx].finished_at = Some(record.timestamp_ms);
                     runs[idx].outcome = RunOutcome::from(*outcome);
+                    runs[idx].suspend_reason = suspend_reason.clone();
                 }
             }
             LaneRecordEntry::Usage(usage) => {
@@ -317,6 +327,7 @@ mod tests {
                         run_id: "run-1".to_owned(),
                         outcome: OperationOutcome::Completed,
                         error: None,
+                        suspend_reason: None,
                     },
                 ),
                 // Later async subagent wake-up run after a long idle gap:
@@ -354,6 +365,7 @@ mod tests {
                         run_id: "run-2".to_owned(),
                         outcome: OperationOutcome::Completed,
                         error: None,
+                        suspend_reason: None,
                     },
                 ),
             ],
@@ -389,5 +401,60 @@ mod tests {
         assert_eq!(runs[1].finished_at, Some(506_000));
         assert_eq!(runs[1].outcome, RunOutcome::Completed);
         assert_eq!(runs[1].entry_ids, vec!["entry-sub-1", "entry-asst-3"]);
+    }
+
+    #[test]
+    fn suspended_operation_finished_round_trips_and_projects_run_summary() {
+        let reason = SuspendReason::user_paused("Paused before next step").with_suspend_id("sp-1");
+        let start = make_record(
+            "run-susp",
+            1,
+            10_000,
+            LaneRecordEntry::OperationStarted {
+                source_leaf_id: None,
+                intent: OperationIntent::Run {
+                    original_prompt: Vec::new(),
+                    initial_messages: Vec::new(),
+                    system_prompt_override: None,
+                    resume_data: None,
+                },
+            },
+        );
+        let finish = make_record(
+            "fin-susp",
+            2,
+            20_000,
+            LaneRecordEntry::OperationFinished {
+                run_id: "run-susp".to_owned(),
+                outcome: OperationOutcome::Suspended,
+                error: None,
+                suspend_reason: Some(reason.clone()),
+            },
+        );
+        let header = SessionHeader::new("sess-susp");
+        let text = crate::codec::encode_session_jsonl(
+            &header,
+            &[
+                crate::SessionMutation::Record {
+                    record: start.clone(),
+                },
+                crate::SessionMutation::Record {
+                    record: finish.clone(),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(text.contains("\"outcome\":\"suspended\""));
+        assert!(text.contains("\"suspendReason\""));
+
+        let decoded = crate::codec::decode_jsonl_slice(text.as_bytes()).unwrap();
+        let document = decoded.into_document();
+        assert_eq!(document.records.len(), 2);
+        assert_eq!(document.records[1], finish);
+
+        let runs = summarize_main_lane_runs(&document);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome, RunOutcome::Suspended);
+        assert_eq!(runs[0].suspend_reason, Some(reason));
     }
 }

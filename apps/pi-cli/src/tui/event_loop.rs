@@ -231,7 +231,9 @@ async fn run_loop(
     let (preview_sender, mut preview_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (paste_sender, mut paste_receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut paste_pending = false;
-    let can_resume_run = app.session.pending_recovery.is_some()
+    let can_resume_run = app.session.suspended.is_some()
+        || session.can_continue_suspended()
+        || app.session.pending_recovery.is_some()
         || session.has_pending_messages()
         || session.can_continue_stopped();
     if resume_run && can_resume_run && initial_prompt.is_none() {

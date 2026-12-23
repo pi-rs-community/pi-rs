@@ -3079,6 +3079,164 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
 }
 
 #[tokio::test]
+async fn tui_pause_and_continue_banner_round_trip() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use pi_agent::AgentOptions;
+    use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode};
+    use pi_plugin::{
+        Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink,
+    };
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let runs = Arc::new(AtomicUsize::new(0));
+
+    struct PauseableTuiTool {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for PauseableTuiTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "pause_check".to_string(),
+                label: "Pause Check".to_string(),
+                description: "Gated tool for TUI /pause testing".to_string(),
+                parameters: Arc::from(
+                    serde_json::value::RawValue::from_string(r#"{"type":"object"}"#.to_string())
+                        .unwrap(),
+                ),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: ToolExecutionMode::Sequential,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _tool_call_id: ToolCallId,
+            _params: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            assert!(!context.signal().is_aborted());
+            Ok(ToolResult::text("step-complete"))
+        }
+    }
+
+    struct PauseableTuiPlugin {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for PauseableTuiPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("tui-pause-test-plugin")
+        }
+        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_tool(Arc::new(PauseableTuiTool {
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+                runs: Arc::clone(&self.runs),
+            }))
+        }
+    }
+
+    let _directory = tempfile::tempdir().unwrap();
+    let entered_factory = Arc::clone(&entered);
+    let release_factory = Arc::clone(&release);
+    let runs_factory = Arc::clone(&runs);
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let entered = Arc::clone(&entered_factory);
+        let release = Arc::clone(&release_factory);
+        let runs = Arc::clone(&runs_factory);
+        async move {
+            let runtime = pi_runtime::PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::scripted([
+                    ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                        "call-tui-pause-1",
+                        "pause_check",
+                        Arc::from(
+                            serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                        ),
+                    )]),
+                    ScriptedTurn::Text("resumed after TUI pause".to_string()),
+                ]))
+                .plugin(PauseableTuiPlugin {
+                    entered,
+                    release,
+                    runs,
+                })
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    active_tools: vec!["pause_check".to_string()],
+                    ..AgentOptions::default()
+                })
+                .build()?;
+            Ok(PreparedSessionGeneration::new(
+                runtime,
+                SessionOptions::default(),
+            ))
+        }
+    });
+    let session = manager
+        .create_session(pi_session::CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+
+    let entered_wait = entered.notified();
+    let prompt_task = tokio::spawn({
+        let sess = session.clone();
+        async move { run_effect(&sess, "run pauseable step", EffectMode::Submit).await }
+    });
+    entered_wait.await;
+
+    let pause_status = run_effect(&session, "/pause Reviewing diff", EffectMode::Submit)
+        .await
+        .expect("/pause should succeed");
+    assert_eq!(pause_status, "Pausing after current step...");
+    assert!(session.is_suspending());
+
+    release.notify_waiters();
+    let settled_status = prompt_task.await.unwrap().expect("paused run settles");
+    assert_eq!(settled_status, "Suspended");
+    assert!(session.can_continue_suspended());
+    assert_eq!(
+        session.suspended_reason().map(|r| r.summary),
+        Some("Reviewing diff".to_string())
+    );
+
+    let snapshot = session.snapshot();
+    let app = App::new(&session, &snapshot);
+    let screen = render_app(&app, 100, 24);
+    assert!(
+        screen.contains("Paused: Reviewing diff") && screen.contains("/continue"),
+        "expected paused banner above composer, got:\n{screen}"
+    );
+
+    let resume_status = run_effect(&session, "/continue", EffectMode::Submit)
+        .await
+        .expect("/continue should resume paused run");
+    assert_eq!(resume_status, "Ready");
+    assert!(!session.can_continue_suspended());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_query() {
     let directory = tempfile::tempdir().unwrap();
     let plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(

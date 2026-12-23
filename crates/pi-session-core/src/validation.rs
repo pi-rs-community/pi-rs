@@ -353,6 +353,7 @@ mod tests {
                     run_id: first.id.clone(),
                     outcome: OperationOutcome::Completed,
                     error: None,
+                    suspend_reason: None,
                 }),
             })
             .unwrap();

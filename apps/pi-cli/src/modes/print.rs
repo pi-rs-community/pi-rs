@@ -59,11 +59,17 @@ async fn run_print_with_sinks(
                 ));
             }
         }
-    } else if resume_run && (session.has_pending_messages() || session.can_continue_stopped()) {
+    } else if resume_run
+        && (session.can_continue_suspended()
+            || session.has_pending_messages()
+            || session.can_continue_stopped())
+    {
         let outcome = run_observed_print_op(
             &session,
             async {
-                if session.has_pending_messages() {
+                if session.can_continue_suspended() {
+                    session.continue_suspended().await
+                } else if session.has_pending_messages() {
                     session.run_next_queued().await
                 } else {
                     session.continue_stopped().await

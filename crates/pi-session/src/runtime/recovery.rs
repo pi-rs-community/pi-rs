@@ -413,6 +413,7 @@ impl Generation {
                         code: "interrupted".to_string(),
                         message: "operation was interrupted before completion".to_string(),
                     }),
+                    suspend_reason: None,
                 }),
             })
             .await?;
@@ -526,6 +527,7 @@ impl Generation {
                                 "interrupted operation exceeded restart limit ({limit})"
                             ),
                         }),
+                        suspend_reason: None,
                     }),
                 })
                 .await?;
@@ -571,6 +573,7 @@ impl Generation {
                                 run_id: op.id.clone(),
                                 outcome: OperationOutcome::Completed,
                                 error: None,
+                                suspend_reason: None,
                             }),
                         })
                         .await?;
@@ -619,6 +622,7 @@ impl Generation {
                                 run_id: op.id.clone(),
                                 outcome: OperationOutcome::Completed,
                                 error: None,
+                                suspend_reason: None,
                             }),
                         })
                         .await?;
@@ -663,6 +667,7 @@ impl Generation {
                     run_id: op_id.to_string(),
                     outcome,
                     error,
+                    suspend_reason: None,
                 }),
             })
             .await?;
@@ -705,6 +710,7 @@ impl Generation {
                     run_id: op_id.to_string(),
                     outcome,
                     error,
+                    suspend_reason: None,
                 }),
             })
             .await?;
@@ -818,11 +824,21 @@ impl Generation {
         {
             result = Err(error);
         }
+        let effective_suspended = self.effective_suspended_reason(&result);
         let finish_result = self
             .activity
-            .finish_run(self.runtime.agent(), &run_id, &result)
+            .finish_run(
+                self.runtime.agent(),
+                &run_id,
+                &result,
+                effective_suspended.as_ref(),
+            )
             .await;
-        self.emit_agent_settled(run_id).await;
+        if let Some(reason) = &effective_suspended {
+            self.events
+                .publish_session_suspended(reason.clone(), Some(run_id.clone()));
+        }
+        self.emit_agent_settled(run_id, effective_suspended).await;
         match (result, finish_result) {
             (Ok(outcome), Ok(())) => Ok(ResumeOutcome::Completed(Some(outcome))),
             (Err(error), _) => Err(error),

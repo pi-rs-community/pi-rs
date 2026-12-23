@@ -60,6 +60,14 @@ pub enum AgentSessionEvent {
     AgentSettled {
         aborted: bool,
     },
+    /// Cooperative safepoint pause was requested for the active run.
+    SuspendRequested {
+        reason: pi_core::SuspendReason,
+    },
+    /// The active run settled cleanly at a resumable safepoint.
+    SessionSuspended {
+        reason: pi_core::SuspendReason,
+    },
     QueueUpdate {
         origin: QueueUpdateOrigin,
         steering: Vec<String>,
@@ -210,6 +218,8 @@ pub struct AgentSessionSnapshot {
     pub name: Option<String>,
     pub activities: Vec<pi_plugin::ActivitySnapshot>,
     pub pending_recovery: Option<crate::PendingRecoverySummary>,
+    pub is_suspending: bool,
+    pub suspended: Option<pi_core::SuspendReason>,
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +252,7 @@ impl AgentSessionEventHub {
         name: Option<String>,
         queue: QueueSnapshot,
         pending_recovery: Option<crate::PendingRecoverySummary>,
+        suspended: Option<pi_core::SuspendReason>,
     ) -> Arc<Self> {
         let (sender, _) = broadcast::channel(DEFAULT_EVENT_CAPACITY);
         Arc::new(Self {
@@ -255,10 +266,24 @@ impl AgentSessionEventHub {
                 name,
                 activities: Vec::new(),
                 pending_recovery,
+                is_suspending: false,
+                suspended,
             }),
             sender,
             observers: Arc::default(),
         })
+    }
+
+    pub(crate) fn clear_suspended(&self) {
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if snapshot.is_suspending || snapshot.suspended.is_some() {
+            snapshot.is_suspending = false;
+            snapshot.suspended = None;
+            snapshot.revision = snapshot.revision.saturating_add(1);
+        }
     }
 
     pub(crate) fn set_pending_recovery(
@@ -388,11 +413,16 @@ impl AgentSessionEventHub {
         agent: AgentStateSnapshot,
         run_id: Option<String>,
     ) {
+        let is_start = matches!(event, AgentEvent::AgentStart);
         self.publish_with_run(
             AgentSessionEvent::Agent(Box::new(event)),
             run_id,
             |snapshot| {
                 snapshot.agent = agent;
+                if is_start {
+                    snapshot.is_suspending = false;
+                    snapshot.suspended = None;
+                }
             },
         );
     }
@@ -446,16 +476,52 @@ impl AgentSessionEventHub {
         );
     }
 
+    pub(crate) fn publish_suspend_requested(
+        &self,
+        reason: pi_core::SuspendReason,
+        run_id: Option<String>,
+    ) {
+        self.publish_with_run(
+            AgentSessionEvent::SuspendRequested { reason },
+            run_id,
+            |snapshot| {
+                snapshot.is_suspending = true;
+            },
+        );
+    }
+
+    pub(crate) fn publish_session_suspended(
+        &self,
+        reason: pi_core::SuspendReason,
+        run_id: Option<String>,
+    ) {
+        self.publish_with_run(
+            AgentSessionEvent::SessionSuspended {
+                reason: reason.clone(),
+            },
+            run_id,
+            |snapshot| {
+                snapshot.is_suspending = false;
+                snapshot.suspended = Some(reason);
+            },
+        );
+    }
+
     pub(crate) fn publish_agent_settled(
         &self,
         agent: AgentStateSnapshot,
         aborted: bool,
+        suspended: Option<pi_core::SuspendReason>,
         run_id: String,
     ) {
         self.publish_with_run(
             AgentSessionEvent::AgentSettled { aborted },
             Some(run_id),
-            |snapshot| snapshot.agent = agent,
+            |snapshot| {
+                snapshot.agent = agent;
+                snapshot.is_suspending = false;
+                snapshot.suspended = suspended;
+            },
         );
     }
 
@@ -487,7 +553,9 @@ impl AgentSessionEventHub {
         agent: AgentStateSnapshot,
     ) {
         self.publish(AgentSessionEvent::TreeChanged { document }, |snapshot| {
-            snapshot.agent = agent
+            snapshot.agent = agent;
+            snapshot.is_suspending = false;
+            snapshot.suspended = None;
         });
     }
 
@@ -797,6 +865,7 @@ mod tests {
             Some("before".to_string()),
             QueueSnapshot::default(),
             None,
+            None,
         );
         hub.publish_queue(QueueSnapshot {
             steering: vec!["queued".to_string()],
@@ -822,7 +891,13 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribed_receivers_do_not_affect_snapshot_publication() {
-        let hub = AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None);
+        let hub = AgentSessionEventHub::new(
+            agent_state(),
+            None,
+            QueueSnapshot::default(),
+            None,
+            None,
+        );
         let subscription = hub.subscribe();
         drop(subscription);
 
@@ -841,7 +916,13 @@ mod tests {
 
     #[test]
     fn activity_projection_tracks_published_queue_and_compaction() {
-        let hub = AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None);
+        let hub = AgentSessionEventHub::new(
+            agent_state(),
+            None,
+            QueueSnapshot::default(),
+            None,
+            None,
+        );
         assert!(hub.snapshot().compaction.is_none());
         assert!(hub.snapshot().queue.steering.is_empty());
 
@@ -862,8 +943,13 @@ mod tests {
     fn concurrent_publishers_preserve_revision_and_snapshot_order() {
         const WORKERS: usize = 8;
         const PER_WORKER: usize = 512;
-        let mut hub =
-            AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None);
+        let mut hub = AgentSessionEventHub::new(
+            agent_state(),
+            None,
+            QueueSnapshot::default(),
+            None,
+            None,
+        );
         Arc::get_mut(&mut hub).unwrap().sender = broadcast::channel(WORKERS * PER_WORKER).0;
         let mut subscription = hub.subscribe();
         let barrier = std::sync::Barrier::new(WORKERS);

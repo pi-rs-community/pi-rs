@@ -632,6 +632,7 @@ impl Generation {
                         run_id: op_id.to_string(),
                         outcome,
                         error,
+                        suspend_reason: None,
                     }),
                 })
                 .await?;

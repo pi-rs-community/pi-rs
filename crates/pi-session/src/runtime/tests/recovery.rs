@@ -109,6 +109,7 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
                     run_id,
                     outcome: OperationOutcome::Aborted,
                     error: Some(OperationError { code, .. }),
+                    ..
                 } if run_id == "interrupted-run" && code == "interrupted"
             ))
             .count(),
@@ -1172,6 +1173,7 @@ mod safe_replay_recovery_tests {
                 run_id,
                 outcome: OperationOutcome::Failed,
                 error: Some(OperationError { code, .. }),
+                ..
             } if run_id == "run-interrupted" && code == "restart_limit"
         )));
         assert!(session.store().get_entry("entry-tool-safe").is_some());
@@ -1887,5 +1889,206 @@ mod deferred_redemption_tests {
         );
         assert!(!tool_session.can_continue_stopped());
         tool_session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn main_session_safepoint_suspend_persists_across_reopen_and_resumes_in_place() {
+        use crate::test_raw_json;
+        use pi_core::{ToolCall, ToolCallId};
+        use pi_plugin::{Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink};
+        use serde_json::json;
+
+        let repo = InMemorySessionRepository::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let tool_runs = Arc::new(AtomicUsize::new(0));
+
+        struct GatedTool {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            runs: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for GatedTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "work_step".to_string(),
+                    label: "Work Step".to_string(),
+                    description: "Finishes cleanly under cooperative suspend".to_string(),
+                    parameters: test_raw_json(json!({ "type": "object", "properties": {} })),
+                    output_schema: None,
+                    constrained_sampling: None,
+                    execution_mode: pi_core::ToolExecutionMode::Sequential,
+                    prompt_snippet: None,
+                    prompt_guidelines: Vec::new(),
+                }
+            }
+
+            async fn execute(
+                &self,
+                context: ToolContext,
+                _tool_call_id: ToolCallId,
+                _params: Arc<serde_json::value::RawValue>,
+                _updates: ToolUpdateSink,
+            ) -> Result<ToolResult, ToolError> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                assert!(
+                    !context.signal().is_aborted(),
+                    "cooperative suspend must not abort in-flight tools"
+                );
+                Ok(ToolResult::text("step-1-done"))
+            }
+        }
+
+        struct GatedToolPlugin {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            runs: Arc<AtomicUsize>,
+        }
+
+        #[pi_plugin::plugin]
+        impl Plugin for GatedToolPlugin {
+            fn id(&self) -> PluginId {
+                PluginId::new("gated-suspend-tool")
+            }
+
+            fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+                context.register_tool(Arc::new(GatedTool {
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                    runs: Arc::clone(&self.runs),
+                }))
+            }
+        }
+
+        let provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            vec![
+                ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                    "call-work-1",
+                    "work_step",
+                    test_raw_json(json!({})),
+                )]),
+                ScriptedTurn::Text("resumed after pause cleanly".to_string()),
+            ],
+        ));
+        let runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(&provider)))
+            .plugin(GatedToolPlugin {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                runs: Arc::clone(&tool_runs),
+            })
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                active_tools: vec!["work_step".to_string()],
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = Generation::open_store(
+            runtime,
+            create_repo_store(&repo, SessionHeader::new("main-suspend-persist")).await,
+            SessionOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut subscription = session.subscribe();
+
+        let entered_wait = entered.notified();
+        let running = tokio::spawn({
+            let session = Arc::clone(&session);
+            async move { session.prompt("run step").await }
+        });
+        entered_wait.await;
+
+        let reason = pi_core::SuspendReason::user_paused("Need to check git diff");
+        assert!(session.suspend(reason.clone()));
+        assert!(!session.suspend(pi_core::SuspendReason::user_paused("duplicate")));
+        assert!(session.is_suspending());
+
+        release.notify_waiters();
+        let PromptOutcome::Agent(paused) = running.await.unwrap().unwrap() else {
+            panic!("expected suspended outcome");
+        };
+        assert_eq!(paused.stop, AgentLoopStop::Suspended);
+        assert_eq!(tool_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.requests().len(), 1);
+        assert!(!session.is_suspending());
+        assert_eq!(session.suspended_reason(), Some(reason.clone()));
+        assert!(session.can_continue_suspended());
+        assert!(!session.can_continue_stopped());
+
+        let mut saw_suspend_requested = false;
+        let mut saw_session_suspended = false;
+        while let Ok(ev) = subscription.events.try_recv() {
+            match ev.event {
+                crate::AgentSessionEvent::SuspendRequested { reason: r } if r == reason => {
+                    saw_suspend_requested = true;
+                }
+                crate::AgentSessionEvent::SessionSuspended { reason: r } if r == reason => {
+                    saw_session_suspended = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_suspend_requested);
+        assert!(saw_session_suspended);
+        session.shutdown().await;
+
+        // Reopen from disk and confirm suspended state + reason survive restart.
+        let reopen_runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(Arc::clone(&provider)))
+            .plugin(GatedToolPlugin {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                runs: Arc::clone(&tool_runs),
+            })
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                active_tools: vec!["work_step".to_string()],
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let reopened = Generation::open_store(
+            reopen_runtime,
+            open_repo_store(&repo, "main-suspend-persist").await,
+            SessionOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.suspended_reason(), Some(reason));
+        assert!(reopened.can_continue_suspended());
+        assert!(!reopened.can_continue_stopped());
+        assert!(reopened.pending_recovery().is_none());
+
+        let PromptOutcome::Agent(resumed) = reopened
+            .run_submission(crate::runtime::SessionSubmission::ContinueSuspended)
+            .await
+            .unwrap()
+            .map(PromptOutcome::Agent)
+            .unwrap()
+        else {
+            panic!("expected resumed agent outcome");
+        };
+        assert_eq!(resumed.stop, AgentLoopStop::Completed);
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(tool_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(reopened.suspended_reason(), None);
+        assert!(!reopened.can_continue_suspended());
+
+        let doc = reopened.store().shared_document().unwrap();
+        let runs = crate::summarize_main_lane_runs(&doc);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].outcome, crate::RunOutcome::Suspended);
+        assert_eq!(runs[1].outcome, crate::RunOutcome::Completed);
+        reopened.shutdown().await;
     }
 }

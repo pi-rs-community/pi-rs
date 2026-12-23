@@ -1914,3 +1914,290 @@ async fn get_runs_and_persisted_messages_expose_run_boundaries_and_normalized_ph
 
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn suspend_and_continue_suspended_round_trip_over_rpc_and_get_state() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use pi_core::{ToolCall, ToolCallId, ToolExecutionMode};
+    use pi_plugin::{Plugin, PluginId, RegisterContext, Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink};
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let tool_runs = Arc::new(AtomicUsize::new(0));
+
+    struct PauseableTool {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for PauseableTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "pause_step".to_string(),
+                label: "Pause Step".to_string(),
+                description: "Long step for RPC suspend testing".to_string(),
+                parameters: Arc::from(
+                    serde_json::value::RawValue::from_string(r#"{"type":"object"}"#.to_string())
+                        .unwrap(),
+                ),
+                output_schema: None,
+                constrained_sampling: None,
+                execution_mode: ToolExecutionMode::Sequential,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            context: ToolContext,
+            _tool_call_id: ToolCallId,
+            _params: Arc<serde_json::value::RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            assert!(!context.signal().is_aborted());
+            Ok(ToolResult::text("tool-ok"))
+        }
+    }
+
+    struct PausePlugin {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for PausePlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("rpc-pause-plugin")
+        }
+        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_tool(Arc::new(PauseableTool {
+                entered: Arc::clone(&self.entered),
+                release: Arc::clone(&self.release),
+                runs: Arc::clone(&self.runs),
+            }))
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
+    let entered_for_factory = Arc::clone(&entered);
+    let release_for_factory = Arc::clone(&release);
+    let runs_for_factory = Arc::clone(&tool_runs);
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        repo,
+        move |_request: SessionGenerationRequest| {
+            let entered = Arc::clone(&entered_for_factory);
+            let release = Arc::clone(&release_for_factory);
+            let runs = Arc::clone(&runs_for_factory);
+            async move {
+                let runtime = PiRuntime::builder()
+                    .provider(ScriptedProviderPlugin::scripted([
+                        ScriptedTurn::ToolCalls(vec![ToolCall::new(
+                            "call-rpc-pause-1",
+                            "pause_step",
+                            Arc::from(
+                                serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                            ),
+                        )]),
+                        ScriptedTurn::Text("continued cleanly via RPC".to_string()),
+                    ]))
+                    .provider(Models(models(&["a"])))
+                    .plugin(PausePlugin {
+                        entered,
+                        release,
+                        runs,
+                    })
+                    .agent_options(AgentOptions {
+                        provider_id: "scripted".into(),
+                        model_id: "a".into(),
+                        active_tools: vec!["pause_step".to_string()],
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default(),
+                ))
+            }
+        },
+    ));
+    let session = create(&manager, directory.path()).await;
+    let generation = session.current_generation();
+    let mut sub = session.subscribe_run();
+
+    let initial_state = success(&session, json!({"type": "get_state"})).await;
+    assert_eq!(initial_state["capabilities"]["suspend"], true);
+    assert_eq!(initial_state["isSuspending"], false);
+    assert_eq!(initial_state["isSuspended"], false);
+
+    let entered_wait = entered.notified();
+    let prompt_resp = success(
+        &session,
+        json!({"type": "prompt", "message": "do pauseable work"}),
+    )
+    .await;
+    assert_eq!(prompt_resp["disposition"], "started");
+    entered_wait.await;
+
+    let suspend_resp = success(
+        &session,
+        json!({"type": "suspend", "reason": "Checking changes"}),
+    )
+    .await;
+    assert_eq!(suspend_resp["accepted"], true);
+    assert_eq!(suspend_resp["isSuspending"], true);
+
+    release.notify_waiters();
+    session.wait_for_idle().await;
+
+    let paused_state = success(&session, json!({"type": "get_state"})).await;
+    assert_eq!(paused_state["isStreaming"], false);
+    assert_eq!(paused_state["isSuspending"], false);
+    assert_eq!(paused_state["isSuspended"], true);
+    assert_eq!(paused_state["suspendReason"]["kind"], "user_paused");
+    assert_eq!(paused_state["suspendReason"]["summary"], "Checking changes");
+    assert_eq!(paused_state["canContinueStopped"], false);
+
+    let mut saw_suspend_requested = false;
+    let mut saw_session_suspended = false;
+    while let Ok(ev) = sub.events.try_recv() {
+        if let Some(wire) =
+            pi_rpc::json_wire::session_event_json(ev.event, &generation, ev.run_id.as_deref())
+                .unwrap()
+        {
+            if wire["type"] == "suspend_requested" {
+                assert_eq!(wire["reason"]["summary"], "Checking changes");
+                saw_suspend_requested = true;
+            }
+            if wire["type"] == "session_suspended" {
+                assert_eq!(wire["reason"]["summary"], "Checking changes");
+                saw_session_suspended = true;
+            }
+        }
+    }
+    assert!(saw_suspend_requested);
+    assert!(saw_session_suspended);
+
+    let runs_while_paused = success(&session, json!({"type": "get_runs"})).await;
+    assert_eq!(runs_while_paused["runs"][0]["outcome"], "suspended");
+    assert_eq!(
+        runs_while_paused["runs"][0]["suspendReason"]["summary"],
+        "Checking changes"
+    );
+
+    let cont_resp = success(&session, json!({"type": "continue_suspended"})).await;
+    assert_eq!(cont_resp["status"], "started");
+    session.wait_for_idle().await;
+
+    assert_eq!(tool_runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        success(&session, json!({"type": "get_last_assistant_text"})).await["text"],
+        "continued cleanly via RPC"
+    );
+    let final_state = success(&session, json!({"type": "get_state"})).await;
+    assert_eq!(final_state["isSuspended"], false);
+    assert!(final_state.get("suspendReason").is_none());
+
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn get_state_reports_is_streaming_during_slow_before_agent_start_and_allows_abort() {
+    use pi_plugin::{
+        AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+        PluginId,
+    };
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    struct SlowBeforeAgentStartPlugin {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[pi_plugin::plugin]
+    impl Plugin for SlowBeforeAgentStartPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("slow-before-agent-start-rpc")
+        }
+
+        async fn before_agent_start(
+            &self,
+            context: AgentPluginContext,
+            _event: BeforeAgentStartEvent,
+        ) -> Result<BeforeAgentStartPatch, PluginError> {
+            self.entered.notify_waiters();
+            tokio::select! {
+                () = self.release.notified() => {}
+                () = context.signal().wait() => {}
+            }
+            Ok(BeforeAgentStartPatch::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let repo = InMemorySessionRepository::new();
+    let entered_for_factory = Arc::clone(&entered);
+    let release_for_factory = Arc::clone(&release);
+    let manager = SessionManager::new(RepositorySessionFactory::new(
+        repo,
+        move |_request: SessionGenerationRequest| {
+            let entered = Arc::clone(&entered_for_factory);
+            let release = Arc::clone(&release_for_factory);
+            async move {
+                let runtime = PiRuntime::builder()
+                    .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                        "should not reach model after abort".to_string(),
+                    )]))
+                    .provider(Models(models(&["a"])))
+                    .plugin(SlowBeforeAgentStartPlugin { entered, release })
+                    .agent_options(AgentOptions {
+                        provider_id: "scripted".into(),
+                        model_id: "a".into(),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default(),
+                ))
+            }
+        },
+    ));
+    let session = create(&manager, directory.path()).await;
+
+    let entered_wait = entered.notified();
+    let prompt_resp = success(
+        &session,
+        json!({"type": "prompt", "message": "slow hook test"}),
+    )
+    .await;
+    assert_eq!(prompt_resp["disposition"], "started");
+    entered_wait.await;
+
+    // Even before `agent_start` has been emitted, `get_state` must report
+    // `isStreaming: true` so clients never reset back to idle during hooks.
+    let mid_hook_state = success(&session, json!({"type": "get_state"})).await;
+    assert_eq!(mid_hook_state["isStreaming"], true);
+
+    // Aborting during `before_agent_start` cancels promptly without waiting
+    // for the model response.
+    let _ = success(&session, json!({"type": "abort"})).await;
+    session.wait_for_idle().await;
+
+    let settled_state = success(&session, json!({"type": "get_state"})).await;
+    assert_eq!(settled_state["isStreaming"], false);
+
+    manager.shutdown().await.unwrap();
+}

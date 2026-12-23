@@ -39,6 +39,7 @@ pub(crate) enum AppAction {
     Clear,
     Exit,
     Suspend,
+    PauseRun,
     BackgroundTask,
     ThinkingCycle,
     ThinkingSave,
@@ -83,6 +84,7 @@ impl AppAction {
         Self::Clear,
         Self::Exit,
         Self::Suspend,
+        Self::PauseRun,
         Self::BackgroundTask,
         Self::ThinkingCycle,
         Self::ThinkingSave,
@@ -126,6 +128,7 @@ impl AppAction {
         Self::Clear,
         Self::Exit,
         Self::Suspend,
+        Self::PauseRun,
         Self::BackgroundTask,
         Self::EditorDeleteToLineEnd,
         Self::ThinkingCycle,
@@ -157,6 +160,7 @@ impl AppAction {
                 | Self::Clear
                 | Self::Exit
                 | Self::Suspend
+                | Self::PauseRun
                 | Self::BackgroundTask
                 | Self::ThinkingCycle
                 | Self::ThinkingSave
@@ -188,6 +192,7 @@ impl AppAction {
             Self::Clear => "app.clear",
             Self::Exit => "app.exit",
             Self::Suspend => "app.suspend",
+            Self::PauseRun => "app.run.pause",
             Self::BackgroundTask => "app.task.background",
             Self::ThinkingCycle => "app.thinking.cycle",
             Self::ThinkingSave => "app.thinking.save",
@@ -263,6 +268,7 @@ impl AppAction {
             Self::Clear => "Clear editor (or interrupt/quit when empty)",
             Self::Exit => "Exit when editor is empty",
             Self::Suspend => "Suspend to background",
+            Self::PauseRun => "Pause active run at safepoint",
             Self::BackgroundTask => "Move running task to background",
             Self::ThinkingCycle => "Cycle thinking level",
             Self::ThinkingSave => "Save thinking level for current model",
@@ -316,6 +322,7 @@ impl AppAction {
                     vec![KeySpec::ctrl('z')]
                 }
             }
+            Self::PauseRun => vec![KeySpec::new(KeyCode::Pause, KeyModifiers::NONE)],
             Self::BackgroundTask => vec![KeySpec::ctrl('b')],
             Self::ThinkingCycle => vec![
                 KeySpec::new(KeyCode::BackTab, KeyModifiers::SHIFT),

@@ -195,7 +195,8 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
     let has_completion_panel = custom_editor_height == 0 && completion_panel_visible(app);
     let max_visible_suggestions =
         usize::from(app.host.ui_settings.autocomplete_max_visible.clamp(3, 20));
-    let has_recovery_banner = !app.session.is_running && app.session.pending_recovery.is_some();
+    let has_status_banner = !app.session.is_running
+        && (app.session.pending_recovery.is_some() || app.session.suspended.is_some());
     let context_count = if custom_editor_height > 0 {
         0
     } else if has_completion_panel {
@@ -208,9 +209,9 @@ pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
             suggestions.len().min(max_visible_suggestions) + overflow_row
         };
         content_rows.saturating_add(1)
-    } else if queue_count > 0 || has_recovery_banner {
+    } else if queue_count > 0 || has_status_banner {
         let mut rows = 1usize; // Leading spacer row
-        if has_recovery_banner {
+        if has_status_banner {
             rows = rows.saturating_add(1);
         }
         if queue_count > 0 {

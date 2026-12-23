@@ -4261,6 +4261,7 @@ fn replay_projects_durable_runs_tool_starts_text_phase_and_forwards_agent_settle
                 run_id: "run-1".into(),
                 outcome: OperationOutcome::Completed,
                 error: None,
+                suspend_reason: None,
             }),
         }),
     ];

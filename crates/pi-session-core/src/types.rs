@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pi_core::{Usage, UsageCost};
+use pi_core::{SuspendReason, Usage, UsageCost};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, DeserializeOwned, MapAccess, Visitor},
@@ -603,6 +603,7 @@ impl OperationIntent {
 #[serde(rename_all = "snake_case")]
 pub enum OperationOutcome {
     Completed,
+    Suspended,
     Aborted,
     Failed,
     Declined,
@@ -866,6 +867,8 @@ pub enum LaneRecordEntry {
         outcome: OperationOutcome,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<OperationError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suspend_reason: Option<SuspendReason>,
     },
     StepAttempt {
         run_id: String,
@@ -925,14 +928,19 @@ impl PartialEq for LaneRecordEntry {
                     run_id: left_run,
                     outcome: left_outcome,
                     error: left_error,
+                    suspend_reason: left_suspend,
                 },
                 Self::OperationFinished {
                     run_id: right_run,
                     outcome: right_outcome,
                     error: right_error,
+                    suspend_reason: right_suspend,
                 },
             ) => {
-                left_run == right_run && left_outcome == right_outcome && left_error == right_error
+                left_run == right_run
+                    && left_outcome == right_outcome
+                    && left_error == right_error
+                    && left_suspend == right_suspend
             }
             (
                 Self::StepAttempt {

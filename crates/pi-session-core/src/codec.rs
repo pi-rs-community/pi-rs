@@ -253,6 +253,8 @@ struct OperationFinishedFields {
     outcome: crate::OperationOutcome,
     #[serde(default)]
     error: Option<crate::OperationError>,
+    #[serde(default)]
+    suspend_reason: Option<pi_core::SuspendReason>,
 }
 
 #[derive(Deserialize)]
@@ -502,6 +504,7 @@ fn decode_lane_record_entry(raw: &RawValue) -> Result<LaneRecordEntry, serde_jso
                 run_id: fields.run_id,
                 outcome: fields.outcome,
                 error: fields.error,
+                suspend_reason: fields.suspend_reason,
             })
         }
         crate::LaneRecordType::StepAttempt => {
@@ -864,6 +867,7 @@ fn try_decode_fast_record(line: &[u8]) -> Option<SessionMutation> {
             let mut run_id: Option<Option<String>> = None;
             let mut outcome: Option<crate::OperationOutcome> = None;
             let mut error: Option<Option<crate::OperationError>> = None;
+            let mut suspend_reason: Option<Option<pi_core::SuspendReason>> = None;
             let mut step: Option<crate::StepKind> = None;
             let mut attempt: Option<u32> = None;
             let mut result_entry_id: Option<String> = None;
@@ -953,6 +957,12 @@ fn try_decode_fast_record(line: &[u8]) -> Option<SessionMutation> {
                             return Ok(None);
                         }
                         error = Some(map.next_value()?);
+                    }
+                    "suspendReason" => {
+                        if suspend_reason.is_some() {
+                            return Ok(None);
+                        }
+                        suspend_reason = Some(map.next_value()?);
                     }
                     "step" => {
                         if step.is_some() {
@@ -1050,6 +1060,7 @@ fn try_decode_fast_record(line: &[u8]) -> Option<SessionMutation> {
                         run_id,
                         outcome,
                         error: error.flatten(),
+                        suspend_reason: suspend_reason.flatten(),
                     }
                 }
                 crate::LaneRecordType::StepAttempt => {

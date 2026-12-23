@@ -386,15 +386,29 @@ impl Generation {
         {
             result = Err(error);
         }
+        let effective_suspended = self.effective_suspended_reason(&result);
         let finish_result = self
             .activity
-            .finish_run(self.runtime.agent(), &run_id, &result)
+            .finish_run(
+                self.runtime.agent(),
+                &run_id,
+                &result,
+                effective_suspended.as_ref(),
+            )
             .await;
-        self.emit_agent_settled(run_id).await;
+        if let Some(reason) = &effective_suspended {
+            self.events
+                .publish_session_suspended(reason.clone(), Some(run_id.clone()));
+        }
+        self.emit_agent_settled(run_id, effective_suspended.clone())
+            .await;
         self.cache_warmer.on_agent_settled(self.log.leaf_id());
         let (telemetry_outcome, telemetry_error) = match (&result, &finish_result) {
             (Ok(outcome), Ok(())) if outcome.stop == AgentLoopStop::Aborted => {
                 (TelemetryRunOutcome::Aborted, None)
+            }
+            (Ok(_), Ok(())) if effective_suspended.is_some() => {
+                (TelemetryRunOutcome::Suspended, None)
             }
             (Ok(_), Ok(())) => (TelemetryRunOutcome::Completed, None),
             (Err(_), _) | (Ok(_), Err(_)) => (
@@ -572,9 +586,54 @@ impl Generation {
     pub fn can_continue_stopped(&self) -> bool {
         !self.is_closed()
             && self.pending_recovery().is_none()
+            && self.suspended_reason().is_none()
             && !self.accepts_live_messages()
             && !self.activity.is_summarizing()
             && has_continuable_stopped_tail_in(&self.runtime.agent().state().messages)
+    }
+
+    pub(crate) fn suspended_reason(&self) -> Option<pi_core::SuspendReason> {
+        self.events.snapshot().suspended
+    }
+
+    pub(crate) fn is_suspending(&self) -> bool {
+        self.events.snapshot().is_suspending
+    }
+
+    pub(crate) fn can_continue_suspended(&self) -> bool {
+        !self.is_closed()
+            && self.pending_recovery().is_none()
+            && self.suspended_reason().is_some()
+            && !self.accepts_live_messages()
+            && !self.activity.is_summarizing()
+            && (has_resumable_suspended_tail(&self.runtime.agent().state().messages)
+                || self.activity.has_pending_messages())
+    }
+
+    pub(crate) fn clear_suspended(&self) {
+        self.events.clear_suspended();
+    }
+
+    pub(super) fn effective_suspended_reason(
+        &self,
+        result: &Result<AgentLoopOutcome, SessionError>,
+    ) -> Option<pi_core::SuspendReason> {
+        let Ok(outcome) = result else {
+            return None;
+        };
+        if outcome.stop != AgentLoopStop::Suspended || self.activity.is_aborted() {
+            return None;
+        }
+        let messages = self.runtime.agent().state().messages;
+        if !has_resumable_suspended_tail(&messages) && !self.activity.has_pending_messages() {
+            return None;
+        }
+        Some(
+            outcome
+                .suspend_reason
+                .clone()
+                .unwrap_or_else(|| pi_core::SuspendReason::user_paused("Paused")),
+        )
     }
 
     /// Continues a settled session whose last turn stopped via manual abort (`Esc`),
@@ -667,7 +726,13 @@ impl Generation {
 
     /// Requests cooperative safepoint suspension of the active run without aborting in-flight tools.
     pub(crate) fn suspend(&self, reason: pi_core::SuspendReason) -> bool {
-        self.runtime.agent().suspend(reason)
+        if self.runtime.agent().suspend(reason.clone()) {
+            let run_id = self.activity.run_id();
+            self.events.publish_suspend_requested(reason, run_id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Requests cooperative background detachment of active tools in the current batch.
@@ -739,11 +804,15 @@ impl Generation {
             .expect("structured input cannot be handled by text preprocessing"))
     }
 
-    pub(super) async fn emit_agent_settled(&self, run_id: String) {
+    pub(super) async fn emit_agent_settled(
+        &self,
+        run_id: String,
+        suspended: Option<pi_core::SuspendReason>,
+    ) {
         let aborted = self.activity.is_aborted();
         self.runtime.dispatch_agent_settled(aborted).await;
         self.events
-            .publish_agent_settled(self.runtime.agent().state(), aborted, run_id);
+            .publish_agent_settled(self.runtime.agent().state(), aborted, suspended, run_id);
     }
 
     pub(super) async fn finish_prompt_locked(
@@ -990,6 +1059,10 @@ impl Generation {
             is_retryable_assistant_error(message, |message| self.classify_assistant_error(message))
         })
     }
+}
+
+pub(super) fn has_resumable_suspended_tail(messages: &[Message]) -> bool {
+    !messages.is_empty() && !messages.last().is_some_and(Message::is_assistant)
 }
 
 fn has_continuable_stopped_tail_in(messages: &[Message]) -> bool {

@@ -1023,6 +1023,7 @@ impl SessionActivity {
         agent: &Agent,
         run_id: &str,
         result: &Result<AgentLoopOutcome, SessionError>,
+        suspended_outcome: Option<&pi_core::SuspendReason>,
     ) -> Result<(), SessionError> {
         self.phase.send_replace(ActivityPhase::Settling);
         let _queue = self.queue_gate.lock().await;
@@ -1108,19 +1109,27 @@ impl SessionActivity {
         }
         requeue_result?;
 
-        let (outcome, error) = match result {
+        let (outcome, error, suspend_reason) = match result {
             Ok(outcome) => match outcome.stop {
-                AgentLoopStop::Aborted => (OperationOutcome::Aborted, None),
+                AgentLoopStop::Aborted => (OperationOutcome::Aborted, None, None),
                 AgentLoopStop::ProviderError | AgentLoopStop::MaxToolIterations => (
                     OperationOutcome::Failed,
                     Some(OperationError {
                         code: "agent_run_failed".to_string(),
                         message: format!("agent run stopped with {:?}", outcome.stop),
                     }),
+                    None,
                 ),
-                AgentLoopStop::Completed
-                | AgentLoopStop::TerminatedByTools
-                | AgentLoopStop::Suspended => (OperationOutcome::Completed, None),
+                AgentLoopStop::Suspended => {
+                    if let Some(reason) = suspended_outcome {
+                        (OperationOutcome::Suspended, None, Some(reason.clone()))
+                    } else {
+                        (OperationOutcome::Completed, None, None)
+                    }
+                }
+                AgentLoopStop::Completed | AgentLoopStop::TerminatedByTools => {
+                    (OperationOutcome::Completed, None, None)
+                }
             },
             Err(error) => (
                 OperationOutcome::Failed,
@@ -1128,6 +1137,7 @@ impl SessionActivity {
                     code: "session_run_failed".to_string(),
                     message: error.to_string(),
                 }),
+                None,
             ),
         };
         self.log
@@ -1138,6 +1148,7 @@ impl SessionActivity {
                     run_id: run_id.to_string(),
                     outcome,
                     error,
+                    suspend_reason,
                 }),
             })
             .await?;

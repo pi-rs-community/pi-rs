@@ -102,6 +102,24 @@ fn dispatch_command(
         app.clear_transcript();
         return;
     }
+    if let Some(reason_arg) = command_argument(trimmed, "/pause") {
+        let summary = if reason_arg.is_empty() {
+            "Paused by user"
+        } else {
+            reason_arg
+        };
+        if session.suspend(pi_core::SuspendReason::user_paused(summary)) {
+            app.session.is_suspending = true;
+            app.status = "Pausing after current step...".to_string();
+        } else if session.is_suspending() {
+            app.status = "Pause already requested; waiting for safepoint...".to_string();
+        } else if session.suspended_reason().is_some() {
+            app.status = "Session is already paused (/continue to resume)".to_string();
+        } else {
+            app.status = "No active run to pause".to_string();
+        }
+        return;
+    }
     if trimmed == "/trust" {
         let cwd = crate::tui::event_loop::session_cwd(session);
         match project_trust.manual_options(&cwd) {

@@ -2549,6 +2549,7 @@ mod tests {
                             run_id: "first".into(),
                             outcome: OperationOutcome::Completed,
                             error: None,
+                            suspend_reason: None,
                         }),
                     },
                     started("second"),

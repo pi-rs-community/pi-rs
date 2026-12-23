@@ -50,6 +50,12 @@ enum RpcCommand {
         images: Vec<ImageContent>,
     },
     Abort {},
+    Suspend {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    ContinueSuspended {},
+    ContinueStopped {},
     ClearQueue {},
     NewSession {
         parent_session: Option<String>,
@@ -191,6 +197,9 @@ impl RpcCommand {
             Self::Steer { .. } => "steer",
             Self::FollowUp { .. } => "follow_up",
             Self::Abort { .. } => "abort",
+            Self::Suspend { .. } => "suspend",
+            Self::ContinueSuspended { .. } => "continue_suspended",
+            Self::ContinueStopped { .. } => "continue_stopped",
             Self::ClearQueue { .. } => "clear_queue",
             Self::NewSession { .. } => "new_session",
             Self::GetState { .. } => "get_state",
@@ -477,7 +486,13 @@ async fn dispatch_command(
     let name = command.name();
     let sent = Arc::new(AtomicBool::new(false));
     let event_output = prompt_output.clone();
-    let receipt: Option<PromptReceipt> = if matches!(&command, RpcCommand::Prompt { .. }) {
+    let receipt: Option<PromptReceipt> = if matches!(
+        &command,
+        RpcCommand::Prompt { .. }
+            | RpcCommand::ContinueSuspended { .. }
+            | RpcCommand::ContinueStopped { .. }
+    ) {
+        let command_name = name;
         prompt_output.map(|output| {
             let sent = sent.clone();
             let id = id.clone();
@@ -485,8 +500,13 @@ async fn dispatch_command(
             Box::new(move |disposition| {
                 // The runtime invokes this before agent_start; enqueue here rather
                 // than after waking a separate command task. The writer owns I/O.
+                let payload = if command_name == "prompt" {
+                    disposition_json(disposition)
+                } else {
+                    json!({"status": "started"})
+                };
                 let _ = output.enqueue_response(
-                    success_response(id.as_deref(), "prompt", Some(disposition_json(disposition))),
+                    success_response(id.as_deref(), command_name, Some(payload)),
                     raw_id.as_ref(),
                 );
                 sent.store(true, Ordering::Release);
@@ -556,6 +576,31 @@ async fn handle_command(
         RpcCommand::Abort { .. } => {
             session.abort_and_wait().await;
             Ok(None)
+        }
+        RpcCommand::Suspend { reason } => {
+            let summary = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Paused by user");
+            let accepted = session.suspend(pi_core::SuspendReason::user_paused(summary));
+            Ok(Some(json!({
+                "accepted": accepted,
+                "isSuspending": session.is_suspending(),
+                "isSuspended": session.suspended_reason().is_some(),
+            })))
+        }
+        RpcCommand::ContinueSuspended {} => {
+            let started = start_continuation(session.clone(), false, receipt).await?;
+            Ok(Some(json!({
+                "status": if started { "started" } else { "nothing_to_resume" }
+            })))
+        }
+        RpcCommand::ContinueStopped {} => {
+            let started = start_continuation(session.clone(), true, receipt).await?;
+            Ok(Some(json!({
+                "status": if started { "started" } else { "nothing_to_resume" }
+            })))
         }
         RpcCommand::ClearQueue { .. } => {
             let queue = session
@@ -944,7 +989,16 @@ async fn handle_command(
                 .map_err(session_error_message)?;
             let data = match outcome {
                 pi_session::ResumeOutcome::NothingToResume => {
-                    if session.can_continue_stopped() {
+                    if session.can_continue_suspended() {
+                        match session
+                            .continue_suspended()
+                            .await
+                            .map_err(session_error_message)?
+                        {
+                            pi_session::PromptOutcome::Agent(_) => json!({"status": "completed"}),
+                            _ => json!({"status": "nothing_to_resume"}),
+                        }
+                    } else if session.can_continue_stopped() {
                         match session
                             .continue_stopped()
                             .await
@@ -1083,6 +1137,48 @@ async fn start_prompt(
     }
 }
 
+async fn start_continuation(
+    session: Session,
+    stopped_turn: bool,
+    receipt: Option<PromptReceipt>,
+) -> Result<bool, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let accepted = Arc::new(AtomicBool::new(false));
+    let admitted = accepted.clone();
+    let running = tokio::spawn(async move {
+        let on_admitted = move || {
+            admitted.store(true, Ordering::Release);
+            if let Some(receipt) = receipt {
+                receipt(PromptDisposition::Started);
+            }
+            let _ = sender.send(true);
+        };
+        if stopped_turn {
+            session.continue_stopped_on_admission(on_admitted).await
+        } else {
+            session.continue_suspended_on_admission(on_admitted).await
+        }
+    });
+    let mut pending = PendingPrompt {
+        task: Some(running.abort_handle()),
+        accepted,
+    };
+    match receiver.await {
+        Ok(started) => {
+            pending.task.take();
+            Ok(started)
+        }
+        Err(_) => match running
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(session_error_message)?
+        {
+            pi_session::PromptOutcome::Agent(_) => Ok(true),
+            _ => Ok(false),
+        },
+    }
+}
+
 struct PendingPrompt {
     task: Option<tokio::task::AbortHandle>,
     accepted: Arc<AtomicBool>,
@@ -1158,8 +1254,12 @@ fn state_json(
     let mut state = omit_null_fields(json!({
         "model": model,
         "thinkingLevel": snapshot.agent.thinking_level,
-        "isStreaming": snapshot.agent.is_running,
+        "isStreaming": snapshot.agent.is_running || session.has_active_run(),
         "isCompacting": snapshot.compaction.is_some(),
+        "isSuspending": snapshot.is_suspending,
+        "isSuspended": snapshot.suspended.is_some(),
+        "suspendReason": snapshot.suspended,
+        "canContinueStopped": session.can_continue_stopped(),
         "steeringMode": queue_mode_name(config.steering_mode()),
         "followUpMode": queue_mode_name(config.follow_up_mode()),
         "sessionFile": location.file_path(),
@@ -1172,7 +1272,12 @@ fn state_json(
         "pendingRecovery": snapshot.pending_recovery,
     }));
     if let Value::Object(map) = &mut state {
-        let mut capabilities = json!({ "ephemeralMcp": true, "workspace": true, "runs": true });
+        let mut capabilities = json!({
+            "ephemeralMcp": true,
+            "workspace": true,
+            "runs": true,
+            "suspend": true,
+        });
         if let Some(workspace) = workspace_state_json(session) {
             map.insert("workspace".to_owned(), workspace);
         }

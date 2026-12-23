@@ -1405,6 +1405,7 @@ mod tests {
                             run_id: "run-1".to_string(),
                             outcome: OperationOutcome::Completed,
                             error: None,
+                            suspend_reason: None,
                         },
                     ),
                     lane_record(

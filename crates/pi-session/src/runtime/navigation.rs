@@ -267,6 +267,7 @@ impl Generation {
                                         run_id: op_id.clone(),
                                         outcome,
                                         error: op_err,
+                                        suspend_reason: None,
                                     },
                                 ),
                             })
@@ -287,6 +288,7 @@ impl Generation {
                             run_id: op_id.clone(),
                             outcome: crate::OperationOutcome::Aborted,
                             error: None,
+                            suspend_reason: None,
                         }),
                     })
                     .await;
@@ -322,6 +324,7 @@ impl Generation {
                         run_id: op_id.clone(),
                         outcome,
                         error: op_err,
+                        suspend_reason: None,
                     }),
                 })
                 .await?;

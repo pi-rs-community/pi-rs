@@ -720,6 +720,8 @@ pub(in crate::tui) enum BackgroundScanResult {
 pub(in crate::tui) struct SessionMirror {
     pub(in crate::tui) queue: QueueSnapshot,
     pub(in crate::tui) pending_recovery: Option<pi_session::PendingRecoverySummary>,
+    pub(in crate::tui) is_suspending: bool,
+    pub(in crate::tui) suspended: Option<pi_core::SuspendReason>,
     pub(in crate::tui) command_specs: Vec<CommandSpec>,
     pub(in crate::tui) command_catalog: Vec<pi_plugin::CommandCatalogEntry>,
     pub(in crate::tui) command_completions: Vec<pi_plugin::CommandCompletions>,
@@ -984,8 +986,12 @@ impl App {
             "Compacting context…"
         } else if bash_line.is_some() {
             "Shell running… Esc cancels"
+        } else if snapshot.is_suspending {
+            "Pausing after current step…"
         } else if snapshot.agent.is_running {
             "Agent running… Esc stops"
+        } else if snapshot.suspended.is_some() {
+            "Paused · /continue to resume"
         } else {
             "Ready"
         };
@@ -1020,6 +1026,8 @@ impl App {
             session: SessionMirror {
                 queue: snapshot.queue.clone(),
                 pending_recovery: snapshot.pending_recovery.clone(),
+                is_suspending: snapshot.is_suspending,
+                suspended: snapshot.suspended.clone(),
                 command_specs: session.catalog().command_specs(),
                 command_catalog: session.catalog().command_catalog(),
                 command_completions: session.catalog().command_completions(),
@@ -1157,6 +1165,8 @@ impl App {
             session: SessionMirror {
                 queue: QueueSnapshot::default(),
                 pending_recovery: None,
+                is_suspending: false,
+                suspended: None,
                 command_specs: Vec::new(),
                 command_catalog: Vec::new(),
                 command_completions: Vec::new(),
@@ -2065,6 +2075,8 @@ impl App {
     pub(in crate::tui) fn sync_snapshot(&mut self, snapshot: &AgentSessionSnapshot) {
         self.session.queue = snapshot.queue.clone();
         self.session.pending_recovery = snapshot.pending_recovery.clone();
+        self.session.is_suspending = snapshot.is_suspending;
+        self.session.suspended = snapshot.suspended.clone();
         let next_provider = snapshot.agent.provider_id.as_str();
         if self.session.provider != next_provider {
             self.session.provider = next_provider.to_string();
@@ -2328,6 +2340,7 @@ impl App {
                     *streaming = false;
                 }
                 self.session.is_running = false;
+                self.session.is_suspending = false;
                 let settled_run_id = event_run_id.or(self.session.active_run_id.take());
                 let settled_run = settled_run_id.as_deref().and_then(|rid| {
                     synced_runs
@@ -2383,7 +2396,21 @@ impl App {
                         });
                     self.host.pending_tui_effects.extend(effects);
                 }
-                self.status = "Ready".to_string();
+                self.status = if self.session.suspended.is_some() {
+                    "Paused · /continue to resume".to_string()
+                } else if aborted {
+                    "Stopped".to_string()
+                } else {
+                    "Ready".to_string()
+                };
+            }
+            AgentSessionEvent::SuspendRequested { .. } => {
+                self.session.is_suspending = true;
+                self.status = "Pausing after current step...".to_string();
+            }
+            AgentSessionEvent::SessionSuspended { reason } => {
+                self.session.is_suspending = false;
+                self.session.suspended = Some(reason);
             }
             AgentSessionEvent::QueueUpdate {
                 steering,
@@ -2638,6 +2665,8 @@ impl App {
                 }
             }
             AgentSessionEvent::TreeChanged { document } => {
+                self.session.is_suspending = false;
+                self.session.suspended = None;
                 self.session.cache_miss_tracker = CacheMissTracker::from_document(&document);
                 self.session.last_cache_warming_notice = None;
                 if self.host.tui_registry.has_tui_event_listeners() {
@@ -2784,6 +2813,8 @@ impl App {
                     .working_started_at
                     .get_or_insert_with(Instant::now);
                 self.session.is_running = true;
+                self.session.is_suspending = false;
+                self.session.suspended = None;
                 self.status = "Agent running… Esc stops".to_string();
             }
             AgentEvent::MessageStart { message } => match message {

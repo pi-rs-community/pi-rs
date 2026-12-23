@@ -332,11 +332,21 @@ impl Generation {
         pending_recovery: Option<PendingSessionRecovery>,
         tool_selection: Arc<ToolSelection>,
     ) -> Result<Arc<Self>, SessionError> {
+        let queue_snapshot = recovered_queue.snapshot();
+        let has_pending_queue =
+            !queue_snapshot.steering.is_empty() || !queue_snapshot.follow_up.is_empty();
+        let initial_suspended = detect_initial_suspended(
+            &log,
+            &runtime.agent().state().messages,
+            has_pending_queue,
+            pending_recovery.is_some(),
+        );
         let events = AgentSessionEventHub::new(
             runtime.agent().state(),
             log.name(),
-            recovered_queue.snapshot(),
+            queue_snapshot,
             pending_recovery.as_ref().map(|p| p.summary.clone()),
+            initial_suspended,
         );
         let diagnostic_events = Arc::downgrade(&events);
         let diagnostic_subscriptions =
@@ -586,4 +596,84 @@ pub(crate) fn runtime_message_converter() -> pi_agent::ConvertToLlm {
             .map(|message| message.into_provider_message())
             .collect()
     })
+}
+
+fn detect_initial_suspended(
+    log: &SessionStore,
+    messages: &[pi_core::Message],
+    has_pending_queue: bool,
+    has_pending_recovery: bool,
+) -> Option<pi_core::SuspendReason> {
+    if has_pending_recovery {
+        return None;
+    }
+    let can_continue_directly = super::run::has_resumable_suspended_tail(messages);
+    if !can_continue_directly && !has_pending_queue {
+        return None;
+    }
+    let latest_finished = log
+        .find_records(&crate::RecordQuery {
+            lane: Some(crate::MAIN_LANE.to_string()),
+            record_type: Some(crate::LaneRecordType::OperationFinished),
+            order: crate::EntryOrder::NewestFirst,
+            limit: Some(1),
+            ..Default::default()
+        })
+        .ok()?
+        .into_iter()
+        .next()?;
+    let crate::LaneRecordEntry::OperationFinished {
+        run_id,
+        outcome: crate::OperationOutcome::Suspended,
+        suspend_reason,
+        ..
+    } = latest_finished.record.as_ref()
+    else {
+        return None;
+    };
+    let newer_started = log
+        .find_records(&crate::RecordQuery {
+            lane: Some(crate::MAIN_LANE.to_string()),
+            record_type: Some(crate::LaneRecordType::OperationStarted),
+            after_seq: Some(latest_finished.seq),
+            order: crate::EntryOrder::NewestFirst,
+            limit: Some(1),
+            ..Default::default()
+        })
+        .ok()?;
+    if !newer_started.is_empty() {
+        return None;
+    }
+    if let Some(leaf_id) = log.leaf_id()
+        && let Some(leaf_entry) = log.get_entry(&leaf_id)
+    {
+        if leaf_entry.seq > latest_finished.seq {
+            return None;
+        }
+        if let Some(started) = log
+            .find_records(&crate::RecordQuery {
+                lane: Some(crate::MAIN_LANE.to_string()),
+                record_type: Some(crate::LaneRecordType::OperationStarted),
+                order: crate::EntryOrder::NewestFirst,
+                limit: Some(1),
+                ..Default::default()
+            })
+            .ok()
+            .and_then(|records| records.into_iter().next())
+            && started.id == *run_id
+            && let crate::LaneRecordEntry::OperationStarted {
+                source_leaf_id: Some(source_leaf_id),
+                ..
+            } = started.record.as_ref()
+            && let Some(source_entry) = log.get_entry(source_leaf_id)
+            && leaf_entry.seq < source_entry.seq
+        {
+            return None;
+        }
+    }
+    Some(
+        suspend_reason
+            .clone()
+            .unwrap_or_else(|| pi_core::SuspendReason::user_paused("Paused")),
+    )
 }

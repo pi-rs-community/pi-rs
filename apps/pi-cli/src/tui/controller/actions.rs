@@ -203,6 +203,21 @@ pub(in crate::tui) async fn execute_app_action(
             app.host.pending_host_op = Some(pi_plugin::UiHostOperation::Suspend);
             true
         }
+        A::PauseRun => {
+            if app.session.is_running
+                && session.suspend(pi_core::SuspendReason::user_paused("Paused by user"))
+            {
+                app.session.is_suspending = true;
+                app.status = "Pausing after current step...".to_string();
+            } else if app.session.is_suspending || session.is_suspending() {
+                app.status = "Pause already requested; waiting for safepoint...".to_string();
+            } else if app.session.suspended.is_some() || session.suspended_reason().is_some() {
+                app.status = "Session is already paused (/continue to resume)".to_string();
+            } else {
+                app.status = "No active run to pause".to_string();
+            }
+            true
+        }
         A::BackgroundTask => {
             if app.session.is_running && session.detach_active_tools() {
                 app.status = "Moving active task to background...".to_string();
