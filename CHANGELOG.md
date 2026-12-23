@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.1.0](https://github.com/pi-rs-community/pi-rs/compare/v1.0.6...v1.1.0) (2026-12-23)
+
+
+### Features
+
+* **daemon,cli:** add zero-config auto-TLS, LAN Bonjour advertisement, and terminal QR pairing ([ea92a3c](https://github.com/pi-rs-community/pi-rs/commit/ea92a3cd490dd546e22c21655a46925ce40bb2f5))
+* **daemon,rpc:** add unified interactive session pool and Remote Gateway v1 ([bfbf1d8](https://github.com/pi-rs-community/pi-rs/commit/bfbf1d81fbfe8309e6208b594745e746401dab11))
+* **daemon:** add JSONL session previews, concurrent TLS accept, and WS teardown hardening ([8b2613c](https://github.com/pi-rs-community/pi-rs/commit/8b2613c3914677c2fbb34bb0233db2bb91c5e010))
+* **daemon:** add remote git branch review, deleted-file diff fix, and isolated sidecar sessions ([77ab27c](https://github.com/pi-rs-community/pi-rs/commit/77ab27c1cebd9b10a548a0227f13efebaf8294f9))
+* **rpc,daemon:** add get_session_inspect RPC command and remote WS forwarding ([4e19e95](https://github.com/pi-rs-community/pi-rs/commit/4e19e95e28ceaff853195598328cb1cb9325e106))
+* **session,rpc,cli:** add suspend/pause and continue_suspended/continue_stopped turn controls ([f448c94](https://github.com/pi-rs-community/pi-rs/commit/f448c94c81763cc548825fb7e30c374bae6fedb3))
+* **session:** project durable runs across RPC and TUI ([de2f808](https://github.com/pi-rs-community/pi-rs/commit/de2f8081119f141f8c19e5f80591b8127e24dc7b))
+
+
+### Bug Fixes
+
+* **daemon:** bound untracked git diff read and preserve live sidecar on failed promote ([a724d5a](https://github.com/pi-rs-community/pi-rs/commit/a724d5a8706a85651431305e5cb89d5f849257c2))
+
 ## [1.0.6](https://github.com/pi-rs-community/pi-rs/compare/v1.0.5...v1.0.6) (2026-12-21)
 
 
