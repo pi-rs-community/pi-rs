@@ -38,7 +38,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -235,10 +235,7 @@ impl RemoteGateway {
 
         let server_task = match tls_bundle {
             Some((acceptor, _)) => {
-                let tls_listener = RustlsTcpListener {
-                    listener: tcp_listener,
-                    acceptor,
-                };
+                let tls_listener = RustlsTcpListener::new(tcp_listener, acceptor, local_addr);
                 tokio::spawn(async move {
                     let _ = axum::serve(tls_listener, router)
                         .with_graceful_shutdown(graceful)
@@ -947,8 +944,50 @@ async fn models_list_handler(
 // ---------------------------------------------------------------------------
 
 struct RustlsTcpListener {
-    listener: TcpListener,
-    acceptor: TlsAcceptor,
+    local_addr: SocketAddr,
+    ready_rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl RustlsTcpListener {
+    fn new(listener: TcpListener, acceptor: TlsAcceptor, local_addr: SocketAddr) -> Self {
+        let (ready_tx, ready_rx) = mpsc::channel(64);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let (tcp_stream, addr) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let _ = tcp_stream.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let ready_tx = ready_tx.clone();
+                // Perform TLS handshakes concurrently so one slow/stalled mobile
+                // connection never stalls accepting other requests.
+                tokio::spawn(async move {
+                    if let Ok(Ok(tls_stream)) =
+                        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream))
+                            .await
+                    {
+                        let _ = ready_tx.send((tls_stream, addr)).await;
+                    }
+                });
+            }
+        });
+        Self {
+            local_addr,
+            ready_rx,
+            accept_task,
+        }
+    }
+}
+
+impl Drop for RustlsTcpListener {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
 }
 
 impl axum::serve::Listener for RustlsTcpListener {
@@ -956,26 +995,14 @@ impl axum::serve::Listener for RustlsTcpListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (tcp_stream, addr) = match self.listener.accept().await {
-                Ok(pair) => pair,
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            let _ = tcp_stream.set_nodelay(true);
-            match tokio::time::timeout(Duration::from_secs(10), self.acceptor.accept(tcp_stream))
-                .await
-            {
-                Ok(Ok(tls_stream)) => return (tls_stream, addr),
-                Ok(Err(_)) | Err(_) => continue,
-            }
+        match self.ready_rx.recv().await {
+            Some(pair) => pair,
+            None => std::future::pending().await,
         }
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.listener.local_addr()
+        Ok(self.local_addr)
     }
 }
 

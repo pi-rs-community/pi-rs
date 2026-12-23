@@ -760,3 +760,258 @@ async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolv
 
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws_disconnect_cleans_up_writer_task_without_spinning() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (_device_id, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Observer,
+        "iPhone",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+
+    let registry = gateway.active_ws_registry();
+
+    // Open and close several WebSocket sessions back-to-back; each closed socket's
+    // `writer_task` must exit cleanly rather than spinning on dropped `revoke_rx`.
+    for i in 0..5 {
+        let ticket = mint_ticket(&http, &base_url, &token).await;
+        let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+        assert_eq!(registry.active_count(), 1);
+        ws.send(TungsteniteMsg::Text(
+            json!({ "type": "ping", "ts": i }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let pong = recv_ws_json(&mut ws).await;
+        assert_eq!(pong["type"], "pong");
+        let _ = ws.close(None).await;
+        drop(ws);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while registry.active_count() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("closed WebSocket connection must unregister and exit writer_task promptly");
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), gateway.shutdown())
+        .await
+        .expect("gateway shutdown must not hang on leaked WebSocket writer tasks");
+}
+
+#[tokio::test]
+async fn list_sessions_returns_first_user_message_and_explicit_session_title() {
+    let mock = MockOpenAiServer::start(vec![ScriptedTurn::Reply("All set!")]).await;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (_device_id, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "iPhone",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+
+    // Create an interactive session and send one prompt.
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({ "cwd": repo_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    let ticket = mint_ticket(&http, &base_url, &token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+    ws.send(TungsteniteMsg::Text(
+        json!({ "type": "subscribe", "reqId": "sub-1", "sessionId": session_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let snap = recv_ws_json(&mut ws).await;
+    assert_eq!(snap["type"], "subscribed_snapshot");
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "cmd-prompt",
+            "sessionId": session_id,
+            "command": {
+                "type": "prompt",
+                "message": "Refactor mobile session titles"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    loop {
+        let frame = recv_ws_json(&mut ws).await;
+        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+            break;
+        }
+    }
+
+    // Before explicit naming, `/v1/sessions` returns `firstUserMessage`.
+    let listed1: Value = http
+        .get(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item1 = listed1["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"] == session_id)
+        .expect("session listed");
+    assert_eq!(item1["firstUserMessage"], "Refactor mobile session titles");
+    assert!(item1.get("title").is_none() || item1["title"].is_null());
+
+    // After explicit `set_session_name`, `/v1/sessions` returns `title` (both live and after eviction).
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "cmd-rename",
+            "sessionId": session_id,
+            "command": {
+                "type": "set_session_name",
+                "name": "iOS Session Titles"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    loop {
+        let frame = recv_ws_json(&mut ws).await;
+        if frame["type"] == "rpc_response" && frame["reqId"] == "cmd-rename" {
+            assert_eq!(frame["response"]["success"], true);
+            break;
+        }
+    }
+
+    let listed2: Value = http
+        .get(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item2 = listed2["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"] == session_id)
+        .expect("renamed session listed");
+    assert_eq!(item2["title"], "iOS Session Titles");
+    assert_eq!(item2["firstUserMessage"], "Refactor mobile session titles");
+
+    // Release from memory so `/v1/sessions` reads persisted disk JSONL and verify title persists.
+    let _ = ws.close(None).await;
+    drop(ws);
+    assert!(interactive.release_session(&session_id).await);
+
+    let listed3: Value = http
+        .get(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item3 = listed3["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sessionId"] == session_id)
+        .expect("persisted session listed");
+    assert_eq!(item3["inMemory"], false);
+    assert_eq!(item3["title"], "iOS Session Titles");
+    assert_eq!(item3["firstUserMessage"], "Refactor mobile session titles");
+
+    gateway.shutdown().await;
+}

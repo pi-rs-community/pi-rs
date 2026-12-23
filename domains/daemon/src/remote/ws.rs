@@ -89,6 +89,15 @@ impl ActiveWsRegistry {
         count
     }
 
+    pub fn active_count(&self) -> usize {
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
     pub fn shutdown_all(&self) {
         let all: Vec<(Uuid, watch::Sender<bool>)> = self
             .connections
@@ -205,7 +214,7 @@ async fn handle_socket(
         loop {
             tokio::select! {
                 biased;
-                _ = revoke_rx.changed() => {
+                res = revoke_rx.changed() => {
                     if *revoke_rx.borrow() {
                         let frame = WsServerFrame::Error {
                             req_id: None,
@@ -218,14 +227,20 @@ async fn handle_socket(
                         let _ = ws_sink.send(WsMessage::Close(None)).await;
                         break;
                     }
-                }
-                _ = gateway_shutdown_rx.changed() => {
-                    if *gateway_shutdown_rx.borrow() {
+                    if res.is_err() {
+                        // Reader unregistered this connection on teardown; exit cleanly
+                        // instead of busy-spinning on the closed watch channel.
                         let _ = ws_sink.send(WsMessage::Close(None)).await;
                         break;
                     }
                 }
-                _ = slow_abort_rx.changed() => {
+                res = gateway_shutdown_rx.changed() => {
+                    if res.is_err() || *gateway_shutdown_rx.borrow() {
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                }
+                res = slow_abort_rx.changed() => {
                     if *slow_abort_rx.borrow() {
                         let frame = WsServerFrame::Error {
                             req_id: None,
@@ -235,6 +250,10 @@ async fn handle_socket(
                         if let Ok(text) = serde_json::to_string(&frame) {
                             let _ = ws_sink.send(WsMessage::Text(text.into())).await;
                         }
+                        let _ = ws_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                    if res.is_err() {
                         let _ = ws_sink.send(WsMessage::Close(None)).await;
                         break;
                     }
@@ -261,8 +280,8 @@ async fn handle_socket(
     loop {
         let next_msg = tokio::select! {
             biased;
-            _ = reader_shutdown_rx.changed() => {
-                if *reader_shutdown_rx.borrow() {
+            res = reader_shutdown_rx.changed() => {
+                if res.is_err() || *reader_shutdown_rx.borrow() {
                     break;
                 }
                 continue;
@@ -570,8 +589,15 @@ async fn handle_socket(
         handle.abort();
     }
     drop(out_tx);
+    drop(slow_abort_tx);
     state.active_ws.unregister(&guard);
-    let _ = writer_task.await;
+    let writer_abort = writer_task.abort_handle();
+    if tokio::time::timeout(Duration::from_secs(2), writer_task)
+        .await
+        .is_err()
+    {
+        writer_abort.abort();
+    }
 }
 
 async fn authenticate_first_frame(

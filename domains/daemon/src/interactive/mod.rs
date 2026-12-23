@@ -9,6 +9,7 @@ pub mod hub;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,7 @@ use pi_coding::{
     Config, ProjectTrustService, jsonl_session_options, load_coding_workspace,
     resolve_configured_session_dir,
 };
+use pi_core::{ContentBlock, Message};
 use pi_daemon_kernel::{DaemonError, DaemonSessionHost, OwnerPermissionMode};
 use pi_js_plugin::JsPluginHost;
 use pi_permissions::{InteractivePermissionController, PermissionRuleSet};
@@ -95,6 +97,10 @@ pub struct UnifiedSessionSummary {
     pub session_id: String,
     pub profile: SessionProfile,
     pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_user_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_preset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,6 +387,20 @@ impl Drop for InteractiveSessionEntry {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct JsonlSummaryPreview {
+    name: Option<String>,
+    first_user_message: Option<String>,
+    workspace_preset: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedJsonlPreview {
+    size: u64,
+    mtime_ms: i64,
+    preview: JsonlSummaryPreview,
+}
+
 /// Manages daemon-hosted interactive coding sessions and coordinates leases with [`DaemonSessionRunner`].
 pub struct InteractiveSessionManager {
     base_config: Config,
@@ -394,6 +414,7 @@ pub struct InteractiveSessionManager {
     idle_ttl: Duration,
     epoch_counter: AtomicU64,
     sessions: RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>,
+    preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
     open_lock: tokio::sync::Mutex<()>,
 }
 
@@ -421,6 +442,7 @@ impl InteractiveSessionManager {
             idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
             epoch_counter: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            preview_cache: Mutex::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -451,6 +473,7 @@ impl InteractiveSessionManager {
             idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
             epoch_counter: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            preview_cache: Mutex::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -594,9 +617,21 @@ impl InteractiveSessionManager {
             .clone()
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.base_config.cwd.clone());
+        let workspace_preset = meta
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+            .and_then(|v| {
+                v.get("pi-rs.workspace-preset")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
 
         let mut config = self.base_config.clone();
         config.cwd = cwd.clone();
+        config.workspace_preset = workspace_preset.clone();
 
         let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
         let rpc_ui = connection.ui_bridge();
@@ -615,7 +650,7 @@ impl InteractiveSessionManager {
         let entry = self.spawn_hosted_entry(
             session,
             cwd,
-            None,
+            workspace_preset,
             Some(jsonl_path),
             connection,
             rpc_sender,
@@ -751,13 +786,16 @@ impl InteractiveSessionManager {
                 .cwd
                 .clone()
                 .unwrap_or_else(|| self.base_config.cwd.clone());
+            let preview = self.cached_jsonl_preview(&path);
             by_id.insert(
                 meta.id.clone(),
                 UnifiedSessionSummary {
                     session_id: meta.id,
                     profile: SessionProfile::Interactive,
                     cwd,
-                    workspace_preset: None,
+                    title: preview.name,
+                    first_user_message: preview.first_user_message,
+                    workspace_preset: preview.workspace_preset,
                     branch: None,
                     jsonl_path: Some(path),
                     is_running: false,
@@ -774,13 +812,27 @@ impl InteractiveSessionManager {
             && let Ok(bg_sessions) = runner.list_sessions(now_ms).await
         {
             for bg in bg_sessions {
+                let preview = self.cached_jsonl_preview(&bg.session_jsonl_path);
+                let existing = by_id.get(&bg.session_id);
+                let title = preview
+                    .name
+                    .or_else(|| existing.and_then(|item| item.title.clone()));
+                let first_user_message = preview
+                    .first_user_message
+                    .or_else(|| existing.and_then(|item| item.first_user_message.clone()));
+                let workspace_preset = bg
+                    .workspace
+                    .or(preview.workspace_preset)
+                    .or_else(|| existing.and_then(|item| item.workspace_preset.clone()));
                 by_id.insert(
                     bg.session_id.clone(),
                     UnifiedSessionSummary {
                         session_id: bg.session_id,
                         profile: SessionProfile::Background,
                         cwd: bg.worktree_path.unwrap_or(bg.cwd),
-                        workspace_preset: bg.workspace,
+                        title,
+                        first_user_message,
+                        workspace_preset,
                         branch: bg.branch,
                         jsonl_path: Some(bg.session_jsonl_path),
                         is_running: bg.is_running,
@@ -803,14 +855,31 @@ impl InteractiveSessionManager {
                     .as_deref()
                     .and_then(file_mtime_ms)
                     .unwrap_or(now_ms);
+                let existing = by_id.get(&entry.session_id);
+                let title = entry
+                    .session
+                    .snapshot()
+                    .name
+                    .map(|raw| raw.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                let first_user_message = existing
+                    .and_then(|item| item.first_user_message.clone())
+                    .or_else(|| first_user_message_from_session(&entry.session));
+                let workspace_preset = entry
+                    .workspace_preset
+                    .clone()
+                    .or_else(|| existing.and_then(|item| item.workspace_preset.clone()));
+                let branch = existing.and_then(|item| item.branch.clone());
                 by_id.insert(
                     entry.session_id.clone(),
                     UnifiedSessionSummary {
                         session_id: entry.session_id.clone(),
                         profile: SessionProfile::Interactive,
                         cwd: entry.cwd.clone(),
-                        workspace_preset: entry.workspace_preset.clone(),
-                        branch: None,
+                        title,
+                        first_user_message,
+                        workspace_preset,
+                        branch,
                         jsonl_path: entry.jsonl_path.clone(),
                         is_running: !entry.is_idle(),
                         in_memory: true,
@@ -830,6 +899,47 @@ impl InteractiveSessionManager {
                 .then_with(|| a.session_id.cmp(&b.session_id))
         });
         Ok(list)
+    }
+
+    fn cached_jsonl_preview(&self, path: &Path) -> JsonlSummaryPreview {
+        let Ok(meta) = fs::metadata(path) else {
+            return JsonlSummaryPreview::default();
+        };
+        let size = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+
+        {
+            let cache = self
+                .preview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = cache.get(path)
+                && cached.size == size
+                && cached.mtime_ms == mtime_ms
+            {
+                return cached.preview.clone();
+            }
+        }
+
+        let preview = scan_jsonl_summary_preview(path);
+        let mut cache = self
+            .preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(
+            path.to_path_buf(),
+            CachedJsonlPreview {
+                size,
+                mtime_ms,
+                preview: preview.clone(),
+            },
+        );
+        preview
     }
 
     pub async fn active_interactive_count(&self) -> usize {
@@ -1084,6 +1194,9 @@ pub(crate) fn discover_jsonl_files(root: &Path) -> Vec<PathBuf> {
                 continue;
             }
             if meta.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) == Some("isolated") {
+                    continue;
+                }
                 if visited.insert(path.clone()) {
                     stack.push(path);
                 }
@@ -1103,4 +1216,372 @@ pub(crate) fn file_mtime_ms(path: &Path) -> Option<i64> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     let dur = modified.duration_since(UNIX_EPOCH).ok()?;
     i64::try_from(dur.as_millis()).ok()
+}
+
+const PREVIEW_HEAD_BYTES: usize = 512 * 1024;
+const PREVIEW_TAIL_BYTES: usize = 128 * 1024;
+const MAX_FIRST_USER_PREVIEW_CHARS: usize = 120;
+
+fn scan_jsonl_summary_preview(path: &Path) -> JsonlSummaryPreview {
+    let Ok(mut file) = fs::File::open(path) else {
+        return JsonlSummaryPreview::default();
+    };
+    let Ok(size_u64) = file.metadata().map(|m| m.len()) else {
+        return JsonlSummaryPreview::default();
+    };
+    if size_u64 == 0 {
+        return JsonlSummaryPreview::default();
+    }
+
+    let (head_bytes, tail_bytes) = if size_u64 <= (PREVIEW_HEAD_BYTES + PREVIEW_TAIL_BYTES) as u64 {
+        let mut all = Vec::with_capacity(size_u64 as usize);
+        if file.read_to_end(&mut all).is_err() {
+            return JsonlSummaryPreview::default();
+        }
+        (all, Vec::new())
+    } else {
+        let mut head = vec![0u8; PREVIEW_HEAD_BYTES];
+        let n = file.read(&mut head).unwrap_or(0);
+        head.truncate(n);
+        if head.last() != Some(&b'\n')
+            && let Some(pos) = head.iter().rposition(|&b| b == b'\n')
+        {
+            head.truncate(pos);
+        }
+
+        let tail_start = size_u64.saturating_sub(PREVIEW_TAIL_BYTES as u64);
+        let read_start = tail_start.saturating_sub(1);
+        let mut tail = Vec::new();
+        if file.seek(SeekFrom::Start(read_start)).is_ok()
+            && file.read_to_end(&mut tail).is_ok()
+            && !tail.is_empty()
+        {
+            let starts_at_boundary = tail_start == 0 || tail[0] == b'\n';
+            if tail_start > 0 {
+                tail.remove(0);
+            }
+            if !starts_at_boundary {
+                if let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+                    tail.drain(..=pos);
+                } else {
+                    tail.clear();
+                }
+            }
+        }
+        (head, tail)
+    };
+
+    let mut preview = JsonlSummaryPreview::default();
+    for line in head_bytes.split(|&b| b == b'\n') {
+        ingest_preview_line(line, false, &mut preview);
+    }
+    for line in tail_bytes.split(|&b| b == b'\n') {
+        ingest_preview_line(line, true, &mut preview);
+    }
+    preview
+}
+
+fn ingest_preview_line(line: &[u8], is_tail: bool, preview: &mut JsonlSummaryPreview) {
+    if line.is_empty() || line.iter().all(|b| b.is_ascii_whitespace()) {
+        return;
+    }
+    // Fast-path skip large non-metadata tail lines once the first user message is captured.
+    if is_tail
+        && preview.first_user_message.is_some()
+        && !bytes_contain(line, b"\"fact\"")
+        && !bytes_contain(line, b"\"session_info\"")
+    {
+        return;
+    }
+
+    let Ok(value) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+
+    if let Some(kind) = value.get("kind").and_then(Value::as_str) {
+        match kind {
+            "header" => {
+                if preview.workspace_preset.is_none()
+                    && let Some(preset) = value
+                        .get("metadata")
+                        .and_then(|m| m.get("pi-rs.workspace-preset"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    preview.workspace_preset = Some(preset.to_owned());
+                }
+            }
+            "entry" => {
+                if preview.first_user_message.is_none()
+                    && value.get("type").and_then(Value::as_str) == Some("message")
+                {
+                    let is_main_lane = value
+                        .get("lane")
+                        .and_then(Value::as_str)
+                        .is_none_or(|lane| lane == "main");
+                    if is_main_lane
+                        && let Some(msg) = value.get("message")
+                        && msg.get("role").and_then(Value::as_str) == Some("user")
+                        && let Some(text) = extract_user_message_preview(msg)
+                    {
+                        preview.first_user_message = Some(text);
+                    }
+                }
+            }
+            "fact" if value.get("fact").and_then(Value::as_str) == Some("name") => {
+                preview.name = value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    // Legacy v3 fallback
+    match value.get("type").and_then(Value::as_str) {
+        Some("session_info") => {
+            if let Some(name) = value
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                preview.name = Some(name.to_owned());
+            }
+        }
+        Some("message") => {
+            if preview.first_user_message.is_none()
+                && let Some(msg) = value.get("message")
+                && msg.get("role").and_then(Value::as_str) == Some("user")
+                && let Some(text) = extract_user_message_preview(msg)
+            {
+                preview.first_user_message = Some(text);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn first_user_message_from_session(session: &Session) -> Option<String> {
+    let messages = session.context_messages().ok()?;
+    for msg in &messages {
+        if let Some(display) = msg.display_text()
+            && let Some(cleaned) = clean_prompt_preview(display)
+        {
+            return Some(cleaned);
+        }
+        if let Some(Message::User(user)) = msg.as_standard() {
+            let mut parts = Vec::new();
+            for block in &user.content {
+                if let ContentBlock::Text(text) = block
+                    && !text.text.trim().is_empty()
+                {
+                    parts.push(text.text.as_str());
+                }
+            }
+            if !parts.is_empty()
+                && let Some(cleaned) = clean_prompt_preview(&parts.join("\n"))
+            {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn extract_user_message_preview(message: &Value) -> Option<String> {
+    if let Some(display) = message
+        .get("piRs")
+        .and_then(|v| v.get("displayText"))
+        .and_then(Value::as_str)
+        && let Some(cleaned) = clean_prompt_preview(display)
+    {
+        return Some(cleaned);
+    }
+
+    let content = message.get("content")?;
+    if let Some(raw) = content.as_str() {
+        return clean_prompt_preview(raw);
+    }
+    if let Some(blocks) = content.as_array() {
+        let mut parts = Vec::new();
+        for block in blocks {
+            let kind = block.get("type").and_then(Value::as_str);
+            if (kind.is_none() || kind == Some("text"))
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+                && !text.trim().is_empty()
+            {
+                parts.push(text);
+            }
+        }
+        if !parts.is_empty() {
+            return clean_prompt_preview(&parts.join("\n"));
+        }
+    }
+    None
+}
+
+/// Produces a clean single-line session title preview matching desktop Pie's
+/// `PromptContextCodec.cleanPromptSummary`, stripping any leading `<pie-context ...>...</pie-context>` blocks.
+fn clean_prompt_preview(raw: &str) -> Option<String> {
+    let mut rest = raw.trim_start();
+    let mut fallback_preview: Option<String> = None;
+
+    while rest.starts_with("<pie-context") {
+        let Some(open_end) = rest.find('>') else {
+            break;
+        };
+        let open_tag = &rest[..open_end];
+        if let Some(attr) = extract_xml_attr(open_tag, "preview")
+            && !attr.is_empty()
+        {
+            fallback_preview = Some(attr);
+        }
+        let after_open = &rest[open_end + 1..];
+        let Some(close_rel) = after_open.find("</pie-context>") else {
+            break;
+        };
+        rest = after_open[close_rel + "</pie-context>".len()..].trim_start();
+    }
+
+    let candidate = if !rest.trim().is_empty() {
+        rest
+    } else if let Some(ref preview) = fallback_preview {
+        preview.as_str()
+    } else {
+        raw
+    };
+
+    single_line_snippet(candidate, MAX_FIRST_USER_PREVIEW_CHARS)
+}
+
+fn extract_xml_attr(open_tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = open_tag.find(&needle)? + needle.len();
+    let rest = &open_tag[start..];
+    let end = rest.find('"')?;
+    let raw = &rest[..end];
+    Some(
+        raw.replace("&#10;", " ")
+            .replace("&#13;", " ")
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&"),
+    )
+}
+
+fn single_line_snippet(raw: &str, max_chars: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut pending_space = false;
+
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space {
+            if count + 1 >= max_chars {
+                out.push('…');
+                return Some(out);
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            out.push('…');
+            return Some(out);
+        }
+        out.push(ch);
+        count += 1;
+    }
+
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn scans_v4_header_preset_first_user_message_and_latest_name_fact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let lines = [
+            r#"{"kind":"header","version":4,"id":"sess-1","createdAt":1000,"cwd":"/repo/app","metadata":{"pi-rs.workspace-preset":"Fullstack"}}"#,
+            r#"{"kind":"entry","lane":"main","id":"e1","seq":1,"type":"message","message":{"role":"user","content":[{"type":"text","text":"<pie-context kind=\"quote\" preview=\"line 12\">quoted</pie-context>\nFix the login timeout bug\nwith retries"}]}}"#,
+            r#"{"kind":"fact","seq":2,"fact":"name","name":"Initial Title"}"#,
+            r#"{"kind":"fact","seq":3,"fact":"name","name":"Final Renamed Title"}"#,
+        ]
+        .join("\n");
+        fs::write(&path, lines).unwrap();
+
+        let preview = scan_jsonl_summary_preview(&path);
+        assert_eq!(preview.workspace_preset.as_deref(), Some("Fullstack"));
+        assert_eq!(
+            preview.first_user_message.as_deref(),
+            Some("Fix the login timeout bug with retries")
+        );
+        assert_eq!(preview.name.as_deref(), Some("Final Renamed Title"));
+    }
+
+    #[test]
+    fn respects_pirs_display_text_and_null_name_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session2.jsonl");
+        let lines = [
+            r#"{"kind":"header","version":4,"id":"sess-2","createdAt":1000,"cwd":"/repo/app"}"#,
+            r#"{"kind":"entry","lane":"main","id":"e1","seq":1,"type":"message","message":{"role":"user","piRs":{"displayText":"/review PR #42"},"content":[{"type":"text","text":"Huge expanded skill template body..."}]}}"#,
+            r#"{"kind":"fact","seq":2,"fact":"name","name":"Temp Title"}"#,
+            r#"{"kind":"fact","seq":3,"fact":"name","name":null}"#,
+        ]
+        .join("\n");
+        fs::write(&path, lines).unwrap();
+
+        let preview = scan_jsonl_summary_preview(&path);
+        assert_eq!(preview.first_user_message.as_deref(), Some("/review PR #42"));
+        assert_eq!(preview.name, None);
+    }
+
+    #[test]
+    fn skips_isolated_subagent_dirs_and_strips_control_chars() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("bucket").join("main.jsonl");
+        let isolated = dir
+            .path()
+            .join("bucket")
+            .join("main")
+            .join("isolated")
+            .join("subagent.jsonl");
+        fs::create_dir_all(top.parent().unwrap()).unwrap();
+        fs::create_dir_all(isolated.parent().unwrap()).unwrap();
+        fs::write(
+            &top,
+            r#"{"kind":"entry","lane":"main","id":"e1","seq":1,"type":"message","message":{"role":"user","content":[{"type":"text","text":"\u0008review PR #7"}]}}"#,
+        )
+        .unwrap();
+        fs::write(&isolated, "{}").unwrap();
+
+        let discovered = discover_jsonl_files(dir.path());
+        assert_eq!(discovered, vec![top.clone()]);
+
+        let preview = scan_jsonl_summary_preview(&top);
+        assert_eq!(preview.first_user_message.as_deref(), Some("review PR #7"));
+    }
 }
