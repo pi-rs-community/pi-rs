@@ -803,14 +803,15 @@ impl InteractiveSessionManager {
             ));
         }
 
-        let live_entry = self.sessions.write().await.remove(trimmed);
-        let (old_path, cwd_hint) = if let Some(entry) = live_entry {
-            let path = entry.jsonl_path.clone();
-            let cwd = entry.cwd.clone();
-            entry.shutdown("session_promoted");
-            (path, Some(cwd))
-        } else {
-            (None, None)
+        // Inspect live session metadata WITHOUT removing or shutting it down until we confirm
+        // that a persisted JSONL journal actually exists on disk.
+        let (old_path, cwd_hint) = {
+            let guard = self.sessions.read().await;
+            if let Some(entry) = guard.get(trimmed) {
+                (entry.jsonl_path.clone(), Some(entry.cwd.clone()))
+            } else {
+                (None, None)
+            }
         };
 
         let src_path = match old_path {
@@ -821,6 +822,12 @@ impl InteractiveSessionManager {
             return Err(DaemonError::InvalidInput(format!(
                 "sidecar session `{trimmed}` has no persisted journal to promote yet"
             )));
+        }
+
+        // Now that the journal is verified on disk, cleanly stop any live sidecar handle
+        // before moving/rewriting the file so no concurrent appends race the rename.
+        if let Some(entry) = self.sessions.write().await.remove(trimmed) {
+            entry.shutdown("session_promoted");
         }
 
         let canonical_main_root =
@@ -852,7 +859,15 @@ impl InteractiveSessionManager {
         let file_name = src_path
             .file_name()
             .ok_or_else(|| DaemonError::InvalidInput("invalid sidecar jsonl filename".to_owned()))?;
-        let dest_path = dest_dir.join(file_name);
+        let mut dest_path = dest_dir.join(file_name);
+        if dest_path.exists() {
+            let stem = src_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sidecar");
+            let suffix = Uuid::new_v4().simple().to_string();
+            dest_path = dest_dir.join(format!("{stem}-promoted-{}.jsonl", &suffix[..8]));
+        }
 
         if fs::rename(&src_path, &dest_path).is_err() {
             fs::copy(&src_path, &dest_path)?;

@@ -1523,3 +1523,151 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
 
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn remote_sidecar_promote_without_journal_preserves_live_session() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+    let base_url = format!("http://{}", gateway.local_addr());
+    let http = test_http_client();
+    let (_, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "cwd": repo_dir,
+            "sessionKind": "sidecar",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sidecar_id = created["sessionId"].as_str().unwrap().to_owned();
+    let sidecar_path = created["snapshot"]["jsonlPath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Simulate a live sidecar whose journal file has not yet materialized on disk.
+    let _ = fs::remove_file(&sidecar_path);
+    assert!(interactive.get_live_session(&sidecar_id).await.is_some());
+
+    let promote_resp = http
+        .post(format!("{base_url}/v1/sessions/{sidecar_id}/promote"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promote_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(
+        interactive.get_live_session(&sidecar_id).await.is_some(),
+        "Failed promote must NOT destroy the live in-memory sidecar session"
+    );
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_git_diff_caps_large_untracked_file_read_and_reports_real_total_bytes() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    init_git_repo_with_files(&repo_dir, &[("keep.txt", "hello\n")], "initial commit");
+    let big_payload = "0123456789abcdef\n".repeat(8192); // ~139 KiB
+    let big_len = big_payload.len();
+    fs::write(repo_dir.join("large_untracked.txt"), &big_payload).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+    let base_url = format!("http://{}", gateway.local_addr());
+    let http = test_http_client();
+    let (_, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    let projects: Value = http
+        .get(format!("{base_url}/v1/projects"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = projects["projects"][0]["id"].as_str().unwrap();
+
+    let diff_resp: Value = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/git/diff?scope=uncommitted&file=large_untracked.txt&maxBytes=4096"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_resp["truncated"], true);
+    assert!(diff_resp["diff"].as_str().unwrap().len() <= 4096);
+    assert!(
+        diff_resp["totalBytes"].as_u64().unwrap() as usize >= big_len,
+        "totalBytes should reflect the real untracked file size even when read is capped"
+    );
+
+    gateway.shutdown().await;
+}

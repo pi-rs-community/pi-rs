@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
@@ -868,7 +869,9 @@ pub async fn git_diff(
     }
 
     // If `scope=uncommitted` and a single untracked file was requested, `git diff` returns empty;
-    // synthesize a standard unified diff for the untracked file.
+    // synthesize a standard unified diff for the untracked file using a bounded read (`cap + 1`)
+    // so large untracked artifacts can never spike daemon RAM.
+    let mut real_untracked_bytes: Option<usize> = None;
     let raw_bytes = if output.stdout.is_empty()
         && scope != "staged"
         && scope != "branch"
@@ -883,7 +886,8 @@ pub async fn git_diff(
             .await?;
         if ls_out.status.success() && !ls_out.stdout.is_empty() {
             let target = resolve_confined_path(root, rel_file)?;
-            let contents = fs::read(&target).unwrap_or_default();
+            let (contents, file_len) = read_capped_file(&target, cap).unwrap_or_default();
+            real_untracked_bytes = Some(file_len);
             synthetic_untracked_diff(rel_file, &contents).into_bytes()
         } else {
             output.stdout
@@ -892,9 +896,9 @@ pub async fn git_diff(
         output.stdout
     };
 
-    let total_bytes = raw_bytes.len();
-    let truncated = total_bytes > cap;
-    let slice = if truncated {
+    let total_bytes = real_untracked_bytes.map_or(raw_bytes.len(), |n| raw_bytes.len().max(n));
+    let truncated = raw_bytes.len() > cap || real_untracked_bytes.is_some_and(|n| n > cap);
+    let slice = if raw_bytes.len() > cap {
         &raw_bytes[..cap]
     } else {
         &raw_bytes
@@ -907,6 +911,16 @@ pub async fn git_diff(
         truncated,
         total_bytes,
     })
+}
+
+/// Reads at most `max_bytes + 1` bytes from `path` while returning `(bytes, real_file_len)`.
+fn read_capped_file(path: &Path, max_bytes: usize) -> std::io::Result<(Vec<u8>, usize)> {
+    let file = fs::File::open(path)?;
+    let real_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+    let read_limit = max_bytes.saturating_add(1);
+    let mut buf = Vec::with_capacity(real_len.min(read_limit));
+    file.take(read_limit as u64).read_to_end(&mut buf)?;
+    Ok((buf, real_len))
 }
 
 /// Applies a unified diff hunk patch (`stage` | `unstage` | `revert`) via `git apply`.
@@ -1214,5 +1228,17 @@ mod tests {
         let images = cmd["images"].as_array().unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!(images[0]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn read_capped_file_bounds_memory_while_reporting_full_length() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let file_path = sandbox.path().join("huge.txt");
+        let payload = vec![b'a'; 64 * 1024];
+        fs::write(&file_path, &payload).unwrap();
+
+        let (buf, real_len) = read_capped_file(&file_path, 1024).unwrap();
+        assert_eq!(buf.len(), 1025);
+        assert_eq!(real_len, 64 * 1024);
     }
 }
