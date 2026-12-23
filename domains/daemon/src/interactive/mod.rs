@@ -55,6 +55,24 @@ pub enum SessionProfile {
     Background,
 }
 
+/// Distinguishes standard top-level coding sessions from isolated Sidecar threads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    #[default]
+    Main,
+    Sidecar,
+}
+
+/// Result returned when an isolated Sidecar session is promoted to a main session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteSessionResult {
+    pub session_id: String,
+    pub session_kind: SessionKind,
+    pub jsonl_path: PathBuf,
+}
+
 /// Request payload to create a new daemon-hosted interactive coding session.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,6 +86,10 @@ pub struct CreateInteractiveSessionRequest {
     pub permission_mode: Option<OwnerPermissionMode>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub session_kind: SessionKind,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
 }
 
 /// Full point-in-time state returned when a subscriber needs a snapshot sync.
@@ -76,6 +98,10 @@ pub struct CreateInteractiveSessionRequest {
 pub struct InteractiveSessionSnapshot {
     pub session_id: String,
     pub profile: SessionProfile,
+    #[serde(default)]
+    pub session_kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_preset: Option<String>,
@@ -133,6 +159,8 @@ impl Drop for SubscriberGuard {
 /// One live interactive coding session hosted in-memory inside `pi-daemon`.
 pub struct InteractiveSessionEntry {
     session_id: String,
+    session_kind: SessionKind,
+    parent_session_id: Option<String>,
     cwd: PathBuf,
     workspace_preset: Option<String>,
     jsonl_path: Option<PathBuf>,
@@ -152,6 +180,14 @@ pub struct InteractiveSessionEntry {
 impl InteractiveSessionEntry {
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn session_kind(&self) -> SessionKind {
+        self.session_kind
+    }
+
+    pub fn parent_session_id(&self) -> Option<&str> {
+        self.parent_session_id.as_deref()
     }
 
     pub fn cwd(&self) -> &Path {
@@ -320,6 +356,8 @@ impl InteractiveSessionEntry {
             InteractiveSessionSnapshot {
                 session_id: self.session_id.clone(),
                 profile: SessionProfile::Interactive,
+                session_kind: self.session_kind,
+                parent_session_id: self.parent_session_id.clone(),
                 cwd: self.cwd.clone(),
                 workspace_preset: self.workspace_preset.clone(),
                 jsonl_path: self.jsonl_path.clone(),
@@ -405,6 +443,7 @@ struct CachedJsonlPreview {
 pub struct InteractiveSessionManager {
     base_config: Config,
     sessions_dir: PathBuf,
+    sidecar_sessions_dir: PathBuf,
     project_trust: ProjectTrustService,
     settings: SettingsManager,
     budget_service: Option<Arc<pi_plugin_budget::BudgetService>>,
@@ -426,6 +465,7 @@ impl InteractiveSessionManager {
         let initial_settings = settings.load(&base_config.settings_context(false));
         let sessions_dir = resolve_configured_session_dir(&initial_settings, &base_config.agent_dir)
             .unwrap_or_else(|| base_config.agent_dir.join("sessions"));
+        let sidecar_sessions_dir = base_config.agent_dir.join("daemon").join("sidecar-sessions");
         let project_trust = runner.project_trust().clone();
         let budget_service = Some(Arc::clone(runner.budget_service()));
         let js_plugin_host = runner.js_plugin_host().cloned();
@@ -433,6 +473,7 @@ impl InteractiveSessionManager {
         Self {
             base_config,
             sessions_dir,
+            sidecar_sessions_dir,
             project_trust,
             settings,
             budget_service,
@@ -454,6 +495,7 @@ impl InteractiveSessionManager {
         let default_trust = initial_settings.default_project_trust();
         let sessions_dir = resolve_configured_session_dir(&initial_settings, &config.agent_dir)
             .unwrap_or_else(|| config.agent_dir.join("sessions"));
+        let sidecar_sessions_dir = config.agent_dir.join("daemon").join("sidecar-sessions");
         let (project_trust, _trust_rx) = ProjectTrustService::new(
             &config.agent_dir,
             config.trust_override,
@@ -464,6 +506,7 @@ impl InteractiveSessionManager {
         Ok(Self {
             base_config: config,
             sessions_dir,
+            sidecar_sessions_dir,
             project_trust,
             settings,
             budget_service: None,
@@ -534,7 +577,18 @@ impl InteractiveSessionManager {
             Arc::clone(&permissions),
         );
 
-        let repo = JsonlSessionRepo::new(&self.sessions_dir);
+        let session_kind = req.session_kind;
+        let parent_session_id = req
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let storage_root = match session_kind {
+            SessionKind::Main => &self.sessions_dir,
+            SessionKind::Sidecar => &self.sidecar_sessions_dir,
+        };
+        let repo = JsonlSessionRepo::new(storage_root);
         let target = repo
             .allocate_new(&cwd)
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
@@ -542,6 +596,16 @@ impl InteractiveSessionManager {
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?
             .with_cwd(&cwd)
             .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        if let Some(ref parent_id) = parent_session_id {
+            create_opts.parent_session_id = Some(parent_id.clone());
+        }
+        if session_kind == SessionKind::Sidecar {
+            let meta_map = create_opts.metadata.get_or_insert_with(Default::default);
+            meta_map.insert("pi-rs.session-kind".to_owned(), json!("sidecar"));
+            if let Some(ref parent_id) = parent_session_id {
+                meta_map.insert("pi-rs.parent-session-id".to_owned(), json!(parent_id));
+            }
+        }
         if req.workspace_preset.is_some() || !req.additional_directories.is_empty() {
             let resolved = load_coding_workspace(&config).map_err(DaemonError::InvalidInput)?;
             create_opts = create_opts
@@ -556,6 +620,8 @@ impl InteractiveSessionManager {
 
         let entry = self.spawn_hosted_entry(
             session,
+            session_kind,
+            parent_session_id,
             cwd,
             req.workspace_preset,
             Some(target.path),
@@ -617,12 +683,39 @@ impl InteractiveSessionManager {
             .clone()
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.base_config.cwd.clone());
-        let workspace_preset = meta
+        let parsed_meta = meta
             .metadata
             .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-            .and_then(|v| {
-                v.get("pi-rs.workspace-preset")
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        let workspace_preset = parsed_meta
+            .as_ref()
+            .and_then(|v| v.get("pi-rs.workspace-preset"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let canonical_sidecar_root = fs::canonicalize(&self.sidecar_sessions_dir)
+            .unwrap_or_else(|_| self.sidecar_sessions_dir.clone());
+        let canonical_jsonl =
+            fs::canonicalize(&jsonl_path).unwrap_or_else(|_| jsonl_path.clone());
+        let session_kind = match parsed_meta
+            .as_ref()
+            .and_then(|v| v.get("pi-rs.session-kind"))
+            .and_then(Value::as_str)
+        {
+            Some("sidecar") => SessionKind::Sidecar,
+            Some("main") => SessionKind::Main,
+            _ if canonical_jsonl.starts_with(&canonical_sidecar_root) => SessionKind::Sidecar,
+            _ => SessionKind::Main,
+        };
+        let parent_session_id = meta
+            .parent_session_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                parsed_meta
+                    .as_ref()
+                    .and_then(|v| v.get("pi-rs.parent-session-id"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -649,6 +742,8 @@ impl InteractiveSessionManager {
 
         let entry = self.spawn_hosted_entry(
             session,
+            session_kind,
+            parent_session_id,
             cwd,
             workspace_preset,
             Some(jsonl_path),
@@ -694,13 +789,97 @@ impl InteractiveSessionManager {
         }
     }
 
+    /// Promotes an isolated Sidecar session (`sessionKind: "sidecar"`) into a main
+    /// session by moving its JSONL into `sessions_dir` and updating its header metadata.
+    pub async fn promote_sidecar_session(
+        &self,
+        session_id: &str,
+    ) -> Result<PromoteSessionResult, DaemonError> {
+        let _guard = self.open_lock.lock().await;
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Err(DaemonError::InvalidInput(
+                "session id must not be empty".to_owned(),
+            ));
+        }
+
+        let live_entry = self.sessions.write().await.remove(trimmed);
+        let (old_path, cwd_hint) = if let Some(entry) = live_entry {
+            let path = entry.jsonl_path.clone();
+            let cwd = entry.cwd.clone();
+            entry.shutdown("session_promoted");
+            (path, Some(cwd))
+        } else {
+            (None, None)
+        };
+
+        let src_path = match old_path {
+            Some(p) if p.is_file() => p,
+            _ => self.resolve_session_jsonl_path(trimmed)?,
+        };
+        if !src_path.is_file() {
+            return Err(DaemonError::InvalidInput(format!(
+                "sidecar session `{trimmed}` has no persisted journal to promote yet"
+            )));
+        }
+
+        let canonical_main_root =
+            fs::canonicalize(&self.sessions_dir).unwrap_or_else(|_| self.sessions_dir.clone());
+        let canonical_src = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
+        if canonical_src.starts_with(&canonical_main_root) {
+            rewrite_session_kind_metadata(&canonical_src, SessionKind::Main)?;
+            return Ok(PromoteSessionResult {
+                session_id: trimmed.to_owned(),
+                session_kind: SessionKind::Main,
+                jsonl_path: canonical_src,
+            });
+        }
+
+        let meta = jsonl_metadata(&src_path)
+            .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        let cwd = meta
+            .cwd
+            .or(cwd_hint)
+            .unwrap_or_else(|| self.base_config.cwd.clone());
+        let target_template = JsonlSessionRepo::new(&self.sessions_dir)
+            .allocate_new(&cwd)
+            .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        let dest_dir = target_template
+            .path
+            .parent()
+            .unwrap_or(&self.sessions_dir);
+        fs::create_dir_all(dest_dir)?;
+        let file_name = src_path
+            .file_name()
+            .ok_or_else(|| DaemonError::InvalidInput("invalid sidecar jsonl filename".to_owned()))?;
+        let dest_path = dest_dir.join(file_name);
+
+        if fs::rename(&src_path, &dest_path).is_err() {
+            fs::copy(&src_path, &dest_path)?;
+            let _ = fs::remove_file(&src_path);
+        }
+        rewrite_session_kind_metadata(&dest_path, SessionKind::Main)?;
+        self.preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&src_path);
+
+        Ok(PromoteSessionResult {
+            session_id: trimmed.to_owned(),
+            session_kind: SessionKind::Main,
+            jsonl_path: dest_path,
+        })
+    }
+
     /// Releases any in-memory lease (interactive or background) and removes the JSONL file from disk.
     pub async fn delete_session(&self, session_id: &str) -> Result<bool, DaemonError> {
         let _guard = self.open_lock.lock().await;
         let trimmed = session_id.trim();
         let mut path_to_remove: Option<PathBuf> = None;
+        let mut had_live_entry = false;
 
         if let Some(entry) = self.sessions.write().await.remove(trimmed) {
+            had_live_entry = true;
             path_to_remove = entry.jsonl_path.clone();
             entry.shutdown("session_deleted");
         }
@@ -708,6 +887,7 @@ impl InteractiveSessionManager {
             && let Ok(release) =
                 DaemonSessionHost::release_session_lease(runner.as_ref(), trimmed).await
         {
+            had_live_entry = true;
             path_to_remove = Some(release.session_jsonl_path);
         }
         if path_to_remove.is_none()
@@ -716,15 +896,13 @@ impl InteractiveSessionManager {
             path_to_remove = Some(found);
         }
 
-        let Some(path) = path_to_remove else {
-            return Ok(false);
-        };
-        if path.exists() {
+        if let Some(path) = path_to_remove
+            && path.exists()
+        {
             fs::remove_file(&path)?;
-            Ok(true)
-        } else {
-            Ok(false)
+            return Ok(true);
         }
+        Ok(had_live_entry)
     }
 
     /// Evicts idle interactive sessions that have zero attached subscribers and exceeded `idle_ttl`.
@@ -845,10 +1023,13 @@ impl InteractiveSessionManager {
             }
         }
 
-        // 3. Live in-memory interactive sessions take precedence.
+        // 3. Live in-memory interactive sessions take precedence (skip isolated sidecar threads).
         {
             let map = self.sessions.read().await;
             for entry in map.values() {
+                if entry.session_kind == SessionKind::Sidecar {
+                    continue;
+                }
                 let pending = entry.rpc_ui.pending_requests_snapshot();
                 let updated_at_ms = entry
                     .jsonl_path
@@ -1012,6 +1193,8 @@ impl InteractiveSessionManager {
     fn spawn_hosted_entry(
         &self,
         session: Session,
+        session_kind: SessionKind,
+        parent_session_id: Option<String>,
         cwd: PathBuf,
         workspace_preset: Option<String>,
         jsonl_path: Option<PathBuf>,
@@ -1083,6 +1266,8 @@ impl InteractiveSessionManager {
 
         Arc::new(InteractiveSessionEntry {
             session_id,
+            session_kind,
+            parent_session_id,
             cwd,
             workspace_preset,
             jsonl_path,
@@ -1103,6 +1288,8 @@ impl InteractiveSessionManager {
     fn resolve_session_jsonl_path(&self, session_id_or_path: &str) -> Result<PathBuf, DaemonError> {
         let mut allowed_roots = vec![
             fs::canonicalize(&self.sessions_dir).unwrap_or_else(|_| self.sessions_dir.clone()),
+            fs::canonicalize(&self.sidecar_sessions_dir)
+                .unwrap_or_else(|_| self.sidecar_sessions_dir.clone()),
         ];
         if let Some(ref runner) = self.daemon_runner {
             let daemon_sessions = runner.sessions_dir();
@@ -1513,6 +1700,40 @@ fn single_line_snippet(raw: &str, max_chars: usize) -> Option<String> {
 
 fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn rewrite_session_kind_metadata(path: &Path, kind: SessionKind) -> Result<(), DaemonError> {
+    let raw = fs::read(path)?;
+    let (first_line, rest) = match raw.iter().position(|&b| b == b'\n') {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (&raw[..], &[][..]),
+    };
+    let Ok(mut header) = serde_json::from_slice::<Value>(first_line) else {
+        return Ok(());
+    };
+    let Some(obj) = header.as_object_mut() else {
+        return Ok(());
+    };
+    let meta_entry = obj
+        .entry("metadata")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(meta_map) = meta_entry.as_object_mut() {
+        match kind {
+            SessionKind::Main => {
+                meta_map.remove("pi-rs.session-kind");
+            }
+            SessionKind::Sidecar => {
+                meta_map.insert("pi-rs.session-kind".to_owned(), json!("sidecar"));
+            }
+        }
+    }
+    let mut updated = serde_json::to_vec(&header)
+        .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+    updated.extend_from_slice(rest);
+    let tmp = path.with_extension(format!("jsonl.promote.{}", uuid::Uuid::now_v7()));
+    fs::write(&tmp, &updated)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]

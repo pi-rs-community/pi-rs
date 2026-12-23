@@ -20,8 +20,8 @@ pub use host::{
 pub use interactive::{
     CreateInteractiveSessionRequest, DEFAULT_INTERACTIVE_IDLE_TTL, InteractiveSessionEntry,
     InteractiveSessionManager, InteractiveSessionSnapshot, MAX_RING_BYTES, MAX_RING_EVENTS,
-    SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent, SessionProfile, SubscribePlan,
-    SubscriberGuard, UnifiedSessionSummary,
+    PromoteSessionResult, SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent, SessionKind,
+    SessionProfile, SubscribePlan, SubscriberGuard, UnifiedSessionSummary,
 };
 pub use remote::{
     BonjourAdvertisement, REMOTE_PROTOCOL_VERSION, RemoteGateway, RemoteGatewayConfig,

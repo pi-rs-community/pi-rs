@@ -48,14 +48,15 @@ use crate::interactive::{
 use crate::remote::protocol::{
     ApiErrorBody, ApprovalsListResponse, BlobUploadJsonRequest, DeleteSessionResponse,
     DevicesListResponse, FileContentQuery, FileSearchQuery, FileSearchResponse, FileTreeQuery,
-    GitCommitRequest, GitDiffQuery, GitHunkRequest, GitWorktreesResponse, HostInfoResponse,
-    IssuePairRequest, ModelsResponse, OpenSessionResponse, ProjectsResponse, RedeemPairRequest,
-    RedeemPairResponse, SessionsResponse, UnifiedApprovalItem, WsTicketResponse,
+    GitBranchChangesQuery, GitBranchChangesResponse, GitBranchesResponse, GitCommitRequest,
+    GitDiffQuery, GitHunkRequest, GitWorktreesResponse, HostInfoResponse, IssuePairRequest,
+    ModelsResponse, OpenSessionResponse, ProjectsResponse, PromoteSessionResponse,
+    RedeemPairRequest, RedeemPairResponse, SessionsResponse, UnifiedApprovalItem, WsTicketResponse,
 };
 use crate::remote::workspace_api::{
-    discover_projects, git_apply_hunk, git_commit, git_diff, git_status, git_worktrees,
-    list_file_tree, load_blob, read_file_content, resolve_allowed_workspace_root, save_blob,
-    search_files,
+    discover_projects, git_apply_hunk, git_branch_changes, git_branches, git_commit, git_diff,
+    git_status, git_worktrees, list_file_tree, load_blob, read_file_content,
+    resolve_allowed_workspace_root, save_blob, search_files,
 };
 use crate::remote::ws::{ActiveWsRegistry, ws_handler};
 
@@ -298,12 +299,24 @@ pub fn build_router(state: Arc<RemoteGatewayState>) -> Router {
             post(session_takeover_handler),
         )
         .route(
+            "/v1/sessions/{session_id}/promote",
+            post(session_promote_handler),
+        )
+        .route(
             "/v1/workspaces/{workspace_id}/git/status",
             get(git_status_handler),
         )
         .route(
             "/v1/workspaces/{workspace_id}/git/diff",
             get(git_diff_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/git/branches",
+            get(git_branches_handler),
+        )
+        .route(
+            "/v1/workspaces/{workspace_id}/git/branch-changes",
+            get(git_branch_changes_handler),
         )
         .route(
             "/v1/workspaces/{workspace_id}/git/hunk",
@@ -415,9 +428,11 @@ fn build_host_info(state: &RemoteGatewayState) -> Result<HostInfoResponse, Daemo
         "ws_multiplex".to_owned(),
         "seq_replay".to_owned(),
         "git_read".to_owned(),
+        "git_branch_review".to_owned(),
         "git_write".to_owned(),
         "files_read".to_owned(),
         "blobs".to_owned(),
+        "isolated_sidecar".to_owned(),
     ];
     if state.interactive.daemon_runner().is_some() {
         capabilities.push("daemon_background_sync".to_owned());
@@ -669,6 +684,24 @@ async fn session_takeover_handler(
     }))
 }
 
+async fn session_promote_handler(
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<PromoteSessionResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let promoted = state
+        .interactive
+        .promote_sidecar_session(&session_id)
+        .await
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(PromoteSessionResponse {
+        session_id: promoted.session_id,
+        session_kind: promoted.session_kind,
+        jsonl_path: promoted.jsonl_path,
+    }))
+}
+
 async fn git_status_handler(
     headers: HeaderMap,
     AxumPath(workspace_id): AxumPath<String>,
@@ -708,6 +741,39 @@ async fn git_diff_handler(
     .await
     .map_err(daemon_err_to_api)?;
     Ok(Json(diff))
+}
+
+async fn git_branches_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<GitBranchesResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let resp = git_branches(&workspace_id, &root)
+        .await
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(resp))
+}
+
+async fn git_branch_changes_handler(
+    headers: HeaderMap,
+    AxumPath(workspace_id): AxumPath<String>,
+    Query(query): Query<GitBranchChangesQuery>,
+    State(state): State<Arc<RemoteGatewayState>>,
+) -> ApiResult<Json<GitBranchChangesResponse>> {
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let root =
+        resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
+            .await
+            .map_err(daemon_err_to_api)?;
+    let resp = git_branch_changes(&workspace_id, &root, query.base.as_deref())
+        .await
+        .map_err(daemon_err_to_api)?;
+    Ok(Json(resp))
 }
 
 async fn git_hunk_handler(

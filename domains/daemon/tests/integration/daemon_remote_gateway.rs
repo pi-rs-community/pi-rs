@@ -1015,3 +1015,511 @@ async fn list_sessions_returns_first_user_message_and_explicit_session_title() {
 
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn remote_git_diff_handles_deleted_and_untracked_files_while_rejecting_traversal() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    let outside_dir = sandbox.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("secret.txt"), "top secret\n").unwrap();
+
+    init_git_repo_with_files(
+        &repo_dir,
+        &[
+            ("keep.txt", "line1\n"),
+            ("sub/deleted.txt", "goodbye line 1\ngoodbye line 2\n"),
+        ],
+        "initial commit",
+    );
+    fs::remove_file(repo_dir.join("sub/deleted.txt")).unwrap();
+    fs::write(repo_dir.join("untracked.txt"), "brand new line 1\nbrand new line 2\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_dir, repo_dir.join("escape_link")).unwrap();
+    }
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let http = test_http_client();
+    let (_device_id, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Mac Pie",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    let projects: Value = http
+        .get(format!("{base_url}/v1/projects"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = projects["projects"][0]["id"].as_str().unwrap().to_owned();
+
+    // 1. Deleted file diff must succeed (200) and include the deleted content.
+    let del_resp = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/git/diff?scope=uncommitted&file=sub/deleted.txt"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+    let del_json: Value = del_resp.json().await.unwrap();
+    let del_diff = del_json["diff"].as_str().unwrap();
+    assert!(
+        del_diff.contains("-goodbye line 1"),
+        "expected deleted content in diff, got: {del_diff}"
+    );
+
+    // 2. Untracked file diff must succeed (200) with synthetic unified diff.
+    let new_resp = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/git/diff?scope=uncommitted&file=untracked.txt"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_resp.status(), reqwest::StatusCode::OK);
+    let new_json: Value = new_resp.json().await.unwrap();
+    let new_diff = new_json["diff"].as_str().unwrap();
+    assert!(
+        new_diff.contains("+++ b/untracked.txt") && new_diff.contains("+brand new line 1"),
+        "expected synthetic untracked diff, got: {new_diff}"
+    );
+
+    // 3. Traversal and symlink-ancestor escape must still be rejected (400).
+    let trav = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/git/diff?scope=uncommitted&file=../outside/secret.txt"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    #[cfg(unix)]
+    {
+        let sym = http
+            .get(format!(
+                "{base_url}/v1/workspaces/{ws_id}/git/diff?scope=uncommitted&file=escape_link/nonexistent.txt"
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sym.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_git_branches_and_branch_changes_return_default_base_and_stats() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+
+    init_git_repo_with_files(
+        &repo_dir,
+        &[("lib.rs", "fn a() {}\n"), ("old.rs", "fn legacy() {}\n")],
+        "initial main commit",
+    );
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["checkout", "-b", "feat/review"]);
+    fs::write(repo_dir.join("lib.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+    fs::write(repo_dir.join("added.rs"), "pub const X: i32 = 1;\n").unwrap();
+    fs::remove_file(repo_dir.join("old.rs")).unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "branch changes"]);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let http = test_http_client();
+    let (_device_id, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Mac Pie",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    let projects: Value = http
+        .get(format!("{base_url}/v1/projects"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = projects["projects"][0]["id"].as_str().unwrap().to_owned();
+
+    // 1. Branches list + defaultBaseRef
+    let br_resp = http
+        .get(format!("{base_url}/v1/workspaces/{ws_id}/git/branches"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(br_resp.status(), reqwest::StatusCode::OK);
+    let br_json: Value = br_resp.json().await.unwrap();
+    assert_eq!(br_json["currentBranch"], "feat/review");
+    assert_eq!(br_json["defaultBaseRef"], "main");
+    let branches: Vec<&str> = br_json["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(branches.contains(&"main"));
+    assert!(branches.contains(&"feat/review"));
+
+    // 2. Branch changes omitting `base` falls back to `defaultBaseRef` ("main").
+    let changes_resp = http
+        .get(format!("{base_url}/v1/workspaces/{ws_id}/git/branch-changes"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changes_resp.status(), reqwest::StatusCode::OK);
+    let changes_json: Value = changes_resp.json().await.unwrap();
+    assert_eq!(changes_json["baseRef"], "main");
+    let files = changes_json["files"].as_array().unwrap();
+    let lib = files.iter().find(|f| f["path"] == "lib.rs").expect("lib.rs");
+    assert_eq!(lib["status"], "modified");
+    assert_eq!(lib["additions"], 2);
+    assert_eq!(lib["deletions"], 0);
+    let added = files
+        .iter()
+        .find(|f| f["path"] == "added.rs")
+        .expect("added.rs");
+    assert_eq!(added["status"], "added");
+    assert_eq!(added["additions"], 1);
+    let deleted = files.iter().find(|f| f["path"] == "old.rs").expect("old.rs");
+    assert_eq!(deleted["status"], "deleted");
+    assert_eq!(deleted["deletions"], 1);
+
+    // 3. Branch diff omitting `base` uses defaultBaseRef and returns non-empty diff.
+    let diff_resp = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/git/diff?scope=branch&file=old.rs"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_resp.status(), reqwest::StatusCode::OK);
+    let diff_json: Value = diff_resp.json().await.unwrap();
+    assert!(diff_json["diff"].as_str().unwrap().contains("-fn legacy()"));
+
+    // 4. Invalid flag-like base ref rejected (400).
+    let bad = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/git/branch-changes?base=--exec"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotable() {
+    let mock = MockOpenAiServer::start(vec![ScriptedTurn::Reply(
+        "Sidecar answered cleanly!",
+    )])
+    .await;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_device_id, token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Mac Pie",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    // 1. Create an isolated sidecar session (`sessionKind: "sidecar"`).
+    let created_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "cwd": repo_dir,
+            "sessionKind": "sidecar",
+            "parentSessionId": "main_parent_1",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_resp.status(), reqwest::StatusCode::OK);
+    let created: Value = created_resp.json().await.unwrap();
+    let sidecar_id = created["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(created["snapshot"]["sessionKind"], "sidecar");
+    assert_eq!(created["snapshot"]["parentSessionId"], "main_parent_1");
+    let sidecar_jsonl = created["snapshot"]["jsonlPath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        sidecar_jsonl.contains("sidecar-sessions"),
+        "expected JSONL under sidecar-sessions, got: {sidecar_jsonl}"
+    );
+
+    // 2. Sidecar must NOT pollute GET /v1/sessions (neither while live nor after writing).
+    let ticket = mint_ticket(&http, &base_url, &token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+    ws.send(TungsteniteMsg::Text(
+        json!({ "type": "subscribe", "reqId": "sub-sc", "sessionId": sidecar_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let snap = recv_ws_json(&mut ws).await;
+    assert_eq!(snap["type"], "subscribed_snapshot");
+    assert_eq!(snap["snapshot"]["sessionKind"], "sidecar");
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "cmd-sc-prompt",
+            "sessionId": sidecar_id,
+            "command": { "type": "prompt", "message": "Explain this function" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let frame = recv_ws_json(&mut ws).await;
+        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+            break;
+        }
+    }
+
+    let list_before: Value = http
+        .get(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !list_before["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == sidecar_id),
+        "sidecar session must not appear in GET /v1/sessions"
+    );
+
+    // 3. Evict from memory and verify it still reopens cleanly from sidecar-sessions/.
+    let _ = ws.close(None).await;
+    drop(ws);
+    assert!(interactive.release_session(&sidecar_id).await);
+
+    let list_evicted: Value = http
+        .get(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !list_evicted["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == sidecar_id),
+        "evicted sidecar session must not appear in GET /v1/sessions"
+    );
+
+    let ticket2 = mint_ticket(&http, &base_url, &token).await;
+    let (mut ws2, _) = connect_ws_first_frame_auth(&ws_url, &ticket2).await;
+    ws2.send(TungsteniteMsg::Text(
+        json!({ "type": "subscribe", "reqId": "sub-sc2", "sessionId": sidecar_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let reopened = recv_ws_json(&mut ws2).await;
+    assert_eq!(reopened["type"], "subscribed_snapshot");
+    assert_eq!(reopened["snapshot"]["sessionKind"], "sidecar");
+    let _ = ws2.close(None).await;
+    drop(ws2);
+
+    // 4. Promote sidecar to main session -> moves JSONL to sessions_dir and appears in GET /v1/sessions.
+    let promote_resp = http
+        .post(format!("{base_url}/v1/sessions/{sidecar_id}/promote"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promote_resp.status(), reqwest::StatusCode::OK);
+    let promoted: Value = promote_resp.json().await.unwrap();
+    assert_eq!(promoted["sessionId"], sidecar_id);
+    assert_eq!(promoted["sessionKind"], "main");
+    assert!(
+        !promoted["jsonlPath"]
+            .as_str()
+            .unwrap()
+            .contains("sidecar-sessions"),
+        "promoted JSONL should move out of sidecar-sessions"
+    );
+
+    let list_after_promote: Value = http
+        .get(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        list_after_promote["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == sidecar_id),
+        "promoted session must appear in GET /v1/sessions"
+    );
+
+    // 5. Create a second sidecar and verify DELETE removes it cleanly.
+    let created2: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "cwd": repo_dir,
+            "sessionKind": "sidecar",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sidecar2_id = created2["sessionId"].as_str().unwrap().to_owned();
+    let sidecar2_path = created2["snapshot"]["jsonlPath"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let del_resp: Value = http
+        .delete(format!("{base_url}/v1/sessions/{sidecar2_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_resp["deleted"], true);
+    assert!(!std::path::Path::new(&sidecar2_path).exists());
+
+    gateway.shutdown().await;
+}

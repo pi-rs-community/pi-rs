@@ -8,7 +8,9 @@ use pi_daemon_kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::interactive::{InteractiveSessionSnapshot, SessionProfile, UnifiedSessionSummary};
+use crate::interactive::{
+    InteractiveSessionSnapshot, SessionKind, SessionProfile, UnifiedSessionSummary,
+};
 
 /// Uniform JSON error envelope returned by all Remote Gateway HTTP endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +148,15 @@ pub struct DeleteSessionResponse {
     pub deleted: bool,
 }
 
+/// Response body for `POST /v1/sessions/:id/promote`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteSessionResponse {
+    pub session_id: String,
+    pub session_kind: SessionKind,
+    pub jsonl_path: PathBuf,
+}
+
 /// One changed file entry reported by `GET /v1/workspaces/:id/git/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -167,6 +178,48 @@ pub struct GitStatusResponse {
     pub branch: Option<String>,
     #[serde(default)]
     pub files: Vec<GitFileStatus>,
+}
+
+/// Response body for `GET /v1/workspaces/:id/git/branches`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchesResponse {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    pub default_base_ref: String,
+    #[serde(default)]
+    pub branches: Vec<String>,
+}
+
+/// Query params for `GET /v1/workspaces/:id/git/branch-changes`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchChangesQuery {
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+/// One changed file entry reported by `GET /v1/workspaces/:id/git/branch-changes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchFileChange {
+    pub path: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+/// Response body for `GET /v1/workspaces/:id/git/branch-changes`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBranchChangesResponse {
+    pub workspace_id: String,
+    pub base_ref: String,
+    #[serde(default)]
+    pub files: Vec<GitBranchFileChange>,
 }
 
 /// Query params for `GET /v1/workspaces/:id/git/diff`.

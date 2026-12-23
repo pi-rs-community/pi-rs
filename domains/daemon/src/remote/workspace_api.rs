@@ -17,8 +17,9 @@ use uuid::Uuid;
 
 use crate::interactive::{InteractiveSessionManager, discover_jsonl_files, file_mtime_ms};
 use crate::remote::protocol::{
-    BlobUploadResponse, FileContentResponse, FileTreeResponse, GitCommitResponse, GitDiffResponse,
-    GitFileStatus, GitStatusResponse, GitWorktreeItem, ProjectSummary, RemoteFileEntry,
+    BlobUploadResponse, FileContentResponse, FileTreeResponse, GitBranchChangesResponse,
+    GitBranchFileChange, GitBranchesResponse, GitCommitResponse, GitDiffResponse, GitFileStatus,
+    GitStatusResponse, GitWorktreeItem, ProjectSummary, RemoteFileEntry,
 };
 
 /// Default byte cap for remote `git diff` responses (512 KiB).
@@ -219,6 +220,87 @@ pub fn resolve_confined_path(root: &Path, relative: &str) -> Result<PathBuf, Dae
         ));
     }
     Ok(canonical_target)
+}
+
+/// Strictly confines a relative Git path inside `canonical_root`, even when the
+/// leaf file has been deleted from disk. Rejects absolute paths, leading `-`
+/// (flag injection), parent traversal (`..`), and symlinked ancestors escaping `root`.
+pub fn resolve_confined_git_path(root: &Path, relative: &str) -> Result<String, DaemonError> {
+    let canonical_root = fs::canonicalize(root).map_err(|err| {
+        DaemonError::InvalidInput(format!(
+            "workspace root {} unavailable: {err}",
+            root.display()
+        ))
+    })?;
+    let trimmed = relative.trim().trim_start_matches("./");
+    if trimmed.is_empty() || trimmed == "." {
+        return Err(DaemonError::InvalidInput(
+            "git file path must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(DaemonError::InvalidInput(
+            "git file path must not start with '-'".to_owned(),
+        ));
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err(DaemonError::InvalidInput(
+            "path must be relative to the workspace root".to_owned(),
+        ));
+    }
+    let mut normalized_parts: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                normalized_parts.push(part.to_string_lossy().into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(DaemonError::InvalidInput(
+                    "path traversal outside workspace root is forbidden".to_owned(),
+                ));
+            }
+        }
+    }
+    if normalized_parts.is_empty() {
+        return Err(DaemonError::InvalidInput(
+            "git file path must not be empty".to_owned(),
+        ));
+    }
+
+    // Walk up from the joined path until we reach the nearest existing ancestor
+    // (or the file itself when present) and ensure its canonical path stays inside `canonical_root`.
+    let joined = canonical_root.join(normalized_parts.join("/"));
+    let mut probe = joined.as_path();
+    loop {
+        if let Ok(canonical_probe) = fs::canonicalize(probe) {
+            if !canonical_probe.starts_with(&canonical_root) {
+                return Err(DaemonError::InvalidInput(
+                    "symlink target escapes workspace root".to_owned(),
+                ));
+            }
+            break;
+        }
+        // If the probe itself is a broken symlink, reject it rather than walking past it.
+        if let Ok(meta) = fs::symlink_metadata(probe)
+            && meta.file_type().is_symlink()
+        {
+            return Err(DaemonError::InvalidInput(
+                "symlink target escapes workspace root".to_owned(),
+            ));
+        }
+        let Some(parent) = probe.parent() else {
+            return Err(DaemonError::InvalidInput(
+                "path traversal outside workspace root is forbidden".to_owned(),
+            ));
+        };
+        probe = parent;
+        if probe == canonical_root {
+            break;
+        }
+    }
+    Ok(normalized_parts.join("/"))
 }
 
 /// Lists directory entries confined under `root` up to `max_depth` and `max_entries`.
@@ -485,6 +567,261 @@ pub async fn git_status(workspace_id: &str, root: &Path) -> Result<GitStatusResp
     })
 }
 
+/// Resolves the repository's default base ref (`origin/HEAD` -> `main` -> `master` -> `HEAD`).
+pub async fn resolve_default_base_ref(root: &Path) -> String {
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if let Some(short) = raw.strip_prefix("origin/")
+            && !short.is_empty()
+        {
+            // Prefer local tracking branch if present, else origin/<branch>.
+            if git_ref_exists(root, short).await {
+                return short.to_owned();
+            }
+            return raw;
+        }
+        if !raw.is_empty() {
+            return raw;
+        }
+    }
+    for candidate in ["main", "master", "origin/main", "origin/master"] {
+        if git_ref_exists(root, candidate).await {
+            return candidate.to_owned();
+        }
+    }
+    "HEAD".to_owned()
+}
+
+async fn git_ref_exists(root: &Path, reference: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--verify", "--quiet", reference])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .is_ok_and(|o| o.status.success())
+}
+
+fn validate_git_ref(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
+        return Err(DaemonError::InvalidInput("invalid git base ref".to_owned()));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Lists local and remote-tracking branches along with current branch and resolved default base ref.
+pub async fn git_branches(
+    workspace_id: &str,
+    root: &Path,
+) -> Result<GitBranchesResponse, DaemonError> {
+    let current_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    let current_branch = if current_out.status.success() {
+        let name = String::from_utf8_lossy(&current_out.stdout)
+            .trim()
+            .to_owned();
+        if name.is_empty() || name == "HEAD" {
+            None
+        } else {
+            Some(name)
+        }
+    } else {
+        None
+    };
+
+    let list_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr);
+        return Err(DaemonError::InvalidInput(format!(
+            "git branches failed: {}",
+            stderr.trim()
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut branches = Vec::new();
+    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+        let name = line.trim();
+        if name.is_empty() || name.ends_with("/HEAD") {
+            continue;
+        }
+        if seen.insert(name.to_owned()) {
+            branches.push(name.to_owned());
+        }
+    }
+    let default_base_ref = resolve_default_base_ref(root).await;
+    Ok(GitBranchesResponse {
+        workspace_id: workspace_id.to_owned(),
+        current_branch,
+        default_base_ref,
+        branches,
+    })
+}
+
+/// Returns the list of files changed between `<base>...HEAD` with per-file line stats.
+pub async fn git_branch_changes(
+    workspace_id: &str,
+    root: &Path,
+    base: Option<&str>,
+) -> Result<GitBranchChangesResponse, DaemonError> {
+    let base_ref = match base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => validate_git_ref(explicit)?,
+        None => resolve_default_base_ref(root).await,
+    };
+    let range = format!("{base_ref}...HEAD");
+
+    let ns_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--name-status", "-z", &range])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if !ns_out.status.success() {
+        let stderr = String::from_utf8_lossy(&ns_out.stderr);
+        return Err(DaemonError::InvalidInput(format!(
+            "git branch-changes failed: {}",
+            stderr.trim()
+        )));
+    }
+
+    let numstat_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--numstat", "-z", &range])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    let mut stats_by_path: HashMap<String, (usize, usize)> = HashMap::new();
+    if numstat_out.status.success() {
+        let parts: Vec<&[u8]> = numstat_out.stdout.split(|&b| b == 0).collect();
+        let mut idx = 0;
+        while idx < parts.len() {
+            let entry = parts[idx];
+            if entry.is_empty() {
+                idx += 1;
+                continue;
+            }
+            let text = String::from_utf8_lossy(entry);
+            let mut cols = text.splitn(3, '\t');
+            let add_str = cols.next().unwrap_or("0");
+            let del_str = cols.next().unwrap_or("0");
+            let path_part = cols.next().unwrap_or("");
+            let adds = add_str.parse::<usize>().unwrap_or(0);
+            let dels = del_str.parse::<usize>().unwrap_or(0);
+            if path_part.is_empty() && idx + 2 < parts.len() {
+                // Rename in -z numstat: `adds\tdels\t\0old\0new\0`
+                let new_path = String::from_utf8_lossy(parts[idx + 2]).into_owned();
+                stats_by_path.insert(new_path, (adds, dels));
+                idx += 3;
+            } else {
+                stats_by_path.insert(path_part.to_owned(), (adds, dels));
+                idx += 1;
+            }
+        }
+    }
+
+    let tokens: Vec<&[u8]> = ns_out.stdout.split(|&b| b == 0).collect();
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_empty() {
+            i += 1;
+            continue;
+        }
+        let code = String::from_utf8_lossy(tokens[i]).into_owned();
+        let code_char = code.chars().next().unwrap_or('M');
+        if matches!(code_char, 'R' | 'C') && i + 2 < tokens.len() {
+            let orig = String::from_utf8_lossy(tokens[i + 1]).into_owned();
+            let path = String::from_utf8_lossy(tokens[i + 2]).into_owned();
+            let (additions, deletions) = stats_by_path.get(&path).copied().unwrap_or((0, 0));
+            files.push(GitBranchFileChange {
+                path,
+                status: if code_char == 'R' {
+                    "renamed".to_owned()
+                } else {
+                    "copied".to_owned()
+                },
+                original_path: Some(orig),
+                additions,
+                deletions,
+            });
+            i += 3;
+        } else if i + 1 < tokens.len() {
+            let path = String::from_utf8_lossy(tokens[i + 1]).into_owned();
+            let (additions, deletions) = stats_by_path.get(&path).copied().unwrap_or((0, 0));
+            let status = match code_char {
+                'A' => "added",
+                'D' => "deleted",
+                'T' => "typechange",
+                _ => "modified",
+            }
+            .to_owned();
+            files.push(GitBranchFileChange {
+                path,
+                status,
+                original_path: None,
+                additions,
+                deletions,
+            });
+            i += 2;
+        } else {
+            break;
+        }
+    }
+
+    Ok(GitBranchChangesResponse {
+        workspace_id: workspace_id.to_owned(),
+        base_ref,
+        files,
+    })
+}
+
+fn synthetic_untracked_diff(rel_file: &str, bytes: &[u8]) -> String {
+    if bytes.contains(&0) {
+        return format!(
+            "diff --git a/{rel_file} b/{rel_file}\nnew file mode 100644\nBinary files /dev/null and b/{rel_file} differ\n"
+        );
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let count = lines.len();
+    let mut out = format!(
+        "diff --git a/{rel_file} b/{rel_file}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_file}\n@@ -0,0 +1,{count} @@\n"
+    );
+    for line in lines {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Runs `git diff` for `uncommitted`, `staged`, or `branch` scope with bounded output size.
 pub async fn git_diff(
     workspace_id: &str,
@@ -497,6 +834,11 @@ pub async fn git_diff(
     let cap = max_bytes
         .unwrap_or(DEFAULT_MAX_DIFF_BYTES)
         .clamp(4 * 1024, HARD_MAX_DIFF_BYTES);
+    let confined_file = match file.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rel_file) => Some(resolve_confined_git_path(root, rel_file)?),
+        None => None,
+    };
+
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(root).arg("diff").arg("--no-color");
     match scope {
@@ -504,17 +846,15 @@ pub async fn git_diff(
             cmd.arg("--cached");
         }
         "branch" => {
-            let base_ref = base.unwrap_or("HEAD").trim();
-            if base_ref.starts_with('-') || base_ref.is_empty() {
-                return Err(DaemonError::InvalidInput("invalid git base ref".to_owned()));
-            }
+            let base_ref = match base.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => validate_git_ref(explicit)?,
+                None => resolve_default_base_ref(root).await,
+            };
             cmd.arg(format!("{base_ref}...HEAD"));
         }
         _ => {}
     }
-    if let Some(rel_file) = file.map(str::trim).filter(|s| !s.is_empty()) {
-        // Confine requested file path so `--` cannot be abused with flags or traversal.
-        let _ = resolve_confined_path(root, rel_file)?;
+    if let Some(ref rel_file) = confined_file {
         cmd.arg("--").arg(rel_file);
     }
 
@@ -526,12 +866,38 @@ pub async fn git_diff(
             stderr.trim()
         )));
     }
-    let total_bytes = output.stdout.len();
+
+    // If `scope=uncommitted` and a single untracked file was requested, `git diff` returns empty;
+    // synthesize a standard unified diff for the untracked file.
+    let raw_bytes = if output.stdout.is_empty()
+        && scope != "staged"
+        && scope != "branch"
+        && let Some(ref rel_file) = confined_file
+    {
+        let ls_out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--others", "--exclude-standard", "--", rel_file])
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if ls_out.status.success() && !ls_out.stdout.is_empty() {
+            let target = resolve_confined_path(root, rel_file)?;
+            let contents = fs::read(&target).unwrap_or_default();
+            synthetic_untracked_diff(rel_file, &contents).into_bytes()
+        } else {
+            output.stdout
+        }
+    } else {
+        output.stdout
+    };
+
+    let total_bytes = raw_bytes.len();
     let truncated = total_bytes > cap;
     let slice = if truncated {
-        &output.stdout[..cap]
+        &raw_bytes[..cap]
     } else {
-        &output.stdout
+        &raw_bytes
     };
     let diff = String::from_utf8_lossy(slice).into_owned();
     Ok(GitDiffResponse {
