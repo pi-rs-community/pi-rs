@@ -96,6 +96,7 @@ enum RpcCommand {
     },
     AbortBash {},
     GetSessionStats {},
+    GetSessionInspect {},
     ExportHtml {
         output_path: Option<String>,
     },
@@ -218,6 +219,7 @@ impl RpcCommand {
             Self::Bash { .. } => "bash",
             Self::AbortBash { .. } => "abort_bash",
             Self::GetSessionStats { .. } => "get_session_stats",
+            Self::GetSessionInspect { .. } => "get_session_inspect",
             Self::ExportHtml { .. } => "export_html",
             Self::SwitchSession { .. } => "switch_session",
             Self::Fork { .. } => "fork",
@@ -787,6 +789,7 @@ async fn handle_command(
             Ok(None)
         }
         RpcCommand::GetSessionStats { .. } => Ok(Some(session_stats_json(session)?)),
+        RpcCommand::GetSessionInspect { .. } => Ok(Some(session_inspect_json(session)?)),
         RpcCommand::ExportHtml { output_path, .. } => {
             let path = export_html(session, output_path.as_deref())?;
             Ok(Some(json!({"path":path})))
@@ -1277,6 +1280,7 @@ fn state_json(
             "workspace": true,
             "runs": true,
             "suspend": true,
+            "sessionInspect": true,
         });
         if let Some(workspace) = workspace_state_json(session) {
             map.insert("workspace".to_owned(), workspace);
@@ -1467,6 +1471,194 @@ fn session_stats_json(session: &Session) -> Result<Value, String> {
         value["contextBudget"] = omit_null_fields(budget_value);
     }
     Ok(omit_null_fields(value))
+}
+
+fn estimate_bytes_tokens(bytes: usize) -> u64 {
+    u64::try_from(bytes.div_ceil(4)).unwrap_or(u64::MAX)
+}
+
+fn tool_schema_estimated_tokens(spec: &pi_core::ToolSpec) -> u64 {
+    let name_len = serde_json::to_string(&spec.name).map_or(spec.name.len() + 2, |s| s.len());
+    let desc_len = serde_json::to_string(&spec.description)
+        .map_or(spec.description.len() + 2, |s| s.len());
+    let schema_bytes = b"{\"name\":,\"description\":,\"parameters\":}".len()
+        + name_len
+        + desc_len
+        + spec.parameters.get().len();
+    estimate_bytes_tokens(schema_bytes)
+}
+
+fn session_inspect_json(session: &Session) -> Result<Value, String> {
+    let location = session.location();
+    let snapshot = session.snapshot();
+    let catalog = session.catalog();
+    let inventory = session.runtime_inventory();
+    let inspection = session.inspect_system_prompt();
+
+    let active_set: std::collections::HashSet<&str> =
+        inspection.active_tools.iter().map(String::as_str).collect();
+    let hidden_set: std::collections::HashSet<&str> =
+        inspection.hidden_tools.iter().map(String::as_str).collect();
+
+    let sections = inspection
+        .sections
+        .iter()
+        .map(|(name, content)| {
+            json!({
+                "name": name,
+                "content": content,
+                "charCount": content.chars().count(),
+                "estimatedTokens": estimate_bytes_tokens(content.len()),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let contributions = inspection
+        .contributions
+        .iter()
+        .filter(|contribution| !contribution.text.is_empty())
+        .map(|contribution| {
+            let included = inspection.text.contains(&contribution.text);
+            json!({
+                "category": contribution.category,
+                "name": contribution.name,
+                "estimatedTokens": estimate_bytes_tokens(contribution.text.len()),
+                "included": included,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut tool_catalog = catalog
+        .tool_infos()
+        .into_iter()
+        .map(|info| {
+            let origin = match info.discovery.origin {
+                pi_plugin::ToolOrigin::Local => "local",
+                pi_plugin::ToolOrigin::Mcp => "mcp",
+            };
+            let exposure = match info.discovery.exposure {
+                pi_plugin::ToolExposure::Direct => "direct",
+                pi_plugin::ToolExposure::Deferred => "deferred",
+            };
+            let is_active = active_set.contains(info.spec.name.as_str());
+            let is_hidden = hidden_set.contains(info.spec.name.as_str());
+            omit_null_fields(json!({
+                "name": info.spec.name,
+                "description": info.spec.description,
+                "origin": origin,
+                "exposure": exposure,
+                "namespace": info.discovery.namespace.as_ref().map(|ns| ns.name.as_str()),
+                "isActive": is_active,
+                "isHidden": is_hidden,
+                "schemaEstimatedTokens": tool_schema_estimated_tokens(&info.spec),
+            }))
+        })
+        .collect::<Vec<_>>();
+    tool_catalog.sort_by(|left, right| {
+        let l_name = left.get("name").and_then(Value::as_str).unwrap_or("");
+        let r_name = right.get("name").and_then(Value::as_str).unwrap_or("");
+        l_name.cmp(r_name)
+    });
+
+    let project_resource = |entry: &pi_session::StartupResourceEntry| {
+        omit_null_fields(json!({
+            "scope": entry.scope,
+            "source": entry.source,
+            "name": entry.name,
+            "path": entry.path,
+        }))
+    };
+
+    let inventory_diagnostics = inventory
+        .diagnostics()
+        .iter()
+        .map(|diag| {
+            omit_null_fields(json!({
+                "category": diag.category,
+                "message": diag.message,
+                "winner": diag.winner,
+                "loser": diag.loser,
+            }))
+        })
+        .collect::<Vec<_>>();
+
+    let plugin_diagnostics = catalog
+        .plugin_diagnostics()
+        .into_iter()
+        .map(|diag| {
+            omit_null_fields(json!({
+                "pluginId": diag.plugin_id,
+                "hook": diag.hook,
+                "sourcePath": diag.source_path,
+                "message": diag.message,
+            }))
+        })
+        .collect::<Vec<_>>();
+
+    let resource_diagnostics = catalog
+        .resource_diagnostics()
+        .into_iter()
+        .map(|diag| {
+            omit_null_fields(json!({
+                "kind": diag.kind,
+                "message": diag.message,
+                "path": diag.path.as_ref().map(|path| path.display().to_string()),
+                "source": diag.source,
+            }))
+        })
+        .collect::<Vec<_>>();
+
+    let warming_mode = session.cache_warming_mode();
+    let warming_status = session.cache_warming_status();
+    let warming_state = match warming_status.state {
+        pi_session::CacheWarmingState::Inactive => "inactive",
+        pi_session::CacheWarmingState::Scheduled => "scheduled",
+        pi_session::CacheWarmingState::Refreshing => "refreshing",
+    };
+
+    let cwd = session
+        .history()
+        .header()
+        .wire_field_as::<String>("cwd")
+        .ok()
+        .flatten();
+
+    Ok(omit_null_fields(json!({
+        "sessionId": session.id(),
+        "sessionFile": location.file_path(),
+        "sessionName": snapshot.name,
+        "cwd": cwd,
+        "prompt": {
+            "text": inspection.text,
+            "charCount": inspection.text.chars().count(),
+            "byteCount": inspection.text.len(),
+            "estimatedTokens": estimate_bytes_tokens(inspection.text.len()),
+            "isOverridden": inspection.is_overridden,
+            "sections": sections,
+            "contributions": contributions,
+        },
+        "tools": {
+            "active": inspection.active_tools,
+            "hidden": inspection.hidden_tools,
+            "catalog": tool_catalog,
+        },
+        "inventory": {
+            "contextFiles": inventory.context_files().iter().map(project_resource).collect::<Vec<_>>(),
+            "skills": inventory.skills().iter().map(project_resource).collect::<Vec<_>>(),
+            "prompts": inventory.prompts().iter().map(project_resource).collect::<Vec<_>>(),
+            "jsExtensions": inventory.js_extensions(),
+            "nativePlugins": inventory.configured_native_plugins(),
+            "diagnostics": inventory_diagnostics,
+        },
+        "runtime": {
+            "pluginOrder": catalog.plugin_order(),
+            "pluginDiagnostics": plugin_diagnostics,
+            "resourceDiagnostics": resource_diagnostics,
+            "cacheWarmingMode": warming_mode.as_str(),
+            "cacheWarmingState": warming_state,
+            "cacheWarmingReason": warming_status.reason,
+        },
+    })))
 }
 
 fn tree_json(document: &SessionDocument) -> Result<Vec<Value>, String> {

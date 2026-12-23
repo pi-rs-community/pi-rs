@@ -1126,3 +1126,123 @@ async fn get_state_projects_workspace_metadata_when_present() {
         .unwrap();
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn get_session_inspect_projects_prompt_sections_tools_and_inventory() {
+    let (connection, mut input, mut output) = connection(16384);
+    let bridge = connection.ui_bridge();
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let bridge = bridge.clone();
+        async move {
+            let context = Arc::new(pi_session::PiPluginContext::new(
+                pi_plugin::PresentationMode::Rpc,
+                pi_session::PluginContextBinding::new(),
+            ));
+            let prompt = pi_runtime::SystemPrompt::dynamic(|_env: &pi_core::Environment| {
+                let mut prepared = pi_runtime::PreparedSystemPrompt::new(|_ctx: pi_runtime::PromptContext<'_>| {
+                    let sections = vec![
+                        ("preamble".to_owned(), "You are a helpful coding assistant.".to_owned()),
+                        ("skills".to_owned(), "<skills>\n- demo-skill\n</skills>".to_owned()),
+                    ];
+                    let text = sections
+                        .iter()
+                        .map(|(_, body)| body.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    Ok(pi_runtime::PromptOutput {
+                        system_prompt: text,
+                        sections: Some(sections),
+                        contributions: vec![pi_core::PromptContribution {
+                            category: pi_core::ContextCategory::Skills,
+                            name: "demo-skill".to_owned(),
+                            text: "- demo-skill".to_owned(),
+                        }],
+                        ..Default::default()
+                    })
+                });
+                prepared.prompt_contributions.push(pi_core::PromptContribution {
+                    category: pi_core::ContextCategory::MemoryFiles,
+                    name: "AGENTS.md".to_owned(),
+                    text: "You are a helpful coding assistant.".to_owned(),
+                });
+                Ok(prepared)
+            });
+            let runtime = PiRuntime::builder()
+                .plugin_context(context.clone())
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .system_prompt(prompt)
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            let mut options = SessionOptions::default();
+            options.retry.enabled = false;
+            options.runtime_inventory = pi_session::SessionRuntimeInventory::new(
+                vec!["ext/sample.ts".to_owned()],
+                vec!["pi-plugin-skills".into()],
+            )
+            .with_context_files(vec![pi_session::StartupResourceEntry {
+                scope: "project".to_owned(),
+                source: Some("local".to_owned()),
+                name: "AGENTS.md".to_owned(),
+                path: "/tmp/project/AGENTS.md".to_owned(),
+            }])
+            .with_skills(vec![pi_session::StartupResourceEntry {
+                scope: "project".to_owned(),
+                source: Some("local".to_owned()),
+                name: "demo-skill".to_owned(),
+                path: "/tmp/project/.pi/skills/demo-skill/SKILL.md".to_owned(),
+            }]);
+            Ok(PreparedSessionGeneration::new(runtime, options)
+                .bind_plugin_context(context)
+                .bind_generation(move |generation| {
+                    bridge.bind_generation(&generation);
+                }))
+        }
+    });
+
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+
+    let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
+    input
+        .write_all(b"{\"id\":\"s1\",\"type\":\"get_state\"}\n")
+        .await
+        .unwrap();
+    let state_resp = record(&mut output).await;
+    assert_eq!(state_resp["data"]["capabilities"]["sessionInspect"], true);
+
+    input
+        .write_all(b"{\"id\":\"i1\",\"type\":\"get_session_inspect\"}\n")
+        .await
+        .unwrap();
+    let inspect_resp = record(&mut output).await;
+    assert_eq!(inspect_resp["id"], "i1");
+    assert_eq!(inspect_resp["success"], true);
+    let data = &inspect_resp["data"];
+    assert!(
+        data["prompt"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("You are a helpful coding assistant.")
+    );
+    assert_eq!(data["prompt"]["sections"].as_array().unwrap().len(), 2);
+    assert_eq!(data["prompt"]["sections"][0]["name"], "preamble");
+    assert_eq!(data["prompt"]["sections"][1]["name"], "skills");
+    assert_eq!(data["prompt"]["contributions"].as_array().unwrap().len(), 2);
+    assert_eq!(data["inventory"]["contextFiles"][0]["name"], "AGENTS.md");
+    assert_eq!(data["inventory"]["skills"][0]["name"], "demo-skill");
+    assert_eq!(data["inventory"]["jsExtensions"][0], "ext/sample.ts");
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}

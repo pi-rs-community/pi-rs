@@ -13,7 +13,7 @@ mod tool_scheduler;
 pub use agent::{
     Agent, AgentConfigurationPatch, AgentOptions, AgentRestoreState, AgentRuntime,
     AgentStateSnapshot, PreparedAgentConfiguration, PreparedAgentModelConfiguration, PromptInput,
-    SubscriptionId, WeakAgent,
+    SubscriptionId, SystemPromptInspection, WeakAgent,
 };
 pub use agent_loop::{
     AgentLoopConfig, AgentLoopError, AgentLoopOutcome, AgentLoopServices, AgentLoopStop,

@@ -191,6 +191,11 @@ impl Session {
         self.current().estimated_context_budget()
     }
 
+    /// Read-only inspection snapshot of the effective system prompt and tool selection.
+    pub fn inspect_system_prompt(&self) -> pi_agent::SystemPromptInspection {
+        self.current().inspect_system_prompt()
+    }
+
     /// Canonical session context before provider conversion, including opaque message extensions.
     pub fn context_messages(&self) -> Result<Vec<AgentMessage>, SessionError> {
         self.current().context_messages()

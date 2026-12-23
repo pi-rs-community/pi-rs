@@ -253,6 +253,12 @@ impl RunSystemPrompt {
     pub fn contributions(&self) -> &[PromptContribution] {
         &self.rendered.contributions
     }
+    pub fn sections(&self) -> Option<&[(String, String)]> {
+        self.rendered
+            .sections
+            .as_deref()
+            .or(self.rendered.transcript_sections.as_deref())
+    }
     pub fn is_explicitly_forced(&self) -> bool {
         self.text_override.is_some() || self.rendered.forced
     }

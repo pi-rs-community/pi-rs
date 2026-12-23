@@ -98,6 +98,17 @@ struct ActiveRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriptionId(u64);
 
+/// Read-only inspection snapshot of the effective system prompt and tool selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemPromptInspection {
+    pub text: String,
+    pub sections: Vec<(String, String)>,
+    pub active_tools: Vec<String>,
+    pub hidden_tools: Vec<String>,
+    pub contributions: Vec<pi_core::PromptContribution>,
+    pub is_overridden: bool,
+}
+
 #[derive(Clone)]
 pub struct AgentOptions {
     pub stream_fn: Option<StreamFn>,
@@ -983,6 +994,76 @@ impl Agent {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         prompt.unwrap_or_else(|| self.runtime().system_prompt().to_string())
+    }
+
+    /// Read-only inspection snapshot of the effective system prompt, its structured
+    /// sections, active/hidden tool declarations, and attributed contributions.
+    pub fn inspect_system_prompt(&self) -> SystemPromptInspection {
+        let runtime = self.runtime();
+        let (snapshot_active_tools, state_contributions) = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.snapshot.active_tools.clone(),
+                Arc::clone(&state.prompt_contributions),
+            )
+        };
+        let prompt_state = self
+            .inner
+            .effective_prompt_state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .and_then(|state| state.with_active_tools(&snapshot_active_tools).ok())
+            .or_else(|| runtime.run_prompt(&snapshot_active_tools).ok().flatten());
+        if let Some(prompt) = prompt_state {
+            let mut contributions = prompt.contributions().to_vec();
+            if !state_contributions.is_empty() {
+                for contribution in state_contributions.iter() {
+                    if !contributions.contains(contribution) {
+                        contributions.push(contribution.clone());
+                    }
+                }
+            }
+            return SystemPromptInspection {
+                text: prompt.text().to_string(),
+                sections: prompt.sections().map(|sections| sections.to_vec()).unwrap_or_default(),
+                active_tools: prompt.active_tools().to_vec(),
+                hidden_tools: prompt.hidden_tools().to_vec(),
+                contributions,
+                is_overridden: prompt.is_explicitly_forced(),
+            };
+        }
+
+        let effective_override = self
+            .inner
+            .effective_prompt
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let contributions = if !state_contributions.is_empty() {
+            state_contributions.as_ref().clone()
+        } else {
+            runtime.prompt_contributions.as_ref().clone()
+        };
+        let hidden_tools = runtime
+            .registries()
+            .prepare_tool_loadout(&snapshot_active_tools)
+            .map(|loadout| loadout.hidden_tools)
+            .unwrap_or_default();
+        let is_overridden = effective_override.is_some();
+        let text = effective_override.unwrap_or_else(|| runtime.system_prompt().to_string());
+        SystemPromptInspection {
+            text,
+            sections: Vec::new(),
+            active_tools: snapshot_active_tools,
+            hidden_tools,
+            contributions,
+            is_overridden,
+        }
     }
 
     pub fn render_system_prompt_options(

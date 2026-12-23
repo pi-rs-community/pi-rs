@@ -293,11 +293,8 @@ impl Generation {
         self.build_context_budget((*request).clone())
     }
 
-    /// Returns the recorded [`pi_core::ContextBudget`] for the latest effective
-    /// request, or synthesizes a live local estimate from the active prompt,
-    /// active tool schemas, and active-branch context messages when no request
-    /// snapshot has been captured yet (fresh session, restored session, model
-    /// change, or post-compaction).
+    /// Recorded budget for the latest effective request, falling back to a live
+    /// estimate from the current prompt, active tools, and context messages.
     pub fn estimated_context_budget(&self) -> Option<pi_core::ContextBudget> {
         if let Some(budget) = self.context_budget() {
             return Some(budget);
@@ -313,6 +310,11 @@ impl Generation {
             .collect();
         let request = self.runtime.agent().estimate_context_request(&messages);
         self.build_context_budget(request)
+    }
+
+    /// Read-only inspection snapshot of the effective system prompt and tool selection.
+    pub fn inspect_system_prompt(&self) -> pi_agent::SystemPromptInspection {
+        self.runtime.agent().inspect_system_prompt()
     }
 
     fn build_context_budget(

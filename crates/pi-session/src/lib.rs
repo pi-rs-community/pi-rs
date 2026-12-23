@@ -59,6 +59,7 @@ pub use management::{
     SessionCompaction, SessionConfig, SessionManager, SessionManagerError, SessionNavigation,
     SessionPersistenceConfig, SessionQueue, SessionSource, WeakSession,
 };
+pub use pi_agent::SystemPromptInspection;
 pub use pi_plugin::{ForkPosition, NoticeLevel};
 pub use plugin::{
     PiPluginContext, PluginContextBinding, PluginMcpMutation, PluginMcpMutationAccess,

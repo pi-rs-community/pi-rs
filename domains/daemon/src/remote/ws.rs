@@ -872,6 +872,7 @@ pub(super) fn required_scope_for_rpc_command(command: &Value) -> RemoteScope {
         | "get_fork_messages"
         | "get_last_assistant_text"
         | "get_session_stats"
+        | "get_session_inspect"
         | "get_permission_mode"
         | "get_permission_rules" => RemoteScope::SessionRead,
         "set_permission_mode" | "add_permission_rule" | "remove_permission_rule" => {
@@ -933,4 +934,17 @@ pub(super) fn resolve_daemon_approval_action(
         .unwrap_or("resolved")
         .to_owned();
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_session_inspect_requires_session_read_scope() {
+        assert_eq!(
+            required_scope_for_rpc_command(&json!({"type": "get_session_inspect"})),
+            RemoteScope::SessionRead
+        );
+    }
 }
