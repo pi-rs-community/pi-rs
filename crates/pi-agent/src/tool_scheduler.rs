@@ -213,6 +213,7 @@ pub struct ToolScheduler {
     intent_sink: Option<Arc<dyn ToolIntentSink>>,
     active_detach: Option<Arc<Mutex<Option<DetachHandle>>>>,
     live_target_resolver: Option<Arc<dyn LiveTargetResolver>>,
+    terminal_permission_gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
     context_parts_override: Option<ContextParts>,
     env_override: Option<Environment>,
 }
@@ -237,6 +238,7 @@ impl ToolScheduler {
         plugins: Arc<PluginDriver>,
         max_parallel_tools: usize,
     ) -> Self {
+        let terminal_permission_gate = registries.terminal_permission_gate().cloned();
         Self {
             registries,
             plugins,
@@ -252,9 +254,27 @@ impl ToolScheduler {
             intent_sink: None,
             active_detach: None,
             live_target_resolver: None,
+            terminal_permission_gate,
             context_parts_override: None,
             env_override: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_terminal_permission_gate(
+        mut self,
+        gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
+    ) -> Self {
+        self.terminal_permission_gate = gate;
+        self
+    }
+
+    fn active_terminal_permission_gate(
+        &self,
+    ) -> Option<&Arc<dyn pi_plugin::TerminalPermissionGate>> {
+        self.terminal_permission_gate
+            .as_ref()
+            .or_else(|| self.registries.terminal_permission_gate())
     }
 
     #[must_use]
@@ -790,6 +810,7 @@ impl ToolScheduler {
             })
             .with_nested(is_nested)
             .with_run_id(run_id.clone())
+            .with_tool_call_id(call.id.clone())
             .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
         if let Some(env) = &self.env_override {
             tool_context = tool_context.with_env(env.clone());
@@ -846,6 +867,56 @@ impl ToolScheduler {
                         result,
                     }
                 } else {
+                    if let Some(gate) = self.active_terminal_permission_gate() {
+                        let gate_outcome = tokio::select! {
+                            biased;
+                            () = signal.wait() => {
+                                lifetime.settle().await;
+                                return PreparedToolCall::Immediate {
+                                    source_index,
+                                    call,
+                                    result: failed_tool_result("Operation aborted"),
+                                };
+                            }
+                            res = gate.check(&call.name, &effective_args, &tool_context) => res,
+                        };
+                        match gate_outcome {
+                            Ok(Some(gate_patch)) => {
+                                if let Some(call_suspend) = gate_patch.suspend {
+                                    let mut result = failed_tool_result(call_suspend.result_reason);
+                                    result.is_error = call_suspend.is_error;
+                                    lifetime.settle().await;
+                                    return PreparedToolCall::SuspendedImmediate {
+                                        source_index,
+                                        call,
+                                        result,
+                                        reason: call_suspend.reason,
+                                    };
+                                }
+                                if let Some(block) = gate_patch.block {
+                                    let mut result = failed_tool_result(block.reason);
+                                    result.terminate = block.terminate;
+                                    lifetime.settle().await;
+                                    return PreparedToolCall::Immediate {
+                                        source_index,
+                                        call,
+                                        result,
+                                    };
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                lifetime.settle().await;
+                                return PreparedToolCall::Immediate {
+                                    source_index,
+                                    call,
+                                    result: failed_tool_result(format!(
+                                        "Permission gate failed, blocking execution: {error}"
+                                    )),
+                                };
+                            }
+                        }
+                    }
                     PreparedToolCall::Ready {
                         source_index,
                         call,
@@ -1205,6 +1276,7 @@ impl ToolScheduler {
             })
             .with_nested(is_nested)
             .with_run_id(run_id.clone())
+            .with_tool_call_id(call.id.clone())
             .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
         if let Some(env) = &self.env_override {
             tool_context = tool_context.with_env(env.clone());
@@ -1293,9 +1365,12 @@ impl ToolScheduler {
         };
         match hook {
             Ok(patch) => {
-                // Pi validates prepared provider arguments once, before the
-                // hook. Hook-owned replacements go directly to execution.
-                let patched_args = patch.arguments.unwrap_or(args);
+                let mut final_args = match patch.arguments {
+                    Some(patched) => patched,
+                    None => Arc::clone(&args),
+                };
+                let args_mutated =
+                    !Arc::ptr_eq(&final_args, &args) && final_args.get() != args.get();
                 if let Some(call_suspend) = patch.suspend {
                     let mut result = failed_tool_result(call_suspend.result_reason);
                     result.is_error = call_suspend.is_error;
@@ -1316,12 +1391,103 @@ impl ToolScheduler {
                         result,
                     }
                 } else {
+                    if args_mutated {
+                        let revalidation = pi_plugin::catch_sync_unwind(|| {
+                            tool.validate_arguments(&final_args)
+                        })
+                        .map_err(|panic_msg| {
+                            pi_plugin::ToolError::Execution(format!(
+                                "Tool {} panicked during post-hook argument validation: {panic_msg}",
+                                call.name
+                            ))
+                        })
+                        .and_then(|res| res);
+                        if let Err(error) = revalidation {
+                            lifetime.settle().await;
+                            return PreparedToolCall::Immediate {
+                                source_index,
+                                call,
+                                result: failed_tool_result(error.to_string()),
+                            };
+                        }
+                    }
+                    if let Some(gate) = self.active_terminal_permission_gate() {
+                        let gate_outcome = tokio::select! {
+                            biased;
+                            () = signal.wait() => {
+                                lifetime.settle().await;
+                                return PreparedToolCall::Immediate {
+                                    source_index,
+                                    call,
+                                    result: failed_tool_result("Operation aborted"),
+                                };
+                            },
+                            res = gate.check(&call.name, &final_args, &tool_context) => res,
+                        };
+                        match gate_outcome {
+                            Ok(Some(gate_patch)) => {
+                                if let Some(updated_args) = gate_patch.arguments {
+                                    let revalidation = pi_plugin::catch_sync_unwind(|| {
+                                        tool.validate_arguments(&updated_args)
+                                    })
+                                    .map_err(|panic_msg| {
+                                        pi_plugin::ToolError::Execution(format!(
+                                            "Tool {} panicked during permission-gate argument validation: {panic_msg}",
+                                            call.name
+                                        ))
+                                    })
+                                    .and_then(|res| res);
+                                    if let Err(error) = revalidation {
+                                        lifetime.settle().await;
+                                        return PreparedToolCall::Immediate {
+                                            source_index,
+                                            call,
+                                            result: failed_tool_result(error.to_string()),
+                                        };
+                                    }
+                                    final_args = updated_args;
+                                }
+                                if let Some(call_suspend) = gate_patch.suspend {
+                                    let mut result = failed_tool_result(call_suspend.result_reason);
+                                    result.is_error = call_suspend.is_error;
+                                    lifetime.settle().await;
+                                    return PreparedToolCall::SuspendedImmediate {
+                                        source_index,
+                                        call,
+                                        result,
+                                        reason: call_suspend.reason,
+                                    };
+                                }
+                                if let Some(block) = gate_patch.block {
+                                    let mut result = failed_tool_result(block.reason);
+                                    result.terminate = block.terminate;
+                                    lifetime.settle().await;
+                                    return PreparedToolCall::Immediate {
+                                        source_index,
+                                        call,
+                                        result,
+                                    };
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                lifetime.settle().await;
+                                return PreparedToolCall::Immediate {
+                                    source_index,
+                                    call,
+                                    result: failed_tool_result(format!(
+                                        "Permission gate failed, blocking execution: {error}"
+                                    )),
+                                };
+                            }
+                        }
+                    }
                     PreparedToolCall::Ready {
                         source_index,
                         call,
                         tool,
                         context: tool_context,
-                        args: patched_args,
+                        args: final_args,
                         lifetime,
                         intent_recorded: false,
                     }

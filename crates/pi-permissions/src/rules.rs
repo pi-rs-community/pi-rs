@@ -1,5 +1,6 @@
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -206,6 +207,66 @@ impl PermissionRuleSet {
     pub fn match_allow(&self, tool_name: &str, canonical_args: &Value) -> Option<&str> {
         match_allow_rules(&self.allow, tool_name, canonical_args)
     }
+
+    /// Pre-parses `deny`, `ask`, and `allow` rule buckets into immutable `Arc<[PermissionRule]>` slices.
+    pub fn compile(&self) -> CompiledPermissionRules {
+        CompiledPermissionRules::from_rule_set(self)
+    }
+}
+
+/// Pre-parsed permission rule buckets eliminating per-tool-call rule string parsing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompiledPermissionRules {
+    pub deny: Arc<[PermissionRule]>,
+    pub ask: Arc<[PermissionRule]>,
+    pub allow: Arc<[PermissionRule]>,
+}
+
+impl CompiledPermissionRules {
+    pub fn from_rule_set(set: &PermissionRuleSet) -> Self {
+        let parse_bucket = |bucket: &[String]| -> Arc<[PermissionRule]> {
+            bucket
+                .iter()
+                .filter_map(|raw| PermissionRule::parse(raw))
+                .collect::<Vec<_>>()
+                .into()
+        };
+        Self {
+            deny: parse_bucket(&set.deny),
+            ask: parse_bucket(&set.ask),
+            allow: parse_bucket(&set.allow),
+        }
+    }
+
+    pub fn match_deny<'a>(
+        &'a self,
+        tool_name: &str,
+        canonical_args: &Value,
+    ) -> Option<&'a PermissionRule> {
+        self.deny
+            .iter()
+            .find(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Restrict))
+    }
+
+    pub fn match_ask<'a>(
+        &'a self,
+        tool_name: &str,
+        canonical_args: &Value,
+    ) -> Option<&'a PermissionRule> {
+        self.ask
+            .iter()
+            .find(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Restrict))
+    }
+
+    pub fn match_allow<'a>(
+        &'a self,
+        tool_name: &str,
+        canonical_args: &Value,
+    ) -> Option<&'a PermissionRule> {
+        self.allow
+            .iter()
+            .find(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Allow))
+    }
 }
 
 pub fn match_allow_rules<'a>(
@@ -299,6 +360,15 @@ pub(super) enum RuleMatchMode {
 pub struct PermissionRule {
     pub tool_pattern: String,
     pub specifier: Option<String>,
+}
+
+impl fmt::Display for PermissionRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.specifier {
+            Some(spec) => write!(f, "{}({spec})", self.tool_pattern),
+            None => f.write_str(&self.tool_pattern),
+        }
+    }
 }
 
 impl PermissionRule {

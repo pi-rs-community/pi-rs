@@ -364,6 +364,19 @@ impl AgentRuntime {
         &self.provider_plugins
     }
 
+    #[must_use]
+    pub fn with_terminal_permission_gate(
+        mut self,
+        gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
+    ) -> Self {
+        self.registries = Arc::new(self.registries.with_terminal_permission_gate(gate));
+        self
+    }
+
+    pub fn terminal_permission_gate(&self) -> Option<&Arc<dyn pi_plugin::TerminalPermissionGate>> {
+        self.registries.terminal_permission_gate()
+    }
+
     fn with_system_prompt(&self, system_prompt: String) -> Self {
         Self {
             prompt_resolver: self.prompt_resolver.clone(),
@@ -1030,7 +1043,10 @@ impl Agent {
             }
             return SystemPromptInspection {
                 text: prompt.text().to_string(),
-                sections: prompt.sections().map(|sections| sections.to_vec()).unwrap_or_default(),
+                sections: prompt
+                    .sections()
+                    .map(|sections| sections.to_vec())
+                    .unwrap_or_default(),
                 active_tools: prompt.active_tools().to_vec(),
                 hidden_tools: prompt.hidden_tools().to_vec(),
                 contributions,

@@ -27,22 +27,21 @@ pub(crate) fn declare_tool_changes(
     let previous = SystemMessage::current_tools(committed.iter().chain(pending.iter()));
     let desired: Vec<_> = tools.iter().map(ToolDeclaration::from).collect();
     // Pi compares serialized declarations, not structural schema equality.
-    // Preserve object insertion order and last-definition-by-name semantics.
-    let by_name = |tools: &[ToolDeclaration]| {
+    // `ToolDeclaration::PartialEq` compares raw parameter JSON strings directly,
+    // preserving object insertion order and last-definition-by-name semantics
+    // without per-turn `serde_json::to_vec` or key `String` allocations.
+    fn declarations_by_name(
+        tools: &[ToolDeclaration],
+    ) -> std::collections::HashMap<&str, &ToolDeclaration> {
         tools
             .iter()
-            .map(|tool| {
-                (
-                    tool.name.clone(),
-                    serde_json::to_vec(tool).expect("tool declaration is JSON"),
-                )
-            })
-            .collect::<std::collections::HashMap<_, _>>()
-    };
-    let previous_by_name = by_name(&previous);
-    let desired_by_name = by_name(&desired);
+            .map(|tool| (tool.name.as_str(), tool))
+            .collect()
+    }
+    let previous_by_name = declarations_by_name(&previous);
+    let desired_by_name = declarations_by_name(&desired);
     let changed = |tool: &&ToolDeclaration| {
-        previous_by_name.get(&tool.name) != desired_by_name.get(&tool.name)
+        previous_by_name.get(tool.name.as_str()) != desired_by_name.get(tool.name.as_str())
     };
     let added: Vec<_> = desired.iter().filter(changed).cloned().collect();
     let removed: Vec<_> = previous

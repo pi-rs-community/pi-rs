@@ -299,13 +299,13 @@ mod agent_loop_with_agent_message {
     }
 
     #[tokio::test]
-    async fn should_execute_mutated_before_tool_call_args_without_revalidation() {
+    async fn should_revalidate_mutated_before_tool_call_args_and_reject_invalid_patches() {
         let probe = Arc::new(ToolProbe::default());
-        let hooks = Hooks {
+        let valid_hooks = Hooks {
             before: Some(Box::new(|event| {
                 assert!(event.validated_args.wire_eq(&value_arguments("hello")));
                 ToolCallPatch {
-                    arguments: Some(raw_json(r#"{"value":123}"#)),
+                    arguments: Some(value_arguments("patched")),
                     block: None,
                     ..ToolCallPatch::default()
                 }
@@ -315,22 +315,40 @@ mod agent_loop_with_agent_message {
         let harness = TestLoop::new(
             [calls(&["hello"]), done()],
             vec![Arc::new(EchoTool::new(&probe))],
-            vec![Arc::new(hooks)],
+            vec![Arc::new(valid_hooks)],
         );
         let outcome = harness.run("echo something").await;
 
         assert!(documents_wire_eq(
             &probe.executions.lock().unwrap(),
-            &[raw_json(r#"{"value":123}"#)]
+            &[value_arguments("patched")]
         ));
         assert!(documents_wire_eq(
             &probe.validations.lock().unwrap(),
-            &[value_arguments("hello")]
+            &[value_arguments("hello"), value_arguments("patched")]
         ));
         assert_eq!(
             text(&tool_results(&outcome.new_messages)[0].content),
-            "echoed: 123"
+            "echoed: patched"
         );
+
+        let invalid_probe = Arc::new(ToolProbe::default());
+        let invalid_hooks = Hooks {
+            before: Some(Box::new(|_| ToolCallPatch {
+                arguments: Some(raw_json(r#"{"value":123}"#)),
+                block: None,
+                ..ToolCallPatch::default()
+            })),
+            ..Hooks::default()
+        };
+        let invalid_harness = TestLoop::new(
+            [calls(&["hello"]), done()],
+            vec![Arc::new(EchoTool::new(&invalid_probe))],
+            vec![Arc::new(invalid_hooks)],
+        );
+        let invalid_outcome = invalid_harness.run("echo invalid patch").await;
+        assert!(invalid_probe.executions.lock().unwrap().is_empty());
+        assert!(tool_results(&invalid_outcome.new_messages)[0].is_error);
     }
 
     #[tokio::test]

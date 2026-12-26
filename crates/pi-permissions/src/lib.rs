@@ -21,10 +21,10 @@ pub use risk::{
     summarize_snippet,
 };
 pub use rules::{
-    AutoClassifierConfig, DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, OwnerPermissionMode,
-    PermissionConfig, PermissionRule, PermissionRuleBucket, PermissionRuleCounts,
-    PermissionRuleSet, canonical_args_hash, canonical_args_hash_str, canonical_json_string,
-    canonicalize_rule_tool_name, extract_file_paths, match_allow_rules, match_restrict_rules,
-    normalize_path_for_match, wildcard_match,
+    AutoClassifierConfig, CompiledPermissionRules, DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS,
+    OwnerPermissionMode, PermissionConfig, PermissionRule, PermissionRuleBucket,
+    PermissionRuleCounts, PermissionRuleSet, canonical_args_hash, canonical_args_hash_str,
+    canonical_json_string, canonicalize_rule_tool_name, extract_file_paths, match_allow_rules,
+    match_restrict_rules, normalize_path_for_match, wildcard_match,
 };
 pub use shell_classifier::is_safe_readonly_shell_command;

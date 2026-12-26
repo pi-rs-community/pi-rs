@@ -170,6 +170,7 @@ pub(super) struct InvocationNestedExecutor {
     max_parallel_tools: usize,
     nested_gate: Arc<tokio::sync::RwLock<()>>,
     sequential_nested: bool,
+    terminal_permission_gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
     pinned_env: Environment,
     run_id: RunId,
     assistant: Arc<AssistantMessage>,
@@ -207,6 +208,7 @@ impl InvocationNestedExecutor {
             max_parallel_tools: scheduler.max_parallel_tools,
             nested_gate: Arc::clone(&scheduler.nested_gate),
             sequential_nested: scheduler.sequential_nested,
+            terminal_permission_gate: scheduler.terminal_permission_gate.clone(),
             pinned_env,
             run_id,
             assistant,
@@ -333,6 +335,10 @@ impl InvocationNestedExecutor {
         if signal.is_aborted() {
             return Err(ToolError::Aborted);
         }
+        let terminal_permission_gate = registries
+            .terminal_permission_gate()
+            .cloned()
+            .or_else(|| self.terminal_permission_gate.clone());
         let scheduler = ToolScheduler {
             registries,
             plugins,
@@ -345,6 +351,7 @@ impl InvocationNestedExecutor {
             intent_sink: None,
             active_detach: None,
             live_target_resolver: None,
+            terminal_permission_gate,
             context_parts_override,
             env_override: Some(self.pinned_env.clone()),
         };

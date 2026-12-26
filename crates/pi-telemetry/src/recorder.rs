@@ -189,8 +189,12 @@ impl GatedTelemetrySink {
 }
 
 impl TelemetrySink for GatedTelemetrySink {
+    fn is_enabled(&self) -> bool {
+        GatedTelemetrySink::is_enabled(self) && self.inner.is_enabled()
+    }
+
     fn record(&self, record: TelemetryRecord) {
-        if self.is_enabled() {
+        if GatedTelemetrySink::is_enabled(self) {
             self.inner.record(record);
         }
     }

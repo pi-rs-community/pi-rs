@@ -282,6 +282,7 @@ pub struct ToolContext {
     pub models: ModelsContext,
     pub ui: UiContext,
     run_id: Option<RunId>,
+    tool_call_id: Option<ToolCallId>,
     discoverable_tools: LazyToolCatalog,
     nested_tools: LazyToolCatalog,
     nested_executor: Option<Arc<dyn NestedToolExecutor>>,
@@ -307,6 +308,7 @@ impl ToolContext {
             models: context.models,
             ui: context.ui,
             run_id: None,
+            tool_call_id: None,
             discoverable_tools: LazyToolCatalog::empty(),
             nested_tools: LazyToolCatalog::empty(),
             nested_executor: None,
@@ -336,6 +338,15 @@ impl ToolContext {
     #[doc(hidden)]
     pub fn with_detach_signal(mut self, detach_signal: DetachSignal) -> Self {
         self.detach_signal = detach_signal;
+        self
+    }
+
+    pub fn tool_call_id(&self) -> Option<&ToolCallId> {
+        self.tool_call_id.as_ref()
+    }
+
+    pub fn with_tool_call_id(mut self, tool_call_id: ToolCallId) -> Self {
+        self.tool_call_id = Some(tool_call_id);
         self
     }
 
@@ -630,6 +641,19 @@ pub trait Tool: Send + Sync {
         input: Arc<RawValue>,
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError>;
+}
+
+/// Terminal permission policy gate evaluated after all [`crate::Plugin::tool_call`] hooks
+/// and post-patch argument re-validation have completed, immediately before tool intent
+/// recording and execution.
+#[async_trait]
+pub trait TerminalPermissionGate: Send + Sync {
+    async fn check(
+        &self,
+        tool_name: &str,
+        final_args: &Arc<RawValue>,
+        ctx: &ToolContext,
+    ) -> Result<Option<crate::ToolCallPatch>, ToolError>;
 }
 
 #[cfg(test)]

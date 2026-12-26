@@ -223,4 +223,11 @@ impl<'a> RegisterContext<'a> {
         self.registries
             .register_message_presenter(self.owner.clone(), presenter);
     }
+
+    /// Sets the terminal permission policy gate evaluated after all `Plugin::tool_call` hooks
+    /// and post-patch argument re-validation have completed.
+    pub fn set_terminal_permission_gate(&mut self, gate: Arc<dyn crate::TerminalPermissionGate>) {
+        self.registries
+            .set_terminal_permission_gate(self.owner.clone(), gate);
+    }
 }

@@ -622,12 +622,20 @@ pub enum TelemetryRecord {
 }
 
 pub trait TelemetrySink: Send + Sync {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
     fn record(&self, record: TelemetryRecord);
 }
 
 struct NoopTelemetrySink;
 
 impl TelemetrySink for NoopTelemetrySink {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
     fn record(&self, _record: TelemetryRecord) {}
 }
 
@@ -680,7 +688,16 @@ impl TelemetryContext {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.sink.is_enabled()
+    }
+
     pub fn start_span<K: SpanSpec>(&self, start: K::Start) -> ActiveSpan<K> {
+        if !self.sink.is_enabled() {
+            return ActiveSpan {
+                inner: ActiveSpanInner::Disabled(self.clone()),
+            };
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.sink.record(TelemetryRecord::Start {
             id,
@@ -689,13 +706,15 @@ impl TelemetryContext {
             attributes: serde_json::to_value(start).expect("typed telemetry attributes serialize"),
         });
         ActiveSpan {
-            id,
-            sink: Arc::clone(&self.sink),
-            next_id: Arc::clone(&self.next_id),
-            end: Mutex::new(K::End::default()),
-            status: Mutex::new(SpanStatus::Ok),
-            finished: AtomicBool::new(false),
-            marker: PhantomData,
+            inner: ActiveSpanInner::Live(Box::new(LiveSpan {
+                id,
+                sink: Arc::clone(&self.sink),
+                next_id: Arc::clone(&self.next_id),
+                end: Mutex::new(K::End::default()),
+                status: Mutex::new(SpanStatus::Ok),
+                finished: AtomicBool::new(false),
+                marker: PhantomData,
+            })),
         }
     }
 
@@ -710,7 +729,7 @@ impl TelemetryContext {
     }
 }
 
-pub struct ActiveSpan<K: SpanSpec> {
+struct LiveSpan<K: SpanSpec> {
     id: u64,
     sink: Arc<dyn TelemetrySink>,
     next_id: Arc<AtomicU64>,
@@ -720,50 +739,76 @@ pub struct ActiveSpan<K: SpanSpec> {
     marker: PhantomData<K>,
 }
 
+enum ActiveSpanInner<K: SpanSpec> {
+    Disabled(TelemetryContext),
+    Live(Box<LiveSpan<K>>),
+}
+
+pub struct ActiveSpan<K: SpanSpec> {
+    inner: ActiveSpanInner<K>,
+}
+
 impl<K: SpanSpec> ActiveSpan<K> {
     pub fn id(&self) -> u64 {
-        self.id
+        match &self.inner {
+            ActiveSpanInner::Disabled(_) => 0,
+            ActiveSpanInner::Live(live) => live.id,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        matches!(self.inner, ActiveSpanInner::Live(_))
     }
 
     pub fn set_end_attributes(&self, attributes: K::End) {
-        *self
-            .end
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = attributes;
+        if let ActiveSpanInner::Live(live) = &self.inner {
+            *live
+                .end
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = attributes;
+        }
     }
 
     pub fn set_status(&self, status: SpanStatus) {
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        if let ActiveSpanInner::Live(live) = &self.inner {
+            *live
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        }
     }
 
     pub fn child_context(&self) -> TelemetryContext {
-        TelemetryContext {
-            sink: Arc::clone(&self.sink),
-            next_id: Arc::clone(&self.next_id),
-            parent_id: Some(self.id),
+        match &self.inner {
+            ActiveSpanInner::Disabled(ctx) => ctx.clone(),
+            ActiveSpanInner::Live(live) => TelemetryContext {
+                sink: Arc::clone(&live.sink),
+                next_id: Arc::clone(&live.next_id),
+                parent_id: Some(live.id),
+            },
         }
     }
 
     pub fn finish(&self) {
-        if self.finished.swap(true, Ordering::AcqRel) {
+        let ActiveSpanInner::Live(live) = &self.inner else {
+            return;
+        };
+        if live.finished.swap(true, Ordering::AcqRel) {
             return;
         }
         let attributes = {
-            let attributes = self
+            let attributes = live
                 .end
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             serde_json::to_value(&*attributes).expect("typed telemetry attributes serialize")
         };
-        let status = *self
+        let status = *live
             .status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.sink.record(TelemetryRecord::End {
-            id: self.id,
+        live.sink.record(TelemetryRecord::End {
+            id: live.id,
             name: K::NAME.to_string(),
             attributes,
             status,
@@ -899,15 +944,33 @@ mod tests {
 
     #[tokio::test]
     async fn noop_context_executes_callbacks_without_recording_requirements() {
-        let value = TelemetryContext::noop()
-            .in_span::<CheckpointSpan, _, _, _>(
-                CheckpointStart {
-                    lane_name: "main".to_string(),
-                    operation_id: "operation".to_string(),
-                    kind: CheckpointKind::Normal,
-                },
-                |_| async { 42 },
-            )
+        let ctx = TelemetryContext::noop();
+        assert!(!ctx.is_enabled());
+
+        #[derive(Default)]
+        struct PanickingSerialize;
+        impl Serialize for PanickingSerialize {
+            fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+                panic!("disabled telemetry span must not invoke serde_json::to_value");
+            }
+        }
+        struct PanickingSpan;
+        impl sealed::Sealed for PanickingSpan {}
+        impl SpanSpec for PanickingSpan {
+            const NAME: &'static str = "pi.test.panicking";
+            type Start = PanickingSerialize;
+            type End = PanickingSerialize;
+        }
+
+        // Proves disabled ActiveSpan never serializes Start or End attributes via serde_json::to_value.
+        let value = ctx
+            .in_span::<PanickingSpan, _, _, _>(PanickingSerialize, |span| {
+                assert_eq!(span.id(), 0);
+                assert!(!span.is_enabled());
+                span.set_end_attributes(PanickingSerialize);
+                span.set_status(SpanStatus::Error);
+                async { 42 }
+            })
             .await;
         assert_eq!(value, 42);
     }

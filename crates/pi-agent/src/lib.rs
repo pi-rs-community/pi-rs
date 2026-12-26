@@ -25,6 +25,7 @@ pub use event_dispatcher::{AgentEventListener, AgentEventSink, EventError};
 pub use llm_callbacks::{AssistantResponse, ConvertToLlm, StreamFn, TransformContext};
 pub use pending_queue::{PendingMessageQueue, QueueDestination, QueueMode};
 pub use pi_core::AgentContext;
+pub use pi_plugin::TerminalPermissionGate;
 pub use stream_assembler::{AssemblerError, StreamAssembler, StreamUpdate};
 pub use tool_scheduler::{
     ExecutedRecoveryToolBatch, ExecutedToolBatch, LiveSchedulerTarget, LiveTargetError,

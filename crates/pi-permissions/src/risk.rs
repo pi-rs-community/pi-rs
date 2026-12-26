@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::rules::{
-    OwnerPermissionMode, PermissionRuleSet, canonicalize_rule_tool_name, extract_file_paths,
-    normalize_path_for_match,
+    CompiledPermissionRules, OwnerPermissionMode, PermissionRuleSet, canonicalize_rule_tool_name,
+    extract_file_paths, normalize_path_for_match,
 };
 use crate::shell_classifier::{
     basename_of, extract_git_subcommand, extract_shell_segments, is_safe_readonly_shell_command,
@@ -171,6 +171,18 @@ impl InteractivePolicyEvaluator {
         &self,
         mode: OwnerPermissionMode,
         rules: &PermissionRuleSet,
+        tool_name: &str,
+        canonical_args: &Value,
+    ) -> (PolicyDecision, bool) {
+        let compiled = rules.compile();
+        self.evaluate_compiled(mode, &compiled, tool_name, canonical_args)
+    }
+
+    /// Evaluates one interactive tool call against pre-parsed [`CompiledPermissionRules`].
+    pub fn evaluate_compiled(
+        &self,
+        mode: OwnerPermissionMode,
+        rules: &CompiledPermissionRules,
         tool_name: &str,
         canonical_args: &Value,
     ) -> (PolicyDecision, bool) {

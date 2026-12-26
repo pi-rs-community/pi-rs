@@ -56,6 +56,7 @@ pub struct RegistriesBuilder {
     typed_catalog_replacements: HashSet<(crate::ModelType, ProviderId)>,
     tool_presenters: Vec<(PluginId, Arc<dyn crate::ToolPresenter>)>,
     message_presenters: Vec<(PluginId, Arc<dyn crate::MessagePresenter>)>,
+    terminal_permission_gate: Option<(PluginId, Arc<dyn crate::TerminalPermissionGate>)>,
     extensions: Vec<RegisteredExtension>,
 }
 
@@ -158,6 +159,14 @@ impl RegistriesBuilder {
         presenter: Arc<dyn crate::MessagePresenter>,
     ) {
         self.message_presenters.push((owner, presenter));
+    }
+
+    pub fn set_terminal_permission_gate(
+        &mut self,
+        owner: PluginId,
+        gate: Arc<dyn crate::TerminalPermissionGate>,
+    ) {
+        self.terminal_permission_gate = Some((owner, gate));
     }
 
     /// Registers a feature-independent generation extension under a named slot.
@@ -410,6 +419,7 @@ impl RegistriesBuilder {
                 self.tool_presenters,
                 self.message_presenters,
             )),
+            terminal_permission_gate: self.terminal_permission_gate.map(|(_, gate)| gate),
             extensions: self.extensions.into(),
         }
     }
@@ -435,6 +445,7 @@ pub struct FrozenRegistries {
     command_order: Vec<(crate::CommandSource, String)>,
     models: ModelRuntime,
     presenters: Arc<crate::PresentationRegistry>,
+    terminal_permission_gate: Option<Arc<dyn crate::TerminalPermissionGate>>,
     extensions: Arc<[RegisteredExtension]>,
 }
 
@@ -473,6 +484,7 @@ impl FrozenRegistries {
             command_order: Vec::new(),
             models: self.models.clone(),
             presenters: Arc::clone(&self.presenters),
+            terminal_permission_gate: self.terminal_permission_gate.clone(),
             extensions: Arc::clone(&self.extensions),
         })
     }
@@ -534,6 +546,7 @@ impl FrozenRegistries {
             command_order: self.command_order.clone(),
             models: self.models.clone(),
             presenters: Arc::clone(&self.presenters),
+            terminal_permission_gate: self.terminal_permission_gate.clone(),
             extensions: Arc::clone(&self.extensions),
         }
     }
@@ -590,6 +603,29 @@ impl FrozenRegistries {
             command_order: Vec::new(),
             models: self.models.clone(),
             presenters: Arc::clone(&self.presenters),
+            terminal_permission_gate: self.terminal_permission_gate.clone(),
+            extensions: Arc::clone(&self.extensions),
+        }
+    }
+
+    pub fn terminal_permission_gate(&self) -> Option<&Arc<dyn crate::TerminalPermissionGate>> {
+        self.terminal_permission_gate.as_ref()
+    }
+
+    pub fn with_terminal_permission_gate(
+        &self,
+        gate: Option<Arc<dyn crate::TerminalPermissionGate>>,
+    ) -> Self {
+        Self {
+            tools: self.tools.clone(),
+            tool_order: self.tool_order.clone(),
+            sorted_tool_names: self.sorted_tool_names.clone(),
+            has_deferred_tools: self.has_deferred_tools,
+            commands: self.commands.clone(),
+            command_order: self.command_order.clone(),
+            models: self.models.clone(),
+            presenters: Arc::clone(&self.presenters),
+            terminal_permission_gate: gate,
             extensions: Arc::clone(&self.extensions),
         }
     }

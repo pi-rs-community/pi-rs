@@ -112,9 +112,10 @@ pub use registry::{FrozenRegistries, RegisteredExtension, RegistriesBuilder};
 #[doc(hidden)]
 pub use tool::LazyToolCatalog;
 pub use tool::{
-    DetachedNestedGuard, NestedToolExecutor, NestedToolResult, PreparedToolLoadout, Tool,
-    ToolCapabilities, ToolContext, ToolDiscovery, ToolError, ToolExposure, ToolInfo, ToolLoadout,
-    ToolLoadoutChanges, ToolNamespace, ToolOrigin, ToolUpdateSink,
+    DetachedNestedGuard, NestedToolExecutor, NestedToolResult, PreparedToolLoadout,
+    TerminalPermissionGate, Tool, ToolCapabilities, ToolContext, ToolDiscovery, ToolError,
+    ToolExposure, ToolInfo, ToolLoadout, ToolLoadoutChanges, ToolNamespace, ToolOrigin,
+    ToolUpdateSink,
 };
 
 pub use prepare::{PrepareContext, PrepareError, PrepareResult};

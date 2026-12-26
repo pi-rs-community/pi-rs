@@ -1334,7 +1334,7 @@ async fn agent_loop_passes_the_current_batch_context_to_both_tool_hooks() {
 }
 
 #[tokio::test]
-async fn hook_patched_arguments_execute_without_revalidation_like_pi() {
+async fn hook_patched_arguments_are_revalidated_before_execution() {
     let executions = Arc::new(AtomicUsize::new(0));
     let (agent, _) = build_agent(
         [
@@ -1361,11 +1361,12 @@ async fn hook_patched_arguments_execute_without_revalidation_like_pi() {
     );
 
     let outcome = agent.prompt("strict").await.unwrap();
-    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
     assert!(outcome.new_messages.iter().any(|message| matches!(
         message,
         Message::ToolResult(result)
-            if !result.is_error && tool_result_text(result) == Some("strict")
+            if result.is_error
+                && tool_result_text(result).is_some_and(|msg| msg.contains("invalid tool arguments"))
     )));
 }
 
