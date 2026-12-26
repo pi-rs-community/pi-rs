@@ -259,6 +259,10 @@ pub struct WeakAgent {
 }
 
 impl WeakAgent {
+    pub fn is_alive(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+
     pub fn state(&self) -> Option<AgentStateSnapshot> {
         self.inner.upgrade().map(|inner| Agent { inner }.state())
     }

@@ -281,29 +281,69 @@ impl JournalWriter {
                 self.sync_count += 1;
             }
         }
-        file.write_all(encoded)?;
-        if sync {
-            #[cfg(test)]
-            if std::mem::take(&mut self.fail_sync) {
-                return Err(io::Error::other("injected journal sync failure"));
+        let pre_append_len = self.stamp.len;
+        let write_result = (|| -> io::Result<()> {
+            let file = self.file.as_mut().expect("journal writer was opened");
+            file.write_all(encoded)?;
+            if sync {
+                #[cfg(test)]
+                if std::mem::take(&mut self.fail_sync) {
+                    return Err(io::Error::other("injected journal sync failure"));
+                }
+                file.sync_data()?;
+                #[cfg(test)]
+                {
+                    self.sync_count += 1;
+                }
+                self.needs_sync = false;
+            } else {
+                self.needs_sync = true;
             }
-            file.sync_data()?;
-            #[cfg(test)]
+            let next = FileStamp::read(&file.metadata()?);
+            if next.len != pre_append_len.saturating_add(encoded.len() as u64)
+                || !path_matches_stamp(&self.identity, path, &next)?
             {
-                self.sync_count += 1;
+                return Err(changed_file());
             }
-            self.needs_sync = false;
-        } else {
-            self.needs_sync = true;
+            self.stamp = next;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            self.rollback_failed_append(path, pre_append_len);
+            return Err(err);
         }
-        let next = FileStamp::read(&file.metadata()?);
-        if next.len != self.stamp.len.saturating_add(encoded.len() as u64)
-            || !path_matches_stamp(&self.identity, path, &next)?
-        {
-            return Err(changed_file());
-        }
-        self.stamp = next;
         Ok(())
+    }
+
+    fn rollback_failed_append(&mut self, path: &Path, pre_append_len: u64) {
+        self.file = None;
+        let Ok(current_identity) = same_file::Handle::from_path(path) else {
+            return;
+        };
+        if current_identity != self.identity {
+            return;
+        }
+        let Ok(repair_file) = OpenOptions::new().write(true).open(path) else {
+            return;
+        };
+        let Ok(cloned) = repair_file.try_clone() else {
+            return;
+        };
+        if !same_file::Handle::from_file(cloned).is_ok_and(|handle| handle == self.identity) {
+            return;
+        }
+        if let Ok(meta) = repair_file.metadata()
+            && meta.len() > pre_append_len
+            && repair_file.set_len(pre_append_len).is_ok()
+        {
+            let _ = repair_file.sync_data();
+        }
+        if let Ok(meta) = repair_file.metadata()
+            && meta.len() == pre_append_len
+        {
+            self.stamp = FileStamp::read(&meta);
+        }
     }
 
     #[cfg(test)]
@@ -372,4 +412,42 @@ fn changed_file() -> io::Error {
         io::ErrorKind::InvalidData,
         "session journal changed outside this store; reopen it before appending",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_writer_recovers_after_injected_sync_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recover.jsonl");
+        {
+            let mut seed = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            seed.write_all(b"{\"kind\":\"header\"}\n").unwrap();
+            seed.sync_data().unwrap();
+        }
+        let file = OpenOptions::new().append(true).open(&path).unwrap();
+        let mut writer = JournalWriter::created(file).unwrap();
+
+        writer.fail_sync = true;
+        let err = writer
+            .append(&path, b"{\"seq\":1,\"failed\":true}\n", true)
+            .expect_err("injected sync error must fail the append");
+        assert!(err.to_string().contains("injected journal sync failure"));
+        assert!(!writer.has_handle());
+
+        writer
+            .append(&path, b"{\"seq\":1,\"recovered\":true}\n", true)
+            .expect("subsequent append must recover instead of wedging on stale stamp");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            on_disk,
+            "{\"kind\":\"header\"}\n{\"seq\":1,\"recovered\":true}\n"
+        );
+    }
 }

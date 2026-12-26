@@ -591,6 +591,11 @@ impl Generation {
         if !self.usage_recording_open.load(Ordering::Acquire) {
             return Err(SessionError::Closed);
         }
+        match self.lifecycle.phase() {
+            LifecyclePhase::Open | LifecyclePhase::ShuttingDown => {}
+            LifecyclePhase::Closed => return Err(SessionError::Closed),
+            LifecyclePhase::Transitioning => return Err(SessionError::Busy),
+        }
         let id = next_unique_id("usage");
         self.log
             .append_record(NewLaneRecord {

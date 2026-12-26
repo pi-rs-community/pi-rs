@@ -32,6 +32,14 @@ pub(super) fn attach(session: &Arc<Generation>) {
                     events.flush_observers(signal).await.map_err(EventError)?;
                     return Ok(());
                 }
+                if matches!(event, AgentEvent::ToolExecutionUpdate { .. }) {
+                    if !agent.is_alive() {
+                        return Ok(());
+                    }
+                    events.publish_tool_execution_update(event);
+                    events.flush_observers(signal).await.map_err(EventError)?;
+                    return Ok(());
+                }
                 let Some(state) = agent.state() else {
                     return Ok(());
                 };

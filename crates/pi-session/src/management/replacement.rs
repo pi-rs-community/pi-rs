@@ -814,7 +814,7 @@ impl SessionSlot {
 
         current.abandon_interrupted().await?;
         self.bump_submission_abort_epoch();
-        let _session_transition = current.begin_replacement().await?;
+        let session_transition = current.begin_replacement().await?;
         let source = current.store().header();
         let id = uuid::Uuid::now_v7().to_string();
         let mut header = SessionHeader::new(id);
@@ -894,11 +894,14 @@ impl SessionSlot {
         } = candidate;
         let mut scope_guard = ScopeTransitionGuard::new(Arc::clone(&next_scope));
         current_scope.close();
-        current
-            .shutdown_with(SessionShutdownEvent {
-                reason: SessionShutdownReason::Fork,
-                target_session_file,
-            })
+        session_transition
+            .commit_shutdown_with(
+                &current,
+                SessionShutdownEvent {
+                    reason: SessionShutdownReason::Fork,
+                    target_session_file,
+                },
+            )
             .await;
         next_scope.attach_to_generation(&prepared.session());
         let next = prepared.activate(start_event).await;
@@ -974,10 +977,10 @@ impl SessionSlot {
         self.inner
             .stop
             .rotate(|| self.bump_submission_abort_epoch());
-        let _transition = current.begin_replacement().await?;
+        let transition = current.begin_replacement().await?;
         let _close = CloseObservation(self);
         self.runtime_scope_handle().close();
-        current.shutdown().await;
+        transition.commit_shutdown(&current).await;
         Ok(())
     }
 
@@ -990,7 +993,7 @@ impl SessionSlot {
         publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
         idle_only: bool,
     ) -> Result<(), SessionError> {
-        let _session_transition = if idle_only {
+        let session_transition = if idle_only {
             current.begin_idle_replacement()?
         } else {
             self.bump_submission_abort_epoch();
@@ -1046,7 +1049,9 @@ impl SessionSlot {
         } else {
             current_scope.close();
         }
-        current.shutdown_with(shutdown).await;
+        session_transition
+            .commit_shutdown_with(&current, shutdown)
+            .await;
         next_scope.attach_to_generation(&prepared.session());
         let next = prepared.activate(start).await;
         self.publish(next, next_scope, persistence);

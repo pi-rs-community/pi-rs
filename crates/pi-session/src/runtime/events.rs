@@ -459,6 +459,12 @@ impl AgentSessionEventHub {
         true
     }
 
+    /// Publishes a streaming tool execution delta without cloning `AgentStateSnapshot`
+    /// (since `ToolExecutionUpdate` does not mutate `AgentStateSnapshot`).
+    pub(crate) fn publish_tool_execution_update(&self, event: AgentEvent) {
+        self.publish(AgentSessionEvent::Agent(Box::new(event)), |_| {});
+    }
+
     pub(crate) fn publish_agent_end(
         &self,
         messages: Vec<Message>,
@@ -891,13 +897,8 @@ mod tests {
 
     #[tokio::test]
     async fn unsubscribed_receivers_do_not_affect_snapshot_publication() {
-        let hub = AgentSessionEventHub::new(
-            agent_state(),
-            None,
-            QueueSnapshot::default(),
-            None,
-            None,
-        );
+        let hub =
+            AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None, None);
         let subscription = hub.subscribe();
         drop(subscription);
 
@@ -916,13 +917,8 @@ mod tests {
 
     #[test]
     fn activity_projection_tracks_published_queue_and_compaction() {
-        let hub = AgentSessionEventHub::new(
-            agent_state(),
-            None,
-            QueueSnapshot::default(),
-            None,
-            None,
-        );
+        let hub =
+            AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None, None);
         assert!(hub.snapshot().compaction.is_none());
         assert!(hub.snapshot().queue.steering.is_empty());
 
@@ -943,13 +939,8 @@ mod tests {
     fn concurrent_publishers_preserve_revision_and_snapshot_order() {
         const WORKERS: usize = 8;
         const PER_WORKER: usize = 512;
-        let mut hub = AgentSessionEventHub::new(
-            agent_state(),
-            None,
-            QueueSnapshot::default(),
-            None,
-            None,
-        );
+        let mut hub =
+            AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None, None);
         Arc::get_mut(&mut hub).unwrap().sender = broadcast::channel(WORKERS * PER_WORKER).0;
         let mut subscription = hub.subscribe();
         let barrier = std::sync::Barrier::new(WORKERS);

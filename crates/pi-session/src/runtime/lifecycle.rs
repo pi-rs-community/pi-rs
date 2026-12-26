@@ -456,6 +456,7 @@ pub(super) fn default_configure_session_message_conversion(
 
 pub(crate) struct GenerationTransitionGuard {
     lifecycle: SessionLifecycle,
+    operation: Option<super::activity::OwnedActivityGuard>,
 }
 
 struct GenerationShutdownGuard<'a>(&'a Generation);
@@ -484,8 +485,33 @@ impl Drop for GenerationShutdownGuard<'_> {
     }
 }
 
+impl GenerationTransitionGuard {
+    pub(crate) async fn commit_shutdown(self, generation: &Generation) {
+        self.commit_shutdown_with(
+            generation,
+            SessionShutdownEvent {
+                reason: SessionShutdownReason::Quit,
+                target_session_file: None,
+            },
+        )
+        .await;
+    }
+
+    pub(crate) async fn commit_shutdown_with(
+        mut self,
+        generation: &Generation,
+        event: SessionShutdownEvent,
+    ) {
+        let operation = self.operation.take();
+        generation
+            .shutdown_holding_operation(operation, event)
+            .await;
+    }
+}
+
 impl Drop for GenerationTransitionGuard {
     fn drop(&mut self) {
+        drop(self.operation.take());
         let _ = self
             .lifecycle
             .transition(LifecyclePhase::Transitioning, LifecyclePhase::Open);
@@ -493,6 +519,7 @@ impl Drop for GenerationTransitionGuard {
 }
 
 impl Generation {
+    #[cfg(test)]
     pub(crate) async fn shutdown(&self) {
         self.shutdown_with(SessionShutdownEvent {
             reason: SessionShutdownReason::Quit,
@@ -501,8 +528,18 @@ impl Generation {
         .await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn shutdown_with(&self, event: SessionShutdownEvent) {
-        let _operation = self.activity.begin(ActivityPhase::Updating).await;
+        let operation = self.activity.begin_owned(ActivityPhase::Updating).await;
+        self.shutdown_holding_operation(Some(operation), event)
+            .await;
+    }
+
+    async fn shutdown_holding_operation(
+        &self,
+        _operation: Option<super::activity::OwnedActivityGuard>,
+        event: SessionShutdownEvent,
+    ) {
         if self.is_closed() {
             return;
         }
@@ -532,7 +569,7 @@ impl Generation {
     /// Automatic freshness replacement must never interrupt another admitted
     /// activity. Reserve lifecycle and admission together, without aborting runs.
     pub(crate) fn begin_idle_replacement(&self) -> Result<GenerationTransitionGuard, SessionError> {
-        let _operation = self.activity.try_begin()?;
+        let operation = self.activity.try_begin_owned()?;
         self.lifecycle
             .transition(LifecyclePhase::Open, LifecyclePhase::Transitioning)
             .map_err(|phase| {
@@ -544,6 +581,7 @@ impl Generation {
             })?;
         Ok(GenerationTransitionGuard {
             lifecycle: self.lifecycle.clone(),
+            operation: Some(operation),
         })
     }
 
@@ -559,14 +597,15 @@ impl Generation {
             Err(_) => return Err(SessionError::Busy),
         }
 
-        let transition = GenerationTransitionGuard {
+        let mut transition = GenerationTransitionGuard {
             lifecycle: self.lifecycle.clone(),
+            operation: None,
         };
 
         self.abort();
         self.abort_shell();
         self.wait_for_idle().await;
-        let _operation = self.activity.begin(ActivityPhase::Updating).await;
+        transition.operation = Some(self.activity.begin_owned(ActivityPhase::Updating).await);
         Ok(transition)
     }
 

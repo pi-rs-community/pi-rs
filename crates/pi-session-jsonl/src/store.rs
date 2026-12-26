@@ -590,7 +590,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_sync_keeps_live_state_unchanged_and_requires_replaying_written_records() {
+    async fn failed_sync_rolls_back_partial_append_and_allows_live_retry_without_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
         let (loaded, mut journal) =
@@ -617,15 +617,14 @@ mod tests {
         );
         assert_eq!(state.stats().message_count, 1);
         assert!(!shared_writer_state(&shared).0);
-        assert!(
-            append_message_write_ahead(
-                &mut journal,
-                &mut state,
-                Message::user(UserMessage::text("retry", 3)),
-            )
-            .await
-            .is_err()
-        );
+        append_message_write_ahead(
+            &mut journal,
+            &mut state,
+            Message::user(UserMessage::text("retry", 3)),
+        )
+        .await
+        .expect("live journal writer must recover after rolling back failed sync");
+        assert_eq!(state.stats().message_count, 2);
 
         let recovered = open_jsonl_journal(&path).await.unwrap();
         assert!(recovered.is_prevalidated());

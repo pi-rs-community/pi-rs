@@ -137,7 +137,7 @@ pub(super) struct SessionActivity {
     pub(super) tool_selection: Arc<ToolSelection>,
     log: SessionStore,
     events: Arc<AgentSessionEventHub>,
-    gate: tokio::sync::Mutex<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
     queue_gate: tokio::sync::Mutex<()>,
     phase: watch::Sender<ActivityPhase>,
     state: Mutex<ActivityState>,
@@ -157,7 +157,7 @@ impl SessionActivity {
             tool_selection,
             log,
             events,
-            gate: tokio::sync::Mutex::new(()),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
             queue_gate: tokio::sync::Mutex::new(()),
             phase,
             state: Mutex::new(ActivityState {
@@ -1329,11 +1329,32 @@ impl SessionActivity {
         }
     }
 
+    pub(super) async fn begin_owned(self: &Arc<Self>, phase: ActivityPhase) -> OwnedActivityGuard {
+        let gate = Arc::clone(&self.gate).lock_owned().await;
+        self.run_flags.reset_for_new_run();
+        self.phase.send_replace(phase);
+        OwnedActivityGuard {
+            activity: Arc::clone(self),
+            _gate: gate,
+        }
+    }
+
     pub(super) fn try_begin(&self) -> Result<ActivityGuard<'_>, SessionError> {
         let gate = self.gate.try_lock().map_err(|_| SessionError::Busy)?;
         self.phase.send_replace(ActivityPhase::Updating);
         Ok(ActivityGuard {
             activity: self,
+            _gate: gate,
+        })
+    }
+
+    pub(super) fn try_begin_owned(self: &Arc<Self>) -> Result<OwnedActivityGuard, SessionError> {
+        let gate = Arc::clone(&self.gate)
+            .try_lock_owned()
+            .map_err(|_| SessionError::Busy)?;
+        self.phase.send_replace(ActivityPhase::Updating);
+        Ok(OwnedActivityGuard {
+            activity: Arc::clone(self),
             _gate: gate,
         })
     }
@@ -1527,6 +1548,18 @@ pub(crate) struct ActivityGuard<'a> {
 }
 
 impl Drop for ActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.activity.set_retry_attempt(0);
+        self.activity.phase.send_replace(ActivityPhase::Idle);
+    }
+}
+
+pub(crate) struct OwnedActivityGuard {
+    activity: Arc<SessionActivity>,
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for OwnedActivityGuard {
     fn drop(&mut self) {
         self.activity.set_retry_attempt(0);
         self.activity.phase.send_replace(ActivityPhase::Idle);

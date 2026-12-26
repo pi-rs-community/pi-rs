@@ -2091,4 +2091,55 @@ mod deferred_redemption_tests {
         assert_eq!(runs[1].outcome, crate::RunOutcome::Completed);
         reopened.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn generation_is_not_idle_while_transition_guard_is_alive() {
+        let repo = InMemorySessionRepository::new();
+        let provider = Arc::new(ScriptedProvider::new(
+            ProviderId::new("scripted"),
+            ModelId::new("test"),
+            vec![ScriptedTurn::Text("ok".to_string())],
+        ));
+        let runtime = PiRuntime::builder()
+            .provider(ScriptedProviderPlugin::from_provider(provider))
+            .agent_options(AgentOptions {
+                provider_id: ProviderId::new("scripted"),
+                model_id: ModelId::new("test"),
+                ..AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = Generation::open_store(
+            runtime,
+            create_repo_store(&repo, SessionHeader::new("transition-guard-idle")).await,
+            SessionOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(session.is_idle());
+        {
+            let _guard = session.begin_replacement().await.unwrap();
+            assert!(
+                !session.is_idle(),
+                "generation must NOT report is_idle() while GenerationTransitionGuard is alive"
+            );
+            assert!(matches!(
+                session.record_usage(pi_core::Usage::default(), None).await,
+                Err(crate::SessionError::Busy)
+            ));
+        }
+        assert!(
+            session.is_idle(),
+            "dropping uncommitted GenerationTransitionGuard must restore idle state"
+        );
+
+        let idle_guard = session.begin_idle_replacement().unwrap();
+        assert!(
+            !session.is_idle(),
+            "generation must NOT report is_idle() while idle GenerationTransitionGuard is alive"
+        );
+        idle_guard.commit_shutdown(&session).await;
+        assert!(session.is_closed());
+    }
 }
