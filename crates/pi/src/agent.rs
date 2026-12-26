@@ -1,13 +1,16 @@
 use std::fmt;
 use std::sync::Arc;
 
+use pi_agent::AgentLoopStop;
 use pi_core::{
-    ContentBlock, Environment, Message, ModelSelection, ProviderId, ThinkingLevel, Usage,
+    ContentBlock, Environment, Message, ModelSelection, ProviderId, SuspendReason, ThinkingLevel,
+    Usage,
 };
 use pi_plugin::{Plugin, ProviderPlugin, Tool};
 use pi_runtime::SystemPrompt;
 use pi_session::{
-    CreateSessionOptions, Session, SessionInput, SessionJournal, SessionOptions, SessionRepository,
+    CreateSessionOptions, PromptOutcome, Session, SessionInput, SessionJournal, SessionOptions,
+    SessionRepository,
 };
 
 use crate::error::PiError;
@@ -496,34 +499,91 @@ async fn run_prompt_on_session(
     session: &Session,
     input: SessionInput,
 ) -> Result<PromptResponse, PiError> {
-    let baseline_len = session.snapshot().agent.messages.len();
-    session.prompt(input).await?;
-    let snapshot = session.snapshot();
-    let messages = (*snapshot.agent.messages).clone();
-    let new_messages = messages.get(baseline_len..).unwrap_or(&messages);
-    let text = new_messages
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            Message::Assistant(assistant) => Some(extract_assistant_text(&assistant.content)),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let mut usage = Usage::default();
-    for message in new_messages {
-        if let Message::Assistant(assistant) = message {
-            usage.input += assistant.usage.input;
-            usage.output += assistant.usage.output;
-            usage.cache_read += assistant.usage.cache_read;
-            usage.cache_write += assistant.usage.cache_write;
-            usage.total_tokens += assistant.usage.total_tokens;
+    let outcome = session.prompt(input).await?;
+    match outcome {
+        PromptOutcome::Agent(agent_outcome) => match agent_outcome.stop {
+            AgentLoopStop::Completed | AgentLoopStop::TerminatedByTools => {
+                let text = agent_outcome
+                    .new_messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        Message::Assistant(assistant) => {
+                            Some(extract_assistant_text(&assistant.content))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut usage = Usage::default();
+                for message in &agent_outcome.new_messages {
+                    match message {
+                        Message::Assistant(assistant) => {
+                            usage.saturating_add_assign(&assistant.usage);
+                        }
+                        Message::ToolResult(tool_result) => {
+                            if let Some(tool_usage) = &tool_result.usage {
+                                usage.saturating_add_assign(tool_usage);
+                            }
+                        }
+                        Message::System(_) | Message::User(_) | Message::Custom(_) => {}
+                    }
+                }
+                let messages = (*session.snapshot().agent.messages).clone();
+                Ok(PromptResponse {
+                    text,
+                    messages,
+                    usage,
+                })
+            }
+            AgentLoopStop::ProviderError => {
+                let error_message = agent_outcome
+                    .new_messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        Message::Assistant(assistant) => assistant.error_message.clone(),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "provider request failed".to_string());
+                Err(PiError::ProviderFailure(error_message))
+            }
+            AgentLoopStop::Aborted => Err(PiError::Aborted),
+            AgentLoopStop::MaxToolIterations => {
+                let iterations = agent_outcome
+                    .new_messages
+                    .iter()
+                    .filter(|message| {
+                        matches!(
+                            message,
+                            Message::Assistant(assistant) if !assistant.tool_calls().is_empty()
+                        )
+                    })
+                    .count()
+                    .saturating_sub(1);
+                Err(PiError::MaxToolIterations { iterations })
+            }
+            AgentLoopStop::Suspended => {
+                let reason = agent_outcome
+                    .suspend_reason
+                    .unwrap_or_else(|| SuspendReason::awaiting_external("prompt suspended"));
+                Err(PiError::Suspended(reason))
+            }
+        },
+        PromptOutcome::Handled => {
+            let messages = (*session.snapshot().agent.messages).clone();
+            Ok(PromptResponse {
+                text: String::new(),
+                messages,
+                usage: Usage::default(),
+            })
         }
+        PromptOutcome::Queued { kind, entry_id } => Err(PiError::Configuration(format!(
+            "prompt was queued ({kind:?}, entry `{entry_id}`) on an active session instead of executing synchronously"
+        ))),
+        other => Err(PiError::Configuration(format!(
+            "unexpected session prompt outcome: {other:?}"
+        ))),
     }
-    Ok(PromptResponse {
-        text,
-        messages,
-        usage,
-    })
 }
 
 fn extract_assistant_text(blocks: &[ContentBlock]) -> String {

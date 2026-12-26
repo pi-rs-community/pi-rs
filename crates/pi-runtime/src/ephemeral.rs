@@ -6,7 +6,7 @@ use pi_agent::{
     Agent, AgentLoopStop, AgentLoopTurnUpdate, AgentOptions, AgentRuntime, AgentTurnContext,
     FnTurnControl,
 };
-use pi_core::{AbortSignal, Message, ModelSelection, Usage, UsageCost};
+use pi_core::{AbortSignal, Message, ModelSelection, Usage};
 use pi_plugin::{
     EphemeralSessionOutcome, EphemeralSessionRequest, EphemeralSessionStatus, PluginDriver,
 };
@@ -160,12 +160,10 @@ impl PiRuntime {
                             compaction::input_tokens(&compacted.usage),
                             std::sync::atomic::Ordering::AcqRel,
                         );
-                        add_usage(
-                            &mut compact_usage
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner),
-                            &compacted.usage,
-                        );
+                        compact_usage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .saturating_add_assign(&compacted.usage);
                         compact_calls
                             .fetch_add(compacted.api_calls, std::sync::atomic::Ordering::AcqRel);
                         compacted.context.map(|context| AgentLoopTurnUpdate {
@@ -178,12 +176,10 @@ impl PiRuntime {
                             compaction::input_tokens(&error.usage),
                             std::sync::atomic::Ordering::AcqRel,
                         );
-                        add_usage(
-                            &mut compact_usage
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner),
-                            &error.usage,
-                        );
+                        compact_usage
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .saturating_add_assign(&error.usage);
                         compact_calls
                             .fetch_add(error.api_calls, std::sync::atomic::Ordering::AcqRel);
                         *compact_failure
@@ -377,10 +373,10 @@ fn outcome_usage(messages: &[Message], summary_usage: &std::sync::Mutex<Usage>) 
         .clone();
     for message in messages {
         match message {
-            Message::Assistant(message) => add_usage(&mut total, &message.usage),
+            Message::Assistant(message) => total.saturating_add_assign(&message.usage),
             Message::ToolResult(message) => {
                 if let Some(usage) = &message.usage {
-                    add_usage(&mut total, usage);
+                    total.saturating_add_assign(usage);
                 }
             }
             Message::System(_) | Message::User(_) | Message::Custom(_) => {}
@@ -392,27 +388,6 @@ fn outcome_usage(messages: &[Message], summary_usage: &std::sync::Mutex<Usage>) 
         .saturating_add(total.cache_read)
         .saturating_add(total.cache_write);
     total
-}
-
-fn add_usage(total: &mut Usage, usage: &Usage) {
-    total.input = total.input.saturating_add(usage.input);
-    total.output = total.output.saturating_add(usage.output);
-    total.cache_read = total.cache_read.saturating_add(usage.cache_read);
-    total.cache_write = total.cache_write.saturating_add(usage.cache_write);
-    if let Some(value) = usage.cache_write_1h {
-        total.cache_write_1h = Some(total.cache_write_1h.unwrap_or(0).saturating_add(value));
-    }
-    if let Some(value) = usage.reasoning {
-        total.reasoning = Some(total.reasoning.unwrap_or(0).saturating_add(value));
-    }
-    total.cost = UsageCost {
-        total_from_provider: None,
-        input: total.cost.input + usage.cost.input,
-        output: total.cost.output + usage.cost.output,
-        cache_read: total.cost.cache_read + usage.cost.cache_read,
-        cache_write: total.cost.cache_write + usage.cost.cache_write,
-        total: total.cost.total + usage.cost.total,
-    };
 }
 
 /// Keep only the prefix that can be replayed without a dangling tool call or

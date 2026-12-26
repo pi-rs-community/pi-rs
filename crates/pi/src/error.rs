@@ -1,3 +1,4 @@
+use pi_core::SuspendReason;
 use pi_plugin::ProviderError;
 use pi_runtime::RuntimeError;
 use pi_session::{SessionError, SessionManagerError};
@@ -10,6 +11,14 @@ pub enum PiError {
     InvalidModelSelection(String),
     #[error(transparent)]
     Provider(#[from] ProviderError),
+    #[error("{0}")]
+    ProviderFailure(String),
+    #[error("prompt aborted")]
+    Aborted,
+    #[error("maximum tool iterations ({iterations}) reached")]
+    MaxToolIterations { iterations: usize },
+    #[error("prompt suspended ({:?}): {}", .0.kind, .0.summary)]
+    Suspended(SuspendReason),
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
     #[error(transparent)]

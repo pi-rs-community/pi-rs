@@ -264,12 +264,24 @@ fn expand_tool(attr: ToolAttrArgs, function: ItemFn) -> syn::Result<proc_macro2:
         #[::pi::__macro_support::async_trait]
         impl ::pi::__macro_support::Tool for #fn_ident {
             fn spec(&self) -> ::pi::__macro_support::ToolSpec {
-                ::pi::__macro_support::build_tool_spec::<#schema_ty>(
-                    #tool_name,
-                    #tool_label,
-                    #description,
-                    #execution_mode,
-                )
+                static SPEC: ::std::sync::OnceLock<::pi::__macro_support::ToolSpec> =
+                    ::std::sync::OnceLock::new();
+                SPEC.get_or_init(|| {
+                    ::pi::__macro_support::build_tool_spec::<#schema_ty>(
+                        #tool_name,
+                        #tool_label,
+                        #description,
+                        #execution_mode,
+                    )
+                })
+                .clone()
+            }
+
+            fn validate_arguments(
+                &self,
+                __pi_input: &::std::sync::Arc<::pi::__macro_support::RawValue>,
+            ) -> ::core::result::Result<(), ::pi::__macro_support::ToolError> {
+                ::pi::__macro_support::validate_tool_args::<#schema_ty>(__pi_input)
             }
 
             async fn execute(

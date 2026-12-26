@@ -128,5 +128,7 @@ pub mod __macro_support {
     pub use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
     pub use serde_json::value::RawValue;
 
-    pub use crate::tool::{EmptyToolArgs, IntoToolOutput, build_tool_spec, parse_tool_args};
+    pub use crate::tool::{
+        EmptyToolArgs, IntoToolOutput, build_tool_spec, parse_tool_args, validate_tool_args,
+    };
 }
