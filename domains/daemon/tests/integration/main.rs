@@ -7,3 +7,4 @@ mod daemon_remote_gateway;
 mod daemon_sessions;
 mod daemon_signals;
 mod daemon_wiki_dreaming;
+mod remote_security;

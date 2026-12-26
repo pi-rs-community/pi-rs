@@ -117,6 +117,8 @@ pub enum DaemonError {
     AlreadyRunning { lock_path: PathBuf },
     #[error("insecure daemon state path: {0}")]
     InsecurePath(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
     #[error("fatal daemon storage failure: {0}")]
     FatalStorage(String),
     #[error("transient daemon storage failure: {0}")]

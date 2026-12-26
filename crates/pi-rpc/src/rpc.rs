@@ -406,6 +406,7 @@ async fn handle_line(
                 Some(output.clone()),
                 request_id.clone(),
                 permissions.as_deref(),
+                Some(bridge.as_ref()),
             )
             .await
         }
@@ -473,9 +474,20 @@ pub async fn dispatch(
     if let RpcCommand::Bash { id, .. } = &mut command {
         *id = fallback_id.clone();
     }
-    dispatch_command(session, command, fallback_id, export_html, None, None, None).await
+    dispatch_command(
+        session,
+        command,
+        fallback_id,
+        export_html,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_command(
     session: &Session,
     command: RpcCommand,
@@ -484,6 +496,7 @@ async fn dispatch_command(
     prompt_output: Option<RpcOutput>,
     raw_id: Option<RpcRequestId>,
     permissions: Option<&InteractivePermissionController>,
+    ui_bridge: Option<&crate::ui::RpcUiBridge>,
 ) -> Option<Value> {
     let name = command.name();
     let sent = Arc::new(AtomicBool::new(false));
@@ -524,6 +537,7 @@ async fn dispatch_command(
         receipt,
         permissions,
         event_output.as_ref(),
+        ui_bridge,
     )
     .await;
     if sent.load(Ordering::Acquire) {
@@ -542,6 +556,7 @@ async fn handle_command(
     receipt: Option<PromptReceipt>,
     permissions: Option<&InteractivePermissionController>,
     event_output: Option<&RpcOutput>,
+    ui_bridge: Option<&crate::ui::RpcUiBridge>,
 ) -> Result<Option<Value>, String> {
     match command {
         RpcCommand::Unknown => Err("Unknown command".into()),
@@ -764,6 +779,9 @@ async fn handle_command(
             command,
             exclude_from_context,
         } => {
+            if let Some(ctrl) = permissions {
+                authorize_rpc_bash(session, &command, id.as_deref(), ctrl, ui_bridge).await?;
+            }
             let result = session
                 .execute_shell(
                     command,
@@ -1088,6 +1106,96 @@ async fn handle_command(
                 "removed": removed,
                 "rules": ctrl.rules(),
             })))
+        }
+    }
+}
+
+async fn authorize_rpc_bash(
+    session: &Session,
+    command: &str,
+    request_wire_id: Option<&str>,
+    permissions: &InteractivePermissionController,
+    ui_bridge: Option<&crate::ui::RpcUiBridge>,
+) -> Result<(), String> {
+    let mode = permissions.mode();
+    let rules = permissions.rules();
+    if mode == OwnerPermissionMode::Bypass && rules.deny.is_empty() {
+        return Ok(());
+    }
+
+    let canonical_args = json!({ "command": command });
+    let (decision, is_high_risk) = pi_permissions::InteractivePolicyEvaluator::new().evaluate(
+        mode,
+        &rules,
+        "bash",
+        &canonical_args,
+    );
+
+    match decision {
+        pi_permissions::PolicyDecision::Allow => Ok(()),
+        pi_permissions::PolicyDecision::Deny { reason } => Err(reason),
+        pi_permissions::PolicyDecision::DeferForApproval { summary } => {
+            if !is_high_risk && permissions.has_session_grant("bash") {
+                return Ok(());
+            }
+            let Some(bridge) = ui_bridge else {
+                return Err(format!(
+                    "Approval required in non-interactive mode (fail-closed): {summary}"
+                ));
+            };
+            let suggested_rule = pi_permissions::suggest_allow_rule("bash", &canonical_args);
+            let request = pi_permissions::InteractiveApprovalRequest {
+                request_id: uuid::Uuid::now_v7().to_string(),
+                tool_call_id: request_wire_id
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("rpc-bash-{}", uuid::Uuid::now_v7())),
+                tool_name: "bash".to_owned(),
+                args: canonical_args,
+                summary,
+                risk: if is_high_risk {
+                    pi_permissions::InteractiveApprovalRisk::High
+                } else {
+                    pi_permissions::InteractiveApprovalRisk::Medium
+                },
+                mode,
+                suggested_rule: suggested_rule.clone(),
+                is_subagent: false,
+                source_session_id: Some(session.id().to_string()),
+            };
+            let (_abort_handle, signal) = pi_core::AbortHandle::new();
+            let response =
+                pi_permissions::InteractiveApprovalPrompt::prompt(bridge, request, signal).await;
+            match response {
+                pi_permissions::InteractiveApprovalDecision::AllowOnce => Ok(()),
+                pi_permissions::InteractiveApprovalDecision::AllowSession => {
+                    if !is_high_risk {
+                        permissions.grant_session_tool("bash");
+                    }
+                    Ok(())
+                }
+                pi_permissions::InteractiveApprovalDecision::AllowAlways { rule } => {
+                    let chosen_rule = rule
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or(suggested_rule);
+                    if let Some(rule_to_save) = chosen_rule {
+                        let _ =
+                            permissions.add_rule(PermissionRuleBucket::Allow, &rule_to_save, true);
+                    }
+                    Ok(())
+                }
+                pi_permissions::InteractiveApprovalDecision::Reject { reason } => {
+                    let msg = reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(|r| format!("Tool `bash` rejected by user: {r}"))
+                        .unwrap_or_else(|| "Tool `bash` rejected by user.".to_owned());
+                    Err(msg)
+                }
+            }
         }
     }
 }
@@ -1479,8 +1587,8 @@ fn estimate_bytes_tokens(bytes: usize) -> u64 {
 
 fn tool_schema_estimated_tokens(spec: &pi_core::ToolSpec) -> u64 {
     let name_len = serde_json::to_string(&spec.name).map_or(spec.name.len() + 2, |s| s.len());
-    let desc_len = serde_json::to_string(&spec.description)
-        .map_or(spec.description.len() + 2, |s| s.len());
+    let desc_len =
+        serde_json::to_string(&spec.description).map_or(spec.description.len() + 2, |s| s.len());
     let schema_bytes = b"{\"name\":,\"description\":,\"parameters\":}".len()
         + name_len
         + desc_len

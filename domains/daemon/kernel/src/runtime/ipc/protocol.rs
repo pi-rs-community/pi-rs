@@ -894,6 +894,7 @@ pub(super) fn map_ipc_error(code: &str, message: String) -> DaemonError {
         "fatal_storage" => DaemonError::FatalStorage(message),
         "transient_storage" => DaemonError::TransientStorage(message),
         "insecure_path" => DaemonError::InsecurePath(message),
+        "permission_denied" => DaemonError::PermissionDenied(message),
         _ => DaemonError::InvalidInput(message),
     }
 }

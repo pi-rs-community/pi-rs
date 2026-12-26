@@ -29,8 +29,8 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use pi_coding::load_offline_model_catalog;
 use pi_daemon_kernel::{
-    AuthenticatedRemoteDevice, DaemonError, DaemonLiveEvent, RemoteAuthService,
-    RemoteGatewayRuntimeInfo, RemoteScope, build_remote_pairing_uri,
+    AuthenticatedRemoteDevice, DaemonError, DaemonLiveEvent, OwnerPermissionMode,
+    RemoteAuthService, RemoteGatewayRuntimeInfo, RemoteScope, build_remote_pairing_uri,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -54,9 +54,11 @@ use crate::remote::protocol::{
     RedeemPairRequest, RedeemPairResponse, SessionsResponse, UnifiedApprovalItem, WsTicketResponse,
 };
 use crate::remote::workspace_api::{
-    discover_projects, git_apply_hunk, git_branch_changes, git_branches, git_commit, git_diff,
-    git_status, git_worktrees, list_file_tree, load_blob, read_file_content,
-    resolve_allowed_workspace_root, save_blob, search_files,
+    canonicalize_allowed_roots, discover_projects, git_apply_hunk, git_branch_changes,
+    git_branches, git_commit, git_diff, git_status, git_worktrees, is_canonical_path_allowed,
+    list_file_tree, load_blob, read_file_content, resolve_allowed_workspace_root,
+    resolve_prospective_target_canonical, save_blob, search_files,
+    validate_workspace_preset_allowed,
 };
 use crate::remote::ws::{ActiveWsRegistry, ws_handler};
 
@@ -116,6 +118,7 @@ pub struct RemoteGatewayHandle {
     shutdown_tx: watch::Sender<bool>,
     server_task: tokio::task::JoinHandle<()>,
     evict_task: tokio::task::JoinHandle<()>,
+    cache_invalidation_task: Option<tokio::task::JoinHandle<()>>,
     bonjour: Option<BonjourAdvertisement>,
 }
 
@@ -150,6 +153,9 @@ impl RemoteGatewayHandle {
         self.active_ws.shutdown_all();
         self.interactive.shutdown_all().await;
         self.evict_task.abort();
+        if let Some(task) = self.cache_invalidation_task {
+            task.abort();
+        }
         let _ = tokio::time::timeout(Duration::from_secs(5), self.server_task).await;
     }
 }
@@ -179,7 +185,11 @@ impl RemoteGateway {
 
         let tcp_listener = TcpListener::bind(config.bind_addr).await?;
         let local_addr = tcp_listener.local_addr()?;
-        let scheme = if tls_bundle.is_some() { "https" } else { "http" };
+        let scheme = if tls_bundle.is_some() {
+            "https"
+        } else {
+            "http"
+        };
         let cert_spki_fingerprint = tls_bundle.as_ref().map(|(_, fp)| fp.clone());
         let routes = if config.advertised_routes.is_empty() {
             vec![format!("{scheme}://{local_addr}")]
@@ -219,7 +229,7 @@ impl RemoteGateway {
             blobs_dir: config.blobs_dir,
             allowed_roots: config.allowed_roots,
             runtime_info: runtime_info.clone(),
-            daemon_live_events_tx,
+            daemon_live_events_tx: daemon_live_events_tx.clone(),
             shutdown_rx: shutdown_rx.clone(),
         });
 
@@ -250,6 +260,31 @@ impl RemoteGateway {
             }),
         };
 
+        let cache_invalidation_task = daemon_live_events_tx.as_ref().map(|live_tx| {
+            let mut live_rx = live_tx.subscribe();
+            let mut inv_shutdown = shutdown_rx.clone();
+            let inv_interactive = Arc::clone(&interactive);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = inv_shutdown.changed() => {
+                            if *inv_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        ev = live_rx.recv() => {
+                            match ev {
+                                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    inv_interactive.invalidate_discovered_projects_cache().await;
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
         let evict_interactive = Arc::clone(&interactive);
         let mut evict_shutdown = shutdown_rx;
         let evict_task = tokio::spawn(async move {
@@ -276,6 +311,7 @@ impl RemoteGateway {
             shutdown_tx,
             server_task,
             evict_task,
+            cache_invalidation_task,
             bonjour,
         })
     }
@@ -290,9 +326,15 @@ pub fn build_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/v1/auth/pair/issue", post(pair_issue_handler))
         .route("/v1/auth/ws-ticket", post(ws_ticket_handler))
         .route("/v1/auth/devices", get(devices_list_handler))
-        .route("/v1/auth/devices/{device_id}", delete(device_revoke_handler))
+        .route(
+            "/v1/auth/devices/{device_id}",
+            delete(device_revoke_handler),
+        )
         .route("/v1/projects", get(projects_list_handler))
-        .route("/v1/sessions", get(sessions_list_handler).post(sessions_create_handler))
+        .route(
+            "/v1/sessions",
+            get(sessions_list_handler).post(sessions_create_handler),
+        )
         .route("/v1/sessions/{session_id}", delete(session_delete_handler))
         .route(
             "/v1/sessions/{session_id}/takeover",
@@ -368,6 +410,7 @@ fn daemon_err_to_api(err: DaemonError) -> (StatusCode, Json<ApiErrorBody>) {
     match err {
         DaemonError::InvalidInput(msg) => api_error(StatusCode::BAD_REQUEST, "invalid_input", msg),
         DaemonError::InsecurePath(msg) => api_error(StatusCode::FORBIDDEN, "insecure_path", msg),
+        DaemonError::PermissionDenied(msg) => api_error(StatusCode::FORBIDDEN, "forbidden", msg),
         other => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -598,11 +641,19 @@ async fn sessions_list_handler(
 ) -> ApiResult<Json<SessionsResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
     let now_ms = pi_utils::time::unix_timestamp_ms();
-    let sessions = state
+    let mut sessions = state
         .interactive
         .list_unified_sessions(now_ms)
         .await
         .map_err(daemon_err_to_api)?;
+    if !state.allowed_roots.is_empty() {
+        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+        sessions.retain(|summary| {
+            fs::canonicalize(&summary.cwd).is_ok_and(|canonical_cwd| {
+                is_canonical_path_allowed(&canonical_cwd, &state.allowed_roots, &canonical_allowed)
+            })
+        });
+    }
     Ok(Json(SessionsResponse { sessions }))
 }
 
@@ -611,26 +662,98 @@ async fn sessions_create_handler(
     State(state): State<Arc<RemoteGatewayState>>,
     Json(req): Json<CreateInteractiveSessionRequest>,
 ) -> ApiResult<Json<OpenSessionResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    if req
+        .permission_mode
+        .is_some_and(|mode| mode != OwnerPermissionMode::Default)
+        && !auth.has_scope(RemoteScope::PermissionMode)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "non-default permissionMode requires scope `permission:mode`",
+        ));
+    }
+
     if !state.allowed_roots.is_empty() {
-        let canonical = fs::canonicalize(&req.cwd).map_err(|err| {
+        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+        let canonical_cwd = fs::canonicalize(&req.cwd).map_err(|err| {
             api_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_cwd",
                 format!("project directory unavailable: {err}"),
             )
         })?;
-        let allowed = state.allowed_roots.iter().any(|root| {
-            fs::canonicalize(root)
-                .map(|r| canonical.starts_with(&r))
-                .unwrap_or(false)
-        });
-        if !allowed {
+        if !canonical_cwd.is_dir() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_cwd",
+                "requested cwd is not a directory",
+            ));
+        }
+        if !is_canonical_path_allowed(&canonical_cwd, &state.allowed_roots, &canonical_allowed) {
             return Err(api_error(
                 StatusCode::FORBIDDEN,
                 "root_not_allowed",
                 "requested cwd is outside the host's configured allowed_roots",
             ));
+        }
+
+        for extra_dir in &req.additional_directories {
+            let abs_extra = if extra_dir.is_absolute() {
+                extra_dir.clone()
+            } else {
+                canonical_cwd.join(extra_dir)
+            };
+            let prospective =
+                resolve_prospective_target_canonical(&abs_extra).map_err(daemon_err_to_api)?;
+            if !is_canonical_path_allowed(&prospective, &state.allowed_roots, &canonical_allowed) {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "root_not_allowed",
+                    "additional_directories entry is outside the host's configured allowed_roots",
+                ));
+            }
+            let canonical_extra = fs::canonicalize(&abs_extra).map_err(|err| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_additional_directory",
+                    format!("additional directory unavailable: {err}"),
+                )
+            })?;
+            if !canonical_extra.is_dir() {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_additional_directory",
+                    "additional directory is not a directory",
+                ));
+            }
+            if !is_canonical_path_allowed(
+                &canonical_extra,
+                &state.allowed_roots,
+                &canonical_allowed,
+            ) {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "root_not_allowed",
+                    "additional_directories entry is outside the host's configured allowed_roots",
+                ));
+            }
+        }
+
+        if let Some(ref preset_name) = req.workspace_preset {
+            validate_workspace_preset_allowed(
+                &state.interactive.base_config().agent_dir,
+                preset_name,
+                &state.allowed_roots,
+                &canonical_allowed,
+            )
+            .map_err(|err| match err {
+                DaemonError::PermissionDenied(msg) => {
+                    api_error(StatusCode::FORBIDDEN, "root_not_allowed", msg)
+                }
+                other => daemon_err_to_api(other),
+            })?;
         }
     }
     let entry = state
@@ -865,6 +988,7 @@ async fn files_content_handler(
         query.end_line,
         query.max_bytes,
     )
+    .await
     .map_err(daemon_err_to_api)?;
     Ok(Json(content))
 }
@@ -880,8 +1004,8 @@ async fn files_search_handler(
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
             .map_err(daemon_err_to_api)?;
-    let matches = search_files(&root, &query.q, query.limit.unwrap_or(50))
-        .map_err(daemon_err_to_api)?;
+    let matches =
+        search_files(&root, &query.q, query.limit.unwrap_or(50)).map_err(daemon_err_to_api)?;
     Ok(Json(FileSearchResponse {
         workspace_id,
         query: query.q,
@@ -898,7 +1022,8 @@ async fn blob_upload_handler(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(req.data_base64.trim())
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_base64", err.to_string()))?;
-    let uploaded = save_blob(&state.blobs_dir, &bytes, &req.mime_type).map_err(daemon_err_to_api)?;
+    let uploaded =
+        save_blob(&state.blobs_dir, &bytes, &req.mime_type).map_err(daemon_err_to_api)?;
     Ok(Json(uploaded))
 }
 
@@ -956,7 +1081,11 @@ async fn approvals_list_handler(
         if summary.profile != SessionProfile::Interactive || !summary.in_memory {
             continue;
         }
-        if let Some(entry) = state.interactive.get_live_session(&summary.session_id).await {
+        if let Some(entry) = state
+            .interactive
+            .get_live_session(&summary.session_id)
+            .await
+        {
             let pending = entry.ui_bridge().pending_requests_snapshot();
             for perm in pending.permissions {
                 let id = perm["id"].as_str().unwrap_or_default().to_owned();
@@ -1101,11 +1230,11 @@ fn load_tls_acceptor(cfg: &RemoteTlsConfig) -> Result<(TlsAcceptor, String), Dae
     #[allow(deprecated)]
     let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(crypto_provider)
-    .with_safe_default_protocol_versions()
-    .map_err(|err| DaemonError::InvalidInput(format!("TLS protocol setup failed: {err}")))?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|err| DaemonError::InvalidInput(format!("TLS cert/key mismatch: {err}")))?;
+        .with_safe_default_protocol_versions()
+        .map_err(|err| DaemonError::InvalidInput(format!("TLS protocol setup failed: {err}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|err| DaemonError::InvalidInput(format!("TLS cert/key mismatch: {err}")))?;
 
     Ok((TlsAcceptor::from(Arc::new(server_config)), fp))
 }

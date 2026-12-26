@@ -1139,32 +1139,41 @@ async fn get_session_inspect_projects_prompt_sections_tools_and_inventory() {
                 pi_session::PluginContextBinding::new(),
             ));
             let prompt = pi_runtime::SystemPrompt::dynamic(|_env: &pi_core::Environment| {
-                let mut prepared = pi_runtime::PreparedSystemPrompt::new(|_ctx: pi_runtime::PromptContext<'_>| {
-                    let sections = vec![
-                        ("preamble".to_owned(), "You are a helpful coding assistant.".to_owned()),
-                        ("skills".to_owned(), "<skills>\n- demo-skill\n</skills>".to_owned()),
-                    ];
-                    let text = sections
-                        .iter()
-                        .map(|(_, body)| body.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    Ok(pi_runtime::PromptOutput {
-                        system_prompt: text,
-                        sections: Some(sections),
-                        contributions: vec![pi_core::PromptContribution {
-                            category: pi_core::ContextCategory::Skills,
-                            name: "demo-skill".to_owned(),
-                            text: "- demo-skill".to_owned(),
-                        }],
-                        ..Default::default()
-                    })
-                });
-                prepared.prompt_contributions.push(pi_core::PromptContribution {
-                    category: pi_core::ContextCategory::MemoryFiles,
-                    name: "AGENTS.md".to_owned(),
-                    text: "You are a helpful coding assistant.".to_owned(),
-                });
+                let mut prepared =
+                    pi_runtime::PreparedSystemPrompt::new(|_ctx: pi_runtime::PromptContext<'_>| {
+                        let sections = vec![
+                            (
+                                "preamble".to_owned(),
+                                "You are a helpful coding assistant.".to_owned(),
+                            ),
+                            (
+                                "skills".to_owned(),
+                                "<skills>\n- demo-skill\n</skills>".to_owned(),
+                            ),
+                        ];
+                        let text = sections
+                            .iter()
+                            .map(|(_, body)| body.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        Ok(pi_runtime::PromptOutput {
+                            system_prompt: text,
+                            sections: Some(sections),
+                            contributions: vec![pi_core::PromptContribution {
+                                category: pi_core::ContextCategory::Skills,
+                                name: "demo-skill".to_owned(),
+                                text: "- demo-skill".to_owned(),
+                            }],
+                            ..Default::default()
+                        })
+                    });
+                prepared
+                    .prompt_contributions
+                    .push(pi_core::PromptContribution {
+                        category: pi_core::ContextCategory::MemoryFiles,
+                        name: "AGENTS.md".to_owned(),
+                        text: "You are a helpful coding assistant.".to_owned(),
+                    });
                 Ok(prepared)
             });
             let runtime = PiRuntime::builder()
@@ -1237,6 +1246,183 @@ async fn get_session_inspect_projects_prompt_sections_tools_and_inventory() {
     assert_eq!(data["inventory"]["contextFiles"][0]["name"], "AGENTS.md");
     assert_eq!(data["inventory"]["skills"][0]["name"], "demo-skill");
     assert_eq!(data["inventory"]["jsExtensions"][0], "ext/sample.ts");
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rpc_bash_command_is_gated_by_permission_controller() {
+    struct StubShell {
+        executed: Arc<Mutex<Vec<String>>>,
+    }
+    #[pi_plugin::plugin]
+    impl Plugin for StubShell {
+        fn id(&self) -> PluginId {
+            PluginId::new("stub-shell")
+        }
+        async fn user_bash(
+            &self,
+            _: &SessionPluginContext,
+            event: &pi_plugin::UserBashEvent,
+        ) -> Result<Option<pi_plugin::UserBashOverride>, PluginError> {
+            self.executed.lock().unwrap().push(event.command.clone());
+            Ok(Some(pi_plugin::UserBashOverride::Result(
+                pi_plugin::UserBashResult {
+                    output: format!("ran: {}", event.command),
+                    exit_code: Some(0),
+                    cancelled: false,
+                    truncated: false,
+                    full_output_path: None,
+                },
+            )))
+        }
+    }
+
+    let executed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let executed_for_factory = Arc::clone(&executed);
+    let (connection, mut input, mut output) = connection(8192);
+    let bridge = connection.ui_bridge();
+
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let bridge = bridge.clone();
+        let executed_for_factory = Arc::clone(&executed_for_factory);
+        async move {
+            let context = Arc::new(
+                pi_session::PiPluginContext::new(
+                    pi_plugin::PresentationMode::Rpc,
+                    pi_session::PluginContextBinding::new(),
+                )
+                .with_ui_bridge(bridge.clone()),
+            );
+            let runtime = PiRuntime::builder()
+                .plugin_context(context.clone())
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .plugin(StubShell {
+                    executed: executed_for_factory,
+                })
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            let mut options = SessionOptions::default();
+            options.retry.enabled = false;
+            Ok(PreparedSessionGeneration::new(runtime, options)
+                .bind_plugin_context(context)
+                .bind_generation(move |generation| {
+                    bridge.bind_generation(&generation);
+                }))
+        }
+    });
+
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+
+    let mut rules = pi_permissions::PermissionRuleSet::default();
+    rules.add_rule(pi_permissions::PermissionRuleBucket::Deny, "Bash(rm -rf *)");
+    let permissions = Arc::new(pi_permissions::InteractivePermissionController::new(
+        pi_permissions::OwnerPermissionMode::Plan,
+        rules,
+    ));
+
+    let running = tokio::spawn(crate::rpc::run_connection_with_options(
+        session,
+        export_html,
+        connection,
+        std::future::pending::<()>(),
+        Some(permissions.clone()),
+    ));
+
+    // 1. Plan mode denies mutating shell commands without invoking `execute_shell`.
+    input
+        .write_all(b"{\"id\":\"b-plan-deny\",\"type\":\"bash\",\"command\":\"cargo build\"}\n")
+        .await
+        .unwrap();
+    let deny_resp = record(&mut output).await;
+    assert_eq!(deny_resp["id"], "b-plan-deny");
+    assert_eq!(deny_resp["success"], false);
+    assert!(executed.lock().unwrap().is_empty());
+
+    // 2. Plan mode still allows safe read-only shell commands (`git status`).
+    input
+        .write_all(b"{\"id\":\"b-plan-ro\",\"type\":\"bash\",\"command\":\"git status\"}\n")
+        .await
+        .unwrap();
+    let ro_resp = record(&mut output).await;
+    assert_eq!(ro_resp["id"], "b-plan-ro");
+    assert_eq!(ro_resp["success"], true);
+    assert_eq!(executed.lock().unwrap().as_slice(), ["git status"]);
+
+    // 3. Default mode emits `permission_request`, rejects when user sends `reject`, and runs on `allow_once`.
+    permissions.set_mode(pi_permissions::OwnerPermissionMode::Default);
+    input
+        .write_all(b"{\"id\":\"b-def-rej\",\"type\":\"bash\",\"command\":\"npm test\"}\n")
+        .await
+        .unwrap();
+    let perm_req1 = record(&mut output).await;
+    assert_eq!(perm_req1["type"], "permission_request");
+    assert_eq!(perm_req1["toolName"], "bash");
+    let req_id1 = perm_req1["id"].as_str().unwrap().to_owned();
+    input
+        .write_all(
+            format!(
+                "{{\"type\":\"permission_response\",\"id\":\"{req_id1}\",\"decision\":\"reject\",\"reason\":\"no\"}}\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let rej_resp = record(&mut output).await;
+    assert_eq!(rej_resp["id"], "b-def-rej");
+    assert_eq!(rej_resp["success"], false);
+    assert_eq!(executed.lock().unwrap().as_slice(), ["git status"]);
+
+    input
+        .write_all(b"{\"id\":\"b-def-ok\",\"type\":\"bash\",\"command\":\"npm test\"}\n")
+        .await
+        .unwrap();
+    let perm_req2 = record(&mut output).await;
+    assert_eq!(perm_req2["type"], "permission_request");
+    let req_id2 = perm_req2["id"].as_str().unwrap().to_owned();
+    input
+        .write_all(
+            format!(
+                "{{\"type\":\"permission_response\",\"id\":\"{req_id2}\",\"decision\":\"allow_once\"}}\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let ok_resp = record(&mut output).await;
+    assert_eq!(ok_resp["id"], "b-def-ok");
+    assert_eq!(ok_resp["success"], true);
+    assert_eq!(
+        executed.lock().unwrap().as_slice(),
+        ["git status", "npm test"]
+    );
+
+    // 4. Bypass mode still enforces explicit `permissions.deny` rules.
+    permissions.set_mode(pi_permissions::OwnerPermissionMode::Bypass);
+    input
+        .write_all(b"{\"id\":\"b-byp-deny\",\"type\":\"bash\",\"command\":\"rm -rf /tmp/demo\"}\n")
+        .await
+        .unwrap();
+    let byp_deny = record(&mut output).await;
+    assert_eq!(byp_deny["id"], "b-byp-deny");
+    assert_eq!(byp_deny["success"], false);
+    assert_eq!(
+        executed.lock().unwrap().as_slice(),
+        ["git status", "npm test"]
+    );
 
     input.shutdown().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), running)

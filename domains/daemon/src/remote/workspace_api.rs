@@ -3,20 +3,24 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(test)]
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use pi_daemon_kernel::DaemonError;
 use pi_plugin_workspace::{WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_spec};
 use pi_session_jsonl::jsonl_metadata;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use uuid::Uuid;
 
-use crate::interactive::{InteractiveSessionManager, discover_jsonl_files, file_mtime_ms};
+use crate::interactive::{
+    CachedDiscoveredProjects, InteractiveSessionManager, discover_jsonl_files, file_mtime_ms,
+};
 use crate::remote::protocol::{
     BlobUploadResponse, FileContentResponse, FileTreeResponse, GitBranchChangesResponse,
     GitBranchFileChange, GitBranchesResponse, GitCommitResponse, GitDiffResponse, GitFileStatus,
@@ -33,54 +37,241 @@ pub const DEFAULT_MAX_FILE_BYTES: usize = 256 * 1024;
 pub const HARD_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum attachment blob upload size (20 MiB).
 pub const MAX_BLOB_BYTES: usize = 20 * 1024 * 1024;
+/// TTL for cached workspace/project discovery before rescanning `sessions_dir`.
+const DISCOVERED_PROJECTS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+pub(crate) fn canonicalize_allowed_roots(allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
+    allowed_roots
+        .iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .filter(|root| root.is_dir())
+        .collect()
+}
+
+pub(crate) fn is_canonical_path_allowed(
+    canonical_candidate: &Path,
+    allowed_roots: &[PathBuf],
+    canonical_allowed_roots: &[PathBuf],
+) -> bool {
+    if allowed_roots.is_empty() {
+        return true;
+    }
+    canonical_allowed_roots
+        .iter()
+        .any(|allowed| canonical_candidate.starts_with(allowed))
+}
+
+pub(crate) fn validate_workspace_preset_allowed(
+    agent_dir: &Path,
+    preset_name: &str,
+    allowed_roots: &[PathBuf],
+    canonical_allowed_roots: &[PathBuf],
+) -> Result<(), DaemonError> {
+    if allowed_roots.is_empty() {
+        return Ok(());
+    }
+    let trimmed = preset_name.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let workspaces_path = agent_dir.join(WORKSPACES_FILE_NAME);
+    let Ok(Some(doc)) = WorkspacesDocument::load_file(&workspaces_path) else {
+        return Ok(());
+    };
+    let Some(preset) = doc.workspaces.iter().find(|p| p.name == trimmed) else {
+        return Ok(());
+    };
+    let spec = resolve_preset_spec(preset, agent_dir)
+        .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+    let canonical_cwd = fs::canonicalize(spec.cwd()).map_err(|_| {
+        DaemonError::PermissionDenied(format!(
+            "workspace preset `{trimmed}` primary root is unavailable or outside allowed_roots"
+        ))
+    })?;
+    if !canonical_cwd.is_dir()
+        || !is_canonical_path_allowed(&canonical_cwd, allowed_roots, canonical_allowed_roots)
+    {
+        return Err(DaemonError::PermissionDenied(format!(
+            "workspace preset `{trimmed}` primary root is outside allowed_roots"
+        )));
+    }
+    for root in spec.roots() {
+        let canonical_root = fs::canonicalize(&root.path).map_err(|_| {
+            DaemonError::PermissionDenied(format!(
+                "workspace preset `{trimmed}` root {} is unavailable or outside allowed_roots",
+                root.path.display()
+            ))
+        })?;
+        if !canonical_root.is_dir()
+            || !is_canonical_path_allowed(&canonical_root, allowed_roots, canonical_allowed_roots)
+        {
+            return Err(DaemonError::PermissionDenied(format!(
+                "workspace preset `{trimmed}` root {} is outside allowed_roots",
+                root.path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves an absolute target path whose trailing components may not exist yet on disk,
+/// canonicalizing every existing prefix segment (including symlinks), rejecting broken symlinks,
+/// and rejecting `..` traversal after any non-existent segment.
+pub(crate) fn resolve_prospective_target_canonical(path: &Path) -> Result<PathBuf, DaemonError> {
+    if !path.is_absolute() {
+        return Err(DaemonError::InvalidInput(format!(
+            "expected absolute path, got {}",
+            path.display()
+        )));
+    }
+    let mut resolved = PathBuf::new();
+    let mut missing_started = false;
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing_started {
+                    return Err(DaemonError::PermissionDenied(
+                        "path traversal through non-existent directory is forbidden".to_owned(),
+                    ));
+                }
+                if !resolved.pop() {
+                    return Err(DaemonError::PermissionDenied(
+                        "path traversal above filesystem root is forbidden".to_owned(),
+                    ));
+                }
+                resolved = fs::canonicalize(&resolved).map_err(|err| {
+                    DaemonError::InvalidInput(format!(
+                        "parent directory {} unavailable: {err}",
+                        resolved.display()
+                    ))
+                })?;
+            }
+            Component::Normal(seg) => {
+                let next = resolved.join(seg);
+                if !missing_started {
+                    match fs::symlink_metadata(&next) {
+                        Ok(_) => {
+                            resolved = fs::canonicalize(&next).map_err(|_| {
+                                DaemonError::PermissionDenied(format!(
+                                    "broken or inaccessible symlink at {}",
+                                    next.display()
+                                ))
+                            })?;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            missing_started = true;
+                            resolved = next;
+                        }
+                        Err(err) => {
+                            return Err(DaemonError::InvalidInput(format!(
+                                "path {} inaccessible: {err}",
+                                next.display()
+                            )));
+                        }
+                    }
+                } else {
+                    resolved = next;
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
 
 /// Discovers authorized project roots and named workspace presets for this host.
+///
+/// When `!allowed_roots.is_empty()`, every candidate root (`workspaces.json`, `base_config.cwd`,
+/// and historical `.jsonl` session `cwd`s) MUST canonicalize under at least one canonical
+/// `allowed_root`. Results are cached behind a 5s / event-invalidated `RwLock`.
 pub async fn discover_projects(
     interactive: &InteractiveSessionManager,
-    extra_roots: &[PathBuf],
+    allowed_roots: &[PathBuf],
 ) -> Vec<ProjectSummary> {
     let agent_dir = &interactive.base_config().agent_dir;
+    let workspaces_path = agent_dir.join(WORKSPACES_FILE_NAME);
+    let workspaces_mtime_ms = file_mtime_ms(&workspaces_path);
+    let cache_key: Vec<PathBuf> = allowed_roots.to_vec();
+    let current_gen = interactive.projects_cache_generation();
+
+    {
+        let cache = interactive.projects_cache().read().await;
+        if let Some(cached) = cache.get(&cache_key)
+            && cached.generation == current_gen
+            && cached.workspaces_mtime_ms == workspaces_mtime_ms
+            && cached.captured_at.elapsed() < DISCOVERED_PROJECTS_CACHE_TTL
+        {
+            return cached.projects.clone();
+        }
+    }
+
+    let canonical_allowed = canonicalize_allowed_roots(allowed_roots);
+    let enforce_allowlist = !allowed_roots.is_empty();
     let mut projects_by_id: BTreeMap<String, ProjectSummary> = BTreeMap::new();
     let mut path_to_id: HashMap<PathBuf, String> = HashMap::new();
 
     // 1. Named presets from `<agent_dir>/workspaces.json`.
-    let workspaces_path = agent_dir.join(WORKSPACES_FILE_NAME);
     if let Ok(Some(doc)) = WorkspacesDocument::load_file(&workspaces_path) {
         for preset in &doc.workspaces {
-            if let Ok(spec) = resolve_preset_spec(preset, agent_dir) {
-                let root = fs::canonicalize(spec.cwd()).unwrap_or_else(|_| spec.cwd().to_path_buf());
-                if !root.is_dir() {
-                    continue;
-                }
-                let id = workspace_preset_id(&preset.name);
-                let roots: Vec<PathBuf> = spec
-                    .roots()
-                    .iter()
-                    .map(|r| fs::canonicalize(&r.path).unwrap_or_else(|_| r.path.clone()))
-                    .collect();
-                projects_by_id.insert(
-                    id.clone(),
-                    ProjectSummary {
-                        id: id.clone(),
-                        name: preset.name.clone(),
-                        root_path: root.clone(),
-                        is_workspace_preset: true,
-                        roots,
-                        session_count: 0,
-                        updated_at_ms: 0,
-                    },
-                );
-                path_to_id.entry(root).or_insert(id);
+            let Ok(spec) = resolve_preset_spec(preset, agent_dir) else {
+                continue;
+            };
+            let Ok(root) = fs::canonicalize(spec.cwd()) else {
+                continue;
+            };
+            if !root.is_dir()
+                || !is_canonical_path_allowed(&root, allowed_roots, &canonical_allowed)
+            {
+                continue;
             }
+            let mut roots = Vec::with_capacity(spec.roots().len());
+            let mut all_roots_allowed = true;
+            for r in spec.roots() {
+                match fs::canonicalize(&r.path) {
+                    Ok(c)
+                        if c.is_dir()
+                            && is_canonical_path_allowed(&c, allowed_roots, &canonical_allowed) =>
+                    {
+                        roots.push(c);
+                    }
+                    _ if enforce_allowlist => {
+                        all_roots_allowed = false;
+                        break;
+                    }
+                    Ok(c) => roots.push(c),
+                    Err(_) => roots.push(r.path.clone()),
+                }
+            }
+            if !all_roots_allowed {
+                continue;
+            }
+            let id = workspace_preset_id(&preset.name);
+            projects_by_id.insert(
+                id.clone(),
+                ProjectSummary {
+                    id: id.clone(),
+                    name: preset.name.clone(),
+                    root_path: root.clone(),
+                    is_workspace_preset: true,
+                    roots,
+                    session_count: 0,
+                    updated_at_ms: 0,
+                },
+            );
+            path_to_id.entry(root).or_insert(id);
         }
     }
 
-    // 2. Explicitly configured roots + daemon base cwd.
-    let mut seed_roots: Vec<PathBuf> = extra_roots.to_vec();
+    // 2. Explicitly configured allowed_roots + daemon base cwd (filtered by allowed_roots).
+    let mut seed_roots: Vec<PathBuf> = allowed_roots.to_vec();
     seed_roots.push(interactive.base_config().cwd.clone());
     for raw in seed_roots {
         if let Ok(canonical) = fs::canonicalize(&raw)
             && canonical.is_dir()
+            && is_canonical_path_allowed(&canonical, allowed_roots, &canonical_allowed)
         {
             let id = folder_workspace_id(&canonical);
             projects_by_id.entry(id.clone()).or_insert_with(|| {
@@ -99,7 +290,7 @@ pub async fn discover_projects(
         }
     }
 
-    // 3. Fold discovered v4 JSONL sessions into their canonical project root.
+    // 3. Fold discovered v4 JSONL sessions into their canonical project root (filtered by allowed_roots).
     for path in discover_jsonl_files(interactive.sessions_dir()) {
         let Ok(meta) = jsonl_metadata(&path) else {
             continue;
@@ -110,7 +301,9 @@ pub async fn discover_projects(
         let Ok(canonical) = fs::canonicalize(&raw_cwd) else {
             continue;
         };
-        if !canonical.is_dir() {
+        if !canonical.is_dir()
+            || !is_canonical_path_allowed(&canonical, allowed_roots, &canonical_allowed)
+        {
             continue;
         }
         let updated = file_mtime_ms(&path).unwrap_or(meta.created_at);
@@ -118,8 +311,9 @@ pub async fn discover_projects(
             .get(&canonical)
             .cloned()
             .unwrap_or_else(|| folder_workspace_id(&canonical));
-        let entry = projects_by_id.entry(id.clone()).or_insert_with(|| {
-            ProjectSummary {
+        let entry = projects_by_id
+            .entry(id.clone())
+            .or_insert_with(|| ProjectSummary {
                 id: id.clone(),
                 name: folder_display_name(&canonical),
                 root_path: canonical.clone(),
@@ -127,8 +321,7 @@ pub async fn discover_projects(
                 roots: vec![canonical.clone()],
                 session_count: 0,
                 updated_at_ms: 0,
-            }
-        });
+            });
         entry.session_count += 1;
         if updated > entry.updated_at_ms {
             entry.updated_at_ms = updated;
@@ -142,6 +335,22 @@ pub async fn discover_projects(
             .cmp(&a.updated_at_ms)
             .then_with(|| a.name.cmp(&b.name))
     });
+
+    if interactive.projects_cache_generation() == current_gen {
+        let mut cache = interactive.projects_cache().write().await;
+        if interactive.projects_cache_generation() == current_gen {
+            cache.insert(
+                cache_key,
+                CachedDiscoveredProjects {
+                    generation: current_gen,
+                    captured_at: Instant::now(),
+                    workspaces_mtime_ms,
+                    projects: list.clone(),
+                },
+            );
+        }
+    }
+
     list
 }
 
@@ -212,9 +421,8 @@ pub fn resolve_confined_path(root: &Path, relative: &str) -> Result<PathBuf, Dae
         }
     }
     let joined = canonical_root.join(rel);
-    let canonical_target = fs::canonicalize(&joined).map_err(|err| {
-        DaemonError::InvalidInput(format!("path `{relative}` not found: {err}"))
-    })?;
+    let canonical_target = fs::canonicalize(&joined)
+        .map_err(|err| DaemonError::InvalidInput(format!("path `{relative}` not found: {err}")))?;
     if !canonical_target.starts_with(&canonical_root) {
         return Err(DaemonError::InvalidInput(
             "symlink target escapes workspace root".to_owned(),
@@ -332,10 +540,7 @@ pub fn list_file_tree(
         let Ok(read_dir) = fs::read_dir(&dir) else {
             continue;
         };
-        let mut children: Vec<PathBuf> = read_dir
-            .flatten()
-            .map(|e| e.path())
-            .collect();
+        let mut children: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
         children.sort();
 
         for child in children {
@@ -385,8 +590,28 @@ pub fn list_file_tree(
     })
 }
 
+/// Reads UTF-8 file contents up to `byte_cap` bytes asynchronously using `tokio::fs::File::open`
+/// and `AsyncReadExt::take((byte_cap + 1) as u64)`, never allocating unbounded file buffers.
+pub async fn read_file_content_bounded(
+    path: &Path,
+    byte_cap: usize,
+) -> Result<FileContentResponse, DaemonError> {
+    let effective_cap = byte_cap.min(HARD_MAX_FILE_BYTES);
+    let label = path.to_string_lossy().into_owned();
+    let (text, exceeded) = read_utf8_prefix_bounded(path, &label, effective_cap).await?;
+    Ok(slice_file_content_response(
+        "",
+        &label,
+        &text,
+        exceeded,
+        effective_cap,
+        None,
+        None,
+    ))
+}
+
 /// Reads UTF-8 file contents (or a 1-based inclusive line slice) safely confined within `root`.
-pub fn read_file_content(
+pub async fn read_file_content(
     workspace_id: &str,
     root: &Path,
     rel_path: &str,
@@ -395,26 +620,90 @@ pub fn read_file_content(
     max_bytes: Option<usize>,
 ) -> Result<FileContentResponse, DaemonError> {
     let target = resolve_confined_path(root, rel_path)?;
-    if !target.is_file() {
-        return Err(DaemonError::InvalidInput(format!(
-            "`{rel_path}` is not a regular file"
-        )));
-    }
     let byte_cap = max_bytes
         .unwrap_or(DEFAULT_MAX_FILE_BYTES)
         .clamp(1024, HARD_MAX_FILE_BYTES);
-    let raw = fs::read(&target)?;
-    let full_text = String::from_utf8(raw).map_err(|_| {
-        DaemonError::InvalidInput(format!("file `{rel_path}` is binary or non-UTF-8"))
-    })?;
+    let (full_text, exceeded) = read_utf8_prefix_bounded(&target, rel_path, byte_cap).await?;
+    Ok(slice_file_content_response(
+        workspace_id,
+        rel_path,
+        &full_text,
+        exceeded,
+        byte_cap,
+        start_line,
+        end_line,
+    ))
+}
+
+async fn read_utf8_prefix_bounded(
+    path: &Path,
+    display_label: &str,
+    byte_cap: usize,
+) -> Result<(String, bool), DaemonError> {
+    let file = tokio::fs::File::open(path).await?;
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
+        return Err(DaemonError::InvalidInput(format!(
+            "`{display_label}` is not a regular file"
+        )));
+    }
+    let read_limit = (byte_cap + 1) as u64;
+    let init_cap = usize::try_from(meta.len().min(read_limit)).unwrap_or(byte_cap + 1);
+    let mut raw = Vec::with_capacity(init_cap);
+    AsyncReadExt::take(file, read_limit)
+        .read_to_end(&mut raw)
+        .await?;
+    if raw.contains(&0) {
+        return Err(DaemonError::InvalidInput(format!(
+            "file `{display_label}` is binary or non-UTF-8"
+        )));
+    }
+    let exceeded = raw.len() > byte_cap;
+    if exceeded {
+        raw.truncate(byte_cap);
+    }
+    let text = match String::from_utf8(raw) {
+        Ok(valid) => valid,
+        Err(err) => {
+            let utf8_err = err.utf8_error();
+            if exceeded && utf8_err.error_len().is_none() {
+                let valid_len = utf8_err.valid_up_to();
+                let mut bytes = err.into_bytes();
+                bytes.truncate(valid_len);
+                String::from_utf8(bytes).map_err(|_| {
+                    DaemonError::InvalidInput(format!(
+                        "file `{display_label}` is binary or non-UTF-8"
+                    ))
+                })?
+            } else {
+                return Err(DaemonError::InvalidInput(format!(
+                    "file `{display_label}` is binary or non-UTF-8"
+                )));
+            }
+        }
+    };
+    Ok((text, exceeded))
+}
+
+fn slice_file_content_response(
+    workspace_id: &str,
+    rel_path: &str,
+    full_text: &str,
+    raw_exceeded: bool,
+    byte_cap: usize,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> FileContentResponse {
     let all_lines: Vec<&str> = full_text.lines().collect();
     let total_lines = all_lines.len();
 
     let start = start_line.unwrap_or(1).max(1);
-    let end = end_line.unwrap_or(total_lines.max(1)).min(total_lines.max(1));
+    let end = end_line
+        .unwrap_or(total_lines.max(1))
+        .min(total_lines.max(1));
 
     let mut content = String::new();
-    let mut truncated = false;
+    let mut truncated = raw_exceeded;
     let mut actual_end = start.saturating_sub(1);
     if total_lines > 0 && start <= end {
         for (idx, line) in all_lines[(start - 1)..end].iter().enumerate() {
@@ -435,7 +724,7 @@ pub fn read_file_content(
         }
     }
 
-    Ok(FileContentResponse {
+    FileContentResponse {
         workspace_id: workspace_id.to_owned(),
         path: rel_path.to_owned(),
         content,
@@ -443,15 +732,11 @@ pub fn read_file_content(
         start_line: start,
         end_line: actual_end,
         truncated,
-    })
+    }
 }
 
 /// Performs a bounded case-insensitive substring file search for `@file` completion.
-pub fn search_files(
-    root: &Path,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<String>, DaemonError> {
+pub fn search_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String>, DaemonError> {
     let canonical_root = fs::canonicalize(root)?;
     let needle = query.trim().to_ascii_lowercase();
     let limit = limit.clamp(1, 200);
@@ -472,7 +757,10 @@ pub fn search_files(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if matches!(name, ".git" | "node_modules" | "target" | ".build" | "DerivedData") {
+            if matches!(
+                name,
+                ".git" | "node_modules" | "target" | ".build" | "DerivedData"
+            ) {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -531,12 +819,7 @@ pub async fn git_status(workspace_id: &str, root: &Path) -> Result<GitStatusResp
     let mut files = Vec::new();
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("## ") {
-            let branch_name = rest
-                .split("...")
-                .next()
-                .unwrap_or(rest)
-                .trim()
-                .to_owned();
+            let branch_name = rest.split("...").next().unwrap_or(rest).trim().to_owned();
             branch = Some(branch_name);
             continue;
         }
@@ -859,9 +1142,45 @@ pub async fn git_diff(
         cmd.arg("--").arg(rel_file);
     }
 
-    let output = cmd.stdin(Stdio::null()).output().await?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    // Stream-cap `git diff` stdout so large repository diffs never allocate unbounded memory.
+    // Read up to `cap + 4` bytes so any multi-byte UTF-8 sequence starting before `cap` is complete
+    // before truncating cleanly at `str::floor_char_boundary(cap)`.
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| DaemonError::InvalidInput("failed capturing git diff stdout".to_owned()))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| DaemonError::InvalidInput("failed capturing git diff stderr".to_owned()))?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = AsyncReadExt::take(stderr_pipe, 64 * 1024)
+            .read_to_end(&mut buf)
+            .await;
+        buf
+    });
+
+    let stream_read_limit = cap.saturating_add(4) as u64;
+    let mut stdout_buf = Vec::with_capacity(cap.min(64 * 1024));
+    AsyncReadExt::take(stdout_pipe, stream_read_limit)
+        .read_to_end(&mut stdout_buf)
+        .await?;
+
+    let exceeded_stream_cap = stdout_buf.len() > cap;
+    if exceeded_stream_cap {
+        let _ = child.kill().await;
+    }
+    let status = child.wait().await?;
+    let stderr_buf = stderr_task.await.unwrap_or_default();
+    if !exceeded_stream_cap && !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
         return Err(DaemonError::InvalidInput(format!(
             "git diff failed: {}",
             stderr.trim()
@@ -872,7 +1191,7 @@ pub async fn git_diff(
     // synthesize a standard unified diff for the untracked file using a bounded read (`cap + 1`)
     // so large untracked artifacts can never spike daemon RAM.
     let mut real_untracked_bytes: Option<usize> = None;
-    let raw_bytes = if output.stdout.is_empty()
+    let raw_bytes = if stdout_buf.is_empty()
         && scope != "staged"
         && scope != "branch"
         && let Some(ref rel_file) = confined_file
@@ -886,24 +1205,26 @@ pub async fn git_diff(
             .await?;
         if ls_out.status.success() && !ls_out.stdout.is_empty() {
             let target = resolve_confined_path(root, rel_file)?;
-            let (contents, file_len) = read_capped_file(&target, cap).unwrap_or_default();
+            let (contents, file_len) = read_capped_file_async(&target, cap)
+                .await
+                .unwrap_or_default();
             real_untracked_bytes = Some(file_len);
             synthetic_untracked_diff(rel_file, &contents).into_bytes()
         } else {
-            output.stdout
+            stdout_buf
         }
     } else {
-        output.stdout
+        stdout_buf
     };
 
     let total_bytes = real_untracked_bytes.map_or(raw_bytes.len(), |n| raw_bytes.len().max(n));
-    let truncated = raw_bytes.len() > cap || real_untracked_bytes.is_some_and(|n| n > cap);
-    let slice = if raw_bytes.len() > cap {
-        &raw_bytes[..cap]
-    } else {
-        &raw_bytes
-    };
-    let diff = String::from_utf8_lossy(slice).into_owned();
+    let mut truncated = raw_bytes.len() > cap || real_untracked_bytes.is_some_and(|n| n > cap);
+    let mut diff = String::from_utf8_lossy(&raw_bytes).into_owned();
+    if diff.len() > cap {
+        let boundary = diff.floor_char_boundary(cap);
+        diff.truncate(boundary);
+        truncated = true;
+    }
     Ok(GitDiffResponse {
         workspace_id: workspace_id.to_owned(),
         scope: scope.to_owned(),
@@ -913,7 +1234,22 @@ pub async fn git_diff(
     })
 }
 
+async fn read_capped_file_async(
+    path: &Path,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, usize)> {
+    let file = tokio::fs::File::open(path).await?;
+    let real_len = usize::try_from(file.metadata().await?.len()).unwrap_or(usize::MAX);
+    let read_limit = max_bytes.saturating_add(4);
+    let mut buf = Vec::with_capacity(real_len.min(read_limit));
+    AsyncReadExt::take(file, read_limit as u64)
+        .read_to_end(&mut buf)
+        .await?;
+    Ok((buf, real_len))
+}
+
 /// Reads at most `max_bytes + 1` bytes from `path` while returning `(bytes, real_file_len)`.
+#[cfg(test)]
 fn read_capped_file(path: &Path, max_bytes: usize) -> std::io::Result<(Vec<u8>, usize)> {
     let file = fs::File::open(path)?;
     let real_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
@@ -1060,7 +1396,9 @@ pub fn save_blob(
     mime_type: &str,
 ) -> Result<BlobUploadResponse, DaemonError> {
     if bytes.is_empty() {
-        return Err(DaemonError::InvalidInput("blob payload must not be empty".to_owned()));
+        return Err(DaemonError::InvalidInput(
+            "blob payload must not be empty".to_owned(),
+        ));
     }
     if bytes.len() > MAX_BLOB_BYTES {
         return Err(DaemonError::InvalidInput(format!(
@@ -1240,5 +1578,85 @@ mod tests {
         let (buf, real_len) = read_capped_file(&file_path, 1024).unwrap();
         assert_eq!(buf.len(), 1025);
         assert_eq!(real_len, 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn read_file_content_bounded_caps_multibyte_utf8_and_rejects_binary() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let utf8_path = sandbox.path().join("utf8.txt");
+        let content = "🦀你好世界\n".repeat(200);
+        fs::write(&utf8_path, &content).unwrap();
+
+        // Cap at 25 bytes (mid-codepoint of "🦀你好世界\n" = 14 bytes/line).
+        let bounded = read_file_content_bounded(&utf8_path, 25).await.unwrap();
+        assert!(bounded.truncated);
+        assert!(bounded.content.len() <= 25);
+        assert!(!bounded.content.contains('\u{FFFD}'));
+
+        // Small cap larger than file returns full content with truncated == false.
+        let small_path = sandbox.path().join("small.txt");
+        fs::write(&small_path, "alpha\nbeta\n").unwrap();
+        let full = read_file_content_bounded(&small_path, 1024).await.unwrap();
+        assert!(!full.truncated);
+        assert_eq!(full.content, "alpha\nbeta");
+        assert_eq!(full.total_lines, 2);
+
+        // Binary / invalid UTF-8 is rejected even under bounded read.
+        let bin_path = sandbox.path().join("bad.bin");
+        fs::write(&bin_path, [0xff, 0xfe, 0x00, 0x41]).unwrap();
+        assert!(read_file_content_bounded(&bin_path, 64).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn discover_projects_caches_results_and_invalidates_on_event() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let agent_dir = sandbox.path().join("agent");
+        let root_a = sandbox.path().join("root_a");
+        let root_b = sandbox.path().join("root_b");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let cfg = pi_coding::Config::new(root_a.clone(), agent_dir.clone());
+        let interactive = InteractiveSessionManager::new_standalone(cfg).unwrap();
+
+        // Initial scan caches `[root_a]` when `allowed_roots` is empty.
+        let initial = discover_projects(&interactive, &[]).await;
+        assert_eq!(initial.len(), 1);
+
+        // Write a new `.jsonl` session pointing to `root_b` directly on disk without invalidating:
+        // within the 5s cache TTL, `discover_projects` serves from the RwLock cache without rescanning.
+        let sessions_dir = interactive.sessions_dir().to_path_buf();
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let new_jsonl = sessions_dir.join("added.jsonl");
+        fs::write(
+            &new_jsonl,
+            serde_json::to_vec(&serde_json::json!({
+                "kind": "header",
+                "version": 4,
+                "id": "sess-added",
+                "createdAt": 1700000000000_i64,
+                "cwd": root_b,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cached = discover_projects(&interactive, &[]).await;
+        assert_eq!(
+            cached.len(),
+            1,
+            "expected cached project list before event invalidation"
+        );
+
+        // Explicit event invalidation immediately refreshes the discovered projects list.
+        interactive.invalidate_discovered_projects_cache().await;
+        let refreshed = discover_projects(&interactive, &[]).await;
+        assert_eq!(refreshed.len(), 2);
+
+        // Non-empty `allowed_roots` strictly filters out `root_b`.
+        let confined = discover_projects(&interactive, std::slice::from_ref(&root_a)).await;
+        assert_eq!(confined.len(), 1);
+        assert_eq!(confined[0].root_path, fs::canonicalize(&root_a).unwrap());
     }
 }

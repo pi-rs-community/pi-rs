@@ -20,6 +20,7 @@ fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
     let code = match &err {
         DaemonError::AlreadyRunning { .. } => "already_running",
         DaemonError::InsecurePath(_) => "insecure_path",
+        DaemonError::PermissionDenied(_) => "permission_denied",
         DaemonError::FatalStorage(_) => "fatal_storage",
         DaemonError::TransientStorage(_) => "transient_storage",
         DaemonError::InvalidInput(_) => "invalid_input",
@@ -547,9 +548,7 @@ async fn dispatch_ipc_request(
         }
         IpcRequest::RemoteDeviceRevoke { device_id } => {
             let revoked = state.remote_auth.revoke_device(&device_id, now_ms)?;
-            if revoked
-                && let Some(ref hook) = state.options.remote_device_revoked_hook
-            {
+            if revoked && let Some(ref hook) = state.options.remote_device_revoked_hook {
                 hook(&device_id);
             }
             Ok(IpcResponse::RemoteDeviceRevoked { device_id, revoked })

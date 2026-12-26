@@ -115,6 +115,26 @@ impl RpcUiBridge {
         }
     }
 
+    /// Returns `true` when `msg_type` is `"permission_response"` or `"extension_ui_response"`
+    /// and `id` matches a currently unanswered interactive prompt held by this bridge.
+    pub fn has_pending_interaction(&self, msg_type: &str, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return false;
+        }
+        match msg_type {
+            "permission_response" => state.pending_permissions.contains_key(id),
+            "extension_ui_response" => state.pending.contains_key(id),
+            _ => false,
+        }
+    }
+
     /// Routes only UI responses. Unknown IDs are deliberately ignored, as in Pi.
     fn response(&self, value: &Value) -> bool {
         if value["type"] != "extension_ui_response" {
@@ -624,7 +644,9 @@ fn dispatch_inbound_line(
         Ok(Some(frame)) => frame,
         Ok(None) => return true,
         Err(error) => {
-            return commands.send(Ok(RpcInput::Invalid(error.to_string()))).is_ok();
+            return commands
+                .send(Ok(RpcInput::Invalid(error.to_string())))
+                .is_ok();
         }
     };
     if frame.command_type() == "extension_ui_response" {
@@ -632,7 +654,9 @@ fn dispatch_inbound_line(
             Ok(value) if bridge.response(&value) => return true,
             Ok(_) => {}
             Err(error) => {
-                return commands.send(Ok(RpcInput::Invalid(error.to_string()))).is_ok();
+                return commands
+                    .send(Ok(RpcInput::Invalid(error.to_string())))
+                    .is_ok();
             }
         }
     }
@@ -641,7 +665,9 @@ fn dispatch_inbound_line(
             Ok(value) if bridge.permission_response(&value) => return true,
             Ok(_) => {}
             Err(error) => {
-                return commands.send(Ok(RpcInput::Invalid(error.to_string()))).is_ok();
+                return commands
+                    .send(Ok(RpcInput::Invalid(error.to_string())))
+                    .is_ok();
             }
         }
     }
@@ -1229,6 +1255,15 @@ mod tests {
         assert_eq!(snapshot.permissions.len(), 1);
         assert_eq!(snapshot.permissions[0]["id"], "perm-snap-1");
 
+        // `has_pending_interaction` must match only the exact `(msg_type, id)` pair.
+        assert!(bridge.has_pending_interaction("extension_ui_response", &dialog_id));
+        assert!(!bridge.has_pending_interaction("permission_response", &dialog_id));
+        assert!(bridge.has_pending_interaction("permission_response", "perm-snap-1"));
+        assert!(!bridge.has_pending_interaction("extension_ui_response", "perm-snap-1"));
+        assert!(!bridge.has_pending_interaction("permission_response", "forged"));
+        assert!(!bridge.has_pending_interaction("permission_response", ""));
+        assert!(!bridge.has_pending_interaction("bash", "perm-snap-1"));
+
         // Regular commands pass through to `connection.commands`.
         sender
             .send_json(&json!({"id": "cmd-1", "type": "get_state"}))
@@ -1267,5 +1302,7 @@ mod tests {
             bridge.pending_requests_snapshot(),
             PendingRpcUiSnapshot::default()
         );
+        assert!(!bridge.has_pending_interaction("extension_ui_response", &dialog_id));
+        assert!(!bridge.has_pending_interaction("permission_response", "perm-snap-1"));
     }
 }

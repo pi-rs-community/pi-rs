@@ -309,20 +309,33 @@ impl InteractiveSessionEntry {
         }
     }
 
-    /// Sends a fire-and-forget raw RPC frame (e.g. `permission_response`, `extension_ui_response`)
-    /// and notifies sibling subscribers when an interactive prompt has been resolved.
+    /// Sends a fire-and-forget raw RPC frame (`permission_response` or `extension_ui_response`)
+    /// only when it matches a live pending interaction on [`RpcUiBridge`], and notifies sibling
+    /// subscribers that the prompt has been resolved.
     pub fn send_rpc_raw(&self, payload: Value, actor_device: &str) -> Result<(), DaemonError> {
         self.touch();
         let msg_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-        let interaction_id = if matches!(msg_type, "permission_response" | "extension_ui_response")
-        {
-            payload
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        } else {
-            None
-        };
+        if !matches!(msg_type, "permission_response" | "extension_ui_response") {
+            return Err(DaemonError::PermissionDenied(format!(
+                "raw RPC frames only allow `permission_response` or `extension_ui_response` (got `{msg_type}`)"
+            )));
+        }
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DaemonError::PermissionDenied(format!(
+                    "`{msg_type}` requires a non-empty pending interaction `id`"
+                ))
+            })?;
+        if !self.rpc_ui.has_pending_interaction(msg_type, id) {
+            return Err(DaemonError::PermissionDenied(format!(
+                "no pending `{msg_type}` interaction with id `{id}` on session {}",
+                self.session_id
+            )));
+        }
+        let interaction_id = id.to_owned();
 
         self.rpc_sender.send_json(&payload).map_err(|err| {
             DaemonError::TransientStorage(format!(
@@ -331,10 +344,8 @@ impl InteractiveSessionEntry {
             ))
         })?;
 
-        if let Some(id) = interaction_id {
-            self.hub
-                .publish_interaction_resolved(id, actor_device.to_owned());
-        }
+        self.hub
+            .publish_interaction_resolved(interaction_id, actor_device.to_owned());
         Ok(())
     }
 
@@ -439,6 +450,14 @@ struct CachedJsonlPreview {
     preview: JsonlSummaryPreview,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CachedDiscoveredProjects {
+    pub(crate) generation: u64,
+    pub(crate) captured_at: Instant,
+    pub(crate) workspaces_mtime_ms: Option<i64>,
+    pub(crate) projects: Vec<crate::remote::protocol::ProjectSummary>,
+}
+
 /// Manages daemon-hosted interactive coding sessions and coordinates leases with [`DaemonSessionRunner`].
 pub struct InteractiveSessionManager {
     base_config: Config,
@@ -454,6 +473,8 @@ pub struct InteractiveSessionManager {
     epoch_counter: AtomicU64,
     sessions: RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>,
     preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
+    projects_cache_gen: AtomicU64,
+    projects_cache: RwLock<HashMap<Vec<PathBuf>, CachedDiscoveredProjects>>,
     open_lock: tokio::sync::Mutex<()>,
 }
 
@@ -463,9 +484,13 @@ impl InteractiveSessionManager {
         let base_config = runner.base_config().clone();
         let settings = runner.settings().clone();
         let initial_settings = settings.load(&base_config.settings_context(false));
-        let sessions_dir = resolve_configured_session_dir(&initial_settings, &base_config.agent_dir)
-            .unwrap_or_else(|| base_config.agent_dir.join("sessions"));
-        let sidecar_sessions_dir = base_config.agent_dir.join("daemon").join("sidecar-sessions");
+        let sessions_dir =
+            resolve_configured_session_dir(&initial_settings, &base_config.agent_dir)
+                .unwrap_or_else(|| base_config.agent_dir.join("sessions"));
+        let sidecar_sessions_dir = base_config
+            .agent_dir
+            .join("daemon")
+            .join("sidecar-sessions");
         let project_trust = runner.project_trust().clone();
         let budget_service = Some(Arc::clone(runner.budget_service()));
         let js_plugin_host = runner.js_plugin_host().cloned();
@@ -484,6 +509,8 @@ impl InteractiveSessionManager {
             epoch_counter: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
             preview_cache: Mutex::new(HashMap::new()),
+            projects_cache_gen: AtomicU64::new(1),
+            projects_cache: RwLock::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -517,6 +544,8 @@ impl InteractiveSessionManager {
             epoch_counter: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
             preview_cache: Mutex::new(HashMap::new()),
+            projects_cache_gen: AtomicU64::new(1),
+            projects_cache: RwLock::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -544,6 +573,22 @@ impl InteractiveSessionManager {
 
     pub fn daemon_runner(&self) -> Option<&Arc<DaemonSessionRunner>> {
         self.daemon_runner.as_ref()
+    }
+
+    pub(crate) fn projects_cache_generation(&self) -> u64 {
+        self.projects_cache_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn projects_cache(
+        &self,
+    ) -> &RwLock<HashMap<Vec<PathBuf>, CachedDiscoveredProjects>> {
+        &self.projects_cache
+    }
+
+    /// Invalidates the cached workspace/project discovery snapshot immediately on session changes.
+    pub async fn invalidate_discovered_projects_cache(&self) {
+        self.projects_cache_gen.fetch_add(1, Ordering::AcqRel);
+        self.projects_cache.write().await.clear();
     }
 
     /// Returns a currently loaded interactive session without triggering disk open.
@@ -635,6 +680,7 @@ impl InteractiveSessionManager {
             .write()
             .await
             .insert(entry.session_id.clone(), Arc::clone(&entry));
+        self.invalidate_discovered_projects_cache().await;
         Ok(entry)
     }
 
@@ -696,8 +742,7 @@ impl InteractiveSessionManager {
             .map(ToOwned::to_owned);
         let canonical_sidecar_root = fs::canonicalize(&self.sidecar_sessions_dir)
             .unwrap_or_else(|_| self.sidecar_sessions_dir.clone());
-        let canonical_jsonl =
-            fs::canonicalize(&jsonl_path).unwrap_or_else(|_| jsonl_path.clone());
+        let canonical_jsonl = fs::canonicalize(&jsonl_path).unwrap_or_else(|_| jsonl_path.clone());
         let session_kind = match parsed_meta
             .as_ref()
             .and_then(|v| v.get("pi-rs.session-kind"))
@@ -729,11 +774,8 @@ impl InteractiveSessionManager {
         let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
         let rpc_ui = connection.ui_bridge();
         let permissions = self.build_permission_controller(&config, None, Arc::clone(&rpc_ui));
-        let manager = self.build_session_manager(
-            config,
-            Arc::clone(&rpc_ui),
-            Arc::clone(&permissions),
-        );
+        let manager =
+            self.build_session_manager(config, Arc::clone(&rpc_ui), Arc::clone(&permissions));
 
         let session = manager
             .open_session(&jsonl_path, OpenSessionOptions::default())
@@ -757,6 +799,7 @@ impl InteractiveSessionManager {
             .write()
             .await
             .insert(entry.session_id.clone(), Arc::clone(&entry));
+        self.invalidate_discovered_projects_cache().await;
         Ok(entry)
     }
 
@@ -774,6 +817,7 @@ impl InteractiveSessionManager {
             return self.open_or_get_session(trimmed).await;
         };
         let release = DaemonSessionHost::release_session_lease(runner.as_ref(), trimmed).await?;
+        self.invalidate_discovered_projects_cache().await;
         self.open_or_get_session(&release.session_jsonl_path.to_string_lossy())
             .await
     }
@@ -835,6 +879,7 @@ impl InteractiveSessionManager {
         let canonical_src = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
         if canonical_src.starts_with(&canonical_main_root) {
             rewrite_session_kind_metadata(&canonical_src, SessionKind::Main)?;
+            self.invalidate_discovered_projects_cache().await;
             return Ok(PromoteSessionResult {
                 session_id: trimmed.to_owned(),
                 session_kind: SessionKind::Main,
@@ -851,14 +896,11 @@ impl InteractiveSessionManager {
         let target_template = JsonlSessionRepo::new(&self.sessions_dir)
             .allocate_new(&cwd)
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
-        let dest_dir = target_template
-            .path
-            .parent()
-            .unwrap_or(&self.sessions_dir);
+        let dest_dir = target_template.path.parent().unwrap_or(&self.sessions_dir);
         fs::create_dir_all(dest_dir)?;
-        let file_name = src_path
-            .file_name()
-            .ok_or_else(|| DaemonError::InvalidInput("invalid sidecar jsonl filename".to_owned()))?;
+        let file_name = src_path.file_name().ok_or_else(|| {
+            DaemonError::InvalidInput("invalid sidecar jsonl filename".to_owned())
+        })?;
         let mut dest_path = dest_dir.join(file_name);
         if dest_path.exists() {
             let stem = src_path
@@ -878,6 +920,7 @@ impl InteractiveSessionManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&src_path);
+        self.invalidate_discovered_projects_cache().await;
 
         Ok(PromoteSessionResult {
             session_id: trimmed.to_owned(),
@@ -915,7 +958,11 @@ impl InteractiveSessionManager {
             && path.exists()
         {
             fs::remove_file(&path)?;
+            self.invalidate_discovered_projects_cache().await;
             return Ok(true);
+        }
+        if had_live_entry {
+            self.invalidate_discovered_projects_cache().await;
         }
         Ok(had_live_entry)
     }
@@ -954,8 +1001,13 @@ impl InteractiveSessionManager {
 
     /// Shuts down every active interactive session (called when the daemon stops).
     pub async fn shutdown_all(&self) {
-        let entries: Vec<Arc<InteractiveSessionEntry>> =
-            self.sessions.write().await.drain().map(|(_, v)| v).collect();
+        let entries: Vec<Arc<InteractiveSessionEntry>> = self
+            .sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
         for entry in entries {
             entry.shutdown("daemon_stopping");
         }
@@ -1791,7 +1843,10 @@ mod preview_tests {
         fs::write(&path, lines).unwrap();
 
         let preview = scan_jsonl_summary_preview(&path);
-        assert_eq!(preview.first_user_message.as_deref(), Some("/review PR #42"));
+        assert_eq!(
+            preview.first_user_message.as_deref(),
+            Some("/review PR #42")
+        );
         assert_eq!(preview.name, None);
     }
 

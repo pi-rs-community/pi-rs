@@ -455,7 +455,8 @@ impl RemoteAuthService {
                 .optional()
                 .map_err(classify_sqlite_error)?;
             let role = match role_raw {
-                Some(raw) => serde_json::from_str::<RemoteDeviceRole>(&raw).unwrap_or(RemoteDeviceRole::Owner),
+                Some(raw) => serde_json::from_str::<RemoteDeviceRole>(&raw)
+                    .unwrap_or(RemoteDeviceRole::Owner),
                 None => RemoteDeviceRole::Owner,
             };
             let scopes = role.default_scopes();
@@ -584,11 +585,7 @@ impl RemoteAuthService {
     }
 
     /// Mints a short-lived one-time WebSocket upgrade ticket bound to `auth`.
-    pub fn mint_ws_ticket(
-        &self,
-        auth: &AuthenticatedRemoteDevice,
-        now_ms: i64,
-    ) -> WsTicketGrant {
+    pub fn mint_ws_ticket(&self, auth: &AuthenticatedRemoteDevice, now_ms: i64) -> WsTicketGrant {
         let ticket = generate_secret_token("wst");
         let ticket_hash = sha256_hex(ticket.as_bytes());
         let expires_at_ms = now_ms.saturating_add(self.ws_ticket_ttl_ms);
@@ -660,7 +657,10 @@ impl RemoteAuthService {
     }
 
     /// Lists paired remote devices ordered newest first.
-    pub fn list_devices(&self, include_revoked: bool) -> Result<Vec<RemoteDeviceRecord>, DaemonError> {
+    pub fn list_devices(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<RemoteDeviceRecord>, DaemonError> {
         self.store.with_conn(|conn| {
             let sql = if include_revoked {
                 "SELECT device_id, device_name, platform, role, scopes_json, created_at_ms, last_used_at_ms, expires_at_ms, revoked_at_ms
@@ -716,6 +716,38 @@ impl RemoteAuthService {
                      SET revoked_at_ms = ?1
                      WHERE device_id = ?2 AND revoked_at_ms IS NULL",
                     params![now_ms, device_id],
+                )
+                .map_err(classify_sqlite_error)?;
+            Ok(updated > 0)
+        })?;
+
+        let mut map = self
+            .ws_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, stored| stored.auth.device_id != device_id);
+
+        Ok(changed)
+    }
+
+    /// Updates the granted [`RemoteScope`] set for an existing active device and invalidates
+    /// any unconsumed WebSocket tickets carrying stale scopes for that device.
+    pub fn set_device_scopes(
+        &self,
+        device_id: &str,
+        scopes: &[RemoteScope],
+    ) -> Result<bool, DaemonError> {
+        let device_id = require_non_empty(device_id, "device_id")?;
+        let scopes_json = serde_json::to_string(scopes).map_err(|error| {
+            DaemonError::FatalStorage(format!("failed serializing device scopes: {error}"))
+        })?;
+        let changed = self.store.with_immediate_tx(|tx| {
+            let updated = tx
+                .execute(
+                    "UPDATE remote_devices
+                     SET scopes_json = ?1
+                     WHERE device_id = ?2 AND revoked_at_ms IS NULL",
+                    params![scopes_json, device_id],
                 )
                 .map_err(classify_sqlite_error)?;
             Ok(updated > 0)
@@ -814,7 +846,12 @@ mod tests {
 
         // Redeem once succeeds and yields a device token.
         let paired = auth
-            .redeem_pairing_code(&issued.code, "iPhone 17 Pro", RemoteDevicePlatform::Ios, now + 500)
+            .redeem_pairing_code(
+                &issued.code,
+                "iPhone 17 Pro",
+                RemoteDevicePlatform::Ios,
+                now + 500,
+            )
             .expect("redeem")
             .expect("paired device");
         assert_eq!(paired.host_id, issued.host_id);
@@ -823,9 +860,14 @@ mod tests {
 
         // Reusing the same code fails.
         assert!(
-            auth.redeem_pairing_code(&issued.code, "Second Phone", RemoteDevicePlatform::Ios, now + 600)
-                .unwrap()
-                .is_none()
+            auth.redeem_pairing_code(
+                &issued.code,
+                "Second Phone",
+                RemoteDevicePlatform::Ios,
+                now + 600
+            )
+            .unwrap()
+            .is_none()
         );
 
         // Bearer authentication succeeds and checks scopes.
@@ -853,7 +895,10 @@ mod tests {
 
         // Mint another ticket then revoke device -> both bearer and ticket are rejected.
         let second_grant = auth.mint_ws_ticket(&verified, now + 130_000);
-        assert!(auth.revoke_device(&verified.device_id, now + 131_000).unwrap());
+        assert!(
+            auth.revoke_device(&verified.device_id, now + 131_000)
+                .unwrap()
+        );
         assert!(
             auth.authenticate_bearer(&paired.device_token, now + 132_000)
                 .unwrap()
@@ -877,19 +922,33 @@ mod tests {
         let issued = auth
             .issue_pairing_code(RemoteDeviceRole::Approver, now)
             .expect("issue");
-        let wrong = if issued.code == "000000" { "111111" } else { "000000" };
+        let wrong = if issued.code == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
         for i in 0..MAX_PAIRING_CODE_ATTEMPTS {
             assert!(
-                auth.redeem_pairing_code(wrong, "Attacker", RemoteDevicePlatform::Other, now + i + 1)
-                    .unwrap()
-                    .is_none()
+                auth.redeem_pairing_code(
+                    wrong,
+                    "Attacker",
+                    RemoteDevicePlatform::Other,
+                    now + i + 1
+                )
+                .unwrap()
+                .is_none()
             );
         }
         // Even the real code must now be invalidated.
         assert!(
-            auth.redeem_pairing_code(&issued.code, "Real Phone", RemoteDevicePlatform::Ios, now + 100)
-                .unwrap()
-                .is_none()
+            auth.redeem_pairing_code(
+                &issued.code,
+                "Real Phone",
+                RemoteDevicePlatform::Ios,
+                now + 100
+            )
+            .unwrap()
+            .is_none()
         );
     }
 

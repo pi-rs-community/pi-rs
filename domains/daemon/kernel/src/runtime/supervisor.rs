@@ -173,7 +173,7 @@ pub fn exit_code_for_daemon_error(error: &DaemonError) -> i32 {
         DaemonError::FatalStorage(_) => EXIT_FATAL_STORAGE,
         DaemonError::AlreadyRunning { .. } => EXIT_ALREADY_RUNNING,
         DaemonError::InsecurePath(_) => EXIT_INSECURE_PATH,
-        DaemonError::InvalidInput(_) => EXIT_INVALID_INPUT,
+        DaemonError::InvalidInput(_) | DaemonError::PermissionDenied(_) => EXIT_INVALID_INPUT,
         DaemonError::TransientStorage(_) | DaemonError::Io(_) => 1,
     }
 }
