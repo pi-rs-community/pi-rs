@@ -31,9 +31,9 @@ const FN_LOAD: u32 = 5;
 const FN_EXIT: u32 = 6;
 const FN_DONE: u32 = 7;
 
-/// Fuel slice per `step_slice` (~0.8–1.0 ms of JS execution) before yielding back to Tokio
+/// Fuel slice per `step_slice` (~4–5 ms of JS execution) before yielding back to Tokio
 /// to check cancellation, deadlines, and `Ctrl+B` background detachment.
-const FUEL_SLICE: u64 = 200_000;
+const FUEL_SLICE: u64 = 1_000_000;
 const SETUP_FUEL: u64 = 50_000_000;
 
 const MAX_STORE_VALUE_CHARS: usize = 262_144;

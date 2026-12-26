@@ -3428,3 +3428,136 @@ throw new Error(`boom:${item.alpha}`);";
         "expected line 7 in stack trace despite @options and erased TS interface, got:\n{out}"
     );
 }
+
+#[tokio::test]
+async fn three_parent_codemode_calls_awaiting_child_codemode_do_not_deadlock() {
+    struct ChildCodemodeExecutor;
+
+    #[async_trait]
+    impl NestedToolExecutor for ChildCodemodeExecutor {
+        async fn execute(
+            &self,
+            name: &str,
+            _arguments: Arc<RawValue>,
+            signal: AbortSignal,
+        ) -> Result<NestedToolResult, ToolError> {
+            assert_eq!(name, "spawn_subagent");
+            // Small yield so all 3 parent VMs enter `VmStep::Waiting` concurrently.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let result = codemode_tool()
+                .execute(
+                    ToolContext::standalone(signal),
+                    ToolCallId::new("child-codemode"),
+                    super::raw(&json!({ "code": "return 42;" })),
+                    ToolUpdateSink::channel().0,
+                )
+                .await?;
+            Ok(NestedToolResult {
+                call_id: ToolCallId::new("nested-subagent"),
+                structured_content: None,
+                result,
+            })
+        }
+    }
+
+    let spawn_subagent_info = pi_plugin::ToolInfo {
+        spec: ToolSpec {
+            name: "spawn_subagent".into(),
+            label: "spawn_subagent".into(),
+            description: "Spawns a subagent that runs codemode".into(),
+            parameters: super::raw(&json!({ "type": "object", "properties": {} })),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        },
+        discovery: pi_plugin::ToolDiscovery::default(),
+        replay: ToolReplay::Never,
+    };
+
+    let executor: Arc<dyn NestedToolExecutor> = Arc::new(ChildCodemodeExecutor);
+    let mut handles = Vec::new();
+    for idx in 0..3 {
+        let executor = Arc::clone(&executor);
+        let tool_info = spawn_subagent_info.clone();
+        handles.push(tokio::spawn(async move {
+            let (_abort, signal) = AbortHandle::new();
+            let ctx =
+                ToolContext::standalone(signal).with_nested_executor(vec![tool_info], executor);
+            codemode_tool()
+                .execute(
+                    ctx,
+                    ToolCallId::new(format!("parent-codemode-{idx}")),
+                    super::raw(&json!({
+                        "code": "const out = await tools.spawn_subagent({}); return out;"
+                    })),
+                    ToolUpdateSink::channel().0,
+                )
+                .await
+                .unwrap()
+        }));
+    }
+
+    let results = tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(handles))
+        .await
+        .expect("3 parent codemode scripts awaiting child codemode calls deadlocked");
+    for res in results {
+        let tool_result = res.unwrap();
+        assert!(!tool_result.is_error, "{}", text_of(&tool_result));
+        assert!(
+            text_of(&tool_result).contains("42"),
+            "{}",
+            text_of(&tool_result)
+        );
+    }
+
+    // Verify Catalog + Bm25Corpus caching shares the exact `Arc<Catalog>` for identical loadouts.
+    let tool = super::CodemodeTool::new(CodemodeOptions::default(), None);
+    let cat1 = tool
+        .cached_catalog(std::slice::from_ref(&spawn_subagent_info))
+        .unwrap();
+    let cat2 = tool
+        .cached_catalog(std::slice::from_ref(&spawn_subagent_info))
+        .unwrap();
+    assert!(Arc::ptr_eq(&cat1, &cat2));
+    let query_res = cat1
+        .query("searchTools", r#"["subagent", {}]"#)
+        .expect("cached catalog searchTools query");
+    assert!(query_res.contains("spawn_subagent"), "{query_res}");
+
+    // Prove a single-permit CPU slice pool (`limit == 1`) holds 0 CPU permits while a VM is parked at `VmStep::Waiting`.
+    let single_cpu = Arc::new(workers::Workers::new(|| 1));
+    let instance_pool = Arc::new(workers::Workers::new(|| 4));
+    let (_abort_a, sig_a) = AbortHandle::new();
+    let limit_a = ExecutionLimit {
+        signal: sig_a.clone(),
+        caller_signal: sig_a,
+        deadline: None,
+        timeout: None,
+    };
+    let mut parked_vm = BlockingVm::new_with_cpu_workers(
+        instance_pool.reserve().await,
+        Arc::clone(&single_cpu),
+        limit_a.clone(),
+        "const r = await tools.spawn_subagent({}); return r;".to_owned(),
+        Arc::clone(&cat1),
+        Default::default(),
+        Arc::new(Mutex::new(Output::default())),
+        vm::default_globals(false),
+        None,
+    )
+    .await
+    .ok()
+    .expect("init parked VM");
+    let step = parked_vm
+        .step_slice(limit_a)
+        .await
+        .ok()
+        .expect("step to Waiting");
+    assert!(matches!(step, VmStep::Waiting(_)));
+    assert!(
+        single_cpu.try_reserve().is_some(),
+        "CPU slice permit must NOT remain held while VM is parked in VmStep::Waiting"
+    );
+}

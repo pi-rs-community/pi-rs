@@ -222,6 +222,7 @@ struct CodemodeTool {
     #[allow(dead_code)]
     replay_store: Option<Arc<dyn CodemodeReplayStore>>,
     loadout_cache: Mutex<Option<(u64, ToolLoadoutChanges)>>,
+    catalog_cache: Mutex<Option<(u64, Arc<Catalog>)>>,
 }
 
 impl CodemodeTool {
@@ -230,37 +231,67 @@ impl CodemodeTool {
             options,
             replay_store,
             loadout_cache: Mutex::new(None),
+            catalog_cache: Mutex::new(None),
+        }
+    }
+
+    fn cached_catalog(&self, tools: &[pi_plugin::ToolInfo]) -> Result<Arc<Catalog>, ToolError> {
+        let fingerprint = tool_infos_fingerprint(tools);
+        if let Some((cached_fp, cached)) = self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && *cached_fp == fingerprint
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let built = Arc::new(Catalog::new(tools).map_err(ToolError::Execution)?);
+        *self
+            .catalog_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((fingerprint, Arc::clone(&built)));
+        Ok(built)
+    }
+}
+
+fn hash_tool_infos(infos: &[pi_plugin::ToolInfo], hasher: &mut std::hash::DefaultHasher) {
+    infos.len().hash(hasher);
+    for info in infos {
+        info.spec.name.hash(hasher);
+        info.spec.description.hash(hasher);
+        info.spec.parameters.get().hash(hasher);
+        info.spec
+            .output_schema
+            .as_deref()
+            .map(RawValue::get)
+            .hash(hasher);
+        info.spec.prompt_guidelines.hash(hasher);
+        (info.discovery.exposure as u8).hash(hasher);
+        (info.replay as u8).hash(hasher);
+        if let Some(ns) = &info.discovery.namespace {
+            true.hash(hasher);
+            ns.name.hash(hasher);
+            ns.aliases.hash(hasher);
+            ns.description.hash(hasher);
+            ns.instructions.hash(hasher);
+        } else {
+            false.hash(hasher);
         }
     }
 }
 
+fn tool_infos_fingerprint(infos: &[pi_plugin::ToolInfo]) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    hash_tool_infos(infos, &mut hasher);
+    hasher.finish()
+}
+
 fn loadout_fingerprint(loadout: &ToolLoadout) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
-    let hash_infos = |infos: &[pi_plugin::ToolInfo], hasher: &mut std::hash::DefaultHasher| {
-        infos.len().hash(hasher);
-        for info in infos {
-            info.spec.name.hash(hasher);
-            info.spec.description.hash(hasher);
-            info.spec.parameters.get().hash(hasher);
-            info.spec
-                .output_schema
-                .as_deref()
-                .map(RawValue::get)
-                .hash(hasher);
-            info.spec.prompt_guidelines.hash(hasher);
-            (info.discovery.exposure as u8).hash(hasher);
-            if let Some(ns) = &info.discovery.namespace {
-                true.hash(hasher);
-                ns.name.hash(hasher);
-                ns.description.hash(hasher);
-                ns.instructions.hash(hasher);
-            } else {
-                false.hash(hasher);
-            }
-        }
-    };
-    hash_infos(&loadout.declared, &mut hasher);
-    hash_infos(&loadout.callable, &mut hasher);
+    hash_tool_infos(&loadout.declared, &mut hasher);
+    hash_tool_infos(&loadout.callable, &mut hasher);
     hasher.finish()
 }
 
@@ -354,7 +385,7 @@ impl Tool for CodemodeTool {
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         let source = parse_input_with_options(&input, self.options.background_tasks)?;
-        let catalog = Arc::new(Catalog::new(context.nested_tools()).map_err(ToolError::Execution)?);
+        let catalog = self.cached_catalog(context.nested_tools())?;
         let store = store::read(&context)?;
         if let Ok(session_id) = context.session.id() {
             ORPHAN_PRUNE_TRACKER.mark_dirty(&session_id);
@@ -869,7 +900,13 @@ async fn run(
                 if vm_needs_step && !detach_ready {
                     vm_needs_step = false;
                     let (requests, finished) = match djs_vm.step_slice(admission.limit()).await {
-                        Err(outcome) => break 'event_loop outcome,
+                        Err(outcome) => {
+                            break 'event_loop if replaying && !admission.stopped() {
+                                replay_exited_early()
+                            } else {
+                                outcome
+                            };
+                        }
                         Ok(VmStep::Yield(requests)) => {
                             vm_yielded = true;
                             (requests, None)
@@ -1111,12 +1148,8 @@ async fn run(
                             .unwrap_or_default()
                             .to_owned();
                         let need_replay_json = active_log.is_some();
-                        let (projected_for_log, reply_val) = match djs_vm.job(admission.limit(), move |_| {
-                            Ok(project_tool_completion(result, &fallback_name, model, need_replay_json))
-                        }).await {
-                            Ok(projected) => projected,
-                            Err(outcome) => break 'event_loop outcome,
-                        };
+                        let (projected_for_log, reply_val) =
+                            project_tool_completion(result, &fallback_name, model, need_replay_json);
                         if let Some(index) = index && let Err(error) = &reply_val {
                             calls[index]["status"] = json!("error");
                             calls[index]["error"] = json!(preview(error, 500));
@@ -1136,18 +1169,11 @@ async fn run(
                             }))?;
                             next_delivery_seq = next_delivery_seq.saturating_add(1);
                         }
-                        if let Err(err_outcome) = djs_vm.deliver_reply(
-                            admission.limit(),
+                        djs_vm.queue_reply(
                             request_id,
                             reply_val,
                             vm_deterministic.map(|_| settled_now),
-                        ).await {
-                            break 'event_loop if replaying && !admission.stopped() {
-                                replay_exited_early()
-                            } else {
-                                err_outcome
-                            };
-                        }
+                        );
                         vm_needs_step = true;
                     }
                     () = tokio::task::yield_now(), if vm_yielded => {}
@@ -1895,28 +1921,9 @@ fn add_usage(total: &mut Option<Usage>, next: Option<&Usage>) {
     let Some(next) = next else {
         return;
     };
-    let total = total.get_or_insert_with(Usage::default);
-    total.input = total.input.saturating_add(next.input);
-    total.output = total.output.saturating_add(next.output);
-    total.cache_read = total.cache_read.saturating_add(next.cache_read);
-    total.cache_write = total.cache_write.saturating_add(next.cache_write);
-    total.total_tokens = total.total_tokens.saturating_add(next.total_tokens);
-    if let Some(value) = next.cache_write_1h {
-        total.cache_write_1h = Some(
-            total
-                .cache_write_1h
-                .unwrap_or_default()
-                .saturating_add(value),
-        );
-    }
-    if let Some(value) = next.reasoning {
-        total.reasoning = Some(total.reasoning.unwrap_or_default().saturating_add(value));
-    }
-    total.cost.input += next.cost.input;
-    total.cost.output += next.cost.output;
-    total.cost.cache_read += next.cost.cache_read;
-    total.cost.cache_write += next.cost.cache_write;
-    total.cost.total += next.cost.total;
+    total
+        .get_or_insert_with(Usage::default)
+        .saturating_add_assign(next);
 }
 
 struct BackgroundLoopState {
@@ -2056,15 +2063,7 @@ async fn run_background_loop(mut state: BackgroundLoopState) {
                     .and_then(|idx| state.calls[idx]["name"].as_str())
                     .unwrap_or_default()
                     .to_owned();
-                let reply_val = match state.djs_vm.job(state.admission.limit(), move |_| {
-                    Ok(project_tool_completion(result, &fallback_name, model, false).1)
-                }).await {
-                    Ok(reply) => reply,
-                    Err(outcome) => {
-                        timed_out = vm::expired(state.deadline);
-                        break 'bg_loop outcome;
-                    }
-                };
+                let reply_val = project_tool_completion(result, &fallback_name, model, false).1;
                 if let Some(idx) = index {
                     if let Err(error) = &reply_val {
                         state.calls[idx]["status"] = json!("error");
@@ -2094,15 +2093,11 @@ async fn run_background_loop(mut state: BackgroundLoopState) {
                         .await;
                 }
                 let settled_now = now_ms();
-                if let Err(err_outcome) = state.djs_vm.deliver_reply(
-                    state.admission.limit(),
+                state.djs_vm.queue_reply(
                     request_id,
                     reply_val,
                     state.vm_deterministic.map(|_| settled_now),
-                ).await {
-                    timed_out = vm::expired(state.deadline);
-                    break 'bg_loop err_outcome;
-                }
+                );
                 state.vm_needs_step = true;
             }
             _ = progress_tick.tick() => {

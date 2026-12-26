@@ -13,10 +13,10 @@ use crate::{
     output::Output,
     source::Source,
     store::transaction::{CodemodeStore, StoreWrites},
-    workers::Reservation,
+    workers::{self, Reservation, Workers},
 };
 
-pub(crate) const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+pub(crate) const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
 pub(crate) struct Request {
     pub id: u32,
@@ -179,9 +179,20 @@ struct VmOwner {
     permit: Reservation,
 }
 
-/// Moves sole ownership of the VM and its admission into each blocking job.
-/// Dropping the caller's future cannot release admission while the job still owns the VM.
-pub(crate) struct BlockingVm(Option<VmOwner>);
+struct QueuedReply {
+    id: u32,
+    value: Result<ReplyValue, String>,
+    settled_at_ms: Option<i64>,
+}
+
+/// Moves sole ownership of the VM and its instance memory reservation into each
+/// blocking CPU slice, while acquiring a [`workers::CPU_SLICE_WORKERS`] permit
+/// exclusively for the duration of each synchronous slice (never across async tool waits).
+pub(crate) struct BlockingVm {
+    owner: Option<VmOwner>,
+    cpu_workers: Arc<Workers>,
+    queued_replies: Vec<QueuedReply>,
+}
 
 impl BlockingVm {
     #[allow(clippy::too_many_arguments)]
@@ -195,7 +206,35 @@ impl BlockingVm {
         globals: Vec<Value>,
         deterministic: Option<DeterministicVmConfig>,
     ) -> Result<Self, Outcome> {
+        Self::new_with_cpu_workers(
+            permit,
+            Arc::clone(&workers::CPU_SLICE_WORKERS),
+            limit,
+            code,
+            catalog,
+            store,
+            output,
+            globals,
+            deterministic,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn new_with_cpu_workers(
+        permit: Reservation,
+        cpu_workers: Arc<Workers>,
+        limit: ExecutionLimit,
+        code: String,
+        catalog: Arc<Catalog>,
+        store: CodemodeStore,
+        output: Arc<Mutex<Output>>,
+        globals: Vec<Value>,
+        deterministic: Option<DeterministicVmConfig>,
+    ) -> Result<Self, Outcome> {
+        let cpu_permit = acquire_cpu_permit(&cpu_workers, &limit).await?;
         let owner = run_blocking_job(limit, move |limit| {
+            let _cpu_permit = cpu_permit;
             djs_engine::with_interrupt(limit, || {
                 let vm = CodemodeVm::new(
                     &code,
@@ -210,15 +249,44 @@ impl BlockingVm {
             })
         })
         .await??;
-        Ok(Self(Some(owner)))
+        Ok(Self {
+            owner: Some(owner),
+            cpu_workers,
+            queued_replies: Vec::new(),
+        })
     }
 
     pub(crate) fn replace_permit(&mut self, permit: Reservation) {
-        self.0.as_mut().expect("VM is not in a blocking job").permit = permit;
+        self.owner
+            .as_mut()
+            .expect("VM is not in a blocking job")
+            .permit = permit;
+    }
+
+    /// Queues a completed async tool reply so the next [`Self::step_slice`] delivers
+    /// all ready replies and advances bytecode in a single `spawn_blocking` hop.
+    pub(crate) fn queue_reply(
+        &mut self,
+        id: u32,
+        value: Result<ReplyValue, String>,
+        settled_at_ms: Option<i64>,
+    ) {
+        self.queued_replies.push(QueuedReply {
+            id,
+            value,
+            settled_at_ms,
+        });
     }
 
     pub(crate) async fn step_slice(&mut self, limit: ExecutionLimit) -> Result<VmStep, Outcome> {
-        self.job(limit, |vm| Ok(vm.step_slice())).await
+        let pending_replies = std::mem::take(&mut self.queued_replies);
+        self.job(limit, move |vm| {
+            for reply in pending_replies {
+                vm.deliver_reply(reply.id, reply.value, reply.settled_at_ms)?;
+            }
+            Ok(vm.step_slice())
+        })
+        .await
     }
 
     pub(crate) async fn deliver_reply(
@@ -237,14 +305,33 @@ impl BlockingVm {
         limit: ExecutionLimit,
         action: impl FnOnce(&mut CodemodeVm) -> Result<R, Outcome> + Send + 'static,
     ) -> Result<R, Outcome> {
-        let mut owner = self.0.take().expect("VM is not in a blocking job");
+        let cpu_permit = acquire_cpu_permit(&self.cpu_workers, &limit).await?;
+        let mut owner = self.owner.take().expect("VM is not in a blocking job");
         let (owner, result) = run_blocking_job(limit, move |limit| {
+            let _cpu_permit = cpu_permit;
             let result = djs_engine::with_interrupt(limit, || action(&mut owner.vm));
             (owner, result)
         })
         .await?;
-        self.0 = Some(owner);
+        self.owner = Some(owner);
         result
+    }
+}
+
+async fn acquire_cpu_permit(
+    cpu_workers: &Arc<Workers>,
+    limit: &ExecutionLimit,
+) -> Result<Reservation, Outcome> {
+    if let Some(stopped) = limit.stop_outcome() {
+        return Err(stopped);
+    }
+    if let Some(permit) = cpu_workers.try_reserve() {
+        return Ok(permit);
+    }
+    tokio::select! {
+        biased;
+        stopped = limit.wait_for_stop() => Err(stopped),
+        permit = cpu_workers.reserve() => Ok(permit),
     }
 }
 

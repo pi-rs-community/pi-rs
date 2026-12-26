@@ -1,6 +1,10 @@
+use std::sync::OnceLock;
+
 use pi_core::{ToolExecutionMode, ToolReplay, ToolSpec};
 use pi_plugin::{ToolDiscovery, ToolInfo, ToolNamespace};
-use pi_plugin_tool_search::{Bm25Ranker, ToolSearchDocument, create_tool_search_document};
+use pi_plugin_tool_search::{
+    Bm25Corpus, Bm25Ranker, ToolSearchDocument, create_tool_search_document,
+};
 use serde_json::{Value, json};
 
 use crate::declarations::{identifier, sample};
@@ -9,6 +13,7 @@ use crate::replay::{FrozenNamespaceSnapshot, FrozenToolSnapshot};
 pub(crate) struct Catalog {
     tools: Vec<ToolInfo>,
     documents: Vec<ToolSearchDocument>,
+    all_corpus: OnceLock<Bm25Corpus>,
     pub declarations: String,
 }
 
@@ -30,6 +35,7 @@ impl Catalog {
                     create_tool_search_document(&tool.spec, tool.discovery.namespace.as_ref())
                 })
                 .collect(),
+            all_corpus: OnceLock::new(),
             declarations: serde_json::to_string(&entries).map_err(|e| e.to_string())?,
         })
     }
@@ -206,21 +212,26 @@ impl Catalog {
                     ),
                 }
                 .filter(|name| !name.is_empty());
-                let documents = self
-                    .documents
-                    .iter()
-                    .zip(&self.tools)
-                    .filter(|(_, tool)| {
-                        namespace.is_none_or(|name| {
+                let found = if let Some(ns_filter) = namespace {
+                    let documents = self
+                        .documents
+                        .iter()
+                        .zip(&self.tools)
+                        .filter(|(_, tool)| {
                             tool.discovery
                                 .namespace
                                 .as_ref()
-                                .is_some_and(|ns| namespace_matches(ns, name))
+                                .is_some_and(|ns| namespace_matches(ns, ns_filter))
                         })
-                    })
-                    .map(|(document, _)| document.clone())
-                    .collect::<Vec<_>>();
-                let found = Bm25Ranker::default().rank(name, &documents, limit);
+                        .map(|(document, _)| document.clone())
+                        .collect::<Vec<_>>();
+                    Bm25Ranker::default().rank(name, &documents, limit)
+                } else {
+                    let corpus = self
+                        .all_corpus
+                        .get_or_init(|| Bm25Corpus::from_documents(&self.documents));
+                    Bm25Ranker::default().rank_corpus(name, corpus, limit)
+                };
                 Some(Value::Array(found.iter().filter_map(|found| {
                     self.tools.iter().find(|tool| tool.spec.name == found.name)
                 }).map(|tool| json!({"name": identifier(&tool.spec.name), "description": sample(&tool.spec)})).collect()))

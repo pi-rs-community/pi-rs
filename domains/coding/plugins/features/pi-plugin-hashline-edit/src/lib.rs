@@ -119,27 +119,32 @@ impl Tool for HashlineEditTool {
         let path = resolve_to_cwd(&cwd, requested)?;
         let requested_owned = requested.to_owned();
         let signal = context.signal().clone();
-        let context_diff = tokio::task::spawn_blocking(move || {
+        let queue_path = path.clone();
+        let context_diff = pi_tool_support::with_file_mutation_queue(queue_path, async move {
             signal.check().map_err(|_| ToolError::Aborted)?;
-            let metadata =
-                std::fs::symlink_metadata(&path).map_err(|e| execution(e.to_string()))?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(execution("target must be a regular non-symlink file"));
-            }
-            if metadata.len() > MAX_WRITE_BYTES as u64 {
-                return Err(execution("file is too large"));
-            }
-            let original = std::fs::read(&path).map_err(|e| execution(e.to_string()))?;
-            let prepared = prepare_hashline_edits(&original, edits, || {
-                signal.check().map_err(|_| ToolError::Aborted)
-            })?;
-            signal.check().map_err(|_| ToolError::Aborted)?;
-            snapshot_and_atomic_replace(&path, &original, &prepared.output_bytes)
-                .map_err(|e| execution(e.to_string()))?;
-            Ok::<_, ToolError>(prepared.context_diff)
+            tokio::task::spawn_blocking(move || {
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                let metadata =
+                    std::fs::symlink_metadata(&path).map_err(|e| execution(e.to_string()))?;
+                if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    return Err(execution("target must be a regular non-symlink file"));
+                }
+                if metadata.len() > MAX_WRITE_BYTES as u64 {
+                    return Err(execution("file is too large"));
+                }
+                let original = std::fs::read(&path).map_err(|e| execution(e.to_string()))?;
+                let prepared = prepare_hashline_edits(&original, edits, || {
+                    signal.check().map_err(|_| ToolError::Aborted)
+                })?;
+                signal.check().map_err(|_| ToolError::Aborted)?;
+                snapshot_and_atomic_replace(&path, &original, &prepared.output_bytes)
+                    .map_err(|e| execution(e.to_string()))?;
+                Ok::<_, ToolError>(prepared.context_diff)
+            })
+            .await
+            .map_err(|e| execution(e.to_string()))?
         })
-        .await
-        .map_err(|e| execution(e.to_string()))??;
+        .await?;
         let mut result = ToolResult::text(format!(
             "Successfully applied hashline edits to {requested_owned}."
         ));
@@ -516,5 +521,58 @@ mod tests {
         .expect("complete args")
         .expect_err("stale anchor should fail preflight");
         assert!(stale.contains("hash mismatch at line 2"), "{stale}");
+    }
+
+    #[tokio::test]
+    async fn hashline_edit_waits_behind_file_mutation_queue_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serialized.txt");
+        std::fs::write(&path, "stale\ntwo\n").unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let holder_path = path.clone();
+        let write_path = path.clone();
+        let holder = tokio::spawn(pi_tool_support::with_file_mutation_queue(
+            holder_path,
+            async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                std::fs::write(&write_path, "fresh\ntwo\n").unwrap();
+                Ok(())
+            },
+        ));
+        entered_rx.await.unwrap();
+
+        let fresh_anchor = hashline_tag(0, "fresh", false);
+        let root = dir.path().to_path_buf();
+        let edit_task = tokio::spawn(async move {
+            let (_abort, signal) = AbortHandle::new();
+            let (updates, _) = ToolUpdateSink::channel();
+            HashlineEditTool
+                .execute(
+                    pi_tool_support::standalone_tool_context(&root, signal),
+                    ToolCallId::new("queued-hashline"),
+                    raw_json(json!({
+                        "path": "serialized.txt",
+                        "edits": [{ "op": "replace", "pos": fresh_anchor, "lines": "FRESH" }]
+                    })),
+                    updates,
+                )
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !edit_task.is_finished(),
+            "HashlineEditTool must wait in with_file_mutation_queue behind active file mutation"
+        );
+        let _ = release_tx.send(());
+        holder.await.unwrap().unwrap();
+        edit_task
+            .await
+            .unwrap()
+            .expect("HashlineEditTool must observe file state written by preceding queue holder");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "FRESH\ntwo\n");
     }
 }
