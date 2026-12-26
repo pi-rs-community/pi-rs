@@ -473,6 +473,7 @@ mod tests {
             raw_stop_reason: None,
             end_turn: None,
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             timestamp_ms,
         }

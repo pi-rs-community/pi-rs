@@ -201,6 +201,7 @@ mod tests {
     fn totals_include_tool_results_compactions_and_branch_summaries() {
         let assistant = message_entry(Message::assistant(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new("answer"))],
             api: "test".to_string(),
@@ -262,6 +263,7 @@ mod tests {
     fn document_totals_add_only_explicit_usage_adjustments() {
         let assistant = message_entry(Message::assistant(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new("answer"))],
             api: "test".to_string(),

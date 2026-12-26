@@ -327,14 +327,11 @@ impl LoginDialogState {
                         }
                         self.step = LoginStep::Waiting("Authenticating…".to_string());
                     }
-                    (KeyCode::Backspace, _) => {
-                        value.pop();
-                    }
-                    (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
-                        value.clear();
-                    }
+                    _ if crate::tui::components::apply_single_line_delete_key(value, key) => {}
                     (KeyCode::Char(c), m)
-                        if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+                        if !m.intersects(
+                            KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                        ) =>
                     {
                         value.push(c);
                     }
@@ -668,5 +665,39 @@ mod tests {
             }
             _ => panic!("expected AuthUrl event"),
         }
+    }
+
+    #[test]
+    fn login_input_supports_option_and_command_backspace() {
+        let mut dialog = LoginDialogState::with_browser(
+            "anthropic".to_string(),
+            None,
+            Arc::new(TestBrowser::default()),
+        );
+        let mut clip = TestClipboard::default();
+        let (tx, mut rx) = oneshot::channel();
+        dialog.apply_event(LoginUiEvent::Input {
+            message: "API key".into(),
+            placeholder: None,
+            secret: false,
+            reply: tx,
+        });
+        dialog.paste("first second third");
+        dialog.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT), &mut clip);
+        dialog.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::SUPER), &mut clip);
+        dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut clip);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), "first second ");
+
+        let (tx, mut rx) = oneshot::channel();
+        dialog.apply_event(LoginUiEvent::Input {
+            message: "API key".into(),
+            placeholder: None,
+            secret: false,
+            reply: tx,
+        });
+        dialog.paste("clear me all");
+        dialog.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER), &mut clip);
+        dialog.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut clip);
+        assert_eq!(rx.try_recv().unwrap().unwrap(), "");
     }
 }

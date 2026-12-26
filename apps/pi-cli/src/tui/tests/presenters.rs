@@ -4101,6 +4101,7 @@ fn replay_projects_durable_runs_tool_starts_text_phase_and_forwards_agent_settle
     let user_msg = Message::User(Arc::new(UserMessage::text("inspect", 1_000)));
     let asst_tool_msg = Message::Assistant(Arc::new(AssistantMessage {
         duration_ms: Some(1_000),
+        ttft_ms: None,
         thinking_level: None,
         provider_thinking_level: None,
         content: vec![
@@ -4146,6 +4147,7 @@ fn replay_projects_durable_runs_tool_starts_text_phase_and_forwards_agent_settle
     }));
     let asst_final_msg = Message::Assistant(Arc::new(AssistantMessage {
         duration_ms: Some(1_500),
+        ttft_ms: None,
         thinking_level: None,
         provider_thinking_level: None,
         content: vec![ContentBlock::Text(TextContent {

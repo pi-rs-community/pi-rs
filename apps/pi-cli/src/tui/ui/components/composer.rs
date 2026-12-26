@@ -366,16 +366,39 @@ impl ComposerInput {
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
         self.armed_paste = None;
-        let modified = match (key.code, key.modifiers) {
-            (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.editor.delete_line_by_head(),
-            (KeyCode::Char('-' | '_'), KeyModifiers::CONTROL) => self.editor.undo(),
-            (KeyCode::Char('\x08' | '\x7f'), _) => self.editor.delete_char(),
-            (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT)
-                if c.is_control() && c != '\n' && c != '\t' =>
-            {
-                false
+        let modified = if let Some(kind) = classify_backward_delete_key(key) {
+            match kind {
+                BackwardDeleteKind::Char => self.editor.delete_char(),
+                BackwardDeleteKind::Word => self.editor.delete_word(),
+                BackwardDeleteKind::LineHead => self.editor.delete_line_by_head(),
             }
-            _ => self.editor.input(textarea_input(key)),
+        } else {
+            match (key.code, key.modifiers) {
+                (KeyCode::Delete, m)
+                    if m.contains(KeyModifiers::SUPER)
+                        && !m.contains(KeyModifiers::CONTROL)
+                        && !m.contains(KeyModifiers::ALT) =>
+                {
+                    self.editor.delete_line_by_end()
+                }
+                (KeyCode::Delete, m)
+                    if m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::SUPER) =>
+                {
+                    self.editor.delete_next_word()
+                }
+                (KeyCode::Char('-' | '_'), KeyModifiers::CONTROL) => self.editor.undo(),
+                (KeyCode::Backspace | KeyCode::Delete | KeyCode::Char(_), m)
+                    if m.contains(KeyModifiers::SUPER) =>
+                {
+                    false
+                }
+                (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                    if c.is_control() && c != '\n' && c != '\t' =>
+                {
+                    false
+                }
+                _ => self.editor.input(textarea_input(key)),
+            }
         };
         if modified {
             self.mark_dirty();
@@ -419,6 +442,96 @@ impl ComposerInput {
         );
         Some(ratatui::layout::Position::new(x, y))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackwardDeleteKind {
+    Char,
+    Word,
+    LineHead,
+}
+
+fn classify_backward_delete_key(key: KeyEvent) -> Option<BackwardDeleteKind> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let super_key = key.modifiers.contains(KeyModifiers::SUPER);
+    match key.code {
+        KeyCode::Backspace | KeyCode::Char('\x08' | '\x7f') => {
+            if super_key && !ctrl && !alt {
+                Some(BackwardDeleteKind::LineHead)
+            } else if (alt || ctrl) && !super_key {
+                Some(BackwardDeleteKind::Word)
+            } else if !super_key {
+                Some(BackwardDeleteKind::Char)
+            } else {
+                None
+            }
+        }
+        // Legacy terminals encode Option+Backspace (ESC + BS / 0x1b 0x08) as Ctrl+Alt+H.
+        KeyCode::Char('h' | 'H') if ctrl && alt && !super_key => Some(BackwardDeleteKind::Word),
+        KeyCode::Char('w' | 'W') if ctrl && !alt && !super_key => Some(BackwardDeleteKind::Word),
+        KeyCode::Char('u' | 'U') if ctrl && !alt && !super_key => {
+            Some(BackwardDeleteKind::LineHead)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordCharKind {
+    Space,
+    Punct,
+    Other,
+}
+
+impl WordCharKind {
+    fn of(ch: char) -> Self {
+        if ch.is_whitespace() {
+            Self::Space
+        } else if ch == '_' {
+            Self::Other
+        } else if ch.is_ascii_punctuation() {
+            Self::Punct
+        } else {
+            Self::Other
+        }
+    }
+}
+
+fn delete_word_backward(buf: &mut String) {
+    let mut rev = buf.char_indices().rev();
+    let Some((last_idx, last_ch)) = rev.next() else {
+        return;
+    };
+    let mut cur = WordCharKind::of(last_ch);
+    let mut cut_at = last_idx;
+    for (idx, ch) in rev {
+        let next = WordCharKind::of(ch);
+        if cur != WordCharKind::Space && next != cur {
+            buf.truncate(cut_at);
+            return;
+        }
+        cur = next;
+        cut_at = idx;
+    }
+    buf.clear();
+}
+
+/// Applies standard backward-deletion shortcuts (`Backspace`, `Option/Alt/Ctrl+Backspace`,
+/// `Cmd+Backspace`, `Ctrl+W`, `Ctrl+U`, and legacy `ESC+BS`) to a single-line `String` buffer
+/// whose cursor is always at the end. Returns `true` when `key` was consumed as a delete action.
+pub(crate) fn apply_single_line_delete_key(buf: &mut String, key: KeyEvent) -> bool {
+    let Some(kind) = classify_backward_delete_key(key) else {
+        return false;
+    };
+    match kind {
+        BackwardDeleteKind::Char => {
+            buf.pop();
+        }
+        BackwardDeleteKind::Word => delete_word_backward(buf),
+        BackwardDeleteKind::LineHead => buf.clear(),
+    }
+    true
 }
 
 fn textarea_input(event: KeyEvent) -> TextAreaInput {

@@ -272,6 +272,7 @@ where
                 }
                 transformed.push(Message::assistant(AssistantMessage {
                     duration_ms: assistant.duration_ms,
+                    ttft_ms: assistant.ttft_ms,
                     thinking_level: assistant.thinking_level,
                     provider_thinking_level: assistant.provider_thinking_level.clone(),
                     content,
@@ -412,6 +413,7 @@ mod tests {
     ) -> AssistantMessage {
         AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             provider_thinking_level: None,
             content: Vec::new(),

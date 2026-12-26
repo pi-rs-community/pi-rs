@@ -2438,6 +2438,7 @@ mod tests {
         let mut assistant_state = SessionState::new();
         let assistant = Message::assistant(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: Vec::new(),
             api: "test".to_string(),

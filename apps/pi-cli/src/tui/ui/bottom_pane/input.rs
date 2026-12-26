@@ -220,16 +220,13 @@ pub(in crate::tui) async fn handle_bottom_pane_view_key(
                     Err(error) => app.status = format!("Rename failed: {error}"),
                 }
             }
-            (KeyCode::Backspace, _) => {
-                draft.pop();
-                app.modal.selector_mut().resume_renaming = Some((path, draft));
-            }
-            (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
-                draft.clear();
+            _ if crate::tui::components::apply_single_line_delete_key(&mut draft, key) => {
                 app.modal.selector_mut().resume_renaming = Some((path, draft));
             }
             (KeyCode::Char(c), m)
-                if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+                if !m.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
             {
                 draft.push(c);
                 app.modal.selector_mut().resume_renaming = Some((path, draft));
@@ -261,16 +258,13 @@ pub(in crate::tui) async fn handle_bottom_pane_view_key(
                     Err(error) => app.status = format!("Label update failed: {error}"),
                 }
             }
-            (KeyCode::Backspace, _) => {
-                draft.pop();
-                app.modal.selector_mut().tree_editing_label = Some((entry_id, draft));
-            }
-            (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
-                draft.clear();
+            _ if crate::tui::components::apply_single_line_delete_key(&mut draft, key) => {
                 app.modal.selector_mut().tree_editing_label = Some((entry_id, draft));
             }
             (KeyCode::Char(c), m)
-                if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+                if !m.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
             {
                 draft.push(c);
                 app.modal.selector_mut().tree_editing_label = Some((entry_id, draft));
@@ -650,16 +644,12 @@ pub(in crate::tui) async fn handle_bottom_pane_view_key(
                 preview_selected_theme(app);
             }
         }
-        (KeyCode::Backspace, _) if supports_search(view) => {
-            app.modal.selector_mut().query.pop();
-            let count = view.item_count(app);
-            app.modal.selection_mut().reconcile_len(count);
-            if view == BottomPaneView::Theme {
-                preview_selected_theme(app);
-            }
-        }
-        (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) && supports_search(view) => {
-            app.modal.selector_mut().query.clear();
+        _ if supports_search(view)
+            && crate::tui::components::apply_single_line_delete_key(
+                &mut app.modal.selector_mut().query,
+                key,
+            ) =>
+        {
             let count = view.item_count(app);
             app.modal.selection_mut().reconcile_len(count);
             if view == BottomPaneView::Theme {
@@ -774,8 +764,9 @@ pub(in crate::tui) async fn handle_bottom_pane_view_key(
         }
         (KeyCode::Char(c), m)
             if supports_search(view)
-                && !m.contains(KeyModifiers::CONTROL)
-                && !m.contains(KeyModifiers::ALT) =>
+                && !m.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
         {
             app.modal.selector_mut().query.push(c);
             let count = view.item_count(app);

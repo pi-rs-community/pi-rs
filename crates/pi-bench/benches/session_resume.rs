@@ -105,6 +105,7 @@ impl SessionFixture {
             ))));
             entries.push(session_entry(Message::assistant(AssistantMessage {
                 duration_ms: None,
+                ttft_ms: None,
                 thinking_level: None,
                 provider_thinking_level: None,
                 content: vec![ContentBlock::tool_call(ToolCall {
@@ -198,6 +199,7 @@ impl SessionFixture {
                 ))),
                 session_entry(Message::assistant(AssistantMessage {
                     duration_ms: None,
+                    ttft_ms: None,
                     thinking_level: None,
                     provider_thinking_level: None,
                     content: vec![ContentBlock::tool_call(ToolCall {

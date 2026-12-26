@@ -700,6 +700,7 @@ mod tests {
     fn assistant(content: Vec<ContentBlock>, stop_reason: StopReason) -> AssistantMessage {
         AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content,
             api: "test".to_string(),

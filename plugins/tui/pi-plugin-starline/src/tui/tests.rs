@@ -389,6 +389,7 @@ fn plugin_hooks_track_tps_usage_and_populate_popover_and_editor_hint() {
     runtime.on_agent_start(1_000);
     let msg = Message::Assistant(Arc::new(AssistantMessage {
         duration_ms: Some(2_000),
+        ttft_ms: None,
         thinking_level: None,
         provider_thinking_level: None,
         content: Vec::new(),

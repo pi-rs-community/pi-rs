@@ -759,6 +759,7 @@ impl AttachApp {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
 
         if key.code == KeyCode::Esc && self.screen_selection.take().is_some() {
             return None;
@@ -838,14 +839,6 @@ impl AttachApp {
                                 }
                                 return None;
                             }
-                            KeyCode::Char('u') if ctrl => {
-                                draft.clear();
-                                return None;
-                            }
-                            KeyCode::Backspace => {
-                                draft.pop();
-                                return None;
-                            }
                             KeyCode::Enter => {
                                 let trimmed = draft.trim().to_owned();
                                 if trimmed.is_empty() {
@@ -857,7 +850,10 @@ impl AttachApp {
                                     instruction: trimmed,
                                 });
                             }
-                            KeyCode::Char(ch) if !ctrl && !alt => {
+                            _ if crate::tui::apply_single_line_delete_key(draft, key) => {
+                                return None;
+                            }
+                            KeyCode::Char(ch) if !ctrl && !alt && !super_key => {
                                 draft.push(ch);
                                 return None;
                             }
@@ -2289,6 +2285,7 @@ mod tests {
     fn sample_assistant_with_bash() -> Message {
         Message::assistant(AssistantMessage {
             duration_ms: Some(120),
+            ttft_ms: None,
             thinking_level: None,
             provider_thinking_level: None,
             content: vec![
@@ -3065,6 +3062,7 @@ mod tests {
 
         let assistant = Message::assistant(AssistantMessage {
             duration_ms: Some(42),
+            ttft_ms: None,
             thinking_level: None,
             provider_thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new(
@@ -3135,5 +3133,54 @@ mod tests {
             clipboard.copied.last().map(String::as_str),
             Some("Output contains UNIQUE_COPY_TARGET for clipboard check.")
         );
+    }
+
+    #[test]
+    fn attach_revise_and_composer_support_option_and_command_backspace() {
+        let snapshot = DaemonSessionSnapshot {
+            session_id: "sess-del".to_owned(),
+            thread: ThreadKey::new("feishu", "oc_del"),
+            workspace: Some("alpha".to_owned()),
+            cwd: PathBuf::from("/tmp/wt/alpha/111"),
+            worktree_path: Some(PathBuf::from("/tmp/wt/alpha/111")),
+            branch: Some("pi/111".to_owned()),
+            session_jsonl_path: PathBuf::from("/tmp/sess-del.jsonl"),
+            is_running: true,
+            in_memory: true,
+            messages: Vec::new(),
+            pending_approvals: vec![sample_pending_approval("sess-del", "appr-1")],
+        };
+        let mut app = AttachApp::from_snapshot(snapshot);
+
+        // Revise input: Option+Backspace deletes word, Super+Char ignored, Cmd+Backspace clears.
+        assert_eq!(app.handle_key(key(KeyCode::Char('r'))), None);
+        for ch in "one two three".chars() {
+            assert_eq!(app.handle_key(key(KeyCode::Char(ch))), None);
+        }
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)),
+            None
+        );
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::SUPER)),
+            None
+        );
+        assert_eq!(
+            app.handle_key(key(KeyCode::Enter)),
+            Some(AttachCommand::Revise {
+                approval_id: "appr-1".to_owned(),
+                instruction: "one two".to_owned(),
+            })
+        );
+
+        assert_eq!(app.handle_key(key(KeyCode::Char('r'))), None);
+        for ch in "clear all".chars() {
+            assert_eq!(app.handle_key(key(KeyCode::Char(ch))), None);
+        }
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)),
+            None
+        );
+        assert_eq!(app.handle_key(key(KeyCode::Enter)), None);
     }
 }

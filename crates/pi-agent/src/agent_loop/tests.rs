@@ -32,13 +32,91 @@ fn assistant_metadata_times_current_responses_but_keeps_forwarded_and_explicit_d
     };
     let mut message = text_response("fixture");
     message.timestamp_ms = 100;
-    let timed = stamp.finish(message.clone());
+    let timed = stamp.finish_with_ttft(message.clone(), Some(12));
     assert!(timed.duration_ms.is_some_and(|duration| duration >= 25));
+    assert_eq!(timed.ttft_ms, Some(12));
     assert_eq!(timed.thinking_level, Some(ThinkingLevel::High));
     message.timestamp_ms = 99;
-    assert_eq!(stamp.finish(message.clone()).duration_ms, None);
+    let forwarded = stamp.finish_with_ttft(message.clone(), Some(12));
+    assert_eq!(forwarded.duration_ms, None);
+    assert_eq!(forwarded.ttft_ms, None);
+    message.timestamp_ms = 100;
     message.duration_ms = Some(17);
-    assert_eq!(stamp.finish(message).duration_ms, Some(17));
+    message.ttft_ms = Some(9);
+    let explicit = stamp.finish_with_ttft(message, Some(12));
+    assert_eq!(explicit.duration_ms, Some(17));
+    assert_eq!(explicit.ttft_ms, Some(9));
+}
+
+#[tokio::test]
+async fn response_stream_ttft_ignores_start_and_metadata_until_first_content_event() {
+    let request_started = std::time::Instant::now();
+    let events = vec![
+        (
+            0_u64,
+            pi_core::StreamEvent::start(pi_core::ResponseMetadata::new(
+                ProviderId::new("openai"),
+                ModelId::new("gpt-5"),
+                "openai-responses",
+                1,
+            )),
+        ),
+        (
+            0,
+            pi_core::StreamEvent::metadata(pi_core::ResponseMetadataPatch {
+                response_id: Some("resp_1".to_string()),
+                ..Default::default()
+            }),
+        ),
+        (30, pi_core::StreamEvent::TextStart { content_index: 0 }),
+        (
+            0,
+            pi_core::StreamEvent::TextDelta {
+                content_index: 0,
+                delta: "hi".to_string(),
+            },
+        ),
+        (
+            0,
+            pi_core::StreamEvent::TextEnd {
+                content_index: 0,
+                text_signature: None,
+            },
+        ),
+        (
+            0,
+            pi_core::StreamEvent::done(StopReason::Stop, Usage::default()),
+        ),
+    ];
+    let stream: pi_plugin::ProviderStream = Box::pin(futures::stream::unfold(
+        events.into_iter(),
+        |mut iter| async move {
+            let (delay_ms, ev) = iter.next()?;
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            Some((Ok(ev), iter))
+        },
+    ));
+
+    let mut response = response_stream::ResponseStream::new(stream, None, request_started);
+    while let Some(step) = response.next().await {
+        assert!(step.is_ok());
+    }
+    assert!(
+        response
+            .time_to_first_chunk_ms
+            .is_some_and(|chunk_ms| chunk_ms < 25),
+        "first chunk should fire on Start: {:?}",
+        response.time_to_first_chunk_ms
+    );
+    assert!(
+        response
+            .time_to_first_token_ms
+            .is_some_and(|ttft_ms| ttft_ms >= 25),
+        "ttft_ms must wait for first content event, got {:?}",
+        response.time_to_first_token_ms
+    );
 }
 
 mod default_stream_function_compatibility {

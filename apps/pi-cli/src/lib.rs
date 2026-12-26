@@ -91,6 +91,16 @@ async fn run_with_exit_code(
     if let Some(CliCommand::Daemon { command }) = &cli.command {
         return commands::daemon::run_daemon(&cli, command).await;
     }
+    #[cfg(not(feature = "daemon"))]
+    if let Some(subcommand) = match &cli.command {
+        Some(CliCommand::Daemon { .. }) => Some("daemon"),
+        Some(CliCommand::Approve { .. }) => Some("approve"),
+        Some(CliCommand::Reject { .. }) => Some("reject"),
+        Some(CliCommand::Attach { .. }) => Some("attach"),
+        _ => None,
+    } {
+        return Err(daemon_feature_disabled_error(subcommand));
+    }
     if let Some(CliCommand::Memory { command }) = &cli.command {
         return commands::memory::run_memory(&cli, command).await;
     }
@@ -559,6 +569,15 @@ fn format_non_tui_plugin_diagnostics(
         .collect()
 }
 
+#[cfg(not(feature = "daemon"))]
+fn daemon_feature_disabled_error(subcommand: &str) -> String {
+    format!(
+        "the `{subcommand}` subcommand is not enabled in this build (compiled without Cargo feature `daemon`). \
+         Rebuild `pi` with `cargo build --release -p pi-cli --features daemon` (or point `PI_RS_NATIVE_BIN` to a daemon-enabled `pi` binary). \
+         To send `{subcommand}` as a literal prompt instead, separate it with `--` (e.g. `pi -- {subcommand} ...`)."
+    )
+}
+
 #[cfg(test)]
 mod diagnostic_tests {
     use super::format_non_tui_plugin_diagnostics;
@@ -593,6 +612,69 @@ mod diagnostic_tests {
                 "[Extension issues] Failed to load extension \"/tmp/ext.ts\": Cannot find module 'x'",
                 "[Native plugin issues] failed to initialize (/tmp/plugin.dylib)",
             ]
+        );
+    }
+
+    #[cfg(not(feature = "daemon"))]
+    #[tokio::test]
+    async fn daemon_subcommands_fail_fast_without_creating_sessions_when_feature_disabled() {
+        let agent_dir = tempfile::tempdir().expect("temp agent dir");
+        let agent_dir_str = agent_dir.path().to_string_lossy().into_owned();
+
+        for (subcommand, args) in [
+            (
+                "daemon",
+                vec![
+                    "--agent-dir",
+                    agent_dir_str.as_str(),
+                    "--no-extensions",
+                    "daemon",
+                    "status",
+                    "--json",
+                ],
+            ),
+            (
+                "approve",
+                vec!["--agent-dir", agent_dir_str.as_str(), "approve", "appr-1"],
+            ),
+            (
+                "reject",
+                vec![
+                    "--agent-dir",
+                    agent_dir_str.as_str(),
+                    "reject",
+                    "appr-1",
+                    "--reason",
+                    "nope",
+                ],
+            ),
+            (
+                "attach",
+                vec![
+                    "--agent-dir",
+                    agent_dir_str.as_str(),
+                    "attach",
+                    "latest",
+                    "--takeover",
+                ],
+            ),
+        ] {
+            let cli = crate::cli::Cli::try_parse_pi_from(
+                args.into_iter().map(String::from).collect(),
+            )
+            .expect("parse reserved daemon subcommand");
+            let err = crate::run_with_exit_code(cli, None, std::collections::BTreeMap::new())
+                .await
+                .expect_err("must fail fast when daemon feature is disabled");
+            assert!(
+                err.contains(subcommand) && err.contains("--features daemon"),
+                "unexpected error for `{subcommand}`: {err}"
+            );
+        }
+
+        assert!(
+            !agent_dir.path().join("sessions").exists(),
+            "disabled daemon subcommands must never create session files"
         );
     }
 }

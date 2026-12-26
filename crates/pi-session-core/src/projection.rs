@@ -1058,6 +1058,7 @@ mod tests {
     fn assistant(text: &str, stop_reason: StopReason) -> AgentMessage {
         agent_message(Message::assistant(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new(text))],
             provider_thinking_level: None,
@@ -1080,6 +1081,7 @@ mod tests {
     fn assistant_tool_call(id: &str, name: &str) -> AgentMessage {
         agent_message(Message::assistant(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::tool_call(ToolCall::new(
                 id,

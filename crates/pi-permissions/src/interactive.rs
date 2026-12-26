@@ -844,6 +844,7 @@ mod tests {
             ToolCallEvent {
                 assistant_message: pi_core::AssistantMessage {
                     duration_ms: None,
+                    ttft_ms: None,
                     thinking_level: None,
                     provider_thinking_level: None,
                     content: Vec::new(),

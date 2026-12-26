@@ -296,6 +296,13 @@ pub(crate) enum CliCommand {
         #[command(subcommand)]
         command: DaemonCommand,
     },
+    #[cfg(not(feature = "daemon"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Daemon {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[allow(dead_code)]
+        arguments: Vec<String>,
+    },
     /// Inspect and maintain the unified read-only Wiki memory library and Dreaming runs (works with or without a running daemon).
     Memory {
         #[command(subcommand)]
@@ -313,6 +320,13 @@ pub(crate) enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    #[cfg(not(feature = "daemon"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Approve {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[allow(dead_code)]
+        arguments: Vec<String>,
+    },
     /// Reject a deferred unattended daemon tool call and resume its sleeping session.
     #[cfg(feature = "daemon")]
     Reject {
@@ -328,6 +342,13 @@ pub(crate) enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    #[cfg(not(feature = "daemon"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Reject {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[allow(dead_code)]
+        arguments: Vec<String>,
+    },
     /// Attach a lightweight console to a background daemon session or take over its worktree locally.
     #[cfg(feature = "daemon")]
     Attach {
@@ -337,6 +358,13 @@ pub(crate) enum CliCommand {
         /// Release the daemon session lease and resume the session locally in-process inside its worktree.
         #[arg(long)]
         takeover: bool,
+    },
+    #[cfg(not(feature = "daemon"))]
+    #[command(hide = true, disable_help_flag = true)]
+    Attach {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[allow(dead_code)]
+        arguments: Vec<String>,
     },
 }
 
@@ -1071,17 +1099,15 @@ pub(crate) fn split_extension_flags(
             return None;
         }
         // MCP, doctor, memory, and daemon control commands carry their own `--json` flag that
-        // belongs to the subcommand parser, not top-level prompt output mode.
-        #[cfg(feature = "daemon")]
-        let is_daemon_json_subcommand =
-            matches!(argument.as_str(), "daemon" | "approve" | "reject");
-        #[cfg(not(feature = "daemon"))]
-        let is_daemon_json_subcommand = false;
-        let json_bearing_subcommand = (matches!(argument.as_str(), "mcp" | "doctor" | "memory")
-            || is_daemon_json_subcommand)
-            && !arguments[..index]
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "-p" | "--print" | "--json"));
+        // belongs to the subcommand parser, not top-level prompt output mode. Reserve the daemon
+        // command names even in builds compiled without `--features daemon` so they fail fast
+        // instead of silently becoming a prompt.
+        let json_bearing_subcommand = matches!(
+            argument.as_str(),
+            "mcp" | "doctor" | "memory" | "daemon" | "approve" | "reject"
+        ) && !arguments[..index]
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "-p" | "--print" | "--json"));
         Some(json_bearing_subcommand || (!forces_prompt && schema.subcommands.contains(argument)))
     });
     if subcommand == Some(true) {
@@ -1962,5 +1988,67 @@ mod tests {
                 }
             })
         ));
+    }
+
+    #[cfg(not(feature = "daemon"))]
+    #[test]
+    fn daemon_subcommands_are_reserved_without_daemon_feature_instead_of_becoming_prompts() {
+        let parse = |args: &[&str]| {
+            let (kept, ext) = split_extension_flags(args.iter().map(|s| (*s).to_owned()).collect());
+            assert!(
+                ext.is_empty(),
+                "unexpected extension flags for {args:?}: {ext:?}"
+            );
+            Cli::try_parse_pi_from(kept).expect("parse reserved daemon subcommand")
+        };
+
+        for args in [
+            &["daemon", "status", "--json"][..],
+            &["--no-extensions", "daemon", "status", "--json"][..],
+            &[
+                "--agent-dir",
+                "/tmp/pi-agent",
+                "--no-extensions",
+                "daemon",
+                "status",
+                "--json",
+            ][..],
+            &["daemon", "--help"][..],
+        ] {
+            let cli = parse(args);
+            assert!(
+                matches!(cli.command, Some(CliCommand::Daemon { .. })),
+                "expected reserved Daemon subcommand for {args:?}, got {cli:?}"
+            );
+            assert!(cli.prompt.is_empty());
+        }
+
+        let approve = parse(&["approve", "appr-1", "--json"]);
+        assert!(matches!(approve.command, Some(CliCommand::Approve { .. })));
+        assert!(approve.prompt.is_empty());
+
+        let reject = parse(&["reject", "appr-1", "--reason", "nope", "--json"]);
+        assert!(matches!(reject.command, Some(CliCommand::Reject { .. })));
+        assert!(reject.prompt.is_empty());
+
+        let attach = parse(&["attach", "latest", "--takeover"]);
+        assert!(matches!(attach.command, Some(CliCommand::Attach { .. })));
+        assert!(attach.prompt.is_empty());
+
+        // Literal prompts remain reachable via `--` or quoted multi-word prompts.
+        let escaped = parse(&["--", "daemon", "status", "--json"]);
+        assert!(escaped.command.is_none());
+        assert_eq!(escaped.prompt, ["daemon", "status", "--json"]);
+
+        let quoted = parse(&["-p", "daemon status --json"]);
+        assert!(quoted.command.is_none());
+        assert_eq!(quoted.prompt, ["daemon status --json"]);
+
+        // Hidden stubs must not advertise daemon commands in coding-only `--help`.
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("\n  daemon"));
+        assert!(!help.contains("\n  approve"));
+        assert!(!help.contains("\n  reject"));
+        assert!(!help.contains("\n  attach"));
     }
 }

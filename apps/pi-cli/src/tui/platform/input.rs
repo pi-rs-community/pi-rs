@@ -601,6 +601,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn decodes_option_and_command_backspace_across_terminal_protocols() {
+        let mut decoder = InputDecoder::default();
+
+        // Kitty CSI u Option+Backspace and Command+Backspace
+        decoder.push(b"\x1b[127;3u");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::ALT
+            )))
+        );
+        decoder.push(b"\x1b[127;9u");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::SUPER
+            )))
+        );
+
+        // xterm modifyOtherKeys Option+Backspace and Command+Backspace
+        decoder.push(b"\x1b[27;3;127~");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::ALT
+            )))
+        );
+        decoder.push(b"\x1b[27;9;127~");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::SUPER
+            )))
+        );
+
+        // Legacy ESC+DEL and ESC+BS Option+Backspace
+        decoder.push(b"\x1b\x7f");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::ALT
+            )))
+        );
+        decoder.push(b"\x1b\x08");
+        assert_eq!(
+            decoder.packets.pop_front().unwrap().event,
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('h'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn try_next_drains_decoded_mouse_burst_without_blocking() {

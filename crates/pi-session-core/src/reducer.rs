@@ -1171,6 +1171,7 @@ mod tests {
     ) -> Message {
         Message::assistant(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content,
             api: "openai-responses".to_string(),

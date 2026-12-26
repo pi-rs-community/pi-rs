@@ -696,6 +696,7 @@ fn provider_error_message_is_rendered_in_the_transcript() {
     app.transcript.items.clear();
     let failure = pi_core::AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         provider_thinking_level: None,
         content: Vec::new(),
@@ -1059,6 +1060,7 @@ fn assistant_interleaved_thinking_and_stop_reasons_match_legacy_pi() {
 
     let aborted = pi_core::AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content: Vec::new(),
         api: "scripted".into(),
@@ -1709,6 +1711,7 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     previous
         .append_message(Message::assistant(pi_core::AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(pi_core::TextContent::new("ok"))],
             api: "scripted".into(),
@@ -1834,6 +1837,7 @@ fn latest_context_usage_matches_session_estimate_with_and_without_usage() {
         Message::user(pi_core::UserMessage::text("first prompt", 1)),
         Message::assistant(pi_core::AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(pi_core::TextContent::new("answer"))],
             api: "scripted".into(),

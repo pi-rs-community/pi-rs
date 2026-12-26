@@ -982,6 +982,7 @@ fn snapshot_and_message_added_roundtrip_messages_with_tool_calls_over_ndjson() {
 
     let assistant = Message::assistant(AssistantMessage {
         duration_ms: Some(42),
+        ttft_ms: None,
         thinking_level: None,
         provider_thinking_level: None,
         content: vec![
@@ -1850,6 +1851,7 @@ async fn recovered_assistant_error_and_abort_followed_by_clean_turn_complete_as_
     let make_assistant = |stop_reason: StopReason, error_message: Option<&str>, text: &str| {
         Box::new(Message::Assistant(Arc::new(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             provider_thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new(text))],

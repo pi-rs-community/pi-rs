@@ -49,6 +49,7 @@ pub(crate) use platform::terminal::{
 };
 #[cfg(feature = "daemon")]
 pub(crate) use ui::components::ComposerInput;
+pub(crate) use ui::components::apply_single_line_delete_key;
 #[cfg(feature = "daemon")]
 pub(crate) use ui::text_selection::{ScreenSelection, ScreenTextSurface};
 pub(crate) use ui::{presentation, settings_view, theme, tool_renderers};

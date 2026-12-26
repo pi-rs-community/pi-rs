@@ -158,6 +158,7 @@ impl AgentEventSink for ArgumentEvents {
 fn assistant() -> AssistantMessage {
     AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content: Vec::new(),
         api: "test".into(),

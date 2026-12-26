@@ -28,6 +28,7 @@ pub(super) struct ResponseStream {
     pub assembler: StreamAssembler,
     pub chunk_count: u64,
     pub time_to_first_chunk_ms: Option<u64>,
+    pub time_to_first_token_ms: Option<u64>,
 }
 
 impl ResponseStream {
@@ -45,6 +46,7 @@ impl ResponseStream {
             assembler: StreamAssembler::new(),
             chunk_count: 0,
             time_to_first_chunk_ms: None,
+            time_to_first_token_ms: None,
         }
     }
 
@@ -124,6 +126,23 @@ impl ResponseStream {
                     self.assembler
                         .push(StreamEvent::Metadata { patch })
                         .map_err(|error| StreamFailure::Error(error.to_string()))?;
+                }
+                if matches!(
+                    event,
+                    StreamEvent::TextStart { .. }
+                        | StreamEvent::TextDelta { .. }
+                        | StreamEvent::TextEnd { .. }
+                        | StreamEvent::ThinkingStart { .. }
+                        | StreamEvent::ThinkingDelta { .. }
+                        | StreamEvent::ThinkingEnd { .. }
+                        | StreamEvent::ToolCallStart { .. }
+                        | StreamEvent::ToolCallDelta { .. }
+                        | StreamEvent::ToolCallEnd { .. }
+                ) {
+                    self.time_to_first_token_ms.get_or_insert_with(|| {
+                        u64::try_from(self.request_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX)
+                    });
                 }
                 Ok(event)
             });

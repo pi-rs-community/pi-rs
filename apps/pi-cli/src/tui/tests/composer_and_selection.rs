@@ -1580,3 +1580,112 @@ fn composer_paste_collapse_folds_arms_repaste_expand_and_expands_on_submit() {
     assert_eq!(app.composer.input.text(), twelve_lines);
     assert!(app.composer.input.paste_expand_hint().is_none());
 }
+
+#[test]
+fn composer_macos_option_and_command_delete_shortcuts() {
+    // 1. Command+Backspace deletes to start of current line (clearing single-line text at end)
+    //    and integrates with undo.
+    let mut input = ComposerInput::from_text("hello world");
+    assert!(input.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)));
+    assert_eq!(input.text(), "");
+    assert!(input.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL)));
+    assert_eq!(input.text(), "hello world");
+
+    // 2. Mid-line Command+Backspace deletes only before cursor; Command+Delete deletes to line end.
+    let mut mid = ComposerInput::from_text("hello world");
+    for _ in 0..5 {
+        mid.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    }
+    assert!(mid.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)));
+    assert_eq!(mid.text(), "world");
+
+    let mut fwd = ComposerInput::from_text("hello world");
+    for _ in 0..6 {
+        fwd.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    }
+    assert!(fwd.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::SUPER)));
+    assert_eq!(fwd.text(), "hello");
+
+    // 3. Multiline Command+Backspace deletes current line to head first, then joins on repeat.
+    let mut multi = ComposerInput::from_text("first line\nsecond line");
+    assert!(multi.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)));
+    assert_eq!(multi.text(), "first line\n");
+    assert!(multi.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)));
+    assert_eq!(multi.text(), "first line");
+    assert!(multi.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)));
+    assert_eq!(multi.text(), "");
+    assert!(!multi.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)));
+
+    // 4. Option+Backspace, Ctrl+Backspace, and legacy ESC+BS (Ctrl+Alt+H) delete one word backward.
+    let mut words = ComposerInput::from_text("alpha beta gamma delta");
+    assert!(words.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)));
+    assert_eq!(words.text(), "alpha beta gamma ");
+    assert!(words.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL)));
+    assert_eq!(words.text(), "alpha beta ");
+    assert!(words.handle_key(KeyEvent::new(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL | KeyModifiers::ALT
+    )));
+    assert_eq!(words.text(), "alpha ");
+    assert!(words.handle_key(KeyEvent::new(KeyCode::Char('\x08'), KeyModifiers::ALT)));
+    assert_eq!(words.text(), "");
+
+    // 5. Unhandled Super+Char / Super+Alt+Backspace do not insert stray characters or delete chars.
+    let mut guarded = ComposerInput::from_text("keep");
+    assert!(!guarded.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SUPER)));
+    assert!(!guarded.handle_key(KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::SUPER | KeyModifiers::ALT
+    )));
+    assert_eq!(guarded.text(), "keep");
+}
+
+#[test]
+fn single_line_delete_shortcuts_cover_words_unicode_and_search() {
+    use super::super::components::apply_single_line_delete_key;
+
+    let mut s = String::from("你好 世界   ");
+    assert!(apply_single_line_delete_key(
+        &mut s,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)
+    ));
+    assert_eq!(s, "你好 ");
+    assert!(apply_single_line_delete_key(
+        &mut s,
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)
+    ));
+    assert_eq!(s, "");
+
+    let mut path = String::from("foo/bar.rs");
+    assert!(apply_single_line_delete_key(
+        &mut path,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT)
+    ));
+    assert_eq!(path, "foo/bar.");
+    assert!(apply_single_line_delete_key(
+        &mut path,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER)
+    ));
+    assert_eq!(path, "");
+
+    // Transcript search supports Option+Backspace (word) and Command+Backspace (clear)
+    // and ignores Super+Char.
+    let mut app = demo_app();
+    app.viewport.search.open();
+    app.viewport.search.query = "alpha beta gamma".to_string();
+    assert!(handle_search_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+        &mut app
+    ));
+    assert_eq!(app.viewport.search.query, "alpha beta ");
+    assert!(handle_search_key(
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::SUPER),
+        &mut app
+    ));
+    assert_eq!(app.viewport.search.query, "alpha beta ");
+    assert!(handle_search_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER),
+        &mut app
+    ));
+    assert_eq!(app.viewport.search.query, "");
+}

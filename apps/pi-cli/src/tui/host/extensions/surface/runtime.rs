@@ -322,8 +322,7 @@ impl MultiSelectState {
                 KeyCode::Tab | KeyCode::Down | KeyCode::Enter => {
                     self.focus = MultiSelectFocus::List;
                 }
-                KeyCode::Backspace => {
-                    self.query.pop();
+                _ if crate::tui::components::apply_single_line_delete_key(&mut self.query, *key) => {
                     self.clamp_cursor();
                 }
                 KeyCode::Char(character)

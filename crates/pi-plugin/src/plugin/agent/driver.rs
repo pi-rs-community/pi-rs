@@ -735,6 +735,7 @@ mod tests {
         .unwrap();
         let message = Arc::new(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: Vec::new(),
             api: "test".to_string(),

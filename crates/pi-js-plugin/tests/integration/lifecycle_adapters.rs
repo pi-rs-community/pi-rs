@@ -612,6 +612,7 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
 fn assistant(text: &str) -> AssistantMessage {
     AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content: vec![ContentBlock::Text(TextContent::new(text))],
         api: "test".to_string(),

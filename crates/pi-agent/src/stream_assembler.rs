@@ -481,6 +481,7 @@ impl StreamAssemblerState {
         });
         AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             provider_thinking_level: metadata.provider_thinking_level,
             content: vec![ContentBlock::Text(TextContent::new(""))],
@@ -624,6 +625,7 @@ impl StreamAssemblerState {
 
         Ok(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             provider_thinking_level: metadata.provider_thinking_level,
             content,

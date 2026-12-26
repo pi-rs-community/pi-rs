@@ -43,6 +43,7 @@ impl ProviderPlugin for ClassifyingProviderPlugin {
 fn failed_assistant(provider: &str, error: &str) -> AssistantMessage {
     AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         provider_thinking_level: None,
         content: Vec::new(),

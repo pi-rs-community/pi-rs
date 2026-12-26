@@ -127,6 +127,7 @@ async fn reopened_aborted_assistant_is_kept_in_history_and_omitted_from_next_pro
     .unwrap();
     let aborted = pi_core::AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content: vec![ContentBlock::Text(pi_core::TextContent::new(
             "partial interrupted draft",
@@ -328,6 +329,7 @@ mod safe_replay_recovery_tests {
     fn assistant_with_tool_calls(calls: Vec<ToolCall>) -> AssistantMessage {
         AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: calls.into_iter().map(ContentBlock::tool_call).collect(),
             api: "scripted".to_string(),
@@ -1242,6 +1244,7 @@ mod deferred_redemption_tests {
         .unwrap();
         let placeholder = AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             provider_thinking_level: None,
             content: Vec::new(),

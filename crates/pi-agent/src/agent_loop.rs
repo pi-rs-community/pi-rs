@@ -931,12 +931,24 @@ impl AssistantResponseStamp {
             thinking_level,
         }
     }
-    fn finish(&self, mut message: AssistantMessage) -> AssistantMessage {
+    fn finish(&self, message: AssistantMessage) -> AssistantMessage {
+        self.finish_with_ttft(message, None)
+    }
+    fn finish_with_ttft(
+        &self,
+        mut message: AssistantMessage,
+        ttft_ms: Option<u64>,
+    ) -> AssistantMessage {
         // Forwarded/cached responses and explicitly timed provider responses keep
         // their provenance. Pi only times a response that started in this request.
-        if message.duration_ms.is_none() && message.timestamp_ms >= self.started_at {
-            message.duration_ms =
-                Some((self.started.elapsed().as_secs_f64() * 1000.0).round() as u64);
+        if message.timestamp_ms >= self.started_at {
+            if message.duration_ms.is_none() {
+                message.duration_ms =
+                    Some((self.started.elapsed().as_secs_f64() * 1000.0).round() as u64);
+            }
+            if message.ttft_ms.is_none() {
+                message.ttft_ms = ttft_ms;
+            }
         }
         message.thinking_level = Some(self.thinking_level);
         message.normalize_text_phases();
@@ -1238,7 +1250,14 @@ async fn stream_assistant_response(
                     emit(&events, AgentEvent::MessageStart { message: Message::assistant(message.clone()) }, &signal).await?;
                 }
                 let message = message_as_assistant(
-                    emit_message_end(&events, &signal, Message::assistant(stamp.finish(message))).await?
+                    emit_message_end(
+                        &events,
+                        &signal,
+                        Message::assistant(
+                            stamp.finish_with_ttft(message, response.time_to_first_token_ms),
+                        ),
+                    )
+                    .await?,
                 )?;
                 if started {
                     replace_last_assistant(context, message.clone());
@@ -1307,9 +1326,16 @@ async fn stream_assistant_response(
                         }
                     }
                 };
-                let message =
-                    commit_failed_assistant(context, &events, &signal, message, started, &stamp)
-                        .await?;
+                let message = commit_failed_assistant(
+                    context,
+                    &events,
+                    &signal,
+                    message,
+                    started,
+                    &stamp,
+                    response.time_to_first_token_ms,
+                )
+                .await?;
                 finish_ai_request(
                     &telemetry_span,
                     &message,
@@ -1359,9 +1385,16 @@ async fn stream_assistant_response(
             let message = response
                 .assembler
                 .failure_message(StopReason::Error, error.to_string());
-            let message =
-                commit_failed_assistant(context, &events, &signal, message, started, &stamp)
-                    .await?;
+            let message = commit_failed_assistant(
+                context,
+                &events,
+                &signal,
+                message,
+                started,
+                &stamp,
+                response.time_to_first_token_ms,
+            )
+            .await?;
             finish_ai_request(
                 &telemetry_span,
                 &message,
@@ -1377,9 +1410,16 @@ async fn stream_assistant_response(
                 StopReason::Error,
                 "provider protocol error: StopReason::Deferred missing DeferredHandle",
             );
-            let message =
-                commit_failed_assistant(context, &events, &signal, message, started, &stamp)
-                    .await?;
+            let message = commit_failed_assistant(
+                context,
+                &events,
+                &signal,
+                message,
+                started,
+                &stamp,
+                response.time_to_first_token_ms,
+            )
+            .await?;
             finish_ai_request(
                 &telemetry_span,
                 &message,
@@ -1409,7 +1449,9 @@ async fn stream_assistant_response(
         emit_message_end(
             &events,
             &signal,
-            Message::assistant(stamp.finish(final_message)),
+            Message::assistant(
+                stamp.finish_with_ttft(final_message, response.time_to_first_token_ms),
+            ),
         )
         .await?,
     )?;
@@ -1907,6 +1949,7 @@ fn deferred_failure_message(
 ) -> AssistantMessage {
     AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content: Vec::new(),
         api: api.to_string(),
@@ -2019,6 +2062,7 @@ async fn commit_failed_assistant(
     message: AssistantMessage,
     started: bool,
     stamp: &AssistantResponseStamp,
+    ttft_ms: Option<u64>,
 ) -> Result<AssistantMessage, AgentLoopError> {
     if !started {
         emit(
@@ -2031,7 +2075,12 @@ async fn commit_failed_assistant(
         .await?;
     }
     let message = message_as_assistant(
-        emit_message_end(events, signal, Message::assistant(stamp.finish(message))).await?,
+        emit_message_end(
+            events,
+            signal,
+            Message::assistant(stamp.finish_with_ttft(message, ttft_ms)),
+        )
+        .await?,
     )?;
     if started {
         replace_last_assistant(context, message.clone());
@@ -2060,6 +2109,7 @@ fn provider_failure_message(
 ) -> AssistantMessage {
     AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content: Vec::new(),
         api: "unknown".to_string(),

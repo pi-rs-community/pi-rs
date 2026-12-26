@@ -166,6 +166,7 @@ fn build_agent(
 fn assistant_message(content: Vec<ContentBlock>, stop_reason: StopReason) -> AssistantMessage {
     AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content,
         api: "scripted".to_string(),

@@ -595,6 +595,7 @@ mod tests {
     fn assistant_message(stop_reason: StopReason, error_message: Option<&str>) -> Message {
         Message::assistant(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(pi_core::TextContent::new("ok"))],
             api: "test".into(),

@@ -57,6 +57,7 @@ fn assistant(text: &str, total_tokens: u64) -> AgentMessage {
 fn assistant_at(text: &str, total_tokens: u64, timestamp_ms: i64) -> AgentMessage {
     agent_message(Message::assistant(AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content: vec![ContentBlock::Text(TextContent::new(text))],
         api: "scripted".to_string(),

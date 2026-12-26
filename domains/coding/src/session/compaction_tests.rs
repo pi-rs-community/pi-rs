@@ -164,6 +164,7 @@ fn current_oracle_file_sort_uses_javascript_utf16_order() {
 fn calls(tools: &[(&str, &str)]) -> AgentMessage {
     let message = Message::assistant(AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         content: tools
             .iter()

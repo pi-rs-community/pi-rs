@@ -238,6 +238,7 @@ fn build_mixed_messages(count: usize) -> Vec<Message> {
             )),
             1 => Message::assistant(AssistantMessage {
                 duration_ms: None,
+                ttft_ms: None,
                 thinking_level: None,
                 content: vec![ContentBlock::Text(TextContent::new(
                     "Assistant response with tool invocation.",
@@ -356,6 +357,7 @@ fn encode_session_entries(entries: usize, payload_bytes: usize) -> BenchResult<V
         } else {
             Message::assistant(AssistantMessage {
                 duration_ms: None,
+                ttft_ms: None,
                 thinking_level: None,
                 content: vec![ContentBlock::Text(TextContent::new(format!(
                     "assistant turn {index}: {payload}"

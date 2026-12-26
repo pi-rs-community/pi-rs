@@ -1289,6 +1289,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
     let assistant = Message::assistant(pi_core::AssistantMessage {
         duration_ms: None,
+        ttft_ms: None,
         thinking_level: None,
         provider_thinking_level: None,
         content: vec![ContentBlock::Text(pi_core::TextContent::new("answer"))],
@@ -3708,6 +3709,7 @@ fn cache_miss_and_warming_notices_respect_notice_settings_and_coalesce() {
             raw_stop_reason: None,
             end_turn: None,
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             timestamp_ms: ts,
         };
@@ -3860,5 +3862,186 @@ async fn session_command_reports_cache_warming_status() {
         .unwrap();
     assert!(info.contains("Session Info"), "{info}");
     assert!(info.contains("Cache warming: idle (Inactive"), "{info}");
+    sessions.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bottom_pane_inputs_support_option_and_command_backspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let sessions = SessionManager::new(|_request: SessionGenerationRequest| async move {
+        let pi_runtime = pi_runtime::PiRuntime::builder()
+            .provider(
+                pi_plugin_openai::OpenAiCompatiblePlugin::new(
+                    pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
+                        "https://example.invalid/v1",
+                    ),
+                )
+                .unwrap(),
+            )
+            .agent_options(pi_agent::AgentOptions {
+                provider_id: ProviderId::new("openai-compatible"),
+                ..pi_agent::AgentOptions::default()
+            })
+            .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+            .build()?;
+        Ok(PreparedSessionGeneration::new(
+            pi_runtime,
+            SessionOptions::default(),
+        ))
+    });
+    let session = sessions
+        .create_session(
+            pi_coding::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_coding::jsonl_session_options(dir.path().join("session.jsonl")).unwrap(),
+                dir.path(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(false),
+        false,
+        pi_settings::DefaultProjectTrust::Ask,
+    )
+    .unwrap();
+    let (sender, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut clipboard = RecordingClipboard::default();
+    let mut app = demo_app();
+
+    // 1. Generic selector search supports Option+Backspace (delete word) and Command+Backspace (clear).
+    assert!(activate_bottom_view_for_command(&mut app, "/theme"));
+    for ch in "paper light dark".chars() {
+        handle_bottom_pane_view_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &mut app,
+            &session,
+            &trust,
+            &sender,
+            &mut clipboard,
+        )
+        .await;
+    }
+    assert_eq!(app.modal.selector().query, "paper light dark");
+
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(app.modal.selector().query, "paper light ");
+
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(app.modal.selector().query, "");
+
+    // 2. Inline `/resume` rename draft supports Option+Backspace and Command+Backspace.
+    app.pop_bottom_view();
+    assert!(activate_bottom_view_for_command(&mut app, "/resume"));
+    app.modal.selector_mut().resume_renaming = Some((
+        std::path::PathBuf::from("/tmp/session.jsonl"),
+        "alpha beta gamma".to_string(),
+    ));
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(
+        app.modal
+            .selector()
+            .resume_renaming
+            .as_ref()
+            .map(|(_, draft)| draft.as_str()),
+        Some("alpha beta ")
+    );
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(
+        app.modal
+            .selector()
+            .resume_renaming
+            .as_ref()
+            .map(|(_, draft)| draft.as_str()),
+        Some("")
+    );
+
+    // 3. `/tree` view keeps Ctrl+U as the UserOnly filter shortcut while supporting
+    //    Option+Backspace and Command+Backspace on its search query.
+    app.modal.selector_mut().resume_renaming = None;
+    app.pop_bottom_view();
+    app.push_bottom_view(BottomPaneView::Tree);
+    for ch in "one/two".chars() {
+        handle_bottom_pane_view_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            &mut app,
+            &session,
+            &trust,
+            &sender,
+            &mut clipboard,
+        )
+        .await;
+    }
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(
+        app.modal.selector().tree_filter,
+        pi_settings::TreeFilterModeSetting::UserOnly
+    );
+    assert_eq!(app.modal.selector().query, "one/two");
+
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(app.modal.selector().query, "one/");
+    handle_bottom_pane_view_key(
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER),
+        &mut app,
+        &session,
+        &trust,
+        &sender,
+        &mut clipboard,
+    )
+    .await;
+    assert_eq!(app.modal.selector().query, "");
+
     sessions.shutdown().await.unwrap();
 }

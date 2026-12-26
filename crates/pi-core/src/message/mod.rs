@@ -379,6 +379,8 @@ impl PartialEq for CustomMessage {
 pub struct AssistantMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
     /// Requested Pi level, independent of the provider-specific mapped level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<crate::ThinkingLevel>,
@@ -411,6 +413,7 @@ pub struct AssistantMessage {
 impl PartialEq for AssistantMessage {
     fn eq(&self, other: &Self) -> bool {
         self.duration_ms == other.duration_ms
+            && self.ttft_ms == other.ttft_ms
             && self.thinking_level == other.thinking_level
             && self.provider_thinking_level == other.provider_thinking_level
             && self.content == other.content
@@ -1001,6 +1004,7 @@ mod tests {
         // Normalize mixed signature + stopReason blocks without clobbering explicit phases.
         let mut assistant = AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             provider_thinking_level: None,
             content: vec![
@@ -1065,5 +1069,43 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn assistant_message_ttft_ms_round_trips_and_defaults_none_for_legacy_json() {
+        let mut assistant = AssistantMessage {
+            duration_ms: Some(6_900),
+            ttft_ms: None,
+            thinking_level: None,
+            provider_thinking_level: None,
+            content: vec![ContentBlock::Text(TextContent::new("hello"))],
+            api: "openai-responses".to_string(),
+            provider: ProviderId::new("openai"),
+            model: ModelId::new("gpt-5"),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp_ms: 42,
+        };
+
+        let legacy_wire = serde_json::to_value(&assistant).unwrap();
+        assert!(legacy_wire.get("ttftMs").is_none());
+        let parsed_legacy: AssistantMessage = serde_json::from_value(legacy_wire).unwrap();
+        assert_eq!(parsed_legacy.ttft_ms, None);
+        assert_eq!(parsed_legacy, assistant);
+
+        assistant.ttft_ms = Some(778);
+        let timed_wire = serde_json::to_value(&assistant).unwrap();
+        assert_eq!(timed_wire["ttftMs"], 778);
+        let parsed_timed: AssistantMessage = serde_json::from_value(timed_wire).unwrap();
+        assert_eq!(parsed_timed.ttft_ms, Some(778));
+        assert_eq!(parsed_timed, assistant);
+        assert_ne!(parsed_timed, parsed_legacy);
     }
 }

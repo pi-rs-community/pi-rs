@@ -287,15 +287,13 @@ fn read_pasted_redirect(signal: AbortSignal) -> Result<Option<String>, String> {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     return Ok(None);
                 }
+                _ if crate::tui::apply_single_line_delete_key(&mut value, key) => {}
                 KeyCode::Char(ch)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
                 {
                     value.push(ch)
-                }
-                KeyCode::Backspace => {
-                    value.pop();
                 }
                 _ => {}
             },

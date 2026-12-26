@@ -516,6 +516,7 @@ mod tests {
         vec![
             Message::assistant(pi_core::AssistantMessage {
                 duration_ms: None,
+                ttft_ms: None,
                 thinking_level: None,
                 content: vec![pi_core::ContentBlock::tool_call(pi_core::ToolCall::new(
                     "call-memory",

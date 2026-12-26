@@ -109,6 +109,7 @@ impl SessionContextAccess for StaticAccess {
         assert!(!signal.is_aborted());
         Ok(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![ContentBlock::Text(TextContent::new("{\"operations\":[]}"))],
             api: "test".to_string(),

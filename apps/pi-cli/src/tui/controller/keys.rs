@@ -391,21 +391,19 @@ pub(in crate::tui) fn handle_search_key(key: KeyEvent, app: &mut App) -> bool {
         return true;
     }
     match (key.code, key.modifiers) {
-        (KeyCode::Backspace, _) => {
-            app.viewport.search.query.pop();
+        _ if crate::tui::components::apply_single_line_delete_key(
+            &mut app.viewport.search.query,
+            key,
+        ) =>
+        {
             app.viewport.search.active_index = 0;
             reindex_transcript_search(app);
             if let Some(row) = app.viewport.search.active_row() {
                 scroll_transcript_to_row(app, row);
             }
         }
-        (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => {
-            app.viewport.search.query.clear();
-            app.viewport.search.active_index = 0;
-            reindex_transcript_search(app);
-        }
         (KeyCode::Char(c), m)
-            if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
+            if !m.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
         {
             app.viewport.search.query.push(c);
             app.viewport.search.active_index = 0;

@@ -124,6 +124,7 @@ mod tests {
     fn assistant_call(id: &str, name: &str) -> Message {
         Message::assistant(AssistantMessage {
             duration_ms: None,
+            ttft_ms: None,
             thinking_level: None,
             content: vec![
                 ContentBlock::Text(TextContent::new("keep parent reasoning")),
