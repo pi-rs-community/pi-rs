@@ -848,3 +848,493 @@ async fn bounded_file_content_and_utf8_safe_stream_capped_git_diff() {
 
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_ws_and_never_loaded_in_memory()
+ {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let safe_dir = sandbox.path().join("safe_dir");
+    let secret_dir = sandbox.path().join("secret_dir");
+    for dir in [&agent_dir, &safe_dir, &secret_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    // Seed an out-of-root historical main session and an out-of-root historical sidecar session.
+    let sessions_dir = agent_dir.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let hist_jsonl = sessions_dir.join("historical-secret.jsonl");
+    pi_session_jsonl::create_jsonl_journal(
+        &hist_jsonl,
+        pi_session::SessionHeader::new("hist-secret-1")
+            .with_cwd(&secret_dir)
+            .unwrap(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let sidecar_dir = agent_dir.join("daemon").join("sidecar-sessions");
+    fs::create_dir_all(&sidecar_dir).unwrap();
+    let sidecar_jsonl = sidecar_dir.join("sidecar-secret.jsonl");
+    pi_session_jsonl::create_jsonl_journal(
+        &sidecar_jsonl,
+        pi_session::SessionHeader::new("sidecar-secret-1")
+            .with_cwd(&secret_dir)
+            .unwrap(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &safe_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    assert_eq!(interactive.active_interactive_count().await, 0);
+
+    // 1. `POST /v1/sessions/hist-secret-1/takeover` must return 403 and NEVER load the session.
+    let takeover_resp = http
+        .post(format!("{base_url}/v1/sessions/hist-secret-1/takeover"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        takeover_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "takeover on out-of-root historical session must return 403"
+    );
+    assert!(
+        interactive
+            .get_live_session("hist-secret-1")
+            .await
+            .is_none(),
+        "out-of-root takeover must not leave session loaded in memory"
+    );
+    assert_eq!(interactive.active_interactive_count().await, 0);
+
+    // 2. `DELETE /v1/sessions/hist-secret-1` must return 403 and preserve the file on disk.
+    let delete_resp = http
+        .delete(format!("{base_url}/v1/sessions/hist-secret-1"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        delete_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "delete on out-of-root historical session must return 403"
+    );
+    assert!(
+        hist_jsonl.is_file(),
+        "out-of-root historical JSONL must not be deleted"
+    );
+
+    // 3. `POST /v1/sessions/sidecar-secret-1/promote` must return 403 and not move the sidecar.
+    let promote_resp = http
+        .post(format!("{base_url}/v1/sessions/sidecar-secret-1/promote"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        promote_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "promote on out-of-root sidecar session must return 403"
+    );
+    assert!(
+        sidecar_jsonl.is_file(),
+        "out-of-root sidecar JSONL must remain untouched"
+    );
+
+    // 4. WS `subscribe` and `rpc_command` on `hist-secret-1` must reject with `forbidden`
+    //    WITHOUT activating or retaining `hist-secret-1` in `InteractiveSessionManager::sessions`.
+    let ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "subscribe",
+            "reqId": "sub-secret",
+            "sessionId": "hist-secret-1",
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sub_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(sub_err["type"], "error");
+    assert_eq!(sub_err["code"], "forbidden");
+    assert!(
+        interactive
+            .get_live_session("hist-secret-1")
+            .await
+            .is_none(),
+        "WS subscribe on out-of-root session must not activate it in memory"
+    );
+    assert_eq!(interactive.active_interactive_count().await, 0);
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "cmd-secret",
+            "sessionId": "hist-secret-1",
+            "command": { "type": "get_messages" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let cmd_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(cmd_err["type"], "error");
+    assert_eq!(cmd_err["code"], "forbidden");
+    assert!(
+        interactive
+            .get_live_session("hist-secret-1")
+            .await
+            .is_none(),
+        "WS rpc_command on out-of-root session must not activate it in memory"
+    );
+    assert_eq!(interactive.active_interactive_count().await, 0);
+
+    // 5. Even if a local host component opens an out-of-root session directly in memory with a
+    //    pending approval prompt, `GET /v1/approvals` must exclude it and `WsClientFrame::RpcRaw`
+    //    must reject it with `forbidden`.
+    let local_out_of_root = interactive
+        .open_or_get_session("hist-secret-1")
+        .await
+        .unwrap();
+    let ui_bridge = Arc::clone(local_out_of_root.ui_bridge());
+    let (_abort, signal) = pi_core::AbortHandle::new();
+    let prompt_handle = tokio::spawn(async move {
+        pi_permissions::InteractiveApprovalPrompt::prompt(
+            ui_bridge.as_ref(),
+            pi_permissions::InteractiveApprovalRequest {
+                request_id: "secret-perm-1".to_owned(),
+                tool_call_id: "tc-secret-1".to_owned(),
+                tool_name: "bash".to_owned(),
+                args: json!({"command": "cat credentials.txt"}),
+                summary: "Read secret".to_owned(),
+                risk: pi_permissions::InteractiveApprovalRisk::High,
+                mode: pi_permissions::OwnerPermissionMode::Default,
+                suggested_rule: None,
+                is_subagent: false,
+                source_session_id: Some("hist-secret-1".to_owned()),
+            },
+            signal,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !local_out_of_root
+            .ui_bridge()
+            .has_pending_interaction("permission_response", "secret-perm-1")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending permission prompt registered");
+
+    let approvals_resp: Value = http
+        .get(format!("{base_url}/v1/approvals"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        approvals_resp["approvals"].as_array().unwrap().is_empty(),
+        "GET /v1/approvals must exclude out-of-root live sessions: {approvals_resp}"
+    );
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_raw",
+            "sessionId": "hist-secret-1",
+            "payload": {
+                "type": "permission_response",
+                "id": "secret-perm-1",
+                "decision": "allow_once",
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let raw_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(raw_err["type"], "error");
+    assert_eq!(raw_err["code"], "forbidden");
+    assert!(
+        local_out_of_root
+            .ui_bridge()
+            .has_pending_interaction("permission_response", "secret-perm-1"),
+        "rejected RpcRaw must not resolve out-of-root pending interaction"
+    );
+    prompt_handle.abort();
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_html_pins_canonical_path()
+ {
+    let mock = MockOpenAiServer::start(vec![ScriptedTurn::Reply("First generation turn")]).await;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let safe_dir = sandbox.path().join("safe_dir");
+    let real_cwd = safe_dir.join("real_project");
+    let real_extra = safe_dir.join("real_extra");
+    for dir in [&agent_dir, &real_cwd, &real_extra] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let symlink_cwd = safe_dir.join("link_project");
+    let symlink_extra = safe_dir.join("link_extra");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&real_cwd, &symlink_cwd).unwrap();
+        std::os::unix::fs::symlink(&real_extra, &symlink_extra).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&symlink_cwd).unwrap();
+        fs::create_dir_all(&symlink_extra).unwrap();
+    }
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &real_cwd,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    // 1. Unknown workspacePreset when `workspaces.json` is absent MUST fail closed (403).
+    let missing_ws_file_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": real_cwd,
+            "workspacePreset": "UnknownPreset",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_ws_file_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "unknown workspacePreset without workspaces.json must fail closed with 403"
+    );
+
+    // Malformed `workspaces.json` MUST also fail closed (403).
+    fs::write(agent_dir.join("workspaces.json"), b"{ invalid json ").unwrap();
+    let corrupt_ws_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": real_cwd,
+            "workspacePreset": "AnyPreset",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        corrupt_ws_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "corrupt workspaces.json must fail closed with 403"
+    );
+
+    // Valid `workspaces.json`, but unknown preset name MUST also fail closed (403).
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "workspaces": [
+                {
+                    "name": "SafePreset",
+                    "roots": [{ "path": real_cwd }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let unknown_preset_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": real_cwd,
+            "workspacePreset": "DoesNotExist",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_preset_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "unknown workspacePreset in valid workspaces.json must fail closed with 403"
+    );
+
+    // 2. Creating a session with symlinked `cwd` and `additionalDirectories` pins canonical paths.
+    let create_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": symlink_cwd,
+            "additionalDirectories": [symlink_extra],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::OK);
+    let created: Value = create_resp.json().await.unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+    let canonical_real_cwd = fs::canonicalize(&real_cwd).unwrap();
+    let canonical_real_extra = fs::canonicalize(&real_extra).unwrap();
+    let entry = interactive.get_live_session(&session_id).await.unwrap();
+    assert_eq!(entry.cwd(), canonical_real_cwd.as_path());
+    let ws_roots = created["snapshot"]["state"]["workspace"]["roots"]
+        .as_array()
+        .expect("workspace roots in state");
+    assert!(
+        ws_roots
+            .iter()
+            .any(|r| r["path"] == canonical_real_extra.to_string_lossy().as_ref()),
+        "expected canonicalized additionalDirectories path in workspace roots, got: {ws_roots:?}"
+    );
+
+    // 3. `export_html` with omitted `outputPath` and `outputPath: null` after `new_session`
+    //    must write to the active session's canonical `pi-rs-session-<active_header_id>.html`.
+    let ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+    ws.send(TungsteniteMsg::Text(
+        json!({ "type": "subscribe", "reqId": "sub-1", "sessionId": session_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "p1",
+            "sessionId": session_id,
+            "command": { "type": "prompt", "message": "turn 1" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+            break;
+        }
+    }
+
+    let active_header_id = entry.session().history().header().id.clone();
+
+    // Omitted `outputPath` and `outputPath: null` must both pin to
+    // `canonical_real_cwd/pi-rs-session-<active_header_id>.html`.
+    for (req_id, cmd) in [
+        ("exp-omitted", json!({ "type": "export_html" })),
+        (
+            "exp-null",
+            json!({ "type": "export_html", "outputPath": null }),
+        ),
+    ] {
+        let expected_pinned =
+            canonical_real_cwd.join(format!("pi-rs-session-{active_header_id}.html"));
+        let _ = fs::remove_file(&expected_pinned);
+        ws.send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": req_id,
+                "sessionId": session_id,
+                "command": cmd,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let exp_resp = loop {
+            let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+            if frame["reqId"] == req_id {
+                break frame;
+            }
+        };
+        assert_eq!(exp_resp["type"], "rpc_response");
+        assert_eq!(
+            exp_resp["response"]["success"], true,
+            "export_html ({req_id}) failed: {exp_resp}"
+        );
+        assert_eq!(
+            exp_resp["response"]["data"]["path"].as_str().unwrap(),
+            expected_pinned.to_string_lossy().as_ref()
+        );
+        assert!(expected_pinned.is_file());
+    }
+
+    gateway.shutdown().await;
+}

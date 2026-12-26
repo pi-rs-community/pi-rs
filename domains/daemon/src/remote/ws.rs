@@ -16,6 +16,7 @@ use pi_daemon_kernel::{
     AuthenticatedRemoteDevice, DaemonLiveEvent, DaemonSessionHost, RemoteScope,
 };
 use pi_plugin::channel::{ApprovalAction, ThreadKey};
+use pi_workspace::CodingContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -459,7 +460,7 @@ async fn handle_socket(
                 tokio::spawn(async move {
                     match state_clone
                         .interactive
-                        .open_or_get_session(&session_id)
+                        .open_or_get_session_confined(&session_id, &state_clone.allowed_roots)
                         .await
                     {
                         Ok(entry) => {
@@ -512,12 +513,16 @@ async fn handle_socket(
                             }
                         }
                         Err(err) => {
+                            let code = match err {
+                                pi_daemon_kernel::DaemonError::PermissionDenied(_) => "forbidden",
+                                _ => "session_unavailable",
+                            };
                             let _ = try_enqueue(
                                 &out_clone,
                                 &slow_clone,
                                 WsServerFrame::Error {
                                     req_id: Some(req_id),
-                                    code: "session_unavailable".to_owned(),
+                                    code: code.to_owned(),
                                     message: err.to_string(),
                                 },
                             );
@@ -557,31 +562,53 @@ async fn handle_socket(
                     continue;
                 }
                 match state.interactive.get_live_session(&session_id).await {
-                    Some(entry) => match entry.send_rpc_raw(payload, &auth.device_name) {
-                        Ok(()) => {}
-                        Err(pi_daemon_kernel::DaemonError::PermissionDenied(message)) => {
-                            let _ = try_enqueue(
-                                &out_tx,
-                                &slow_abort_tx,
-                                WsServerFrame::Error {
-                                    req_id: None,
-                                    code: "invalid_interaction".to_owned(),
-                                    message,
-                                },
-                            );
+                    Some(entry) => {
+                        if !state.allowed_roots.is_empty() {
+                            let canonical_allowed =
+                                canonicalize_allowed_roots(&state.allowed_roots);
+                            if let Err(err) = state.interactive.validate_live_entry_allowed(
+                                &entry,
+                                &state.allowed_roots,
+                                &canonical_allowed,
+                            ) {
+                                let _ = try_enqueue(
+                                    &out_tx,
+                                    &slow_abort_tx,
+                                    WsServerFrame::Error {
+                                        req_id: None,
+                                        code: "forbidden".to_owned(),
+                                        message: err.to_string(),
+                                    },
+                                );
+                                continue;
+                            }
                         }
-                        Err(err) => {
-                            let _ = try_enqueue(
-                                &out_tx,
-                                &slow_abort_tx,
-                                WsServerFrame::Error {
-                                    req_id: None,
-                                    code: "rpc_raw_failed".to_owned(),
-                                    message: err.to_string(),
-                                },
-                            );
+                        match entry.send_rpc_raw(payload, &auth.device_name) {
+                            Ok(()) => {}
+                            Err(pi_daemon_kernel::DaemonError::PermissionDenied(message)) => {
+                                let _ = try_enqueue(
+                                    &out_tx,
+                                    &slow_abort_tx,
+                                    WsServerFrame::Error {
+                                        req_id: None,
+                                        code: "invalid_interaction".to_owned(),
+                                        message,
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                let _ = try_enqueue(
+                                    &out_tx,
+                                    &slow_abort_tx,
+                                    WsServerFrame::Error {
+                                        req_id: None,
+                                        code: "rpc_raw_failed".to_owned(),
+                                        message: err.to_string(),
+                                    },
+                                );
+                            }
                         }
-                    },
+                    }
                     None => {
                         let _ = try_enqueue(
                             &out_tx,
@@ -621,7 +648,9 @@ async fn handle_socket(
                     &action,
                     note,
                     &auth.device_id,
-                ) {
+                )
+                .await
+                {
                     Ok(status) => {
                         let _ = try_enqueue(
                             &out_tx,
@@ -634,12 +663,16 @@ async fn handle_socket(
                         );
                     }
                     Err(err) => {
+                        let code = match err {
+                            pi_daemon_kernel::DaemonError::PermissionDenied(_) => "forbidden",
+                            _ => "approval_failed",
+                        };
                         let _ = try_enqueue(
                             &out_tx,
                             &slow_abort_tx,
                             WsServerFrame::Error {
                                 req_id,
-                                code: "approval_failed".to_owned(),
+                                code: code.to_owned(),
                                 message: err.to_string(),
                             },
                         );
@@ -714,6 +747,12 @@ async fn subscribe_session(
     out_tx: mpsc::Sender<WsServerFrame>,
     slow_abort_tx: watch::Sender<bool>,
 ) -> Result<tokio::task::JoinHandle<()>, pi_daemon_kernel::DaemonError> {
+    // Enforce `allowed_roots` containment BEFORE touching background snapshots or loading JSONL sessions.
+    state
+        .interactive
+        .ensure_session_allowed(session_id, &state.allowed_roots, false)
+        .await?;
+
     // Check if the session is currently managed by the background Always-On daemon runner.
     if state
         .interactive
@@ -778,8 +817,10 @@ async fn subscribe_session(
     }
 
     // Standard interactive session path with `epoch + fromSeqExclusive` ring buffer replay.
-    let entry = state.interactive.open_or_get_session(session_id).await?;
-    ensure_entry_cwd_allowed(state, entry.cwd())?;
+    let entry = state
+        .interactive
+        .open_or_get_session_confined(session_id, &state.allowed_roots)
+        .await?;
     let sub_guard = entry.acquire_subscriber_guard();
     let plan = entry.hub().subscribe_with_cursor(epoch, from_seq_exclusive);
 
@@ -981,15 +1022,22 @@ pub(super) fn validate_remote_rpc_command(
     command: &mut Value,
 ) -> Result<(), pi_daemon_kernel::DaemonError> {
     ensure_entry_cwd_allowed(state, entry.cwd())?;
+    let active_cwd = entry
+        .session()
+        .catalog()
+        .env()
+        .require_cwd()
+        .unwrap_or_else(|_| entry.cwd().to_path_buf());
+    ensure_entry_cwd_allowed(state, &active_cwd)?;
 
     let cmd_type = command.get("type").and_then(Value::as_str).unwrap_or("");
     match cmd_type {
         "export_html" => {
-            let requested = command.get("outputPath");
-            let candidate = match requested {
-                None | Some(Value::Null) => entry
-                    .cwd()
-                    .join(format!("pi-rs-session-{}.html", entry.session_id())),
+            let active_header_id = entry.session().history().header().id.clone();
+            let candidate = match command.get("outputPath") {
+                None | Some(Value::Null) => {
+                    active_cwd.join(format!("pi-rs-session-{active_header_id}.html"))
+                }
                 Some(Value::String(raw)) => {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
@@ -997,7 +1045,7 @@ pub(super) fn validate_remote_rpc_command(
                             "export_html `outputPath` must not be empty".to_owned(),
                         ));
                     }
-                    pi_plugin_session_transfer::export::resolve_user_path(entry.cwd(), trimmed)
+                    pi_plugin_session_transfer::export::resolve_user_path(&active_cwd, trimmed)
                 }
                 Some(_) => {
                     return Err(pi_daemon_kernel::DaemonError::InvalidInput(
@@ -1027,14 +1075,15 @@ pub(super) fn validate_remote_rpc_command(
                     ));
                 }
             }
-            if matches!(requested, Some(Value::String(_)))
-                && let Some(obj) = command.as_object_mut()
-            {
-                obj.insert(
-                    "outputPath".to_owned(),
-                    Value::String(resolved_dest.to_string_lossy().into_owned()),
-                );
-            }
+            let obj = command.as_object_mut().ok_or_else(|| {
+                pi_daemon_kernel::DaemonError::InvalidInput(
+                    "RPC command payload must be a JSON object".to_owned(),
+                )
+            })?;
+            obj.insert(
+                "outputPath".to_owned(),
+                Value::String(resolved_dest.to_string_lossy().into_owned()),
+            );
             Ok(())
         }
         "switch_session" => {
@@ -1117,7 +1166,7 @@ pub(super) fn validate_remote_rpc_command(
     }
 }
 
-pub(super) fn resolve_daemon_approval_action(
+pub(super) async fn resolve_daemon_approval_action(
     state: &RemoteGatewayState,
     approval_id: &str,
     action: &str,
@@ -1129,6 +1178,16 @@ pub(super) fn resolve_daemon_approval_action(
             "background daemon approval service is not enabled".to_owned(),
         ));
     };
+    let now_ms = pi_utils::time::unix_timestamp_ms();
+    if !state.allowed_roots.is_empty()
+        && let Ok(bg_list) = runner.approvals().list_pending_approvals(None, now_ms)
+        && let Some(pending) = bg_list.into_iter().find(|a| a.approval_id == approval_id)
+    {
+        state
+            .interactive
+            .ensure_session_allowed(&pending.session_id, &state.allowed_roots, false)
+            .await?;
+    }
     let parsed_action = match action.trim().to_ascii_lowercase().as_str() {
         "approve" | "allow_once" => ApprovalAction::Approve,
         "approve_session" | "allow_session" => ApprovalAction::ApproveForSession,
@@ -1142,7 +1201,6 @@ pub(super) fn resolve_daemon_approval_action(
             )));
         }
     };
-    let now_ms = pi_utils::time::unix_timestamp_ms();
     let actor = format!("remote:{device_id}");
     let (resolution, _wake_receipt) = runner.approvals().resolve_and_enqueue_ipc_wake(
         approval_id,
@@ -1181,5 +1239,67 @@ mod tests {
             required_scope_for_rpc_command(&json!({"type": "get_session_inspect"})),
             RemoteScope::SessionRead
         );
+    }
+
+    #[tokio::test]
+    async fn validate_remote_rpc_command_unconditionally_pins_export_html_output_path() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let agent_dir = sandbox.path().join("agent");
+        let safe_dir = sandbox.path().join("safe");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&safe_dir).unwrap();
+
+        let daemon_dir = pi_daemon_kernel::PrivateDaemonDir::open(&agent_dir).unwrap();
+        let store = pi_daemon_kernel::DaemonStore::open(&daemon_dir).unwrap();
+        let auth = pi_daemon_kernel::RemoteAuthService::new(store);
+        let cfg = pi_coding::Config::new(safe_dir.clone(), agent_dir.clone());
+        let interactive =
+            Arc::new(crate::interactive::InteractiveSessionManager::new_standalone(cfg).unwrap());
+        let entry = interactive
+            .create_session(crate::interactive::CreateInteractiveSessionRequest {
+                cwd: safe_dir.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let state = RemoteGatewayState {
+            auth,
+            interactive: Arc::clone(&interactive),
+            active_ws: Arc::new(ActiveWsRegistry::default()),
+            blobs_dir: agent_dir.join("blobs"),
+            allowed_roots: vec![safe_dir.clone()],
+            runtime_info: pi_daemon_kernel::RemoteGatewayRuntimeInfo {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                scheme: "http".to_owned(),
+                cert_spki_fingerprint: None,
+                routes: Vec::new(),
+            },
+            daemon_live_events_tx: None,
+            shutdown_rx,
+        };
+
+        let canonical_safe = std::fs::canonicalize(&safe_dir).unwrap();
+        let expected = canonical_safe
+            .join(format!(
+                "pi-rs-session-{}.html",
+                entry.session().history().header().id
+            ))
+            .to_string_lossy()
+            .into_owned();
+
+        let mut omitted = json!({ "type": "export_html" });
+        validate_remote_rpc_command(&state, &entry, &mut omitted).unwrap();
+        assert_eq!(omitted["outputPath"].as_str(), Some(expected.as_str()));
+
+        let mut explicit_null = json!({ "type": "export_html", "outputPath": null });
+        validate_remote_rpc_command(&state, &entry, &mut explicit_null).unwrap();
+        assert_eq!(
+            explicit_null["outputPath"].as_str(),
+            Some(expected.as_str())
+        );
+
+        interactive.shutdown_all().await;
     }
 }

@@ -660,7 +660,7 @@ async fn sessions_list_handler(
 async fn sessions_create_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
-    Json(req): Json<CreateInteractiveSessionRequest>,
+    Json(mut req): Json<CreateInteractiveSessionRequest>,
 ) -> ApiResult<Json<OpenSessionResponse>> {
     let auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
     if req
@@ -699,6 +699,7 @@ async fn sessions_create_handler(
             ));
         }
 
+        let mut canonical_extras = Vec::with_capacity(req.additional_directories.len());
         for extra_dir in &req.additional_directories {
             let abs_extra = if extra_dir.is_absolute() {
                 extra_dir.clone()
@@ -739,6 +740,7 @@ async fn sessions_create_handler(
                     "additional_directories entry is outside the host's configured allowed_roots",
                 ));
             }
+            canonical_extras.push(canonical_extra);
         }
 
         if let Some(ref preset_name) = req.workspace_preset {
@@ -755,6 +757,10 @@ async fn sessions_create_handler(
                 other => daemon_err_to_api(other),
             })?;
         }
+
+        // Pin validated canonical paths so symlink swaps cannot redirect `create_session`.
+        req.cwd = canonical_cwd;
+        req.additional_directories = canonical_extras;
     }
     let entry = state
         .interactive
@@ -776,6 +782,11 @@ async fn session_delete_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<DeleteSessionResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    state
+        .interactive
+        .ensure_session_allowed(&session_id, &state.allowed_roots, true)
+        .await
+        .map_err(daemon_err_to_api)?;
     let deleted = state
         .interactive
         .delete_session(&session_id)
@@ -795,7 +806,7 @@ async fn session_takeover_handler(
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
     let entry = state
         .interactive
-        .takeover_background_session(&session_id)
+        .takeover_background_session_confined(&session_id, &state.allowed_roots)
         .await
         .map_err(daemon_err_to_api)?;
     let (epoch, seq, snapshot) = entry.snapshot().await.map_err(daemon_err_to_api)?;
@@ -813,6 +824,11 @@ async fn session_promote_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<PromoteSessionResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    state
+        .interactive
+        .ensure_session_allowed(&session_id, &state.allowed_roots, false)
+        .await
+        .map_err(daemon_err_to_api)?;
     let promoted = state
         .interactive
         .promote_sidecar_session(&session_id)
@@ -1061,6 +1077,15 @@ async fn approvals_list_handler(
         && let Ok(bg_list) = runner.approvals().list_pending_approvals(None, now_ms)
     {
         for item in bg_list {
+            if !state.allowed_roots.is_empty()
+                && state
+                    .interactive
+                    .ensure_session_allowed(&item.session_id, &state.allowed_roots, false)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
             approvals.push(UnifiedApprovalItem {
                 id: item.approval_id.clone(),
                 session_id: item.session_id.clone(),
@@ -1079,6 +1104,15 @@ async fn approvals_list_handler(
         .map_err(daemon_err_to_api)?;
     for summary in sessions {
         if summary.profile != SessionProfile::Interactive || !summary.in_memory {
+            continue;
+        }
+        if !state.allowed_roots.is_empty()
+            && state
+                .interactive
+                .ensure_session_allowed(&summary.session_id, &state.allowed_roots, false)
+                .await
+                .is_err()
+        {
             continue;
         }
         if let Some(entry) = state

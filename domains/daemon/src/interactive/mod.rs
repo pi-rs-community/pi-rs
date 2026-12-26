@@ -29,7 +29,7 @@ use pi_plugin::{PresentationMode, SessionExecutionOrigin};
 use pi_rpc::ui::{RpcChannelReceiver, RpcChannelSender, RpcConnection, RpcUiBridge};
 use pi_session_jsonl::{JsonlSessionRepo, jsonl_metadata};
 use pi_settings::SettingsManager;
-use pi_workspace::CreateSessionOptionsWorkspaceExt;
+use pi_workspace::{CodingContextExt as _, CreateSessionOptionsWorkspaceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, oneshot, watch};
@@ -684,6 +684,157 @@ impl InteractiveSessionManager {
         Ok(entry)
     }
 
+    /// Validates that `session_id_or_path` (whether live in-memory, leased by the background
+    /// daemon runner, or persisted as a `.jsonl` on disk) has all of its roots inside
+    /// `allowed_roots` *before* activating, taking over, promoting, or deleting it.
+    pub async fn ensure_session_allowed(
+        &self,
+        session_id_or_path: &str,
+        allowed_roots: &[PathBuf],
+        allow_missing: bool,
+    ) -> Result<(), DaemonError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let trimmed = session_id_or_path.trim();
+        if trimmed.is_empty() {
+            return Err(DaemonError::InvalidInput(
+                "session id must not be empty".to_owned(),
+            ));
+        }
+        let canonical_allowed =
+            crate::remote::workspace_api::canonicalize_allowed_roots(allowed_roots);
+
+        if let Some(entry) = self.get_live_session(trimmed).await {
+            return self.validate_live_entry_allowed(&entry, allowed_roots, &canonical_allowed);
+        }
+
+        if let Some(ref runner) = self.daemon_runner {
+            let now_ms = pi_utils::time::unix_timestamp_ms();
+            if let Ok(bg_list) = runner.list_sessions(now_ms).await
+                && let Some(bg) = bg_list.into_iter().find(|s| s.session_id == trimmed)
+            {
+                crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+                    &bg.cwd,
+                    allowed_roots,
+                    &canonical_allowed,
+                )?;
+                if let Some(ref wt) = bg.worktree_path {
+                    crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+                        wt,
+                        allowed_roots,
+                        &canonical_allowed,
+                    )?;
+                }
+                if let Some(ref preset) = bg.workspace {
+                    crate::remote::workspace_api::validate_workspace_preset_allowed(
+                        &self.base_config.agent_dir,
+                        preset,
+                        allowed_roots,
+                        &canonical_allowed,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+
+        let jsonl_path = match self.resolve_session_jsonl_path(trimmed) {
+            Ok(path) => path,
+            Err(_) if allow_missing => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let meta = jsonl_metadata(&jsonl_path)
+            .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        self.validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)
+    }
+
+    pub(crate) fn validate_live_entry_allowed(
+        &self,
+        entry: &InteractiveSessionEntry,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), DaemonError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+            entry.cwd(),
+            allowed_roots,
+            canonical_allowed,
+        )?;
+        if let Ok(active_cwd) = entry.session().catalog().env().require_cwd() {
+            crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+                &active_cwd,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        if let Some(preset) = entry.workspace_preset() {
+            crate::remote::workspace_api::validate_workspace_preset_allowed(
+                &self.base_config.agent_dir,
+                preset,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_jsonl_meta_allowed(
+        &self,
+        meta: &pi_session_jsonl::JsonlSessionMetadata,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), DaemonError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let target_cwd = meta
+            .cwd
+            .as_deref()
+            .unwrap_or(self.base_config.cwd.as_path());
+        crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+            target_cwd,
+            allowed_roots,
+            canonical_allowed,
+        )?;
+        let parsed_meta = meta
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        if let Some(ref meta_val) = parsed_meta {
+            if let Some(preset) = meta_val
+                .get("pi-rs.workspace-preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                crate::remote::workspace_api::validate_workspace_preset_allowed(
+                    &self.base_config.agent_dir,
+                    preset,
+                    allowed_roots,
+                    canonical_allowed,
+                )?;
+            }
+            if let Some(roots) = meta_val
+                .get("pi-rs.workspace")
+                .and_then(|ws| ws.get("roots"))
+                .and_then(Value::as_array)
+            {
+                for root in roots {
+                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
+                        crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+                            Path::new(path_str),
+                            allowed_roots,
+                            canonical_allowed,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Returns an already-live interactive session or opens its persisted v4 JSONL from disk.
     ///
     /// Rejects opening a session currently leased by the background daemon runner unless
@@ -692,19 +843,37 @@ impl InteractiveSessionManager {
         &self,
         session_id_or_path: &str,
     ) -> Result<Arc<InteractiveSessionEntry>, DaemonError> {
+        self.open_or_get_session_confined(session_id_or_path, &[])
+            .await
+    }
+
+    /// Same as [`Self::open_or_get_session`], but enforces `allowed_roots` containment
+    /// *before* loading or instantiating any hosted session runtime in memory.
+    pub async fn open_or_get_session_confined(
+        &self,
+        session_id_or_path: &str,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Arc<InteractiveSessionEntry>, DaemonError> {
         let trimmed = session_id_or_path.trim();
         if trimmed.is_empty() {
             return Err(DaemonError::InvalidInput(
                 "session id must not be empty".to_owned(),
             ));
         }
+        let canonical_allowed = if allowed_roots.is_empty() {
+            Vec::new()
+        } else {
+            crate::remote::workspace_api::canonicalize_allowed_roots(allowed_roots)
+        };
         if let Some(existing) = self.get_live_session(trimmed).await {
+            self.validate_live_entry_allowed(&existing, allowed_roots, &canonical_allowed)?;
             existing.touch();
             return Ok(existing);
         }
 
         let _guard = self.open_lock.lock().await;
         if let Some(existing) = self.sessions.read().await.get(trimmed).cloned() {
+            self.validate_live_entry_allowed(&existing, allowed_roots, &canonical_allowed)?;
             existing.touch();
             return Ok(existing);
         }
@@ -724,6 +893,7 @@ impl InteractiveSessionManager {
         let jsonl_path = self.resolve_session_jsonl_path(trimmed)?;
         let meta = jsonl_metadata(&jsonl_path)
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        self.validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)?;
         let cwd = meta
             .cwd
             .clone()
@@ -809,17 +979,35 @@ impl InteractiveSessionManager {
         &self,
         session_id: &str,
     ) -> Result<Arc<InteractiveSessionEntry>, DaemonError> {
+        self.takeover_background_session_confined(session_id, &[])
+            .await
+    }
+
+    /// Same as [`Self::takeover_background_session`], enforcing `allowed_roots` containment
+    /// *before* releasing any background lease or loading the session into memory.
+    pub async fn takeover_background_session_confined(
+        &self,
+        session_id: &str,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Arc<InteractiveSessionEntry>, DaemonError> {
         let trimmed = session_id.trim();
+        self.ensure_session_allowed(trimmed, allowed_roots, false)
+            .await?;
         if let Some(existing) = self.get_live_session(trimmed).await {
             return Ok(existing);
         }
         let Some(ref runner) = self.daemon_runner else {
-            return self.open_or_get_session(trimmed).await;
+            return self
+                .open_or_get_session_confined(trimmed, allowed_roots)
+                .await;
         };
         let release = DaemonSessionHost::release_session_lease(runner.as_ref(), trimmed).await?;
         self.invalidate_discovered_projects_cache().await;
-        self.open_or_get_session(&release.session_jsonl_path.to_string_lossy())
-            .await
+        self.open_or_get_session_confined(
+            &release.session_jsonl_path.to_string_lossy(),
+            allowed_roots,
+        )
+        .await
     }
 
     /// Unloads an interactive session from memory without deleting its JSONL file on disk.

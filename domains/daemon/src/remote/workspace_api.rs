@@ -75,14 +75,29 @@ pub(crate) fn validate_workspace_preset_allowed(
         return Ok(());
     }
     let workspaces_path = agent_dir.join(WORKSPACES_FILE_NAME);
-    let Ok(Some(doc)) = WorkspacesDocument::load_file(&workspaces_path) else {
-        return Ok(());
+    let doc = match WorkspacesDocument::load_file(&workspaces_path) {
+        Ok(Some(doc)) => doc,
+        Ok(None) => {
+            return Err(DaemonError::PermissionDenied(format!(
+                "workspace preset `{trimmed}` is not allowed (`{WORKSPACES_FILE_NAME}` is missing)"
+            )));
+        }
+        Err(err) => {
+            return Err(DaemonError::PermissionDenied(format!(
+                "failed loading `{WORKSPACES_FILE_NAME}` while validating preset `{trimmed}`: {err}"
+            )));
+        }
     };
-    let Some(preset) = doc.workspaces.iter().find(|p| p.name == trimmed) else {
-        return Ok(());
-    };
-    let spec = resolve_preset_spec(preset, agent_dir)
-        .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+    let preset = doc.resolve(trimmed).map_err(|err| {
+        DaemonError::PermissionDenied(format!(
+            "workspace preset `{trimmed}` is unknown or disallowed: {err}"
+        ))
+    })?;
+    let spec = resolve_preset_spec(preset, agent_dir).map_err(|err| {
+        DaemonError::PermissionDenied(format!(
+            "workspace preset `{trimmed}` failed validation: {err}"
+        ))
+    })?;
     let canonical_cwd = fs::canonicalize(spec.cwd()).map_err(|_| {
         DaemonError::PermissionDenied(format!(
             "workspace preset `{trimmed}` primary root is unavailable or outside allowed_roots"
@@ -112,6 +127,26 @@ pub(crate) fn validate_workspace_preset_allowed(
         }
     }
     Ok(())
+}
+
+pub(crate) fn ensure_dir_within_allowed_roots(
+    raw_dir: &Path,
+    allowed_roots: &[PathBuf],
+    canonical_allowed_roots: &[PathBuf],
+) -> Result<PathBuf, DaemonError> {
+    let canonical = fs::canonicalize(raw_dir).map_err(|_| {
+        DaemonError::PermissionDenied(
+            "session cwd is unavailable or outside allowed_roots".to_owned(),
+        )
+    })?;
+    if !canonical.is_dir()
+        || !is_canonical_path_allowed(&canonical, allowed_roots, canonical_allowed_roots)
+    {
+        return Err(DaemonError::PermissionDenied(
+            "session cwd is outside the host's configured allowed_roots".to_owned(),
+        ));
+    }
+    Ok(canonical)
 }
 
 /// Resolves an absolute target path whose trailing components may not exist yet on disk,
