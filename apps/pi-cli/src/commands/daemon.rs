@@ -113,7 +113,11 @@ const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_STDERR_MAX_BYTES: usize = 64 * 1024;
 
-pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32, String> {
+pub(crate) async fn run_daemon(
+    cli: &Cli,
+    command: &DaemonCommand,
+    js_host: Option<Arc<dyn pi_js_plugin::JsPluginHost>>,
+) -> Result<i32, String> {
     match command {
         DaemonCommand::Start {
             webhook_addr,
@@ -188,6 +192,7 @@ pub(crate) async fn run_daemon(cli: &Cli, command: &DaemonCommand) -> Result<i32
                 *idle_ttl_ms,
                 parsed_mode,
                 remote,
+                js_host,
             )
             .await
         }
@@ -724,10 +729,7 @@ async fn run_start(
                     status.active_channels.join(", ")
                 );
                 if let Some(ref rg) = status.remote_gateway {
-                    println!(
-                        "  Remote gateway: {}://{}",
-                        rg.scheme, rg.listen_addr
-                    );
+                    println!("  Remote gateway: {}://{}", rg.scheme, rg.listen_addr);
                 }
             }
             return Ok(0);
@@ -1503,6 +1505,7 @@ async fn run_foreground(
     idle_ttl_ms: Option<u64>,
     permission_mode: Option<OwnerPermissionMode>,
     remote: RemoteStartOptions,
+    js_host: Option<Arc<dyn pi_js_plugin::JsPluginHost>>,
 ) -> Result<i32, String> {
     let config = resolve_app_config(cli)?;
     let webhook_secret_owned = webhook_secret
@@ -1544,6 +1547,7 @@ async fn run_foreground(
         let log_slot = Arc::clone(&shared_log_writer);
         let secrets = known_secrets.clone();
         let remote_for_worker = remote.clone();
+        let js_host_for_worker = js_host.clone();
         move |attempt: usize| {
             let config = config.clone();
             let webhook_secret_owned = webhook_secret_for_worker.clone();
@@ -1552,6 +1556,7 @@ async fn run_foreground(
             let log_slot = Arc::clone(&log_slot);
             let secrets = secrets.clone();
             let remote_opts = remote_for_worker.clone();
+            let js_host = js_host_for_worker.clone();
             async move {
                 let exit = WorkerExit::from_result(
                     run_single_daemon_worker(
@@ -1561,6 +1566,7 @@ async fn run_foreground(
                         idle_ttl_ms,
                         permission_mode,
                         remote_opts,
+                        js_host,
                         eng_stop,
                         sup_sig,
                         Arc::clone(&log_slot),
@@ -1652,6 +1658,7 @@ async fn run_single_daemon_worker(
     idle_ttl_ms: Option<u64>,
     permission_mode_override: Option<OwnerPermissionMode>,
     remote: RemoteStartOptions,
+    js_host: Option<Arc<dyn pi_js_plugin::JsPluginHost>>,
     active_engine_stop: Arc<Mutex<Option<AbortHandle>>>,
     supervisor_signal: pi_plugin::AbortSignal,
     shared_log_writer: Arc<Mutex<Option<Arc<DaemonLogWriter>>>>,
@@ -1755,7 +1762,11 @@ async fn run_single_daemon_worker(
         .with_permission_config_reload_epoch(Arc::clone(&permission_config_reload_epoch))
         .with_shared_dreaming_config(Arc::clone(&shared_dreaming_config))
         .with_shared_wiki_config(Arc::clone(&shared_wiki_config))
+        .with_mcp_oauth_host(Arc::new(super::mcp_oauth::NativeMcpOAuthHost::default()))
         .with_log_sink(Arc::clone(&log_writer) as Arc<dyn ChannelLogSink>);
+    if let Some(js_host) = js_host {
+        runner = runner.with_js_plugin_host(js_host);
+    }
     let signal_router = Arc::new(SignalRouter::new(
         initial_signals,
         runner.inbox().clone(),
@@ -1855,8 +1866,9 @@ async fn run_single_daemon_worker(
         engine_options,
     )?;
 
-    let remote_gateway_handle = if let Some(gw_cfg) = remote.to_gateway_config(&agent_dir)? {
-        let mut interactive = InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner_arc));
+    let mut remote_gateway_handle = if let Some(gw_cfg) = remote.to_gateway_config(&agent_dir)? {
+        let mut interactive =
+            InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner_arc));
         if let Some(ms) = idle_ttl_ms {
             interactive = interactive.with_idle_ttl(Duration::from_millis(ms));
         }
@@ -1899,7 +1911,21 @@ async fn run_single_daemon_worker(
         stop_handle.abort();
     }
 
-    let res = bound.run().await;
+    let res = tokio::select! {
+        res = bound.run() => res,
+        gw_exit = async {
+            match remote_gateway_handle.as_mut() {
+                Some(handle) => handle.wait_server_exit().await,
+                None => std::future::pending().await,
+            }
+        } => {
+            stop_handle.abort();
+            Err(DaemonError::TransientStorage(match gw_exit {
+                Ok(()) => "remote gateway server exited unexpectedly".to_owned(),
+                Err(err) => format!("remote gateway server task panicked: {err}"),
+            }))
+        }
+    };
     if let Some(handle) = remote_gateway_handle {
         handle.shutdown().await;
     }

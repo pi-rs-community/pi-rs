@@ -164,6 +164,7 @@ pub struct InteractiveSessionEntry {
     cwd: PathBuf,
     workspace_preset: Option<String>,
     jsonl_path: Option<PathBuf>,
+    owner_manager: SessionManager,
     session: Session,
     rpc_sender: RpcChannelSender,
     rpc_ui: Arc<RpcUiBridge>,
@@ -384,8 +385,9 @@ impl InteractiveSessionEntry {
         ))
     }
 
-    /// Gracefully terminates the hosted RPC loop and fails any waiting callers.
-    pub fn shutdown(&self, reason: &str) {
+    /// Gracefully terminates the hosted RPC loop, closes the managed session (running
+    /// `session_shutdown` hooks and releasing the manager slot), and fails any waiting callers.
+    pub async fn shutdown(&self, reason: &str) {
         let _ = self.shutdown_tx.send(true);
         self.session.abort();
         self.session.abort_shell();
@@ -405,11 +407,14 @@ impl InteractiveSessionEntry {
         {
             handle.abort();
         }
-        let mut pending = self
-            .pending_responses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.clear();
+        {
+            let mut pending = self
+                .pending_responses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.clear();
+        }
+        let _ = self.owner_manager.close_session(&self.session).await;
         self.hub.publish_closed(reason);
     }
 }
@@ -664,6 +669,7 @@ impl InteractiveSessionManager {
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
         let entry = self.spawn_hosted_entry(
+            manager,
             session,
             session_kind,
             parent_session_id,
@@ -953,6 +959,7 @@ impl InteractiveSessionManager {
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
         let entry = self.spawn_hosted_entry(
+            manager,
             session,
             session_kind,
             parent_session_id,
@@ -1014,7 +1021,7 @@ impl InteractiveSessionManager {
     pub async fn release_session(&self, session_id: &str) -> bool {
         let removed = self.sessions.write().await.remove(session_id);
         if let Some(entry) = removed {
-            entry.shutdown("lease_released");
+            entry.shutdown("lease_released").await;
             true
         } else {
             false
@@ -1059,7 +1066,7 @@ impl InteractiveSessionManager {
         // Now that the journal is verified on disk, cleanly stop any live sidecar handle
         // before moving/rewriting the file so no concurrent appends race the rename.
         if let Some(entry) = self.sessions.write().await.remove(trimmed) {
-            entry.shutdown("session_promoted");
+            entry.shutdown("session_promoted").await;
         }
 
         let canonical_main_root =
@@ -1127,7 +1134,7 @@ impl InteractiveSessionManager {
         if let Some(entry) = self.sessions.write().await.remove(trimmed) {
             had_live_entry = true;
             path_to_remove = entry.jsonl_path.clone();
-            entry.shutdown("session_deleted");
+            entry.shutdown("session_deleted").await;
         }
         if let Some(ref runner) = self.daemon_runner
             && let Ok(release) =
@@ -1140,6 +1147,13 @@ impl InteractiveSessionManager {
             && let Ok(found) = self.resolve_session_jsonl_path(trimmed)
         {
             path_to_remove = Some(found);
+        }
+
+        if let Some(ref path) = path_to_remove {
+            self.preview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(path);
         }
 
         if let Some(path) = path_to_remove
@@ -1169,7 +1183,7 @@ impl InteractiveSessionManager {
                 }
             }
         }
-        let mut count = 0;
+        let mut evicted = Vec::new();
         if !to_evict.is_empty() {
             let mut map = self.sessions.write().await;
             for id in to_evict {
@@ -1179,10 +1193,13 @@ impl InteractiveSessionManager {
                         && entry.idle_for() >= self.idle_ttl
                 });
                 if should_evict && let Some(removed) = map.remove(&id) {
-                    removed.shutdown("idle_evicted");
-                    count += 1;
+                    evicted.push(removed);
                 }
             }
+        }
+        let count = evicted.len();
+        for removed in evicted {
+            removed.shutdown("idle_evicted").await;
         }
         count
     }
@@ -1197,7 +1214,7 @@ impl InteractiveSessionManager {
             .map(|(_, v)| v)
             .collect();
         for entry in entries {
-            entry.shutdown("daemon_stopping");
+            entry.shutdown("daemon_stopping").await;
         }
     }
 
@@ -1447,6 +1464,7 @@ impl InteractiveSessionManager {
     #[allow(clippy::too_many_arguments)]
     fn spawn_hosted_entry(
         &self,
+        owner_manager: SessionManager,
         session: Session,
         session_kind: SessionKind,
         parent_session_id: Option<String>,
@@ -1526,6 +1544,7 @@ impl InteractiveSessionManager {
             cwd,
             workspace_preset,
             jsonl_path,
+            owner_manager,
             session,
             rpc_sender,
             rpc_ui,

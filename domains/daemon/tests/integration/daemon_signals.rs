@@ -1687,6 +1687,7 @@ async fn signal_approval_decision_and_dm_quote_reply_race_serializes_without_dup
     // then hold `dm_thread_1` turn gate before dropping `old_signal_gate`.
     runner
         .transfer_signal_handoff_to_dm_thread(&dm_thread_1, &handoff_1, t1 + 10)
+        .await
         .unwrap();
     let dm_gate_1 = runner.lock_thread_turn_gate(&dm_thread_1).await;
     drop(old_signal_gate);

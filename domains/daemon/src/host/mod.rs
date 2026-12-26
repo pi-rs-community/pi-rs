@@ -945,6 +945,10 @@ impl DaemonSessionRunner {
         &self.store
     }
 
+    pub fn owner_active_session_count(&self) -> usize {
+        self.owner_manager.sessions().len()
+    }
+
     pub fn pairing(&self) -> &PairingService {
         &self.pairing
     }
@@ -1377,14 +1381,25 @@ impl DaemonSessionRunner {
             applied_signal_model: policy.model.clone(),
             manual_model_override,
         };
-        let mut guard = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard
-            .entry(thread.clone())
-            .or_insert_with(|| entry.clone())
-            .clone())
+        let (winner, loser) = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.entry(thread.clone()) {
+                std::collections::hash_map::Entry::Occupied(occupied) => {
+                    (occupied.get().clone(), Some(entry))
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(entry.clone());
+                    (entry, None)
+                }
+            }
+        };
+        if let Some(loser) = loser {
+            self.close_cached_session(&loser).await;
+        }
+        Ok(winner)
     }
 
     async fn acquire_session_for_thread(
@@ -1595,14 +1610,25 @@ impl DaemonSessionRunner {
             applied_signal_model,
             manual_model_override,
         };
-        let mut guard = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard
-            .entry(thread.clone())
-            .or_insert_with(|| entry.clone())
-            .clone())
+        let (winner, loser) = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.entry(thread.clone()) {
+                std::collections::hash_map::Entry::Occupied(occupied) => {
+                    (occupied.get().clone(), Some(entry))
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(entry.clone());
+                    (entry, None)
+                }
+            }
+        };
+        if let Some(loser) = loser {
+            self.close_cached_session(&loser).await;
+        }
+        Ok(winner)
     }
 
     pub(super) fn list_workspace_presets(&self) -> BTreeMap<String, NamedWorkspacePreset> {
@@ -1963,13 +1989,17 @@ impl DaemonSessionRunner {
     /// Callers running concurrently with active turns MUST serialize on
     /// `self.thread_turn_gate(&handoff.signal_thread)` first and drop that guard before acquiring
     /// `self.thread_turn_gate(dm_thread)`.
-    pub fn transfer_signal_handoff_to_dm_thread(
+    pub async fn transfer_signal_handoff_to_dm_thread(
         &self,
         dm_thread: &ThreadKey,
         handoff: &SignalCardHandoff,
         now_ms: i64,
     ) -> Result<(), DaemonError> {
-        let _ = self.transfer_signal_handoff_to_dm_thread_inner(dm_thread, handoff, now_ms)?;
+        if let Some(displaced) =
+            self.transfer_signal_handoff_to_dm_thread_inner(dm_thread, handoff, now_ms)?
+        {
+            self.close_cached_session(&displaced).await;
+        }
         Ok(())
     }
 

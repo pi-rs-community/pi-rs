@@ -2663,3 +2663,314 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
         latest_outbox.body
     );
 }
+
+struct ShutdownCountingJsHost {
+    shutdown_count: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl pi_js_plugin::JsCallbackDispatcher for ShutdownCountingJsHost {
+    async fn invoke(
+        &self,
+        invocation: pi_js_plugin::JsInvocation,
+        _context: pi_plugin::PluginContextHandle,
+    ) -> Result<Value, pi_js_plugin::JsCallbackError> {
+        if invocation.callback_id == "cb-session-shutdown" {
+            self.shutdown_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(Value::Null)
+    }
+}
+
+#[async_trait::async_trait]
+impl pi_js_plugin::JsPluginHost for ShutdownCountingJsHost {
+    async fn prepare_generation(
+        &self,
+        _request: pi_js_plugin::JsGenerationRequest,
+    ) -> Result<pi_js_plugin::JsGenerationManifest, pi_js_plugin::JsCallbackError> {
+        Ok(serde_json::from_value(json!({
+            "generationId": format!("gen-{}", uuid::Uuid::now_v7()),
+            "dynamicHooks": false,
+            "sessionPlugins": [{
+                "id": "shutdown-tracker",
+                "hooks": [{
+                    "name": "session_shutdown",
+                    "callbackId": "cb-session-shutdown"
+                }]
+            }]
+        }))
+        .unwrap())
+    }
+}
+
+#[tokio::test]
+async fn interactive_gateway_session_supports_reload_fork_and_runs_shutdown_hooks() {
+    use pi_daemon::{CreateInteractiveSessionRequest, InteractiveSessionManager, SessionKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let agent_dir = tmp.path().join("agent");
+    init_git_repo_with_files(&repo_dir, &[("README.md", "# test\n")], "init");
+    fs::create_dir_all(&agent_dir).unwrap();
+
+    let provider = MockOpenAiServer::start(vec![ScriptedTurn::Reply("hello back")]).await;
+    write_models_json(&agent_dir, &provider.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let js_host = Arc::new(ShutdownCountingJsHost {
+        shutdown_count: AtomicUsize::new(0),
+    });
+    let runner = Arc::new(
+        DaemonSessionRunner::new(cfg, store)
+            .unwrap()
+            .with_js_plugin_host(Arc::clone(&js_host) as Arc<dyn pi_js_plugin::JsPluginHost>),
+    );
+    let interactive = InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner));
+
+    let entry = interactive
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_dir.clone(),
+            workspace_preset: None,
+            model: None,
+            permission_mode: None,
+            additional_directories: Vec::new(),
+            session_kind: SessionKind::Main,
+            parent_session_id: None,
+        })
+        .await
+        .expect("create interactive session");
+
+    let prompt_resp = entry
+        .send_rpc_command(
+            json!({"type": "prompt", "message": "hello"}),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("prompt command");
+    assert_eq!(
+        prompt_resp.get("success").and_then(Value::as_bool),
+        Some(true),
+        "prompt failed: {prompt_resp}"
+    );
+    for _ in 0..100 {
+        if entry.is_idle() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(entry.is_idle(), "interactive session should settle to idle");
+
+    // 1. Reload must succeed (requires live SessionManagerInner backing Weak<SessionManagerInner>).
+    entry
+        .session()
+        .reload()
+        .await
+        .expect("managed interactive session must support reload");
+
+    // 2. Fork via RPC must succeed.
+    let fork_msgs = entry
+        .send_rpc_command(json!({"type": "get_fork_messages"}), Duration::from_secs(5))
+        .await
+        .expect("get_fork_messages");
+    let first_entry_id = fork_msgs["data"]["messages"][0]["entryId"]
+        .as_str()
+        .expect("forkable user entryId")
+        .to_owned();
+    let fork_resp = entry
+        .send_rpc_command(
+            json!({"type": "fork", "entryId": first_entry_id}),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("fork command");
+    assert_eq!(
+        fork_resp.get("success").and_then(Value::as_bool),
+        Some(true),
+        "fork failed on interactive session: {fork_resp}"
+    );
+
+    // 3. Closing/deleting the session must run `close_session` and fire `session_shutdown`.
+    let before_delete = js_host.shutdown_count.load(Ordering::SeqCst);
+    let deleted = interactive
+        .delete_session(entry.session_id())
+        .await
+        .expect("delete session");
+    assert!(deleted);
+    assert_eq!(
+        js_host.shutdown_count.load(Ordering::SeqCst),
+        before_delete + 1,
+        "deleting interactive session must invoke close_session and run session_shutdown hook"
+    );
+    runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn displaced_signal_handoff_closes_session_in_owner_manager() {
+    use pi_daemon::{OutboxDispatcher, OutboxEnqueueRequest, OutboxTarget, SignalHandoffMetadata};
+    use pi_plugin::channel::{
+        ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundReceipt,
+    };
+    use pi_plugin::{AbortSignal, Environment, PrepareContext};
+
+    struct FixedReceiptChannel;
+    #[async_trait::async_trait]
+    impl ChannelPlugin for FixedReceiptChannel {
+        type Options = ();
+        fn channel_id(&self) -> &str {
+            "feishu"
+        }
+        async fn start(
+            &self,
+            _ctx: pi_plugin::channel::ChannelRuntimeContext,
+            _signal: AbortSignal,
+        ) -> Result<(), pi_plugin::PluginError> {
+            Ok(())
+        }
+        async fn deliver(
+            &self,
+            _item: OutboundDelivery,
+            _signal: AbortSignal,
+        ) -> Result<OutboundReceipt, ChannelDeliveryError> {
+            Ok(OutboundReceipt::with_message_id("om_handoff_card_1"))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let agent_dir = tmp.path().join("agent");
+    init_git_repo_with_files(&repo_dir, &[("README.md", "# test\n")], "init");
+    fs::create_dir_all(&agent_dir).unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("dm reply"),
+        ScriptedTurn::Reply("signal reply"),
+    ])
+    .await;
+    write_models_json(&agent_dir, &provider.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let dm_thread = ThreadKey::thread("feishu", "oc_owner_dm", "om_handoff_card_1");
+    let signal_thread = ThreadKey::thread("feishu", "oc_sig_group", "bucket_sig_1");
+    pairing
+        .bind_owner("feishu", "owner-alice", &dm_thread, true, 1_000)
+        .unwrap();
+
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing);
+
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
+
+    // Populate an active cached session on `dm_thread`.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                dm_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "existing dm session".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("dm-init"),
+            1_100,
+        )
+        .unwrap();
+    let dm_claim = inbox.claim_next_ready(1_100, 4).unwrap().unwrap();
+    let _dm_out = runner.execute_claim(dm_claim).await.unwrap();
+
+    // Populate a second active cached session on `signal_thread`.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                signal_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "signal wake".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("sig-init"),
+            1_200,
+        )
+        .unwrap();
+    let sig_claim = inbox.claim_next_ready(1_200, 4).unwrap().unwrap();
+    let sig_out = runner.execute_claim(sig_claim).await.unwrap();
+    assert_eq!(runner.owner_active_session_count(), 2);
+
+    // Dispatch outbox handoff card on `feishu:oc_owner_dm` with message id `om_handoff_card_1`.
+    outbox
+        .enqueue(
+            OutboxEnqueueRequest {
+                delivery_id: None,
+                target: OutboxTarget::thread(ThreadKey::new("feishu", "oc_owner_dm")),
+                level: OutboundLevel::Urgent,
+                title: None,
+                body: "signal card".to_owned(),
+                reply_to_message_id: None,
+                approval_id: None,
+                actions: Vec::new(),
+                attachments: Vec::new(),
+                control_panel: None,
+                topic_key: None,
+                workspace: None,
+                source_session_id: Some(sig_out.session_id.clone()),
+                signal_handoff: Some(SignalHandoffMetadata {
+                    rule_id: "rule-1".to_owned(),
+                    signal_thread: signal_thread.clone(),
+                    coalesce_key: None,
+                }),
+            },
+            1_300,
+        )
+        .unwrap();
+    let prep = PrepareContext::new(Environment::empty());
+    let driver = ChannelPluginDriver::prepare(
+        &prep,
+        vec![pi_plugin::channel::ChannelPluginFactory::pinned(Arc::new(
+            FixedReceiptChannel,
+        ))],
+    )
+    .unwrap();
+    OutboxDispatcher::new(outbox.clone())
+        .dispatch_due(&driver, 1_310)
+        .await
+        .unwrap();
+
+    let handoff = runner
+        .signal_rule_store()
+        .lookup_handoff("feishu", "oc_owner_dm", "om_handoff_card_1")
+        .unwrap()
+        .expect("persisted handoff");
+
+    runner
+        .transfer_signal_handoff_to_dm_thread(&dm_thread, &handoff, 1_400)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        runner.owner_active_session_count(),
+        1,
+        "displaced dm_thread session must be closed in owner_manager rather than leaked"
+    );
+    runner.shutdown().await.unwrap();
+}

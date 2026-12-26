@@ -116,7 +116,7 @@ pub struct RemoteGatewayHandle {
     active_ws: Arc<ActiveWsRegistry>,
     interactive: Arc<InteractiveSessionManager>,
     shutdown_tx: watch::Sender<bool>,
-    server_task: tokio::task::JoinHandle<()>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
     evict_task: tokio::task::JoinHandle<()>,
     cache_invalidation_task: Option<tokio::task::JoinHandle<()>>,
     bonjour: Option<BonjourAdvertisement>,
@@ -144,8 +144,17 @@ impl RemoteGatewayHandle {
         self.active_ws.revoke_device(device_id)
     }
 
+    /// Awaits unexpected exit or panic of the underlying HTTP/WS server task so supervisors
+    /// can monitor gateway liveness alongside the main daemon engine loop.
+    pub async fn wait_server_exit(&mut self) -> Result<(), tokio::task::JoinError> {
+        match self.server_task.take() {
+            Some(task) => task.await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Signals graceful gateway shutdown and closes all active interactive sessions & sockets.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         if let Some(bonjour) = self.bonjour {
             bonjour.stop();
         }
@@ -156,7 +165,9 @@ impl RemoteGatewayHandle {
         if let Some(task) = self.cache_invalidation_task {
             task.abort();
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.server_task).await;
+        if let Some(server_task) = self.server_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+        }
     }
 }
 
@@ -309,7 +320,7 @@ impl RemoteGateway {
             active_ws,
             interactive,
             shutdown_tx,
-            server_task,
+            server_task: Some(server_task),
             evict_task,
             cache_invalidation_task,
             bonjour,

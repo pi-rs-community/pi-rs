@@ -89,7 +89,7 @@ async fn run_with_exit_code(
     }
     #[cfg(feature = "daemon")]
     if let Some(CliCommand::Daemon { command }) = &cli.command {
-        return commands::daemon::run_daemon(&cli, command).await;
+        return commands::daemon::run_daemon(&cli, command, js_host.clone()).await;
     }
     if let Some(CliCommand::Memory { command }) = &cli.command {
         return commands::memory::run_memory(&cli, command).await;
