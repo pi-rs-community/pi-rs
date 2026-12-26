@@ -111,6 +111,7 @@ async fn manifest_tool_registers_and_dispatches_through_the_public_tool_interfac
         JsGenerationManifest {
             generation_id: "js-7".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "example".to_string(),
                 tools: vec![JsToolManifest {
@@ -239,6 +240,7 @@ async fn provider_wire_hooks_chain_mutations_and_isolate_javascript_failures() {
         JsGenerationManifest {
             generation_id: "js-provider-hooks".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: Vec::new(),
             provider_plugins: vec![JsProviderPluginManifest {
                 id: "wire-hooks".to_string(),
@@ -354,6 +356,7 @@ async fn js_extension_tool_overrides_previously_registered_builtin_tool() {
         JsGenerationManifest {
             generation_id: "js-override-1".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "sikemux".to_string(),
                 tools: vec![JsToolManifest {

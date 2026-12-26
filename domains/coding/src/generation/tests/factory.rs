@@ -83,6 +83,7 @@ impl JsPluginHost for RecordingJsHost {
         Ok(pi_js_plugin::JsGenerationManifest {
             generation_id: format!("js-{generation}"),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![pi_js_plugin::JsAgentPluginManifest {
                 id: "reload-fixture".to_string(),
                 tools: Vec::new(),
@@ -1296,6 +1297,7 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
             Ok(pi_js_plugin::JsGenerationManifest {
                 generation_id: "js-custom-1".to_string(),
                 dynamic_hooks: false,
+                active_hook_mask: None,
                 agent_plugins: Vec::new(),
                 provider_plugins: Vec::new(),
                 provider_registrations: vec![pi_js_plugin::JsProviderRegistration {
@@ -2169,6 +2171,7 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
             Ok(pi_js_plugin::JsGenerationManifest {
                 generation_id: "js-memory-override".to_string(),
                 dynamic_hooks: false,
+                active_hook_mask: None,
                 agent_plugins: vec![pi_js_plugin::JsAgentPluginManifest {
                     id: "sikemux-tools".to_string(),
                     tools: vec![pi_js_plugin::JsToolManifest {
@@ -2588,6 +2591,7 @@ async fn failed_js_extension_diagnostic_is_categorized_as_extension_issue_and_om
             Ok(pi_js_plugin::JsGenerationManifest {
                 generation_id: "js-partial-1".to_string(),
                 dynamic_hooks: false,
+                active_hook_mask: None,
                 agent_plugins: vec![pi_js_plugin::JsAgentPluginManifest {
                     id: "js:1:healthy.ts".to_string(),
                     tools: Vec::new(),

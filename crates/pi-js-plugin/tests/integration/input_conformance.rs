@@ -78,6 +78,7 @@ fn dynamic_driver(dispatcher: Arc<InputDispatcher>) -> PluginDriver {
         JsGenerationManifest {
             generation_id: "dynamic-input-conformance".to_string(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "coordinator".to_string(),
                 tools: Vec::new(),
@@ -105,6 +106,7 @@ fn driver(dispatcher: Arc<InputDispatcher>, plugins: &[(&str, &[&str])]) -> Plug
         JsGenerationManifest {
             generation_id: "legacy-input-conformance".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: plugins
                 .iter()
                 .map(|(id, callbacks)| JsAgentPluginManifest {

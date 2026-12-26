@@ -76,6 +76,7 @@ fn driver(hook: &'static str, invalid: Option<Value>) -> (PluginDriver, Arc<Disp
         JsGenerationManifest {
             generation_id: "diagnostics".into(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "coordinator".into(),
                 tools: vec![],

@@ -2,7 +2,6 @@
 
 use std::io::{self, Stdout, Write as _};
 use std::path::Path;
-use std::time::Duration;
 
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -18,9 +17,7 @@ use pi_coding::ProjectTrustOption;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::Color;
-use termina::escape::osc::{ColorOrQuery, DynamicColorNumber, Osc};
 pub(crate) use termina::style::RgbColor;
-use termina::{Event as TerminaEvent, PlatformTerminal, Terminal as _};
 
 use crate::tui::extensions;
 use crate::tui::input::InputStream as EventStream;
@@ -28,7 +25,6 @@ use crate::tui::view::draw_project_trust_prompt;
 
 pub(crate) type TuiTerminal = Terminal<CrosstermBackend<io::BufWriter<Stdout>>>;
 
-const TERMINAL_COLOR_QUERY_TIMEOUT: Duration = Duration::from_millis(100);
 pub(in crate::tui) const MOUSE_SCROLL_LINES_PER_TICK: usize = 3;
 
 const TERMINAL_MODE_INACTIVE: u8 = 0;
@@ -503,11 +499,7 @@ pub(crate) struct UiPalette {
 
 impl UiPalette {
     pub(crate) fn detect() -> Self {
-        let mut colors = query_terminal_colors();
-        if colors.background.is_none() {
-            colors.background = background_from_colorfgbg();
-        }
-        Self::from_terminal_colors(colors)
+        Self::from_background(background_from_colorfgbg())
     }
 
     pub(crate) fn from_background(background: Option<RgbColor>) -> Self {
@@ -715,71 +707,12 @@ pub(in crate::tui) fn supports_osc8_hyperlinks() -> bool {
     })
 }
 
-/// Query OSC 10 (fg) and OSC 11 (bg) fenced by DA1 (`\x1b[c`), bounded by
-/// `TERMINAL_COLOR_QUERY_TIMEOUT`. ANSI palette slots (OSC 4;0..15) are queried
-/// non-blockingly once the interactive input stream is active.
-fn query_terminal_colors() -> crate::tui::system_theme::TerminalColors {
-    let mut result = crate::tui::system_theme::TerminalColors::default();
-    let Ok(mut terminal) = PlatformTerminal::new() else {
-        return result;
-    };
-    if terminal.enter_raw_mode().is_err() {
-        return result;
-    }
-    let _ = (|| -> io::Result<()> {
-        write!(terminal, "\x1b]10;?\x07\x1b]11;?\x07\x1b[c")?;
-        terminal.flush()?;
-
-        let deadline = std::time::Instant::now() + TERMINAL_COLOR_QUERY_TIMEOUT;
-        while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
-            if remaining.is_zero() {
-                break;
-            }
-            if !terminal.poll(|_| true, Some(remaining))? {
-                break;
-            }
-            let event = terminal.read(|_| true)?;
-            match event {
-                TerminaEvent::Osc(Osc::ChangeDynamicColors(
-                    DynamicColorNumber::TextForegroundColor,
-                    colors,
-                )) => {
-                    if let Some(rgb) = colors.into_iter().find_map(|c| match c {
-                        ColorOrQuery::Color(rgb) => Some(rgb),
-                        ColorOrQuery::Query => None,
-                    }) {
-                        result.foreground = Some(rgb);
-                    }
-                }
-                TerminaEvent::Osc(Osc::ChangeDynamicColors(
-                    DynamicColorNumber::TextBackgroundColor,
-                    colors,
-                )) => {
-                    if let Some(rgb) = colors.into_iter().find_map(|c| match c {
-                        ColorOrQuery::Color(rgb) => Some(rgb),
-                        ColorOrQuery::Query => None,
-                    }) {
-                        result.background = Some(rgb);
-                    }
-                }
-                TerminaEvent::Csi(termina::escape::csi::Csi::Device(
-                    termina::escape::csi::Device::DeviceAttributes(_),
-                )) => {
-                    break;
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    })();
-    let _ = terminal.enter_cooked_mode();
-    result
-}
-
-/// Emit non-blocking OSC 4;0..15 palette queries so live `InputStream` receives the
-/// terminal's 16-color palette for Tier-1 adaptive `system` theme synthesis.
+/// Emit non-blocking OSC 10 (fg), OSC 11 (bg), and OSC 4;0..15 (ANSI palette)
+/// queries once `TerminalSession` is in raw mode so `InputStream` updates the
+/// adaptive `system` theme asynchronously with 0 ms cold-start stall.
 pub(in crate::tui) fn emit_palette_query(writer: &mut impl io::Write) -> io::Result<()> {
-    let mut query = String::with_capacity(16 * 10);
+    let mut query = String::with_capacity(16 * 10 + 16);
+    query.push_str("\x1b]10;?\x07\x1b]11;?\x07");
     for idx in 0..16 {
         use std::fmt::Write as _;
         let _ = write!(query, "\x1b]4;{idx};?\x07");

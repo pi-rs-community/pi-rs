@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { join } from "node:path";
 
-import type { NativeBinding, NativeExtensionContext } from "../protocol/native-types.js";
+import type { NativeBinding, NativeExtensionContext, NativeHookBridge } from "../protocol/native-types.js";
 import type { ExtensionHost } from "../runtime/extension-host.js";
 import { WORKSPACE_DIR } from "../shared/package-info.js";
 import { loadNativeBinding } from "./native-binding.js";
@@ -274,6 +274,7 @@ export class PiNodeHost {
       return JSON.stringify({
         generationId,
         dynamicHooks: true,
+        activeHookMask: 0,
         agentPlugins: [],
         providerPlugins: [],
         providerRegistrations: [],
@@ -294,11 +295,12 @@ export class PiNodeHost {
   async #dispatchOperation(
     operation: string,
     context?: NativeExtensionContext,
+    hookBridge?: NativeHookBridge,
   ): Promise<string> {
     const fastResult = this.#tryFastEmptyDispatch(operation);
     if (fastResult !== undefined) return fastResult;
     const host = await this.loadExtensionHost();
-    return host.dispatch(operation, context);
+    return host.dispatch(operation, context, hookBridge);
   }
 
   async run(): Promise<void> {
@@ -354,8 +356,8 @@ export class PiNodeHost {
       if (rpc) process.stdout.write = diagnosticsWrite;
       try {
         const binding = this.nativeBinding ?? loadNativeBinding();
-        const code = await binding.runPi(this.arguments, (operation, context) =>
-          this.#dispatchOperation(operation, context),
+        const code = await binding.runPi(this.arguments, (operation, context, hookBridge) =>
+          this.#dispatchOperation(operation, context, hookBridge),
         );
         return code ?? 0;
       } finally {

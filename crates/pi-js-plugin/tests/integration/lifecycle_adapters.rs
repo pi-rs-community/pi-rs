@@ -245,6 +245,7 @@ fn generation(dispatcher: Arc<LifecycleDispatcher>) -> JsPluginGeneration {
         JsGenerationManifest {
             generation_id: "js-lifecycle".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "extension".to_string(),
                 tools: Vec::new(),
@@ -370,6 +371,7 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
         JsGenerationManifest {
             generation_id: "dynamic-hooks".to_string(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "extension".to_string(),
                 tools: Vec::new(),
@@ -446,6 +448,7 @@ fn duplicate_logical_commands_register_by_unique_invocation_name() {
         JsGenerationManifest {
             generation_id: "duplicate-commands".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![
                 command("first", "first-command", "shared:1"),
                 command("second", "second-command", "shared:2"),
@@ -514,6 +517,7 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
         JsGenerationManifest {
             generation_id: "dynamic-cross-lifecycle".to_string(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![empty_agent("first"), empty_agent(owner)],
             provider_plugins: vec![empty_provider("first"), empty_provider(owner)],
             provider_registrations: Vec::new(),
@@ -1040,6 +1044,7 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
         JsGenerationManifest {
             generation_id: "js-observer-batch".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![
                 JsAgentPluginManifest {
                     id: "extension-first".to_string(),
@@ -1341,6 +1346,7 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         JsGenerationManifest {
             generation_id: "deep-lifecycle".into(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "extension".into(),
                 tools: vec![],
@@ -1504,6 +1510,7 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
         JsGenerationManifest {
             generation_id: "boundaries".into(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![
                 JsAgentPluginManifest {
                     id: "one".into(),
@@ -1591,5 +1598,153 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
             .diagnostics()
             .iter()
             .any(|error| error.message.contains("unknown target"))
+    );
+}
+
+#[derive(Default)]
+struct CountingDynamicStreamDispatcher {
+    active_mask: std::sync::atomic::AtomicU64,
+    revision: std::sync::atomic::AtomicU64,
+    snapshot_hooks_calls: std::sync::atomic::AtomicUsize,
+    stream_batch_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl JsCallbackDispatcher for CountingDynamicStreamDispatcher {
+    fn active_hook_mask(&self, _generation_id: &str) -> Option<u64> {
+        Some(self.active_mask.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn hook_revision(&self, _generation_id: &str) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn snapshot_hooks(
+        &self,
+        _generation_id: &str,
+        _hook: &str,
+    ) -> Result<Option<Vec<JsHookSnapshot>>, JsCallbackError> {
+        self.snapshot_hooks_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(vec![JsHookSnapshot {
+            source_path: None,
+            plugin_id: "extension".to_string(),
+            callback_id: "stream-observer".to_string(),
+        }]))
+    }
+
+    async fn invoke(
+        &self,
+        invocation: JsInvocation,
+        _context: PluginContextHandle,
+    ) -> Result<Value, JsCallbackError> {
+        panic!("unexpected callback invocation: {invocation:?}");
+    }
+
+    async fn invoke_stream_hook_batch(
+        &self,
+        _invocation: JsStreamHookBatchInvocation,
+        _context: PluginContextHandle,
+    ) -> Result<JsHookBatchResult, JsCallbackError> {
+        self.stream_batch_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(JsHookBatchResult::default())
+    }
+}
+
+#[tokio::test]
+async fn js_extension_without_message_update_hook_triggers_zero_host_calls_on_token_deltas() {
+    let dispatcher = Arc::new(CountingDynamicStreamDispatcher {
+        active_mask: std::sync::atomic::AtomicU64::new(0),
+        revision: std::sync::atomic::AtomicU64::new(1),
+        ..Default::default()
+    });
+    let manifest: JsGenerationManifest = serde_json::from_value(json!({
+        "generationId": "js-no-message-update",
+        "dynamicHooks": true,
+        "activeHookMask": 0,
+        "agentPlugins": [{
+            "id": "extension",
+            "tools": [],
+            "commands": [],
+            "hooks": [],
+        }],
+        "providerPlugins": [],
+    }))
+    .unwrap();
+    let generation = JsPluginGeneration::prepare(manifest, dispatcher.clone()).unwrap();
+    let (driver, _) = RegistriesBuilder::new()
+        .register_plugins(generation.plugins())
+        .unwrap();
+    let (_, signal) = AbortHandle::new();
+    let stream = assistant_stream(assistant("hello"));
+
+    for idx in 0..100 {
+        driver
+            .message_update(
+                &RunId::new("stream-run"),
+                &signal,
+                MessageUpdateEvent {
+                    stream: stream.clone(),
+                    update: Arc::new(StreamEvent::TextDelta {
+                        content_index: 0,
+                        delta: format!("tok-{idx} "),
+                    }),
+                },
+            )
+            .await;
+    }
+
+    assert_eq!(
+        dispatcher
+            .snapshot_hooks_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        dispatcher
+            .stream_batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // Dynamically enabling `message_update` via atomic bitmask + revision caches `snapshot_hooks`
+    // once across all subsequent token deltas until `hook_revision` changes.
+    let message_update_bit = pi_js_plugin::js_hook_bit("message_update").unwrap();
+    dispatcher
+        .active_mask
+        .store(message_update_bit, std::sync::atomic::Ordering::SeqCst);
+    dispatcher
+        .revision
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+
+    for idx in 0..50 {
+        driver
+            .message_update(
+                &RunId::new("stream-run-active"),
+                &signal,
+                MessageUpdateEvent {
+                    stream: stream.clone(),
+                    update: Arc::new(StreamEvent::TextDelta {
+                        content_index: 0,
+                        delta: format!("active-{idx} "),
+                    }),
+                },
+            )
+            .await;
+    }
+
+    assert_eq!(
+        dispatcher
+            .snapshot_hooks_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "snapshot_hooks must be cached across all 50 token deltas at revision 2"
+    );
+    assert_eq!(
+        dispatcher
+            .stream_batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        50
     );
 }

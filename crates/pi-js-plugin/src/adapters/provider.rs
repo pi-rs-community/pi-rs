@@ -25,15 +25,18 @@ pub(crate) struct JsProviderPlugin {
 impl JsProviderPlugin {
     async fn hook_snapshot(&self, name: &'static str) -> Result<Vec<JsAgentHook>, PluginError> {
         if self.dynamic_hooks {
+            if !self.lease.is_hook_active(name) {
+                return Ok(Vec::new());
+            }
             match self.lease.snapshot_hooks(name).await {
                 Ok(Some(snapshot)) => {
                     return Ok(snapshot
-                        .into_iter()
+                        .iter()
                         .map(|hook| JsAgentHook {
-                            source_path: hook.source_path,
-                            plugin_id: PluginId::new(hook.plugin_id),
+                            source_path: hook.source_path.clone(),
+                            plugin_id: PluginId::new(hook.plugin_id.clone()),
                             name: name.to_string(),
-                            callback_id: hook.callback_id,
+                            callback_id: hook.callback_id.clone(),
                         })
                         .collect());
                 }

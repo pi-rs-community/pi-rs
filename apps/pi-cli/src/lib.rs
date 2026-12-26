@@ -226,17 +226,18 @@ async fn run(
         js_host.as_deref(),
     )
     .await?;
+    let ui_settings = if trust.trusted() {
+        settings.load(&config.settings_context(true))
+    } else {
+        startup_settings
+    };
 
     let input = if let Some(command) = &curator_command {
         Some(pi_session::SessionInput::new(command.clone()))
     } else if cli.acp || cli.mode == Some(OutputMode::Rpc) {
         None
     } else {
-        let auto_resize = settings
-            .load(&config.settings_context(trust.trusted()))
-            .effective()
-            .images
-            .auto_resize;
+        let auto_resize = ui_settings.effective().images.auto_resize;
         let arguments = cli.prompt.clone();
         // Startup @files are relative to the invocation's --cwd (or --workspace preset cwd),
         // even when a resumed session restores a different working directory.
@@ -278,7 +279,6 @@ async fn run(
     config.load_mcp_config &= !matches!(cli_mode, CliMode::Acp);
 
     let (plugin_ui, mut plugin_surface_requests) = tui::extensions::PluginUiService::channel();
-    let ui_settings = settings.load(&config.settings_context(trust.trusted()));
     plugin_surface_requests.theme = ui_settings.effective().theme.clone();
     plugin_surface_requests.external_editor = ui_settings.effective().external_editor.clone();
     plugin_surface_requests.show_images = ui_settings.effective().terminal.show_images;
@@ -308,6 +308,12 @@ async fn run(
         None
     };
 
+    let initial_settings_seed = Some(modes::InitialSettingsSeed {
+        cwd: config.cwd.clone(),
+        workspace_preset: config.workspace_preset.clone(),
+        project_trusted: trust.trusted(),
+        snapshot: ui_settings,
+    });
     let sync_policy = config.session_sync_policy;
     let (tui_overlay_launcher, tui_overlays, tui_repaint) =
         tui::ratatui_host::tui_overlay_channel();
@@ -448,6 +454,7 @@ async fn run(
                 rpc_connection,
                 json_events,
                 permissions: Some(permission_controller),
+                initial_settings: initial_settings_seed,
             },
             agent_dir,
             CliShutdown {

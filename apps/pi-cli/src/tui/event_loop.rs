@@ -19,7 +19,7 @@ use super::controller::{
 use super::platform::clipboard::{self, ClipboardWriter, SystemClipboard};
 use super::platform::input::InputStream as EventStream;
 use super::platform::terminal::{RgbColor, TerminalSession, UiPalette};
-use super::state::{App, AuthOperation, SessionRebindScope, app_for_session};
+use super::state::{App, AuthOperation, SessionRebindScope, app_for_session_with_initial_settings};
 use super::text_selection::ScreenTextSurface;
 use super::transcript::{EditPreviewDone, ToolPreviewProvider, compute_tool_edit_preview};
 use super::view::{UiAreas, draw_with_areas_and_cursor_mode_into_surface};
@@ -191,6 +191,7 @@ async fn run_loop(
         plugin_surface: mut surface_requests,
         tui_overlays: mut tui_overlay_rx,
         tui_repaint,
+        initial_settings,
         ..
     } = interactive_requests;
     if let Some(selected) = surface_requests
@@ -202,12 +203,13 @@ async fn run_loop(
     }
     let mut observation = session.observe();
     let project_trusted = is_cwd_trusted(&project_trust, &session_cwd(&session));
-    let mut app = app_for_session(
+    let mut app = app_for_session_with_initial_settings(
         &session,
         observation.snapshot(),
         &agent_dir,
         project_trusted,
         detected_palette.terminal_appearance,
+        initial_settings.as_ref(),
     );
     // CLI `--no-fullscreen` explicitly forces regular mode; otherwise honor persisted `tuiMode`.
     if !terminal.fullscreen {
@@ -328,7 +330,10 @@ async fn run_loop(
             let _ = terminal.write_program_resume_sequence(&sequence);
         }
     }
-    let _ = terminal::emit_palette_query(terminal.terminal_mut().backend_mut());
+    // Skip emitting OSC 10/11/4 color queries when an explicit named theme is configured.
+    if app.host.theme_override.is_none() {
+        let _ = terminal::emit_palette_query(terminal.terminal_mut().backend_mut());
+    }
     let mut surface = ScreenTextSurface::default();
     let mut surface_dirty = true;
     let (mut transcript_viewport_height, initial_size) =

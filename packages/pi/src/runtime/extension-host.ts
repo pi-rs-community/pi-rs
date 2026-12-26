@@ -6,7 +6,7 @@ import {
   type Invocation,
   type StreamHookBatchInvocation,
 } from "../protocol/extension.js";
-import type { NativeExtensionContext } from "../protocol/native-types.js";
+import type { NativeExtensionContext, NativeHookBridge } from "../protocol/native-types.js";
 import { isRecord } from "../shared/validation.js";
 import { createExtensionContext } from "./extension-context.js";
 import { evaluateProjectTrust, prepareGeneration } from "./generation-loader.js";
@@ -32,6 +32,7 @@ export class ExtensionHost {
   #generation = 0;
   readonly #generations = new Map<string, GenerationState>();
   readonly #hostCallbacks: HostGenerationCallbacks;
+  #hookBridge?: NativeHookBridge;
 
   constructor() {
     this.#hostCallbacks = {
@@ -40,13 +41,21 @@ export class ExtensionHost {
       },
       requireGeneration: (generationId) => this.#requireGeneration(generationId),
       retireGeneration: (generationId) => this.#retireGeneration(generationId),
+      notifyHooksChanged: (generationId, activeHookMask, hookRevision) => {
+        this.#hookBridge?.updateGenerationHooks(generationId, activeHookMask, hookRevision);
+      },
       startInvocation: (state, invocationId) => this.#startInvocation(state, invocationId),
       extensionContext: (context, generationId, signal, nativeContext, command, currentSystemPrompt, uiSignal) =>
         this.#extensionContext(context, generationId, signal, nativeContext, command, currentSystemPrompt, uiSignal),
     };
   }
 
-  async dispatch(rawOperation: string, nativeContext?: NativeExtensionContext): Promise<string> {
+  async dispatch(
+    rawOperation: string,
+    nativeContext?: NativeExtensionContext,
+    hookBridge?: NativeHookBridge,
+  ): Promise<string> {
+    if (hookBridge) this.#hookBridge = hookBridge;
     const operation = parseHostOperation(rawOperation);
     switch (operation.type) {
       case "prepareGeneration":

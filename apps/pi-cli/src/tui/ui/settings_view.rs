@@ -277,6 +277,13 @@ impl UiSettingsState {
             project_trusted,
         );
         let snapshot = SettingsManager::new(agent_dir).load(&context);
+        Self::from_snapshot(&snapshot, project_trusted)
+    }
+
+    pub(crate) fn from_snapshot(
+        snapshot: &pi_settings::SettingsSnapshot,
+        project_trusted: bool,
+    ) -> Self {
         let eff = snapshot.effective();
         Self {
             theme_name: eff

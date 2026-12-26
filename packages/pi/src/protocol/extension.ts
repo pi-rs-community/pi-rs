@@ -266,6 +266,7 @@ const discoveredResourcesSchema = z.strictObject({
 const generationManifestSchema = z.strictObject({
   generationId: z.string(),
   dynamicHooks: z.boolean().default(false),
+  activeHookMask: z.number().int().nonnegative().optional(),
   agentPlugins: z.array(
     z.strictObject({
       id: z.string(),

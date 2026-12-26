@@ -145,6 +145,7 @@ fn generation(dispatcher: Arc<Dispatcher>, plugins: &[(&str, &[&str])]) -> JsPlu
         JsGenerationManifest {
             generation_id: "context-generation".into(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: plugins
                 .iter()
                 .map(|(id, callbacks)| JsAgentPluginManifest {

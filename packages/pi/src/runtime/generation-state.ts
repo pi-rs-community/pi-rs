@@ -140,6 +140,7 @@ export interface HostGenerationCallbacks {
   registerGeneration(generationId: string, state: GenerationState): void;
   requireGeneration(generationId: string): GenerationState;
   retireGeneration(generationId: string): void;
+  notifyHooksChanged?(generationId: string, activeHookMask: number, hookRevision: number): void;
   startInvocation(state: GenerationState, invocationId: string): StartedInvocation;
   extensionContext(
     context: Record<string, unknown>,

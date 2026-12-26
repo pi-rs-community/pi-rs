@@ -311,19 +311,12 @@ fn sync_mw_entries(cache: &mut TranscriptLayoutCache, app: &App) {
     let global_dirty = cache.mw_overrides_revision != app.transcript.overrides_revision
         || cache.mw_tools_expanded != app.transcript.tools_expanded
         || cache.mw_extension_revision != ext_rev;
-    for (index, current) in app.transcript.items.iter().enumerate() {
+    for index in 0..target_len {
         let item_version = app.transcript.items.version_at(index);
         let meta_version = app.transcript.meta.version_at(index);
         let needs_refresh = global_dirty
             || index >= cache.mw_entries.len()
-            || cache.mw_versions[index] != (item_version, meta_version)
-            || matches!(
-                current,
-                TranscriptItem::Tool {
-                    state: ToolState::Pending | ToolState::Running,
-                    ..
-                }
-            );
+            || cache.mw_versions[index] != (item_version, meta_version);
         if needs_refresh
             && let Some(projected) =
                 crate::tui::ratatui_host::build_single_transcript_entry(app, index)

@@ -10,12 +10,21 @@ export interface NativeExtensionContext {
   providerStreamError?(message: string): void;
 }
 
+export interface NativeHookBridge {
+  updateGenerationHooks(
+    generationId: string,
+    activeHookMask: number,
+    hookRevision: number,
+  ): void;
+}
+
 export interface NativeBinding {
   runPi(
     arguments_: string[],
     dispatch: (
       operation: string,
       context?: NativeExtensionContext,
+      hookBridge?: NativeHookBridge,
     ) => Promise<string>,
   ): Promise<number | void>;
 }

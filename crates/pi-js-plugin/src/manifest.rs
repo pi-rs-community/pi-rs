@@ -11,12 +11,14 @@ use serde_json::Value;
 
 use crate::JsPluginError;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JsGenerationManifest {
     pub generation_id: String,
     #[serde(default)]
     pub dynamic_hooks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hook_mask: Option<u64>,
     #[serde(default)]
     pub agent_plugins: Vec<JsAgentPluginManifest>,
     #[serde(default)]
@@ -530,6 +532,29 @@ mod wire_tests {
             json!("sequential")
         );
     }
+
+    #[test]
+    fn every_known_js_hook_maps_to_a_distinct_bit_under_53_bits() {
+        let mut seen = 0_u64;
+        let total = AGENT_HOOKS.len() + super::PROVIDER_HOOKS.len() + super::SESSION_HOOKS.len();
+        assert_eq!(total, 33);
+        for name in AGENT_HOOKS
+            .iter()
+            .chain(super::PROVIDER_HOOKS.iter())
+            .chain(super::SESSION_HOOKS.iter())
+        {
+            let bit = super::js_hook_bit(name)
+                .unwrap_or_else(|| panic!("missing hook bit mapping for {name}"));
+            assert!(bit.is_power_of_two(), "non-power-of-two bit for {name}");
+            assert!(
+                bit < (1_u64 << 53),
+                "hook bit exceeds JS safe integer: {name}"
+            );
+            assert_eq!(seen & bit, 0, "duplicate hook bit for {name}");
+            seen |= bit;
+        }
+        assert_eq!(seen, (1_u64 << total) - 1);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -726,6 +751,50 @@ pub(crate) fn is_batched_agent_observer(name: &str) -> bool {
             | "tool_execution_update"
             | "tool_execution_end"
     )
+}
+
+/// Canonical 33-hook bitmask index matching `packages/pi/src/shared/hook-mask.ts`.
+pub fn js_hook_bit(hook: &str) -> Option<u64> {
+    let bit_index = match hook {
+        // Agent hooks (bits 0..16)
+        "input" => 0,
+        "before_agent_start" => 1,
+        "agent_start" => 2,
+        "agent_end" => 3,
+        "agent_settled" => 4,
+        "agent_before_settle" => 5,
+        "turn_start" => 6,
+        "turn_end" => 7,
+        "message_start" => 8,
+        "message_update" => 9,
+        "message_end" => 10,
+        "tool_execution_start" => 11,
+        "tool_execution_update" => 12,
+        "tool_execution_end" => 13,
+        "context" => 14,
+        "tool_call" => 15,
+        "tool_result" => 16,
+        // Provider hooks (bits 17..19)
+        "before_provider_request" => 17,
+        "before_provider_headers" => 18,
+        "after_provider_response" => 19,
+        // Session hooks (bits 20..32)
+        "session_start" => 20,
+        "model_select" => 21,
+        "thinking_level_select" => 22,
+        "user_bash" => 23,
+        "session_info_changed" => 24,
+        "session_before_switch" => 25,
+        "session_before_fork" => 26,
+        "session_before_compact" => 27,
+        "session_compact" => 28,
+        "session_compact_failed" => 29,
+        "session_shutdown" => 30,
+        "session_before_tree" => 31,
+        "session_tree" => 32,
+        _ => return None,
+    };
+    Some(1_u64 << bit_index)
 }
 
 const PROVIDER_HOOKS: &[&str] = &[

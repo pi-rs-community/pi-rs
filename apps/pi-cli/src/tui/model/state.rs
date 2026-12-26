@@ -757,6 +757,13 @@ pub(in crate::tui) struct SessionMirror {
     pub(in crate::tui) epoch: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(in crate::tui) struct ToolDeltaThrottleEntry {
+    pub(in crate::tui) last_sampled_at: Instant,
+    pub(in crate::tui) last_sampled_len: usize,
+    pub(in crate::tui) has_summary: bool,
+}
+
 /// Transcript entries, streaming state, expansion overrides, and live edit previews.
 pub(in crate::tui) struct TranscriptModel {
     pub(in crate::tui) items: TranscriptStore,
@@ -766,6 +773,7 @@ pub(in crate::tui) struct TranscriptModel {
     pub(in crate::tui) awaiting_assistant: bool,
     pub(in crate::tui) working_started_at: Option<Instant>,
     pub(in crate::tui) tool_started_at: HashMap<ToolCallId, Instant>,
+    pub(in crate::tui) tool_delta_throttle: HashMap<ToolCallId, ToolDeltaThrottleEntry>,
     pub(in crate::tui) bash_line: Option<usize>,
     pub(in crate::tui) tools_expanded: bool,
     pub(in crate::tui) hide_thinking_block: bool,
@@ -1070,6 +1078,7 @@ impl App {
                 awaiting_assistant,
                 working_started_at: snapshot.agent.is_running.then(Instant::now),
                 tool_started_at: HashMap::new(),
+                tool_delta_throttle: HashMap::new(),
                 bash_line,
                 tools_expanded: false,
                 hide_thinking_block: false,
@@ -1209,6 +1218,7 @@ impl App {
                 awaiting_assistant: false,
                 working_started_at: None,
                 tool_started_at: HashMap::new(),
+                tool_delta_throttle: HashMap::new(),
                 bash_line: None,
                 tools_expanded: false,
                 hide_thinking_block: false,
@@ -2131,6 +2141,7 @@ impl App {
         self.transcript.tool_scroll_offsets.clear();
         self.transcript.tool_edit_previews.clear();
         self.transcript.pending_edit_preview_jobs.clear();
+        self.transcript.tool_delta_throttle.clear();
         self.transcript.overrides_revision = self.transcript.overrides_revision.wrapping_add(1);
         self.transcript.streaming_assistant = None;
         self.transcript.awaiting_assistant = false;
@@ -2898,25 +2909,116 @@ impl App {
                         segments.push(AssistantSegment::Thinking(delta.clone()));
                     }
                 }
-                if matches!(
-                    update.as_ref(),
-                    StreamEvent::ToolCallStart { .. }
-                        | StreamEvent::ToolCallDelta { .. }
-                        | StreamEvent::ToolCallEnd { .. }
-                ) && let Some(message) = stream.snapshot()
-                {
-                    for call in message.tool_calls() {
-                        let arguments =
-                            serde_json::from_str(call.arguments.get()).unwrap_or_default();
+                match update.as_ref() {
+                    StreamEvent::ToolCallStart { id, name, .. } => {
+                        self.transcript.tool_delta_throttle.remove(id);
                         self.upsert_tool(
-                            call.id.clone(),
-                            call.name.clone(),
-                            summarize_tool_args(&arguments),
-                            format_tool_input(&arguments),
+                            id.clone(),
+                            name.clone(),
+                            None,
+                            None,
                             None,
                             ToolState::Pending,
                         );
                     }
+                    StreamEvent::ToolCallDelta { content_index, .. } => {
+                        const SUMMARY_THROTTLE_INTERVAL: Duration = Duration::from_millis(64);
+                        const SUMMARY_THROTTLE_BYTES: usize = 4 * 1024;
+                        const INITIAL_SUMMARY_SCAN_CAP: usize = 1024;
+                        if let Some(message) = stream.snapshot() {
+                            let target_call = match message.content.get(*content_index) {
+                                Some(pi_core::ContentBlock::ToolCall(call)) => Some(call.as_ref()),
+                                _ => message.content.iter().rev().find_map(|block| match block {
+                                    pi_core::ContentBlock::ToolCall(call) => Some(call.as_ref()),
+                                    _ => None,
+                                }),
+                            };
+                            if let Some(call) = target_call {
+                                let raw = call.arguments.get();
+                                let raw_len = raw.len();
+                                let now = Instant::now();
+                                let should_sample =
+                                    match self.transcript.tool_delta_throttle.get(&call.id) {
+                                        None => true,
+                                        Some(entry)
+                                            if !entry.has_summary
+                                                && raw_len <= INITIAL_SUMMARY_SCAN_CAP =>
+                                        {
+                                            true
+                                        }
+                                        Some(entry) => {
+                                            now.duration_since(entry.last_sampled_at)
+                                                >= SUMMARY_THROTTLE_INTERVAL
+                                                || raw_len.saturating_sub(entry.last_sampled_len)
+                                                    >= SUMMARY_THROTTLE_BYTES
+                                        }
+                                    };
+                                if should_sample {
+                                    let detail = serde_json::from_str(raw)
+                                        .ok()
+                                        .and_then(|args| summarize_tool_args(&args));
+                                    let has_summary = detail.is_some()
+                                        || self
+                                            .transcript
+                                            .tool_delta_throttle
+                                            .get(&call.id)
+                                            .is_some_and(|prev| prev.has_summary);
+                                    self.transcript.tool_delta_throttle.insert(
+                                        call.id.clone(),
+                                        ToolDeltaThrottleEntry {
+                                            last_sampled_at: now,
+                                            last_sampled_len: raw_len,
+                                            has_summary,
+                                        },
+                                    );
+                                    self.upsert_tool(
+                                        call.id.clone(),
+                                        call.name.clone(),
+                                        detail,
+                                        None,
+                                        None,
+                                        ToolState::Pending,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    StreamEvent::ToolCallEnd { content_index, .. } => {
+                        if let Some(message) = stream.snapshot() {
+                            let target_call = match message.content.get(*content_index) {
+                                Some(pi_core::ContentBlock::ToolCall(call)) => Some(call.as_ref()),
+                                _ => None,
+                            };
+                            if let Some(call) = target_call {
+                                self.transcript.tool_delta_throttle.remove(&call.id);
+                                let arguments =
+                                    serde_json::from_str(call.arguments.get()).unwrap_or_default();
+                                self.upsert_tool(
+                                    call.id.clone(),
+                                    call.name.clone(),
+                                    summarize_tool_args(&arguments),
+                                    format_tool_input(&arguments),
+                                    None,
+                                    ToolState::Pending,
+                                );
+                            } else {
+                                for call in message.tool_calls() {
+                                    self.transcript.tool_delta_throttle.remove(&call.id);
+                                    let arguments = serde_json::from_str(call.arguments.get())
+                                        .unwrap_or_default();
+                                    self.upsert_tool(
+                                        call.id.clone(),
+                                        call.name.clone(),
+                                        summarize_tool_args(&arguments),
+                                        format_tool_input(&arguments),
+                                        None,
+                                        ToolState::Pending,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             AgentEvent::MessageEnd {
@@ -2976,6 +3078,7 @@ impl App {
                     self.transcript.meta.insert(idx, final_meta);
                 }
                 for call in message.tool_calls() {
+                    self.transcript.tool_delta_throttle.remove(&call.id);
                     let arguments = serde_json::from_str(call.arguments.get()).unwrap_or_default();
                     self.maybe_compute_edit_preview(&call.id, &call.name, &arguments);
                     let _ = self.upsert_tool(
@@ -2995,6 +3098,7 @@ impl App {
             } => {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 self.transcript.awaiting_assistant = false;
+                self.transcript.tool_delta_throttle.remove(&tool_call_id);
                 self.transcript
                     .tool_started_at
                     .insert(tool_call_id.clone(), Instant::now());
@@ -3026,6 +3130,11 @@ impl App {
                 ..
             } => {
                 let now_ms = chrono::Utc::now().timestamp_millis();
+                self.transcript.tool_delta_throttle.remove(&tool_call_id);
+                self.transcript.tool_edit_previews.remove(&tool_call_id);
+                self.transcript
+                    .pending_edit_preview_jobs
+                    .retain(|job| job.tool_call_id != tool_call_id);
                 let observed_duration_ms = self
                     .transcript
                     .tool_started_at
@@ -3129,26 +3238,46 @@ impl App {
     ) -> usize {
         if let Some(idx) = self.transcript.items.iter().rposition(
             |item| matches!(item, TranscriptItem::Tool { id: current_id, .. } if current_id == &id),
-        ) && let Some(TranscriptItem::Tool {
-            name: current_name,
-            detail: current_detail,
-            input: current_input,
-            output: current_output,
-            state: current_state,
-            ..
-        }) = self.transcript.items.get_mut(idx)
-        {
-            *current_name = name;
-            if detail.is_some() {
-                *current_detail = detail;
+        ) {
+            let needs_item_mutation = match self.transcript.items.get(idx) {
+                Some(TranscriptItem::Tool {
+                    name: current_name,
+                    detail: current_detail,
+                    input: current_input,
+                    output: current_output,
+                    state: current_state,
+                    ..
+                }) => {
+                    *current_name != name
+                        || (detail.is_some() && *current_detail != detail)
+                        || (input.is_some() && *current_input != input)
+                        || (output.is_some() && *current_output != output)
+                        || *current_state != state
+                }
+                _ => false,
+            };
+            if needs_item_mutation
+                && let Some(TranscriptItem::Tool {
+                    name: current_name,
+                    detail: current_detail,
+                    input: current_input,
+                    output: current_output,
+                    state: current_state,
+                    ..
+                }) = self.transcript.items.get_mut(idx)
+            {
+                *current_name = name;
+                if detail.is_some() {
+                    *current_detail = detail;
+                }
+                if input.is_some() {
+                    *current_input = input;
+                }
+                if output.is_some() {
+                    *current_output = output;
+                }
+                *current_state = state;
             }
-            if input.is_some() {
-                *current_input = input;
-            }
-            if output.is_some() {
-                *current_output = output;
-            }
-            *current_state = state;
             let active_run_id = self.session.active_run_id.clone();
             if active_run_id.is_some() {
                 self.transcript.meta.update_if_changed(idx, |m| {
@@ -3199,6 +3328,24 @@ pub(in crate::tui) fn app_for_session(
     project_trusted: bool,
     terminal_appearance: TerminalAppearance,
 ) -> App {
+    app_for_session_with_initial_settings(
+        session,
+        snapshot,
+        agent_dir,
+        project_trusted,
+        terminal_appearance,
+        None,
+    )
+}
+
+pub(in crate::tui) fn app_for_session_with_initial_settings(
+    session: &Session,
+    snapshot: &AgentSessionSnapshot,
+    agent_dir: &Path,
+    project_trusted: bool,
+    terminal_appearance: TerminalAppearance,
+    initial_settings: Option<&crate::modes::InitialSettingsSeed>,
+) -> App {
     let mut app = App::new(session, snapshot);
     app.host.agent_dir = Some(agent_dir.to_path_buf());
     app.viewport.appearance.set(terminal_appearance);
@@ -3206,12 +3353,21 @@ pub(in crate::tui) fn app_for_session(
     let cwd = crate::tui::event_loop::session_cwd(session);
     let (workspace_preset, _) =
         pi_coding::parse_workspace_preset_metadata(session.history().header().metadata.as_deref());
-    app.host.ui_settings = settings_view::UiSettingsState::load_with_preset(
-        agent_dir,
-        &cwd,
-        project_trusted,
-        workspace_preset.as_deref(),
-    );
+    app.host.ui_settings = match initial_settings {
+        Some(seed)
+            if seed.project_trusted == project_trusted
+                && seed.cwd == cwd
+                && seed.workspace_preset.as_deref() == workspace_preset.as_deref() =>
+        {
+            settings_view::UiSettingsState::from_snapshot(&seed.snapshot, project_trusted)
+        }
+        _ => settings_view::UiSettingsState::load_with_preset(
+            agent_dir,
+            &cwd,
+            project_trusted,
+            workspace_preset.as_deref(),
+        ),
+    };
     for discovered_theme in session.runtime_inventory().theme_paths() {
         if !app.host.ui_settings.extra_themes.contains(discovered_theme) {
             app.host

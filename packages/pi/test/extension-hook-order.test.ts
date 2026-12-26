@@ -93,3 +93,71 @@ for (const [hook, kind] of [
     })
   }
 }
+
+test('ExtensionHost publishes activeHookMask (including bit 32 session_tree) and live hookRevision updates via NativeHookBridge', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-rs-hook-mask-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const extPath = join(root, 'dynamic-mask.ts')
+  await writeFile(extPath, `
+    export default function (pi: any) {
+      let stopStream: (() => void) | undefined;
+      let stopTree: (() => void) | undefined;
+      pi.on("before_agent_start", () => undefined);
+      pi.registerCommand("enable-stream", {
+        handler: () => {
+          stopStream = pi.on("message_update", () => undefined);
+          stopTree = pi.on("session_tree", () => undefined);
+        },
+      });
+      pi.registerCommand("disable-stream", {
+        handler: () => {
+          stopStream?.();
+          stopTree?.();
+        },
+      });
+    }
+  `)
+
+  const updates: { generationId: string; activeHookMask: number; hookRevision: number }[] = []
+  const hookBridge = {
+    updateGenerationHooks(generationId: string, activeHookMask: number, hookRevision: number) {
+      updates.push({ generationId, activeHookMask, hookRevision })
+    },
+  }
+  const host = new ExtensionHost()
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: { projectTrusted: true, extensionPaths: [extPath], mode: 'print' },
+  }), undefined, hookBridge))
+  t.after(() => host.dispatch(JSON.stringify({ type: 'retireGeneration', generationId: manifest.generationId })))
+
+  // Initially only before_agent_start (bit 1 = 2) is active; message_update (bit 9) is 0.
+  assert.equal(manifest.activeHookMask, 1 << 1)
+  assert.equal(updates.length, 0, 'prepareGeneration mutations must not fire post-init bridge updates')
+
+  const invokeCommand = async (name: string, id: string) => {
+    const cmd = manifest.agentPlugins[0]?.commands.find(c => c.name === name)
+    assert.ok(cmd)
+    await host.dispatch(JSON.stringify({
+      type: 'invoke',
+      invocation: {
+        invocationId: id,
+        generationId: manifest.generationId,
+        callbackId: cmd.callbackId,
+        kind: 'command',
+        payload: { arguments: '', context: {} },
+      },
+    }), undefined, hookBridge)
+  }
+
+  await invokeCommand('enable-stream', 'cmd-1')
+  assert.equal(updates.length, 2)
+  const expectedWithStreamAndTree = Number((1n << 1n) | (1n << 9n) | (1n << 32n))
+  assert.equal(updates[1]!.activeHookMask, expectedWithStreamAndTree)
+  assert.ok(updates[1]!.hookRevision > updates[0]!.hookRevision)
+
+  await invokeCommand('disable-stream', 'cmd-2')
+  assert.equal(updates.length, 4)
+  assert.equal(updates[3]!.activeHookMask, 1 << 1)
+  assert.ok(updates[3]!.hookRevision > updates[2]!.hookRevision)
+})

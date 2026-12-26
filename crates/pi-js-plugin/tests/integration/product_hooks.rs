@@ -70,6 +70,7 @@ fn driver(hooks: &[&str], dispatcher: Arc<Dispatcher>) -> PluginDriver {
         JsGenerationManifest {
             generation_id: "product-hooks".into(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: Vec::new(),
             provider_plugins: Vec::new(),
             provider_registrations: Vec::new(),

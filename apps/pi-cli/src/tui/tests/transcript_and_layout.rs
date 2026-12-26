@@ -3444,3 +3444,211 @@ fn expanded_tool_scroll_preserves_bordered_presentation_frame_and_bottom_indicat
     assert_eq!(rendered.scroll_regions[0].line_end, 12);
     assert_eq!(rendered.scroll_regions[0].offset, 4);
 }
+
+struct MutableToolCallStream(std::sync::Mutex<pi_core::AssistantMessage>);
+
+impl pi_core::AssistantStreamView for MutableToolCallStream {
+    fn snapshot(&self) -> Option<pi_core::AssistantMessage> {
+        Some(self.0.lock().unwrap().clone())
+    }
+}
+
+#[test]
+fn tool_call_delta_defers_pretty_input_and_deduplicates_item_versions_until_end() {
+    let mut app = demo_app();
+    app.transcript.items.clear();
+
+    let call_id = ToolCallId::new("call-delta-throttle");
+    let make_msg = |raw_args: &str| pi_core::AssistantMessage {
+        duration_ms: None,
+        thinking_level: None,
+        content: vec![ContentBlock::ToolCall(Box::new(pi_core::ToolCall {
+            id: call_id.clone(),
+            name: "write".to_string(),
+            arguments: serde_json::value::RawValue::from_string(raw_args.to_string())
+                .unwrap()
+                .into(),
+            thought_signature: None,
+            namespace: None,
+        }))],
+        api: "test".to_string(),
+        provider: pi_core::ProviderId::new("openai"),
+        model: pi_core::ModelId::new("gpt-5"),
+        provider_thinking_level: None,
+        response_model: None,
+        response_id: None,
+        diagnostics: None,
+        usage: pi_core::Usage::default(),
+        stop_reason: StopReason::ToolUse,
+        error_message: None,
+        deferred: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        timestamp_ms: 1,
+    };
+
+    let shared = Arc::new(MutableToolCallStream(std::sync::Mutex::new(make_msg("{}"))));
+    let stream = pi_core::AssistantStream::new(
+        pi_core::AssistantStreamId::new("tool-delta-stream"),
+        shared.clone(),
+    );
+
+    app.apply_session_event(AgentSessionEvent::Agent(Box::new(
+        AgentEvent::MessageUpdate {
+            stream: stream.clone(),
+            update: Arc::new(pi_core::StreamEvent::ToolCallStart {
+                content_index: 0,
+                id: call_id.clone(),
+                name: "write".to_string(),
+            }),
+        },
+    )));
+
+    match app.transcript.items.first() {
+        Some(TranscriptItem::Tool { input, .. }) => {
+            assert!(
+                input.is_none(),
+                "ToolCallStart must not format pretty JSON input before ToolCallEnd: {input:?}"
+            );
+        }
+        other => panic!("expected pending tool item, got {other:?}"),
+    }
+
+    // First delta establishes the file path summary.
+    *shared.0.lock().unwrap() = make_msg(r#"{"path":"src/main.rs","content":"a"}"#);
+    app.apply_session_event(AgentSessionEvent::Agent(Box::new(
+        AgentEvent::MessageUpdate {
+            stream: stream.clone(),
+            update: Arc::new(pi_core::StreamEvent::ToolCallDelta {
+                content_index: 0,
+                arguments_delta: r#""path":"src/main.rs","content":"a""#.to_string(),
+            }),
+        },
+    )));
+    let version_after_summary = app.transcript.items.version_at(0);
+
+    // Subsequent small deltas (< 4 KiB within 64 ms) must neither run pretty-JSON formatting
+    // nor bump item_version while the summary has not changed.
+    let mut content = String::from("a");
+    for _ in 0..20 {
+        content.push_str("0123456789");
+        *shared.0.lock().unwrap() = make_msg(&format!(
+            r#"{{"path":"src/main.rs","content":"{content}"}}"#
+        ));
+        app.apply_session_event(AgentSessionEvent::Agent(Box::new(
+            AgentEvent::MessageUpdate {
+                stream: stream.clone(),
+                update: Arc::new(pi_core::StreamEvent::ToolCallDelta {
+                    content_index: 0,
+                    arguments_delta: "0123456789".to_string(),
+                }),
+            },
+        )));
+    }
+
+    assert_eq!(
+        app.transcript.items.version_at(0),
+        version_after_summary,
+        "throttled ToolCallDelta updates with unchanged summary must not bump item_version"
+    );
+    if let Some(TranscriptItem::Tool { input, .. }) = app.transcript.items.first() {
+        assert!(
+            input.is_none(),
+            "ToolCallDelta must defer pretty-JSON input formatting until ToolCallEnd"
+        );
+    }
+
+    // ToolCallEnd computes the final pretty-formatted input.
+    app.apply_session_event(AgentSessionEvent::Agent(Box::new(
+        AgentEvent::MessageUpdate {
+            stream,
+            update: Arc::new(pi_core::StreamEvent::ToolCallEnd {
+                content_index: 0,
+                thought_signature: None,
+            }),
+        },
+    )));
+    match app.transcript.items.first() {
+        Some(TranscriptItem::Tool {
+            detail,
+            input: Some(formatted),
+            ..
+        }) => {
+            assert_eq!(detail.as_deref(), Some("src/main.rs"));
+            assert!(
+                formatted.contains("\"path\": \"src/main.rs\""),
+                "{formatted}"
+            );
+        }
+        other => panic!("expected formatted tool input on ToolCallEnd, got {other:?}"),
+    }
+}
+
+#[test]
+fn running_tool_spinner_ticks_reuse_synced_mw_entry_and_evict_edit_previews_on_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("lib.rs");
+    std::fs::write(&target, "pub fn old_name() {}\n").unwrap();
+
+    let mut app = demo_app();
+    app.transcript.tool_preview_provider = Some(Arc::new(crate::modes::CodingToolPreviewProvider));
+    app.transcript.async_edit_previews = false;
+    app.session.cwd = dir.path().to_string_lossy().into_owned();
+    app.transcript.items.clear();
+
+    let call_id = ToolCallId::new("call-running-mw");
+    app.apply_session_event(AgentSessionEvent::Agent(Box::new(
+        AgentEvent::ToolExecutionStart {
+            tool_call_id: call_id.clone(),
+            tool_name: "edit".to_string(),
+            args: raw_json(serde_json::json!({
+                "path": "lib.rs",
+                "oldText": "pub fn old_name() {}",
+                "newText": "pub fn new_name() {}"
+            })),
+        },
+    )));
+    assert!(app.transcript.tool_edit_previews.contains_key(&call_id));
+
+    let detail_ptr = |app: &App| {
+        super::layout_cache::with_synced_mw_entries(app, |entries| match &entries[0].kind {
+            pi_plugin::ratatui::TranscriptEntryKind::Tool { detail, .. } => {
+                detail.as_deref().expect("tool detail").as_ptr() as usize
+            }
+            other => panic!("expected projected tool entry, got {other:?}"),
+        })
+    };
+
+    let first_ptr = detail_ptr(&app);
+    app.update(AppMessage::AnimationTick);
+    app.update(AppMessage::AnimationTick);
+    let second_ptr = detail_ptr(&app);
+    assert_eq!(
+        first_ptr, second_ptr,
+        "spinner animation ticks must not re-clone running tool entries in sync_mw_entries when versions are unchanged"
+    );
+
+    app.apply_session_event(AgentSessionEvent::Agent(Box::new(
+        AgentEvent::ToolExecutionEnd {
+            tool_call_id: call_id.clone(),
+            tool_name: "edit".to_string(),
+            result: Box::new(pi_core::ToolResult {
+                details: Some(raw_json(serde_json::json!({
+                    "diff": "-1 pub fn old_name() {}\n+1 pub fn new_name() {}",
+                    "firstChangedLine": 1
+                }))),
+                ..pi_core::ToolResult::text("Updated lib.rs")
+            }),
+            is_error: false,
+            duration_ms: Some(2),
+        },
+    )));
+
+    assert!(
+        !app.transcript.tool_edit_previews.contains_key(&call_id),
+        "ToolExecutionEnd must evict cached tool_edit_previews for completed call"
+    );
+    let screen = render_app(&app, 90, 20);
+    assert!(screen.contains("-1 pub fn old_name() {}"), "{screen}");
+    assert!(screen.contains("+1 pub fn new_name() {}"), "{screen}");
+}

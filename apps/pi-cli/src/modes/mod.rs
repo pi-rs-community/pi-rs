@@ -19,6 +19,13 @@ use tokio::sync::mpsc;
 use crate::cli::{Cli, OutputMode};
 use crate::tui;
 
+pub(crate) struct InitialSettingsSeed {
+    pub(crate) cwd: PathBuf,
+    pub(crate) workspace_preset: Option<String>,
+    pub(crate) project_trusted: bool,
+    pub(crate) snapshot: pi_settings::SettingsSnapshot,
+}
+
 pub(crate) struct InteractiveRequestReceivers {
     pub(crate) project_trust: mpsc::UnboundedReceiver<ProjectTrustPromptRequest>,
     pub(crate) plugin_surface: tui::extensions::SurfaceReceiver,
@@ -27,6 +34,7 @@ pub(crate) struct InteractiveRequestReceivers {
     pub(crate) rpc_connection: Option<pi_rpc::ui::RpcConnection>,
     pub(crate) json_events: Option<json::JsonEventStream>,
     pub(crate) permissions: Option<std::sync::Arc<pi_permissions::InteractivePermissionController>>,
+    pub(crate) initial_settings: Option<InitialSettingsSeed>,
 }
 
 pub(crate) struct CliShutdown<'a> {
