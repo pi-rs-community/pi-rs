@@ -659,11 +659,54 @@ async fn sessions_list_handler(
         .map_err(daemon_err_to_api)?;
     if !state.allowed_roots.is_empty() {
         let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-        sessions.retain(|summary| {
-            fs::canonicalize(&summary.cwd).is_ok_and(|canonical_cwd| {
+        let agent_dir = &state.interactive.base_config().agent_dir;
+        let mut allowed_sessions = Vec::with_capacity(sessions.len());
+        for summary in sessions {
+            let cwd_allowed = fs::canonicalize(&summary.cwd).is_ok_and(|canonical_cwd| {
                 is_canonical_path_allowed(&canonical_cwd, &state.allowed_roots, &canonical_allowed)
-            })
-        });
+            });
+            if !cwd_allowed {
+                continue;
+            }
+            if let Some(preset) = summary
+                .workspace_preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && workspace_api::validate_workspace_preset_allowed(
+                    agent_dir,
+                    preset,
+                    &state.allowed_roots,
+                    &canonical_allowed,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(ref jsonl_path) = summary.jsonl_path
+                && let Ok(meta) = pi_session_jsonl::jsonl_metadata(jsonl_path)
+                && state
+                    .interactive
+                    .validate_jsonl_meta_allowed(&meta, &state.allowed_roots, &canonical_allowed)
+                    .is_err()
+            {
+                continue;
+            }
+            if summary.in_memory
+                && let Some(live) = state
+                    .interactive
+                    .get_live_session(&summary.session_id)
+                    .await
+                && state
+                    .interactive
+                    .validate_live_entry_allowed(&live, &state.allowed_roots, &canonical_allowed)
+                    .is_err()
+            {
+                continue;
+            }
+            allowed_sessions.push(summary);
+        }
+        sessions = allowed_sessions;
     }
     Ok(Json(SessionsResponse { sessions }))
 }

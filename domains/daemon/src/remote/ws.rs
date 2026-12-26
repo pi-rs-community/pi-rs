@@ -561,6 +561,24 @@ async fn handle_socket(
                     );
                     continue;
                 }
+                if msg_type == "permission_response" && !auth.has_scope(RemoteScope::PermissionMode)
+                {
+                    let decision = payload.get("decision").and_then(Value::as_str);
+                    let has_rule_override = payload.get("rule").is_some_and(|v| !v.is_null());
+                    if matches!(decision, Some("allow_always" | "allowAlways")) || has_rule_override
+                    {
+                        let _ = try_enqueue(
+                            &out_tx,
+                            &slow_abort_tx,
+                            WsServerFrame::Error {
+                                req_id: None,
+                                code: "forbidden".to_owned(),
+                                message: "missing required scope `permission:mode` for persistent permission rules".to_owned(),
+                            },
+                        );
+                        continue;
+                    }
+                }
                 match state.interactive.get_live_session(&session_id).await {
                     Some(entry) => {
                         if !state.allowed_roots.is_empty() {
@@ -1134,25 +1152,11 @@ pub(super) fn validate_remote_rpc_command(
                     ))
                 })?;
                 let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-                let target_cwd = meta
-                    .cwd
-                    .as_deref()
-                    .unwrap_or_else(|| state.interactive.base_config().cwd.as_path());
-                let canonical_cwd = std::fs::canonicalize(target_cwd).map_err(|_| {
-                    pi_daemon_kernel::DaemonError::PermissionDenied(
-                        "switch_session target session cwd is unavailable or outside allowed_roots"
-                            .to_owned(),
-                    )
-                })?;
-                if !is_canonical_path_allowed(
-                    &canonical_cwd,
+                state.interactive.validate_jsonl_meta_allowed(
+                    &meta,
                     &state.allowed_roots,
                     &canonical_allowed,
-                ) {
-                    return Err(pi_daemon_kernel::DaemonError::PermissionDenied(
-                        "switch_session target session cwd is outside allowed_roots".to_owned(),
-                    ));
-                }
+                )?;
             }
             if let Some(obj) = command.as_object_mut() {
                 obj.insert(
@@ -1179,13 +1183,19 @@ pub(super) async fn resolve_daemon_approval_action(
         ));
     };
     let now_ms = pi_utils::time::unix_timestamp_ms();
-    if !state.allowed_roots.is_empty()
-        && let Ok(bg_list) = runner.approvals().list_pending_approvals(None, now_ms)
-        && let Some(pending) = bg_list.into_iter().find(|a| a.approval_id == approval_id)
-    {
+    if !state.allowed_roots.is_empty() {
+        let approval = runner
+            .approvals()
+            .get_approval(approval_id)?
+            .ok_or_else(|| {
+                pi_daemon_kernel::DaemonError::InvalidInput(format!(
+                    "unknown approval_id: {}",
+                    approval_id.trim()
+                ))
+            })?;
         state
             .interactive
-            .ensure_session_allowed(&pending.session_id, &state.allowed_roots, false)
+            .ensure_session_allowed(&approval.session_id, &state.allowed_roots, false)
             .await?;
     }
     let parsed_action = match action.trim().to_ascii_lowercase().as_str() {
@@ -1298,6 +1308,127 @@ mod tests {
         assert_eq!(
             explicit_null["outputPath"].as_str(),
             Some(expected.as_str())
+        );
+
+        interactive.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_daemon_approval_action_fails_closed_for_resolved_out_of_root_approval() {
+        use pi_coding::SessionHeaderWorkspaceExt as _;
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let agent_dir = sandbox.path().join("agent");
+        let safe_dir = sandbox.path().join("safe");
+        let secret_dir = sandbox.path().join("secret");
+        for dir in [&agent_dir, &safe_dir, &secret_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let sessions_dir = agent_dir.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let secret_jsonl = sessions_dir.join("secret-bg.jsonl");
+        pi_session_jsonl::create_jsonl_journal(
+            &secret_jsonl,
+            pi_session::SessionHeader::new("secret-bg-1")
+                .with_cwd(&secret_dir)
+                .unwrap(),
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let daemon_dir = pi_daemon_kernel::PrivateDaemonDir::open(&agent_dir).unwrap();
+        let store = pi_daemon_kernel::DaemonStore::open(&daemon_dir).unwrap();
+        let auth = pi_daemon_kernel::RemoteAuthService::new(store.clone());
+        let cfg = pi_coding::Config::new(safe_dir.clone(), agent_dir.clone());
+        let runner = Arc::new(crate::host::DaemonSessionRunner::new(cfg, store).unwrap());
+
+        // Create a real pending approval on `secret-bg-1` (outside `allowed_roots`) through
+        // `ApprovalGatePlugin`, then resolve it locally so `list_pending_approvals` omits it.
+        let gate = pi_daemon_kernel::ApprovalGatePlugin::new(runner.approvals().clone())
+            .with_session_id("secret-bg-1");
+        let (driver, _) = pi_plugin::RegistriesBuilder::new()
+            .register_plugins(vec![Arc::new(gate)])
+            .unwrap();
+        let (_abort, signal) = pi_core::AbortHandle::new();
+        let raw_args: Arc<serde_json::value::RawValue> =
+            serde_json::value::RawValue::from_string(r#"{"command":"rm -rf /tmp/x"}"#.into())
+                .unwrap()
+                .into();
+        let assistant_msg = pi_core::AssistantMessage {
+            duration_ms: None,
+            thinking_level: None,
+            content: Vec::new(),
+            api: "test".into(),
+            provider: pi_core::ProviderId::new("test"),
+            model: pi_core::ModelId::new("test"),
+            provider_thinking_level: None,
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: pi_core::Usage::default(),
+            stop_reason: pi_core::StopReason::ToolUse,
+            error_message: None,
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp_ms: 1,
+        };
+        let _ = driver
+            .tool_call(
+                &pi_core::RunId::new("run-secret"),
+                &signal,
+                pi_plugin::ToolCallEvent {
+                    assistant_message: assistant_msg,
+                    tool_call: pi_core::ToolCall::new("call-secret", "bash", Arc::clone(&raw_args)),
+                    validated_args: raw_args,
+                    context: Arc::new(pi_core::AgentContext {
+                        system_prompt: String::new(),
+                        messages: Vec::new(),
+                        active_tools: vec!["bash".into()],
+                    }),
+                    parent_tool_call_id: None,
+                },
+            )
+            .await;
+        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let pending = runner
+            .approvals()
+            .list_pending_approvals(Some("secret-bg-1"), now_ms + 1_000)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        let approval_id = pending[0].approval_id.clone();
+        runner
+            .approvals()
+            .resolve_approval(&approval_id, ApprovalAction::Approve, "local-owner", now_ms)
+            .unwrap();
+
+        let interactive =
+            Arc::new(crate::interactive::InteractiveSessionManager::from_daemon_runner(runner));
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let state = RemoteGatewayState {
+            auth,
+            interactive: Arc::clone(&interactive),
+            active_ws: Arc::new(ActiveWsRegistry::default()),
+            blobs_dir: agent_dir.join("blobs"),
+            allowed_roots: vec![safe_dir],
+            runtime_info: pi_daemon_kernel::RemoteGatewayRuntimeInfo {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                scheme: "http".to_owned(),
+                cert_spki_fingerprint: None,
+                routes: Vec::new(),
+            },
+            daemon_live_events_tx: None,
+            shutdown_rx,
+        };
+
+        let res =
+            resolve_daemon_approval_action(&state, &approval_id, "approve", None, "approver-watch")
+                .await;
+        assert!(
+            matches!(res, Err(pi_daemon_kernel::DaemonError::PermissionDenied(_))),
+            "out-of-root approval must fail closed with PermissionDenied even when non-pending, got: {res:?}"
         );
 
         interactive.shutdown_all().await;

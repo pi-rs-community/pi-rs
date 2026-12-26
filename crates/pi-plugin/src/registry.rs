@@ -56,7 +56,7 @@ pub struct RegistriesBuilder {
     typed_catalog_replacements: HashSet<(crate::ModelType, ProviderId)>,
     tool_presenters: Vec<(PluginId, Arc<dyn crate::ToolPresenter>)>,
     message_presenters: Vec<(PluginId, Arc<dyn crate::MessagePresenter>)>,
-    terminal_permission_gate: Option<(PluginId, Arc<dyn crate::TerminalPermissionGate>)>,
+    terminal_permission_gates: Vec<(PluginId, Arc<dyn crate::TerminalPermissionGate>)>,
     extensions: Vec<RegisteredExtension>,
 }
 
@@ -166,7 +166,7 @@ impl RegistriesBuilder {
         owner: PluginId,
         gate: Arc<dyn crate::TerminalPermissionGate>,
     ) {
-        self.terminal_permission_gate = Some((owner, gate));
+        self.terminal_permission_gates.push((owner, gate));
     }
 
     /// Registers a feature-independent generation extension under a named slot.
@@ -419,9 +419,66 @@ impl RegistriesBuilder {
                 self.tool_presenters,
                 self.message_presenters,
             )),
-            terminal_permission_gate: self.terminal_permission_gate.map(|(_, gate)| gate),
+            terminal_permission_gate: freeze_terminal_permission_gates(
+                self.terminal_permission_gates,
+            ),
             extensions: self.extensions.into(),
         }
+    }
+}
+
+struct ChainedTerminalPermissionGate {
+    gates: Vec<Arc<dyn crate::TerminalPermissionGate>>,
+}
+
+#[async_trait::async_trait]
+impl crate::TerminalPermissionGate for ChainedTerminalPermissionGate {
+    async fn check(
+        &self,
+        tool_name: &str,
+        final_args: &Arc<serde_json::value::RawValue>,
+        ctx: &crate::ToolContext,
+    ) -> std::result::Result<Option<crate::ToolCallPatch>, crate::ToolError> {
+        let mut current_args = Arc::clone(final_args);
+        let mut combined: Option<crate::ToolCallPatch> = None;
+        for gate in &self.gates {
+            if let Some(patch) = gate.check(tool_name, &current_args, ctx).await? {
+                if let Some(ref next_args) = patch.arguments {
+                    current_args = Arc::clone(next_args);
+                }
+                let stop = patch.block.is_some() || patch.suspend.is_some();
+                match &mut combined {
+                    None => combined = Some(patch),
+                    Some(acc) => {
+                        if patch.arguments.is_some() {
+                            acc.arguments = patch.arguments;
+                        }
+                        if patch.block.is_some() {
+                            acc.block = patch.block;
+                        }
+                        if patch.suspend.is_some() {
+                            acc.suspend = patch.suspend;
+                        }
+                    }
+                }
+                if stop {
+                    break;
+                }
+            }
+        }
+        Ok(combined)
+    }
+}
+
+fn freeze_terminal_permission_gates(
+    mut gates: Vec<(PluginId, Arc<dyn crate::TerminalPermissionGate>)>,
+) -> Option<Arc<dyn crate::TerminalPermissionGate>> {
+    match gates.len() {
+        0 => None,
+        1 => gates.pop().map(|(_, gate)| gate),
+        _ => Some(Arc::new(ChainedTerminalPermissionGate {
+            gates: gates.into_iter().map(|(_, gate)| gate).collect(),
+        })),
     }
 }
 

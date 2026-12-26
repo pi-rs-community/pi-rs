@@ -335,10 +335,10 @@ impl InvocationNestedExecutor {
         if signal.is_aborted() {
             return Err(ToolError::Aborted);
         }
-        let terminal_permission_gate = registries
-            .terminal_permission_gate()
-            .cloned()
-            .or_else(|| self.terminal_permission_gate.clone());
+        let terminal_permission_gate = self
+            .terminal_permission_gate
+            .clone()
+            .or_else(|| registries.terminal_permission_gate().cloned());
         let scheduler = ToolScheduler {
             registries,
             plugins,

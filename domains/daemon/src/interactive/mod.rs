@@ -786,7 +786,7 @@ impl InteractiveSessionManager {
         Ok(())
     }
 
-    fn validate_jsonl_meta_allowed(
+    pub(crate) fn validate_jsonl_meta_allowed(
         &self,
         meta: &pi_session_jsonl::JsonlSessionMetadata,
         allowed_roots: &[PathBuf],

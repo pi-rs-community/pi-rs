@@ -281,16 +281,23 @@ impl JournalWriter {
                 self.sync_count += 1;
             }
         }
+        enum AppendFault {
+            WriteOrSync(io::Error),
+            ExternalChange(io::Error),
+        }
+
         let pre_append_len = self.stamp.len;
-        let write_result = (|| -> io::Result<()> {
+        let write_result = (|| -> std::result::Result<(), AppendFault> {
             let file = self.file.as_mut().expect("journal writer was opened");
-            file.write_all(encoded)?;
+            file.write_all(encoded).map_err(AppendFault::WriteOrSync)?;
             if sync {
                 #[cfg(test)]
                 if std::mem::take(&mut self.fail_sync) {
-                    return Err(io::Error::other("injected journal sync failure"));
+                    return Err(AppendFault::WriteOrSync(io::Error::other(
+                        "injected journal sync failure",
+                    )));
                 }
-                file.sync_data()?;
+                file.sync_data().map_err(AppendFault::WriteOrSync)?;
                 #[cfg(test)]
                 {
                     self.sync_count += 1;
@@ -299,21 +306,30 @@ impl JournalWriter {
             } else {
                 self.needs_sync = true;
             }
-            let next = FileStamp::read(&file.metadata()?);
+            let next = FileStamp::read(&file.metadata().map_err(AppendFault::WriteOrSync)?);
             if next.len != pre_append_len.saturating_add(encoded.len() as u64)
-                || !path_matches_stamp(&self.identity, path, &next)?
+                || !path_matches_stamp(&self.identity, path, &next)
+                    .map_err(AppendFault::WriteOrSync)?
             {
-                return Err(changed_file());
+                return Err(AppendFault::ExternalChange(changed_file()));
             }
             self.stamp = next;
             Ok(())
         })();
 
-        if let Err(err) = write_result {
-            self.rollback_failed_append(path, pre_append_len);
-            return Err(err);
+        match write_result {
+            Ok(()) => Ok(()),
+            Err(AppendFault::WriteOrSync(err)) => {
+                self.rollback_failed_append(path, pre_append_len);
+                Err(err)
+            }
+            Err(AppendFault::ExternalChange(err)) => {
+                // External concurrent writers modified the journal: drop our open handle and
+                // leave both the file contents and `self.stamp` intact so callers must reopen.
+                self.file = None;
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     fn rollback_failed_append(&mut self, path: &Path, pre_append_len: u64) {
@@ -448,6 +464,72 @@ mod tests {
         assert_eq!(
             on_disk,
             "{\"kind\":\"header\"}\n{\"seq\":1,\"recovered\":true}\n"
+        );
+    }
+
+    #[test]
+    fn concurrent_external_append_returns_changed_file_without_truncating_external_bytes() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut saw_mid_append_race = false;
+
+        for round in 0..64 {
+            let path = dir.path().join(format!("concurrent-{round}.jsonl"));
+            {
+                let mut seed = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                seed.write_all(b"{\"kind\":\"header\"}\n").unwrap();
+                seed.sync_data().unwrap();
+            }
+            let file = OpenOptions::new().append(true).open(&path).unwrap();
+            let mut writer = JournalWriter::created(file).unwrap();
+            let barrier = Barrier::new(2);
+            let done = AtomicBool::new(false);
+
+            let external_line = format!("{{\"seq\":1,\"external\":{round}}}\n");
+            let local_line = format!("{{\"seq\":1,\"local\":{round}}}\n");
+
+            std::thread::scope(|scope| {
+                let path_ref = &path;
+                let barrier_ref = &barrier;
+                let done_ref = &done;
+                let ext_bytes = external_line.as_bytes();
+                scope.spawn(move || {
+                    let mut external = OpenOptions::new().append(true).open(path_ref).unwrap();
+                    barrier_ref.wait();
+                    if !done_ref.load(Ordering::Acquire) {
+                        external.write_all(ext_bytes).unwrap();
+                    }
+                });
+
+                barrier.wait();
+                let res = writer.append(&path, local_line.as_bytes(), true);
+                done.store(true, Ordering::Release);
+
+                if let Err(err) = res {
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                    let on_disk = std::fs::read_to_string(&path).unwrap();
+                    if on_disk.contains(&local_line) || !on_disk.contains(&external_line) {
+                        saw_mid_append_race = true;
+                    }
+                    assert!(
+                        on_disk.contains(&external_line),
+                        "JournalWriter truncated externally committed bytes on changed_file() in round {round}: {on_disk:?}"
+                    );
+                }
+            });
+            if saw_mid_append_race {
+                break;
+            }
+        }
+        assert!(
+            saw_mid_append_race,
+            "expected at least one round to hit post-precheck concurrent external append"
         );
     }
 }

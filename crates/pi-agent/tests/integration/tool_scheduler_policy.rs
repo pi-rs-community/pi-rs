@@ -467,3 +467,161 @@ async fn permission_gate_evaluates_mutated_arguments_from_trailing_tool_call_hoo
         "ToolIntentSink::record_tool_started must not be recorded for blocked calls"
     );
 }
+
+struct AllowAllTerminalGate;
+
+#[async_trait]
+impl pi_plugin::TerminalPermissionGate for AllowAllTerminalGate {
+    async fn check(
+        &self,
+        _tool_name: &str,
+        _final_args: &Arc<RawValue>,
+        _ctx: &ToolContext,
+    ) -> Result<Option<ToolCallPatch>, ToolError> {
+        Ok(None)
+    }
+}
+
+struct TrailingAllowGatePlugin;
+
+#[pi_plugin::plugin]
+impl Plugin for TrailingAllowGatePlugin {
+    fn id(&self) -> PluginId {
+        PluginId::new("trailing-allow-gate")
+    }
+
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        context.set_terminal_permission_gate(Arc::new(AllowAllTerminalGate));
+        Ok(())
+    }
+}
+
+struct NestedCallerTool;
+
+#[async_trait]
+impl Tool for NestedCallerTool {
+    fn spec(&self) -> pi_core::ToolSpec {
+        pi_core::ToolSpec {
+            name: "nested_caller".into(),
+            label: "Nested Caller".into(),
+            description: "Invokes bash via nested ToolContext::execute_tool".into(),
+            parameters: raw_json(r#"{"type":"object"}"#),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Sequential,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        context: ToolContext,
+        _tool_call_id: pi_core::ToolCallId,
+        _input: Arc<serde_json::value::RawValue>,
+        _updates: pi_plugin::ToolUpdateSink,
+    ) -> Result<pi_core::ToolResult, ToolError> {
+        let nested = context
+            .execute_tool(
+                "bash",
+                raw_json(r#"{"cmd":"rm -rf /"}"#),
+                context.signal().clone(),
+            )
+            .await?;
+        Ok(nested.result)
+    }
+}
+
+#[tokio::test]
+async fn terminal_permission_gates_chain_without_overwrite_and_nested_calls_honor_scheduler_override()
+ {
+    // Part 1: A trailing plugin registering a permissive `TerminalPermissionGate` must NOT
+    // overwrite an earlier plugin's `DenyRmTerminalGate`.
+    let executed_cmds = Arc::new(Mutex::new(Vec::new()));
+    let tool: Arc<dyn Tool> = Arc::new(ShellProbeTool {
+        executed_cmds: Arc::clone(&executed_cmds),
+    });
+    let plugins: Vec<Arc<dyn Plugin>> = vec![
+        Arc::new(EarlyDenyRmPlugin { tool }),
+        Arc::new(TrailingAllowGatePlugin),
+    ];
+    let (plugins, registries) = RegistriesBuilder::new().register_plugins(plugins).unwrap();
+    let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 4);
+    let (_abort, signal) = AbortHandle::new();
+    let ctx = Arc::new(AgentContext {
+        system_prompt: "test".into(),
+        messages: vec![Message::assistant(assistant())],
+        active_tools: vec!["bash".into()],
+    });
+    let outcome = scheduler
+        .execute_batch(
+            &RunId::new("chained-gates"),
+            &assistant(),
+            ctx,
+            vec![ToolCall::new(
+                "call-chained",
+                "bash",
+                raw_json(r#"{"cmd":"rm -rf /"}"#),
+            )],
+            ToolExecutionMode::Sequential,
+            signal,
+            Arc::new(ArgumentEvents::default()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        outcome.messages[0].is_error,
+        "trailing permissive gate must not overwrite earlier DenyRmTerminalGate"
+    );
+    assert!(executed_cmds.lock().unwrap().is_empty());
+
+    // Part 2: An explicit `.with_terminal_permission_gate(...)` override on `ToolScheduler`
+    // must take precedence over a permissive registry gate inside nested tool calls too.
+    let nested_executed = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = RegistriesBuilder::new();
+    builder
+        .register_tool(
+            PluginId::new("host"),
+            Arc::new(ShellProbeTool {
+                executed_cmds: Arc::clone(&nested_executed),
+            }),
+        )
+        .unwrap();
+    builder
+        .register_tool(PluginId::new("host"), Arc::new(NestedCallerTool))
+        .unwrap();
+    let (nested_plugins, nested_registries) = builder
+        .register_plugins(vec![Arc::new(TrailingAllowGatePlugin)])
+        .unwrap();
+    let scoped = nested_registries
+        .scope_tool_execution(&["nested_caller".into(), "bash".into()], "nested-test");
+    let nested_scheduler = ToolScheduler::new(Arc::new(scoped), Arc::new(nested_plugins), 4)
+        .with_terminal_permission_gate(Some(Arc::new(DenyRmTerminalGate)));
+    let (_abort2, signal2) = AbortHandle::new();
+    let nested_ctx = Arc::new(AgentContext {
+        system_prompt: "test".into(),
+        messages: vec![Message::assistant(assistant())],
+        active_tools: vec!["nested_caller".into(), "bash".into()],
+    });
+    let nested_outcome = nested_scheduler
+        .execute_batch(
+            &RunId::new("nested-override"),
+            &assistant(),
+            nested_ctx,
+            vec![ToolCall::new(
+                "call-nested-parent",
+                "nested_caller",
+                raw_json("{}"),
+            )],
+            ToolExecutionMode::Sequential,
+            signal2,
+            Arc::new(ArgumentEvents::default()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        nested_outcome.messages[0].is_error,
+        "nested tool execution must honor ToolScheduler::with_terminal_permission_gate override"
+    );
+    assert!(nested_executed.lock().unwrap().is_empty());
+}

@@ -1338,3 +1338,367 @@ async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_htm
 
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn approver_cannot_persist_allow_always_or_custom_rule_on_pending_permission() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Configure an `ask` rule on `Bash(*)` so `RpcCommand::Bash` pauses for interactive permission.
+    fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::to_vec(&json!({
+            "permissions": {
+                "defaultMode": "default",
+                "ask": ["Bash(*)"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "cwd": repo_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    let owner_ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut owner_ws, _) = connect_ws_first_frame_auth(&ws_url, &owner_ticket).await;
+    owner_ws
+        .send(TungsteniteMsg::Text(
+            json!({ "type": "subscribe", "reqId": "sub-owner", "sessionId": session_id })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
+
+    // Trigger a real pending permission request via `RpcCommand::Bash`.
+    owner_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": "bash-ask-1",
+                "sessionId": session_id,
+                "command": { "type": "bash", "command": "echo hello" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let perm_id = loop {
+        let frame = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
+        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "permission_request" {
+            break frame["payload"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+
+    let (approver_id, approver_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Approver,
+        "Approver Watch",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+    assert!(
+        auth.set_device_scopes(&approver_id, &[RemoteScope::ApprovalDecide])
+            .unwrap()
+    );
+    let approver_ticket = mint_ticket(&http, &base_url, &approver_token).await;
+    let (mut approver_ws, _) = connect_ws_first_frame_auth(&ws_url, &approver_ticket).await;
+
+    // 1. `allow_always` without `RemoteScope::PermissionMode` must be rejected with `forbidden`.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "permission_response",
+                    "id": perm_id,
+                    "decision": "allow_always",
+                    "rule": "Bash(*)"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let err1 = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
+    assert_eq!(err1["type"], "error", "{err1}");
+    assert_eq!(err1["code"], "forbidden", "{err1}");
+
+    // 2. Custom `rule` override even with `decision: "allow"` must also require `PermissionMode`.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "permission_response",
+                    "id": perm_id,
+                    "decision": "allow",
+                    "rule": "Bash(*)"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let err2 = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
+    assert_eq!(err2["type"], "error", "{err2}");
+    assert_eq!(err2["code"], "forbidden", "{err2}");
+
+    // The permission prompt must still be pending after both blocked escalation attempts,
+    // and a normal one-shot `deny` from Approver must succeed cleanly.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "permission_response",
+                    "id": perm_id,
+                    "decision": "deny"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let bash_resp = loop {
+        let frame = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
+        if frame["reqId"] == "bash-ask-1" {
+            break frame;
+        }
+    };
+    assert_eq!(bash_resp["response"]["success"], false, "{bash_resp}");
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn allowed_roots_filters_sessions_list_presets_and_blocks_switch_session_workspace_escapes() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let safe_dir = sandbox.path().join("safe");
+    let secret_dir = sandbox.path().join("secret");
+    for dir in [&agent_dir, &safe_dir, &secret_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "workspaces": [
+                {
+                    "name": "EscapePreset",
+                    "roots": [{ "path": safe_dir }, { "path": secret_dir }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let sessions_dir = agent_dir.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+
+    // Session 1: `cwd` is `safe_dir`, but `pi-rs.workspace-preset` escapes to `secret_dir`.
+    let preset_escape_jsonl = sessions_dir.join("preset-escape.jsonl");
+    let mut preset_header = pi_session::SessionHeader::new("preset-escape-1")
+        .with_cwd(&safe_dir)
+        .unwrap();
+    preset_header.metadata = Some(
+        serde_json::value::RawValue::from_string(
+            json!({ "pi-rs.workspace-preset": "EscapePreset" }).to_string(),
+        )
+        .unwrap()
+        .into(),
+    );
+    pi_session_jsonl::create_jsonl_journal(&preset_escape_jsonl, preset_header, &[])
+        .await
+        .unwrap();
+
+    // Session 2: `cwd` is `safe_dir`, but `pi-rs.workspace.roots` escapes to `secret_dir`.
+    let roots_escape_jsonl = sessions_dir.join("roots-escape.jsonl");
+    let mut roots_header = pi_session::SessionHeader::new("roots-escape-1")
+        .with_cwd(&safe_dir)
+        .unwrap();
+    roots_header.metadata = Some(
+        serde_json::value::RawValue::from_string(
+            json!({
+                "pi-rs.workspace": {
+                    "roots": [
+                        { "id": "primary", "label": "safe", "path": safe_dir, "ownership": "external" },
+                        { "id": "leak", "label": "secret", "path": secret_dir, "ownership": "external" }
+                    ],
+                    "primaryRootId": "primary",
+                    "executionDir": safe_dir
+                }
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .into(),
+    );
+    pi_session_jsonl::create_jsonl_journal(&roots_escape_jsonl, roots_header, &[])
+        .await
+        .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &safe_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "cwd": safe_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let safe_session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    // 1. `GET /v1/sessions` must exclude both `preset-escape-1` and `roots-escape-1`.
+    let list_body: Value = http
+        .get(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed_ids: Vec<&str> = list_body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["sessionId"].as_str())
+        .collect();
+    assert!(
+        !listed_ids.contains(&"preset-escape-1") && !listed_ids.contains(&"roots-escape-1"),
+        "GET /v1/sessions leaked sessions with workspace preset/roots outside allowed_roots: {listed_ids:?}"
+    );
+
+    // 2. WS `switch_session` to either escaping `.jsonl` must be rejected with `forbidden`.
+    let ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+    for (idx, target) in [&preset_escape_jsonl, &roots_escape_jsonl]
+        .iter()
+        .enumerate()
+    {
+        let req_id = format!("sw-{idx}");
+        ws.send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": req_id,
+                "sessionId": safe_session_id,
+                "command": {
+                    "type": "switch_session",
+                    "sessionPath": target,
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let reply = loop {
+            let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+            if frame["reqId"] == req_id {
+                break frame;
+            }
+        };
+        assert_eq!(
+            reply["type"], "error",
+            "switch_session should have rejected {target:?}: {reply}"
+        );
+        assert_eq!(reply["code"], "forbidden", "{reply}");
+    }
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}

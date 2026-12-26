@@ -3610,22 +3610,35 @@ fn running_tool_spinner_ticks_reuse_synced_mw_entry_and_evict_edit_previews_on_e
     )));
     assert!(app.transcript.tool_edit_previews.contains_key(&call_id));
 
-    let detail_ptr = |app: &App| {
+    let entry_snapshot = |app: &App| {
         super::layout_cache::with_synced_mw_entries(app, |entries| match &entries[0].kind {
-            pi_plugin::ratatui::TranscriptEntryKind::Tool { detail, .. } => {
-                detail.as_deref().expect("tool detail").as_ptr() as usize
-            }
+            pi_plugin::ratatui::TranscriptEntryKind::Tool {
+                detail,
+                started_elapsed_ms,
+                ..
+            } => (
+                detail.as_deref().expect("tool detail").as_ptr() as usize,
+                started_elapsed_ms.unwrap_or(0),
+            ),
             other => panic!("expected projected tool entry, got {other:?}"),
         })
     };
 
-    let first_ptr = detail_ptr(&app);
+    let (first_ptr, _first_elapsed) = entry_snapshot(&app);
+    *app.transcript
+        .tool_started_at
+        .get_mut(&call_id)
+        .expect("running tool start timestamp") = Instant::now() - Duration::from_millis(2_500);
     app.update(AppMessage::AnimationTick);
     app.update(AppMessage::AnimationTick);
-    let second_ptr = detail_ptr(&app);
+    let (second_ptr, second_elapsed) = entry_snapshot(&app);
     assert_eq!(
         first_ptr, second_ptr,
         "spinner animation ticks must not re-clone running tool entries in sync_mw_entries when versions are unchanged"
+    );
+    assert!(
+        second_elapsed >= 2_000,
+        "sync_mw_entries must update started_elapsed_ms in-place for Tidy running tool timers, got {second_elapsed}ms"
     );
 
     app.apply_session_event(AgentSessionEvent::Agent(Box::new(

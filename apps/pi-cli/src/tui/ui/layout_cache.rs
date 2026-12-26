@@ -317,17 +317,33 @@ fn sync_mw_entries(cache: &mut TranscriptLayoutCache, app: &App) {
         let needs_refresh = global_dirty
             || index >= cache.mw_entries.len()
             || cache.mw_versions[index] != (item_version, meta_version);
-        if needs_refresh
-            && let Some(projected) =
+        if needs_refresh {
+            if let Some(projected) =
                 crate::tui::ratatui_host::build_single_transcript_entry(app, index)
-        {
-            if index < cache.mw_entries.len() {
-                cache.mw_entries[index] = projected;
-                cache.mw_versions[index] = (item_version, meta_version);
-            } else {
-                cache.mw_entries.push(projected);
-                cache.mw_versions.push((item_version, meta_version));
+            {
+                if index < cache.mw_entries.len() {
+                    cache.mw_entries[index] = projected;
+                    cache.mw_versions[index] = (item_version, meta_version);
+                } else {
+                    cache.mw_entries.push(projected);
+                    cache.mw_versions.push((item_version, meta_version));
+                }
             }
+        } else if let Some(entry) = cache.mw_entries.get_mut(index)
+            && let pi_plugin::ratatui::TranscriptEntryKind::Tool {
+                id,
+                state:
+                    pi_plugin::ratatui::TranscriptToolState::Pending
+                    | pi_plugin::ratatui::TranscriptToolState::Running,
+                started_elapsed_ms,
+                ..
+            } = &mut entry.kind
+        {
+            *started_elapsed_ms = app
+                .transcript
+                .tool_started_at
+                .get(id)
+                .map(|started| started.elapsed().as_millis() as u64);
         }
     }
     cache.mw_overrides_revision = app.transcript.overrides_revision;
