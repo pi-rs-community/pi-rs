@@ -276,7 +276,19 @@ impl<'de> serde::Deserializer<'de> for PathTrackingValue {
     where
         V: Visitor<'de>,
     {
-        self.0.deserialize_enum(name, variants, visitor)
+        match self.0 {
+            Value::String(variant) => visitor.visit_enum(variant.into_deserializer()),
+            Value::Object(map) if map.len() == 1 => {
+                let (variant, payload) = map.into_iter().next().expect("single entry");
+                visitor
+                    .visit_enum(PathEnumAccess {
+                        variant: variant.clone(),
+                        value: Some(payload),
+                    })
+                    .map_err(|err| de::Error::custom(format!("{variant}: {err}")))
+            }
+            other => other.deserialize_enum(name, variants, visitor),
+        }
     }
 
     forward_to_value! {
@@ -310,6 +322,91 @@ impl<'de> serde::Deserializer<'de> for PathTrackingValue {
     }
 }
 
+struct PathEnumAccess {
+    variant: String,
+    value: Option<Value>,
+}
+
+impl<'de> de::EnumAccess<'de> for PathEnumAccess {
+    type Error = serde_json::Error;
+    type Variant = PathVariantAccess;
+
+    fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+    where
+        V: DeserializeSeed<'de>,
+    {
+        let val = seed.deserialize(self.variant.into_deserializer())?;
+        Ok((val, PathVariantAccess { value: self.value }))
+    }
+}
+
+struct PathVariantAccess {
+    value: Option<Value>,
+}
+
+impl<'de> de::VariantAccess<'de> for PathVariantAccess {
+    type Error = serde_json::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        match self.value {
+            Some(value) => serde::Deserialize::deserialize(PathTrackingValue(value)),
+            None => Ok(()),
+        }
+    }
+
+    fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value, Self::Error>
+    where
+        T: DeserializeSeed<'de>,
+    {
+        match self.value {
+            Some(value) => seed.deserialize(PathTrackingValue(value)),
+            None => Err(de::Error::invalid_type(
+                de::Unexpected::UnitVariant,
+                &"newtype variant",
+            )),
+        }
+    }
+
+    fn tuple_variant<V>(self, _len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        match self.value {
+            Some(Value::Array(items)) => visitor.visit_seq(PathSeqAccess {
+                iter: items.into_iter().enumerate(),
+            }),
+            Some(other) => serde::Deserializer::deserialize_any(PathTrackingValue(other), visitor),
+            None => Err(de::Error::invalid_type(
+                de::Unexpected::UnitVariant,
+                &"tuple variant",
+            )),
+        }
+    }
+
+    fn struct_variant<V>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: Visitor<'de>,
+    {
+        match self.value {
+            Some(Value::Object(map)) => visitor.visit_map(PathMapAccess {
+                iter: map.into_iter(),
+                pending: None,
+            }),
+            Some(other) => serde::Deserializer::deserialize_any(PathTrackingValue(other), visitor),
+            None => Err(de::Error::invalid_type(
+                de::Unexpected::UnitVariant,
+                &"struct variant",
+            )),
+        }
+    }
+}
+
+const MAX_YAML_DEPTH: usize = 64;
+
 fn parse_yaml_document(yaml: &str) -> Result<Value, FrontmatterError> {
     let lines: Vec<&str> = yaml.split('\n').collect();
     let mut index = 0;
@@ -318,7 +415,7 @@ fn parse_yaml_document(yaml: &str) -> Result<Value, FrontmatterError> {
         return Ok(Value::Null);
     }
     let root_indent = line_indent(lines[index])?;
-    let value = parse_block_node(&lines, &mut index, root_indent)?;
+    let value = parse_block_node(&lines, &mut index, root_indent, 0)?;
     skip_ignorable_lines(&lines, &mut index)?;
     if index < lines.len() {
         return Err(FrontmatterError::new(format!(
@@ -364,7 +461,11 @@ fn parse_block_node(
     lines: &[&str],
     index: &mut usize,
     indent: usize,
+    depth: usize,
 ) -> Result<Value, FrontmatterError> {
+    if depth >= MAX_YAML_DEPTH {
+        return Err(FrontmatterError::new("maximum YAML nesting depth exceeded"));
+    }
     skip_ignorable_lines(lines, index)?;
     if *index >= lines.len() {
         return Ok(Value::Null);
@@ -376,15 +477,15 @@ fn parse_block_node(
     }
     let content = &line[current_indent..];
     if is_sequence_item(content) {
-        parse_block_sequence(lines, index, current_indent)
+        parse_block_sequence(lines, index, current_indent, depth + 1)
     } else if split_mapping_entry(content)?.is_some() {
-        parse_block_mapping(lines, index, current_indent)
+        parse_block_mapping(lines, index, current_indent, depth + 1)
     } else {
         *index += 1;
         if let Some(block_header) = parse_block_scalar_header(content)? {
             parse_block_scalar(lines, index, current_indent, block_header)
         } else {
-            parse_inline_value(content)
+            parse_value_with_continuations(lines, index, current_indent, content, depth + 1)
         }
     }
 }
@@ -402,7 +503,11 @@ fn parse_block_sequence(
     lines: &[&str],
     index: &mut usize,
     seq_indent: usize,
+    depth: usize,
 ) -> Result<Value, FrontmatterError> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(FrontmatterError::new("maximum YAML nesting depth exceeded"));
+    }
     let mut items = Vec::new();
     while *index < lines.len() {
         skip_ignorable_lines(lines, index)?;
@@ -431,7 +536,7 @@ fn parse_block_sequence(
             skip_ignorable_lines(lines, index)?;
             if *index < lines.len() && line_indent(lines[*index])? > seq_indent {
                 let child_indent = line_indent(lines[*index])?;
-                items.push(parse_block_node(lines, index, child_indent)?);
+                items.push(parse_block_node(lines, index, child_indent, depth)?);
             } else {
                 items.push(Value::Null);
             }
@@ -444,16 +549,25 @@ fn parse_block_sequence(
         if let Some(block_header) = parse_block_scalar_header(raw_item)? {
             items.push(parse_block_scalar(lines, index, seq_indent, block_header)?);
         } else if let Some((key, val_rest)) = split_mapping_entry(raw_item)? {
+            if depth + 1 > MAX_YAML_DEPTH {
+                return Err(FrontmatterError::new("maximum YAML nesting depth exceeded"));
+            }
             let mut map = Map::new();
-            let value = parse_mapping_entry_value(lines, index, item_indent, val_rest)?;
+            let value = parse_mapping_entry_value(lines, index, item_indent, val_rest, depth + 1)?;
             map.insert(key, value);
             skip_ignorable_lines(lines, index)?;
             if *index < lines.len() && line_indent(lines[*index])? == item_indent {
-                parse_block_mapping_into(lines, index, item_indent, &mut map)?;
+                parse_block_mapping_into(lines, index, item_indent, &mut map, depth + 1)?;
             }
             items.push(Value::Object(map));
         } else {
-            items.push(parse_inline_value(raw_item)?);
+            items.push(parse_value_with_continuations(
+                lines,
+                index,
+                seq_indent + 1,
+                raw_item,
+                depth,
+            )?);
         }
     }
     Ok(Value::Array(items))
@@ -463,9 +577,10 @@ fn parse_block_mapping(
     lines: &[&str],
     index: &mut usize,
     map_indent: usize,
+    depth: usize,
 ) -> Result<Value, FrontmatterError> {
     let mut map = Map::new();
-    parse_block_mapping_into(lines, index, map_indent, &mut map)?;
+    parse_block_mapping_into(lines, index, map_indent, &mut map, depth)?;
     Ok(Value::Object(map))
 }
 
@@ -474,7 +589,11 @@ fn parse_block_mapping_into(
     index: &mut usize,
     map_indent: usize,
     map: &mut Map<String, Value>,
+    depth: usize,
 ) -> Result<(), FrontmatterError> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(FrontmatterError::new("maximum YAML nesting depth exceeded"));
+    }
     while *index < lines.len() {
         skip_ignorable_lines(lines, index)?;
         if *index >= lines.len() {
@@ -506,7 +625,7 @@ fn parse_block_mapping_into(
             )));
         }
         *index += 1;
-        let value = parse_mapping_entry_value(lines, index, map_indent, val_rest)?;
+        let value = parse_mapping_entry_value(lines, index, map_indent, val_rest, depth)?;
         map.insert(key, value);
     }
     Ok(())
@@ -517,6 +636,7 @@ fn parse_mapping_entry_value(
     index: &mut usize,
     map_indent: usize,
     val_rest: &str,
+    depth: usize,
 ) -> Result<Value, FrontmatterError> {
     let trimmed = val_rest.trim_start_matches([' ', '\t']);
     if let Some(block_header) = parse_block_scalar_header(trimmed)? {
@@ -530,14 +650,14 @@ fn parse_mapping_entry_value(
         }
         let next_indent = line_indent(lines[*index])?;
         if next_indent > map_indent {
-            return parse_block_node(lines, index, next_indent);
+            return parse_block_node(lines, index, next_indent, depth);
         }
         if next_indent == map_indent && is_sequence_item(&lines[*index][next_indent..]) {
-            return parse_block_sequence(lines, index, next_indent);
+            return parse_block_sequence(lines, index, next_indent, depth + 1);
         }
         return Ok(Value::Null);
     }
-    parse_inline_value(trimmed)
+    parse_value_with_continuations(lines, index, map_indent + 1, trimmed, depth)
 }
 
 fn split_mapping_entry(content: &str) -> Result<Option<(String, &str)>, FrontmatterError> {
@@ -752,45 +872,258 @@ fn fold_block_lines(lines: &[&str]) -> String {
     out
 }
 
-fn parse_inline_value(raw: &str) -> Result<Value, FrontmatterError> {
+fn scan_flow_line_balance<'a>(
+    line: &'a str,
+    balance: &mut i32,
+    in_single: &mut bool,
+    in_double: &mut bool,
+) -> &'a str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if *in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                *in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if *in_double {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'"' {
+                *in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return &line[..i];
+        }
+        match b {
+            b'\'' => *in_single = true,
+            b'"' => *in_double = true,
+            b'[' | b'{' => *balance += 1,
+            b']' | b'}' => *balance -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn fold_multiline_quoted_lines(
+    first_line: &str,
+    lines: &[&str],
+    index: &mut usize,
+    quote: char,
+) -> String {
+    let mut combined = String::from(first_line.trim_end_matches([' ', '\t']));
+    let mut blank_run = 0usize;
+    while *index < lines.len() {
+        let raw_line = lines[*index];
+        *index += 1;
+        let trimmed_ws = raw_line.trim_matches([' ', '\t']);
+        if trimmed_ws.is_empty() {
+            blank_run += 1;
+            continue;
+        }
+        let escaped_newline = quote == '"' && {
+            let backslashes = combined.bytes().rev().take_while(|&b| b == b'\\').count();
+            backslashes % 2 == 1
+        };
+        if escaped_newline {
+            combined.pop();
+        } else if blank_run > 0 {
+            for _ in 0..blank_run {
+                combined.push('\n');
+            }
+        } else {
+            combined.push(' ');
+        }
+        blank_run = 0;
+        let closed = if quote == '"' {
+            let mut esc = false;
+            let mut found = false;
+            for ch in trimmed_ws.chars() {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' {
+                    esc = true;
+                } else if ch == '"' {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else {
+            let mut chars = trimmed_ws.chars().peekable();
+            let mut found = false;
+            while let Some(ch) = chars.next() {
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        let _ = chars.next();
+                    } else {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        combined.push_str(trimmed_ws);
+        if closed {
+            break;
+        }
+    }
+    combined
+}
+
+fn parse_value_with_continuations(
+    lines: &[&str],
+    index: &mut usize,
+    min_continuation_indent: usize,
+    raw: &str,
+    depth: usize,
+) -> Result<Value, FrontmatterError> {
     let trimmed = raw.trim_start_matches([' ', '\t']);
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(Value::Null);
     }
     if trimmed.starts_with('[') || trimmed.starts_with('{') {
-        let mut cursor = FlowCursor::new(trimmed);
-        let value = cursor.parse_flow_value()?;
-        cursor.skip_ws();
-        let rest = cursor.remaining();
-        if !rest.is_empty() && !rest.starts_with('#') {
-            return Err(FrontmatterError::new(format!(
-                "unexpected trailing tokens after YAML flow collection: {rest:?}"
-            )));
+        let mut balance = 0i32;
+        let mut in_single = false;
+        let mut in_double = false;
+        let first = scan_flow_line_balance(trimmed, &mut balance, &mut in_single, &mut in_double);
+        if balance <= 0 && !in_single && !in_double {
+            return parse_inline_flow(first, depth);
         }
-        return Ok(value);
+        let mut joined = String::from(first);
+        while *index < lines.len() && (balance > 0 || in_single || in_double) {
+            let next_line = lines[*index];
+            *index += 1;
+            let piece =
+                scan_flow_line_balance(next_line, &mut balance, &mut in_single, &mut in_double);
+            joined.push('\n');
+            joined.push_str(piece);
+        }
+        return parse_inline_flow(&joined, depth);
     }
     if trimmed.starts_with('"') {
-        let (decoded, rest) = parse_double_quoted_prefix(trimmed)?;
-        let rest = rest.trim_start_matches([' ', '\t']);
-        if !rest.is_empty() && !rest.starts_with('#') {
-            return Err(FrontmatterError::new(format!(
-                "unexpected trailing tokens after double-quoted YAML string: {rest:?}"
-            )));
-        }
-        return Ok(Value::String(decoded));
+        return match parse_double_quoted_prefix(trimmed) {
+            Ok((decoded, rest)) => {
+                let rest = rest.trim_start_matches([' ', '\t']);
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return Err(FrontmatterError::new(format!(
+                        "unexpected trailing tokens after double-quoted YAML string: {rest:?}"
+                    )));
+                }
+                Ok(Value::String(decoded))
+            }
+            Err(_) if *index < lines.len() => {
+                let folded = fold_multiline_quoted_lines(trimmed, lines, index, '"');
+                let (decoded, rest) = parse_double_quoted_prefix(&folded)?;
+                let rest = rest.trim_start_matches([' ', '\t']);
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return Err(FrontmatterError::new(format!(
+                        "unexpected trailing tokens after double-quoted YAML string: {rest:?}"
+                    )));
+                }
+                Ok(Value::String(decoded))
+            }
+            Err(err) => Err(err),
+        };
     }
     if trimmed.starts_with('\'') {
-        let (decoded, rest) = parse_single_quoted_prefix(trimmed)?;
-        let rest = rest.trim_start_matches([' ', '\t']);
-        if !rest.is_empty() && !rest.starts_with('#') {
-            return Err(FrontmatterError::new(format!(
-                "unexpected trailing tokens after single-quoted YAML string: {rest:?}"
-            )));
-        }
-        return Ok(Value::String(decoded));
+        return match parse_single_quoted_prefix(trimmed) {
+            Ok((decoded, rest)) => {
+                let rest = rest.trim_start_matches([' ', '\t']);
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return Err(FrontmatterError::new(format!(
+                        "unexpected trailing tokens after single-quoted YAML string: {rest:?}"
+                    )));
+                }
+                Ok(Value::String(decoded))
+            }
+            Err(_) if *index < lines.len() => {
+                let folded = fold_multiline_quoted_lines(trimmed, lines, index, '\'');
+                let (decoded, rest) = parse_single_quoted_prefix(&folded)?;
+                let rest = rest.trim_start_matches([' ', '\t']);
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return Err(FrontmatterError::new(format!(
+                        "unexpected trailing tokens after single-quoted YAML string: {rest:?}"
+                    )));
+                }
+                Ok(Value::String(decoded))
+            }
+            Err(err) => Err(err),
+        };
     }
-    let without_comment = strip_unquoted_comment(trimmed).trim();
-    parse_plain_scalar(without_comment)
+
+    let first_plain = strip_unquoted_comment(trimmed).trim();
+    let mut scalar: Option<String> = None;
+    loop {
+        let mut lookahead = *index;
+        let mut blank_lines = 0usize;
+        while lookahead < lines.len() && lines[lookahead].trim_matches(' ').is_empty() {
+            blank_lines += 1;
+            lookahead += 1;
+        }
+        if lookahead >= lines.len() {
+            break;
+        }
+        let next_line = lines[lookahead];
+        if next_line.trim_start_matches([' ', '\t']).starts_with('#') {
+            break;
+        }
+        let next_indent = line_indent(next_line)?;
+        if next_indent < min_continuation_indent {
+            break;
+        }
+        let next_content = &next_line[next_indent..];
+        if is_sequence_item(next_content) || split_mapping_entry(next_content)?.is_some() {
+            break;
+        }
+        let piece = strip_unquoted_comment(next_content).trim();
+        if piece.is_empty() {
+            break;
+        }
+        let buf = scalar.get_or_insert_with(|| first_plain.to_string());
+        if blank_lines == 0 {
+            buf.push(' ');
+        } else {
+            for _ in 0..blank_lines {
+                buf.push('\n');
+            }
+        }
+        buf.push_str(piece);
+        *index = lookahead + 1;
+    }
+
+    match scalar {
+        Some(folded) => Ok(Value::String(folded)),
+        None => parse_plain_scalar(first_plain),
+    }
+}
+
+fn parse_inline_flow(raw: &str, depth: usize) -> Result<Value, FrontmatterError> {
+    let mut cursor = FlowCursor::new(raw, depth);
+    let value = cursor.parse_flow_value()?;
+    cursor.skip_ws();
+    let rest = cursor.remaining();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return Err(FrontmatterError::new(format!(
+            "unexpected trailing tokens after YAML flow collection: {rest:?}"
+        )));
+    }
+    Ok(value)
 }
 
 fn strip_unquoted_comment(input: &str) -> &str {
@@ -889,6 +1222,10 @@ fn parse_double_quoted_prefix(input: &str) -> Result<(String, &str), Frontmatter
                     '"' => out.push('"'),
                     '/' => out.push('/'),
                     ' ' => out.push(' '),
+                    'N' => out.push('\u{0085}'),
+                    '_' => out.push('\u{00a0}'),
+                    'L' => out.push('\u{2028}'),
+                    'P' => out.push('\u{2029}'),
                     'x' => out.push(take_hex_char(&mut chars, 2)?),
                     'u' => out.push(take_hex_char(&mut chars, 4)?),
                     'U' => out.push(take_hex_char(&mut chars, 8)?),
@@ -948,11 +1285,12 @@ fn parse_single_quoted_prefix(input: &str) -> Result<(String, &str), Frontmatter
 
 struct FlowCursor<'a> {
     src: &'a str,
+    depth: usize,
 }
 
 impl<'a> FlowCursor<'a> {
-    fn new(src: &'a str) -> Self {
-        Self { src }
+    fn new(src: &'a str, depth: usize) -> Self {
+        Self { src, depth }
     }
 
     fn remaining(&self) -> &'a str {
@@ -960,7 +1298,7 @@ impl<'a> FlowCursor<'a> {
     }
 
     fn skip_ws(&mut self) {
-        self.src = self.src.trim_start_matches([' ', '\t']);
+        self.src = self.src.trim_start_matches([' ', '\t', '\n', '\r']);
     }
 
     fn parse_flow_value(&mut self) -> Result<Value, FrontmatterError> {
@@ -989,77 +1327,103 @@ impl<'a> FlowCursor<'a> {
             ))),
             _ => {
                 let end = self.src.find([',', ']', '}']).unwrap_or(self.src.len());
-                let token = strip_unquoted_comment(&self.src[..end]).trim();
+                let raw_token = strip_unquoted_comment(&self.src[..end]).trim();
                 self.src = &self.src[end..];
-                parse_plain_scalar(token)
+                if raw_token.contains('\n') {
+                    let collapsed = raw_token
+                        .lines()
+                        .map(|line| line.trim_matches([' ', '\t', '\r']))
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    parse_plain_scalar(&collapsed)
+                } else {
+                    parse_plain_scalar(raw_token)
+                }
             }
         }
     }
 
     fn parse_flow_seq(&mut self) -> Result<Value, FrontmatterError> {
+        if self.depth >= MAX_YAML_DEPTH {
+            return Err(FrontmatterError::new("maximum YAML nesting depth exceeded"));
+        }
+        self.depth += 1;
         self.src = &self.src[1..];
         let mut items = Vec::new();
-        loop {
-            self.skip_ws();
-            if let Some(rest) = self.src.strip_prefix(']') {
-                self.src = rest;
-                return Ok(Value::Array(items));
+        let res = (|| {
+            loop {
+                self.skip_ws();
+                if let Some(rest) = self.src.strip_prefix(']') {
+                    self.src = rest;
+                    return Ok(Value::Array(items));
+                }
+                if self.src.is_empty() || self.src.starts_with('#') {
+                    return Err(FrontmatterError::new("unterminated YAML flow sequence `[`"));
+                }
+                items.push(self.parse_flow_value()?);
+                self.skip_ws();
+                if let Some(rest) = self.src.strip_prefix(',') {
+                    self.src = rest;
+                    continue;
+                }
+                if let Some(rest) = self.src.strip_prefix(']') {
+                    self.src = rest;
+                    return Ok(Value::Array(items));
+                }
+                return Err(FrontmatterError::new(format!(
+                    "expected `,` or `]` in YAML flow sequence, found {:?}",
+                    self.src
+                )));
             }
-            if self.src.is_empty() || self.src.starts_with('#') {
-                return Err(FrontmatterError::new("unterminated YAML flow sequence `[`"));
-            }
-            items.push(self.parse_flow_value()?);
-            self.skip_ws();
-            if let Some(rest) = self.src.strip_prefix(',') {
-                self.src = rest;
-                continue;
-            }
-            if let Some(rest) = self.src.strip_prefix(']') {
-                self.src = rest;
-                return Ok(Value::Array(items));
-            }
-            return Err(FrontmatterError::new(format!(
-                "expected `,` or `]` in YAML flow sequence, found {:?}",
-                self.src
-            )));
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_flow_map(&mut self) -> Result<Value, FrontmatterError> {
+        if self.depth >= MAX_YAML_DEPTH {
+            return Err(FrontmatterError::new("maximum YAML nesting depth exceeded"));
+        }
+        self.depth += 1;
         self.src = &self.src[1..];
         let mut map = Map::new();
-        loop {
-            self.skip_ws();
-            if let Some(rest) = self.src.strip_prefix('}') {
-                self.src = rest;
-                return Ok(Value::Object(map));
-            }
-            if self.src.is_empty() || self.src.starts_with('#') {
-                return Err(FrontmatterError::new("unterminated YAML flow mapping `{`"));
-            }
-            let key = self.parse_flow_key()?;
-            if map.contains_key(&key) {
+        let res = (|| {
+            loop {
+                self.skip_ws();
+                if let Some(rest) = self.src.strip_prefix('}') {
+                    self.src = rest;
+                    return Ok(Value::Object(map));
+                }
+                if self.src.is_empty() || self.src.starts_with('#') {
+                    return Err(FrontmatterError::new("unterminated YAML flow mapping `{`"));
+                }
+                let key = self.parse_flow_key()?;
+                if map.contains_key(&key) {
+                    return Err(FrontmatterError::new(format!(
+                        "duplicate YAML flow mapping key {key:?}"
+                    )));
+                }
+                self.skip_ws();
+                let value = self.parse_flow_value()?;
+                map.insert(key, value);
+                self.skip_ws();
+                if let Some(rest) = self.src.strip_prefix(',') {
+                    self.src = rest;
+                    continue;
+                }
+                if let Some(rest) = self.src.strip_prefix('}') {
+                    self.src = rest;
+                    return Ok(Value::Object(map));
+                }
                 return Err(FrontmatterError::new(format!(
-                    "duplicate YAML flow mapping key {key:?}"
+                    "expected `,` or `}}` in YAML flow mapping, found {:?}",
+                    self.src
                 )));
             }
-            self.skip_ws();
-            let value = self.parse_flow_value()?;
-            map.insert(key, value);
-            self.skip_ws();
-            if let Some(rest) = self.src.strip_prefix(',') {
-                self.src = rest;
-                continue;
-            }
-            if let Some(rest) = self.src.strip_prefix('}') {
-                self.src = rest;
-                return Ok(Value::Object(map));
-            }
-            return Err(FrontmatterError::new(format!(
-                "expected `,` or `}}` in YAML flow mapping, found {:?}",
-                self.src
-            )));
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_flow_key(&mut self) -> Result<String, FrontmatterError> {
@@ -1204,5 +1568,76 @@ mod tests {
                 description: None,
             })
         );
+    }
+
+    #[test]
+    fn rejects_excessive_yaml_nesting_depth_without_stack_overflow() {
+        let deep_flow = format!(
+            "---\ntags: {}{}\n---\nBody",
+            "[".repeat(128),
+            "]".repeat(128)
+        );
+        let err = parse_frontmatter::<serde_json::Value>(&deep_flow)
+            .expect_err("128-deep nested flow sequence must fail depth limit");
+        assert!(
+            err.to_string().contains("depth"),
+            "expected nesting depth error, got: {err}"
+        );
+
+        let mut deep_block = String::from("---\n");
+        for level in 0..128 {
+            deep_block.push_str(&"  ".repeat(level));
+            deep_block.push_str("a:\n");
+        }
+        deep_block.push_str(&"  ".repeat(128));
+        deep_block.push_str("leaf: 1\n---\nBody");
+        let block_err = parse_frontmatter::<serde_json::Value>(&deep_block)
+            .expect_err("128-deep nested block mapping must fail depth limit");
+        assert!(
+            block_err.to_string().contains("depth"),
+            "expected nesting depth error, got: {block_err}"
+        );
+    }
+
+    #[test]
+    fn parses_multiline_plain_continuations_flow_collections_quoted_strings_and_yaml12_escapes() {
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct RichFrontmatter {
+            description: String,
+            tags: Vec<String>,
+            quoted: String,
+            single: String,
+        }
+
+        let markdown = concat!(
+            "---\n",
+            "description: first line\n",
+            "  second line\n",
+            "\n",
+            "  fourth line\n",
+            "tags: [\n",
+            "  alpha,\n",
+            "  \"beta\",\n",
+            "]\n",
+            "quoted: \"hello\n",
+            "  world\\_\\N\"\n",
+            "single: 'one\n",
+            "  two'\n",
+            "---\n",
+            "Body\n",
+        );
+
+        let parsed = parse_frontmatter::<RichFrontmatter>(markdown)
+            .expect("multiline plain, flow, and quoted YAML frontmatter must parse");
+        assert_eq!(
+            parsed.frontmatter,
+            Some(RichFrontmatter {
+                description: "first line second line\nfourth line".into(),
+                tags: vec!["alpha".into(), "beta".into()],
+                quoted: "hello world\u{00a0}\u{0085}".into(),
+                single: "one two".into(),
+            })
+        );
+        assert_eq!(parsed.body, "Body");
     }
 }

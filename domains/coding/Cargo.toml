@@ -62,6 +62,7 @@ uuid = { version = "1.18.1", features = ["v7"] }
 [dev-dependencies]
 axum = "0.8"
 base64.workspace = true
+futures.workspace = true
 pi-agent.workspace = true
 pi-bench = { path = "../../crates/pi-bench" }
 pi-provider-catalog.workspace = true

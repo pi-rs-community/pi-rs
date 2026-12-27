@@ -12,6 +12,7 @@
 //!    - The exact same `native-ratatui` `cdylib` loads cleanly via `pi_plugin_create_v52` and
 //!      executes `/demo-overlay` in headless mode.
 
+#[cfg(feature = "ratatui")]
 use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;

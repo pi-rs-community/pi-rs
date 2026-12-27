@@ -2,7 +2,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ABI_SOURCE_ROOTS: &[&str] = &["crates/pi-core", "crates/pi-macros", "crates/pi-contract"];
+const ABI_SOURCE_ROOTS: &[&str] = &[
+    "crates/pi-core",
+    "crates/pi-macros",
+    "crates/pi-contract",
+    "crates/pi-provider-core",
+    "domains/daemon/channel-sdk",
+    "crates/pi-plugin-manager/src/native.rs",
+];
 
 fn host_target() {
     println!("cargo:rerun-if-env-changed=TARGET");

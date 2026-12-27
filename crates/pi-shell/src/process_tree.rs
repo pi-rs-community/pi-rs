@@ -105,6 +105,24 @@ impl ProcessTree {
         terminate(pid);
     }
 
+    pub(super) fn has_live_members(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(pid) = self.0 else { return false };
+            let Ok(pid) = i32::try_from(pid) else {
+                return false;
+            };
+            matches!(
+                nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), None),
+                Ok(()) | Err(nix::errno::Errno::EPERM)
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub(super) fn release(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.0 {

@@ -1,9 +1,12 @@
-//! Kimi Code's RFC 8628 device flow, matching Pi's current OAuth client.
-use reqwest::{Client, Url};
+//! Kimi Code's RFC 8628 device flow, routed through `pi_provider_core::HttpTransport`.
+use pi_core::{AbortHandle, AbortSignal};
+use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_form};
+use reqwest::Url;
 use serde::Deserialize;
 use std::time::Duration;
 
 const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
+const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Deserialize)]
 pub struct Credential {
@@ -54,13 +57,6 @@ fn trusted_url(value: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn client() -> Client {
-    pi_provider_core::shared_reqwest_client_with_connect_timeout(
-        None,
-        Some(Duration::from_secs(30)),
-    )
-    .expect("TLS HTTP client")
-}
 fn credential(value: serde_json::Value) -> Result<Credential, String> {
     let mut credential: Credential =
         serde_json::from_value(value).map_err(|_| "invalid Kimi OAuth token response")?;
@@ -72,27 +68,42 @@ fn credential(value: serde_json::Value) -> Result<Credential, String> {
     Ok(credential)
 }
 pub async fn start() -> Result<DeviceAuthorization, String> {
-    let host = host()?;
-    start_at(&host).await
+    let (_handle, signal) = AbortHandle::new();
+    start_with_transport(&ReqwestTransport::new(), signal).await
 }
+pub async fn start_with_transport(
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<DeviceAuthorization, String> {
+    let host = host()?;
+    start_at_with_transport(&host, transport, signal).await
+}
+#[cfg(test)]
 async fn start_at(host: &str) -> Result<DeviceAuthorization, String> {
-    let response = client()
-        .post(format!("{host}/api/oauth/device_authorization"))
-        .header("accept", "application/json")
-        .form(&[("client_id", CLIENT_ID)])
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Kimi device authorization failed: HTTP {}",
-            response.status()
-        ));
+    let (_handle, signal) = AbortHandle::new();
+    start_at_with_transport(host, &ReqwestTransport::new(), signal).await
+}
+async fn start_at_with_transport(
+    host: &str,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<DeviceAuthorization, String> {
+    let url = format!("{host}/api/oauth/device_authorization");
+    let (status, bytes) = oauth_post_form(
+        transport,
+        &url,
+        &[],
+        &[("client_id", CLIENT_ID)],
+        MAX_OAUTH_RESPONSE_BYTES,
+        signal,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Kimi device authorization failed: HTTP {status}"));
     }
-    let mut device: DeviceAuthorization = response
-        .json()
-        .await
-        .map_err(|_| "invalid Kimi device response")?;
+    let mut device: DeviceAuthorization =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid Kimi device response")?;
     trusted_url(&device.verification_uri)?;
     trusted_url(&device.verification_uri_complete)?;
     if device.device_code.is_empty() || device.user_code.is_empty() {
@@ -104,27 +115,42 @@ async fn start_at(host: &str) -> Result<DeviceAuthorization, String> {
     Ok(device)
 }
 pub async fn poll(device: &DeviceAuthorization) -> Result<Credential, String> {
+    let (_handle, signal) = AbortHandle::new();
+    poll_with_transport(device, &ReqwestTransport::new(), signal).await
+}
+pub async fn poll_with_transport(
+    device: &DeviceAuthorization,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<Credential, String> {
     let mut interval = device.interval;
+    let url = format!("{}/api/oauth/token", device.host);
     tokio::time::timeout(Duration::from_secs(device.expires_in), async {
         loop {
-            tokio::time::sleep(Duration::from_secs(interval)).await;
-            let response = client()
-                .post(format!("{}/api/oauth/token", device.host))
-                .header("accept", "application/json")
-                .form(&[
+            if signal.is_aborted() {
+                return Err("Kimi login aborted".to_owned());
+            }
+            tokio::select! {
+                () = signal.wait() => return Err("Kimi login aborted".to_owned()),
+                () = tokio::time::sleep(Duration::from_secs(interval)) => {}
+            }
+            let (status, bytes) = oauth_post_form(
+                transport,
+                &url,
+                &[],
+                &[
                     ("client_id", CLIENT_ID),
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                     ("device_code", device.device_code.as_str()),
-                ])
-                .send()
-                .await
-                .map_err(|error| error.to_string())?;
-            let status = response.status();
-            let value: serde_json::Value = response
-                .json()
-                .await
-                .map_err(|_| "invalid Kimi token response")?;
-            if status.is_success() {
+                ],
+                MAX_OAUTH_RESPONSE_BYTES,
+                signal.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "invalid Kimi token response")?;
+            if (200..300).contains(&status) {
                 return credential(value);
             }
             match value.get("error").and_then(serde_json::Value::as_str) {
@@ -146,41 +172,62 @@ pub async fn poll(device: &DeviceAuthorization) -> Result<Credential, String> {
     .map_err(|_| "Kimi device code expired".to_owned())?
 }
 pub async fn refresh(refresh: &str) -> Result<Credential, String> {
-    let host = host()?;
-    refresh_at(&host, refresh).await
+    let (_handle, signal) = AbortHandle::new();
+    refresh_with_transport(refresh, &ReqwestTransport::new(), signal).await
 }
+pub async fn refresh_with_transport(
+    refresh: &str,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<Credential, String> {
+    let host = host()?;
+    refresh_at_with_transport(&host, refresh, transport, signal).await
+}
+#[cfg(test)]
 async fn refresh_at(host: &str, refresh: &str) -> Result<Credential, String> {
+    let (_handle, signal) = AbortHandle::new();
+    refresh_at_with_transport(host, refresh, &ReqwestTransport::new(), signal).await
+}
+async fn refresh_at_with_transport(
+    host: &str,
+    refresh: &str,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<Credential, String> {
+    let url = format!("{host}/api/oauth/token");
     for attempt in 0..=3 {
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
+            tokio::select! {
+                () = signal.wait() => return Err("Kimi token refresh aborted".into()),
+                () = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
+            }
         }
-        let response = client()
-            .post(format!("{host}/api/oauth/token"))
-            .header("accept", "application/json")
-            .form(&[
+        let response = oauth_post_form(
+            transport,
+            &url,
+            &[],
+            &[
                 ("client_id", CLIENT_ID),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh),
-            ])
-            .send()
-            .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(_) if attempt < 3 => continue,
+            ],
+            MAX_OAUTH_RESPONSE_BYTES,
+            signal.clone(),
+        )
+        .await;
+        let (status, bytes) = match response {
+            Ok(pair) => pair,
+            Err(_) if attempt < 3 && !signal.is_aborted() => continue,
             Err(error) => return Err(error.to_string()),
         };
-        let status = response.status();
-        if (status.as_u16() == 429 || status.is_server_error()) && attempt < 3 {
+        if (status == 429 || (500..600).contains(&status)) && attempt < 3 {
             continue;
         }
-        if !status.is_success() {
+        if !(200..300).contains(&status) {
             return Err(format!("Kimi token refresh failed: HTTP {status}"));
         }
         return credential(
-            response
-                .json()
-                .await
-                .map_err(|_| "invalid Kimi token response")?,
+            serde_json::from_slice(&bytes).map_err(|_| "invalid Kimi token response")?,
         );
     }
     Err("Kimi token refresh failed".into())

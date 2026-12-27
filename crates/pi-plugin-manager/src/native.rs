@@ -147,6 +147,37 @@ pub fn empty_plugin_options_schema() -> String {
     r#"{"type":"object","additionalProperties":false}"#.to_string()
 }
 
+#[cfg(test)]
+mod abi_root_tests {
+    use std::path::Path;
+
+    #[test]
+    fn build_script_abi_source_roots_cover_all_split_contract_crates_and_native_shim() {
+        let build_rs = include_str!("../build.rs");
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        for required_root in [
+            "crates/pi-core",
+            "crates/pi-macros",
+            "crates/pi-contract",
+            "crates/pi-provider-core",
+            "domains/daemon/channel-sdk",
+            "crates/pi-plugin-manager/src/native.rs",
+        ] {
+            assert!(
+                workspace.join(required_root).exists(),
+                "ABI root `{required_root}` must exist on disk"
+            );
+            assert!(
+                build_rs.contains(&format!("{required_root:?}")),
+                "crates/pi-plugin-manager/build.rs ABI_SOURCE_ROOTS must hash `{required_root}`"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, feature = "ratatui-abi"))]
 mod tests {
     use super::RATATUI_PLUGIN_ABI_VERSION;

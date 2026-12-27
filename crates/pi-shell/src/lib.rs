@@ -326,10 +326,12 @@ impl DetachedShell {
                         let _ = self.child.start_kill();
                     }
                 }
-                () = wait_deadline(kill_deadline), if kill_deadline.is_some() && status.is_none() => {
+                () = wait_deadline(kill_deadline), if kill_deadline.is_some() => {
                     kill_deadline = None;
                     self.process_tree.terminate();
-                    let _ = self.child.start_kill();
+                    if status.is_none() {
+                        let _ = self.child.start_kill();
+                    }
                 }
                 result = self.child.wait(), if status.is_none() => {
                     status = Some(result.map_err(|error| ShellError::Process(error.to_string()))?);
@@ -387,6 +389,9 @@ impl DetachedShell {
 
         finish_chunk_stream(&mut self.capture, &mut self.chunk_decoders, None).await?;
         drop(self.readers);
+        if cancelled || timed_out {
+            finish_cancelled_process_tree(&self.process_tree, kill_deadline).await;
+        }
         self.process_tree.release();
         let status = status.expect("the pipe grace timer starts only after shell exit");
         cancelled |= cancel.is_aborted();
@@ -640,10 +645,12 @@ async fn execute_launch_outcome(
                     let _ = child.start_kill();
                 }
             }
-            () = wait_deadline(kill_deadline), if kill_deadline.is_some() && status.is_none() => {
+            () = wait_deadline(kill_deadline), if kill_deadline.is_some() => {
                 kill_deadline = None;
                 process_tree.terminate();
-                let _ = child.start_kill();
+                if status.is_none() {
+                    let _ = child.start_kill();
+                }
             }
             () = detach_signal.wait(), if !cancelled && !timed_out && status.is_none() => {
                 // Drain any already-buffered output chunks before handing off.
@@ -712,6 +719,9 @@ async fn execute_launch_outcome(
     // writers rearm the grace period on every chunk, up to timeout/abort.
     finish_chunk_stream(&mut capture, &mut chunk_decoders, request.on_chunk.as_ref()).await?;
     drop(readers);
+    if cancelled || timed_out {
+        finish_cancelled_process_tree(&process_tree, kill_deadline).await;
+    }
     process_tree.release();
     let status = status.expect("the pipe grace timer starts only after shell exit");
     cancelled |= request.abort_signal.is_aborted();
@@ -735,6 +745,30 @@ async fn execute_launch_outcome(
         truncation,
         full_output_path: capture.full_output_path,
     }))
+}
+
+async fn finish_cancelled_process_tree(
+    process_tree: &process_tree::ProcessTree,
+    kill_deadline: Option<tokio::time::Instant>,
+) {
+    let Some(deadline) = kill_deadline else {
+        return;
+    };
+    while process_tree.has_live_members() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            process_tree.terminate();
+            for _ in 0..40 {
+                if !process_tree.has_live_members() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            break;
+        }
+        let step = (deadline - now).min(Duration::from_millis(15));
+        tokio::time::sleep(step).await;
+    }
 }
 
 fn shell_exit_code(status: std::process::ExitStatus) -> Option<i32> {
@@ -2828,5 +2862,64 @@ setInterval(() => {}, 60000);
                 "iteration {iter} leaked post-signal shell diagnostic noise into output"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abort_escalates_to_sigkill_for_sigterm_ignoring_child_even_after_leader_exits() {
+        struct PidCleanup(Option<i32>);
+        impl Drop for PidCleanup {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("stubborn.pid");
+        let (abort, signal) = AbortHandle::new();
+        // Background subshell ignores SIGTERM and closes stdio, while leader `/bin/sh` exits
+        // promptly on SIGTERM. Cancellation must still escalate to SIGKILL before releasing PGID.
+        let cmd = format!(
+            "(trap '' TERM; sh -c 'echo $$ > \"{}\" && exec sleep 30' >/dev/null 2>&1) &\nwait",
+            pid_file.display()
+        );
+        let task = tokio::spawn(execute(ShellRequest {
+            command: cmd,
+            cwd: dir.path().to_path_buf(),
+            timeout: None,
+            shell_path: Some("/bin/sh".into()),
+            abort_signal: signal,
+            on_chunk: None,
+        }));
+
+        let mut cleanup = PidCleanup(None);
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+            {
+                cleanup.0 = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stubborn_pid = cleanup.0.expect("stubborn child must write its PID");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        abort.abort();
+        let res = task.await.unwrap().unwrap();
+        assert!(res.cancelled);
+
+        let still_alive =
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(stubborn_pid), None).is_ok();
+        assert!(
+            !still_alive,
+            "SIGTERM-ignoring child process {stubborn_pid} survived shell cancellation!"
+        );
+        cleanup.0 = None;
     }
 }

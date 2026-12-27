@@ -344,32 +344,32 @@ fn has_leading_dot_segment(candidate: &str) -> bool {
 fn dot_segments_allowed(value: &str, pattern: &str) -> bool {
     let val_segs: Vec<&str> = value.split('/').collect();
     let pat_segs: Vec<&str> = pattern.split('/').collect();
-    check_dot_alignment(&pat_segs, &val_segs, 0, 0)
-}
+    let p_len = pat_segs.len();
+    let v_len = val_segs.len();
+    let stride = v_len + 1;
+    let mut dp = vec![false; (p_len + 1) * stride];
+    dp[p_len * stride + v_len] = true;
 
-fn check_dot_alignment(pat_segs: &[&str], val_segs: &[&str], pi: usize, vi: usize) -> bool {
-    if pi == pat_segs.len() && vi == val_segs.len() {
-        return true;
-    }
-    if pi == pat_segs.len() {
-        return false;
-    }
-    if pat_segs[pi] == "**" {
-        if check_dot_alignment(pat_segs, val_segs, pi + 1, vi) {
-            return true;
+    for pi in (0..p_len).rev() {
+        if pat_segs[pi] == "**" {
+            for vi in (0..=v_len).rev() {
+                let skip = dp[(pi + 1) * stride + vi];
+                let consume =
+                    vi < v_len && !val_segs[vi].starts_with('.') && dp[pi * stride + vi + 1];
+                dp[pi * stride + vi] = skip || consume;
+            }
+        } else {
+            for vi in 0..v_len {
+                if val_segs[vi].starts_with('.') && !pat_segs[pi].starts_with('.') {
+                    dp[pi * stride + vi] = false;
+                } else {
+                    dp[pi * stride + vi] = dp[(pi + 1) * stride + vi + 1]
+                        && segment_wildcard_matches(val_segs[vi], pat_segs[pi]);
+                }
+            }
         }
-        return vi < val_segs.len()
-            && !val_segs[vi].starts_with('.')
-            && check_dot_alignment(pat_segs, val_segs, pi, vi + 1);
     }
-    if vi == val_segs.len() {
-        return false;
-    }
-    if val_segs[vi].starts_with('.') && !pat_segs[pi].starts_with('.') {
-        return false;
-    }
-    segment_wildcard_matches(val_segs[vi], pat_segs[pi])
-        && check_dot_alignment(pat_segs, val_segs, pi + 1, vi + 1)
+    dp[0]
 }
 
 fn segment_wildcard_matches(value: &str, pattern: &str) -> bool {
@@ -468,5 +468,21 @@ mod tests {
             base,
             true
         ));
+    }
+
+    #[test]
+    fn repeated_globstar_against_dot_path_evaluates_in_linear_time() {
+        let base = Path::new("/workspace");
+        let dot_candidate =
+            Path::new("/workspace/s1/s2/s3/s4/s5/s6/s7/s8/s9/s10/s11/s12/s13/s14/s15/.pi/SKILL.md");
+        let adversarial = format!("s1/{}/SKILL.md", vec!["**"; 24].join("/"));
+        let start = std::time::Instant::now();
+        let matched = is_enabled_by_patterns(dot_candidate, &[adversarial], base, true);
+        let elapsed = start.elapsed();
+        assert!(!matched);
+        assert!(
+            elapsed < std::time::Duration::from_millis(20),
+            "check_dot_alignment exhibited exponential backtracking ({elapsed:?})"
+        );
     }
 }

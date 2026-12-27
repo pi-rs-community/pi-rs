@@ -166,11 +166,12 @@ impl ProviderAuthFlow for KimiAuthFlow {
     async fn login(
         &self,
         _store: &CredentialStore,
-        _transport: &dyn HttpTransport,
+        transport: &dyn HttpTransport,
         prompter: &dyn AuthFlowPrompter,
-        _signal: AbortSignal,
+        signal: AbortSignal,
     ) -> Result<StoredCredential, String> {
-        let device = crate::gateways::kimi_oauth::start().await?;
+        let device =
+            crate::gateways::kimi_oauth::start_with_transport(transport, signal.clone()).await?;
         prompter
             .present_prompt(AuthFlowPromptKind::DeviceCode {
                 verification_uri: device.verification_uri_complete.clone(),
@@ -178,7 +179,8 @@ impl ProviderAuthFlow for KimiAuthFlow {
                 message: None,
             })
             .await?;
-        let value = crate::gateways::kimi_oauth::poll(&device).await?;
+        let value =
+            crate::gateways::kimi_oauth::poll_with_transport(&device, transport, signal).await?;
         Ok(StoredCredential::Oauth {
             access: value.access,
             refresh: value.refresh,
@@ -203,11 +205,12 @@ impl ProviderAuthFlow for MetaAuthFlow {
     async fn login(
         &self,
         _store: &CredentialStore,
-        _transport: &dyn HttpTransport,
+        transport: &dyn HttpTransport,
         prompter: &dyn AuthFlowPrompter,
-        _signal: AbortSignal,
+        signal: AbortSignal,
     ) -> Result<StoredCredential, String> {
-        let device = crate::gateways::meta_oauth::start().await?;
+        let device =
+            crate::gateways::meta_oauth::start_with_transport(transport, signal.clone()).await?;
         prompter
             .present_prompt(AuthFlowPromptKind::DeviceCode {
                 verification_uri: device.verification_uri.clone(),
@@ -217,7 +220,8 @@ impl ProviderAuthFlow for MetaAuthFlow {
                 ),
             })
             .await?;
-        let value = crate::gateways::meta_oauth::poll(&device).await?;
+        let value =
+            crate::gateways::meta_oauth::poll_with_transport(&device, transport, signal).await?;
         Ok(StoredCredential::Oauth {
             access: value.access,
             refresh: value.refresh,
@@ -246,5 +250,179 @@ pub fn builtin_oauth_flow(
         "kimi-coding" => Some(Arc::new(KimiAuthFlow)),
         "meta" => Some(Arc::new(MetaAuthFlow)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct ScriptedOAuthTransport {
+        calls: Mutex<Vec<String>>,
+        responses: Mutex<Vec<(u16, String)>>,
+    }
+
+    impl ScriptedOAuthTransport {
+        fn new(responses: Vec<(u16, serde_json::Value)>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                responses: Mutex::new(
+                    responses
+                        .into_iter()
+                        .map(|(status, body)| (status, body.to_string()))
+                        .collect(),
+                ),
+            }
+        }
+
+        fn next_response(
+            &self,
+            url: &str,
+        ) -> Result<pi_provider_core::HttpResponse, pi_provider_core::TransportError> {
+            self.calls.lock().unwrap().push(url.to_owned());
+            let mut guard = self.responses.lock().unwrap();
+            if guard.is_empty() {
+                return Err(pi_provider_core::TransportError::Request(format!(
+                    "unexpected transport request to {url}"
+                )));
+            }
+            let (status, body) = guard.remove(0);
+            Ok(pi_provider_core::HttpResponse {
+                status,
+                headers: Vec::new(),
+                content_type: Some("application/json".into()),
+                body: Box::pin(futures::stream::once(async move {
+                    Ok(pi_provider_core::Bytes::from(body.into_bytes()))
+                })),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for ScriptedOAuthTransport {
+        async fn post_json(
+            &self,
+            url: &str,
+            _headers: &BTreeMap<String, String>,
+            _body: &Arc<serde_json::value::RawValue>,
+            _signal: AbortSignal,
+        ) -> Result<pi_provider_core::HttpResponse, pi_provider_core::TransportError> {
+            self.next_response(url)
+        }
+
+        async fn post_bytes(
+            &self,
+            url: &str,
+            _headers: &BTreeMap<String, String>,
+            _body: pi_provider_core::Bytes,
+            _signal: AbortSignal,
+        ) -> Result<pi_provider_core::HttpResponse, pi_provider_core::TransportError> {
+            self.next_response(url)
+        }
+
+        async fn get(
+            &self,
+            url: &str,
+            _headers: &BTreeMap<String, String>,
+            _signal: AbortSignal,
+        ) -> Result<pi_provider_core::HttpResponse, pi_provider_core::TransportError> {
+            self.next_response(url)
+        }
+    }
+
+    struct RecordingPrompter(Mutex<Vec<AuthFlowPromptKind>>);
+
+    #[async_trait]
+    impl AuthFlowPrompter for RecordingPrompter {
+        async fn present_prompt(&self, prompt: AuthFlowPromptKind) -> Result<(), String> {
+            self.0.lock().unwrap().push(prompt);
+            Ok(())
+        }
+
+        async fn prompt_input(&self, _prompt: &str, _secret: bool) -> Result<String, String> {
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_and_meta_auth_flows_route_through_injected_http_transport_and_honor_abort() {
+        let store = CredentialStore::new();
+        let kimi_transport = ScriptedOAuthTransport::new(vec![
+            (
+                200,
+                serde_json::json!({
+                    "device_code": "kimi-dev",
+                    "user_code": "KIMI-123",
+                    "verification_uri": "https://auth.kimi.com/verify",
+                    "verification_uri_complete": "https://auth.kimi.com/verify?code=KIMI-123",
+                    "interval": 1,
+                    "expires_in": 30
+                }),
+            ),
+            (
+                200,
+                serde_json::json!({
+                    "access_token": "kimi-access",
+                    "refresh_token": "kimi-refresh",
+                    "expires_in": 3600
+                }),
+            ),
+        ]);
+        let prompter = RecordingPrompter(Mutex::new(Vec::new()));
+        let (_h1, s1) = pi_core::AbortHandle::new();
+        let kimi_cred = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            KimiAuthFlow.login(&store, &kimi_transport, &prompter, s1),
+        )
+        .await
+        .expect("KimiAuthFlow must use in-memory injected HttpTransport without network hang")
+        .expect("KimiAuthFlow must succeed over injected HttpTransport");
+        assert_eq!(kimi_cred.secret(), Some("kimi-access"));
+        assert_eq!(kimi_transport.calls.lock().unwrap().len(), 2);
+
+        // Pre-aborted signal must cancel Kimi polling without sleeping 15 minutes.
+        let aborted_kimi_transport = ScriptedOAuthTransport::new(vec![(
+            200,
+            serde_json::json!({
+                "device_code": "kimi-dev",
+                "user_code": "KIMI-123",
+                "verification_uri": "https://auth.kimi.com/verify",
+                "verification_uri_complete": "https://auth.kimi.com/verify?code=KIMI-123",
+                "interval": 60,
+                "expires_in": 900
+            }),
+        )]);
+        let (abort_handle, aborted_signal) = pi_core::AbortHandle::new();
+        abort_handle.abort();
+        let aborted = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            KimiAuthFlow.login(&store, &aborted_kimi_transport, &prompter, aborted_signal),
+        )
+        .await
+        .expect("aborted KimiAuthFlow must return immediately");
+        assert!(aborted.is_err());
+
+        let meta_transport = ScriptedOAuthTransport::new(vec![
+            (
+                200,
+                serde_json::json!({
+                    "device_code": "meta-dev",
+                    "user_code": "META-999",
+                    "verification_uri": "https://auth.meta.com/device",
+                    "interval": 1,
+                    "expires_in": 30
+                }),
+            ),
+            (200, serde_json::json!({ "access_token": "meta-identity" })),
+            (200, serde_json::json!({ "api_key": "meta-minted-key" })),
+        ]);
+        let (_h2, s2) = pi_core::AbortHandle::new();
+        let meta_cred = MetaAuthFlow
+            .login(&store, &meta_transport, &prompter, s2)
+            .await
+            .expect("MetaAuthFlow must use injected HttpTransport");
+        assert_eq!(meta_cred.secret(), Some("meta-minted-key"));
+        assert_eq!(meta_transport.calls.lock().unwrap().len(), 3);
     }
 }

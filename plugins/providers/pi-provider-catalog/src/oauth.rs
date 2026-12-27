@@ -163,11 +163,21 @@ impl OAuthRefresher for BuiltinOAuthRefresher {
                 (value.access, value.refresh, value.expires)
             }
             "kimi-coding" => {
-                let value = crate::gateways::kimi_oauth::refresh(&refresh).await?;
+                let value = crate::gateways::kimi_oauth::refresh_with_transport(
+                    &refresh,
+                    default_transport.as_ref(),
+                    signal,
+                )
+                .await?;
                 (value.access, value.refresh, value.expires)
             }
             "meta" => {
-                let value = crate::gateways::meta_oauth::refresh(&refresh).await?;
+                let value = crate::gateways::meta_oauth::refresh_with_transport(
+                    &refresh,
+                    default_transport.as_ref(),
+                    signal,
+                )
+                .await?;
                 (value.access, value.refresh, value.expires)
             }
             "anthropic" => {
@@ -215,7 +225,13 @@ impl OAuthRefresher for BuiltinOAuthRefresher {
             }
             _ if radius_gateway.is_some() => {
                 let gateway = radius_gateway.expect("checked Some");
-                let value = crate::gateways::radius::oauth::refresh(&gateway, &refresh).await?;
+                let value = crate::gateways::radius::oauth::refresh_with_transport(
+                    &gateway,
+                    &refresh,
+                    default_transport.as_ref(),
+                    signal,
+                )
+                .await?;
                 if let Some(scope) = value.scope {
                     extra.insert("scope".into(), serde_json::Value::String(scope));
                 }

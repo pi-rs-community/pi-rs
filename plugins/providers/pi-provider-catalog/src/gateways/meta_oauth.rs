@@ -4,7 +4,9 @@
 //! `https://auth.meta.com` returns an identity token, which is exchanged for a
 //! ~24h Model API key via `https://api.meta.ai/muse-code/key`. The identity
 //! token is stored as `refresh` and the minted API key as `access`.
-use reqwest::{Client, Url};
+use pi_core::{AbortHandle, AbortSignal};
+use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_form, oauth_post_json};
+use reqwest::Url;
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -12,7 +14,7 @@ const CLIENT_ID: &str = "1031625952748946";
 const DEFAULT_AUTH_HOST: &str = "https://auth.meta.com";
 const DEFAULT_MINT_URL: &str = "https://api.meta.ai/muse-code/key";
 const API_KEY_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Credential {
@@ -67,11 +69,6 @@ fn trusted_url(value: &str) -> Option<String> {
     Some(url.to_string())
 }
 
-fn client() -> Client {
-    pi_provider_core::shared_reqwest_client_with_connect_timeout(None, Some(REQUEST_TIMEOUT))
-        .expect("TLS HTTP client")
-}
-
 fn positive_seconds(value: Option<f64>) -> Option<u64> {
     value
         .filter(|number| number.is_finite() && *number > 0.0)
@@ -96,25 +93,46 @@ fn error_detail(json: Option<&serde_json::Value>) -> String {
 }
 
 pub async fn start() -> Result<DeviceAuthorization, String> {
-    let auth_host = auth_host()?;
-    let mint_url = mint_url()?;
-    start_at(&auth_host, &mint_url).await
+    let (_handle, signal) = AbortHandle::new();
+    start_with_transport(&ReqwestTransport::new(), signal).await
 }
 
+pub async fn start_with_transport(
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<DeviceAuthorization, String> {
+    let auth_host = auth_host()?;
+    let mint_url = mint_url()?;
+    start_at_with_transport(&auth_host, &mint_url, transport, signal).await
+}
+
+#[cfg(test)]
 async fn start_at(auth_host: &str, mint_url: &str) -> Result<DeviceAuthorization, String> {
-    let response = client()
-        .post(format!("{auth_host}/oidc/device/authorization/"))
-        .header("accept", "application/json")
-        .form(&[("client_id", CLIENT_ID)])
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
-    let status = response.status();
-    let json: Option<serde_json::Value> = response.json().await.ok();
-    if !status.is_success() {
+    let (_handle, signal) = AbortHandle::new();
+    start_at_with_transport(auth_host, mint_url, &ReqwestTransport::new(), signal).await
+}
+
+async fn start_at_with_transport(
+    auth_host: &str,
+    mint_url: &str,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<DeviceAuthorization, String> {
+    let url = format!("{auth_host}/oidc/device/authorization/");
+    let (status, bytes) = oauth_post_form(
+        transport,
+        &url,
+        &[],
+        &[("client_id", CLIENT_ID)],
+        MAX_OAUTH_RESPONSE_BYTES,
+        signal,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let json: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+    if !(200..300).contains(&status) {
         return Err(format!(
-            "Meta device authorization failed with status {}{}",
-            status.as_u16(),
+            "Meta device authorization failed with status {status}{}",
             error_detail(json.as_ref())
         ));
     }
@@ -146,29 +164,52 @@ async fn start_at(auth_host: &str, mint_url: &str) -> Result<DeviceAuthorization
 }
 
 pub async fn poll(device: &DeviceAuthorization) -> Result<Credential, String> {
-    let identity_token = poll_identity_token(device).await?;
-    mint_api_key_at(&device.mint_url, &identity_token).await
+    let (_handle, signal) = AbortHandle::new();
+    poll_with_transport(device, &ReqwestTransport::new(), signal).await
 }
 
-async fn poll_identity_token(device: &DeviceAuthorization) -> Result<String, String> {
+pub async fn poll_with_transport(
+    device: &DeviceAuthorization,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<Credential, String> {
+    let identity_token =
+        poll_identity_token_with_transport(device, transport, signal.clone()).await?;
+    mint_api_key_at_with_transport(&device.mint_url, &identity_token, transport, signal).await
+}
+
+async fn poll_identity_token_with_transport(
+    device: &DeviceAuthorization,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<String, String> {
     let mut interval = device.interval.max(1);
+    let url = format!("{}/oidc/device/token/", device.auth_host);
     tokio::time::timeout(Duration::from_secs(device.expires_in.max(1)), async {
         loop {
-            tokio::time::sleep(Duration::from_secs(interval)).await;
-            let response = client()
-                .post(format!("{}/oidc/device/token/", device.auth_host))
-                .header("accept", "application/json")
-                .form(&[
+            if signal.is_aborted() {
+                return Err("Meta login aborted.".to_owned());
+            }
+            tokio::select! {
+                () = signal.wait() => return Err("Meta login aborted.".to_owned()),
+                () = tokio::time::sleep(Duration::from_secs(interval)) => {}
+            }
+            let (status, bytes) = oauth_post_form(
+                transport,
+                &url,
+                &[],
+                &[
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                     ("device_code", device.device_code.as_str()),
                     ("client_id", CLIENT_ID),
-                ])
-                .send()
-                .await
-                .map_err(|error| error.to_string())?;
-            let status = response.status();
-            let json: Option<serde_json::Value> = response.json().await.ok();
-            if status.is_success()
+                ],
+                MAX_OAUTH_RESPONSE_BYTES,
+                signal.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let json: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+            if (200..300).contains(&status)
                 && let Some(token) = json
                     .as_ref()
                     .and_then(|value| value.get("access_token"))
@@ -197,8 +238,7 @@ async fn poll_identity_token(device: &DeviceAuthorization) -> Result<String, Str
                 }
                 _ => {
                     return Err(format!(
-                        "Meta device token request failed with status {}{}",
-                        status.as_u16(),
+                        "Meta device token request failed with status {status}{}",
                         error_detail(json.as_ref())
                     ));
                 }
@@ -210,45 +250,70 @@ async fn poll_identity_token(device: &DeviceAuthorization) -> Result<String, Str
 }
 
 pub async fn refresh(identity_token: &str) -> Result<Credential, String> {
-    let mint_url = mint_url()?;
-    mint_api_key_at(&mint_url, identity_token).await
+    let (_handle, signal) = AbortHandle::new();
+    refresh_with_transport(identity_token, &ReqwestTransport::new(), signal).await
 }
 
+pub async fn refresh_with_transport(
+    identity_token: &str,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<Credential, String> {
+    let mint_url = mint_url()?;
+    mint_api_key_at_with_transport(&mint_url, identity_token, transport, signal).await
+}
+
+#[cfg(test)]
 async fn mint_api_key_at(mint_url: &str, identity_token: &str) -> Result<Credential, String> {
+    let (_handle, signal) = AbortHandle::new();
+    mint_api_key_at_with_transport(mint_url, identity_token, &ReqwestTransport::new(), signal).await
+}
+
+async fn mint_api_key_at_with_transport(
+    mint_url: &str,
+    identity_token: &str,
+    transport: &dyn HttpTransport,
+    signal: AbortSignal,
+) -> Result<Credential, String> {
+    let bearer = format!("Bearer {identity_token}");
+    let empty_body = serde_json::json!({});
     for attempt in 0..=2 {
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
+            tokio::select! {
+                () = signal.wait() => return Err("Meta API key mint aborted".into()),
+                () = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
+            }
         }
-        let response = client()
-            .post(mint_url)
-            .header("accept", "application/json")
-            .header("authorization", format!("Bearer {identity_token}"))
-            .header("content-type", "application/json")
-            .header("x-api-version", "1.0.0")
-            .body("{}")
-            .send()
-            .await;
-        let response = match response {
-            Ok(response) => response,
-            Err(_) if attempt < 2 => continue,
+        let response = oauth_post_json(
+            transport,
+            mint_url,
+            &[
+                ("authorization", bearer.as_str()),
+                ("x-api-version", "1.0.0"),
+            ],
+            &empty_body,
+            MAX_OAUTH_RESPONSE_BYTES,
+            signal.clone(),
+        )
+        .await;
+        let (status, bytes) = match response {
+            Ok(pair) => pair,
+            Err(_) if attempt < 2 && !signal.is_aborted() => continue,
             Err(error) => return Err(error.to_string()),
         };
-        let status = response.status();
-        if (status.as_u16() == 429 || status.is_server_error()) && attempt < 2 {
+        if (status == 429 || (500..600).contains(&status)) && attempt < 2 {
             continue;
         }
-        let json: Option<serde_json::Value> = response.json().await.ok();
-        if matches!(status.as_u16(), 401 | 403) {
+        let json: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+        if matches!(status, 401 | 403) {
             return Err(format!(
-                "Meta session expired (status {}). Run `pi auth login meta --oauth` to sign in again.{}",
-                status.as_u16(),
+                "Meta session expired (status {status}). Run `pi auth login meta --oauth` to sign in again.{}",
                 error_detail(json.as_ref())
             ));
         }
-        if !status.is_success() {
+        if !(200..300).contains(&status) {
             return Err(format!(
-                "Meta API key mint failed with status {}{}",
-                status.as_u16(),
+                "Meta API key mint failed with status {status}{}",
                 error_detail(json.as_ref())
             ));
         }

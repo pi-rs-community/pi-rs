@@ -14,7 +14,7 @@ use pi_core::{
 use pi_provider_core::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};
 use pi_provider_core::{CredentialProvider, CredentialSource, HttpTransport, ReqwestTransport};
 use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
-use reqwest::{Client, Url};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -743,9 +743,7 @@ pub mod oauth {
         interval: Option<u64>,
     }
 
-    fn client() -> Client {
-        pi_provider_core::shared_reqwest_client(None).expect("TLS HTTP client")
-    }
+    const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
     fn trusted_url(value: &str) -> Option<String> {
         let url = Url::parse(value).ok()?;
@@ -785,27 +783,38 @@ pub mod oauth {
     }
 
     pub async fn discover_authorization_endpoint(gateway: &str) -> Result<String, String> {
+        let (_handle, signal) = pi_core::AbortHandle::new();
+        discover_authorization_endpoint_with_transport(
+            gateway,
+            &pi_provider_core::ReqwestTransport::new(),
+            signal,
+        )
+        .await
+    }
+
+    pub async fn discover_authorization_endpoint_with_transport(
+        gateway: &str,
+        transport: &dyn pi_provider_core::HttpTransport,
+        signal: pi_core::AbortSignal,
+    ) -> Result<String, String> {
         let gateway = normalize_radius_gateway_url(gateway);
         trusted_url(&gateway).ok_or_else(|| format!("Untrusted Radius gateway URL: {gateway}"))?;
-        let response = client()
-            .get(format!("{gateway}/v1/oauth"))
-            .timeout(REQUEST_TIMEOUT)
-            .header("accept", "application/json")
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+        let url = format!("{gateway}/v1/oauth");
+        let (status, bytes) = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            pi_provider_core::oauth_get(transport, &url, &[], MAX_OAUTH_RESPONSE_BYTES, signal),
+        )
+        .await
+        .map_err(|_| format!("Timed out loading Radius OAuth config from {gateway}"))?
+        .map_err(|error| error.to_string())?;
+        if !(200..300).contains(&status) {
+            let text = String::from_utf8_lossy(&bytes);
             return Err(format!(
-                "Could not load Radius OAuth config from {gateway}: {} {}",
-                status.as_u16(),
+                "Could not load Radius OAuth config from {gateway}: {status} {}",
                 text.trim()
             ));
         }
-        let discovery: Discovery = response
-            .json()
-            .await
+        let discovery: Discovery = serde_json::from_slice(&bytes)
             .map_err(|_| format!("Invalid Radius OAuth config from {gateway}"))?;
         discovery
             .authorization_endpoint
@@ -838,22 +847,30 @@ pub mod oauth {
     async fn request_oauth_token(
         gateway: &str,
         fields: &[(&str, &str)],
+        transport: &dyn pi_provider_core::HttpTransport,
+        signal: pi_core::AbortSignal,
     ) -> Result<Credential, (Option<String>, String)> {
         let gateway = normalize_radius_gateway_url(gateway);
-        let response = client()
-            .post(format!("{gateway}/v1/oauth/token"))
-            .timeout(REQUEST_TIMEOUT)
-            .header("accept", "application/json")
-            .form(fields)
-            .send()
-            .await
-            .map_err(|error| (None, error.to_string()))?;
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if !status.is_success() {
+        let url = format!("{gateway}/v1/oauth/token");
+        let (status, bytes) = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            pi_provider_core::oauth_post_form(
+                transport,
+                &url,
+                &[],
+                fields,
+                MAX_OAUTH_RESPONSE_BYTES,
+                signal,
+            ),
+        )
+        .await
+        .map_err(|_| (None, "Radius OAuth token request timed out".to_owned()))?
+        .map_err(|error| (None, error.to_string()))?;
+        let body = String::from_utf8_lossy(&bytes);
+        if !(200..300).contains(&status) {
             return Err(format_oauth_error(
                 "Radius OAuth token request failed",
-                status.as_u16(),
+                status,
                 &body,
             ));
         }
@@ -880,6 +897,26 @@ pub mod oauth {
         code: &str,
         code_verifier: &str,
     ) -> Result<Credential, String> {
+        let (_handle, signal) = pi_core::AbortHandle::new();
+        exchange_authorization_code_with_transport(
+            gateway,
+            redirect_uri,
+            code,
+            code_verifier,
+            &pi_provider_core::ReqwestTransport::new(),
+            signal,
+        )
+        .await
+    }
+
+    pub async fn exchange_authorization_code_with_transport(
+        gateway: &str,
+        redirect_uri: &str,
+        code: &str,
+        code_verifier: &str,
+        transport: &dyn pi_provider_core::HttpTransport,
+        signal: pi_core::AbortSignal,
+    ) -> Result<Credential, String> {
         request_oauth_token(
             gateway,
             &[
@@ -889,28 +926,50 @@ pub mod oauth {
                 ("code", code),
                 ("code_verifier", code_verifier),
             ],
+            transport,
+            signal,
         )
         .await
         .map_err(|(_, message)| message)
     }
 
     pub async fn start_device_authorization(gateway: &str) -> Result<DeviceAuthorization, String> {
+        let (_handle, signal) = pi_core::AbortHandle::new();
+        start_device_authorization_with_transport(
+            gateway,
+            &pi_provider_core::ReqwestTransport::new(),
+            signal,
+        )
+        .await
+    }
+
+    pub async fn start_device_authorization_with_transport(
+        gateway: &str,
+        transport: &dyn pi_provider_core::HttpTransport,
+        signal: pi_core::AbortSignal,
+    ) -> Result<DeviceAuthorization, String> {
         let gateway = normalize_radius_gateway_url(gateway);
         trusted_url(&gateway).ok_or_else(|| format!("Untrusted Radius gateway URL: {gateway}"))?;
-        let response = client()
-            .post(format!("{gateway}/v1/oauth/device"))
-            .timeout(REQUEST_TIMEOUT)
-            .header("accept", "application/json")
-            .form(&[("client_id", OAUTH_CLIENT_ID), ("scope", OAUTH_SCOPE)])
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if !status.is_success() {
+        let url = format!("{gateway}/v1/oauth/device");
+        let (status, bytes) = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            pi_provider_core::oauth_post_form(
+                transport,
+                &url,
+                &[],
+                &[("client_id", OAUTH_CLIENT_ID), ("scope", OAUTH_SCOPE)],
+                MAX_OAUTH_RESPONSE_BYTES,
+                signal,
+            ),
+        )
+        .await
+        .map_err(|_| "Radius OAuth device authorization timed out".to_owned())?
+        .map_err(|error| error.to_string())?;
+        let body = String::from_utf8_lossy(&bytes);
+        if !(200..300).contains(&status) {
             return Err(format_oauth_error(
                 "Radius OAuth device authorization failed",
-                status.as_u16(),
+                status,
                 &body,
             )
             .1);
@@ -943,10 +1002,30 @@ pub mod oauth {
     pub async fn poll_device_authorization(
         device: &DeviceAuthorization,
     ) -> Result<Credential, String> {
+        let (_handle, signal) = pi_core::AbortHandle::new();
+        poll_device_authorization_with_transport(
+            device,
+            &pi_provider_core::ReqwestTransport::new(),
+            signal,
+        )
+        .await
+    }
+
+    pub async fn poll_device_authorization_with_transport(
+        device: &DeviceAuthorization,
+        transport: &dyn pi_provider_core::HttpTransport,
+        signal: pi_core::AbortSignal,
+    ) -> Result<Credential, String> {
         let mut interval = device.interval.max(1);
         tokio::time::timeout(Duration::from_secs(device.expires_in.max(1)), async {
             loop {
-                tokio::time::sleep(Duration::from_secs(interval)).await;
+                if signal.is_aborted() {
+                    return Err("Device authorization aborted.".to_owned());
+                }
+                tokio::select! {
+                    () = signal.wait() => return Err("Device authorization aborted.".to_owned()),
+                    () = tokio::time::sleep(Duration::from_secs(interval)) => {}
+                }
                 match request_oauth_token(
                     &device.gateway,
                     &[
@@ -954,6 +1033,8 @@ pub mod oauth {
                         ("client_id", OAUTH_CLIENT_ID),
                         ("device_code", device.device_code.as_str()),
                     ],
+                    transport,
+                    signal.clone(),
                 )
                 .await
                 {
@@ -977,6 +1058,22 @@ pub mod oauth {
     }
 
     pub async fn refresh(gateway: &str, refresh_token: &str) -> Result<Credential, String> {
+        let (_handle, signal) = pi_core::AbortHandle::new();
+        refresh_with_transport(
+            gateway,
+            refresh_token,
+            &pi_provider_core::ReqwestTransport::new(),
+            signal,
+        )
+        .await
+    }
+
+    pub async fn refresh_with_transport(
+        gateway: &str,
+        refresh_token: &str,
+        transport: &dyn pi_provider_core::HttpTransport,
+        signal: pi_core::AbortSignal,
+    ) -> Result<Credential, String> {
         request_oauth_token(
             gateway,
             &[
@@ -984,6 +1081,8 @@ pub mod oauth {
                 ("client_id", OAUTH_CLIENT_ID),
                 ("refresh_token", refresh_token),
             ],
+            transport,
+            signal,
         )
         .await
         .map_err(|(_, message)| message)

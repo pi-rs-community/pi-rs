@@ -50,3 +50,10 @@ pub use pi_provider_core::{
     process_env_lookup,
 };
 pub use pi_wire_anthropic::AnthropicRuntimeScope;
+
+/// Releases session-scoped provider caches (Codex WebSockets and Anthropic message threads)
+/// when a live session runtime scope closes.
+pub fn release_runtime_scope(runtime_scope: u64) {
+    pi_wire_openai::release_codex_runtime_scope(runtime_scope);
+    pi_wire_anthropic::clear_scoped_message_thread_state(runtime_scope);
+}

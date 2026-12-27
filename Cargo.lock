@@ -3149,6 +3149,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "fs2",
+ "futures",
  "pi",
  "pi-agent",
  "pi-bench",
