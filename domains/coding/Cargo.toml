@@ -33,14 +33,13 @@ pi-tui-sdk = { workspace = true, optional = true }
 pi-coding-tools.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
 pi-plugin-codemode.workspace = true
-pi-plugin-gateways.workspace = true
+pi-provider-catalog.workspace = true
 pi-plugin-manager.workspace = true
 pi-mcp.workspace = true
 pi-plugin-mcp.workspace = true
 pi-plugin-memory-hermes.workspace = true
 pi-plugin-memory.workspace = true
-pi-plugin-models.workspace = true
-pi-plugin-openai.workspace = true
+pi-wire-openai.workspace = true
 pi-plugin-schedule.workspace = true
 pi-plugin-session-transfer.workspace = true
 pi-plugin-starline = { workspace = true, optional = true }
@@ -62,14 +61,14 @@ uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 axum = "0.8"
-base64 = "0.23.1"
+base64.workspace = true
 pi-agent.workspace = true
 pi-bench = { path = "../../crates/pi-bench" }
-pi-plugin-copilot.workspace = true
+pi-provider-catalog.workspace = true
 pi-runtime.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true
-tempfile = "3.21.0"
+tempfile.workspace = true
 
 [[bench]]
 name = "coding_startup"

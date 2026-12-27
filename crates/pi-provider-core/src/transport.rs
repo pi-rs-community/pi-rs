@@ -104,6 +104,35 @@ pub trait HttpTransport: Send + Sync {
         self.post_json(url, headers, body, signal).await
     }
 
+    /// Sends a pre-encoded payload (`Bytes`, e.g. JSON or `application/x-www-form-urlencoded`)
+    /// without re-copying or re-parsing through `RawValue`.
+    async fn post_bytes(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Bytes,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        if let Ok(raw) = pi_core::json::parse_raw_value(&body) {
+            return self.post_json(url, headers, &raw, signal).await;
+        }
+        Err(TransportError::InvalidConfiguration(
+            "HTTP raw-bytes POST is not implemented by this transport".to_string(),
+        ))
+    }
+
+    async fn post_bytes_with_retry_override(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Bytes,
+        retry_override: TransportRetryOverride<'_>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        let _ = retry_override;
+        self.post_bytes(url, headers, body, signal).await
+    }
+
     async fn get(
         &self,
         url: &str,
@@ -174,6 +203,148 @@ pub async fn post_json_with_provider_hooks_and_retry_override(
         )
         .await;
     Ok(response)
+}
+
+pub async fn post_bytes_with_provider_hooks(
+    transport: &dyn HttpTransport,
+    context: &ProviderCallContext,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    body: Bytes,
+    signal: AbortSignal,
+) -> Result<HttpResponse, TransportError> {
+    post_bytes_with_provider_hooks_and_retry_override(
+        transport,
+        context,
+        url,
+        headers,
+        body,
+        TransportRetryOverride::default(),
+        signal,
+    )
+    .await
+}
+
+pub async fn post_bytes_with_provider_hooks_and_retry_override(
+    transport: &dyn HttpTransport,
+    context: &ProviderCallContext,
+    url: &str,
+    headers: BTreeMap<String, String>,
+    body: Bytes,
+    retry_override: TransportRetryOverride<'_>,
+    signal: AbortSignal,
+) -> Result<HttpResponse, TransportError> {
+    let headers = context.before_provider_headers(&signal, headers).await;
+    let response = transport
+        .post_bytes_with_retry_override(url, &headers, body, retry_override, signal.clone())
+        .await?;
+    context
+        .after_provider_response(
+            &signal,
+            response.status,
+            response.headers.iter().cloned().collect(),
+        )
+        .await;
+    Ok(response)
+}
+
+/// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded` `Bytes`.
+pub fn encode_form_urlencoded<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Bytes {
+    let mut serializer =
+        reqwest::Url::parse("https://form.invalid/").expect("static base URL parses");
+    {
+        let mut query = serializer.query_pairs_mut();
+        for (key, value) in pairs {
+            query.append_pair(key, value);
+        }
+    }
+    Bytes::from(serializer.query().unwrap_or_default().to_owned())
+}
+
+/// Collects an [`HttpBodyStream`] into bounded raw [`Bytes`].
+pub async fn collect_bytes_limited(
+    mut body: HttpBodyStream,
+    limit: usize,
+) -> Result<Bytes, TransportError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(TransportError::BodyTooLarge { limit });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(bytes))
+}
+
+/// Executes a bounded JSON OAuth POST request through [`HttpTransport`] (honoring configured proxy and `ring` TLS).
+pub async fn oauth_post_json(
+    transport: &dyn HttpTransport,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    payload: &serde_json::Value,
+    max_response_bytes: usize,
+    signal: AbortSignal,
+) -> Result<(u16, Bytes), TransportError> {
+    let mut headers = BTreeMap::from([
+        ("Accept".to_owned(), "application/json".to_owned()),
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+    ]);
+    for &(k, v) in extra_headers {
+        crate::insert_header(&mut headers, k, v);
+    }
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|error| TransportError::InvalidConfiguration(error.to_string()))?;
+    let response = transport
+        .post_bytes(url, &headers, Bytes::from(encoded), signal)
+        .await?;
+    let status = response.status;
+    let bytes = collect_bytes_limited(response.body, max_response_bytes).await?;
+    Ok((status, bytes))
+}
+
+/// Executes a bounded `application/x-www-form-urlencoded` OAuth POST request through [`HttpTransport`].
+pub async fn oauth_post_form(
+    transport: &dyn HttpTransport,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    fields: &[(&str, &str)],
+    max_response_bytes: usize,
+    signal: AbortSignal,
+) -> Result<(u16, Bytes), TransportError> {
+    let mut headers = BTreeMap::from([
+        ("Accept".to_owned(), "application/json".to_owned()),
+        (
+            "Content-Type".to_owned(),
+            "application/x-www-form-urlencoded".to_owned(),
+        ),
+    ]);
+    for &(k, v) in extra_headers {
+        crate::insert_header(&mut headers, k, v);
+    }
+    let body = encode_form_urlencoded(fields.iter().copied());
+    let response = transport.post_bytes(url, &headers, body, signal).await?;
+    let status = response.status;
+    let bytes = collect_bytes_limited(response.body, max_response_bytes).await?;
+    Ok((status, bytes))
+}
+
+/// Executes a bounded OAuth GET request through [`HttpTransport`].
+pub async fn oauth_get(
+    transport: &dyn HttpTransport,
+    url: &str,
+    extra_headers: &[(&str, &str)],
+    max_response_bytes: usize,
+    signal: AbortSignal,
+) -> Result<(u16, Bytes), TransportError> {
+    let mut headers = BTreeMap::from([("Accept".to_owned(), "application/json".to_owned())]);
+    for &(k, v) in extra_headers {
+        crate::insert_header(&mut headers, k, v);
+    }
+    let response = transport.get(url, &headers, signal).await?;
+    let status = response.status;
+    let bytes = collect_bytes_limited(response.body, max_response_bytes).await?;
+    Ok((status, bytes))
 }
 
 /// Executes one HTTP GET request through the provider wire-hook lifecycle.
@@ -282,15 +453,25 @@ pub fn ensure_default_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+type SharedClientKey = (Option<String>, Option<Duration>);
+
 /// Returns a process-wide cached `reqwest::Client` (sharing TLS root certificates and HTTP/2
-/// connection pools) keyed by optional proxy URL. Callers should set per-request timeouts on
-/// their `RequestBuilder` rather than building a fresh `Client` per request.
+/// connection pools) keyed by `(proxy, connect_timeout)`.
 pub fn shared_reqwest_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
-    static CLIENTS: OnceLock<Mutex<HashMap<Option<String>, reqwest::Client>>> = OnceLock::new();
-    let key = proxy
+    shared_reqwest_client_with_connect_timeout(proxy, Some(DEFAULT_CONNECT_TIMEOUT))
+}
+
+/// Returns a process-wide cached `reqwest::Client` keyed by `(proxy, connect_timeout)`.
+pub fn shared_reqwest_client_with_connect_timeout(
+    proxy: Option<&str>,
+    connect_timeout: Option<Duration>,
+) -> Result<reqwest::Client, String> {
+    static CLIENTS: OnceLock<Mutex<HashMap<SharedClientKey, reqwest::Client>>> = OnceLock::new();
+    let proxy_key = proxy
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
+    let key = (proxy_key, connect_timeout);
     let cache = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let guard = cache
@@ -301,8 +482,11 @@ pub fn shared_reqwest_client(proxy: Option<&str>) -> Result<reqwest::Client, Str
         }
     }
     ensure_default_tls_provider();
-    let mut builder = reqwest::Client::builder();
-    if let Some(proxy_url) = key.as_deref() {
+    let mut builder = reqwest::Client::builder().tcp_keepalive(Some(DEFAULT_TCP_KEEPALIVE));
+    if let Some(timeout) = key.1 {
+        builder = builder.connect_timeout(timeout);
+    }
+    if let Some(proxy_url) = key.0.as_deref() {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(|error| error.to_string())?);
     }
     let built = builder.build().map_err(|error| error.to_string())?;
@@ -329,6 +513,39 @@ impl ReqwestTransport {
 
     pub fn with_config(config: ReqwestTransportConfig) -> Result<Self, TransportError> {
         ensure_default_tls_provider();
+        let normalized_proxy = config
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty())
+            .map(str::to_owned);
+        if let Some(proxy) = normalized_proxy.as_deref() {
+            reqwest::Proxy::all(proxy).map_err(|error| {
+                TransportError::InvalidConfiguration(format!("invalid HTTP proxy: {error}"))
+            })?;
+        }
+        let connect_timeout = resolve_connect_timeout(config.connect_timeout);
+        let keepalive = match config.tcp_keepalive {
+            Some(duration) if duration.is_zero() => None,
+            Some(duration) => Some(duration),
+            None => Some(DEFAULT_TCP_KEEPALIVE),
+        };
+        if config.user_agent.is_none() && keepalive == Some(DEFAULT_TCP_KEEPALIVE) {
+            let client = async move {
+                tokio::task::spawn_blocking(move || {
+                    shared_reqwest_client_with_connect_timeout(
+                        normalized_proxy.as_deref(),
+                        connect_timeout,
+                    )
+                })
+                .await
+                .map_err(|error| format!("HTTP client initialization task failed: {error}"))?
+            }
+            .boxed()
+            .shared();
+            return Ok(Self { client, config });
+        }
+
         let mut builder = reqwest::Client::builder();
         if let Some(user_agent) = &config.user_agent {
             let user_agent = HeaderValue::from_str(user_agent).map_err(|error| {
@@ -336,24 +553,14 @@ impl ReqwestTransport {
             })?;
             builder = builder.user_agent(user_agent);
         }
-        if let Some(proxy) = config
-            .proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|proxy| !proxy.is_empty())
-        {
+        if let Some(proxy) = normalized_proxy.as_deref() {
             builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|error| {
                 TransportError::InvalidConfiguration(format!("invalid HTTP proxy: {error}"))
             })?);
         }
-        if let Some(connect_timeout) = resolve_connect_timeout(config.connect_timeout) {
+        if let Some(connect_timeout) = connect_timeout {
             builder = builder.connect_timeout(connect_timeout);
         }
-        let keepalive = match config.tcp_keepalive {
-            Some(duration) if duration.is_zero() => None,
-            Some(duration) => Some(duration),
-            None => Some(DEFAULT_TCP_KEEPALIVE),
-        };
         builder = builder.tcp_keepalive(keepalive);
         // Keep native/system certificate loading off generation startup and async workers.
         // Shared retains the initialization and its result across clones and cancelled callers.
@@ -595,6 +802,42 @@ impl HttpTransport for ReqwestTransport {
             url,
             headers,
             Some(Bytes::copy_from_slice(body.get().as_bytes())),
+            retry_override,
+            signal,
+        )
+        .await
+    }
+
+    async fn post_bytes(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Bytes,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        self.post_bytes_with_retry_override(
+            url,
+            headers,
+            body,
+            TransportRetryOverride::default(),
+            signal,
+        )
+        .await
+    }
+
+    async fn post_bytes_with_retry_override(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        body: Bytes,
+        retry_override: TransportRetryOverride<'_>,
+        signal: AbortSignal,
+    ) -> Result<HttpResponse, TransportError> {
+        self.execute_request(
+            reqwest::Method::POST,
+            url,
+            headers,
+            Some(body),
             retry_override,
             signal,
         )

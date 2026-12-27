@@ -20,7 +20,6 @@ use pi_plugin_mcp::{
     McpSessionCache, McpToolSelectionBinding, PreparedMcpSessionGeneration, build_mcp_client_auth,
     filtered_restored_mcp_selection, supervise_mcp_library,
 };
-use pi_plugin_openai::CodexCredentials;
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WORKSPACES_SCHEMA_FILE_NAME, WorkspaceConfig,
     WorkspaceContextFile, WorkspacePlugin, WorkspaceRootEntry, WorkspacesDocument,
@@ -28,6 +27,7 @@ use pi_plugin_workspace::{
     workspace_preset_metadata, workspaces_json_schema,
 };
 use pi_settings::SettingsValues;
+use pi_wire_openai::CodexCredentials;
 
 use crate::auth::FileCredentialRepository;
 use crate::host::settings::{codex_transport_options, provider_transport_config};
@@ -62,14 +62,14 @@ pub(crate) fn load_provider_catalog_config(
         let dir = writer_dir.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+                let _ = pi_provider_catalog::gateways::radius::write_models_store_all_models(
                     &dir,
                     &provider_id,
                     &models,
                 );
             });
         } else {
-            let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+            let _ = pi_provider_catalog::gateways::radius::write_models_store_all_models(
                 &dir,
                 &provider_id,
                 &models,
@@ -98,7 +98,7 @@ pub(crate) fn load_provider_catalog_config(
 pub(crate) fn persist_refreshed_catalog_caches(agent_dir: &Path, builtins: &BuiltinProviderSet) {
     if !builtins.refreshed_radius_all_models().is_empty() {
         for (provider_id, models) in builtins.refreshed_radius_all_models() {
-            let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+            let _ = pi_provider_catalog::gateways::radius::write_models_store_all_models(
                 agent_dir,
                 provider_id,
                 models,
@@ -107,7 +107,7 @@ pub(crate) fn persist_refreshed_catalog_caches(agent_dir: &Path, builtins: &Buil
         return;
     }
     for (provider_id, models) in builtins.refreshed_radius_models() {
-        let _ = pi_plugin_gateways::radius::write_models_store_chat_models(
+        let _ = pi_provider_catalog::gateways::radius::write_models_store_chat_models(
             agent_dir,
             provider_id,
             models,
@@ -171,7 +171,7 @@ pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<S
         .map(|meta| ModelsJsonStamp::from_metadata(&meta));
     let mut gateways = BTreeMap::from([(
         "radius".to_owned(),
-        pi_plugin_gateways::radius::radius_gateway_url(),
+        pi_provider_catalog::gateways::radius::radius_gateway_url(),
     )]);
     let Some(stamp) = stamp else {
         return gateways;
@@ -189,14 +189,14 @@ pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<S
         }
     }
     let mut extra = BTreeMap::new();
-    if let Ok(models) = pi_plugin_models::ModelsPlugin::load_with_transport(
-        pi_plugin_models::ModelsPluginOptions::for_agent_dir(agent_dir),
+    if let Ok(models) = pi_provider_catalog::models::ModelsPlugin::load_with_transport(
+        pi_provider_catalog::models::ModelsPluginOptions::for_agent_dir(agent_dir),
         Arc::new(OfflineNoopTransport),
     ) {
         for (id, _, base_url) in models.radius_oauth_providers() {
             extra.insert(
                 id.to_string(),
-                pi_plugin_gateways::radius::gateway_from_base_url(&base_url),
+                pi_provider_catalog::gateways::radius::gateway_from_base_url(&base_url),
             );
         }
     }
@@ -214,18 +214,28 @@ pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<S
 }
 
 fn load_radius_models_cache(agent_dir: &Path) -> BTreeMap<String, Vec<pi_core::AnyModelSpec>> {
-    pi_plugin_gateways::radius::read_all_models_store_all_models(agent_dir)
+    pi_provider_catalog::gateways::radius::read_all_models_store_all_models(agent_dir)
 }
 
 /// Supplies Coding's durable `<agent_dir>/mcp-auth.json` store and `<agent_dir>/auth.json`
 /// provider credentials to MCP generations and CLI management commands.
 pub fn mcp_client_auth(agent_dir: &Path) -> McpClientAuth {
     let dir = agent_dir.to_path_buf();
+    let credentials: Arc<dyn CredentialRepository> = FileCredentialRepository::new(agent_dir);
+    let env_lookup = process_env_lookup();
     build_mcp_client_auth(
-        FileCredentialRepository::new(agent_dir),
         McpOAuthCredentialStore::new(agent_dir.join("mcp-auth.json")),
-        Arc::new(move || configured_radius_gateways_on_disk(&dir)),
-        Some(process_env_lookup()),
+        Arc::new(move |provider| {
+            let gateways = configured_radius_gateways_on_disk(&dir);
+            pi_provider_catalog::builtin_credential_source_with_precedence(
+                credentials.clone(),
+                &gateways,
+                Some(env_lookup.clone()),
+                provider,
+                None,
+                pi_provider_core::CredentialPrecedence::StoredFirst,
+            )
+        }),
     )
 }
 
@@ -787,7 +797,7 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         }
     };
 
-    let models_plugin = match pi_plugin_models::ModelsPlugin::load_with_transport(
+    let models_plugin = match pi_provider_catalog::models::ModelsPlugin::load_with_transport(
         providers.model_options(&catalog_config),
         offline_transport,
     ) {

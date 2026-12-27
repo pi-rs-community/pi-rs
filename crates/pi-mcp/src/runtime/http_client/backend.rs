@@ -9,9 +9,9 @@ pub(super) const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 
-use super::sse::SseError;
+use super::sse::{SseError, SseFrame};
 
-pub(crate) type HttpStream = BoxStream<'static, Result<sse_stream::Sse, SseError>>;
+pub(crate) type HttpStream = BoxStream<'static, Result<SseFrame, SseError>>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HttpMetadata {
@@ -126,7 +126,7 @@ pub(crate) fn shared_tls_config() -> rustls::ClientConfig {
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(verifier))
                 .with_no_client_auth();
-            tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+            tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             tls
         })
         .clone()
@@ -429,7 +429,17 @@ mod tests {
     use axum::http::{HeaderValue, StatusCode, header};
     use axum::response::Response;
 
-    use super::{BytePostRequest, BytePostResponse, HttpBackend};
+    use super::{BytePostRequest, BytePostResponse, HttpBackend, shared_tls_config};
+
+    #[test]
+    fn shared_tls_config_advertises_h2_and_http11_alpn() {
+        let tls = shared_tls_config();
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "MCP HTTP transport must advertise HTTP/2 ALPN ahead of HTTP/1.1"
+        );
+    }
 
     #[tokio::test]
     async fn post_bytes_returns_flat_bounded_json_and_metadata() {

@@ -618,6 +618,107 @@ fn pi_coding_tools_and_pi_workspace_are_consolidated_and_decoupled_from_session(
 }
 
 #[test]
+fn providers_and_mcp_are_consolidated_and_decoupled() {
+    let metadata = load_workspace_metadata();
+    let workspace_names = metadata
+        .packages
+        .iter()
+        .filter(|package| metadata.workspace_members.contains(&package.id))
+        .map(|package| package.name.as_str())
+        .collect::<HashSet<_>>();
+
+    for required in [
+        "pi-wire-openai",
+        "pi-wire-anthropic",
+        "pi-wire-cloud",
+        "pi-provider-catalog",
+    ] {
+        assert!(
+            workspace_names.contains(required),
+            "expected consolidated provider crate `{required}` in workspace"
+        );
+    }
+
+    for retired in [
+        "pi-plugin-openai",
+        "pi-plugin-anthropic",
+        "pi-plugin-google",
+        "pi-plugin-bedrock",
+        "pi-plugin-mistral",
+        "pi-plugin-xai",
+        "pi-plugin-openrouter",
+        "pi-plugin-copilot",
+        "pi-plugin-azure-openai",
+        "pi-plugin-gateways",
+        "pi-plugin-models",
+    ] {
+        assert!(
+            !workspace_names.contains(retired),
+            "retired vendor provider crate `{retired}` must be deleted"
+        );
+    }
+
+    for wire in ["pi-wire-openai", "pi-wire-anthropic", "pi-wire-cloud"] {
+        let roots = named_workspace_packages(&metadata, &[wire]).expect("locate wire crate");
+        let mutual_violations = trace_dependency_violations(&metadata, &roots, false, |package| {
+            package.name != wire
+                && matches!(
+                    package.name.as_str(),
+                    "pi-wire-openai"
+                        | "pi-wire-anthropic"
+                        | "pi-wire-cloud"
+                        | "pi-provider-catalog"
+                )
+        })
+        .expect("trace wire crate independence");
+        assert!(
+            mutual_violations.is_empty(),
+            "`{wire}` must remain independent of sibling wire crates and `pi-provider-catalog`:\n{}",
+            mutual_violations.join("\n")
+        );
+    }
+
+    let mcp_roots =
+        named_workspace_packages(&metadata, &["pi-plugin-mcp"]).expect("locate pi-plugin-mcp");
+    let mcp_violations = trace_dependency_violations(&metadata, &mcp_roots, true, |package| {
+        matches!(
+            package.name.as_str(),
+            "pi-provider-catalog" | "pi-js-plugin"
+        )
+    })
+    .expect("trace pi-plugin-mcp decoupling");
+    assert!(
+        mcp_violations.is_empty(),
+        "pi-plugin-mcp must have zero dependencies on pi-provider-catalog or pi-js-plugin:\n{}",
+        mcp_violations.join("\n")
+    );
+
+    let cli_roots = named_workspace_packages(&metadata, &["pi-cli"]).expect("locate pi-cli");
+    let resolve = metadata
+        .resolve
+        .as_ref()
+        .expect("cargo metadata must include resolved graph");
+    let packages_by_id = metadata
+        .packages
+        .iter()
+        .map(|package| (package.id.as_str(), package))
+        .collect::<HashMap<_, _>>();
+    if let Some(node) = resolve.nodes.iter().find(|node| node.id == cli_roots[0].id) {
+        for dep in &node.deps {
+            if dep.uses(false).next().is_some()
+                && let Some(target) = packages_by_id.get(dep.pkg.as_str())
+            {
+                assert!(
+                    !target.name.starts_with("pi-wire-"),
+                    "pi-cli must not directly depend on wire crate `{}`",
+                    target.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn headless_products_exclude_tui_plugins() {
     let workspace = workspace_root();
     let forbidden = ["pi-plugin-tidy", "pi-plugin-starline"];

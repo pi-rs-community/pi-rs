@@ -14,11 +14,11 @@ use pi::session::{
     SessionSettingsWriter,
 };
 use pi_core::{ProviderId, ThinkingBudgets, ThinkingLevel};
-use pi_plugin_openai::{CodexTransport, CodexTransportOptions};
 use pi_settings::{
     CacheRetentionSetting, CacheWarmingModeSetting, QueueModeSetting, SettingsContext,
     SettingsManager, SettingsSnapshot, SettingsValues, ThinkingLevelSetting, TransportSetting,
 };
+use pi_wire_openai::{CodexTransport, CodexTransportOptions};
 
 use crate::{Config, expand_tilde_path};
 
@@ -389,6 +389,7 @@ pub(crate) fn codex_transport_options(settings: &SettingsValues) -> CodexTranspo
             .as_deref()
             .is_some_and(|proxy| !proxy.trim().is_empty()),
         base_url: None,
+        runtime_scope: None,
     }
 }
 

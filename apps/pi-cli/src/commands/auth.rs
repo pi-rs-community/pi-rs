@@ -400,6 +400,54 @@ pub(crate) async fn check(
     Ok(result.status.exit_code())
 }
 
+struct AuthFlowPrompterAdapter<'a>(&'a dyn AuthPrompter);
+
+#[async_trait::async_trait]
+impl pi_provider_core::AuthFlowPrompter for AuthFlowPrompterAdapter<'_> {
+    async fn present_prompt(
+        &self,
+        prompt: pi_provider_core::AuthFlowPromptKind,
+    ) -> Result<(), String> {
+        match prompt {
+            pi_provider_core::AuthFlowPromptKind::AuthorizationUrl { url, instructions } => {
+                self.0.show_auth_url(&url, instructions.as_deref()).await;
+            }
+            pi_provider_core::AuthFlowPromptKind::DeviceCode {
+                verification_uri,
+                user_code,
+                message,
+            } => {
+                self.0.show_device_code(&verification_uri, &user_code).await;
+                if let Some(message) = message {
+                    self.0.show_info(&message).await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn prompt_input(&self, prompt: &str, secret: bool) -> Result<String, String> {
+        if secret && !self.0.is_interactive() {
+            return Err(format!("{prompt} requires an interactive terminal"));
+        }
+        self.0.prompt_input(prompt, None, secret).await
+    }
+}
+
+fn load_or_create_chatgpt_device_id(agent_dir: &Path) -> Result<String, String> {
+    std::fs::create_dir_all(agent_dir).map_err(|error| error.to_string())?;
+    let path = agent_dir.join("device-id");
+    match std::fs::read_to_string(&path) {
+        Ok(value) => Ok(value.trim().to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let value = uuid::Uuid::now_v7().to_string();
+            std::fs::write(&path, &value).map_err(|error| error.to_string())?;
+            Ok(value)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 async fn run_provider_oauth(
     agent_dir: &Path,
     provider: &str,
@@ -414,138 +462,26 @@ async fn run_provider_oauth_with(
     has_radius_gateway: bool,
     prompter: &dyn AuthPrompter,
 ) -> Result<StoredCredential, String> {
-    match provider {
-        "xai" => run_xai_oauth(prompter).await,
-        "anthropic" => run_anthropic_oauth(prompter).await,
-        "openai-codex" => run_openai_oauth(prompter).await,
-        "openai" => run_chatgpt_oauth(agent_dir, prompter).await,
-        "kimi-coding" => run_kimi_oauth(prompter).await,
-        "meta" => run_meta_oauth(prompter).await,
-        "radius" => run_radius_oauth(agent_dir, provider, prompter).await,
-        "github-copilot" => run_github_copilot_oauth(prompter).await,
-        "openrouter" => run_openrouter_oauth(prompter).await,
-        _ if has_radius_gateway => run_radius_oauth(agent_dir, provider, prompter).await,
-        _ => Err(format!(
-            "provider {provider:?} does not support browser/device OAuth"
-        )),
+    if provider == "radius" || has_radius_gateway {
+        return run_radius_oauth(agent_dir, provider, prompter).await;
     }
-}
-
-async fn run_anthropic_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
-    let start = pi_plugin_anthropic::start_oauth()?;
-    prompter
-        .show_auth_url(
-            &start.url,
-            Some("Open this URL to authorize Anthropic/Claude:"),
-        )
-        .await;
-    if !prompter.is_interactive() {
-        return Err(
-            "Anthropic OAuth requires a terminal to paste the callback URL/code".to_string(),
-        );
-    }
-    let input = prompter
-        .prompt_input(
-            "Paste the final callback URL or authorization code",
-            Some("https://... or code"),
-            true,
-        )
-        .await?;
-    let credential = pi_plugin_anthropic::complete_oauth(&input, &start.verifier).await?;
-    Ok(StoredCredential::Oauth {
-        access: credential.access,
-        refresh: credential.refresh,
-        expires: credential.expires as f64,
-        extra: BTreeMap::new(),
-    })
-}
-
-async fn run_openai_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
-    let authorization = pi_plugin_openai::start_openai_device_authorization().await?;
-    prompter
-        .show_device_code(&authorization.verification_uri, &authorization.user_code)
-        .await;
-    let credential = pi_plugin_openai::poll_openai_device_authorization(&authorization).await?;
-    Ok(StoredCredential::Oauth {
-        access: credential.access,
-        refresh: credential.refresh,
-        expires: credential.expires as f64,
-        extra: BTreeMap::new(),
-    })
-}
-
-async fn run_xai_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
-    let authorization = pi_plugin_xai::start_device_authorization().await?;
-    let url = authorization
-        .verification_uri_complete
-        .as_deref()
-        .unwrap_or(&authorization.verification_uri);
-    prompter
-        .show_device_code(url, &authorization.user_code)
-        .await;
-    let credential = pi_plugin_xai::poll_device_authorization(&authorization).await?;
-    Ok(StoredCredential::Oauth {
-        access: credential.access,
-        refresh: credential.refresh,
-        expires: credential.expires as f64,
-        extra: BTreeMap::new(),
-    })
-}
-
-async fn run_github_copilot_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
-    let enterprise = prompter
-        .prompt_input(
-            "GitHub Enterprise URL/domain (blank for github.com)",
-            Some("github.example.com"),
-            false,
-        )
-        .await?;
-    let enterprise_domain = pi_plugin_copilot::normalize_enterprise_domain(&enterprise)?;
-    let authorization =
-        pi_plugin_copilot::start_github_copilot_device_authorization(enterprise_domain.as_deref())
-            .await?;
-    prompter
-        .show_device_code(&authorization.verification_uri, &authorization.user_code)
-        .await;
-    let credential =
-        pi_plugin_copilot::poll_github_copilot_device_authorization(&authorization).await?;
-    let mut extra = BTreeMap::new();
-    if let Some(domain) = &credential.enterprise_domain {
-        extra.insert(
-            "enterpriseUrl".to_string(),
-            serde_json::Value::String(domain.clone()),
-        );
-    }
-    extra.insert(
-        "availableModelIds".to_string(),
-        serde_json::json!(credential.available_model_ids),
-    );
-    Ok(StoredCredential::Oauth {
-        access: credential.access,
-        refresh: credential.refresh,
-        expires: credential.expires as f64,
-        extra,
-    })
-}
-
-async fn run_openrouter_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
-    let login = pi_plugin_openrouter::start_openrouter_oauth().await?;
-    prompter
-        .show_auth_url(
-            &login.url,
-            Some(&format!(
-                "Open this URL to authorize OpenRouter (listening on {}):",
-                login.callback_url
-            )),
-        )
-        .await;
-    let credential = login.wait_for_credential().await?;
-    Ok(StoredCredential::Oauth {
-        access: credential.access,
-        refresh: credential.refresh,
-        expires: credential.expires as f64,
-        extra: BTreeMap::new(),
-    })
+    let chatgpt_device_id = if provider == "openai" {
+        Some(load_or_create_chatgpt_device_id(agent_dir)?)
+    } else {
+        None
+    };
+    let flow = pi_coding::builtin_oauth_flow(provider, chatgpt_device_id)
+        .ok_or_else(|| format!("provider {provider:?} does not support browser/device OAuth"))?;
+    let (_abort_handle, signal) = pi_core::AbortHandle::new();
+    let store = pi_provider_core::CredentialStore::new();
+    let transport = pi_provider_core::ReqwestTransport::new();
+    flow.login(
+        &store,
+        &transport,
+        &AuthFlowPrompterAdapter(prompter),
+        signal,
+    )
+    .await
 }
 
 async fn run_amazon_bedrock_auth_with(
@@ -832,35 +768,11 @@ fn select_provider(agent_dir: &Path, requested: Option<&str>) -> Result<String, 
 }
 
 fn provider_catalog(agent_dir: &Path) -> Result<Vec<String>, String> {
-    let mut providers = [
-        "amazon-bedrock",
-        "anthropic",
-        "azure-openai-responses",
-        "github-copilot",
-        "google",
-        "google-vertex",
-        "mistral",
-        "openai-codex",
-        "openai",
-        "azure",
-        "openai-compatible",
-        "openrouter",
-        "radius",
-        "xai",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect::<Vec<_>>();
-    providers.extend(
-        pi_coding::gateway_definitions()
-            .iter()
-            .map(|definition| definition.id.clone()),
-    );
+    let mut providers = pi_coding::auth_catalog_builtin_provider_ids();
     let models_path = agent_dir.join("models.json");
-    let configured = pi_plugin_models::ModelsPlugin::load(
-        pi_plugin_models::ModelsPluginOptions::new(&models_path),
-    )
-    .map_err(|error| error.to_string())?;
+    let configured =
+        pi_coding::ModelsPlugin::load(pi_coding::ModelsPluginOptions::new(&models_path))
+            .map_err(|error| error.to_string())?;
     providers.extend(
         configured
             .provider_ids()
@@ -888,25 +800,13 @@ fn select_auth_type(agent_dir: &Path, provider: &str) -> Result<bool, String> {
 }
 
 fn oauth_supported(provider: &str) -> bool {
-    matches!(
-        provider,
-        "anthropic"
-            | "github-copilot"
-            | "openai-codex"
-            | "openrouter"
-            | "xai"
-            | "openai"
-            | "kimi-coding"
-            | "meta"
-            | "radius"
-    )
+    pi_coding::builtin_provider_supports_oauth(provider)
 }
 
 fn radius_oauth_gateway(agent_dir: &Path, provider: &str) -> Option<(String, String)> {
-    let models = pi_plugin_models::ModelsPlugin::load(
-        pi_plugin_models::ModelsPluginOptions::for_agent_dir(agent_dir),
-    )
-    .ok()?;
+    let models =
+        pi_coding::ModelsPlugin::load(pi_coding::ModelsPluginOptions::for_agent_dir(agent_dir))
+            .ok()?;
     models
         .radius_oauth_providers()
         .into_iter()
@@ -940,65 +840,6 @@ fn validate_provider_id(provider: &str) -> Result<(), String> {
         return Err(format!("invalid provider ID {provider:?}"));
     }
     Ok(())
-}
-
-async fn run_chatgpt_oauth(
-    agent_dir: &Path,
-    prompter: &dyn AuthPrompter,
-) -> Result<StoredCredential, String> {
-    std::fs::create_dir_all(agent_dir).map_err(|error| error.to_string())?;
-    let path = agent_dir.join("device-id");
-    let device = match std::fs::read_to_string(&path) {
-        Ok(value) => value.trim().to_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let value = uuid::Uuid::now_v7().to_string();
-            std::fs::write(&path, &value).map_err(|error| error.to_string())?;
-            value
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    let login = pi_plugin_openai::chatgpt_oauth::start(&device).await?;
-    prompter
-        .show_auth_url(&login.url, Some("Open this URL to sign in with ChatGPT:"))
-        .await;
-    let value = login.wait().await?;
-    Ok(StoredCredential::Oauth {
-        access: value.access,
-        refresh: value.refresh,
-        expires: value.expires as f64,
-        extra: value.metadata,
-    })
-}
-
-async fn run_kimi_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
-    let device = pi_coding::kimi_oauth::start().await?;
-    prompter
-        .show_device_code(&device.verification_uri_complete, &device.user_code)
-        .await;
-    let value = pi_coding::kimi_oauth::poll(&device).await?;
-    Ok(StoredCredential::Oauth {
-        access: value.access,
-        refresh: value.refresh,
-        expires: value.expires as f64,
-        extra: BTreeMap::new(),
-    })
-}
-
-async fn run_meta_oauth(prompter: &dyn AuthPrompter) -> Result<StoredCredential, String> {
-    let device = pi_coding::meta_oauth::start().await?;
-    prompter
-        .show_device_code(&device.verification_uri, &device.user_code)
-        .await;
-    prompter
-        .show_info("Waiting for authorization and enabling Meta Model API access...")
-        .await;
-    let value = pi_coding::meta_oauth::poll(&device).await?;
-    Ok(StoredCredential::Oauth {
-        access: value.access,
-        refresh: value.refresh,
-        expires: value.expires as f64,
-        extra: BTreeMap::new(),
-    })
 }
 
 async fn run_radius_oauth(

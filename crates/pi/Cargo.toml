@@ -18,10 +18,10 @@ default = [
     "subagents",
     "tool-images",
 ]
-anthropic = ["dep:pi-plugin-anthropic"]
-openai = ["dep:pi-plugin-openai"]
-google = ["dep:pi-plugin-google"]
-openrouter = ["dep:pi-plugin-openrouter"]
+anthropic = ["dep:pi-wire-anthropic"]
+openai = ["dep:pi-wire-openai"]
+google = ["dep:pi-wire-cloud"]
+openrouter = ["dep:pi-provider-catalog"]
 catalog = ["dep:pi-provider-catalog"]
 skills = ["dep:pi-plugin-skills"]
 prompts = ["dep:pi-plugin-prompts"]
@@ -34,10 +34,9 @@ pi-agent.workspace = true
 pi-core.workspace = true
 pi-macros.workspace = true
 pi-contract.workspace = true
-pi-plugin-anthropic = { workspace = true, optional = true }
-pi-plugin-google = { workspace = true, optional = true }
-pi-plugin-openai = { workspace = true, optional = true }
-pi-plugin-openrouter = { workspace = true, optional = true }
+pi-wire-anthropic = { workspace = true, optional = true }
+pi-wire-cloud = { workspace = true, optional = true }
+pi-wire-openai = { workspace = true, optional = true }
 pi-plugin-prompts = { workspace = true, optional = true }
 pi-plugin-skills = { workspace = true, optional = true }
 pi-plugin-subagents = { workspace = true, optional = true }

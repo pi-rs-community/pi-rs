@@ -38,11 +38,11 @@ use pi_plugin_memory::{
     WikiMemoryStore, load_memory_profile,
 };
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
-use pi_plugin_models::ModelsPlugin;
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_session_transfer::SessionTransferPlugin;
 use pi_plugin_tool_search::ToolSearchPlugin;
 use pi_plugin_workspace::WorkspacePlugin;
+use pi_provider_catalog::models::ModelsPlugin;
 use pi_workspace::{CodingHostContext, WorkspaceSpec, coding_environment, coding_prepare_context};
 
 use super::activation::ScopedBaseToolLease;
@@ -635,6 +635,9 @@ impl GenerationComponents<'_> {
         );
         if let Some(lease) = base_tool_lease {
             env = env.with_extension(lease);
+        }
+        if let Some(scope) = catalog_config.runtime_scope() {
+            env = env.with_extension(pi_provider_catalog::AnthropicRuntimeScope(scope));
         }
         builder = builder
             .env(env)

@@ -1,5 +1,45 @@
 use super::*;
 
+struct NoopOpenAiCompatibleProvider;
+
+#[async_trait::async_trait]
+impl pi_provider_core::Provider for NoopOpenAiCompatibleProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::new("openai-compatible")
+    }
+
+    fn availability(&self) -> pi_provider_core::ProviderAvailability {
+        pi_provider_core::ProviderAvailability::MissingCredentials
+    }
+
+    async fn stream(
+        &self,
+        _request: pi_provider_core::ProviderRequest,
+        _context: pi_provider_core::ProviderCallContext,
+        _signal: pi_core::AbortSignal,
+    ) -> Result<pi_provider_core::ProviderStream, pi_contract::ProviderError> {
+        Err(pi_contract::ProviderError::Failure(
+            "noop test provider".to_string(),
+        ))
+    }
+}
+
+struct NoopOpenAiCompatiblePlugin;
+
+#[pi_provider_core::provider_plugin]
+impl pi_provider_core::ProviderPlugin for NoopOpenAiCompatiblePlugin {
+    fn id(&self) -> pi_core::PluginId {
+        pi_core::PluginId::new("openai-compatible-provider")
+    }
+
+    fn register(
+        &self,
+        context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+    ) -> pi_contract::Result<()> {
+        context.register_provider(Arc::new(NoopOpenAiCompatibleProvider))
+    }
+}
+
 #[test]
 fn trust_prompt_replaces_chat_and_applies_the_selected_option() {
     let directory = tempfile::tempdir().unwrap();
@@ -277,14 +317,7 @@ async fn name_and_session_commands_use_the_active_session_log() {
     let directory = tempfile::tempdir().unwrap();
     let sessions = SessionManager::new(|_request: SessionGenerationRequest| async move {
         let pi_runtime = pi_runtime::PiRuntime::builder()
-            .provider(
-                pi_plugin_openai::OpenAiCompatiblePlugin::new(
-                    pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
-                        "https://example.invalid/v1",
-                    ),
-                )
-                .unwrap(),
-            )
+            .provider(NoopOpenAiCompatiblePlugin)
             .agent_options(pi_agent::AgentOptions {
                 provider_id: ProviderId::new("openai-compatible"),
                 ..pi_agent::AgentOptions::default()
@@ -822,14 +855,7 @@ fn at_file_autocomplete_and_tab_path_completion_resolve_workspace_files() {
 async fn app_reads_skill_commands_from_the_active_runtime_generation() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = pi_runtime::PiRuntime::builder()
-        .provider(
-            pi_plugin_openai::OpenAiCompatiblePlugin::new(
-                pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
-                    "https://example.invalid/v1",
-                ),
-            )
-            .unwrap(),
-        )
+        .provider(NoopOpenAiCompatiblePlugin)
         .plugin(pi_plugin_skills::SkillsPlugin::from_skills([
             pi_plugin_skills::SkillInfo::from_file(
                 "runtime-skill",
@@ -1342,14 +1368,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     drop(log);
 
     let runtime = pi_runtime::PiRuntime::builder()
-        .provider(
-            pi_plugin_openai::OpenAiCompatiblePlugin::new(
-                pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
-                    "https://example.invalid/v1",
-                ),
-            )
-            .unwrap(),
-        )
+        .provider(NoopOpenAiCompatiblePlugin)
         .agent_options(pi_agent::AgentOptions {
             provider_id: ProviderId::new("openai-compatible"),
             ..pi_agent::AgentOptions::default()
@@ -1399,10 +1418,8 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
     .unwrap();
     let runtime = pi_runtime::PiRuntime::builder()
         .provider(
-            pi_plugin_models::ModelsPlugin::load(pi_plugin_models::ModelsPluginOptions::new(
-                &models_path,
-            ))
-            .unwrap(),
+            pi_coding::ModelsPlugin::load(pi_coding::ModelsPluginOptions::new(&models_path))
+                .unwrap(),
         )
         .agent_options(pi_agent::AgentOptions {
             provider_id: ProviderId::new("custom"),
@@ -3828,14 +3845,7 @@ async fn session_command_reports_cache_warming_status() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = SessionManager::new(|_request: SessionGenerationRequest| async move {
         let pi_runtime = pi_runtime::PiRuntime::builder()
-            .provider(
-                pi_plugin_openai::OpenAiCompatiblePlugin::new(
-                    pi_plugin_openai::OpenAiCompatibleConfig::without_api_key(
-                        "https://example.invalid/v1",
-                    ),
-                )
-                .unwrap(),
-            )
+            .provider(NoopOpenAiCompatiblePlugin)
             .agent_options(pi_agent::AgentOptions {
                 provider_id: ProviderId::new("openai-compatible"),
                 ..pi_agent::AgentOptions::default()

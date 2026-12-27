@@ -73,15 +73,15 @@ impl BuiltinProviderSet {
             .as_ref()
             .expect("catalog refresh follows model snapshot preparation");
         for (id, name, base_url) in models.radius_oauth_providers() {
-            let gateway = pi_plugin_gateways::radius::gateway_from_base_url(&base_url);
+            let gateway = crate::gateways::radius::gateway_from_base_url(&base_url);
             let legacy = legacy_radius_gateway_config(&self.stored_credentials, id.as_str());
-            let initial = pi_plugin_gateways::radius::resolve_radius_models(
+            let initial = crate::gateways::radius::resolve_radius_models(
                 id.as_str(),
                 &gateway,
                 config.radius_cached_models.get(id.as_str()).cloned(),
                 legacy.as_ref(),
             );
-            let initial_all = pi_plugin_gateways::radius::resolve_radius_dynamic_all_models(
+            let initial_all = crate::gateways::radius::resolve_radius_dynamic_all_models(
                 id.as_str(),
                 config.radius_cached_all_models.get(id.as_str()).cloned(),
                 legacy.as_ref(),
@@ -97,8 +97,8 @@ impl BuiltinProviderSet {
 
         let radius_gateways = self.radius_gateway_map();
         let default_radius_gateway = config
-            .lookup_env(pi_plugin_gateways::radius::ENV_RADIUS_GATEWAY)
-            .map(|url| pi_plugin_gateways::radius::normalize_radius_gateway_url(&url));
+            .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
+            .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
         let refresher = Arc::new(BuiltinOAuthRefresher::new(
             radius_gateways,
             default_radius_gateway,
@@ -196,17 +196,16 @@ impl BuiltinProviderSet {
                         let bg_proxy = config.http_proxy.clone();
                         let bg_writer = config.radius_cache_writer.clone();
                         tokio::spawn(async move {
-                            let fetched =
-                                pi_plugin_gateways::radius::fetch_radius_catalog_all_models(
-                                    &bg_id,
-                                    &bg_gateway,
-                                    Some(&bg_key),
-                                    &bg_headers,
-                                    bg_proxy.as_deref(),
-                                    false,
-                                    None,
-                                )
-                                .await;
+                            let fetched = crate::gateways::radius::fetch_radius_catalog_all_models(
+                                &bg_id,
+                                &bg_gateway,
+                                Some(&bg_key),
+                                &bg_headers,
+                                bg_proxy.as_deref(),
+                                false,
+                                None,
+                            )
+                            .await;
                             let mut guard = radius_swr()
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -231,7 +230,7 @@ impl BuiltinProviderSet {
 
             // Custom Radius gateway with no cached/baseline catalog yet: fetch synchronously so
             // its dynamic models are available immediately on first bootstrap.
-            match pi_plugin_gateways::radius::fetch_radius_catalog_all_models(
+            match crate::gateways::radius::fetch_radius_catalog_all_models(
                 &id,
                 &gateway,
                 Some(key_secret),
@@ -316,7 +315,7 @@ impl BuiltinProviderSet {
         let base_url = route
             .base_url
             .as_deref()
-            .unwrap_or(pi_plugin_openrouter::OPENROUTER_BASE_URL)
+            .unwrap_or(crate::openrouter::OPENROUTER_BASE_URL)
             .to_owned();
         let swr_key = cache_fingerprint(&[&base_url, &key]);
         let now = Instant::now();
@@ -348,7 +347,7 @@ impl BuiltinProviderSet {
                     .iter()
                     .map(|model| (**model).clone())
                     .collect();
-                let refreshed = pi_plugin_openrouter::refresh_account_catalog(
+                let refreshed = crate::openrouter::refresh_account_catalog(
                     &base_url,
                     &key,
                     &bg_headers,

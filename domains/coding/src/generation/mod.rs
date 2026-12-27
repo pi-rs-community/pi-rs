@@ -602,7 +602,8 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let dynamic_provider_candidate = js_phase.dynamic_provider_candidate;
         let cached_transport = self.reuse_or_build_transport(&settings.values);
         let catalog_config =
-            load_provider_catalog_config(&config, &settings.values, cached_transport);
+            load_provider_catalog_config(&config, &settings.values, cached_transport)
+                .with_runtime_scope(runtime_scope);
         let base_tool_lease = self.base_tool_scopes.lease(runtime_scope);
         let provider_cache_key = (dynamic_provider_candidate.is_none() && !reloading)
             .then(|| BuiltinCatalogCacheKey::from_config(&config.agent_dir, config.offline));
@@ -956,7 +957,30 @@ impl ProductSessionFactory {
                 flag_values: config.extension_flag_values.clone(),
                 mcp_server_mutations: dynamic_mcp_candidate
                     .as_ref()
-                    .map(|candidate| candidate.mutations().to_vec())
+                    .map(|candidate| {
+                        candidate
+                            .mutations()
+                            .iter()
+                            .map(|mutation| match mutation {
+                                pi_plugin_mcp::McpServerOverlayMutation::Register {
+                                    extension_path,
+                                    name,
+                                    config,
+                                } => pi_js_plugin::JsMcpServerMutation::Register {
+                                    extension_path: extension_path.clone(),
+                                    name: name.clone(),
+                                    config: config.clone(),
+                                },
+                                pi_plugin_mcp::McpServerOverlayMutation::Unregister {
+                                    extension_path,
+                                    name,
+                                } => pi_js_plugin::JsMcpServerMutation::Unregister {
+                                    extension_path: extension_path.clone(),
+                                    name: name.clone(),
+                                },
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 mcp_servers_changed: dynamic_mcp_candidate
                     .as_ref()

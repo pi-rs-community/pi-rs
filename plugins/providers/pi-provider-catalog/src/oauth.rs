@@ -13,46 +13,30 @@ pub fn provider_environment_variables(
     include_openai_compatible: bool,
     is_radius: bool,
 ) -> Vec<(String, CredentialKind)> {
-    use CredentialKind::{ApiKey, Bearer, OAuth};
-
-    let builtins: &[(&str, CredentialKind)] = match provider {
-        "anthropic" => &[
-            ("ANTHROPIC_AUTH_TOKEN", Bearer),
-            ("ANTHROPIC_OAUTH_TOKEN", OAuth),
-            ("ANTHROPIC_API_KEY", ApiKey),
-        ],
-        "xai" => &[("XAI_API_KEY", ApiKey)],
-        "openai" => &[("OPENAI_API_KEY", ApiKey)],
-        "openai-compatible" if include_openai_compatible => &[("OPENAI_API_KEY", ApiKey)],
-        "github-copilot" => &[("COPILOT_GITHUB_TOKEN", ApiKey)],
-        "kimi-coding" => &[("KIMI_API_KEY", ApiKey)],
-        "google" => &[("GEMINI_API_KEY", ApiKey)],
-        "google-vertex" => &[("GOOGLE_CLOUD_API_KEY", ApiKey)],
-        "mistral" => &[("MISTRAL_API_KEY", ApiKey)],
-        "azure" | "azure-openai-responses" => &[("AZURE_OPENAI_API_KEY", ApiKey)],
-        "openrouter" => &[("OPENROUTER_API_KEY", ApiKey)],
-        "amazon-bedrock" => &[("AWS_BEARER_TOKEN_BEDROCK", Bearer)],
-        "radius" => &[("RADIUS_API_KEY", ApiKey)],
-        _ => &[],
-    };
-    if !builtins.is_empty() {
-        return builtins
+    if provider == "openai-compatible" && !include_openai_compatible {
+        return Vec::new();
+    }
+    if let Some(descriptor) = crate::descriptors::provider_descriptor(provider)
+        && !descriptor.environment.is_empty()
+    {
+        return descriptor
+            .environment
             .iter()
             .map(|(key, kind)| ((*key).to_owned(), kind.clone()))
             .collect();
     }
-    if let Some(definition) = pi_plugin_gateways::gateway_definitions()
+    if let Some(definition) = crate::gateways::gateway_definitions()
         .iter()
         .find(|definition| definition.id == provider)
     {
         return definition
             .environment
             .iter()
-            .map(|key| (key.clone(), ApiKey))
+            .map(|key| (key.clone(), CredentialKind::ApiKey))
             .collect();
     }
     if is_radius {
-        return vec![("RADIUS_API_KEY".to_owned(), ApiKey)];
+        return vec![("RADIUS_API_KEY".to_owned(), CredentialKind::ApiKey)];
     }
     Vec::new()
 }
@@ -78,11 +62,21 @@ pub fn read_environment_credential(
         })
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct BuiltinOAuthRefresher {
     radius_gateways: BTreeMap<String, String>,
-    env_lookup: Option<usize>,
     default_radius_gateway: Option<String>,
+    transport: Option<Arc<dyn pi_provider_core::HttpTransport>>,
+}
+
+impl std::fmt::Debug for BuiltinOAuthRefresher {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BuiltinOAuthRefresher")
+            .field("radius_gateways", &self.radius_gateways)
+            .field("default_radius_gateway", &self.default_radius_gateway)
+            .finish()
+    }
 }
 
 impl BuiltinOAuthRefresher {
@@ -92,9 +86,14 @@ impl BuiltinOAuthRefresher {
     ) -> Self {
         Self {
             radius_gateways,
-            env_lookup: None,
             default_radius_gateway,
+            transport: None,
         }
+    }
+
+    pub fn with_transport(mut self, transport: Arc<dyn pi_provider_core::HttpTransport>) -> Self {
+        self.transport = Some(transport);
+        self
     }
 }
 
@@ -106,7 +105,6 @@ impl OAuthRefresher for BuiltinOAuthRefresher {
         provider: &str,
         credential: StoredCredential,
     ) -> Result<StoredCredential, String> {
-        let _ = self.env_lookup;
         let StoredCredential::Oauth {
             refresh, mut extra, ..
         } = credential
@@ -118,6 +116,12 @@ impl OAuthRefresher for BuiltinOAuthRefresher {
                 "stored {provider} OAuth token expired; run `pi auth login {provider} --oauth`"
             ));
         }
+        let default_transport: Arc<dyn pi_provider_core::HttpTransport> = match &self.transport {
+            Some(transport) => Arc::clone(transport),
+            None => Arc::new(pi_provider_core::ReqwestTransport::new()),
+        };
+        let (_, signal) = pi_core::AbortHandle::new();
+
         let radius_gateway = if provider == "radius"
             || extra
                 .get("oauthProvider")
@@ -136,7 +140,7 @@ impl OAuthRefresher for BuiltinOAuthRefresher {
                 .or_else(|| {
                     (provider == "radius").then(|| {
                         self.default_radius_gateway.clone().unwrap_or_else(|| {
-                            pi_plugin_gateways::radius::DEFAULT_RADIUS_GATEWAY.to_owned()
+                            crate::gateways::radius::DEFAULT_RADIUS_GATEWAY.to_owned()
                         })
                     })
                 })
@@ -145,43 +149,62 @@ impl OAuthRefresher for BuiltinOAuthRefresher {
         };
         let (access, refresh, expires) = match provider {
             "openai" => {
-                let value = pi_plugin_openai::chatgpt_oauth::refresh(
+                let value = pi_wire_openai::chatgpt_oauth::refresh_with_transport(
                     &refresh,
                     extra
                         .get("clientId")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or(""),
+                    default_transport.as_ref(),
+                    signal,
                 )
                 .await?;
                 extra.extend(value.metadata);
                 (value.access, value.refresh, value.expires)
             }
             "kimi-coding" => {
-                let value = pi_plugin_gateways::kimi_oauth::refresh(&refresh).await?;
+                let value = crate::gateways::kimi_oauth::refresh(&refresh).await?;
                 (value.access, value.refresh, value.expires)
             }
             "meta" => {
-                let value = pi_plugin_gateways::meta_oauth::refresh(&refresh).await?;
+                let value = crate::gateways::meta_oauth::refresh(&refresh).await?;
                 (value.access, value.refresh, value.expires)
             }
             "anthropic" => {
-                let value = pi_plugin_anthropic::refresh(&refresh).await?;
+                let value = pi_wire_anthropic::refresh_with_transport(
+                    &refresh,
+                    default_transport.as_ref(),
+                    signal,
+                )
+                .await?;
                 (value.access, value.refresh, value.expires)
             }
             "xai" => {
-                let value = pi_plugin_xai::refresh(&refresh).await?;
+                let value = pi_wire_openai::xai::refresh_with_transport(
+                    &refresh,
+                    default_transport.as_ref(),
+                    signal,
+                )
+                .await?;
                 (value.access, value.refresh, value.expires)
             }
             "openai-codex" => {
-                let value = pi_plugin_openai::refresh_openai_oauth(&refresh).await?;
+                let value = pi_wire_openai::refresh_openai_oauth_with_transport(
+                    &refresh,
+                    default_transport.as_ref(),
+                    signal,
+                )
+                .await?;
                 (value.access, value.refresh, value.expires)
             }
             "github-copilot" => {
-                let value = pi_plugin_copilot::refresh_github_copilot_oauth(
+                let value = crate::copilot::oauth::refresh_with_transport(
                     &refresh,
                     extra
                         .get("enterpriseUrl")
                         .and_then(serde_json::Value::as_str),
+                    default_transport.as_ref(),
+                    signal,
                 )
                 .await?;
                 extra.insert(
@@ -192,7 +215,7 @@ impl OAuthRefresher for BuiltinOAuthRefresher {
             }
             _ if radius_gateway.is_some() => {
                 let gateway = radius_gateway.expect("checked Some");
-                let value = pi_plugin_gateways::radius::oauth::refresh(&gateway, &refresh).await?;
+                let value = crate::gateways::radius::oauth::refresh(&gateway, &refresh).await?;
                 if let Some(scope) = value.scope {
                     extra.insert("scope".into(), serde_json::Value::String(scope));
                 }
@@ -242,8 +265,8 @@ pub fn builtin_credential_source_with_precedence(
     let environment = provider_environment_variables(provider, false, is_radius);
     let default_radius_gateway = env_lookup
         .as_ref()
-        .and_then(|lookup| lookup(pi_plugin_gateways::radius::ENV_RADIUS_GATEWAY))
-        .map(|url| pi_plugin_gateways::radius::normalize_radius_gateway_url(&url));
+        .and_then(|lookup| lookup(crate::gateways::radius::ENV_RADIUS_GATEWAY))
+        .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
     let refresher = Arc::new(BuiltinOAuthRefresher::new(
         radius_gateways.clone(),
         default_radius_gateway,

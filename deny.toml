@@ -35,7 +35,6 @@ skip = [
     { crate = "rand_core@0.9.5", reason = "Companion to upstream rand 0.9" },
     { crate = "sha1@0.10.7", wrappers = ["axum", "tungstenite"], reason = "Upstream axum 0.8 WebSocket handshake digest" },
     { crate = "sha2@0.10.9", wrappers = ["oauth2"], reason = "Upstream oauth2 5.0 PKCE digest; workspace uses sha2 0.11" },
-    { crate = "sse-stream@0.2.6", wrappers = ["rmcp"], reason = "Upstream rmcp 3.15 pins sse-stream 0.2 while pi-mcp uses 0.3" },
     { crate = "syn@2.0.119", reason = "Upstream proc-macro crates not yet migrated to syn 3" },
     { crate = "thiserror@1.0.69", wrappers = ["node-semver", "oauth2"], reason = "Upstream node-semver and oauth2 pin thiserror 1; all workspace crates use thiserror 2" },
     { crate = "thiserror-impl@1.0.69", wrappers = ["thiserror"], reason = "Companion proc-macro for upstream thiserror 1" },

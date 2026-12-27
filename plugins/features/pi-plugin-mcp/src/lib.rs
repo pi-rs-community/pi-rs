@@ -18,7 +18,8 @@ pub use library::{
 };
 pub use session::{
     DynamicMcpCandidate, DynamicMcpPreparation, DynamicMcpRegistry, McpCredentialSnapshot,
-    McpSessionCache, McpToolSelectionBinding, PreparedMcpSessionGeneration, ProgrammaticMcpInput,
-    RadiusGatewayLookup, build_mcp_client_auth, filtered_restored_mcp_selection,
-    prepare_programmatic_mcp, programmatic_mcp_client_auth, supervise_mcp_library,
+    McpProviderCredentialSourceFactory, McpServerOverlayMutation, McpSessionCache,
+    McpToolSelectionBinding, PreparedMcpSessionGeneration, ProgrammaticMcpInput,
+    build_mcp_client_auth, filtered_restored_mcp_selection, prepare_programmatic_mcp,
+    programmatic_mcp_client_auth, supervise_mcp_library,
 };

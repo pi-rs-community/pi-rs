@@ -1,24 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use pi_plugin_anthropic::AnthropicPlugin;
-use pi_plugin_azure_openai::AzureOpenAiPlugin;
-use pi_plugin_bedrock::AmazonBedrockPlugin;
-use pi_plugin_copilot::{GitHubCopilotPlugin, GitHubCopilotStoredMetadata};
-use pi_plugin_google::{GooglePlugin, GoogleVertexPlugin};
-use pi_plugin_mistral::MistralPlugin;
-use pi_plugin_openai::{
-    CodexCredentials, CodexTransportOptions, OpenAiCodexPlugin, OpenAiCompatibleConfig,
-    OpenAiCompatiblePlugin,
-};
-use pi_plugin_openrouter::OpenRouterPlugin;
-use pi_plugin_xai::XAiPlugin;
 use pi_provider_core::ProviderPlugin;
 use pi_provider_core::{
     AuthCredentialSource, CredentialPrecedence, HttpTransport, ReqwestTransport, StoredCredential,
     raw_metadata,
 };
 use pi_runtime::{DiagnosticKind, PiRuntimeBuilder, ResourceDiagnostic, RuntimeError};
+use pi_wire_anthropic::AnthropicPlugin;
+use pi_wire_cloud::{AmazonBedrockPlugin, GooglePlugin, GoogleVertexPlugin};
+use pi_wire_openai::{
+    AzureOpenAiPlugin, CodexCredentials, CodexTransportOptions, MistralPlugin, OpenAiCodexPlugin,
+    OpenAiCompatibleConfig, OpenAiCompatiblePlugin, XAiPlugin,
+};
+
+use crate::copilot::{GitHubCopilotPlugin, GitHubCopilotStoredMetadata};
+use crate::openrouter::OpenRouterPlugin;
 
 use super::DynamicProviderCandidate;
 use super::config::ProviderCatalogConfig;
@@ -30,14 +27,13 @@ use super::refresh::legacy_radius_gateway_config;
 #[derive(Clone)]
 pub struct BuiltinProviderSet {
     pub(super) transport: Arc<dyn HttpTransport>,
-    codex_transport_options: CodexTransportOptions,
     pub(super) stored_credentials: BTreeMap<String, StoredCredential>,
     pub(super) openrouter_catalog: Arc<[Arc<pi_core::ModelSpec>]>,
     pub(super) radius_catalogs: BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)>,
     pub(super) radius_dynamic_all: BTreeMap<String, Option<Vec<pi_core::AnyModelSpec>>>,
     pub(super) refreshed_radius: BTreeMap<String, Vec<pi_core::ModelSpec>>,
     pub(super) refreshed_radius_all: BTreeMap<String, Vec<pi_core::AnyModelSpec>>,
-    pub(super) models_snapshot: Option<pi_plugin_models::ModelsPlugin>,
+    pub(super) models_snapshot: Option<crate::models::ModelsPlugin>,
     provider_config: OpenAiCompatibleConfig,
     stored_copilot: Option<(String, GitHubCopilotStoredMetadata)>,
     codex_credentials: CodexCredentials,
@@ -95,11 +91,8 @@ impl BuiltinProviderSet {
             }
         }
         providers.models_snapshot = Some(
-            pi_plugin_models::ModelsPlugin::load_with_transport(
-                options,
-                providers.transport.clone(),
-            )
-            .map_err(|error| RuntimeError::Build(error.to_string()))?,
+            crate::models::ModelsPlugin::load_with_transport(options, providers.transport.clone())
+                .map_err(|error| RuntimeError::Build(error.to_string()))?,
         );
         let make_diagnostic = |message: String| match config.models_document.as_ref() {
             Some((label, _)) => {
@@ -122,7 +115,7 @@ impl BuiltinProviderSet {
                 }
             }
             providers.models_snapshot = Some(
-                pi_plugin_models::ModelsPlugin::load_with_transport(
+                crate::models::ModelsPlugin::load_with_transport(
                     refreshed_options,
                     providers.transport.clone(),
                 )
@@ -149,7 +142,6 @@ impl BuiltinProviderSet {
         codex_override: Option<CodexCredentials>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, RuntimeError> {
-        let codex_transport_options = config.codex_transport_options.clone();
         let stored_credentials = config.credentials.read_all().map_err(RuntimeError::Build)?;
         let stored_copilot = stored_credentials
             .get("github-copilot")
@@ -188,8 +180,7 @@ impl BuiltinProviderSet {
 
         Ok(Self {
             transport,
-            codex_transport_options,
-            openrouter_catalog: pi_plugin_openrouter::openrouter_shared_models(),
+            openrouter_catalog: crate::openrouter::openrouter_shared_models(),
             radius_catalogs,
             radius_dynamic_all,
             refreshed_radius: BTreeMap::new(),
@@ -224,13 +215,13 @@ impl BuiltinProviderSet {
     pub fn model_options(
         &self,
         config: &ProviderCatalogConfig,
-    ) -> pi_plugin_models::ModelsPluginOptions {
+    ) -> crate::models::ModelsPluginOptions {
         use pi_provider_core::CredentialKind;
 
         let credentials = config.credentials.clone();
         let radius_gateways = self.radius_gateway_map();
         let env_lookup = config.env_lookup.clone();
-        let mut base_options = pi_plugin_models::ModelsPluginOptions::programmatic();
+        let mut base_options = crate::models::ModelsPluginOptions::programmatic();
         if let Some((label, content)) = &config.models_document {
             base_options = base_options.with_models_document(label, content);
         }
@@ -249,9 +240,8 @@ impl BuiltinProviderSet {
             });
         for (id, (name, gateway, _)) in &self.radius_catalogs {
             let dynamic = self.radius_dynamic_all.get(id).and_then(Option::as_ref);
-            let is_default_gateway =
-                pi_plugin_gateways::radius::normalize_radius_gateway_url(gateway)
-                    == pi_plugin_gateways::radius::DEFAULT_RADIUS_GATEWAY;
+            let is_default_gateway = crate::gateways::radius::normalize_radius_gateway_url(gateway)
+                == crate::gateways::radius::DEFAULT_RADIUS_GATEWAY;
             match dynamic {
                 Some(all) => {
                     let specialized = all
@@ -284,8 +274,8 @@ impl BuiltinProviderSet {
             options = options.extension_provider_config(id.clone(), value.clone());
         }
         let default_radius_gateway = config
-            .lookup_env(pi_plugin_gateways::radius::ENV_RADIUS_GATEWAY)
-            .map(|url| pi_plugin_gateways::radius::normalize_radius_gateway_url(&url));
+            .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
+            .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
         let refresher = Arc::new(BuiltinOAuthRefresher::new(
             radius_gateways,
             default_radius_gateway,
@@ -310,7 +300,7 @@ impl BuiltinProviderSet {
                 ],
             ),
         ]);
-        for gateway_def in pi_plugin_gateways::gateway_definitions() {
+        for gateway_def in crate::gateways::gateway_definitions() {
             environments
                 .entry(gateway_def.id.clone())
                 .or_insert_with(|| gateway_def.environment.clone());
@@ -358,7 +348,7 @@ impl BuiltinProviderSet {
         options
     }
 
-    pub fn models_snapshot(&self) -> Option<pi_plugin_models::ModelsPlugin> {
+    pub fn models_snapshot(&self) -> Option<crate::models::ModelsPlugin> {
         self.models_snapshot.clone()
     }
 
@@ -398,7 +388,7 @@ impl BuiltinProviderSet {
             builder.register_provider(move || models.clone())
         } else if let Some(options) = model_options {
             builder.try_register_provider(move || {
-                pi_plugin_models::ModelsPlugin::load_with_transport(
+                crate::models::ModelsPlugin::load_with_transport(
                     options.clone(),
                     Arc::clone(&transport),
                 )
@@ -410,9 +400,9 @@ impl BuiltinProviderSet {
 
     fn register_into<S: ProviderPluginSink>(self, sink: S, config: &ProviderCatalogConfig) -> S {
         let radius_gateways = self.radius_gateway_map();
+        let codex_transport_options = config.codex_transport_options.clone();
         let Self {
             transport,
-            codex_transport_options,
             provider_config,
             stored_copilot,
             codex_credentials,
@@ -535,7 +525,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
     let sink = sink.try_register_provider({
         let transport = Arc::clone(transport);
         move || {
-            pi_plugin_openai::OpenAiPlugin::from_stored_with_transport(
+            pi_wire_openai::OpenAiPlugin::from_stored_with_transport(
                 openai_key.clone(),
                 Arc::clone(&openai_source),
                 Arc::clone(&transport),
@@ -838,13 +828,13 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
     radius_catalogs: BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)>,
 ) -> S {
     let default_radius_gateway = config
-        .lookup_env(pi_plugin_gateways::radius::ENV_RADIUS_GATEWAY)
-        .map(|url| pi_plugin_gateways::radius::normalize_radius_gateway_url(&url));
+        .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
+        .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
     let refresher = Arc::new(BuiltinOAuthRefresher::new(
         radius_gateways.clone(),
         default_radius_gateway,
     ));
-    for definition in pi_plugin_gateways::gateway_definitions() {
+    for definition in crate::gateways::gateway_definitions() {
         let stored = stored_credentials.get(&definition.id);
         let explicit = config.selected_api_key(&definition.id);
         let mut available = explicit.is_some()
@@ -871,7 +861,7 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
         );
         let transport = Arc::clone(&transport);
         sink = sink.register_provider(move || {
-            pi_plugin_gateways::GatewayPlugin::new(
+            crate::gateways::GatewayPlugin::new(
                 definition,
                 Arc::clone(&source),
                 available,
@@ -899,7 +889,7 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
         );
         let transport = Arc::clone(&transport);
         sink = sink.try_register_provider(move || {
-            pi_plugin_gateways::radius::RadiusPlugin::new_with_transport(
+            crate::gateways::radius::RadiusPlugin::new_with_transport(
                 id.clone(),
                 name.clone(),
                 &gateway,
@@ -992,19 +982,19 @@ fn initial_radius_catalogs(
     let mut catalogs = BTreeMap::new();
     let mut dynamic_all = BTreeMap::new();
     let default_gateway = config
-        .lookup_env(pi_plugin_gateways::radius::ENV_RADIUS_GATEWAY)
+        .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
         .map_or_else(
-            || pi_plugin_gateways::radius::DEFAULT_RADIUS_GATEWAY.to_owned(),
-            |url| pi_plugin_gateways::radius::normalize_radius_gateway_url(&url),
+            || crate::gateways::radius::DEFAULT_RADIUS_GATEWAY.to_owned(),
+            |url| crate::gateways::radius::normalize_radius_gateway_url(&url),
         );
     let default_legacy = legacy_radius_gateway_config(stored_credentials, "radius");
-    let default_models = pi_plugin_gateways::radius::resolve_radius_models(
+    let default_models = crate::gateways::radius::resolve_radius_models(
         "radius",
         &default_gateway,
         config.radius_cached_models.get("radius").cloned(),
         default_legacy.as_ref(),
     );
-    let default_all = pi_plugin_gateways::radius::resolve_radius_dynamic_all_models(
+    let default_all = crate::gateways::radius::resolve_radius_dynamic_all_models(
         "radius",
         config.radius_cached_all_models.get("radius").cloned(),
         default_legacy.as_ref(),
@@ -1020,24 +1010,24 @@ fn initial_radius_catalogs(
             .as_ref()
             .is_some_and(|(_, content)| content.contains("radius"));
     if models_may_declare_radius {
-        let mut model_options = pi_plugin_models::ModelsPluginOptions::programmatic();
+        let mut model_options = crate::models::ModelsPluginOptions::programmatic();
         if let Some((label, content)) = &config.models_document {
             model_options = model_options.with_models_document(label, content);
         }
         for (id, value) in &config.provider_model_configs {
             model_options = model_options.extension_provider_config(id.clone(), value.clone());
         }
-        if let Ok(models_file) = pi_plugin_models::ModelsPlugin::load(model_options) {
+        if let Ok(models_file) = crate::models::ModelsPlugin::load(model_options) {
             for (id, name, base_url) in models_file.radius_oauth_providers() {
-                let gateway = pi_plugin_gateways::radius::gateway_from_base_url(&base_url);
+                let gateway = crate::gateways::radius::gateway_from_base_url(&base_url);
                 let legacy = legacy_radius_gateway_config(stored_credentials, id.as_str());
-                let initial = pi_plugin_gateways::radius::resolve_radius_models(
+                let initial = crate::gateways::radius::resolve_radius_models(
                     id.as_str(),
                     &gateway,
                     config.radius_cached_models.get(id.as_str()).cloned(),
                     legacy.as_ref(),
                 );
-                let initial_all = pi_plugin_gateways::radius::resolve_radius_dynamic_all_models(
+                let initial_all = crate::gateways::radius::resolve_radius_dynamic_all_models(
                     id.as_str(),
                     config.radius_cached_all_models.get(id.as_str()).cloned(),
                     legacy.as_ref(),
@@ -1054,21 +1044,9 @@ fn is_dedicated_builtin_provider(
     provider: &str,
     radius_catalogs: &BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)>,
 ) -> bool {
-    matches!(
-        provider,
-        "amazon-bedrock"
-            | "anthropic"
-            | "google"
-            | "google-vertex"
-            | "github-copilot"
-            | "mistral"
-            | "azure-openai-responses"
-            | "openrouter"
-            | "openai"
-            | "azure"
-            | "radius"
-    ) || radius_catalogs.contains_key(provider)
-        || pi_plugin_gateways::gateway_definitions()
+    crate::descriptors::provider_descriptor(provider).is_some_and(|desc| desc.dedicated_builtin)
+        || radius_catalogs.contains_key(provider)
+        || crate::gateways::gateway_definitions()
             .iter()
             .any(|definition| definition.id == provider)
 }

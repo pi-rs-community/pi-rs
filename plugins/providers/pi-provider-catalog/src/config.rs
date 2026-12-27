@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pi_core::{AnyModelSpec, ModelSpec, ProviderId};
-use pi_plugin_openai::{CodexCredentials, CodexTransportOptions};
 use pi_provider_core::{
     CredentialRepository, CredentialStore, EnvLookup, HttpTransport, ReqwestTransportConfig,
     StoredCredential,
 };
 use pi_runtime::{ResourceDiagnostic, RuntimeError};
+use pi_wire_openai::{CodexCredentials, CodexTransportOptions};
 use serde_json::Value;
 
 use super::BuiltinProviderSet;
@@ -241,8 +241,23 @@ impl ProviderCatalogConfig {
         mut self,
         codex_transport_options: CodexTransportOptions,
     ) -> Self {
+        let existing_scope = self.codex_transport_options.runtime_scope;
         self.codex_transport_options = codex_transport_options;
+        if self.codex_transport_options.runtime_scope.is_none() {
+            self.codex_transport_options.runtime_scope = existing_scope;
+        }
         self
+    }
+
+    /// Associates this catalog preparation with a live session runtime scope so Codex
+    /// WebSockets and Anthropic message threads survive generation reloads within the session.
+    pub fn with_runtime_scope(mut self, scope: pi_session::LiveRuntimeScopeId) -> Self {
+        self.codex_transport_options.runtime_scope = Some(scope.as_u64());
+        self
+    }
+
+    pub fn runtime_scope(&self) -> Option<u64> {
+        self.codex_transport_options.runtime_scope
     }
 
     pub fn with_http_proxy(mut self, http_proxy: Option<String>) -> Self {

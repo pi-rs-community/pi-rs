@@ -525,7 +525,7 @@ async fn copilot_availability_updates_filters_without_removing_registered_models
         .iter()
         .map(|id| id.as_str().unwrap().to_owned())
         .collect();
-    let expected = pi_plugin_copilot::github_copilot_models()
+    let expected = pi_provider_catalog::copilot::github_copilot_models()
         .into_iter()
         .map(|model| model.id.to_string())
         .collect();

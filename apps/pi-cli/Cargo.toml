@@ -68,12 +68,6 @@ pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry = { workspace = true, features = ["flight-recorder"] }
 pi-coding = { workspace = true, features = ["ratatui"] }
-pi-plugin-openai.workspace = true
-pi-plugin-xai.workspace = true
-pi-plugin-models.workspace = true
-pi-plugin-anthropic.workspace = true
-pi-plugin-openrouter.workspace = true
-pi-plugin-copilot.workspace = true
 pi-plugin-session-transfer.workspace = true
 ratatui.workspace = true
 ratatui-textarea = { version = "0.9.2", default-features = false }

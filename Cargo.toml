@@ -47,18 +47,10 @@ members = [
     "plugins/tui/pi-tui-support",
     "plugins/tui/pi-plugin-tidy",
     "plugins/tui/pi-plugin-starline",
-    "plugins/providers/pi-plugin-models",
+    "plugins/providers/pi-wire-openai",
+    "plugins/providers/pi-wire-anthropic",
+    "plugins/providers/pi-wire-cloud",
     "plugins/providers/pi-provider-catalog",
-    "plugins/providers/pi-plugin-gateways",
-    "plugins/providers/pi-plugin-anthropic",
-    "plugins/providers/pi-plugin-openai",
-    "plugins/providers/pi-plugin-xai",
-    "plugins/providers/pi-plugin-google",
-    "plugins/providers/pi-plugin-mistral",
-    "plugins/providers/pi-plugin-azure-openai",
-    "plugins/providers/pi-plugin-openrouter",
-    "plugins/providers/pi-plugin-copilot",
-    "plugins/providers/pi-plugin-bedrock",
     "domains/coding/plugins/features/pi-plugin-workspace",
     "domains/coding/plugins/features/pi-plugin-codemode",
     "domains/coding/plugins/features/pi-plugin-session-transfer",
@@ -156,18 +148,10 @@ pi-plugin-subagents = { path = "plugins/features/pi-plugin-subagents" }
 pi-tui-support = { path = "plugins/tui/pi-tui-support" }
 pi-plugin-tidy = { path = "plugins/tui/pi-plugin-tidy" }
 pi-plugin-starline = { path = "plugins/tui/pi-plugin-starline" }
-pi-plugin-gateways = { path = "plugins/providers/pi-plugin-gateways" }
-pi-plugin-models = { path = "plugins/providers/pi-plugin-models" }
+pi-wire-openai = { path = "plugins/providers/pi-wire-openai" }
+pi-wire-anthropic = { path = "plugins/providers/pi-wire-anthropic" }
+pi-wire-cloud = { path = "plugins/providers/pi-wire-cloud" }
 pi-provider-catalog = { path = "plugins/providers/pi-provider-catalog" }
-pi-plugin-anthropic = { path = "plugins/providers/pi-plugin-anthropic" }
-pi-plugin-openai = { path = "plugins/providers/pi-plugin-openai" }
-pi-plugin-xai = { path = "plugins/providers/pi-plugin-xai" }
-pi-plugin-google = { path = "plugins/providers/pi-plugin-google" }
-pi-plugin-mistral = { path = "plugins/providers/pi-plugin-mistral" }
-pi-plugin-azure-openai = { path = "plugins/providers/pi-plugin-azure-openai" }
-pi-plugin-openrouter = { path = "plugins/providers/pi-plugin-openrouter" }
-pi-plugin-copilot = { path = "plugins/providers/pi-plugin-copilot" }
-pi-plugin-bedrock = { path = "plugins/providers/pi-plugin-bedrock" }
 pi-coding-tools = { path = "domains/coding/tools" }
 pi-plugin-workspace = { path = "domains/coding/plugins/features/pi-plugin-workspace" }
 pi-plugin-codemode = { path = "domains/coding/plugins/features/pi-plugin-codemode" }

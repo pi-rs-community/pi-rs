@@ -234,6 +234,11 @@ impl ConnectionSlot {
         let ConnectionReadiness::Disconnected(inventory) = &state.readiness else {
             return;
         };
+        let drain_before_stdio = if self.input.is_stdio() {
+            vec![inventory.connection.clone()]
+        } else {
+            Vec::new()
+        };
         inventory.connection.detach();
         state
             .draining
@@ -253,7 +258,16 @@ impl ConnectionSlot {
         state.readiness = ConnectionReadiness::Connecting;
         let (abort, signal) = pi_core::AbortHandle::new();
         state.abort = Some(abort);
-        state.task = Some(self.spawn_attempt(epoch, self.input.clone().connect(signal)));
+        let input = self.input.clone();
+        state.task = Some(self.spawn_attempt(epoch, async move {
+            for connection in drain_before_stdio {
+                tokio::select! {
+                    _ = signal.wait() => break,
+                    _ = connection.close() => {}
+                }
+            }
+            input.connect(signal).await
+        }));
         self.changed.bump();
     }
 }

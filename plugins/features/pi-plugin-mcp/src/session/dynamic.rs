@@ -1,9 +1,53 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use pi_js_plugin::JsMcpServerMutation;
 use pi_session::{LiveRuntimeScopeId, PluginMcpMutation, PluginMcpMutationAccess};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum McpServerOverlayMutation {
+    Register {
+        extension_path: String,
+        name: String,
+        config: Value,
+    },
+    Unregister {
+        extension_path: String,
+        name: String,
+    },
+}
+
+impl fmt::Debug for McpServerOverlayMutation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Register {
+                extension_path,
+                name,
+                ..
+            } => formatter
+                .debug_struct("Register")
+                .field("extension_path", extension_path)
+                .field("name", name)
+                .field("config", &"<redacted>")
+                .finish(),
+            Self::Unregister {
+                extension_path,
+                name,
+            } => formatter
+                .debug_struct("Unregister")
+                .field("extension_path", extension_path)
+                .field("name", name)
+                .finish(),
+        }
+    }
+}
 
 fn parse_raw_json<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Result<T, String> {
     serde_json::from_str(raw.get()).map_err(|error| error.to_string())
@@ -206,13 +250,13 @@ pub struct DynamicMcpCandidate {
     scope: LiveRuntimeScopeId,
     revision: u64,
     overlay: Vec<PluginMcpMutation>,
-    mutations: Vec<JsMcpServerMutation>,
+    mutations: Vec<McpServerOverlayMutation>,
     changed: bool,
     settled: bool,
 }
 
 impl DynamicMcpCandidate {
-    pub fn mutations(&self) -> &[JsMcpServerMutation] {
+    pub fn mutations(&self) -> &[McpServerOverlayMutation] {
         &self.mutations
     }
 
@@ -299,13 +343,13 @@ fn apply_overlay(overlay: &mut Vec<PluginMcpMutation>, mutation: PluginMcpMutati
     }
 }
 
-fn js_mutation(mutation: &PluginMcpMutation) -> JsMcpServerMutation {
+fn js_mutation(mutation: &PluginMcpMutation) -> McpServerOverlayMutation {
     match mutation {
         PluginMcpMutation::Register {
             extension_path,
             name,
             config,
-        } => JsMcpServerMutation::Register {
+        } => McpServerOverlayMutation::Register {
             extension_path: extension_path.clone(),
             name: name.clone(),
             config: parse_raw_json::<Value>(config).expect("validated MCP config is valid JSON"),
@@ -313,7 +357,7 @@ fn js_mutation(mutation: &PluginMcpMutation) -> JsMcpServerMutation {
         PluginMcpMutation::Unregister {
             extension_path,
             name,
-        } => JsMcpServerMutation::Unregister {
+        } => McpServerOverlayMutation::Unregister {
             extension_path: extension_path.clone(),
             name: name.clone(),
         },
@@ -393,7 +437,7 @@ mod tests {
         assert!(!reload.has_changes());
         assert!(matches!(
             reload.mutations(),
-            [JsMcpServerMutation::Register { name, .. }] if name == "docs"
+            [McpServerOverlayMutation::Register { name, .. }] if name == "docs"
         ));
         let isolated = registry.candidate(other_scope, &["/extensions/owner.ts".to_string()]);
         assert!(isolated.mutations().is_empty());
@@ -409,7 +453,7 @@ mod tests {
         let tombstone = registry.candidate(scope, &["/extensions/owner.ts".to_string()]);
         assert!(matches!(
             tombstone.mutations(),
-            [JsMcpServerMutation::Unregister { name, .. }] if name == "docs"
+            [McpServerOverlayMutation::Unregister { name, .. }] if name == "docs"
         ));
         tombstone.commit();
     }
@@ -436,8 +480,8 @@ mod tests {
         assert!(matches!(
             replaced.mutations(),
             [
-                JsMcpServerMutation::Register { name: first, .. },
-                JsMcpServerMutation::Register { name: second, .. },
+                McpServerOverlayMutation::Register { name: first, .. },
+                McpServerOverlayMutation::Register { name: second, .. },
             ] if first == "first" && second == "second"
         ));
         replaced.commit();
@@ -455,8 +499,8 @@ mod tests {
         assert!(matches!(
             readded.mutations(),
             [
-                JsMcpServerMutation::Register { name: second, .. },
-                JsMcpServerMutation::Register { name: first, .. },
+                McpServerOverlayMutation::Register { name: second, .. },
+                McpServerOverlayMutation::Register { name: first, .. },
             ] if first == "first" && second == "second"
         ));
     }
@@ -477,7 +521,7 @@ mod tests {
         assert_eq!(candidate.mutations().len(), 1);
         assert!(matches!(
             &candidate.mutations()[0],
-            JsMcpServerMutation::Register { name, .. } if name == "docs"
+            McpServerOverlayMutation::Register { name, .. } if name == "docs"
         ));
         candidate.commit();
         assert!(!access.has_pending());
@@ -501,7 +545,7 @@ mod tests {
         assert_eq!(candidate.mutations().len(), 1);
         assert!(matches!(
             &candidate.mutations()[0],
-            JsMcpServerMutation::Register { name, .. } if name == "new"
+            McpServerOverlayMutation::Register { name, .. } if name == "new"
         ));
     }
 
@@ -531,8 +575,8 @@ mod tests {
         assert!(matches!(
             replacement.mutations(),
             [
-                JsMcpServerMutation::Register { name: baseline, .. },
-                JsMcpServerMutation::Register { name: later, .. },
+                McpServerOverlayMutation::Register { name: baseline, .. },
+                McpServerOverlayMutation::Register { name: later, .. },
             ] if baseline == "baseline" && later == "later"
         ));
         replacement.commit();

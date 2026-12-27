@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
+use pi_core::ProviderId;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -134,7 +135,29 @@ pub struct CredentialStore {
 #[derive(Default)]
 struct CredentialStoreInner {
     credentials: RwLock<BTreeMap<String, StoredCredential>>,
-    refresh_lock: tokio::sync::Mutex<()>,
+    refresh_locks: RwLock<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl CredentialStoreInner {
+    fn refresh_lock_for(&self, provider: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(existing) = self
+            .refresh_locks
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(provider)
+            .cloned()
+        {
+            return existing;
+        }
+        let mut guard = self
+            .refresh_locks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .entry(ProviderId::new(provider))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
 }
 
 impl std::fmt::Debug for CredentialStore {
@@ -159,7 +182,7 @@ impl From<BTreeMap<String, StoredCredential>> for CredentialStore {
         Self {
             inner: Arc::new(CredentialStoreInner {
                 credentials: RwLock::new(credentials),
-                refresh_lock: tokio::sync::Mutex::new(()),
+                refresh_locks: RwLock::new(HashMap::new()),
             }),
         }
     }
@@ -205,6 +228,11 @@ impl CredentialStore {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.inner
+            .refresh_locks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub fn into_repository(self) -> Arc<dyn CredentialRepository> {
@@ -243,9 +271,10 @@ impl CredentialRepository for CredentialStore {
         if !needs_oauth_refresh(credential.as_ref()) {
             return Ok(credential);
         }
+        let provider_lock = self.inner.refresh_lock_for(provider);
         let _guard = tokio::select! {
             _ = signal.wait() => return Err("credential lock wait aborted".into()),
-            guard = self.inner.refresh_lock.lock() => guard,
+            guard = provider_lock.lock() => guard,
         };
         if signal.is_aborted() {
             return Err("credential lock wait aborted".into());
@@ -260,5 +289,118 @@ impl CredentialRepository for CredentialStore {
             .map_err(|_| format!("{provider} OAuth refresh timed out"))??;
         self.insert(provider.to_owned(), refreshed.clone());
         Ok(Some(refreshed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_refreshes_for_distinct_providers_do_not_block_each_other_while_same_provider_single_flights()
+     {
+        let store = CredentialStore::new()
+            .with_credential("anthropic", StoredCredential::oauth("old-a", "ref-a", 0.0))
+            .with_credential(
+                "openai-codex",
+                StoredCredential::oauth("old-b", "ref-b", 0.0),
+            );
+        let repo = store.into_repository();
+
+        let a_entered = Arc::new(tokio::sync::Notify::new());
+        let a_release = Arc::new(tokio::sync::Notify::new());
+        let a_calls = Arc::new(AtomicUsize::new(0));
+
+        // Caller 1 starts refreshing `anthropic` and holds at `a_release`.
+        let repo_a1 = Arc::clone(&repo);
+        let a_entered_1 = Arc::clone(&a_entered);
+        let a_release_1 = Arc::clone(&a_release);
+        let a_calls_1 = Arc::clone(&a_calls);
+        let task_a1 = tokio::spawn(async move {
+            let (_, sig) = pi_core::AbortHandle::new();
+            repo_a1
+                .resolve_or_refresh(
+                    "anthropic",
+                    &sig,
+                    Box::new(move |_| {
+                        Box::pin(async move {
+                            a_calls_1.fetch_add(1, Ordering::SeqCst);
+                            a_entered_1.notify_waiters();
+                            a_release_1.notified().await;
+                            Ok(StoredCredential::oauth(
+                                "new-a",
+                                "ref-a2",
+                                9_999_999_999_999.0,
+                            ))
+                        })
+                    }),
+                )
+                .await
+        });
+
+        a_entered.notified().await;
+
+        // Caller 2 on a DIFFERENT provider (`openai-codex`) must complete immediately without waiting for `anthropic`!
+        let (_, sig_b) = pi_core::AbortHandle::new();
+        let refreshed_b = tokio::time::timeout(
+            Duration::from_millis(200),
+            repo.resolve_or_refresh(
+                "openai-codex",
+                &sig_b,
+                Box::new(|_| {
+                    Box::pin(async {
+                        Ok(StoredCredential::oauth(
+                            "new-b",
+                            "ref-b2",
+                            9_999_999_999_999.0,
+                        ))
+                    })
+                }),
+            ),
+        )
+        .await
+        .expect("distinct provider refresh must not block on another provider's refresh lock")
+        .unwrap()
+        .unwrap();
+        assert_eq!(refreshed_b.secret(), Some("new-b"));
+
+        // Caller 3 on the SAME provider (`anthropic`) must single-flight behind Caller 1 and reuse its refreshed token!
+        let repo_a2 = Arc::clone(&repo);
+        let a_calls_2 = Arc::clone(&a_calls);
+        let task_a2 = tokio::spawn(async move {
+            let (_, sig) = pi_core::AbortHandle::new();
+            repo_a2
+                .resolve_or_refresh(
+                    "anthropic",
+                    &sig,
+                    Box::new(move |_| {
+                        Box::pin(async move {
+                            a_calls_2.fetch_add(1, Ordering::SeqCst);
+                            Ok(StoredCredential::oauth(
+                                "dup-a",
+                                "ref-dup",
+                                9_999_999_999_999.0,
+                            ))
+                        })
+                    }),
+                )
+                .await
+        });
+        tokio::task::yield_now().await;
+        a_release.notify_waiters();
+
+        let res_a1 = task_a1.await.unwrap().unwrap().unwrap();
+        let res_a2 = task_a2.await.unwrap().unwrap().unwrap();
+        assert_eq!(res_a1.secret(), Some("new-a"));
+        assert_eq!(res_a2.secret(), Some("new-a"));
+        assert_eq!(
+            a_calls.load(Ordering::SeqCst),
+            1,
+            "same provider must refresh once"
+        );
     }
 }

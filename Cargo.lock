@@ -2975,10 +2975,6 @@ dependencies = [
  "pi-core",
  "pi-macros",
  "pi-media",
- "pi-plugin-anthropic",
- "pi-plugin-google",
- "pi-plugin-openai",
- "pi-plugin-openrouter",
  "pi-plugin-prompts",
  "pi-plugin-skills",
  "pi-plugin-subagents",
@@ -2988,6 +2984,9 @@ dependencies = [
  "pi-session",
  "pi-telemetry",
  "pi-test-support",
+ "pi-wire-anthropic",
+ "pi-wire-cloud",
+ "pi-wire-openai",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -3101,22 +3100,16 @@ dependencies = [
  "pi-mcp",
  "pi-media",
  "pi-permissions",
- "pi-plugin-anthropic",
  "pi-plugin-budget",
  "pi-plugin-codemode",
- "pi-plugin-copilot",
  "pi-plugin-feishu",
  "pi-plugin-manager",
  "pi-plugin-mcp",
  "pi-plugin-memory",
- "pi-plugin-models",
- "pi-plugin-openai",
- "pi-plugin-openrouter",
  "pi-plugin-session-transfer",
  "pi-plugin-skills",
  "pi-plugin-subagents",
  "pi-plugin-tidy",
- "pi-plugin-xai",
  "pi-provider-core",
  "pi-rpc",
  "pi-runtime",
@@ -3169,20 +3162,17 @@ dependencies = [
  "pi-permissions",
  "pi-plugin-budget",
  "pi-plugin-codemode",
- "pi-plugin-copilot",
- "pi-plugin-gateways",
  "pi-plugin-manager",
  "pi-plugin-mcp",
  "pi-plugin-memory",
  "pi-plugin-memory-hermes",
- "pi-plugin-models",
- "pi-plugin-openai",
  "pi-plugin-schedule",
  "pi-plugin-session-transfer",
  "pi-plugin-starline",
  "pi-plugin-tidy",
  "pi-plugin-tool-search",
  "pi-plugin-workspace",
+ "pi-provider-catalog",
  "pi-provider-core",
  "pi-runtime",
  "pi-session",
@@ -3192,6 +3182,7 @@ dependencies = [
  "pi-telemetry",
  "pi-test-support",
  "pi-tui-sdk",
+ "pi-wire-openai",
  "pi-workspace",
  "serde",
  "serde_json",
@@ -3450,6 +3441,7 @@ dependencies = [
  "futures",
  "http",
  "indexmap 2.15.0",
+ "memchr",
  "oauth2",
  "pi-contract",
  "pi-core",
@@ -3461,7 +3453,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "sse-stream 0.3.0",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -3533,64 +3524,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-anthropic"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "base64 0.23.1",
- "futures",
- "pi-contract",
- "pi-core",
- "pi-provider-core",
- "rand 0.10.5",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-azure-openai"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "pi-contract",
- "pi-core",
- "pi-plugin-openai",
- "pi-provider-core",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-bedrock"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "base64 0.23.1",
- "crc32fast",
- "flate2",
- "futures",
- "hex",
- "hmac",
- "percent-encoding",
- "pi-contract",
- "pi-core",
- "pi-provider-core",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "time",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "pi-plugin-budget"
 version = "0.1.0"
 dependencies = [
@@ -3638,23 +3571,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-copilot"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "pi-contract",
- "pi-core",
- "pi-plugin-anthropic",
- "pi-plugin-openai",
- "pi-provider-core",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "pi-plugin-feishu"
 version = "0.1.0"
 dependencies = [
@@ -3679,40 +3595,6 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "pi-plugin-gateways"
-version = "1.0.6"
-dependencies = [
- "async-trait",
- "flate2",
- "pi-contract",
- "pi-core",
- "pi-plugin-anthropic",
- "pi-plugin-google",
- "pi-plugin-openai",
- "pi-provider-core",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-google"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "futures",
- "gcp_auth",
- "pi-contract",
- "pi-core",
- "pi-provider-core",
- "serde",
- "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -3755,10 +3637,8 @@ dependencies = [
  "indexmap 2.15.0",
  "pi-contract",
  "pi-core",
- "pi-js-plugin",
  "pi-mcp",
  "pi-plugin-tool-search",
- "pi-provider-catalog",
  "pi-provider-core",
  "pi-session",
  "reqwest",
@@ -3767,7 +3647,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "sse-stream 0.3.0",
  "tempfile",
  "time",
  "tokio",
@@ -3829,97 +3708,6 @@ dependencies = [
  "unicode-normalization",
  "uuid",
  "walkdir 3.1.1",
-]
-
-[[package]]
-name = "pi-plugin-mistral"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "futures",
- "pi-contract",
- "pi-core",
- "pi-provider-core",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-models"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "flate2",
- "futures",
- "garde",
- "pi-agent",
- "pi-contract",
- "pi-core",
- "pi-plugin-anthropic",
- "pi-plugin-azure-openai",
- "pi-plugin-bedrock",
- "pi-plugin-google",
- "pi-plugin-mistral",
- "pi-plugin-openai",
- "pi-provider-core",
- "pi-runtime",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "pi-plugin-openai"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "base64 0.23.1",
- "dotenvy",
- "fs2",
- "futures",
- "pi-agent",
- "pi-contract",
- "pi-core",
- "pi-provider-core",
- "pi-runtime",
- "rand 0.10.5",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "time",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "uuid",
-]
-
-[[package]]
-name = "pi-plugin-openrouter"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "flate2",
- "pi-contract",
- "pi-core",
- "pi-plugin-anthropic",
- "pi-plugin-openai",
- "pi-provider-core",
- "rand 0.10.5",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
 ]
 
 [[package]]
@@ -4094,50 +3882,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-xai"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "futures",
- "pi-contract",
- "pi-core",
- "pi-plugin-openai",
- "pi-provider-core",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "pi-provider-catalog"
 version = "1.0.6"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
+ "flate2",
+ "futures",
+ "garde",
  "pi-agent",
  "pi-contract",
  "pi-core",
  "pi-media",
- "pi-plugin-anthropic",
- "pi-plugin-azure-openai",
- "pi-plugin-bedrock",
- "pi-plugin-copilot",
- "pi-plugin-gateways",
- "pi-plugin-google",
- "pi-plugin-mistral",
- "pi-plugin-models",
- "pi-plugin-openai",
- "pi-plugin-openrouter",
- "pi-plugin-xai",
  "pi-provider-core",
  "pi-runtime",
  "pi-session",
+ "pi-wire-anthropic",
+ "pi-wire-cloud",
+ "pi-wire-openai",
+ "rand 0.10.5",
+ "reqwest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -4219,13 +3992,13 @@ dependencies = [
  "pi-agent",
  "pi-contract",
  "pi-core",
- "pi-plugin-openai",
  "pi-provider-core",
  "pi-runtime",
  "pi-session-core",
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
+ "pi-wire-openai",
  "proptest",
  "serde",
  "serde_json",
@@ -4334,6 +4107,79 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "pi-wire-anthropic"
+version = "1.0.6"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.23.1",
+ "futures",
+ "pi-contract",
+ "pi-core",
+ "pi-provider-core",
+ "rand 0.10.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+]
+
+[[package]]
+name = "pi-wire-cloud"
+version = "1.0.6"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.23.1",
+ "crc32fast",
+ "flate2",
+ "futures",
+ "gcp_auth",
+ "hex",
+ "hmac",
+ "percent-encoding",
+ "pi-contract",
+ "pi-core",
+ "pi-provider-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "time",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "pi-wire-openai"
+version = "1.0.6"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.23.1",
+ "dotenvy",
+ "fs2",
+ "futures",
+ "pi-agent",
+ "pi-contract",
+ "pi-core",
+ "pi-provider-core",
+ "pi-runtime",
+ "rand 0.10.5",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "uuid",
 ]
 
 [[package]]
@@ -4902,7 +4748,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "sse-stream 0.2.6",
+ "sse-stream",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -5488,22 +5334,6 @@ dependencies = [
  "http-body",
  "http-body-util",
  "pin-project-lite",
-]
-
-[[package]]
-name = "sse-stream"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d385160fc0fba84f7b9cc8ef3263e410d0e3ca7ab4927f1356df33145ace69a4"
-dependencies = [
- "bytes",
- "futures-util",
- "http-body",
- "http-body-util",
- "memchr",
- "pin-project-lite",
- "simdutf8",
- "thiserror 2.0.21",
 ]
 
 [[package]]

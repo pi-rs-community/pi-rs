@@ -186,7 +186,11 @@ impl ConnectionSlot {
             .clone()
     }
 
-    fn start(self: &Arc<Self>, force: bool) {
+    fn start_after_drain(
+        self: &Arc<Self>,
+        force: bool,
+        mut prior_retired: Vec<Arc<McpConnection>>,
+    ) {
         self.observe_closure();
         let mut state = self
             .state
@@ -207,6 +211,7 @@ impl ConnectionSlot {
         let epoch = state.epoch;
         for connection in state.draining.drain(..).filter_map(|weak| weak.upgrade()) {
             connection.cancel();
+            prior_retired.push(connection);
         }
         if let Some(abort) = state.abort.take() {
             abort.abort();
@@ -221,12 +226,26 @@ impl ConnectionSlot {
         | ConnectionReadiness::Disconnected(inventory) = &state.readiness
         {
             inventory.connection.cancel();
+            prior_retired.push(inventory.connection.clone());
         }
         state.readiness = ConnectionReadiness::Connecting;
         let input = self.input.clone();
+        let drain_first = if input.is_stdio() {
+            prior_retired
+        } else {
+            Vec::new()
+        };
         let (abort, signal) = pi_core::AbortHandle::new();
         state.abort = Some(abort);
-        state.task = Some(self.spawn_attempt(epoch, input.connect(signal)));
+        state.task = Some(self.spawn_attempt(epoch, async move {
+            for connection in drain_first {
+                tokio::select! {
+                    _ = signal.wait() => break,
+                    _ = connection.close() => {}
+                }
+            }
+            input.connect(signal).await
+        }));
         drop(state);
         self.changed.bump();
     }
@@ -447,6 +466,7 @@ impl McpSupervisor {
         state.config_epoch = candidate;
         state.known.retain(|slot| slot.strong_count() != 0);
         let mut entries = BTreeMap::new();
+        let mut prior_retired_by_name: BTreeMap<String, Vec<Arc<McpConnection>>> = BTreeMap::new();
         for input in inputs {
             let name = input.name().to_owned();
             // A reverted configuration may reuse the published source's historical pin.
@@ -463,6 +483,21 @@ impl McpSupervisor {
                         .find(|slot| !slot.is_retired() && slot.input.equivalent(&input))
                 });
             let slot = existing.unwrap_or_else(|| {
+                if input.is_stdio()
+                    && let Some(old_slot) = state.entries.get(&name)
+                {
+                    let pinned_by_published = state
+                        .published
+                        .get(&name)
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|published| Arc::ptr_eq(&published, old_slot));
+                    if !pinned_by_published && Arc::strong_count(old_slot) == 1 {
+                        let retired = old_slot.retire_connections();
+                        if !retired.is_empty() {
+                            prior_retired_by_name.insert(name.clone(), retired);
+                        }
+                    }
+                }
                 let slot = ConnectionSlot::new(input, self.inner.changed.clone());
                 state.known.push(Arc::downgrade(&slot));
                 slot
@@ -474,10 +509,19 @@ impl McpSupervisor {
         }
         // Releasing map ownership must not cancel slots pinned by a published source.
         state.entries = entries;
-        let entries = state.entries.values().cloned().collect::<Vec<_>>();
+        let entries = state
+            .entries
+            .iter()
+            .map(|(name, slot)| {
+                (
+                    slot.clone(),
+                    prior_retired_by_name.remove(name).unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>();
         drop(state);
-        for slot in entries {
-            slot.start(false);
+        for (slot, prior_retired) in entries {
+            slot.start_after_drain(false, prior_retired);
         }
         Ok(())
     }
@@ -580,20 +624,21 @@ impl McpSupervisor {
         let input = state.entries.get(name).map(|slot| slot.input.clone());
         state.config_epoch = self.begin_candidate();
         state.published.remove(name);
+        let mut retired = Vec::new();
         for slot in state
             .known
             .iter()
             .filter_map(Weak::upgrade)
             .filter(|slot| slot.input.name() == name)
         {
-            slot.retire();
+            retired.extend(slot.retire_connections());
         }
         let input = input.ok_or(SupervisorError::Superseded)?;
         let slot = ConnectionSlot::new(input, self.inner.changed.clone());
         state.known.push(Arc::downgrade(&slot));
         state.entries.insert(name.into(), slot.clone());
         drop(state);
-        slot.start(false);
+        slot.start_after_drain(false, retired);
         Ok(())
     }
 

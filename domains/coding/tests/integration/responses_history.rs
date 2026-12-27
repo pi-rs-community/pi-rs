@@ -7,10 +7,10 @@ use axum::{Json, Router, extract::State, routing::post};
 use pi_agent::AgentOptions;
 use pi_contract::PluginId;
 use pi_core::{Message, ModelSpec, StopReason, SystemMessage, ThinkingLevel, Usage, UserMessage};
-use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_runtime::PiRuntime;
 use pi_session::{Session, SessionHeader, SessionOptions, SessionPersistenceConfig};
+use pi_wire_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
 use serde_json::{Value, json};
 
 struct FixtureProvider(String);

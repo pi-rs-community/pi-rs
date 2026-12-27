@@ -37,10 +37,14 @@ pub use host::{
 pub use pi::provider::{StoredCredential, pkce_s256_challenge};
 pub use pi::providers::catalog::{AuthCheckOptions, AuthCheckResult, AuthCheckStatus};
 pub use pi_coding_tools::support::resolve_read_path;
-pub use pi_plugin_gateways::{gateway_definitions, kimi_oauth, meta_oauth, radius};
 pub use pi_plugin_memory_hermes::curator;
 pub use pi_plugin_workspace::{
     WorkspacePlugin, parse_workspace_preset_metadata, workspace_session_directory_name,
+};
+pub use pi_provider_catalog::gateways::{gateway_definitions, kimi_oauth, meta_oauth, radius};
+pub use pi_provider_catalog::{
+    ModelsPlugin, ModelsPluginOptions, auth_catalog_builtin_provider_ids, builtin_oauth_flow,
+    builtin_provider_supports_oauth,
 };
 pub use pi_session_jsonl as session_jsonl;
 pub use pi_session_jsonl::{

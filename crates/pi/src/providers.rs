@@ -82,11 +82,11 @@ pub mod anthropic {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection, PluginId, ProviderId};
-    use pi_plugin_anthropic::{
-        AnthropicCompatibleConfig, AnthropicCompatibleProvider, AnthropicPlugin,
-    };
     use pi_provider_core::{HttpTransport, ReqwestTransportConfig};
     use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
+    use pi_wire_anthropic::{
+        AnthropicCompatibleConfig, AnthropicCompatibleProvider, AnthropicPlugin,
+    };
 
     use super::{build_transport, read_nonempty_env};
     use crate::agent::AgentBuilder;
@@ -240,11 +240,11 @@ pub mod openai {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection, PluginId};
-    use pi_plugin_openai::{
-        OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider, openai_models,
-    };
     use pi_provider_core::{HttpTransport, ReqwestTransportConfig};
     use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
+    use pi_wire_openai::{
+        OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider, openai_models,
+    };
 
     use super::{build_transport, read_nonempty_env};
     use crate::agent::AgentBuilder;
@@ -373,9 +373,9 @@ pub mod openai_compatible {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection, ProviderId};
-    use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiCompatiblePlugin};
     use pi_provider_core::ProviderPlugin;
     use pi_provider_core::{HttpTransport, ReqwestTransportConfig};
+    use pi_wire_openai::{OpenAiCompatibleConfig, OpenAiCompatiblePlugin};
 
     use super::build_transport;
     use crate::agent::AgentBuilder;
@@ -483,9 +483,9 @@ pub mod google {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection};
-    use pi_plugin_google::GooglePlugin;
     use pi_provider_core::HttpTransport;
     use pi_provider_core::ProviderPlugin;
+    use pi_wire_cloud::GooglePlugin;
 
     use super::read_nonempty_env;
     use crate::agent::AgentBuilder;
@@ -532,7 +532,7 @@ pub mod openrouter {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection};
-    use pi_plugin_openrouter::OpenRouterPlugin;
+    use pi_provider_catalog::openrouter::OpenRouterPlugin;
     use pi_provider_core::HttpTransport;
     use pi_provider_core::ProviderPlugin;
 
