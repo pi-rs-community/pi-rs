@@ -194,3 +194,39 @@ pub fn builtin_tui_registries(
         Err(_) => builtin_tool_registries(),
     }
 }
+
+/// Executes a built-in coding tool (`read`, `write`, `edit`, `bash`, `powershell`, `grep`, `find`,
+/// `ls`) directly through [`pi_coding_tools::CodingToolset`] on behalf of the slimmed Node/NAPI
+/// compatibility shim.
+pub async fn execute_compat_tool(
+    cwd: &std::path::Path,
+    tool_name: &str,
+    input_json: &str,
+) -> Result<String, String> {
+    let registries = builtin_tool_registries();
+    let tool = registries
+        .tool(tool_name)
+        .ok_or_else(|| format!("unknown coding tool: {tool_name}"))?;
+    let args = pi_core::json::parse_raw_value(input_json.as_bytes())
+        .map_err(|error| format!("invalid tool input JSON: {error}"))?;
+    let spec = WorkspaceSpec::from_cwd(cwd.to_path_buf());
+    let (_abort, signal) = pi_core::AbortHandle::new();
+    let ctx = pi_contract::ToolContext::standalone(signal).with_env(workspace_environment(spec));
+    let (updates, _rx) = pi_contract::ToolUpdateSink::channel();
+    let result = tool
+        .execute(ctx, pi_core::ToolCallId::new("compat"), args, updates)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut payload = serde_json::json!({
+        "content": result.content,
+        "isError": result.is_error,
+    });
+    if let Some(details) = result.details {
+        payload["details"] = serde_json::from_str(details.get()).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(structured) = result.structured_content {
+        payload["structuredContent"] =
+            serde_json::from_str(structured.get()).unwrap_or(serde_json::Value::Null);
+    }
+    serde_json::to_string(&payload).map_err(|error| error.to_string())
+}

@@ -2,6 +2,7 @@
 //! provider, command, and tool contracts over typed callback dispatchers.
 
 mod adapters;
+pub mod codegen;
 mod context;
 mod custom_provider;
 mod generation;

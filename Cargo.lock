@@ -3569,6 +3569,7 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-provider-core",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_stacker",

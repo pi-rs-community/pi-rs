@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { join } from "node:path";
 
-import type { NativeBinding, NativeExtensionContext, NativeHookBridge } from "../protocol/native-types.js";
+import { setActiveNativeBinding, type NativeBinding, type NativeExtensionContext, type NativeHookBridge } from "../protocol/native-types.js";
 import type { ExtensionHost } from "../runtime/extension-host.js";
 import { WORKSPACE_DIR } from "../shared/package-info.js";
 import { loadNativeBinding } from "./native-binding.js";
@@ -51,6 +51,8 @@ const TOP_LEVEL_SHORT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "-t",
 ]);
 
+const DAEMON_JS_HOST_ACTIONS: ReadonlySet<string> = new Set(["run", "start", "restart"]);
+
 export function detectNativeDaemonSubcommand(
   arguments_: readonly string[],
 ): NativeDaemonSubcommand | undefined {
@@ -82,6 +84,12 @@ export function detectNativeDaemonSubcommand(
     if (!NATIVE_DAEMON_SUBCOMMANDS.has(arg)) return undefined;
     if (arg === "attach" && arguments_.slice(i + 1).includes("--takeover")) {
       return undefined;
+    }
+    if (arg === "daemon") {
+      const action = arguments_.slice(i + 1).find((token) => !token.startsWith("-"));
+      if (action !== undefined && DAEMON_JS_HOST_ACTIONS.has(action)) {
+        return undefined;
+      }
     }
     return arg as NativeDaemonSubcommand;
   }
@@ -354,13 +362,21 @@ export class PiNodeHost {
       const diagnosticsWrite = process.stderr.write.bind(process.stderr);
       // Rust owns the protocol descriptor. Extension logging follows Pi's stderr policy.
       if (rpc) process.stdout.write = diagnosticsWrite;
+      const previousEntrypoint = process.env.PI_CLI_SCRIPT_ENTRYPOINT;
+      if (process.argv[1]) {
+        process.env.PI_CLI_SCRIPT_ENTRYPOINT = process.argv[1];
+      }
       try {
         const binding = this.nativeBinding ?? loadNativeBinding();
+        setActiveNativeBinding(binding);
         const code = await binding.runPi(this.arguments, (operation, context, hookBridge) =>
           this.#dispatchOperation(operation, context, hookBridge),
         );
         return code ?? 0;
       } finally {
+        setActiveNativeBinding(undefined);
+        if (previousEntrypoint === undefined) delete process.env.PI_CLI_SCRIPT_ENTRYPOINT;
+        else process.env.PI_CLI_SCRIPT_ENTRYPOINT = previousEntrypoint;
         for (const signal of signals) process.off(signal, deferToNative);
         if (rpc && process.stdout.write === diagnosticsWrite) process.stdout.write = originalWrite;
       }

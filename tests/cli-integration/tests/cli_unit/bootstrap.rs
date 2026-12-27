@@ -582,3 +582,85 @@ fn skill_cli_flags_wire_into_app_config() {
         ]
     );
 }
+
+#[test]
+fn native_fast_path_skips_node_exec_without_extensions_and_resolves_handoff_when_required() {
+    let root = tempfile::tempdir().unwrap();
+    let root_canonical = fs::canonicalize(root.path()).unwrap();
+    let agent_dir = root_canonical.join("agent");
+    let project_dir = root_canonical.join("project");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+    let launcher = root_canonical.join("pi-node-launcher.js");
+    fs::write(&launcher, "#!/usr/bin/env node\n").unwrap();
+
+    let settings = SettingsManager::new(&agent_dir);
+
+    // 1. Zero JS extensions configured -> pure Rust fast path (None -> 0 Node processes spawned).
+    let zero_ext_cli = cli(&[
+        "--agent-dir",
+        agent_dir.to_str().unwrap(),
+        "--cwd",
+        project_dir.to_str().unwrap(),
+    ]);
+    let zero_cfg = resolve_app_config(&zero_ext_cli).unwrap();
+    assert!(
+        pi_cli::test_support::resolve_js_host_exec_plan(
+            &zero_cfg,
+            true,
+            false,
+            &settings,
+            Some(&launcher),
+            false,
+        )
+        .is_none(),
+        "zero-extension runs must stay pure Rust without spawning Node"
+    );
+
+    // 2. Explicit JS extension configured -> native binary resolves Node+NAPI exec handoff.
+    let ext_file = project_dir.join("hello.ts");
+    fs::write(&ext_file, "export default function() {}").unwrap();
+    let with_ext_cli = cli(&[
+        "--agent-dir",
+        agent_dir.to_str().unwrap(),
+        "--cwd",
+        project_dir.to_str().unwrap(),
+        "-e",
+        ext_file.to_str().unwrap(),
+    ]);
+    let with_ext_cfg = resolve_app_config(&with_ext_cli).unwrap();
+    let plan = pi_cli::test_support::resolve_js_host_exec_plan(
+        &with_ext_cfg,
+        true,
+        false,
+        &settings,
+        Some(&launcher),
+        false,
+    )
+    .expect("native binary must resolve Node+NAPI launcher when JS extensions are active");
+    assert_eq!(plan.entrypoint, launcher);
+
+    // 3. Already inside Node+NAPI host (`js_host_available = true`) or recursion guard -> None.
+    assert!(
+        pi_cli::test_support::resolve_js_host_exec_plan(
+            &with_ext_cfg,
+            true,
+            true,
+            &settings,
+            Some(&launcher),
+            false,
+        )
+        .is_none()
+    );
+    assert!(
+        pi_cli::test_support::resolve_js_host_exec_plan(
+            &with_ext_cfg,
+            true,
+            false,
+            &settings,
+            Some(&launcher),
+            true,
+        )
+        .is_none()
+    );
+}

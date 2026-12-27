@@ -12,6 +12,7 @@ pi-provider-core.workspace = true
 async-trait.workspace = true
 futures-core.workspace = true
 pi-core.workspace = true
+schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_stacker.workspace = true

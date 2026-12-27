@@ -260,3 +260,61 @@ test("CompatibilityResolver evaluates virtual module loaders lazily and memoizes
   assert.equal(resolver.virtualModules["@mariozechner/pi-tui"], tuiMod);
   assert.equal(tuiLoads, 1);
 });
+
+test("runs daemon run and start via NAPI runPi with lazy ExtensionHost while keeping status/approve/reject fast-pathed", async () => {
+  if (process.platform === "win32") return;
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-node-daemon-js-host-"));
+  const fakeBin = join(dir, "fake-pi");
+  writeFileSync(fakeBin, "#!/bin/sh\nexit 77\n", "utf8");
+  chmodSync(fakeBin, 0o755);
+
+  const prevBin = process.env.PI_RS_NATIVE_BIN;
+  process.env.PI_RS_NATIVE_BIN = fakeBin;
+  try {
+    for (const args of [
+      ["daemon", "run", "--no-supervisor"],
+      ["daemon", "start", "--json"],
+      ["--agent-dir", "/tmp/agent", "daemon", "run"],
+    ]) {
+      let seenArgs: string[] = [];
+      let capturedCallback: Parameters<NativeBinding["runPi"]>[1] | undefined;
+      const mockBinding: NativeBinding = {
+        runPi: async (runArgs, callback) => {
+          seenArgs = runArgs;
+          capturedCallback = callback;
+          return 0;
+        },
+      };
+      const host = new PiNodeHost({
+        arguments: args,
+        nativeBinding: mockBinding,
+      });
+      const code = await host.runWithExitCode();
+      assert.equal(code, 0, `expected NAPI runPi instead of native binary for ${args.join(" ")}`);
+      assert.deepEqual(seenArgs, args);
+      assert.equal(typeof capturedCallback, "function");
+
+      // Fast-path empty generation dispatch must succeed without throwing "disabled".
+      const genJson = await capturedCallback!(
+        JSON.stringify({
+          type: "prepareGeneration",
+          request: {
+            projectTrusted: true,
+            extensionPaths: [],
+            mode: "print",
+            flagValues: {},
+            mcpServerMutations: [],
+          },
+        }),
+      );
+      const manifest = JSON.parse(genJson) as { generationId: string; agentPlugins: unknown[] };
+      assert.match(manifest.generationId, /^js-empty-/);
+      assert.deepEqual(manifest.agentPlugins, []);
+    }
+  } finally {
+    if (prevBin === undefined) delete process.env.PI_RS_NATIVE_BIN;
+    else process.env.PI_RS_NATIVE_BIN = prevBin;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -9,9 +9,10 @@ use std::io::IsTerminal;
 use std::sync::Arc;
 
 use cli::{
-    AuthCommand, Cli, CliCommand, OutputMode, ensure_javascript_host_available,
-    evaluate_noninteractive_project_trust, javascript_host_required, prepare_session_launch,
-    resolve_app_config, resolve_project_trust_with_js_host, split_extension_flags,
+    AuthCommand, Cli, CliCommand, JS_HOST_EXEC_GUARD_ENV, OutputMode,
+    ensure_javascript_host_available, evaluate_noninteractive_project_trust,
+    prepare_session_launch, resolve_app_config, resolve_js_host_exec_plan,
+    resolve_project_trust_with_js_host, split_extension_flags, try_exec_js_host,
 };
 use commands::curator::CuratorDispatch;
 use modes::{
@@ -28,6 +29,8 @@ use pi_settings::SettingsManager;
 pub async fn run_from_env() -> Result<(), String> {
     completed_with_exit_code(run_from_env_with_exit_code().await?)
 }
+
+pub use pi_coding::execute_compat_tool;
 
 /// Runs the native CLI and preserves command-specific process exit codes.
 pub async fn run_from_env_with_exit_code() -> Result<i32, String> {
@@ -266,16 +269,20 @@ async fn run(
     };
 
     let cli_mode = CliMode::resolve(&cli, input, stdin_is_terminal)?;
-    if matches!(cli_mode, CliMode::Acp) {
-        if javascript_host_required(&config, trust.trusted(), &settings) {
-            return Err(
-                "ACP sessions currently support native Rust plugins and client-provided MCP servers, but not JavaScript/TypeScript extensions. Pass --no-extensions and remove explicit -e/--extension sources for this run."
-                    .to_string(),
-            );
-        }
-    } else {
-        ensure_javascript_host_available(&config, trust.trusted(), js_host.is_some(), &settings)?;
+    if js_host.is_none()
+        && let Some(plan) = resolve_js_host_exec_plan(
+            &config,
+            trust.trusted(),
+            false,
+            &settings,
+            None,
+            std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
+        )
+    {
+        let code = try_exec_js_host(&plan)?;
+        return completed_with_exit_code(code);
     }
+    ensure_javascript_host_available(&config, trust.trusted(), js_host.is_some(), &settings)?;
 
     let cwd = config.cwd.clone();
     let agent_dir = config.agent_dir.clone();
@@ -508,11 +515,12 @@ pub mod bench_support {
 #[doc(hidden)]
 pub mod test_support {
     pub use crate::cli::{
-        AppConfig, AuthCommand, Cli, CliCommand, MemoryCommand, OutputMode, PluginCommand,
-        PluginPublishCommand, PreparedSessionLaunch, ResolvedProjectTrust,
+        AppConfig, AuthCommand, Cli, CliCommand, JsHostExecPlan, MemoryCommand, OutputMode,
+        PluginCommand, PluginPublishCommand, PreparedSessionLaunch, ResolvedProjectTrust,
         ensure_javascript_host_available, evaluate_noninteractive_project_trust,
         javascript_host_required, normalize_pi_arg, prepare_session_launch, resolve_app_config,
-        resolve_ephemeral_mcp_servers, resolve_project_trust_with_js_host, split_extension_flags,
+        resolve_ephemeral_mcp_servers, resolve_js_host_exec_plan,
+        resolve_project_trust_with_js_host, split_extension_flags,
     };
     pub use crate::modes::{CliMode, CodingToolPreviewProvider, finish_run, input, json, print};
 }

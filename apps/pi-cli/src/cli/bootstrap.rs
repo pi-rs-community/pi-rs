@@ -384,6 +384,96 @@ async fn adopt_resumed_opened_journal(
     Ok(Some(opened))
 }
 
+pub(crate) const JS_HOST_EXEC_GUARD_ENV: &str = "PI_RS_JS_HOST_EXEC";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsHostExecPlan {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub entrypoint: PathBuf,
+}
+
+fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit_entrypoint {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    for env_key in ["PI_JS_HOST_BIN", "PI_CLI_SCRIPT_ENTRYPOINT"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("packages/pi/dist/bin/pi.js");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_js_host_exec_plan(
+    config: &AppConfig,
+    project_trusted: bool,
+    host_available: bool,
+    settings: &SettingsManager,
+    explicit_entrypoint: Option<&std::path::Path>,
+    recursion_guarded: bool,
+) -> Option<JsHostExecPlan> {
+    if host_available
+        || recursion_guarded
+        || !javascript_host_required(config, project_trusted, settings)
+    {
+        return None;
+    }
+    let entrypoint = discover_js_host_entrypoint(explicit_entrypoint)?;
+    let program = std::env::var_os("PI_NODE_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("node"));
+    Some(JsHostExecPlan {
+        program,
+        args: vec![entrypoint.to_string_lossy().into_owned()],
+        entrypoint,
+    })
+}
+
+pub(crate) fn try_exec_js_host(plan: &JsHostExecPlan) -> Result<i32, String> {
+    let mut command = std::process::Command::new(&plan.program);
+    command
+        .args(&plan.args)
+        .args(std::env::args_os().skip(1))
+        .env(JS_HOST_EXEC_GUARD_ENV, "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = command.exec();
+        Err(format!(
+            "failed to exec JavaScript host `{}` with `{}`: {error}",
+            plan.program.display(),
+            plan.entrypoint.display()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(|error| {
+            format!(
+                "failed to launch JavaScript host `{}` with `{}`: {error}",
+                plan.program.display(),
+                plan.entrypoint.display()
+            )
+        })?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
 pub fn ensure_javascript_host_available(
     config: &AppConfig,
     project_trusted: bool,

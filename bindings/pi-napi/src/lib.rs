@@ -677,6 +677,19 @@ pub async fn run_pi(arguments: Vec<String>, dispatch: DispatchFunction) -> napi:
     finish_native_run(result, host.flush_retirements().await)
 }
 
+/// Delegates a compat coding tool call (`read`, `write`, `edit`, `bash`, `powershell`, `grep`,
+/// `find`, `ls`) directly to Rust `pi-coding-tools` so `packages/pi` avoids duplicating tool logic.
+#[napi]
+pub async fn execute_coding_tool(
+    cwd: String,
+    tool_name: String,
+    input_json: String,
+) -> napi::Result<String> {
+    pi_cli::execute_compat_tool(std::path::Path::new(&cwd), &tool_name, &input_json)
+        .await
+        .map_err(|message| napi::Error::new(Status::GenericFailure, message))
+}
+
 fn finish_native_run<T>(
     result: Result<T, String>,
     cleanup: Result<(), JsCallbackError>,
