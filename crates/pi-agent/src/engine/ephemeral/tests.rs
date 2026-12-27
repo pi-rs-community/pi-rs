@@ -21,8 +21,8 @@ use pi_provider_core::{
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json};
 use serde_json::value::RawValue;
 
+use crate::AgentOptions;
 use crate::PiRuntime;
-use pi_agent::AgentOptions;
 
 mod tool_plugins;
 
@@ -820,14 +820,14 @@ async fn inherited_history_uses_the_parents_message_converter() {
         .unwrap();
     runtime
         .agent()
-        .configure(pi_agent::AgentConfigurationPatch {
-            convert_to_llm: Some(pi_agent::ConvertToLlm::new(|messages| async move {
+        .configure(crate::AgentConfigurationPatch {
+            convert_to_llm: Some(crate::ConvertToLlm::new(|messages| async move {
                 messages
                     .into_iter()
                     .map(Message::into_provider_message)
                     .collect()
             })),
-            ..pi_agent::AgentConfigurationPatch::default()
+            ..crate::AgentConfigurationPatch::default()
         })
         .unwrap();
     let mut input = request(&[]);

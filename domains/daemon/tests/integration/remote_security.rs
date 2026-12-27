@@ -1036,16 +1036,16 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
     let ui_bridge = Arc::clone(local_out_of_root.ui_bridge());
     let (_abort, signal) = pi_core::AbortHandle::new();
     let prompt_handle = tokio::spawn(async move {
-        pi_permissions::InteractiveApprovalPrompt::prompt(
+        pi_agent::permissions::InteractiveApprovalPrompt::prompt(
             ui_bridge.as_ref(),
-            pi_permissions::InteractiveApprovalRequest {
+            pi_agent::permissions::InteractiveApprovalRequest {
                 request_id: "secret-perm-1".to_owned(),
                 tool_call_id: "tc-secret-1".to_owned(),
                 tool_name: "bash".to_owned(),
                 args: json!({"command": "cat credentials.txt"}),
                 summary: "Read secret".to_owned(),
-                risk: pi_permissions::InteractiveApprovalRisk::High,
-                mode: pi_permissions::OwnerPermissionMode::Default,
+                risk: pi_agent::permissions::InteractiveApprovalRisk::High,
+                mode: pi_agent::permissions::OwnerPermissionMode::Default,
                 suggested_rule: None,
                 is_subagent: false,
                 source_session_id: Some("hist-secret-1".to_owned()),

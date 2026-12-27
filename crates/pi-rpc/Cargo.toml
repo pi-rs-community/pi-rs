@@ -9,7 +9,6 @@ license.workspace = true
 async-trait.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
-pi-permissions.workspace = true
 pi-contract.workspace = true
 pi-session.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -25,7 +24,6 @@ rustix = { version = "1", features = ["event"] }
 [dev-dependencies]
 pi-provider-core.workspace = true
 tempfile = "3.21.0"
-pi-runtime.workspace = true
 pi-test-support.workspace = true
 pi-plugin-prompts.workspace = true
 pi-plugin-skills.workspace = true

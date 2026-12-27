@@ -560,7 +560,7 @@ impl SessionContextAccess for PiPluginContext {
         let state = runtime.agent().state();
         runtime
             .complete(
-                pi_runtime::RuntimeCompletionRequest {
+                pi_agent::RuntimeCompletionRequest {
                     system_prompt: request.system_prompt,
                     messages: request.messages,
                     model: request.model,

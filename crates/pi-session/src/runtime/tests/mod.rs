@@ -17,17 +17,16 @@ mod queue_delivery;
 mod recovery;
 pub(super) fn generic_system_prompt() -> SystemPrompt {
     SystemPrompt::dynamic(|_: &pi_core::Environment| {
-        Ok(pi_runtime::PreparedSystemPrompt::new(
-            |_: pi_runtime::PromptContext<'_>| {
-                Ok(pi_runtime::PromptOutput::new(
-                    "Assist with the user's task.",
-                ))
+        Ok(pi_agent::PreparedSystemPrompt::new(
+            |_: pi_agent::PromptContext<'_>| {
+                Ok(pi_agent::PromptOutput::new("Assist with the user's task."))
             },
         ))
     })
 }
 
 use async_trait::async_trait;
+use pi_agent::SystemPrompt;
 use pi_agent::{AgentLoopStop, AgentOptions};
 use pi_contract::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Command,
@@ -38,7 +37,6 @@ use pi_core::{
     AgentEvent, ContentBlock, CustomMessage, CustomMessageContent, Message, PluginId,
     ResponseMetadata, StreamEvent, TextContent, Usage, UserMessage,
 };
-use pi_runtime::SystemPrompt;
 use pi_test_support::TestToolsPlugin;
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -60,8 +58,8 @@ use crate::{
     SessionBeforeTreeResult, SessionEntryType, SessionHeader, SessionOptions, SessionPluginContext,
     SessionStartEvent, SessionStartReason,
 };
+use pi_agent::PiRuntime;
 use pi_core::{ImageContent, ModelId, ProviderId, StopReason, ThinkingLevel};
-use pi_runtime::PiRuntime;
 use pi_shell::{ShellChunk, ShellRequest, ShellResult};
 use std::sync::Arc;
 use std::sync::Mutex;

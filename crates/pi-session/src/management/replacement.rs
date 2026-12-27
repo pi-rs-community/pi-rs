@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use pi_agent::PiRuntime;
 use pi_core::{AbortHandle, AbortSignal, ModelSelection};
-use pi_runtime::PiRuntime;
 use serde_json::value::RawValue;
 use tokio::sync::watch;
 

@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::{
     CustomMessageContent, InputStreamingBehavior, IsolatedSessionRequest, NewSessionOptions,
 };
 use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, CreateSessionOptions, ForkPosition, NoticeLevel, PreparedSessionGeneration,
     PromptOutcome, Session, SessionEntry, SessionError, SessionGenerationRequest, SessionLocation,

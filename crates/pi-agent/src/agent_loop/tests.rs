@@ -215,7 +215,7 @@ mod agent_loop_with_agent_message {
                 let observed = observed.clone();
                 let patched_usage = patched_usage.clone();
                 move |event| {
-                    *observed.lock().unwrap() = event.result.usage;
+                    *observed.lock().unwrap() = event.result.usage.clone();
                     ToolResultPatch {
                         usage: Some(patched_usage.clone()),
                         ..ToolResultPatch::default()

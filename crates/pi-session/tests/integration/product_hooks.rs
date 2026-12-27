@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
+use pi_agent::{PiRuntime, PiRuntimeBuilder};
 use pi_contract::{
     ModelSelectEvent, ModelSelectSource, Plugin, PluginError, SessionPluginContext,
     ThinkingLevelSelectEvent, UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest,
@@ -12,7 +13,6 @@ use pi_contract::{
 };
 use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
-use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use pi_session::{
     AgentSessionEvent, InMemorySessionRepository, Session, SessionHeader, SessionOptions,
     SessionPersistenceConfig, SessionRepository, ShellExecutionOptions, WeakSession,

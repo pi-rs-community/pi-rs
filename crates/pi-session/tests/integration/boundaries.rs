@@ -1,10 +1,10 @@
 use pi_agent::{AgentOptions, FnTurnControl};
+use pi_agent::{PiRuntime, SystemPrompt};
 use pi_contract::{
     AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult, Plugin,
     PluginError, SessionBoundaryDraft, TurnEndEvent,
 };
 use pi_core::{CustomMessageContent, Message, ModelId, PluginId, ProviderId};
-use pi_runtime::{PiRuntime, SystemPrompt};
 use pi_session::{
     CompactionEntry, CompactionSettings, ContextEditEntry, ContextEditReplacement,
     CustomMessageEntry, InMemorySessionRepository, Session, SessionEntry, SessionHeader,

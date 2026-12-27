@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use pi_agent::PiRuntime;
 use pi_core::{ContentBlock, Message, ModelSpec, PluginId, StopReason, ToolCall};
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AutoRetrySettings, CompactionEntry, ForkOptions, JsonlTailRepair, MAIN_LANE,
     Session, SessionEntry, SessionHeader, SessionOptions, SessionStore, decode_jsonl_bytes,

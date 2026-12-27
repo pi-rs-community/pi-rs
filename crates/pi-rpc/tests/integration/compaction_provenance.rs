@@ -1,8 +1,8 @@
 //! Exact current-Pi source cut IDs survive generation, persistence, forks and RPC.
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::{ModelId, ProviderId};
 use pi_rpc::json_wire::{session_document_entries_json, session_event_json};
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AgentSessionEvent, ForkOptions, InMemorySessionRepository, Session, SessionEntry,
     SessionHeader, SessionOptions, SessionRecord, SessionRepository, SessionStore,

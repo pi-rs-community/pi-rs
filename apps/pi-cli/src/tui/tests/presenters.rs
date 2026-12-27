@@ -388,7 +388,7 @@ fn presentation_density_and_ascii_icon_set_affect_coding_and_subagent_cards() {
 
     // ASCII icon set replaces Unicode box-drawing rails/spinners/glyphs in subagent cards.
     let mut app = demo_app();
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .plugin(pi_plugin_subagents::SubagentsPlugin::default())
         .build()
         .expect("build runtime");
@@ -606,7 +606,7 @@ fn custom_theme_slots_and_next_middleware_customize_builtin_coding_tools() {
         }
     }
 
-    let wrapped_runtime = pi_runtime::PiRuntime::builder()
+    let wrapped_runtime = pi_agent::PiRuntime::builder()
         .plugin(
             pi_coding::WorkspacePlugin::local(dir.path())
                 .read_write()
@@ -1719,7 +1719,7 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
     std::fs::create_dir_all(&cwd).unwrap();
     let sessions = pi_session::SessionManager::new(
         |_request: pi_session::SessionGenerationRequest| async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider(pi_test_support::ScriptedProviderPlugin::scripted(
                     std::iter::empty::<pi_test_support::ScriptedTurn>(),
                 ))
@@ -1728,7 +1728,7 @@ async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel()
                     model_id: pi_core::ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(pi_session::PreparedSessionGeneration::new(
                 runtime,

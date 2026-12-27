@@ -1380,7 +1380,7 @@ mod tests {
                 &pi_core::RunId::new("run-secret"),
                 &signal,
                 pi_contract::ToolCallEvent {
-                    assistant_message: assistant_msg,
+                    assistant_message: Arc::new(assistant_msg),
                     tool_call: pi_core::ToolCall::new("call-secret", "bash", Arc::clone(&raw_args)),
                     validated_args: raw_args,
                     context: Arc::new(pi_core::AgentContext {

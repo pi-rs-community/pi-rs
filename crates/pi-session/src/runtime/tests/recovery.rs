@@ -197,6 +197,7 @@ mod safe_replay_recovery_tests {
     use std::sync::{Arc, Mutex};
 
     use pi_agent::AgentOptions;
+    use pi_agent::PiRuntime;
     use pi_contract::{
         AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock,
         ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
@@ -206,7 +207,6 @@ mod safe_replay_recovery_tests {
         TextContent, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult,
         ToolResultMessage, ToolSpec, Usage, UserMessage,
     };
-    use pi_runtime::PiRuntime;
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     use super::{create_repo_store, open_repo_store};

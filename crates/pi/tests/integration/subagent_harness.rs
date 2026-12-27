@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi::{AgentHarness, CreateSessionOptions, ModelSelection, SubagentProfile, SubagentRuntime};
+use pi_agent::PiRuntime;
 use pi_core::{ModelSpec, PluginId, ToolCall, ToolCallId, ToolResult};
 use pi_plugin_subagents::SubagentsPlugin;
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
-use pi_runtime::PiRuntime;
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 

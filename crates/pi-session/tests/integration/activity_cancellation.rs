@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pi_agent::AgentLoopStop;
+use pi_agent::PiRuntime;
 use pi_contract::Plugin;
 use pi_core::PluginId;
-use pi_runtime::PiRuntime;
 use pi_session::{
     CompactionEntry, CompactionSettings, PluginError, Session, SessionBeforeCompactEvent,
     SessionBeforeCompactResult, SessionCompactEvent, SessionOptions, SessionPluginContext,

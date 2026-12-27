@@ -844,6 +844,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
+    use pi_agent::PiRuntime;
     use pi_contract::ProviderError;
     use pi_core::{
         AbortSignal, ModelCost, ModelId, ModelPromptCache, ModelSpec, PluginId, ProviderId,
@@ -853,7 +854,6 @@ mod tests {
         Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
         ProviderRegisterContext, ProviderRequest, ProviderStream, provider_stream_from_iter,
     };
-    use pi_runtime::PiRuntime;
     use serde_json::json;
 
     use super::*;

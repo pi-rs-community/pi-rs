@@ -492,28 +492,28 @@ fn build_interactive_permission_controller(
     cli_mode: &CliMode,
     settings: SettingsManager,
     rpc_ui: Option<Arc<pi_rpc::ui::RpcUiBridge>>,
-) -> Result<Arc<pi_permissions::InteractivePermissionController>, String> {
+) -> Result<Arc<pi_agent::permissions::InteractivePermissionController>, String> {
     let settings_mode = match settings_perms.default_mode.as_deref() {
-        Some(raw) => Some(raw.parse::<pi_permissions::OwnerPermissionMode>()?),
+        Some(raw) => Some(raw.parse::<pi_agent::permissions::OwnerPermissionMode>()?),
         None => None,
     };
     let cli_override = match cli.permission_mode.as_deref() {
-        Some(raw) => Some(raw.parse::<pi_permissions::OwnerPermissionMode>()?),
+        Some(raw) => Some(raw.parse::<pi_agent::permissions::OwnerPermissionMode>()?),
         None => None,
     };
     // Preserve backward-compatible CLI default (`bypass`) when neither `--permission-mode`
     // nor `settings.json` `permissions.defaultMode` is explicitly configured.
     let initial_mode = cli_override
         .or(settings_mode)
-        .unwrap_or(pi_permissions::OwnerPermissionMode::Bypass);
-    let initial_rules = pi_permissions::PermissionRuleSet {
+        .unwrap_or(pi_agent::permissions::OwnerPermissionMode::Bypass);
+    let initial_rules = pi_agent::permissions::PermissionRuleSet {
         deny: settings_perms.deny.clone(),
         ask: settings_perms.ask.clone(),
         allow: settings_perms.allow.clone(),
     };
     let fail_closed_without_ui = !matches!(cli_mode, CliMode::Tui { .. } | CliMode::Rpc);
     let mut controller =
-        pi_permissions::InteractivePermissionController::new(initial_mode, initial_rules)
+        pi_agent::permissions::InteractivePermissionController::new(initial_mode, initial_rules)
             .with_rule_store(Arc::new(SettingsPermissionRuleStore(settings)))
             .with_fail_closed_without_ui(fail_closed_without_ui);
     if let Some(bridge) = rpc_ui {
@@ -524,10 +524,10 @@ fn build_interactive_permission_controller(
 
 struct SettingsPermissionRuleStore(SettingsManager);
 
-impl pi_permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
+impl pi_agent::permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
     fn add_rule(
         &self,
-        bucket: pi_permissions::PermissionRuleBucket,
+        bucket: pi_agent::permissions::PermissionRuleBucket,
         rule: &str,
     ) -> Result<bool, String> {
         self.0
@@ -537,7 +537,7 @@ impl pi_permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
 
     fn remove_rule(
         &self,
-        bucket: pi_permissions::PermissionRuleBucket,
+        bucket: pi_agent::permissions::PermissionRuleBucket,
         rule: &str,
     ) -> Result<bool, String> {
         self.0

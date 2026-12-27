@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use pi_provider_core::ProviderFrozenRegistriesExt;
 #[cfg(feature = "ratatui")]
 use pi_tui_sdk::TuiFrozenRegistriesExt;
@@ -11,22 +9,19 @@ mod prompt;
 mod summarization;
 
 pub use builder::PiRuntimeBuilder;
+pub type AgentEngineBuilder = PiRuntimeBuilder;
 pub use prompt::{
     DiagnosticKind, PreparedSystemPrompt, PromptContext, PromptOutput, ResourceDiagnostic,
     SystemPrompt, SystemPromptFactory, SystemPromptRenderer,
 };
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use futures::StreamExt;
-use pi_agent::{
-    Agent, AgentConfigurationPatch, AgentLoopOutcome, AgentRestoreState, AgentRuntime,
-    AgentStateSnapshot, PreparedAgentConfiguration, PreparedAgentModelConfiguration, PromptInput,
-    StreamAssembler,
-};
 use pi_contract::{
-    AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec, ContextParts,
-    InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
+    AgentHook, AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec,
+    ContextParts, InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
     PluginContextScope, PluginDiagnostic, ProviderError,
 };
 use pi_core::time::unix_timestamp_ms as now_ms;
@@ -38,9 +33,22 @@ use pi_core::{
 use pi_provider_core::{
     ProviderCallContext, ProviderErrorClass, ProviderRequest, classify_provider_error_message,
 };
+use pi_telemetry::{
+    AiOperation, AiRequestEnd, AiRequestSpan, AiRequestStart, AiStopReason, HookEnd, HookOutcome,
+    HookSpan, HookStart, SpanStatus, TelemetryContext,
+};
 
-use crate::builder::ToolSelection;
-use crate::generation::{RuntimeBlueprint, RuntimeGeneration, assemble_prompt, build_generation};
+use self::builder::ToolSelection;
+use self::generation::{RuntimeBlueprint, RuntimeGeneration, assemble_prompt, build_generation};
+use crate::deferred::{
+    cancel_deferred_best_effort as cancel_deferred_provider_best_effort, cancel_deferred_request,
+    fallback_deferred_model_spec, fetch_deferred_message, finish_ai_request_span,
+};
+use crate::{
+    Agent, AgentConfigurationPatch, AgentLoopOutcome, AgentRestoreState, AgentRuntime,
+    AgentStateSnapshot, PreparedAgentConfiguration, PreparedAgentModelConfiguration, PromptInput,
+    StreamAssembler,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
@@ -338,15 +346,17 @@ fn completion_result_is_retryable(
 }
 
 #[derive(Clone)]
-pub struct PiRuntime {
+pub struct AgentEngine {
     pub(crate) agent: Agent,
     pub(crate) env: Environment,
     pub(crate) blueprint: Arc<RuntimeBlueprint>,
-    pub(crate) generation: Arc<RwLock<Arc<RuntimeGeneration>>>,
+    pub(crate) generation: Arc<ArcSwap<RuntimeGeneration>>,
     pub(crate) reload_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-impl PiRuntime {
+pub type PiRuntime = AgentEngine;
+
+impl AgentEngine {
     pub fn builder() -> PiRuntimeBuilder {
         PiRuntimeBuilder::new()
     }
@@ -584,11 +594,35 @@ impl PiRuntime {
         let _reload_guard = self.reload_lock.lock().await;
         let runtime = self.agent.runtime();
         let (_, signal) = AbortHandle::new();
-        runtime
-            .plugins()
-            .input(&signal, event)
-            .await
-            .map_err(|error| RuntimeError::Input(error.to_string()))
+        let hook_span = if runtime.plugins().has_hooks(AgentHook::Input) {
+            Some(
+                self.agent
+                    .telemetry_context()
+                    .start_span::<HookSpan>(HookStart {
+                        lane_name: "main".to_string(),
+                        operation_id: None,
+                        name: AgentHook::Input.as_str().to_string(),
+                        registration_id: None,
+                    }),
+            )
+        } else {
+            None
+        };
+        let res = runtime.plugins().input(&signal, event).await;
+        if let Some(span) = hook_span {
+            span.set_end_attributes(HookEnd {
+                outcome: Some(if res.is_ok() {
+                    HookOutcome::Completed
+                } else {
+                    HookOutcome::Failed
+                }),
+            });
+            if res.is_err() {
+                span.set_status(SpanStatus::Error);
+            }
+            span.finish();
+        }
+        res.map_err(|error| RuntimeError::Input(error.to_string()))
     }
 
     /// Executes a registered slash command. Returns `None` for ordinary or unknown input.
@@ -1176,7 +1210,7 @@ impl PiRuntime {
     pub async fn resume_tool_batch_activity(
         &self,
         assistant: AssistantMessage,
-        plans: Vec<pi_agent::ToolCallRecoveryPlan>,
+        plans: Vec<crate::ToolCallRecoveryPlan>,
     ) -> Result<AgentLoopOutcome, RuntimeError> {
         self.resume_tool_batch_activity_with_abort(assistant, plans, AbortHandle::new().0)
             .await
@@ -1185,7 +1219,7 @@ impl PiRuntime {
     pub async fn resume_tool_batch_activity_with_abort(
         &self,
         assistant: AssistantMessage,
-        plans: Vec<pi_agent::ToolCallRecoveryPlan>,
+        plans: Vec<crate::ToolCallRecoveryPlan>,
         abort: AbortHandle,
     ) -> Result<AgentLoopOutcome, RuntimeError> {
         let _reload_guard = self.reload_lock.lock().await;
@@ -1242,49 +1276,69 @@ impl PiRuntime {
             .model(&handle.provider, &handle.model_id)
             .cloned();
         let model_cost = catalog_spec.as_ref().map(|model| model.cost.clone());
-        let model_spec = catalog_spec.unwrap_or_else(|| fallback_model_spec_for_deferred(handle));
+        let model_spec = catalog_spec.unwrap_or_else(|| fallback_deferred_model_spec(handle));
         let call_context = ProviderCallContext::new(
             generation.agent.generation(),
             handle.provider.clone(),
             handle.model_id.clone(),
             Arc::clone(generation.agent.provider_plugins()),
         );
-        let mut stream = provider
-            .fetch_deferred(
-                &model_spec,
-                handle,
-                Default::default(),
-                call_context,
-                signal.child(),
-            )
-            .await
-            .map_err(|error| match error {
-                pi_contract::ProviderError::Aborted => RuntimeError::Aborted,
-                other => RuntimeError::Provider(other.to_string()),
-            })?;
-        let mut assembler = StreamAssembler::new();
-        loop {
-            let item = tokio::select! {
-                biased;
-                () = signal.wait() => return Err(RuntimeError::Aborted),
-                item = stream.next() => item,
-            };
-            let Some(item) = item else {
-                break;
-            };
-            let mut event = item.map_err(|error| RuntimeError::Provider(error.to_string()))?;
-            if let (Some(cost), StreamEvent::Done { usage, .. }) = (&model_cost, &mut event)
-                && usage.cost.total_from_provider != Some(true)
-            {
-                usage.cost = cost.calculate(usage);
+        let span = self
+            .agent
+            .telemetry_context()
+            .start_span::<AiRequestSpan>(AiRequestStart {
+                operation: AiOperation::FetchDeferred,
+                provider: handle.provider.to_string(),
+                model: handle.model_id.to_string(),
+                api: handle.api.clone(),
+                streaming: false,
+                deferred: Some(true),
+            });
+        let started = std::time::Instant::now();
+        let res = fetch_deferred_message(
+            provider.as_ref(),
+            &model_spec,
+            handle,
+            call_context,
+            &model_cost,
+            signal,
+        )
+        .await;
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match res {
+            Ok(msg) => {
+                finish_ai_request_span(&span, &msg, 1, Some(elapsed_ms));
+                Ok(msg)
             }
-            assembler
-                .push(event)
-                .map_err(|error| RuntimeError::Assembly(error.to_string()))?;
+            Err(ProviderError::Aborted) => {
+                span.set_end_attributes(AiRequestEnd {
+                    stop_reason: Some(AiStopReason::Aborted),
+                    ..AiRequestEnd::default()
+                });
+                span.finish();
+                Err(RuntimeError::Aborted)
+            }
+            Err(ProviderError::Protocol(msg)) => {
+                span.set_end_attributes(AiRequestEnd {
+                    stop_reason: Some(AiStopReason::Error),
+                    error_type: Some("protocol".to_string()),
+                    ..AiRequestEnd::default()
+                });
+                span.set_status(SpanStatus::Error);
+                span.finish();
+                Err(RuntimeError::Assembly(msg))
+            }
+            Err(other) => {
+                span.set_end_attributes(AiRequestEnd {
+                    stop_reason: Some(AiStopReason::Error),
+                    error_type: Some("provider".to_string()),
+                    ..AiRequestEnd::default()
+                });
+                span.set_status(SpanStatus::Error);
+                span.finish();
+                Err(RuntimeError::Provider(other.to_string()))
+            }
         }
-        assembler
-            .finish()
-            .map_err(|error| RuntimeError::Assembly(error.to_string()))
     }
 
     pub async fn cancel_deferred(
@@ -1305,33 +1359,43 @@ impl PiRuntime {
             .registries()
             .model(&handle.provider, &handle.model_id)
             .cloned()
-            .unwrap_or_else(|| fallback_model_spec_for_deferred(handle));
-        let call_context = ProviderCallContext::new(
+            .unwrap_or_else(|| fallback_deferred_model_spec(handle));
+        let telemetry = self.agent.telemetry_context();
+        cancel_deferred_request(
+            provider.as_ref(),
+            &model_spec,
+            handle,
             generation.agent.generation(),
-            handle.provider.clone(),
-            handle.model_id.clone(),
             Arc::clone(generation.agent.provider_plugins()),
-        );
-        provider
-            .cancel_deferred(
-                &model_spec,
-                handle,
-                Default::default(),
-                call_context,
-                signal,
-            )
-            .await
-            .map_err(|error| match error {
-                pi_contract::ProviderError::Aborted => RuntimeError::Aborted,
-                other => RuntimeError::Provider(other.to_string()),
-            })
+            &telemetry,
+            signal,
+        )
+        .await
+        .map_err(|error| match error {
+            ProviderError::Aborted => RuntimeError::Aborted,
+            other => RuntimeError::Provider(other.to_string()),
+        })
     }
 
     pub async fn cancel_deferred_best_effort(&self, handle: &pi_core::DeferredHandle) {
-        let (_abort, signal) = pi_core::AbortHandle::new();
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            self.cancel_deferred(handle, signal),
+        let generation = self.current_generation();
+        let Some(provider) = generation.agent.registries().provider(&handle.provider) else {
+            return;
+        };
+        let model_spec = generation
+            .agent
+            .registries()
+            .model(&handle.provider, &handle.model_id)
+            .cloned()
+            .unwrap_or_else(|| fallback_deferred_model_spec(handle));
+        let telemetry = self.agent.telemetry_context();
+        cancel_deferred_provider_best_effort(
+            provider.as_ref(),
+            &model_spec,
+            handle,
+            generation.agent.generation(),
+            Arc::clone(generation.agent.provider_plugins()),
+            &telemetry,
         )
         .await;
     }
@@ -1376,6 +1440,7 @@ impl PiRuntime {
             .registries()
             .model_runtime()
             .provider(&selection.provider);
+        let telemetry = self.agent.telemetry_context();
         let mut retry_attempt = 0_u32;
         let result = loop {
             let result = Self::complete_once(
@@ -1386,6 +1451,7 @@ impl PiRuntime {
                     .or_else(|| self.agent.session_id()),
                 &selection,
                 &request,
+                &telemetry,
                 signal.clone(),
             )
             .await;
@@ -1428,11 +1494,12 @@ impl PiRuntime {
         result
     }
 
-    async fn complete_once(
+    pub(crate) async fn complete_once(
         runtime: &AgentRuntime,
         session_id: Option<String>,
         selection: &ModelSelection,
         request: &RuntimeCompletionRequest,
+        telemetry: &TelemetryContext,
         signal: AbortSignal,
     ) -> Result<AssistantMessage, RuntimeError> {
         let provider = runtime
@@ -1451,8 +1518,22 @@ impl PiRuntime {
             .registries()
             .model(&selection.provider, &selection.model_id)
             .cloned();
+        let api = model_spec
+            .as_ref()
+            .map_or_else(|| "unknown".to_string(), |m| m.api.clone());
         let model_cost = model_spec.as_ref().map(|model| model.cost.clone());
-        let mut stream = provider
+        let span = telemetry.start_span::<AiRequestSpan>(AiRequestStart {
+            operation: AiOperation::Stream,
+            provider: selection.provider.to_string(),
+            model: selection.model_id.to_string(),
+            api,
+            streaming: false,
+            deferred: None,
+        });
+        let started = std::time::Instant::now();
+        let mut chunk_count = 0_u64;
+        let mut first_chunk_ms: Option<u64> = None;
+        let mut stream = match provider
             .stream(
                 ProviderRequest {
                     model_spec: model_spec.clone(),
@@ -1476,30 +1557,93 @@ impl PiRuntime {
                 signal.child(),
             )
             .await
-            .map_err(|error| RuntimeError::Provider(error.to_string()))?;
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                span.set_end_attributes(AiRequestEnd {
+                    stop_reason: Some(AiStopReason::Error),
+                    error_type: Some("provider".to_string()),
+                    ..AiRequestEnd::default()
+                });
+                span.set_status(SpanStatus::Error);
+                span.finish();
+                return Err(RuntimeError::Provider(error.to_string()));
+            }
+        };
         let mut assembler = StreamAssembler::new();
         loop {
             let item = tokio::select! {
                 biased;
-                () = signal.wait() => return Err(RuntimeError::Aborted),
+                () = signal.wait() => {
+                    span.set_end_attributes(AiRequestEnd {
+                        stop_reason: Some(AiStopReason::Aborted),
+                        chunk_count: Some(chunk_count),
+                        time_to_first_chunk_ms: first_chunk_ms,
+                        ..AiRequestEnd::default()
+                    });
+                    span.finish();
+                    return Err(RuntimeError::Aborted);
+                }
                 item = stream.next() => item,
             };
             let Some(item) = item else {
                 break;
             };
-            let mut event = item.map_err(|error| RuntimeError::Provider(error.to_string()))?;
+            chunk_count = chunk_count.saturating_add(1);
+            first_chunk_ms.get_or_insert_with(|| {
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+            });
+            let mut event = match item {
+                Ok(ev) => ev,
+                Err(error) => {
+                    span.set_end_attributes(AiRequestEnd {
+                        stop_reason: Some(AiStopReason::Error),
+                        chunk_count: Some(chunk_count),
+                        time_to_first_chunk_ms: first_chunk_ms,
+                        error_type: Some("provider".to_string()),
+                        ..AiRequestEnd::default()
+                    });
+                    span.set_status(SpanStatus::Error);
+                    span.finish();
+                    return Err(RuntimeError::Provider(error.to_string()));
+                }
+            };
             if let (Some(cost), StreamEvent::Done { usage, .. }) = (&model_cost, &mut event)
                 && usage.cost.total_from_provider != Some(true)
             {
                 usage.cost = cost.calculate(usage);
             }
-            assembler
-                .push(event)
-                .map_err(|error| RuntimeError::Assembly(error.to_string()))?;
+            if let Err(error) = assembler.push(event) {
+                span.set_end_attributes(AiRequestEnd {
+                    stop_reason: Some(AiStopReason::Error),
+                    chunk_count: Some(chunk_count),
+                    time_to_first_chunk_ms: first_chunk_ms,
+                    error_type: Some("assembly".to_string()),
+                    ..AiRequestEnd::default()
+                });
+                span.set_status(SpanStatus::Error);
+                span.finish();
+                return Err(RuntimeError::Assembly(error.to_string()));
+            }
         }
-        assembler
-            .finish()
-            .map_err(|error| RuntimeError::Assembly(error.to_string()))
+        match assembler.finish() {
+            Ok(message) => {
+                finish_ai_request_span(&span, &message, chunk_count, first_chunk_ms);
+                Ok(message)
+            }
+            Err(error) => {
+                span.set_end_attributes(AiRequestEnd {
+                    stop_reason: Some(AiStopReason::Error),
+                    chunk_count: Some(chunk_count),
+                    time_to_first_chunk_ms: first_chunk_ms,
+                    error_type: Some("assembly".to_string()),
+                    ..AiRequestEnd::default()
+                });
+                span.set_status(SpanStatus::Error);
+                span.finish();
+                Err(RuntimeError::Assembly(error.to_string()))
+            }
+        }
     }
 
     /// Rebuilds every factory-backed plugin and all derived registries and
@@ -1532,9 +1676,7 @@ impl PiRuntime {
         let generation_slot = Arc::clone(&self.generation);
         self.agent
             .replace_runtime_transaction(Arc::clone(&next.agent), move || {
-                *generation_slot
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = published;
+                generation_slot.store(published);
             })
             .await
             .map_err(|error| RuntimeError::Agent(error.to_string()))?;
@@ -1566,23 +1708,9 @@ impl PiRuntime {
             .await;
     }
 
-    fn current_generation(&self) -> Arc<RuntimeGeneration> {
-        // The two reads form a small seqlock around the sidecar. A reader
-        // racing reload retries instead of returning a mixed generation.
-        loop {
-            let before = self.agent.runtime().generation();
-            let generation = Arc::clone(
-                &self
-                    .generation
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            let after = self.agent.runtime().generation();
-            if before == after && after == generation.agent.generation() {
-                return generation;
-            }
-            std::hint::spin_loop();
-        }
+    /// Wait-free `ArcSwap` load of the published runtime generation.
+    pub(crate) fn current_generation(&self) -> Arc<RuntimeGeneration> {
+        self.generation.load_full()
     }
 
     async fn process_input_locked(
@@ -1594,7 +1722,21 @@ impl PiRuntime {
         streaming_behavior: Option<InputStreamingBehavior>,
     ) -> Result<InputPatch, RuntimeError> {
         let (_, signal) = AbortHandle::new();
-        runtime
+        let hook_span = if runtime.plugins().has_hooks(AgentHook::Input) {
+            Some(
+                self.agent
+                    .telemetry_context()
+                    .start_span::<HookSpan>(HookStart {
+                        lane_name: "main".to_string(),
+                        operation_id: None,
+                        name: AgentHook::Input.as_str().to_string(),
+                        registration_id: None,
+                    }),
+            )
+        } else {
+            None
+        };
+        let res = runtime
             .plugins()
             .input(
                 &signal,
@@ -1605,8 +1747,21 @@ impl PiRuntime {
                     streaming_behavior,
                 },
             )
-            .await
-            .map_err(|error| RuntimeError::Input(error.to_string()))
+            .await;
+        if let Some(span) = hook_span {
+            span.set_end_attributes(HookEnd {
+                outcome: Some(if res.is_ok() {
+                    HookOutcome::Completed
+                } else {
+                    HookOutcome::Failed
+                }),
+            });
+            if res.is_err() {
+                span.set_status(SpanStatus::Error);
+            }
+            span.finish();
+        }
+        res.map_err(|error| RuntimeError::Input(error.to_string()))
     }
 
     async fn prompt_locked(
@@ -1673,27 +1828,6 @@ impl PiRuntime {
             .discovery_prompt_dirty
             .store(false, std::sync::atomic::Ordering::Release);
         Ok(())
-    }
-}
-
-fn fallback_model_spec_for_deferred(handle: &pi_core::DeferredHandle) -> pi_core::ModelSpec {
-    pi_core::ModelSpec {
-        provider: handle.provider.clone(),
-        id: handle.model_id.clone(),
-        name: handle.model_id.to_string(),
-        api: handle.api.clone(),
-        base_url: None,
-        reasoning: false,
-        input: Vec::new(),
-        input_limits: None,
-        prompt_cache: None,
-        cost: Default::default(),
-        context_window: 0,
-        max_tokens: 0,
-        thinking_level_map: Default::default(),
-        sampling_params: Default::default(),
-        sampling_params_by_thinking_level: None,
-        compat: None,
     }
 }
 

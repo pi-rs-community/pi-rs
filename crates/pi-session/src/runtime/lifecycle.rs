@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
+use pi_agent::PiRuntime;
 use pi_contract::SessionDispatchContext;
-use pi_runtime::PiRuntime;
 
 use super::activity::{RecoveredQueue, SessionActivity};
 use super::configuration::clamp_thinking_for_model;

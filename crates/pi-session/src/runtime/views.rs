@@ -3,10 +3,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use pi_agent::{PiRuntime, ResourceDiagnostic};
 use pi_contract::{CommandSpec, ContextUsage, PluginDiagnostic};
 use pi_core::{Environment, ModelId, ModelSpec, PluginId, ProviderId, ToolSpec};
 use pi_provider_core::ProviderStatus;
-use pi_runtime::{PiRuntime, ResourceDiagnostic};
 
 use crate::{
     BranchQuery, EntryQuery, HistoryError, SessionContext, SessionDocument, SessionError,
@@ -209,7 +209,7 @@ impl SessionCatalog {
 /// }
 /// ```
 /// ```compile_fail
-/// fn raw_runtime(generation: &pi_session::GenerationHandle) -> &pi_runtime::PiRuntime {
+/// fn raw_runtime(generation: &pi_session::GenerationHandle) -> &pi_agent::PiRuntime {
 ///     generation.runtime()
 /// }
 /// ```

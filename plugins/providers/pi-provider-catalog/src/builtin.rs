@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use pi_agent::{DiagnosticKind, PiRuntimeBuilder, ResourceDiagnostic, RuntimeError};
 use pi_provider_core::ProviderPlugin;
 use pi_provider_core::{
     AuthCredentialSource, CredentialPrecedence, HttpTransport, ReqwestTransport, StoredCredential,
     raw_metadata,
 };
-use pi_runtime::{DiagnosticKind, PiRuntimeBuilder, ResourceDiagnostic, RuntimeError};
 use pi_wire_anthropic::AnthropicPlugin;
 use pi_wire_cloud::{AmazonBedrockPlugin, GooglePlugin, GoogleVertexPlugin};
 use pi_wire_openai::{

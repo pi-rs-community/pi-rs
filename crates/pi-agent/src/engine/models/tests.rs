@@ -16,6 +16,7 @@ use pi_test_support::raw_json_value;
 use serde_json::value::RawValue;
 
 use super::*;
+use crate::PiRuntime;
 
 fn model_payload(model: &ModelId) -> Arc<RawValue> {
     raw_json_value(&serde_json::json!({ "model": model.as_str() }))
@@ -202,7 +203,7 @@ fn runtime(behavior: Behavior) -> (PiRuntime, Arc<Observed>) {
     let builds = AtomicUsize::new(0);
     let fixture = observed.clone();
     let runtime = PiRuntime::builder()
-        .agent_options(pi_agent::AgentOptions {
+        .agent_options(crate::AgentOptions {
             provider_id: ProviderId::new("typed"),
             model_id: ModelId::new("same"),
             ..Default::default()

@@ -6,8 +6,8 @@ use crate::{
     SessionBeforeTreeEvent, SessionContext, SessionDocument, SessionError, SessionTreeEvent,
     TreePreparation, estimate_tokens, now_ms,
 };
+use pi_agent::RuntimeCompletionRequest;
 use pi_core::{AbortHandle, AbortSignal, ContentBlock, Message, StopReason, UserMessage};
-use pi_runtime::RuntimeCompletionRequest;
 
 /// The operation gate owns this slot; every exit clears it, including errors.
 struct TreeCancellation<'a>(&'a SessionActivity);

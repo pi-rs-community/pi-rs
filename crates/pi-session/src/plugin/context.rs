@@ -606,7 +606,7 @@ fn documents_equal(left: &RawValue, right: &RawValue) -> bool {
 mod tests {
     use super::*;
     use crate::SessionOptions;
-    use pi_runtime::PiRuntime;
+    use pi_agent::PiRuntime;
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     #[tokio::test]

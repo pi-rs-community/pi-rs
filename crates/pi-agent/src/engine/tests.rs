@@ -109,7 +109,7 @@ async fn prepared_configuration_pins_generation_and_prompt_until_commit() {
     runtime.reload().await.unwrap();
     assert_eq!(runtime.active_tools(), ["delay"]);
 }
-use pi_agent::{AgentEventListener, AgentOptions};
+use crate::{AgentEventListener, AgentOptions};
 use pi_contract::{
     AgentEndEvent, AgentPluginContext, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, Command, CommandError, ContextEvent, ContextPatch, InputContext,
@@ -1497,7 +1497,7 @@ async fn max_tool_iterations_stops_with_balanced_lifecycle() {
     ));
 
     let outcome = runtime.prompt("loop").await.unwrap();
-    assert_eq!(outcome.stop, pi_agent::AgentLoopStop::MaxToolIterations);
+    assert_eq!(outcome.stop, crate::AgentLoopStop::MaxToolIterations);
     assert!(
         outcome.new_messages.iter().any(|message| {
             matches!(message, Message::ToolResult(result)
@@ -1583,7 +1583,7 @@ async fn malformed_provider_stream_finishes_with_error_lifecycle() {
     ));
 
     let outcome = runtime.prompt("malformed").await.unwrap();
-    assert_eq!(outcome.stop, pi_agent::AgentLoopStop::ProviderError);
+    assert_eq!(outcome.stop, crate::AgentLoopStop::ProviderError);
     let events = events
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1658,7 +1658,7 @@ async fn aborting_provider_wait_emits_aborted_message_and_settles() {
 
     runtime.abort();
     let outcome = task.await.unwrap().unwrap();
-    assert_eq!(outcome.stop, pi_agent::AgentLoopStop::Aborted);
+    assert_eq!(outcome.stop, crate::AgentLoopStop::Aborted);
     assert!(!runtime.agent().state().is_running);
     let last = outcome.new_messages.last().unwrap();
     assert!(matches!(
@@ -1678,7 +1678,7 @@ impl AgentEventListener for SettlingListener {
         &self,
         event: AgentEvent,
         _signal: pi_core::AbortSignal,
-    ) -> Result<(), pi_agent::EventError> {
+    ) -> Result<(), crate::EventError> {
         if matches!(event, AgentEvent::AgentEnd { .. }) {
             self.started.store(true, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(40)).await;

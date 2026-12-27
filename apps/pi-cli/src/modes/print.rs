@@ -264,7 +264,7 @@ mod tests {
                     } else {
                         "refreshed print answer"
                     };
-                    let runtime = pi_runtime::PiRuntime::builder()
+                    let runtime = pi_agent::PiRuntime::builder()
                         .provider(pi_test_support::ScriptedProviderPlugin::scripted([
                             pi_test_support::ScriptedTurn::Text(turn_text.to_string()),
                         ]))
@@ -273,7 +273,7 @@ mod tests {
                             model_id: ModelId::new("test"),
                             ..pi_agent::AgentOptions::default()
                         })
-                        .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                        .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                         .build()?;
                     let options = if generation == 0 {
                         let stale_flag = Arc::clone(&stale);

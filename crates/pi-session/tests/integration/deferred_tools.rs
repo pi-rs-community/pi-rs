@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
 use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, MessageEndEvent,
     MessageEndPatch, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool, ToolContext,
@@ -12,7 +13,6 @@ use pi_contract::{
 use pi_core::{
     Environment, Message, PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
 };
-use pi_runtime::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
 use pi_session::{
     CompactionSettings, HistoryError, InMemorySessionRepository, Session, SessionEntry,
     SessionHeader, SessionJournal, SessionLocation, SessionMutation, SessionOptions,

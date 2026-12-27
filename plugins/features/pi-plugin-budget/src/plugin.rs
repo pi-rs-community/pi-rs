@@ -444,12 +444,12 @@ fn check_request_from_models(
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
+    use pi_agent::PiRuntime;
     use pi_contract::{NoticeLevel, PresentationMode, UiNotification};
     use pi_core::{
         ContentBlock, Message, ResponseMetadata, StopReason, StreamEvent, ToolCallId, Usage,
         UsageCost,
     };
-    use pi_runtime::PiRuntime;
     use pi_session::{
         PiPluginContext, PluginContextBinding, PluginUiBridge, PromptOutcome, Session,
         SessionIdentity, SessionOptions,
@@ -592,7 +592,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                matches!(prep, pi_runtime::PreparedTextSubmission::Agent(_)),
+                matches!(prep, pi_agent::PreparedTextSubmission::Agent(_)),
                 "expected InputPatch::Continue for {passthrough}"
             );
         }

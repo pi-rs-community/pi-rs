@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 use pi_agent::QueueMode;
+use pi_agent::permissions::{
+    InteractivePermissionController, OwnerPermissionMode, PermissionRuleBucket,
+};
 use pi_core::{ContentBlock, ImageContent, Message, ModelSpec, StopReason, ThinkingLevel};
-use pi_permissions::{InteractivePermissionController, OwnerPermissionMode, PermissionRuleBucket};
 use pi_session::{
     ForkPosition, PromptDisposition, Session, SessionDocument, SessionEntry, SessionInput,
     SessionManagerError, SessionRecord, SessionReplacement, ShellExecutionOptions,
@@ -1124,17 +1126,13 @@ async fn authorize_rpc_bash(
     }
 
     let canonical_args = json!({ "command": command });
-    let (decision, is_high_risk) = pi_permissions::InteractivePolicyEvaluator::new().evaluate(
-        mode,
-        &rules,
-        "bash",
-        &canonical_args,
-    );
+    let (decision, is_high_risk) = pi_agent::permissions::InteractivePolicyEvaluator::new()
+        .evaluate(mode, &rules, "bash", &canonical_args);
 
     match decision {
-        pi_permissions::PolicyDecision::Allow => Ok(()),
-        pi_permissions::PolicyDecision::Deny { reason } => Err(reason),
-        pi_permissions::PolicyDecision::DeferForApproval { summary } => {
+        pi_agent::permissions::PolicyDecision::Allow => Ok(()),
+        pi_agent::permissions::PolicyDecision::Deny { reason } => Err(reason),
+        pi_agent::permissions::PolicyDecision::DeferForApproval { summary } => {
             if !is_high_risk && permissions.has_session_grant("bash") {
                 return Ok(());
             }
@@ -1143,8 +1141,8 @@ async fn authorize_rpc_bash(
                     "Approval required in non-interactive mode (fail-closed): {summary}"
                 ));
             };
-            let suggested_rule = pi_permissions::suggest_allow_rule("bash", &canonical_args);
-            let request = pi_permissions::InteractiveApprovalRequest {
+            let suggested_rule = pi_agent::permissions::suggest_allow_rule("bash", &canonical_args);
+            let request = pi_agent::permissions::InteractiveApprovalRequest {
                 request_id: uuid::Uuid::now_v7().to_string(),
                 tool_call_id: request_wire_id
                     .map(ToOwned::to_owned)
@@ -1153,9 +1151,9 @@ async fn authorize_rpc_bash(
                 args: canonical_args,
                 summary,
                 risk: if is_high_risk {
-                    pi_permissions::InteractiveApprovalRisk::High
+                    pi_agent::permissions::InteractiveApprovalRisk::High
                 } else {
-                    pi_permissions::InteractiveApprovalRisk::Medium
+                    pi_agent::permissions::InteractiveApprovalRisk::Medium
                 },
                 mode,
                 suggested_rule: suggested_rule.clone(),
@@ -1164,16 +1162,17 @@ async fn authorize_rpc_bash(
             };
             let (_abort_handle, signal) = pi_core::AbortHandle::new();
             let response =
-                pi_permissions::InteractiveApprovalPrompt::prompt(bridge, request, signal).await;
+                pi_agent::permissions::InteractiveApprovalPrompt::prompt(bridge, request, signal)
+                    .await;
             match response {
-                pi_permissions::InteractiveApprovalDecision::AllowOnce => Ok(()),
-                pi_permissions::InteractiveApprovalDecision::AllowSession => {
+                pi_agent::permissions::InteractiveApprovalDecision::AllowOnce => Ok(()),
+                pi_agent::permissions::InteractiveApprovalDecision::AllowSession => {
                     if !is_high_risk {
                         permissions.grant_session_tool("bash");
                     }
                     Ok(())
                 }
-                pi_permissions::InteractiveApprovalDecision::AllowAlways { rule } => {
+                pi_agent::permissions::InteractiveApprovalDecision::AllowAlways { rule } => {
                     let chosen_rule = rule
                         .as_deref()
                         .map(str::trim)
@@ -1186,7 +1185,7 @@ async fn authorize_rpc_bash(
                     }
                     Ok(())
                 }
-                pi_permissions::InteractiveApprovalDecision::Reject { reason } => {
+                pi_agent::permissions::InteractiveApprovalDecision::Reject { reason } => {
                     let msg = reason
                         .as_deref()
                         .map(str::trim)

@@ -1770,6 +1770,7 @@ mod approval_gate_tests {
 
     use async_trait::async_trait;
     use pi_agent::AgentOptions;
+    use pi_agent::PiRuntime;
     use pi_channel_sdk::{ApprovalAction, OutboundLevel, ThreadKey};
     use pi_contract::{
         AbortSignal, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
@@ -1779,7 +1780,6 @@ mod approval_gate_tests {
         ToolExecutionMode, ToolResult, ToolSpec,
     };
     use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
-    use pi_runtime::PiRuntime;
     use pi_session::{
         CreateSessionOptions, OpenSessionOptions, PreparedSessionGeneration, SessionError,
         SessionGenerationFactory, SessionGenerationRequest, SessionManager, SessionOptions,

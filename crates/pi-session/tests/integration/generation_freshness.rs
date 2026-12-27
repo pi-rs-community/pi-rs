@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::{ModelId, ProviderId};
-use pi_runtime::PiRuntime;
 use pi_session::{
     CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration, SessionError,
     SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,

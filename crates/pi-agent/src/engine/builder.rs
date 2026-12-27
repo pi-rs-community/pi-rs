@@ -1,14 +1,17 @@
 //! Builder and plugin-source configuration for [`crate::PiRuntime`].
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
-use pi_agent::{Agent, AgentOptions};
+use arc_swap::ArcSwap;
 use pi_contract::{Plugin, PluginContext, PrepareContext};
 use pi_core::Environment;
 use pi_provider_core::ProviderPlugin;
 
-use crate::generation::{RuntimeBlueprint, build_generation};
-use crate::{CompletionRetryPolicy, PiRuntime, ResourceDiagnostic, RuntimeError, SystemPrompt};
+use super::generation::{RuntimeBlueprint, build_generation};
+use crate::{
+    Agent, AgentEngine, AgentOptions, CompletionRetryPolicy, ResourceDiagnostic, RuntimeError,
+    SystemPrompt,
+};
 
 pub(crate) type PluginFactory = Arc<dyn Fn() -> Result<Arc<dyn Plugin>, String> + Send + Sync>;
 pub(crate) type ProviderPluginFactory =
@@ -464,7 +467,7 @@ impl PiRuntimeBuilder {
         self
     }
 
-    pub fn build(mut self) -> Result<PiRuntime, RuntimeError> {
+    pub fn build(mut self) -> Result<AgentEngine, RuntimeError> {
         let env = self.env;
         let blueprint = Arc::new(RuntimeBlueprint {
             plugin_sources: self.plugin_sources,
@@ -491,11 +494,11 @@ impl PiRuntimeBuilder {
         self.agent_options.active_tools = active_tools;
         self.agent_options.system_prompt = generation.agent.system_prompt().to_string();
         let agent = Agent::with_runtime(self.agent_options, Arc::clone(&generation.agent));
-        Ok(PiRuntime {
+        Ok(AgentEngine {
             agent,
             env,
             blueprint,
-            generation: Arc::new(RwLock::new(generation)),
+            generation: Arc::new(ArcSwap::from(generation)),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }

@@ -7,8 +7,8 @@ use crate::{
     compact as generate_compaction,
 };
 use pi_agent::{AgentContext, AgentTurnContext};
+use pi_agent::{CompletionRetryPolicy, RuntimeCompletionRequest, RuntimeError};
 use pi_core::AbortHandle;
-use pi_runtime::{CompletionRetryPolicy, RuntimeCompletionRequest, RuntimeError};
 mod algorithm;
 mod automatic;
 mod overflow;

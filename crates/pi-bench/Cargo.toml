@@ -58,7 +58,6 @@ pi-js-plugin.workspace = true
 pi-coding-tools.workspace = true
 pi-plugin-skills.workspace = true
 pi-rpc.workspace = true
-pi-runtime.workspace = true
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-test-support.workspace = true

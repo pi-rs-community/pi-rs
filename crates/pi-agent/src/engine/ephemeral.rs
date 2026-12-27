@@ -3,7 +3,7 @@
 use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::sync::Arc;
 
-use pi_agent::{
+use crate::{
     Agent, AgentLoopStop, AgentLoopTurnUpdate, AgentOptions, AgentRuntime, AgentTurnContext,
     FnTurnControl,
 };
@@ -118,6 +118,7 @@ impl PiRuntime {
                 model.clone(),
                 self.agent.session_id(),
                 options,
+                self.agent.telemetry_context(),
             ))
         });
         let exhausted = Arc::new(std::sync::atomic::AtomicBool::new(false));

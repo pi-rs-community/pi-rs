@@ -683,10 +683,10 @@ impl AgentSessionEventHub {
     pub(crate) fn publish_summarization_retry(
         &self,
         source: SummarizationSource,
-        event: pi_runtime::CompletionRetryEvent,
+        event: pi_agent::CompletionRetryEvent,
     ) {
         let event = match event {
-            pi_runtime::CompletionRetryEvent::Scheduled {
+            pi_agent::CompletionRetryEvent::Scheduled {
                 attempt,
                 max_attempts,
                 delay_ms,
@@ -697,10 +697,10 @@ impl AgentSessionEventHub {
                 delay_ms,
                 error_message,
             },
-            pi_runtime::CompletionRetryEvent::AttemptStart => {
+            pi_agent::CompletionRetryEvent::AttemptStart => {
                 AgentSessionEvent::SummarizationRetryAttemptStart { source }
             }
-            pi_runtime::CompletionRetryEvent::Finished => {
+            pi_agent::CompletionRetryEvent::Finished => {
                 AgentSessionEvent::SummarizationRetryFinished
             }
         };

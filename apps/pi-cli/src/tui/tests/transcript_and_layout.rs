@@ -1745,7 +1745,7 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
         .unwrap();
     writeln!(file, "{{\"kind\":\"entry\",\"torn").unwrap();
 
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .env(pi_coding::workspace_environment(
             pi_coding::WorkspaceSpec::from_cwd(&cwd),
         ))
@@ -1912,7 +1912,7 @@ fn edit_and_hashline_edit_render_live_preview_and_completed_word_diff() {
         AgentEvent::ToolExecutionEnd {
             tool_call_id: edit_id,
             tool_name: "edit".to_string(),
-            result: Box::new(pi_core::ToolResult {
+            result: std::sync::Arc::new(pi_core::ToolResult {
                 details: Some(raw_json(serde_json::json!({
                     "diff": " 1 fn main() {\n-2     let count = 1;\n+2     let count = 2;\n 3 }",
                     "firstChangedLine": 2
@@ -1959,7 +1959,7 @@ fn edit_and_hashline_edit_render_live_preview_and_completed_word_diff() {
         AgentEvent::ToolExecutionEnd {
             tool_call_id: hl_id,
             tool_name: "hashline_edit".to_string(),
-            result: Box::new(pi_core::ToolResult {
+            result: std::sync::Arc::new(pi_core::ToolResult {
                 details: Some(raw_json(serde_json::json!({
                     "diff": "-1 pub fn old_api() {}\n+1 pub fn new_api() {}",
                     "firstChangedLine": 1
@@ -3657,7 +3657,7 @@ fn running_tool_spinner_ticks_reuse_synced_mw_entry_and_evict_edit_previews_on_e
         AgentEvent::ToolExecutionEnd {
             tool_call_id: call_id.clone(),
             tool_name: "edit".to_string(),
-            result: Box::new(pi_core::ToolResult {
+            result: std::sync::Arc::new(pi_core::ToolResult {
                 details: Some(raw_json(serde_json::json!({
                     "diff": "-1 pub fn old_name() {}\n+1 pub fn new_name() {}",
                     "firstChangedLine": 1

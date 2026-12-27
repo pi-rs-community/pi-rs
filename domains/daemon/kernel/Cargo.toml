@@ -12,8 +12,8 @@ axum = "0.8"
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 fs2 = "0.4.3"
+pi-agent.workspace = true
 pi-core.workspace = true
-pi-permissions.workspace = true
 pi-channel-sdk.workspace = true
 pi-contract.workspace = true
 regex = "1.13.1"
@@ -28,7 +28,6 @@ uuid = { version = "1.18.1", features = ["v4", "v7"] }
 [dev-dependencies]
 pi-provider-core.workspace = true
 pi-agent.workspace = true
-pi-runtime.workspace = true
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-test-support.workspace = true

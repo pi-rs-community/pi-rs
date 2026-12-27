@@ -4,14 +4,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::{
+    PiRuntime, PiRuntimeBuilder, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
+};
 use pi_core::{
     Environment, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata, StopReason,
     StreamEvent, ThinkingLevel, Usage,
 };
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
-use pi_runtime::{
-    PiRuntime, PiRuntimeBuilder, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
-};
 use pi_session::{
     ActiveToolsEntry, AgentSessionEvent, AgentSessionSnapshot, CompactionSettings, HistoryError,
     InMemorySessionRepository, LoadedSessionJournal, ModelChangeEntry, OpenedJournal,

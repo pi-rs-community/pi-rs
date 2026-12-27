@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use pi_agent::PiRuntime;
 use pi_contract::{
     AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult,
     CommandContextParts, InputContext, InputEvent, InputPatch, MessageDelivery, Plugin,
@@ -9,7 +10,6 @@ use pi_contract::{
     SendUserMessageOptions,
 };
 use pi_core::{CustomMessageContent, CustomMessageInput, Message, PluginId, UserMessage};
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, InMemorySessionRepository, LaneRecordEntry, PiPluginContext,
     PluginContextBinding, PreparedSessionGeneration, PromptOutcome, Session,

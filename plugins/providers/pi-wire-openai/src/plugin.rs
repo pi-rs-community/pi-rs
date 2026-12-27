@@ -320,8 +320,8 @@ pub fn openai_models() -> Vec<ModelSpec> {
 
 #[cfg(test)]
 mod tests {
+    use pi_agent::PiRuntime;
     use pi_core::{ModelId, ProviderId};
-    use pi_runtime::PiRuntime;
 
     use super::*;
 

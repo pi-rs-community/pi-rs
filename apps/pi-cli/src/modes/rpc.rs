@@ -99,7 +99,7 @@ impl Drop for RpcSignals {
 pub(crate) async fn run_rpc(
     session: Session,
     connection: pi_rpc::ui::RpcConnection,
-    permissions: Option<Arc<pi_permissions::InteractivePermissionController>>,
+    permissions: Option<Arc<pi_agent::permissions::InteractivePermissionController>>,
 ) -> Result<(), String> {
     pi_rpc::rpc::run_connection_with_options(
         session,
@@ -116,7 +116,7 @@ pub(crate) async fn run_rpc_with_shutdown(
     connection: pi_rpc::ui::RpcConnection,
     shutdown: Option<PluginContextBinding>,
     rpc_signals: Option<&RpcSignals>,
-    permissions: Option<Arc<pi_permissions::InteractivePermissionController>>,
+    permissions: Option<Arc<pi_agent::permissions::InteractivePermissionController>>,
 ) -> Result<(), String> {
     let rpc = pi_rpc::rpc::run_connection_with_options(
         session.clone(),

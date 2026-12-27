@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use pi_agent::{ResourceDiagnostic, RuntimeError};
 use pi_core::{AnyModelSpec, ModelSpec, ProviderId};
 use pi_provider_core::{
     CredentialRepository, CredentialStore, EnvLookup, HttpTransport, ReqwestTransportConfig,
     StoredCredential,
 };
-use pi_runtime::{ResourceDiagnostic, RuntimeError};
 use pi_wire_openai::{CodexCredentials, CodexTransportOptions};
 use serde_json::Value;
 

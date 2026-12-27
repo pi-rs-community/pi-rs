@@ -155,7 +155,7 @@ pub struct ProductSessionFactory {
     background_tasks: Arc<pi_coding_tools::support::background::BackgroundTaskRegistry>,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     budget_origin_override: Option<String>,
-    permission_controller: Option<Arc<pi_permissions::InteractivePermissionController>>,
+    permission_controller: Option<Arc<pi_agent::permissions::InteractivePermissionController>>,
     daemon_native_only: bool,
     js_fallback_warned: Arc<AtomicBool>,
     shared_transport: Arc<Mutex<Option<CachedHostTransport>>>,
@@ -215,7 +215,7 @@ impl ProductSessionFactory {
     /// and every spawned subagent generation.
     pub fn with_permission_controller(
         mut self,
-        controller: Arc<pi_permissions::InteractivePermissionController>,
+        controller: Arc<pi_agent::permissions::InteractivePermissionController>,
     ) -> Self {
         self.permission_controller = Some(controller);
         self

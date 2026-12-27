@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_agent::{PiRuntime, PiRuntimeBuilder};
 use pi_contract::Plugin;
 use pi_core::{Environment, ModelSelection};
-use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use serde_json::{Map, Value, value::RawValue};
 
 use super::LiveRuntimeScopeId;

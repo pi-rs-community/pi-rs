@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::AbortSignal;
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, NoticeLevel, RevisionedAgentSessionEvent, Session, SessionEventObserver,
     SessionOptions, WeakSession,

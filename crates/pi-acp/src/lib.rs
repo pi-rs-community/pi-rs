@@ -1501,7 +1501,7 @@ mod tests {
 
     use agent_client_protocol::{ByteStreams, Client};
     use pi_agent::AgentOptions;
-    use pi_runtime::PiRuntime;
+    use pi_agent::PiRuntime;
     use pi_session::{PreparedSessionGeneration, SessionGenerationRequest, SessionOptions};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};

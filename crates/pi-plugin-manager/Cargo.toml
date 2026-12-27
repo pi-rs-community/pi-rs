@@ -32,21 +32,21 @@ provider-abi = ["abi", "dep:pi-provider-core"]
 ratatui-abi = ["abi", "dep:pi-tui-sdk"]
 channel-abi = ["abi", "dep:pi-channel-sdk"]
 install = ["dep:fs2", "dep:futures", "dep:reqwest", "dep:rustls", "dep:semver", "dep:tokio", "dep:url"]
-loader = ["abi", "provider-abi", "channel-abi", "dep:libloading", "dep:pi-runtime"]
+loader = ["abi", "provider-abi", "channel-abi", "dep:libloading", "dep:pi-agent"]
 channel = ["loader", "channel-abi"]
-ratatui = ["loader", "ratatui-abi", "pi-runtime/ratatui"]
+ratatui = ["loader", "ratatui-abi", "pi-agent/ratatui"]
 authoring = ["install", "loader", "dep:tempfile"]
 
 [dependencies]
 fs2 = { version = "0.4.3", optional = true }
 futures = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
+pi-agent = { workspace = true, optional = true }
 pi-channel-sdk = { workspace = true, optional = true }
 pi-contract = { workspace = true, optional = true }
 pi-core = { workspace = true, optional = true }
 pi-macros = { workspace = true, optional = true }
 pi-provider-core = { workspace = true, optional = true }
-pi-runtime = { workspace = true, optional = true }
 pi-tui-sdk = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true, features = ["stream"] }
 rustls = { workspace = true, optional = true }

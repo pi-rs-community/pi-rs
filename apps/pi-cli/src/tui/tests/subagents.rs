@@ -1,4 +1,5 @@
 use super::*;
+use pi_agent::PiRuntime;
 use pi_contract::{
     ActivityId, ActivitySnapshot, ActivityStatus, FrameStyle, Presentation, SemanticColor,
     StatusIcon, StyleColor, ToolPresentationContext, ToolPresenter, TreeNode, ViewBlock, ViewLine,
@@ -6,7 +7,6 @@ use pi_contract::{
 };
 use pi_core::{CustomMessage, CustomMessageContent, ToolResult};
 use pi_plugin_subagents::{SubagentRuntime, SubagentsPlugin};
-use pi_runtime::PiRuntime;
 use serde_json::json;
 
 fn app_with_subagents_presenter() -> App {
@@ -83,7 +83,7 @@ fn spawn_agent_renders_tree_card_streams_live_activity_and_updates_editor_border
         AgentEvent::ToolExecutionEnd {
             tool_call_id: call_id,
             tool_name: "spawn_agent".to_string(),
-            result: Box::new(ToolResult {
+            result: std::sync::Arc::new(ToolResult {
                 details: Some(raw_json(json!({
                     "agentId": agent_id,
                     "isolatedSessionId": "isolated-session-1",
@@ -238,7 +238,7 @@ fn wait_agent_resolves_target_roles_and_renders_collapsible_markdown_report() {
         AgentEvent::ToolExecutionEnd {
             tool_call_id: wait_call_id,
             tool_name: "wait_agent".to_string(),
-            result: Box::new(ToolResult {
+            result: std::sync::Arc::new(ToolResult {
                 details: Some(raw_json(json!({
                     "state": "ready",
                     "mode": "all",
@@ -330,7 +330,7 @@ fn agent_settled_and_agent_message_custom_entries_render_as_collapsible_subagent
         AgentEvent::ToolExecutionEnd {
             tool_call_id: spawn_id,
             tool_name: "spawn_agent".to_string(),
-            result: Box::new(ToolResult {
+            result: std::sync::Arc::new(ToolResult {
                 details: Some(raw_json(json!({
                     "agentId": agent_id,
                     "agent": "worker",

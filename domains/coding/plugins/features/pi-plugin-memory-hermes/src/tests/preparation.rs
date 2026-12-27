@@ -255,7 +255,7 @@ async fn ordinary_runtime_factory_reloads_policy_and_retains_the_previous_genera
         root.path(),
         r#"{"provider":"hermes","providers":{"hermes":{"memoryCharLimit":80}}}"#,
     );
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .env(pi_workspace::coding_environment(
             pi_workspace::WorkspaceSpec::from_cwd(root.path()).snapshot(),
             Some(pi_workspace::CodingHostContext::new(

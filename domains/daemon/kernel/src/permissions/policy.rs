@@ -4,14 +4,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::AgentPluginContext;
-pub use pi_permissions::risk::{
+pub use pi_agent::permissions::risk::{
     DeterministicPolicyOutcome, PolicyDecision, detect_builtin_high_risk, intersect_permission_mode,
 };
-use pi_permissions::risk::{
+use pi_agent::permissions::risk::{
     finalize_ask, is_core_readonly_builtin, is_owner_always_allowed_builtin,
     is_owner_readonly_first_party_builtin, summarize_snippet,
 };
+use pi_contract::AgentPluginContext;
 use serde_json::Value;
 
 use super::home_guard::{
@@ -755,5 +755,5 @@ pub fn suggest_allow_rule(tool_name: &str, canonical_args: &Value) -> Option<Str
     if tool_targets_instructions_md_stateless(tool_name, canonical_args) {
         return None;
     }
-    pi_permissions::risk::suggest_allow_rule(tool_name, canonical_args)
+    pi_agent::permissions::risk::suggest_allow_rule(tool_name, canonical_args)
 }

@@ -387,9 +387,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use pi_agent::AgentOptions;
+    use pi_agent::{PiRuntime, SystemPrompt};
     use pi_contract::{PluginContext, PresentationMode};
     use pi_core::{Message, UserMessage};
-    use pi_runtime::{PiRuntime, SystemPrompt};
     use pi_session::{
         GenerationHandle, PiPluginContext, PluginContextBinding, PluginUiBridge,
         PreparedSessionGeneration, PromptOutcome, Session, SessionBeforeSwitchEvent,

@@ -5,10 +5,10 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{AbortSignal, NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
-use pi_permissions::{
+use pi_agent::permissions::{
     InteractiveApprovalDecision, InteractiveApprovalPrompt, InteractiveApprovalRequest,
 };
+use pi_contract::{AbortSignal, NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
 use pi_session::{GenerationHandle, PluginUiBridge};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1101,9 +1101,9 @@ mod tests {
                             tool_name: "bash".into(),
                             args: json!({"command": "cargo test"}),
                             summary: "Run `cargo test`".into(),
-                            risk: pi_permissions::InteractiveApprovalRisk::Medium,
+                            risk: pi_agent::permissions::InteractiveApprovalRisk::Medium,
                             suggested_rule: Some("Bash(cargo test:*)".into()),
-                            mode: pi_permissions::OwnerPermissionMode::Default,
+                            mode: pi_agent::permissions::OwnerPermissionMode::Default,
                             is_subagent: true,
                             source_session_id: Some("child-1".into()),
                         },
@@ -1149,9 +1149,9 @@ mod tests {
                         tool_name: "bash".into(),
                         args: json!({"command": "rm -rf /tmp/x"}),
                         summary: "Run rm".into(),
-                        risk: pi_permissions::InteractiveApprovalRisk::High,
+                        risk: pi_agent::permissions::InteractiveApprovalRisk::High,
                         suggested_rule: None,
-                        mode: pi_permissions::OwnerPermissionMode::Default,
+                        mode: pi_agent::permissions::OwnerPermissionMode::Default,
                         is_subagent: false,
                         source_session_id: None,
                     },
@@ -1179,9 +1179,9 @@ mod tests {
                         tool_name: "write".into(),
                         args: json!({"path": "a.rs"}),
                         summary: "Write a.rs".into(),
-                        risk: pi_permissions::InteractiveApprovalRisk::Medium,
+                        risk: pi_agent::permissions::InteractiveApprovalRisk::Medium,
                         suggested_rule: None,
-                        mode: pi_permissions::OwnerPermissionMode::Default,
+                        mode: pi_agent::permissions::OwnerPermissionMode::Default,
                         is_subagent: false,
                         source_session_id: None,
                     },
@@ -1236,9 +1236,9 @@ mod tests {
                         tool_name: "bash".into(),
                         args: json!({"command": "git status"}),
                         summary: "Run git status".into(),
-                        risk: pi_permissions::InteractiveApprovalRisk::Low,
+                        risk: pi_agent::permissions::InteractiveApprovalRisk::Low,
                         suggested_rule: None,
-                        mode: pi_permissions::OwnerPermissionMode::Default,
+                        mode: pi_agent::permissions::OwnerPermissionMode::Default,
                         is_subagent: false,
                         source_session_id: None,
                     },

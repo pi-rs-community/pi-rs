@@ -46,12 +46,11 @@ dotenvy.workspace = true
 futures.workspace = true
 fs2 = { version = "0.4.3", optional = true }
 rpassword = "7.4"
-pi-agent.workspace = true
+pi-agent = { workspace = true, features = ["ratatui"] }
 pi-acp.workspace = true
 pi-daemon = { workspace = true, optional = true }
 pi-plugin-feishu = { workspace = true, optional = true }
 pi-rpc.workspace = true
-pi-permissions.workspace = true
 pi-core.workspace = true
 pi-media.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
@@ -61,7 +60,6 @@ pi-plugin-mcp.workspace = true
 pi-plugin-memory.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
-pi-runtime = { workspace = true, features = ["ratatui"] }
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-settings.workspace = true

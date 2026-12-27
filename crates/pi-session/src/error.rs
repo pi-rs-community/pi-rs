@@ -45,8 +45,8 @@ pub enum SessionError {
     Cancelled(&'static str),
 }
 
-impl From<pi_runtime::RuntimeError> for SessionError {
-    fn from(error: pi_runtime::RuntimeError) -> Self {
+impl From<pi_agent::RuntimeError> for SessionError {
+    fn from(error: pi_agent::RuntimeError) -> Self {
         Self::Runtime(error.to_string())
     }
 }

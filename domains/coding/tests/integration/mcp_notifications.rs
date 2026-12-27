@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::json_value;
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::ProviderError;
 use pi_core::{AbortSignal, ModelId, PluginId, ProviderId, ToolSpec};
 use pi_mcp::WeakMcpSupervisor;
@@ -20,7 +21,6 @@ use pi_provider_core::{
     Provider, ProviderCallContext, ProviderPlugin, ProviderRegisterContext, ProviderRequest,
     ProviderStream,
 };
-use pi_runtime::PiRuntime;
 use pi_session::{
     PreparedSessionGeneration, SessionError, SessionGenerationRequest, SessionManager,
     SessionOptions,

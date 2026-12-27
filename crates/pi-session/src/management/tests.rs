@@ -6,11 +6,11 @@ use pi_core::{CustomMessageInput, ModelSelection};
 use std::sync::atomic::AtomicUsize;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::{
     ContentBlock, CustomMessageContent, Message, ModelId, ProviderId, ResponseMetadata, StopReason,
     StreamEvent, Usage,
 };
-use pi_runtime::PiRuntime;
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 use super::*;

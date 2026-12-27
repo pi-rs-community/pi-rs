@@ -231,7 +231,7 @@ async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
         ("rewrite", "expanded rewritten"),
         ("extension-from-hook", "/order-extension untouched"),
     ] {
-        let pi_runtime::PreparedTextSubmission::Agent(prepared) =
+        let pi_agent::PreparedTextSubmission::Agent(prepared) =
             runtime.prepare_text_submission(input).await.unwrap()
         else {
             panic!("expected a prepared prompt");
@@ -239,7 +239,7 @@ async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
         assert_eq!(prepared.display_text(), input);
         assert_eq!(prepared.text(), expected);
         drop(prepared);
-        let pi_runtime::QueuedTextOutcome::Message {
+        let pi_agent::QueuedTextOutcome::Message {
             display_text, text, ..
         } = runtime
             .process_queued_input(input, None, InputStreamingBehavior::Steer)

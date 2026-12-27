@@ -35,7 +35,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 pi-agent.workspace = true
-pi-runtime.workspace = true
 pi-session.workspace = true
 pi-test-support = { path = "../../../crates/pi-test-support" }
 tempfile = "3.21.0"

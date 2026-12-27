@@ -493,7 +493,7 @@ impl PluginDriver {
         for registered in self.interested_plugins(AgentHook::ToolCall) {
             let context = self.agent_plugin_context(registered, run_id, signal);
             let call_event = ToolCallEvent {
-                assistant_message: event.assistant_message.clone(),
+                assistant_message: Arc::clone(&event.assistant_message),
                 tool_call: event.tool_call.clone(),
                 validated_args: arguments.clone(),
                 context: Arc::clone(&event.context),
@@ -543,14 +543,14 @@ impl PluginDriver {
         run_id: &RunId,
         signal: &AbortSignal,
         event: ToolResultEvent,
-    ) -> std::result::Result<ToolResult, PluginError> {
+    ) -> std::result::Result<Arc<ToolResult>, PluginError> {
         let mut result = event.result;
         for registered in self.interested_plugins(AgentHook::ToolResult) {
             let current_event = ToolResultEvent {
-                assistant_message: event.assistant_message.clone(),
+                assistant_message: Arc::clone(&event.assistant_message),
                 tool_call: event.tool_call.clone(),
                 validated_args: event.validated_args.clone(),
-                result: result.clone(),
+                result: Arc::clone(&result),
                 context: Arc::clone(&event.context),
                 interrupted: event.interrupted,
                 parent_tool_call_id: event.parent_tool_call_id.clone(),
@@ -568,7 +568,11 @@ impl PluginDriver {
                 ))
             });
             match outcome {
-                Ok(patch) => patch.apply(&mut result),
+                Ok(patch) => {
+                    if !patch.is_empty() {
+                        patch.apply(Arc::make_mut(&mut result));
+                    }
+                }
                 Err(error) => self.record_error(registered, AgentHook::ToolResult, error),
             }
         }

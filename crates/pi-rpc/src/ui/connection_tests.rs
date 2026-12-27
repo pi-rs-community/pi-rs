@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::{
     Plugin, PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
 };
 use pi_core::PluginId;
-use pi_runtime::PiRuntime;
 use pi_session::{
     CreateSessionOptions, PreparedSessionGeneration, Session, SessionGenerationRequest,
     SessionManager, SessionOptions,
@@ -940,9 +940,9 @@ async fn permission_commands_and_get_state_capabilities_work_over_rpc() {
     let (connection, mut input, mut output) = connection(8192);
     let bridge = connection.ui_bridge();
     let (manager, session) = managed(bridge.clone(), 0).await;
-    let permissions = Arc::new(pi_permissions::InteractivePermissionController::new(
-        pi_permissions::OwnerPermissionMode::Default,
-        pi_permissions::PermissionRuleSet::default(),
+    let permissions = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        pi_agent::permissions::OwnerPermissionMode::Default,
+        pi_agent::permissions::PermissionRuleSet::default(),
     ));
     let running = tokio::spawn(crate::rpc::run_connection_with_options(
         session,
@@ -984,7 +984,7 @@ async fn permission_commands_and_get_state_capabilities_work_over_rpc() {
     assert_eq!(mode_resp["data"]["mode"], "plan");
     assert_eq!(
         permissions.mode(),
-        pi_permissions::OwnerPermissionMode::Plan
+        pi_agent::permissions::OwnerPermissionMode::Plan
     );
 
     // 3. add_permission_rule and remove_permission_rule update live rules.
@@ -1138,9 +1138,9 @@ async fn get_session_inspect_projects_prompt_sections_tools_and_inventory() {
                 pi_contract::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
-            let prompt = pi_runtime::SystemPrompt::dynamic(|_env: &pi_core::Environment| {
+            let prompt = pi_agent::SystemPrompt::dynamic(|_env: &pi_core::Environment| {
                 let mut prepared =
-                    pi_runtime::PreparedSystemPrompt::new(|_ctx: pi_runtime::PromptContext<'_>| {
+                    pi_agent::PreparedSystemPrompt::new(|_ctx: pi_agent::PromptContext<'_>| {
                         let sections = vec![
                             (
                                 "preamble".to_owned(),
@@ -1156,7 +1156,7 @@ async fn get_session_inspect_projects_prompt_sections_tools_and_inventory() {
                             .map(|(_, body)| body.as_str())
                             .collect::<Vec<_>>()
                             .join("\n\n");
-                        Ok(pi_runtime::PromptOutput {
+                        Ok(pi_agent::PromptOutput {
                             system_prompt: text,
                             sections: Some(sections),
                             contributions: vec![pi_core::PromptContribution {
@@ -1327,10 +1327,13 @@ async fn rpc_bash_command_is_gated_by_permission_controller() {
         .await
         .unwrap();
 
-    let mut rules = pi_permissions::PermissionRuleSet::default();
-    rules.add_rule(pi_permissions::PermissionRuleBucket::Deny, "Bash(rm -rf *)");
-    let permissions = Arc::new(pi_permissions::InteractivePermissionController::new(
-        pi_permissions::OwnerPermissionMode::Plan,
+    let mut rules = pi_agent::permissions::PermissionRuleSet::default();
+    rules.add_rule(
+        pi_agent::permissions::PermissionRuleBucket::Deny,
+        "Bash(rm -rf *)",
+    );
+    let permissions = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        pi_agent::permissions::OwnerPermissionMode::Plan,
         rules,
     ));
 
@@ -1363,7 +1366,7 @@ async fn rpc_bash_command_is_gated_by_permission_controller() {
     assert_eq!(executed.lock().unwrap().as_slice(), ["git status"]);
 
     // 3. Default mode emits `permission_request`, rejects when user sends `reject`, and runs on `allow_once`.
-    permissions.set_mode(pi_permissions::OwnerPermissionMode::Default);
+    permissions.set_mode(pi_agent::permissions::OwnerPermissionMode::Default);
     input
         .write_all(b"{\"id\":\"b-def-rej\",\"type\":\"bash\",\"command\":\"npm test\"}\n")
         .await
@@ -1411,7 +1414,7 @@ async fn rpc_bash_command_is_gated_by_permission_controller() {
     );
 
     // 4. Bypass mode still enforces explicit `permissions.deny` rules.
-    permissions.set_mode(pi_permissions::OwnerPermissionMode::Bypass);
+    permissions.set_mode(pi_agent::permissions::OwnerPermissionMode::Bypass);
     input
         .write_all(b"{\"id\":\"b-byp-deny\",\"type\":\"bash\",\"command\":\"rm -rf /tmp/demo\"}\n")
         .await

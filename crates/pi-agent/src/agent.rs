@@ -3,10 +3,13 @@ use pi_provider_core::ProviderFrozenRegistriesExt;
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 
+use arc_swap::ArcSwap;
+use parking_lot::Mutex;
 use pi_contract::{
-    BeforeAgentStartEvent, FrozenRegistries, PluginDriver, RunSystemPrompt, SystemPromptResolver,
+    AgentHook, BeforeAgentStartEvent, FrozenRegistries, PluginDriver, RunSystemPrompt,
+    SystemPromptResolver,
 };
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
@@ -15,7 +18,7 @@ use pi_core::{
     ToolExecutionMode, UserMessage,
 };
 use pi_provider_core::ProviderPluginDriver;
-use pi_telemetry::TelemetryContext;
+use pi_telemetry::{HookEnd, HookOutcome, HookSpan, HookStart, SpanStatus, TelemetryContext};
 use tokio::sync::watch;
 
 mod model_configuration;
@@ -85,17 +88,28 @@ pub struct AgentStateSnapshot {
     pub error_message: Option<String>,
 }
 
-pub(crate) struct AgentState {
+/// Consolidated mutable agent state behind a single `parking_lot::Mutex`
+/// (replacing 12 separate `RwLock`/`Mutex` primitives on `AgentInner`).
+pub(crate) struct AgentMutableState {
+    pub(crate) system_prompt: Arc<str>,
     pub(crate) context_request: Option<Arc<pi_core::ContextRequestUsage>>,
     pub(crate) prompt_contributions: Arc<Vec<pi_core::PromptContribution>>,
     pub(crate) snapshot: AgentStateSnapshot,
+    pub(crate) active_run: Option<ActiveRun>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) effective_prompt: Option<Arc<str>>,
+    pub(crate) effective_prompt_state: Option<RunSystemPrompt>,
+    pub(crate) convert_to_llm: ConvertToLlm,
+    pub(crate) composed_turn_control: Option<Arc<dyn AgentTurnControl>>,
+    pub(crate) intent_sink: Option<Arc<dyn crate::ToolIntentSink>>,
+    pub(crate) live_target_resolver: Option<Arc<dyn crate::LiveTargetResolver>>,
 }
 
-struct ActiveRun {
-    abort_handle: AbortHandle,
-    suspend_handle: SuspendHandle,
-    active_detach: Arc<Mutex<Option<DetachHandle>>>,
-    completion: watch::Receiver<bool>,
+pub(crate) struct ActiveRun {
+    pub(crate) abort_handle: AbortHandle,
+    pub(crate) suspend_handle: SuspendHandle,
+    pub(crate) active_detach: Arc<StdMutex<Option<DetachHandle>>>,
+    pub(crate) completion: watch::Receiver<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -201,36 +215,17 @@ impl PreparedAgentConfiguration<'_> {
     }
 
     fn commit_with_activity_prompt(self, preserve_activity_prompt: bool) {
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.inner.mutable.lock();
         if let Some(runtime) = self.runtime {
-            *self
-                .inner
-                .runtime
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
+            state.system_prompt = runtime.system_prompt_arc();
+            self.inner.runtime.store(runtime);
             if !preserve_activity_prompt {
-                *self
-                    .inner
-                    .effective_prompt_state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                *self
-                    .inner
-                    .effective_prompt
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                state.effective_prompt_state = None;
+                state.effective_prompt = None;
             }
         }
         if let Some(converter) = self.convert_to_llm {
-            *self
-                .inner
-                .convert_to_llm
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = converter;
+            state.convert_to_llm = converter;
         }
         if !preserve_activity_prompt {
             state.context_request = None;
@@ -270,9 +265,6 @@ impl WeakAgent {
         self.inner.upgrade().map(|inner| Agent { inner }.state())
     }
 
-    /// Identified inputs still awaiting a drain. Session listeners use these
-    /// identities to distinguish equal-text inputs from different queues; an
-    /// already-drained delivery is absent even before its message is committed.
     pub fn queued_message_ids(&self) -> Option<Vec<String>> {
         let inner = self.inner.upgrade()?;
         let mut ids = inner.system_steering.identities();
@@ -285,14 +277,14 @@ impl WeakAgent {
 
 /// Immutable plugin/runtime dependencies captured once by each agent run.
 ///
-/// A new value can be installed between runs so registries and plugin hooks
-/// always move together as one generation.
+/// Published atomically via [`ArcSwap`] so reads are wait-free and registries
+/// and plugin hooks always move together as one generation.
 pub struct AgentRuntime {
     prompt_resolver: Option<Arc<dyn SystemPromptResolver>>,
     prompt_contributions: Arc<Vec<pi_core::PromptContribution>>,
     default_stream_fn: StreamFn,
     generation: u64,
-    system_prompt: String,
+    system_prompt: Arc<str>,
     registries: Arc<FrozenRegistries>,
     plugins: Arc<PluginDriver>,
     provider_plugins: Arc<ProviderPluginDriver>,
@@ -306,12 +298,13 @@ impl AgentRuntime {
         plugins: Arc<PluginDriver>,
         provider_plugins: Arc<ProviderPluginDriver>,
     ) -> Self {
+        let prompt_str: String = system_prompt.into();
         Self {
             generation,
             prompt_resolver: None,
             prompt_contributions: Arc::default(),
             default_stream_fn: StreamFn::from_registries(Arc::clone(&registries)),
-            system_prompt: system_prompt.into(),
+            system_prompt: Arc::from(prompt_str),
             registries,
             plugins,
             provider_plugins,
@@ -344,7 +337,6 @@ impl AgentRuntime {
             .transpose()
     }
 
-    /// Replaces the fallback captured by runs using this runtime generation.
     #[must_use]
     pub fn with_default_stream_fn(mut self, stream_fn: StreamFn) -> Self {
         self.default_stream_fn = stream_fn;
@@ -357,6 +349,10 @@ impl AgentRuntime {
 
     pub fn system_prompt(&self) -> &str {
         &self.system_prompt
+    }
+
+    pub fn system_prompt_arc(&self) -> Arc<str> {
+        Arc::clone(&self.system_prompt)
     }
 
     pub fn registries(&self) -> &Arc<FrozenRegistries> {
@@ -386,13 +382,13 @@ impl AgentRuntime {
         self.registries.terminal_permission_gate()
     }
 
-    fn with_system_prompt(&self, system_prompt: String) -> Self {
+    fn with_system_prompt(&self, system_prompt: impl Into<Arc<str>>) -> Self {
         Self {
             prompt_resolver: self.prompt_resolver.clone(),
             prompt_contributions: self.prompt_contributions.clone(),
             default_stream_fn: self.default_stream_fn.clone(),
             generation: self.generation,
-            system_prompt,
+            system_prompt: system_prompt.into(),
             registries: Arc::clone(&self.registries),
             plugins: Arc::clone(&self.plugins),
             provider_plugins: Arc::clone(&self.provider_plugins),
@@ -400,27 +396,19 @@ impl AgentRuntime {
     }
 }
 
-pub(crate) type RegisteredListeners = Arc<[(SubscriptionId, Arc<dyn AgentEventListener>)]>;
+pub(crate) type RegisteredListenersVec = Vec<(SubscriptionId, Arc<dyn AgentEventListener>)>;
 
 struct AgentInner {
-    state: Arc<Mutex<AgentState>>,
+    runtime: ArcSwap<AgentRuntime>,
+    mutable: Arc<Mutex<AgentMutableState>>,
     run_gate: tokio::sync::Mutex<()>,
-    active_run: Mutex<Option<ActiveRun>>,
     steering: Arc<PendingMessageQueue>,
     follow_up: Arc<PendingMessageQueue>,
     system_steering: Arc<PendingMessageQueue>,
     system_follow_up: Arc<PendingMessageQueue>,
     queue_edit_gate: Arc<tokio::sync::Mutex<()>>,
-    listeners: Arc<RwLock<RegisteredListeners>>,
+    listeners: Arc<ArcSwap<RegisteredListenersVec>>,
     next_subscription: AtomicU64,
-    runtime: RwLock<Arc<AgentRuntime>>,
-    session_id: RwLock<Option<String>>,
-    effective_prompt: RwLock<Option<String>>,
-    effective_prompt_state: RwLock<Option<RunSystemPrompt>>,
-    convert_to_llm: RwLock<ConvertToLlm>,
-    composed_turn_control: RwLock<Option<Arc<dyn AgentTurnControl>>>,
-    intent_sink: RwLock<Option<Arc<dyn crate::ToolIntentSink>>>,
-    live_target_resolver: RwLock<Option<Arc<dyn crate::LiveTargetResolver>>>,
     config: AgentOptions,
 }
 
@@ -455,35 +443,23 @@ impl AgentMessageQueues for QueueAdapter {
 
 impl Agent {
     pub fn set_session_id(&self, session_id: Option<String>) {
-        *self
-            .inner
-            .session_id
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = session_id;
+        self.inner.mutable.lock().session_id = session_id;
     }
 
     pub fn set_intent_sink(&self, sink: Option<Arc<dyn crate::ToolIntentSink>>) {
-        *self
-            .inner
-            .intent_sink
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+        self.inner.mutable.lock().intent_sink = sink;
     }
 
     pub fn set_live_target_resolver(&self, resolver: Option<Arc<dyn crate::LiveTargetResolver>>) {
-        *self
-            .inner
-            .live_target_resolver
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolver;
+        self.inner.mutable.lock().live_target_resolver = resolver;
     }
 
     pub fn session_id(&self) -> Option<String> {
-        self.inner
-            .session_id
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.inner.mutable.lock().session_id.clone()
+    }
+
+    pub fn system_prompt_arc(&self) -> Arc<str> {
+        Arc::clone(&self.inner.mutable.lock().system_prompt)
     }
 
     pub fn thinking_budgets(&self) -> Option<ThinkingBudgets> {
@@ -495,11 +471,7 @@ impl Agent {
     }
 
     pub fn convert_to_llm(&self) -> ConvertToLlm {
-        self.inner
-            .convert_to_llm
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.inner.mutable.lock().convert_to_llm.clone()
     }
 
     pub fn downgrade(&self) -> WeakAgent {
@@ -527,8 +499,9 @@ impl Agent {
     }
 
     pub fn with_runtime(options: AgentOptions, runtime: Arc<AgentRuntime>) -> Self {
+        let system_prompt_arc = runtime.system_prompt_arc();
         let snapshot = AgentStateSnapshot {
-            system_prompt: runtime.system_prompt().to_string(),
+            system_prompt: system_prompt_arc.to_string(),
             provider_id: options.provider_id.clone(),
             model_id: options.model_id.clone(),
             thinking_level: options.thinking_level,
@@ -539,40 +512,37 @@ impl Agent {
             pending_tool_calls: HashSet::new(),
             error_message: None,
         };
+        let convert_to_llm = options.convert_to_llm.clone();
         Self {
             inner: Arc::new(AgentInner {
-                state: Arc::new(Mutex::new(AgentState {
+                runtime: ArcSwap::from(runtime),
+                mutable: Arc::new(Mutex::new(AgentMutableState {
+                    system_prompt: system_prompt_arc,
                     snapshot,
                     context_request: None,
                     prompt_contributions: Arc::default(),
+                    active_run: None,
+                    session_id: None,
+                    effective_prompt: None,
+                    effective_prompt_state: None,
+                    convert_to_llm,
+                    composed_turn_control: None,
+                    intent_sink: None,
+                    live_target_resolver: None,
                 })),
                 run_gate: tokio::sync::Mutex::new(()),
-                active_run: Mutex::new(None),
                 steering: Arc::new(PendingMessageQueue::new(options.steering_mode)),
                 follow_up: Arc::new(PendingMessageQueue::new(options.follow_up_mode)),
                 system_steering: Arc::new(PendingMessageQueue::new(QueueMode::All)),
                 system_follow_up: Arc::new(PendingMessageQueue::new(QueueMode::All)),
                 queue_edit_gate: Arc::new(tokio::sync::Mutex::new(())),
-                listeners: Arc::new(RwLock::new(Arc::from([]))),
+                listeners: Arc::new(ArcSwap::from_pointee(Vec::new())),
                 next_subscription: AtomicU64::new(1),
-                runtime: RwLock::new(runtime),
-                session_id: RwLock::new(None),
-                effective_prompt: RwLock::new(None),
-                effective_prompt_state: RwLock::new(None),
-                convert_to_llm: RwLock::new(options.convert_to_llm.clone()),
-                composed_turn_control: RwLock::new(None),
-                intent_sink: RwLock::new(None),
-                live_target_resolver: RwLock::new(None),
                 config: options,
             }),
         }
     }
 
-    /// Permanently composes one product controller over the configured controller.
-    ///
-    /// This is a construction seam for an owning product such as an agent
-    /// session. Composition is restricted to an idle agent and may happen only
-    /// once for the lifetime of that agent.
     pub fn compose_turn_control<F>(&self, compose: F) -> Result<(), AgentError>
     where
         F: FnOnce(Arc<dyn AgentTurnControl>) -> Arc<dyn AgentTurnControl>,
@@ -582,31 +552,22 @@ impl Agent {
             .run_gate
             .try_lock()
             .map_err(|_| AgentError::ConfigureWhileRunning)?;
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.inner.mutable.lock();
         if state.snapshot.is_running {
             return Err(AgentError::ConfigureWhileRunning);
         }
-        let mut composed = self
-            .inner
-            .composed_turn_control
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if composed.is_some() {
+        if state.composed_turn_control.is_some() {
             return Err(AgentError::TurnControlAlreadyComposed);
         }
-        *composed = Some(compose(Arc::clone(&self.inner.config.turn_control)));
+        state.composed_turn_control = Some(compose(Arc::clone(&self.inner.config.turn_control)));
         Ok(())
     }
 
     fn active_turn_control(&self) -> Arc<dyn AgentTurnControl> {
         self.inner
+            .mutable
+            .lock()
             .composed_turn_control
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .cloned()
             .unwrap_or_else(|| Arc::clone(&self.inner.config.turn_control))
@@ -652,14 +613,11 @@ impl Agent {
         self.run(RunKind::Continue, true, abort).await
     }
 
-    /// Continue a session-owned activity using its last effective prompt and input preparation.
     pub async fn continue_activity(&self) -> Result<AgentLoopOutcome, AgentError> {
         self.continue_activity_with_abort(AbortHandle::new().0)
             .await
     }
 
-    /// Continue a session-owned activity using a caller-owned abort handle so cancellation
-    /// cannot race ahead of `active_run` registration.
     pub async fn continue_activity_with_abort(
         &self,
         abort: AbortHandle,
@@ -724,7 +682,6 @@ impl Agent {
         self.inner.follow_up.enqueue(message);
     }
 
-    /// Session-owned identities allow editing undelivered input without matching text.
     pub fn enqueue_identified(
         &self,
         id: String,
@@ -740,9 +697,6 @@ impl Agent {
         queue.enqueue_with_id(Some(id), message);
     }
 
-    /// Commits an owner transaction while excluding queue draining across `.await`.
-    /// Returns `Ok(false)` without running `commit` if any expected item has
-    /// already been consumed or replaced. On `Err`, the queue is untouched.
     pub async fn replace_identified_queue<E, F, Fut>(
         &self,
         destination: crate::QueueDestination,
@@ -769,11 +723,6 @@ impl Agent {
         Ok(true)
     }
 
-    /// Atomically clears both identified user queues after an owner commit while
-    /// excluding queue draining across `.await`. System notification queues
-    /// (`SystemSteering` / `SystemFollowUp`) are preserved untouched. Returns
-    /// `Ok(false)` without running `commit` if either user queue no longer
-    /// matches its expected identities. On `Err`, both queues remain untouched.
     pub async fn clear_identified_queues<E, F, Fut>(
         &self,
         expected_steering: &[String],
@@ -796,8 +745,6 @@ impl Agent {
         Ok(true)
     }
 
-    /// Inspect pending steering followed by follow-up messages (including
-    /// coalesced system notifications) without consuming them.
     pub fn peek_queued_messages(&self) -> Vec<Message> {
         let mut messages = self.inner.system_steering.peek();
         messages.extend(self.inner.steering.peek());
@@ -837,40 +784,35 @@ impl Agent {
     }
 
     pub fn abort(&self) {
-        if let Some(active) = self
+        let abort_handle = self
             .inner
-            .active_run
+            .mutable
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_run
             .as_ref()
-        {
-            active.abort_handle.abort();
+            .map(|active| active.abort_handle.clone());
+        if let Some(handle) = abort_handle {
+            handle.abort();
         }
     }
 
-    /// Requests cooperative safepoint suspension of the active run without aborting in-flight tools.
     pub fn suspend(&self, reason: SuspendReason) -> bool {
-        if let Some(active) = self
+        let suspend_handle = self
             .inner
-            .active_run
+            .mutable
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_run
             .as_ref()
-        {
-            active.suspend_handle.suspend(reason)
-        } else {
-            false
-        }
+            .map(|active| active.suspend_handle.clone());
+        suspend_handle.is_some_and(|handle| handle.suspend(reason))
     }
 
-    /// Requests cooperative background detachment of currently executing tools in the active batch
-    /// without aborting them or freezing queued messages.
     pub fn detach_active_tools(&self) -> bool {
         let slot = self
             .inner
-            .active_run
+            .mutable
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_run
             .as_ref()
             .map(|active| Arc::clone(&active.active_detach));
         let Some(slot) = slot else {
@@ -885,9 +827,9 @@ impl Agent {
     pub async fn wait_for_idle(&self) {
         let mut completion = self
             .inner
-            .active_run
+            .mutable
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_run
             .as_ref()
             .map(|active| active.completion.clone());
         if let Some(receiver) = completion.as_mut() {
@@ -900,48 +842,34 @@ impl Agent {
     }
 
     pub fn state(&self) -> AgentStateSnapshot {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot
-            .clone()
+        self.inner.mutable.lock().snapshot.clone()
     }
 
-    /// Most recent effective model request, without retaining its raw prompt or schemas.
     pub fn context_request_usage(&self) -> Option<Arc<pi_core::ContextRequestUsage>> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .context_request
-            .clone()
+        self.inner.mutable.lock().context_request.clone()
     }
 
-    /// Estimates semantic context usage for the current prompt, active tools, and
-    /// provided messages without sending a model request or mutating
-    /// `context_request_usage()`.
     pub fn estimate_context_request(&self, messages: &[Message]) -> pi_core::ContextRequestUsage {
         let runtime = self.runtime();
-        let (model_id, snapshot_active_tools, thinking_level, state_contributions) = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (
+            model_id,
+            snapshot_active_tools,
+            thinking_level,
+            state_contributions,
+            effective_prompt_state,
+            effective_override,
+        ) = {
+            let state = self.inner.mutable.lock();
             (
                 state.snapshot.model_id.clone(),
                 state.snapshot.active_tools.clone(),
                 state.snapshot.thinking_level,
                 Arc::clone(&state.prompt_contributions),
+                state.effective_prompt_state.clone(),
+                state.effective_prompt.clone(),
             )
         };
-        let prompt_state = self
-            .inner
-            .effective_prompt_state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        let prompt_state = effective_prompt_state
             .and_then(|state| state.with_active_tools(&snapshot_active_tools).ok())
             .or_else(|| runtime.run_prompt(&snapshot_active_tools).ok().flatten());
         let (system_prompt, active_tools, contributions) = if let Some(prompt) = prompt_state {
@@ -964,11 +892,10 @@ impl Agent {
             } else {
                 runtime.prompt_contributions.as_ref().clone()
             };
-            (
-                self.effective_system_prompt(),
-                snapshot_active_tools,
-                contributions,
-            )
+            let text = effective_override
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| runtime.system_prompt().to_string());
+            (text, snapshot_active_tools, contributions)
         };
         let tools = runtime
             .registries()
@@ -996,49 +923,42 @@ impl Agent {
         crate::context_usage::estimate_request(&request, runtime.registries(), &contributions)
     }
 
-    /// Last effective run prompt, including plugin contributions, without re-running hooks.
     pub fn effective_system_prompt(&self) -> String {
-        let state = self
-            .inner
-            .effective_prompt_state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(state) = state
-            && let Ok(state) = state.with_active_tools(&self.state().active_tools)
+        let (active_tools, prompt_state, effective_prompt) = {
+            let state = self.inner.mutable.lock();
+            (
+                state.snapshot.active_tools.clone(),
+                state.effective_prompt_state.clone(),
+                state.effective_prompt.clone(),
+            )
+        };
+        if let Some(state) = prompt_state
+            && let Ok(state) = state.with_active_tools(&active_tools)
         {
             return state.text().to_string();
         }
-        let prompt = self
-            .inner
-            .effective_prompt
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        prompt.unwrap_or_else(|| self.runtime().system_prompt().to_string())
+        effective_prompt
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| self.runtime().system_prompt().to_string())
     }
 
-    /// Read-only inspection snapshot of the effective system prompt, its structured
-    /// sections, active/hidden tool declarations, and attributed contributions.
     pub fn inspect_system_prompt(&self) -> SystemPromptInspection {
         let runtime = self.runtime();
-        let (snapshot_active_tools, state_contributions) = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (
+            snapshot_active_tools,
+            state_contributions,
+            effective_prompt_state,
+            effective_override,
+        ) = {
+            let state = self.inner.mutable.lock();
             (
                 state.snapshot.active_tools.clone(),
                 Arc::clone(&state.prompt_contributions),
+                state.effective_prompt_state.clone(),
+                state.effective_prompt.clone(),
             )
         };
-        let prompt_state = self
-            .inner
-            .effective_prompt_state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        let prompt_state = effective_prompt_state
             .and_then(|state| state.with_active_tools(&snapshot_active_tools).ok())
             .or_else(|| runtime.run_prompt(&snapshot_active_tools).ok().flatten());
         if let Some(prompt) = prompt_state {
@@ -1063,12 +983,6 @@ impl Agent {
             };
         }
 
-        let effective_override = self
-            .inner
-            .effective_prompt
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let contributions = if !state_contributions.is_empty() {
             state_contributions.as_ref().clone()
         } else {
@@ -1080,7 +994,9 @@ impl Agent {
             .map(|loadout| loadout.hidden_tools)
             .unwrap_or_default();
         let is_overridden = effective_override.is_some();
-        let text = effective_override.unwrap_or_else(|| runtime.system_prompt().to_string());
+        let text = effective_override
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| runtime.system_prompt().to_string());
         SystemPromptInspection {
             text,
             sections: Vec::new(),
@@ -1110,63 +1026,35 @@ impl Agent {
             .map_err(AgentError::InvalidConfiguration)
     }
 
-    /// Returns whether a run is active without cloning transcript state.
     pub fn is_running(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot
-            .is_running
+        self.inner.mutable.lock().snapshot.is_running
     }
 
-    /// Returns the selected provider and model without cloning transcript state.
     pub fn model_selection(&self) -> (ProviderId, ModelId) {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.inner.mutable.lock();
         (
             state.snapshot.provider_id.clone(),
             state.snapshot.model_id.clone(),
         )
     }
 
-    /// Returns the active thinking level without cloning transcript state.
     pub fn thinking_level(&self) -> ThinkingLevel {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot
-            .thinking_level
+        self.inner.mutable.lock().snapshot.thinking_level
     }
 
+    /// Wait-free `ArcSwap` load of the active immutable runtime generation.
     pub fn runtime(&self) -> Arc<AgentRuntime> {
-        Arc::clone(
-            &self
-                .inner
-                .runtime
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.inner.runtime.load_full()
     }
 
     pub fn telemetry_context(&self) -> TelemetryContext {
         self.inner.config.telemetry.clone()
     }
 
-    /// Installs a complete runtime generation after the active run settles.
-    /// The previous generation remains untouched if it is incompatible with
-    /// the agent's current provider or active tool selection.
     pub async fn replace_runtime(&self, runtime: Arc<AgentRuntime>) -> Result<(), AgentError> {
         self.replace_runtime_transaction(runtime, || {}).await
     }
 
-    /// Installs a runtime and commits its owning product generation while the
-    /// runtime publication lock is held. Readers therefore observe the old or
-    /// new generation as a whole, never a mixture of the two.
     pub async fn replace_runtime_transaction<F>(
         &self,
         runtime: Arc<AgentRuntime>,
@@ -1176,30 +1064,14 @@ impl Agent {
         F: FnOnce(),
     {
         let _run_guard = self.inner.run_gate.lock().await;
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.inner.mutable.lock();
         validate_runtime_selection(&state.snapshot, &runtime)?;
-        let mut published = self
-            .inner
-            .runtime
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.context_request = None;
-        state.snapshot.system_prompt = runtime.system_prompt().to_string();
-        *published = runtime;
-        *self
-            .inner
-            .effective_prompt_state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .inner
-            .effective_prompt
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        state.system_prompt = runtime.system_prompt_arc();
+        state.snapshot.system_prompt = state.system_prompt.to_string();
+        state.effective_prompt_state = None;
+        state.effective_prompt = None;
+        self.inner.runtime.store(runtime);
         commit();
         Ok(())
     }
@@ -1219,11 +1091,7 @@ impl Agent {
             .try_lock()
             .map_err(|_| AgentError::ConfigureWhileRunning)?;
         let runtime = self.runtime();
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.inner.mutable.lock();
         if state.snapshot.is_running {
             return Err(AgentError::ConfigureWhileRunning);
         }
@@ -1238,9 +1106,10 @@ impl Agent {
             )));
         }
         let mut candidate = state.snapshot.clone();
+        drop(state);
         let next_runtime = patch.system_prompt.map(|system_prompt| {
-            candidate.system_prompt = system_prompt.clone();
-            Arc::new(runtime.with_system_prompt(system_prompt))
+            candidate.system_prompt.clone_from(&system_prompt);
+            Arc::new(runtime.with_system_prompt(Arc::<str>::from(system_prompt)))
         });
         if let Some(active_tools) = patch.active_tools {
             candidate.active_tools = active_tools;
@@ -1263,19 +1132,13 @@ impl Agent {
         })
     }
 
-    /// Replace projected conversation messages between provider runs, preserving queued input,
-    /// the effective activity prompt and the current model/tool configuration.
     pub fn replace_context_messages(&self, messages: Vec<Message>) -> Result<(), AgentError> {
         let _run_guard = self
             .inner
             .run_gate
             .try_lock()
             .map_err(|_| AgentError::ConfigureWhileRunning)?;
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.inner.mutable.lock();
         if state.snapshot.is_running {
             return Err(AgentError::ConfigureWhileRunning);
         }
@@ -1284,9 +1147,6 @@ impl Agent {
         Ok(())
     }
 
-    /// Replaces all persisted agent state while preserving transient runtime
-    /// dependencies. Restore is only available while idle and validates the
-    /// selected provider and tools against the active runtime generation.
     pub fn restore(&self, restored: AgentRestoreState) -> Result<(), AgentError> {
         let _run_guard = self
             .inner
@@ -1294,20 +1154,18 @@ impl Agent {
             .try_lock()
             .map_err(|_| AgentError::ConfigureWhileRunning)?;
         let runtime = self.runtime();
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.inner.mutable.lock();
         if state.snapshot.is_running {
             return Err(AgentError::ConfigureWhileRunning);
         }
         validate_active_tools(&restored.active_tools, &runtime)?;
+        let prompt_arc: Arc<str> = restored
+            .system_prompt
+            .as_deref()
+            .map(Arc::from)
+            .unwrap_or_else(|| runtime.system_prompt_arc());
         let candidate = AgentStateSnapshot {
-            system_prompt: restored
-                .system_prompt
-                .clone()
-                .unwrap_or_else(|| runtime.system_prompt().to_string()),
+            system_prompt: prompt_arc.to_string(),
             provider_id: restored.provider_id,
             model_id: restored.model_id,
             thinking_level: restored.thinking_level,
@@ -1319,26 +1177,17 @@ impl Agent {
             error_message: None,
         };
         validate_runtime_selection(&candidate, &runtime)?;
-        if let Some(system_prompt) = restored.system_prompt {
-            *self
-                .inner
-                .runtime
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Arc::new(runtime.with_system_prompt(system_prompt));
+        if restored.system_prompt.is_some() {
+            self.inner.runtime.store(Arc::new(
+                runtime.with_system_prompt(Arc::clone(&prompt_arc)),
+            ));
         }
+        state.system_prompt = prompt_arc;
         state.context_request = None;
         state.snapshot = candidate;
-        *self
-            .inner
-            .effective_prompt_state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .inner
-            .effective_prompt
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        state.effective_prompt_state = None;
+        state.effective_prompt = None;
+        drop(state);
         self.inner.steering.clear();
         self.inner.follow_up.clear();
         self.inner.system_steering.clear();
@@ -1348,34 +1197,30 @@ impl Agent {
 
     pub fn subscribe(&self, listener: Arc<dyn AgentEventListener>) -> SubscriptionId {
         let id = SubscriptionId(self.inner.next_subscription.fetch_add(1, Ordering::Relaxed));
-        let mut guard = self
-            .inner
-            .listeners
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = Vec::with_capacity(guard.len() + 1);
-        next.extend(guard.iter().cloned());
-        next.push((id, listener));
-        *guard = Arc::from(next);
+        self.inner.listeners.rcu(|current| {
+            let mut next = Vec::with_capacity(current.len() + 1);
+            next.extend(current.iter().cloned());
+            next.push((id, Arc::clone(&listener)));
+            next
+        });
         id
     }
 
     pub fn unsubscribe(&self, id: SubscriptionId) -> bool {
-        let mut guard = self
-            .inner
-            .listeners
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.iter().any(|(candidate, _)| *candidate == id) {
-            return false;
-        }
-        let next: Vec<_> = guard
-            .iter()
-            .filter(|(candidate, _)| *candidate != id)
-            .cloned()
-            .collect();
-        *guard = Arc::from(next);
-        true
+        let mut removed = false;
+        self.inner.listeners.rcu(|current| {
+            if !current.iter().any(|(candidate, _)| *candidate == id) {
+                removed = false;
+                return (**current).clone();
+            }
+            removed = true;
+            current
+                .iter()
+                .filter(|(candidate, _)| *candidate != id)
+                .cloned()
+                .collect()
+        });
+        removed
     }
 
     pub fn reset(&self) -> Result<(), AgentError> {
@@ -1384,29 +1229,18 @@ impl Agent {
             .run_gate
             .try_lock()
             .map_err(|_| AgentError::ResetWhileRunning)?;
-        if self.is_running() {
+        let mut state = self.inner.mutable.lock();
+        if state.snapshot.is_running {
             return Err(AgentError::ResetWhileRunning);
         }
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.context_request = None;
         state.snapshot.messages = Arc::default();
         state.snapshot.streaming_message = None;
         state.snapshot.pending_tool_calls.clear();
         state.snapshot.error_message = None;
-        *self
-            .inner
-            .effective_prompt_state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .inner
-            .effective_prompt
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        state.effective_prompt_state = None;
+        state.effective_prompt = None;
+        drop(state);
         self.inner.steering.clear();
         self.inner.follow_up.clear();
         self.inner.system_steering.clear();
@@ -1414,23 +1248,16 @@ impl Agent {
         Ok(())
     }
 
-    /// Removes only the terminal failed assistant from live context before a
-    /// product-owned retry. Persistence remains the session layer's concern,
-    /// and pending steering/follow-up queues are deliberately preserved.
     pub fn remove_last_failed_assistant(&self) -> Result<bool, AgentError> {
         let _run_guard = self
             .inner
             .run_gate
             .try_lock()
             .map_err(|_| AgentError::ConfigureWhileRunning)?;
-        if self.is_running() {
+        let mut state = self.inner.mutable.lock();
+        if state.snapshot.is_running {
             return Err(AgentError::ConfigureWhileRunning);
         }
-        let mut state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let failed = matches!(
             state.snapshot.messages.last(),
             Some(Message::Assistant(message))
@@ -1472,9 +1299,6 @@ impl Agent {
                     if !steering.is_empty() {
                         RunKind::Prompt {
                             messages: steering,
-                            // The selected steering item is already the prompt for this
-                            // run. Leave the next one-at-a-time item queued until the
-                            // first response completes.
                             skip_initial_steering_poll: true,
                         }
                     } else {
@@ -1500,30 +1324,22 @@ impl Agent {
         let run_id = RunId::next();
         let (completion_sender, completion) = watch::channel(false);
         let (suspend_handle, suspend_signal) = SuspendHandle::new();
-        let active_detach = Arc::new(Mutex::new(None));
-        *self
-            .inner
-            .active_run
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ActiveRun {
-            abort_handle,
-            suspend_handle,
-            active_detach: Arc::clone(&active_detach),
-            completion,
-        });
-        {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active_detach = Arc::new(StdMutex::new(None));
+        let (snapshot, saved_prompt_state) = {
+            let mut state = self.inner.mutable.lock();
+            state.active_run = Some(ActiveRun {
+                abort_handle,
+                suspend_handle,
+                active_detach: Arc::clone(&active_detach),
+                completion,
+            });
             state.context_request = None;
             state.snapshot.is_running = true;
             state.snapshot.streaming_message = None;
             state.snapshot.error_message = None;
-        }
+            (state.snapshot.clone(), state.effective_prompt_state.clone())
+        };
 
-        let snapshot = self.state();
         let prompt_state = if prepare_input {
             match runtime.run_prompt(&snapshot.active_tools) {
                 Ok(state) => state,
@@ -1533,11 +1349,7 @@ impl Agent {
                 }
             }
         } else {
-            self.inner
-                .effective_prompt_state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
+            saved_prompt_state
         };
         let input_messages = match &kind {
             RunKind::Prompt { messages, .. } => messages.clone(),
@@ -1546,7 +1358,22 @@ impl Agent {
             }
         };
         let hook = if prepare_input && !abort_signal.is_aborted() {
-            match runtime
+            let hook_span = if runtime.plugins().has_hooks(AgentHook::BeforeAgentStart) {
+                Some(
+                    self.inner
+                        .config
+                        .telemetry
+                        .start_span::<HookSpan>(HookStart {
+                            lane_name: "main".to_string(),
+                            operation_id: Some(run_id.to_string()),
+                            name: AgentHook::BeforeAgentStart.as_str().to_string(),
+                            registration_id: None,
+                        }),
+                )
+            } else {
+                None
+            };
+            let hook_res = runtime
                 .plugins()
                 .before_agent_start(
                     &run_id,
@@ -1563,10 +1390,25 @@ impl Agent {
                         model_id: snapshot.model_id.clone(),
                     },
                 )
-                .await
-            {
-                Ok(hook) => hook,
+                .await;
+            match hook_res {
+                Ok(hook) => {
+                    if let Some(span) = hook_span {
+                        span.set_end_attributes(HookEnd {
+                            outcome: Some(HookOutcome::Completed),
+                        });
+                        span.finish();
+                    }
+                    hook
+                }
                 Err(error) => {
+                    if let Some(span) = hook_span {
+                        span.set_end_attributes(HookEnd {
+                            outcome: Some(HookOutcome::Failed),
+                        });
+                        span.set_status(SpanStatus::Error);
+                        span.finish();
+                    }
                     self.finish_active_run(&completion_sender);
                     return Err(AgentError::Loop(error.to_string()));
                 }
@@ -1582,48 +1424,44 @@ impl Agent {
                 messages: Vec::new(),
             }
         };
-        if prepare_input {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut contributions = hook.prompt_state.as_ref().map_or_else(
-                || runtime.prompt_contributions.as_ref().clone(),
-                |prompt| prompt.contributions().to_vec(),
-            );
-            contributions.extend(hook.prompt_contributions);
-            state.prompt_contributions = Arc::new(contributions);
-        }
+
         let active_tools = hook
             .prompt_state
             .as_ref()
             .map_or(snapshot.active_tools, |state| state.active_tools().to_vec());
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot
-            .active_tools
-            .clone_from(&active_tools);
-        *self
-            .inner
-            .effective_prompt_state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook.prompt_state.clone();
         let context = AgentContext {
             system_prompt: hook
                 .system_prompt
                 .unwrap_or_else(|| runtime.system_prompt().to_string()),
             messages: snapshot.messages.as_ref().clone(),
-            active_tools,
+            active_tools: active_tools.clone(),
         };
-        let selected = self.state();
+        let (selected, convert_to_llm, session_id, intent_sink, live_target_resolver) = {
+            let mut state = self.inner.mutable.lock();
+            if prepare_input {
+                let mut contributions = hook.prompt_state.as_ref().map_or_else(
+                    || runtime.prompt_contributions.as_ref().clone(),
+                    |prompt| prompt.contributions().to_vec(),
+                );
+                contributions.extend(hook.prompt_contributions);
+                state.prompt_contributions = Arc::new(contributions);
+            }
+            state.snapshot.active_tools = active_tools;
+            state.effective_prompt_state = hook.prompt_state.clone();
+            state.effective_prompt = Some(Arc::from(context.system_prompt.as_str()));
+            (
+                state.snapshot.clone(),
+                state.convert_to_llm.clone(),
+                state.session_id.clone(),
+                state.intent_sink.clone(),
+                state.live_target_resolver.clone(),
+            )
+        };
         let turn_control = self.live_model_turn_control(&selected);
         let config = AgentLoopConfig {
             prompt_state: hook.prompt_state,
             stream_fn: self.inner.config.stream_fn.clone(),
-            convert_to_llm: self.convert_to_llm(),
+            convert_to_llm,
             transform_context: self.inner.config.transform_context.clone(),
             provider_id: selected.provider_id,
             model_id: selected.model_id,
@@ -1634,14 +1472,8 @@ impl Agent {
             tool_execution: self.inner.config.tool_execution,
             max_tool_iterations: self.inner.config.max_tool_iterations,
             max_parallel_tools: self.inner.config.max_parallel_tools,
-            session_id: self.session_id(),
+            session_id,
         };
-        *self
-            .inner
-            .effective_prompt
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(context.system_prompt.clone());
         let queue_adapter: Arc<dyn AgentMessageQueues> = Arc::new(QueueAdapter {
             steering: Arc::clone(&self.inner.steering),
             follow_up: Arc::clone(&self.inner.follow_up),
@@ -1656,19 +1488,11 @@ impl Agent {
                 }
             )),
         });
-        let events = self.event_sink(run_id.clone(), Arc::clone(runtime.plugins()));
-        let intent_sink = self
-            .inner
-            .intent_sink
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let live_target_resolver = self
-            .inner
-            .live_target_resolver
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let events = self.event_sink(
+            run_id.clone(),
+            Arc::clone(runtime.plugins()),
+            self.inner.config.telemetry.clone(),
+        );
         let services = AgentLoopServices {
             default_stream_fn: Some(runtime.default_stream_fn().clone()),
             generation: runtime.generation(),
@@ -1734,12 +1558,8 @@ impl Agent {
             emit_run_failure_lifecycle(&events, &failure_signal, &failure_config, error).await;
         }
         if let Ok(outcome) = &result {
-            *self
-                .inner
-                .effective_prompt
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(outcome.final_context.system_prompt.clone());
+            self.inner.mutable.lock().effective_prompt =
+                Some(Arc::from(outcome.final_context.system_prompt.as_str()));
         }
 
         self.finish_active_run(&completion_sender);
@@ -1748,31 +1568,29 @@ impl Agent {
 
     fn finish_active_run(&self, completion_sender: &watch::Sender<bool>) {
         {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.inner.mutable.lock();
             state.snapshot.is_running = false;
             state.snapshot.streaming_message = None;
             state.snapshot.pending_tool_calls.clear();
+            state.active_run = None;
         }
-        self.inner
-            .active_run
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
         let _ = completion_sender.send(true);
     }
 
-    fn event_sink(&self, run_id: RunId, plugins: Arc<PluginDriver>) -> Arc<dyn AgentEventSink> {
+    fn event_sink(
+        &self,
+        run_id: RunId,
+        plugins: Arc<PluginDriver>,
+        telemetry: TelemetryContext,
+    ) -> Arc<dyn AgentEventSink> {
         Arc::new(AgentEventDispatcher::new(
-            Arc::clone(&self.inner.state),
+            Arc::clone(&self.inner.mutable),
             Arc::clone(&self.inner.listeners),
             plugins,
             run_id,
             self.active_turn_control(),
             Arc::clone(self.runtime().registries()),
+            telemetry,
         ))
     }
 }
@@ -2218,8 +2036,6 @@ mod queue_edit_tests {
             crate::QueueDestination::FollowUp,
         );
 
-        // Clearing identified user queues only validates & clears user queues,
-        // preserving system notification queues untouched.
         assert!(
             agent
                 .clear_identified_queues(&["u1".into(), "u2".into()], &["uf1".into()], || async {
@@ -2233,8 +2049,6 @@ mod queue_edit_tests {
             vec![sys1.clone(), sys2.clone(), sys_follow.clone()]
         );
 
-        // Re-enqueue two user steering prompts under OneAtATime mode; draining
-        // coalesces ALL system steering notifications plus one user prompt.
         agent.enqueue_identified(
             "u3".into(),
             user("user three", 7),

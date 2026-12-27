@@ -17,8 +17,8 @@ use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use pi_agent::PiRuntime;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
-use pi_runtime::PiRuntime;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

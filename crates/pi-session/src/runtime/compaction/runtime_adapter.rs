@@ -1,8 +1,8 @@
 //! Adapts the generation runtime to the compaction completion contract.
 
 use async_trait::async_trait;
+use pi_agent::{PiRuntime, RuntimeCompletionRequest, RuntimeError};
 use pi_core::{AbortSignal, ContentBlock, Message, StopReason, UserMessage};
-use pi_runtime::{PiRuntime, RuntimeCompletionRequest, RuntimeError};
 
 use super::algorithm::{
     CompactionCompleter, CompactionCompletion, CompactionCompletionRequest, CompactionError,

@@ -13,10 +13,15 @@ use pi_core::{
 };
 use pi_provider_core::{ProviderCallContext, ProviderPluginDriver, ProviderRequest};
 use pi_telemetry::{
-    ActiveSpan, AiOperation, AiRequestEnd, AiRequestSpan, AiRequestStart, AiStopReason, SpanStatus,
-    TelemetryContext,
+    AiOperation, AiRequestSpan, AiRequestStart, HookEnd, HookOutcome, HookSpan, HookStart,
+    SpanStatus, StepEnd, StepKind, StepOutcome, StepSpan, StepStart, TelemetryContext, TurnSpan,
+    TurnStart as TelemetryTurnStart,
 };
 
+use crate::deferred::{
+    cancel_deferred_best_effort as cancel_deferred_provider_best_effort,
+    fallback_deferred_model_spec, fetch_deferred_message, finish_ai_request_span,
+};
 use crate::llm_callbacks::StreamFnError;
 use crate::{
     AgentEventSink, AssistantResponse, ConvertToLlm, LiveTargetResolver, StreamFn,
@@ -497,6 +502,7 @@ async fn run_loop(
         queues.drain_steering().await
     };
     let mut tool_iterations = 0usize;
+    let mut turn_counter = 0u64;
     let mut stop = AgentLoopStop::Completed;
     let mut suspend_reason: Option<SuspendReason> = None;
     let mut last_batch_terminated = false;
@@ -506,6 +512,21 @@ async fn run_loop(
     'run: loop {
         let mut should_continue = true;
         while should_continue || !pending.is_empty() {
+            turn_counter = turn_counter.saturating_add(1);
+            let turn_id = format!("turn-{turn_counter}");
+            let turn_span =
+                response_services
+                    .telemetry
+                    .start_span::<TurnSpan>(TelemetryTurnStart {
+                        lane_name: "main".to_string(),
+                        operation_id: run_id.to_string(),
+                        turn_id: turn_id.clone(),
+                    });
+            let turn_telemetry = turn_span.child_context();
+            let turn_scheduler = scheduler
+                .clone()
+                .with_telemetry(turn_telemetry.clone(), Some(turn_id.clone()));
+
             if let Some(previous_turn) = last_completed_turn.take() {
                 if let Some(update) = turn_control
                     .prepare_next_turn(previous_turn, signal.clone())
@@ -543,7 +564,7 @@ async fn run_loop(
 
             if let Some((assistant, plans)) = initial_tool_recovery.take() {
                 tool_iterations = tool_iterations.saturating_add(1);
-                let batch = scheduler
+                let batch = turn_scheduler
                     .execute_recovery_batch(
                         &run_id,
                         &assistant,
@@ -615,18 +636,42 @@ async fn run_loop(
                 continue;
             }
 
+            let step_span = turn_telemetry.start_span::<StepSpan>(StepStart {
+                lane_name: "main".to_string(),
+                operation_id: run_id.to_string(),
+                kind: StepKind::Assistant,
+                attempt: 1,
+                compaction_reason: None,
+            });
+            let mut turn_response_services = AssistantResponseServices {
+                stream_fn: response_services.stream_fn.clone(),
+                generation: response_services.generation,
+                registries: Arc::clone(&response_services.registries),
+                plugins: Arc::clone(&response_services.plugins),
+                provider_plugins: Arc::clone(&response_services.provider_plugins),
+                turn_control: Arc::clone(&response_services.turn_control),
+                telemetry: step_span.child_context(),
+                events: Arc::clone(&response_services.events),
+            };
             let assistant = if let Some(deferred_handle) = initial_deferred_recovery.take() {
-                poll_deferred_until_settled(
+                let res = poll_deferred_until_settled(
                     &run_id,
                     deferred_handle,
                     true,
                     Arc::make_mut(&mut context),
                     &config,
-                    &response_services,
+                    &turn_response_services,
                     intent_sink.as_deref(),
                     signal.clone(),
                 )
-                .await?
+                .await;
+                if res.is_err() {
+                    step_span.set_end_attributes(StepEnd {
+                        outcome: Some(StepOutcome::Failed),
+                    });
+                    step_span.set_status(SpanStatus::Error);
+                }
+                res?
             } else {
                 let tools = match initial_tools.take() {
                     Some(tools) => tools,
@@ -720,15 +765,26 @@ async fn run_loop(
                         .await
                         .map_err(AgentLoopError::Event)?;
                 }
-                let mut assistant = stream_assistant_response(
+                turn_response_services.telemetry = step_span.child_context();
+                let mut assistant = match stream_assistant_response(
                     &run_id,
                     Arc::make_mut(&mut context),
                     &config,
-                    &response_services,
+                    &turn_response_services,
                     signal.clone(),
                     tools,
                 )
-                .await?;
+                .await
+                {
+                    Ok(msg) => msg,
+                    Err(err) => {
+                        step_span.set_end_attributes(StepEnd {
+                            outcome: Some(StepOutcome::Failed),
+                        });
+                        step_span.set_status(SpanStatus::Error);
+                        return Err(err);
+                    }
+                };
                 if assistant.stop_reason == StopReason::Deferred {
                     pop_trailing_deferred_assistant(Arc::make_mut(&mut context));
                     let handle = *assistant
@@ -741,7 +797,7 @@ async fn run_loop(
                         false,
                         Arc::make_mut(&mut context),
                         &config,
-                        &response_services,
+                        &turn_response_services,
                         intent_sink.as_deref(),
                         signal.clone(),
                     )
@@ -749,6 +805,19 @@ async fn run_loop(
                 }
                 assistant
             };
+            let step_outcome = match assistant.stop_reason {
+                StopReason::Aborted => StepOutcome::Aborted,
+                StopReason::Error => StepOutcome::Failed,
+                StopReason::Deferred => StepOutcome::Deferred,
+                _ => StepOutcome::Succeeded,
+            };
+            step_span.set_end_attributes(StepEnd {
+                outcome: Some(step_outcome),
+            });
+            if assistant.stop_reason == StopReason::Error {
+                step_span.set_status(SpanStatus::Error);
+            }
+            step_span.finish();
             Arc::make_mut(&mut new_messages).push(Message::assistant(assistant.clone()));
 
             if matches!(
@@ -816,7 +885,7 @@ async fn run_loop(
                 let batch = if assistant.stop_reason == StopReason::Length {
                     fail_truncated_tool_calls(calls, &signal, Arc::clone(&events), now_ms()).await?
                 } else {
-                    scheduler
+                    turn_scheduler
                         .execute_batch(
                             &run_id,
                             &assistant,
@@ -958,10 +1027,32 @@ async fn stream_assistant_response(
     let events = Arc::clone(&services.events);
 
     let mut request_messages = if plugins.has_hooks(pi_contract::AgentHook::Context) {
-        plugins
+        let hook_span = services.telemetry.start_span::<HookSpan>(HookStart {
+            lane_name: "main".to_string(),
+            operation_id: Some(run_id.to_string()),
+            name: pi_contract::AgentHook::Context.as_str().to_string(),
+            registration_id: None,
+        });
+        let res = plugins
             .context(run_id, &signal, context.messages.clone())
-            .await
-            .map_err(|error| AgentLoopError::Event(error.to_string()))?
+            .await;
+        match res {
+            Ok(msgs) => {
+                hook_span.set_end_attributes(HookEnd {
+                    outcome: Some(HookOutcome::Completed),
+                });
+                hook_span.finish();
+                msgs
+            }
+            Err(error) => {
+                hook_span.set_end_attributes(HookEnd {
+                    outcome: Some(HookOutcome::Failed),
+                });
+                hook_span.set_status(SpanStatus::Error);
+                hook_span.finish();
+                return Err(AgentLoopError::Event(error.to_string()));
+            }
+        }
     } else {
         context.messages.clone()
     };
@@ -1339,16 +1430,22 @@ async fn stream_assistant_response(
                 .await?;
             started = true;
         } else if let Some(stream_update) = update.update {
-            response
-                .emit(
-                    &events,
-                    AgentEvent::MessageUpdate {
-                        stream: response.assembler.stream(),
-                        update: stream_update,
-                    },
-                    &signal,
-                )
-                .await?;
+            let stream_handle = response.assembler.stream();
+            if !events
+                .try_emit_message_update_fast(&stream_handle, &stream_update)
+                .map_err(|error| AgentLoopError::Event(error.to_string()))?
+            {
+                response
+                    .emit(
+                        &events,
+                        AgentEvent::MessageUpdate {
+                            stream: stream_handle,
+                            update: stream_update,
+                        },
+                        &signal,
+                    )
+                    .await?;
+            }
         }
     }
 
@@ -1581,7 +1678,7 @@ async fn poll_deferred_until_settled(
         let telemetry_span = services
             .telemetry
             .start_span::<AiRequestSpan>(AiRequestStart {
-                operation: AiOperation::Stream,
+                operation: AiOperation::FetchDeferred,
                 provider: current_handle.provider.to_string(),
                 model: current_handle.model_id.to_string(),
                 api: api.clone(),
@@ -1791,84 +1888,19 @@ async fn poll_deferred_until_settled(
     }
 }
 
-async fn fetch_deferred_message(
-    provider: &dyn pi_provider_core::Provider,
-    model_spec: &pi_core::ModelSpec,
-    handle: &pi_core::DeferredHandle,
-    call_context: ProviderCallContext,
-    model_cost: &Option<pi_core::ModelCost>,
-    signal: AbortSignal,
-) -> Result<AssistantMessage, pi_contract::ProviderError> {
-    use futures::StreamExt;
-    let mut stream = provider
-        .fetch_deferred(
-            model_spec,
-            handle,
-            Default::default(),
-            call_context,
-            signal.child(),
-        )
-        .await?;
-    let mut assembler = crate::StreamAssembler::new();
-    while let Some(item) = stream.next().await {
-        let mut event = item?;
-        if let (Some(cost), pi_core::StreamEvent::Done { usage, .. }) = (model_cost, &mut event)
-            && usage.cost.total_from_provider != Some(true)
-        {
-            usage.cost = cost.calculate(usage);
-        }
-        assembler
-            .push(event)
-            .map_err(|error| pi_contract::ProviderError::Protocol(error.to_string()))?;
-    }
-    assembler
-        .finish()
-        .map_err(|error| pi_contract::ProviderError::Protocol(error.to_string()))
-}
-
-fn fallback_deferred_model_spec(handle: &pi_core::DeferredHandle) -> pi_core::ModelSpec {
-    pi_core::ModelSpec {
-        provider: handle.provider.clone(),
-        id: handle.model_id.clone(),
-        name: handle.model_id.to_string(),
-        api: handle.api.clone(),
-        base_url: None,
-        reasoning: false,
-        input: Vec::new(),
-        input_limits: None,
-        prompt_cache: None,
-        cost: Default::default(),
-        context_window: 0,
-        max_tokens: 0,
-        thinking_level_map: Default::default(),
-        sampling_params: Default::default(),
-        sampling_params_by_thinking_level: None,
-        compat: None,
-    }
-}
-
 async fn cancel_deferred_best_effort(
     provider: &dyn pi_provider_core::Provider,
     model_spec: &pi_core::ModelSpec,
     handle: &pi_core::DeferredHandle,
     services: &AssistantResponseServices,
 ) {
-    let (_cancel_abort, cancel_signal) = pi_core::AbortHandle::new();
-    let call_context = ProviderCallContext::new(
+    cancel_deferred_provider_best_effort(
+        provider,
+        model_spec,
+        handle,
         services.generation,
-        handle.provider.clone(),
-        handle.model_id.clone(),
         Arc::clone(&services.provider_plugins),
-    );
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        provider.cancel_deferred(
-            model_spec,
-            handle,
-            Default::default(),
-            call_context,
-            cancel_signal,
-        ),
+        &services.telemetry,
     )
     .await;
 }
@@ -1972,43 +2004,12 @@ fn filter_blocked_images(mut message: Message, block_images: bool) -> Message {
 }
 
 fn finish_ai_request(
-    span: &ActiveSpan<AiRequestSpan>,
+    span: &pi_telemetry::ActiveSpan<AiRequestSpan>,
     message: &AssistantMessage,
     chunk_count: u64,
     time_to_first_chunk_ms: Option<u64>,
 ) {
-    let stop_reason = match message.stop_reason {
-        StopReason::Stop => Some(AiStopReason::Stop),
-        StopReason::Length => Some(AiStopReason::Length),
-        StopReason::ToolUse => Some(AiStopReason::ToolUse),
-        StopReason::Error => Some(AiStopReason::Error),
-        StopReason::Aborted => Some(AiStopReason::Aborted),
-        StopReason::Deferred => Some(AiStopReason::Deferred),
-        StopReason::Pending => None,
-    };
-    span.set_end_attributes(AiRequestEnd {
-        response_model: message.response_model.clone(),
-        response_id: message.response_id.clone(),
-        stop_reason,
-        input_tokens: Some(message.usage.input),
-        output_tokens: Some(message.usage.output),
-        cache_read_tokens: Some(message.usage.cache_read),
-        cache_write_tokens: Some(message.usage.cache_write),
-        reasoning_tokens: message.usage.reasoning,
-        total_tokens: Some(message.usage.total_tokens),
-        cost: Some(message.usage.cost.total),
-        chunk_count: Some(chunk_count),
-        time_to_first_chunk_ms,
-        error_type: message
-            .error_message
-            .as_ref()
-            .map(|_| "provider".to_string()),
-        ..AiRequestEnd::default()
-    });
-    if message.stop_reason == StopReason::Error {
-        span.set_status(SpanStatus::Error);
-    }
-    span.finish();
+    finish_ai_request_span(span, message, chunk_count, time_to_first_chunk_ms);
 }
 
 async fn commit_failed_assistant(
@@ -2190,19 +2191,20 @@ where
             signal,
         )
         .await?;
-        let result = ToolResult::error(error_message(&call));
+        let result = Arc::new(ToolResult::error(error_message(&call)));
         emit(
             &events,
             AgentEvent::ToolExecutionEnd {
                 tool_call_id: call.id.clone(),
                 tool_name: call.name.clone(),
-                result: Box::new(result.clone()),
+                result: Arc::clone(&result),
                 is_error: true,
                 duration_ms: None,
             },
             signal,
         )
         .await?;
+        let result = Arc::unwrap_or_clone(result);
         let message = ToolResultMessage {
             duration_ms: None,
             tool_call_id: call.id,

@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::Plugin;
 use pi_contract::{PluginContext, PresentationMode};
 use pi_core::{ModelId, PluginId, ProviderId, Usage};
-use pi_runtime::PiRuntime;
 use pi_session::{
     InMemorySessionRepository, LaneRecordEntry, PiPluginContext, PluginContextBinding, PluginError,
     PreparedSessionGeneration, RepositorySessionFactory, Session, SessionError,

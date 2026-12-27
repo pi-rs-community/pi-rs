@@ -3,8 +3,8 @@ use std::sync::Mutex as StdMutex;
 use agent_client_protocol::v1::Responder;
 use agent_client_protocol::{ByteStreams, on_receive_notification, on_receive_request};
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::{ModelId, ProviderId, ToolCall};
-use pi_runtime::PiRuntime;
 use pi_session::{
     PreparedSessionGeneration, SessionGenerationRequest, SessionManager, SessionOptions,
 };

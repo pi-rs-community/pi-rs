@@ -52,11 +52,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use pi_agent::AgentLoopOutcome;
-use pi_contract::{PluginDriver, SessionDispatchContext};
-use pi_core::{ImageContent, Message};
-use pi_runtime::{
+use pi_agent::{
     PiRuntime, PreparedRuntimeContinuation, PreparedRuntimeMessages, PreparedRuntimePrompt,
 };
+use pi_contract::{PluginDriver, SessionDispatchContext};
+use pi_core::{ImageContent, Message};
 use pi_shell::DEFAULT_TIMEOUT;
 
 use crate::runtime::events::AgentSessionEventHub;

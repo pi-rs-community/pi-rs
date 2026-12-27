@@ -2442,8 +2442,8 @@ fn format_skills_for_prompt<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_agent::PiRuntime;
     use pi_core::{AbortHandle, ModelId, ProviderId, RunId};
-    use pi_runtime::PiRuntime;
     use pi_test_support::ScriptedProviderPlugin;
 
     #[test]
@@ -3600,9 +3600,7 @@ mod tests {
         let runtime = PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin_factory(move || SkillsPlugin::load(options.clone()))
-            .system_prompt(pi_runtime::SystemPrompt::Final(
-                "Test assistant".to_string(),
-            ))
+            .system_prompt(pi_agent::SystemPrompt::Final("Test assistant".to_string()))
             .build()
             .unwrap();
         assert!(

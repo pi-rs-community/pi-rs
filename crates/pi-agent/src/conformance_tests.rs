@@ -2010,20 +2010,36 @@ async fn provider_requests_emit_typed_ai_telemetry_lifecycle() {
     agent.prompt("telemetry").await.unwrap();
 
     let records = sink.records();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 6, "{records:?}");
     assert!(matches!(
         &records[0],
+        TelemetryRecord::Start { name, .. } if name == "pi.harness.turn"
+    ));
+    assert!(matches!(
+        &records[1],
+        TelemetryRecord::Start { name, .. } if name == "pi.harness.step"
+    ));
+    assert!(matches!(
+        &records[2],
         TelemetryRecord::Start { name, attributes, .. }
             if name == "pi.ai.request"
                 && attributes["pi.ai.operation"] == "stream"
                 && attributes["pi.ai.provider"] == "scripted"
     ));
     assert!(matches!(
-        &records[1],
+        &records[3],
         TelemetryRecord::End { name, attributes, status: SpanStatus::Ok, .. }
             if name == "pi.ai.request"
                 && attributes["pi.ai.response.stop_reason"] == "stop"
                 && attributes["pi.ai.stream.chunk_count"].as_u64().is_some_and(|count| count > 0)
+    ));
+    assert!(matches!(
+        &records[4],
+        TelemetryRecord::End { name, status: SpanStatus::Ok, .. } if name == "pi.harness.step"
+    ));
+    assert!(matches!(
+        &records[5],
+        TelemetryRecord::End { name, status: SpanStatus::Ok, .. } if name == "pi.harness.turn"
     ));
 }
 

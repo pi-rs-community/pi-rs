@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::{
     Plugin, RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult,
     SessionPluginContext, Tool, ToolContext, ToolError, ToolUpdateSink,
@@ -17,7 +18,6 @@ use pi_core::{
     ContentBlock, Message, ModelSpec, PluginId, StopReason, ToolCall, ToolExecutionMode,
     ToolResult, ToolSpec,
 };
-use pi_runtime::PiRuntime;
 use pi_session::{
     AutoRetrySettings, CompactionEntry, CompactionSettings, CreateSessionOptions,
     InMemorySessionRepository, PluginError, PreparedSessionGeneration, SessionError,

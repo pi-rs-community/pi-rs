@@ -1,11 +1,11 @@
 use std::hint::black_box;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
 use pi_core::{
     Message, ModelId, ProviderId, ResponseMetadata, StopReason, StreamEvent, Usage, UserMessage,
 };
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, CompactionSettings, Session, SessionEntry, SessionHeader, SessionOptions,
     SessionStore,

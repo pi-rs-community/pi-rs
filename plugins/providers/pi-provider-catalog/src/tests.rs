@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_agent::{PiRuntime, RuntimeCompletionRequest};
 use pi_core::{AbortHandle, ModelSelection, ProviderId, ThinkingLevel};
 use pi_provider_core::{
     CredentialRepository, CredentialStore, HttpResponse, HttpTransport, OAuthRefreshFuture,
     StoredCredential, TransportError, map_env_lookup, pkce_s256_challenge, process_env_lookup,
 };
-use pi_runtime::{PiRuntime, RuntimeCompletionRequest};
 use pi_wire_openai::CodexCredentials;
 use serde_json::{json, value::RawValue};
 

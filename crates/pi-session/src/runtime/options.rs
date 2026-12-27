@@ -6,9 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use globset::GlobBuilder;
+use pi_agent::PiRuntime;
 use pi_contract::ScopedModel;
 use pi_core::{ModelId, ModelSelection, ModelSpec, PluginId, ProviderId, ThinkingLevel};
-use pi_runtime::PiRuntime;
 use serde_json::value::RawValue;
 
 use crate::{

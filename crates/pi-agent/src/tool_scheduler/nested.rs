@@ -182,6 +182,8 @@ pub(super) struct InvocationNestedExecutor {
     events_muted: Arc<AtomicBool>,
     allowed: Arc<RwLock<LazyToolCatalog>>,
     next_id: Arc<AtomicU64>,
+    telemetry: pi_telemetry::TelemetryContext,
+    turn_id: Option<String>,
 }
 
 impl InvocationNestedExecutor {
@@ -220,6 +222,8 @@ impl InvocationNestedExecutor {
             events_muted: Arc::new(AtomicBool::new(false)),
             allowed: Arc::new(RwLock::new(allowed)),
             next_id: Arc::new(AtomicU64::new(1)),
+            telemetry: scheduler.telemetry.clone(),
+            turn_id: scheduler.turn_id.clone(),
         }
     }
 
@@ -354,6 +358,8 @@ impl InvocationNestedExecutor {
             terminal_permission_gate,
             context_parts_override,
             env_override: Some(self.pinned_env.clone()),
+            telemetry: self.telemetry.clone(),
+            turn_id: self.turn_id.clone(),
         };
         scheduler
             .emit_start(&call, &signal, Arc::clone(&events))
@@ -390,7 +396,7 @@ impl InvocationNestedExecutor {
         let structured_content = tool.structured_output(&finalized.result);
         Ok(NestedToolResult {
             call_id: finalized.call.id,
-            result: finalized.result,
+            result: Arc::unwrap_or_clone(finalized.result),
             structured_content,
         })
     }
@@ -645,7 +651,7 @@ impl AgentEventSink for NestedEvents {
                     tool_call_id: self.parent.id.clone(),
                     tool_name: self.parent.name.clone(),
                     args: self.parent.arguments.clone(),
-                    partial_result: Box::new(ToolResult {
+                    partial_result: Arc::new(ToolResult {
                         structured_content: None,
                         content: Vec::new(),
                         details: Some(details),

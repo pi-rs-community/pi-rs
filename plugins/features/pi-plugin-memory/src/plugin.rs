@@ -903,7 +903,7 @@ mod tests {
             let raw = serde_json::value::to_raw_value(&args_val).unwrap();
             let raw_arc: Arc<RawValue> = Arc::from(raw);
             let event = ToolCallEvent {
-                assistant_message: dummy_assistant(),
+                assistant_message: Arc::new(dummy_assistant()),
                 tool_call: ToolCall {
                     id: ToolCallId::new("tc-1"),
                     name: tool_name.to_owned(),
@@ -932,7 +932,7 @@ mod tests {
         .unwrap();
         let read_arc: Arc<RawValue> = Arc::from(read_args);
         let read_event = ToolCallEvent {
-            assistant_message: dummy_assistant(),
+            assistant_message: Arc::new(dummy_assistant()),
             tool_call: ToolCall {
                 id: ToolCallId::new("tc-read"),
                 name: "read".to_owned(),

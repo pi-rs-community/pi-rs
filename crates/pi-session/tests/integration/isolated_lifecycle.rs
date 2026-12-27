@@ -5,12 +5,12 @@ use std::task::Poll;
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch,
     IsolatedSessionRequest, Plugin, PluginError,
 };
 use pi_core::{CustomMessageContent, ModelId, PluginId, ProviderId};
-use pi_runtime::PiRuntime;
 use pi_session::{
     InMemorySessionRepository, PreparedSessionGeneration, RepositorySessionFactory, Session,
     SessionGenerationRequest, SessionManager, SessionOptions,

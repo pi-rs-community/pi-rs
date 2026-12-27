@@ -578,13 +578,13 @@ pub mod openrouter {
 mod catalog_router {
     use std::sync::Arc;
 
+    use pi_agent::ResourceDiagnostic;
     use pi_core::ProviderId;
     use pi_provider_catalog::{BuiltinProviderSet, ProviderCatalogConfig};
     use pi_provider_core::{
         CredentialRepository, CredentialStore, EnvLookup, ReqwestTransportConfig, StoredCredential,
         process_env_lookup,
     };
-    use pi_runtime::ResourceDiagnostic;
     use serde_json::Value;
 
     use crate::agent::{AgentBuilder, IntoModelSelection};

@@ -413,14 +413,14 @@ mod tests {
             pi_contract::PresentationMode::Print,
             binding.clone(),
         ));
-        let runtime = pi_runtime::PiRuntime::builder()
-            .system_prompt(pi_runtime::SystemPrompt::dynamic(
+        let runtime = pi_agent::PiRuntime::builder()
+            .system_prompt(pi_agent::SystemPrompt::dynamic(
                 |_: &pi_core::Environment| {
-                    Ok::<_, String>(pi_runtime::PreparedSystemPrompt::new(
-                        |_: pi_runtime::PromptContext<'_>| {
-                            Ok(pi_runtime::PromptOutput {
+                    Ok::<_, String>(pi_agent::PreparedSystemPrompt::new(
+                        |_: pi_agent::PromptContext<'_>| {
+                            Ok(pi_agent::PromptOutput {
                                 system_prompt: "base".into(),
-                                ..pi_runtime::PromptOutput::default()
+                                ..pi_agent::PromptOutput::default()
                             })
                         },
                     ))

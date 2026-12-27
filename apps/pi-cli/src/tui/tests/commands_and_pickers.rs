@@ -237,14 +237,14 @@ async fn image_attachments_reach_provider_and_storage_in_each_frontend() {
         let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
             let plugin = plugin.clone();
             async move {
-                let runtime = pi_runtime::PiRuntime::builder()
+                let runtime = pi_agent::PiRuntime::builder()
                     .provider_arc(plugin)
                     .agent_options(pi_agent::AgentOptions {
                         provider_id: ProviderId::new("scripted"),
                         model_id: ModelId::new("test"),
                         ..pi_agent::AgentOptions::default()
                     })
-                    .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+                    .system_prompt(pi_agent::SystemPrompt::Final("test".to_string()))
                     .build()?;
                 Ok(PreparedSessionGeneration::new(
                     runtime,
@@ -316,13 +316,13 @@ fn image_path_paste_edits_at_cursor_and_respects_focused_views() {
 async fn name_and_session_commands_use_the_active_session_log() {
     let directory = tempfile::tempdir().unwrap();
     let sessions = SessionManager::new(|_request: SessionGenerationRequest| async move {
-        let pi_runtime = pi_runtime::PiRuntime::builder()
+        let pi_runtime = pi_agent::PiRuntime::builder()
             .provider(NoopOpenAiCompatiblePlugin)
             .agent_options(pi_agent::AgentOptions {
                 provider_id: ProviderId::new("openai-compatible"),
                 ..pi_agent::AgentOptions::default()
             })
-            .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+            .system_prompt(pi_agent::SystemPrompt::Final("test".to_string()))
             .build()?;
         Ok(PreparedSessionGeneration::new(
             pi_runtime,
@@ -434,7 +434,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
     let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider_arc(plugin)
                 .plugin(Commands)
                 .agent_options(pi_agent::AgentOptions {
@@ -442,7 +442,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
                     model_id: ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
@@ -854,7 +854,7 @@ fn at_file_autocomplete_and_tab_path_completion_resolve_workspace_files() {
 #[tokio::test]
 async fn app_reads_skill_commands_from_the_active_runtime_generation() {
     let directory = tempfile::tempdir().unwrap();
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .provider(NoopOpenAiCompatiblePlugin)
         .plugin(pi_plugin_skills::SkillsPlugin::from_skills([
             pi_plugin_skills::SkillInfo::from_file(
@@ -1367,13 +1367,13 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     .unwrap();
     drop(log);
 
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .provider(NoopOpenAiCompatiblePlugin)
         .agent_options(pi_agent::AgentOptions {
             provider_id: ProviderId::new("openai-compatible"),
             ..pi_agent::AgentOptions::default()
         })
-        .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+        .system_prompt(pi_agent::SystemPrompt::Final("test".to_string()))
         .build()
         .unwrap();
     let session = Session::open_standalone(
@@ -1416,7 +1416,7 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
         }"#,
     )
     .unwrap();
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .provider(
             pi_coding::ModelsPlugin::load(pi_coding::ModelsPluginOptions::new(&models_path))
                 .unwrap(),
@@ -1426,7 +1426,7 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
             model_id: ModelId::new("alpha"),
             ..pi_agent::AgentOptions::default()
         })
-        .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+        .system_prompt(pi_agent::SystemPrompt::Final("test".to_string()))
         .build()
         .unwrap();
     let session = Session::create_standalone(
@@ -1763,7 +1763,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
 
     let sessions = pi_session::SessionManager::new(
         |_request: pi_session::SessionGenerationRequest| async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider(pi_test_support::ScriptedProviderPlugin::scripted(
                     std::iter::empty::<pi_test_support::ScriptedTurn>(),
                 ))
@@ -1772,7 +1772,7 @@ async fn pi_hotkeys_theme_preview_and_settings_picker_persist_and_revert_cleanly
                     model_id: ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(pi_session::PreparedSessionGeneration::new(
                 runtime,
@@ -2094,14 +2094,14 @@ async fn execute_app_action_dispatches_model_thinking_and_tools_actions() {
     let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider_arc(plugin)
                 .agent_options(pi_agent::AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
@@ -2192,7 +2192,7 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
 
     let sessions = pi_session::SessionManager::new(
         |_request: pi_session::SessionGenerationRequest| async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider(pi_test_support::ScriptedProviderPlugin::scripted(
                     std::iter::empty::<pi_test_support::ScriptedTurn>(),
                 ))
@@ -2201,7 +2201,7 @@ async fn keybindings_json_overrides_apply_to_followup_clear_exit_and_interrupt()
                     model_id: ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(pi_session::PreparedSessionGeneration::new(
                 runtime,
@@ -2802,12 +2802,12 @@ async fn coding_session_registers_dream_command_via_session_only_trust_and_works
 #[tokio::test]
 async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session() {
     use pi_agent::AgentOptions;
+    use pi_agent::PiRuntime;
     use pi_contract::{
         Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink,
     };
     use pi_core::{PluginId, ThinkingLevel, ToolReplay, ToolResult};
     use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
-    use pi_runtime::PiRuntime;
     use pi_session::{
         InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OpenSessionOptions,
         OperationIntent, ProvisionedEntry, RepositorySessionFactory, SessionStore, StepKind,
@@ -3182,7 +3182,7 @@ async fn tui_pause_and_continue_banner_round_trip() {
         let release = Arc::clone(&release_factory);
         let runs = Arc::clone(&runs_factory);
         async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider(ScriptedProviderPlugin::scripted([
                     ScriptedTurn::ToolCalls(vec![ToolCall::new(
                         "call-tui-pause-1",
@@ -3265,14 +3265,14 @@ async fn settings_to_theme_push_and_pop_preserves_settings_selection_scroll_and_
     let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider_arc(plugin)
                 .agent_options(pi_agent::AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
@@ -3367,14 +3367,14 @@ async fn picker_selection_dispatches_without_clobbering_composer_draft_or_histor
     let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider_arc(plugin)
                 .agent_options(pi_agent::AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
@@ -3443,14 +3443,14 @@ async fn theme_command_and_picker_support_builtin_presets_pairs_and_description_
     let sessions = SessionManager::new(move |_request: SessionGenerationRequest| {
         let plugin = plugin.clone();
         async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider_arc(plugin)
                 .agent_options(pi_agent::AgentOptions {
                     provider_id: ProviderId::new("scripted"),
                     model_id: ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
@@ -3844,13 +3844,13 @@ fn cache_miss_and_warming_notices_respect_notice_settings_and_coalesce() {
 async fn session_command_reports_cache_warming_status() {
     let dir = tempfile::tempdir().unwrap();
     let sessions = SessionManager::new(|_request: SessionGenerationRequest| async move {
-        let pi_runtime = pi_runtime::PiRuntime::builder()
+        let pi_runtime = pi_agent::PiRuntime::builder()
             .provider(NoopOpenAiCompatiblePlugin)
             .agent_options(pi_agent::AgentOptions {
                 provider_id: ProviderId::new("openai-compatible"),
                 ..pi_agent::AgentOptions::default()
             })
-            .system_prompt(pi_runtime::SystemPrompt::Final("test".to_string()))
+            .system_prompt(pi_agent::SystemPrompt::Final("test".to_string()))
             .build()?;
         Ok(PreparedSessionGeneration::new(
             pi_runtime,

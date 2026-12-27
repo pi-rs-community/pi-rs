@@ -98,7 +98,7 @@ async fn background_task_ctrl_b_detaches_without_clearing_queued_steering_or_abo
         let detached = Arc::clone(&detached_for_plugin);
         let aborted = Arc::clone(&aborted_for_plugin);
         async move {
-            let runtime = pi_runtime::PiRuntime::builder()
+            let runtime = pi_agent::PiRuntime::builder()
                 .provider_arc(provider)
                 .plugin(DetachProbePlugin {
                     started,
@@ -110,7 +110,7 @@ async fn background_task_ctrl_b_detaches_without_clearing_queued_steering_or_abo
                     model_id: ModelId::new("test"),
                     ..pi_agent::AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("test".into()))
                 .build()?;
             Ok(PreparedSessionGeneration::new(
                 runtime,
@@ -310,7 +310,7 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
             let bg_plugin = BackgroundTasksPlugin::new(Arc::clone(&self.registry));
             let runtime = request
                 .generation_overlay
-                .apply_to(pi_runtime::PiRuntime::builder())
+                .apply_to(pi_agent::PiRuntime::builder())
                 .env(pi_coding::workspace_environment(
                     pi_coding::WorkspaceSpec::from_cwd(&self.sessions_root),
                 ))
@@ -325,7 +325,7 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
                     active_tools: vec!["bash".into(), "bg_task".into()],
                     ..AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("e2e test".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("e2e test".into()))
                 .build()
                 .map_err(|err| SessionError::Runtime(err.to_string()))?;
             Ok(
@@ -799,7 +799,7 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
             let bg_plugin = BackgroundTasksPlugin::new(Arc::clone(&self.registry));
             let runtime = request
                 .generation_overlay
-                .apply_to(pi_runtime::PiRuntime::builder())
+                .apply_to(pi_agent::PiRuntime::builder())
                 .env(pi_coding::workspace_environment(
                     pi_coding::WorkspaceSpec::from_cwd(&self.sessions_root),
                 ))
@@ -824,7 +824,7 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
                     ],
                     ..AgentOptions::default()
                 })
-                .system_prompt(pi_runtime::SystemPrompt::Final("cm e2e".into()))
+                .system_prompt(pi_agent::SystemPrompt::Final("cm e2e".into()))
                 .build()
                 .map_err(|err| SessionError::Runtime(err.to_string()))?;
             Ok(

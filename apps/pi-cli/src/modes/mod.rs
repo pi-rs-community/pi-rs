@@ -33,7 +33,8 @@ pub(crate) struct InteractiveRequestReceivers {
     pub(crate) tui_repaint: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) rpc_connection: Option<pi_rpc::ui::RpcConnection>,
     pub(crate) json_events: Option<json::JsonEventStream>,
-    pub(crate) permissions: Option<std::sync::Arc<pi_permissions::InteractivePermissionController>>,
+    pub(crate) permissions:
+        Option<std::sync::Arc<pi_agent::permissions::InteractivePermissionController>>,
     pub(crate) initial_settings: Option<InitialSettingsSeed>,
 }
 

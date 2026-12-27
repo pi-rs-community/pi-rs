@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::Usage;
-use pi_runtime::PiRuntime;
 use pi_session::SessionStore;
 use pi_session::{
     AgentMessage, AgentSessionEvent, BranchQuery, CompactionEntry, CustomEntry, EntryOrder,

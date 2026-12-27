@@ -4,7 +4,7 @@
 //! owns only effective names. Product code still owns registry/grant security.
 use std::collections::{BTreeMap, HashSet};
 
-use pi_runtime::PiRuntime;
+use pi_agent::PiRuntime;
 
 use crate::{SessionError, SessionOptions, ToolSelectionAvailability};
 

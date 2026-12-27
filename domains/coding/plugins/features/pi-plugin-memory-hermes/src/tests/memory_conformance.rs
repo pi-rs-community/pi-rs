@@ -18,7 +18,7 @@ fn memory_file(root: &Path, name: &str) -> PathBuf {
 }
 
 fn registered_memory_tool(plugin: Arc<HermesMemoryPlugin>) -> Arc<dyn pi_contract::Tool> {
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .plugin_arc(plugin)
         .provider(ScriptedProviderPlugin::scripted([]))
         .build()

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::{Message, ModelId, ProviderId, UserMessage};
-use pi_runtime::PiRuntime;
 use pi_session::{
     CreateSessionOptions, ForkPosition, InMemorySessionRepository, LiveRuntimeScopeId,
     PreparedSessionGeneration, RepositorySessionFactory, SessionError, SessionGenerationFactory,

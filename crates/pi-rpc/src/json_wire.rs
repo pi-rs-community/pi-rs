@@ -857,7 +857,7 @@ mod tests {
             tool_call_id: "call-1".into(),
             tool_name: "bash".to_string(),
             args: raw_fixture(&json!({"command":"pwd"})),
-            partial_result: Box::new(ToolResult {
+            partial_result: Arc::new(ToolResult {
                 structured_content: None,
                 content: vec![ContentBlock::Text(TextContent::new("/tmp"))],
                 details: Some(raw_fixture(&json!({"fullOutputPath":null}))),

@@ -5,11 +5,11 @@ use super::{
     SessionSubmission,
 };
 use crate::{MAIN_LANE, QueueKind, QueueSnapshot, SessionError};
+use pi_agent::PreparedTextSubmission;
 use pi_agent::{AgentLoopOutcome, AgentLoopStop};
 use pi_contract::{CommandOutcome, InputStreamingBehavior};
 use pi_core::{AbortHandle, AssistantMessage, Message, StopReason};
 use pi_provider_core::ProviderErrorClass;
-use pi_runtime::PreparedTextSubmission;
 use pi_telemetry::{
     OperationStartAttributes, RunEnd, RunOperationKind, RunOutcome as TelemetryRunOutcome, RunSpan,
     RunStart, SpanStatus,
@@ -150,7 +150,7 @@ impl Generation {
                 streaming_behavior,
             )
             .await?;
-        if matches!(prepared, pi_runtime::QueuedTextOutcome::Handled) {
+        if matches!(prepared, pi_agent::QueuedTextOutcome::Handled) {
             return Ok(PromptOutcome::Handled);
         }
         let kind = match streaming_behavior {
@@ -502,7 +502,7 @@ impl Generation {
                 streaming_behavior,
             )
             .await?;
-        if let pi_runtime::QueuedTextOutcome::Message {
+        if let pi_agent::QueuedTextOutcome::Message {
             display_text, text, ..
         } = &mut prepared
         {
@@ -979,7 +979,7 @@ impl Generation {
 
     async fn continue_activity_with_cancellation(
         &self,
-    ) -> Result<AgentLoopOutcome, pi_runtime::RuntimeError> {
+    ) -> Result<AgentLoopOutcome, pi_agent::RuntimeError> {
         let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
         self.runtime.continue_activity_with_abort(abort).await
     }

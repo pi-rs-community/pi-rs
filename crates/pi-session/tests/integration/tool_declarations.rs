@@ -1,6 +1,6 @@
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::{Message, UserMessage};
-use pi_runtime::PiRuntime;
 use pi_session::{
     InMemorySessionRepository, LaneRecordEntry, OperationIntent, Session, SessionHeader,
     SessionPersistenceConfig, SessionRepository,

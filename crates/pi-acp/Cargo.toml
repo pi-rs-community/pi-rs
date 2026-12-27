@@ -22,7 +22,6 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 axum = "0.8"
-pi-runtime.workspace = true
 pi-test-support.workspace = true
 tempfile = "3.22.0"
 tokio-util = { workspace = true, features = ["compat"] }

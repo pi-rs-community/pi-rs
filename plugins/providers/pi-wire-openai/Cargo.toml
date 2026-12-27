@@ -30,5 +30,4 @@ uuid.workspace = true
 [dev-dependencies]
 dotenvy.workspace = true
 pi-agent.workspace = true
-pi-runtime.workspace = true
 tokio.workspace = true

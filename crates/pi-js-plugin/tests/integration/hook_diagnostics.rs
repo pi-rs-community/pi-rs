@@ -207,7 +207,7 @@ async fn tool_call_failure_propagates_without_an_extra_extension_error() {
             &RunId::new("run"),
             &signal,
             ToolCallEvent {
-                assistant_message,
+                assistant_message: Arc::new(assistant_message),
                 tool_call: ToolCall::new("call", "tool", raw_json(json!({}))),
                 validated_args: raw_json(json!({})),
                 context: Arc::new(AgentContext {

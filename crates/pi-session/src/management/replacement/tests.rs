@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::{Plugin, RegisterContext};
 use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
-use pi_runtime::PiRuntime;
 use pi_test_support::ScriptedProviderPlugin;
 
 use super::*;

@@ -11,7 +11,7 @@ default = []
 ratatui = [
   "dep:pi-tui-sdk",
   "pi-plugin-manager/ratatui",
-  "pi-runtime/ratatui",
+  "pi-agent/ratatui",
   "dep:pi-plugin-tidy",
   "dep:pi-plugin-starline",
   "pi-plugin-tidy?/ratatui",
@@ -22,11 +22,11 @@ ratatui = [
 async-trait.workspace = true
 fs2 = "0.4.3"
 pi.workspace = true
+pi-agent.workspace = true
 pi-core.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
 pi-media.workspace = true
-pi-permissions.workspace = true
 pi-contract.workspace = true
 pi-provider-core.workspace = true
 pi-tui-sdk = { workspace = true, optional = true }
@@ -46,7 +46,6 @@ pi-plugin-starline = { workspace = true, optional = true }
 pi-plugin-tidy = { workspace = true, optional = true }
 pi-plugin-tool-search.workspace = true
 pi-plugin-workspace.workspace = true
-pi-runtime.workspace = true
 pi-session-jsonl.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
@@ -66,7 +65,6 @@ futures.workspace = true
 pi-agent.workspace = true
 pi-bench = { path = "../../crates/pi-bench" }
 pi-provider-catalog.workspace = true
-pi-runtime.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true
 tempfile.workspace = true

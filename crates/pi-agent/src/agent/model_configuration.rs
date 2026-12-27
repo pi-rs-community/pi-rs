@@ -1,5 +1,6 @@
 use super::*;
 use crate::{AgentLoopTurnUpdate, AgentTurnContext, AgentTurnControlError};
+use parking_lot::MutexGuard;
 use pi_core::{AbortSignal, ModelSelection};
 use pi_provider_core::ProviderFrozenRegistriesExt;
 
@@ -7,7 +8,7 @@ use pi_provider_core::ProviderFrozenRegistriesExt;
 /// Message delivery and generation publication resume when this value is committed or dropped.
 #[must_use = "commit the prepared model selection or drop it to leave the Agent unchanged"]
 pub struct PreparedAgentModelConfiguration<'a> {
-    state: std::sync::MutexGuard<'a, AgentState>,
+    state: MutexGuard<'a, AgentMutableState>,
     candidate: AgentStateSnapshot,
 }
 
@@ -37,7 +38,7 @@ fn selection(state: &AgentStateSnapshot) -> Selection {
 struct LiveModelTurnControl {
     inner: Weak<AgentInner>,
     previous: Arc<dyn AgentTurnControl>,
-    applied: Mutex<Selection>,
+    applied: parking_lot::Mutex<Selection>,
 }
 
 #[async_trait::async_trait]
@@ -86,17 +87,8 @@ impl AgentTurnControl for LiveModelTurnControl {
         let Some(inner) = self.inner.upgrade() else {
             return Ok(update);
         };
-        let selected = selection(
-            &inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .snapshot,
-        );
-        let mut applied = self
-            .applied
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let selected = selection(&inner.mutable.lock().snapshot);
+        let mut applied = self.applied.lock();
         if selected != *applied {
             let update = update.get_or_insert_with(AgentLoopTurnUpdate::default);
             if selected.0 != applied.0 || selected.1 != applied.1 {
@@ -120,11 +112,7 @@ impl Agent {
         model: Option<ModelSelection>,
         thinking_level: Option<ThinkingLevel>,
     ) -> Result<PreparedAgentModelConfiguration<'_>, AgentError> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self.inner.mutable.lock();
         let runtime = self.runtime();
         if let Some(model) = &model
             && runtime.registries().provider(&model.provider).is_none()
@@ -152,7 +140,7 @@ impl Agent {
         Arc::new(LiveModelTurnControl {
             inner: Arc::downgrade(&self.inner),
             previous: self.active_turn_control(),
-            applied: Mutex::new(selection(initial)),
+            applied: parking_lot::Mutex::new(selection(initial)),
         })
     }
 }

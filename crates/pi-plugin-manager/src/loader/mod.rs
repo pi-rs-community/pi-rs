@@ -17,10 +17,10 @@ use crate::native::{
 use crate::native::{
     PluginCreateTuiV52, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
 };
+use pi_agent::PiRuntimeBuilder;
 use pi_channel_sdk::ChannelPlugin;
 use pi_contract::{Plugin, PrepareContext};
 use pi_provider_core::ProviderPlugin;
-use pi_runtime::PiRuntimeBuilder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -1299,13 +1299,13 @@ artifact = "plugin.dylib"
         use std::process::Command;
         use std::time::Duration;
 
+        use pi_agent::PiRuntime;
         use pi_channel_sdk::{
             ChannelPluginDriver, ChannelRuntimeContext, InboundEnvelope, InboxAdmitError,
             InboxReceipt, InboxSink, LiveProgressTarget, OutboundDelivery, OutboundLevel,
             RunProgressStage, RunProgressView, ThreadKey,
         };
         use pi_core::AbortHandle;
-        use pi_runtime::PiRuntime;
 
         #[derive(Default)]
         struct RecordingInbox {

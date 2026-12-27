@@ -8,10 +8,8 @@ members = [
     "crates/pi-contract",
     "crates/pi-provider-core",
     "crates/pi-tui-sdk",
-    "crates/pi-permissions",
     "crates/pi-media",
     "crates/pi-agent",
-    "crates/pi-runtime",
     "crates/pi-session-core",
     "crates/pi-session-jsonl",
     "crates/pi-session",
@@ -66,6 +64,7 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
+arc-swap = "1.9.5"
 async-trait = "0.1.92"
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -77,6 +76,7 @@ garde = { version = "0.23.0", features = ["derive"] }
 globset = "0.4.22"
 indexmap = { version = "2.15.0", features = ["serde"] }
 memchr = "2.8.4"
+parking_lot = "0.12.5"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-rendered-line-info"] }
 ratatui-core = "0.1.2"
 ratatui-widgets = "0.3.2"
@@ -89,6 +89,7 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_stacker = "0.1.14"
 sha2 = "0.11.3"
 similar = "3.3.0"
+smallvec = "1.16.6"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = [
@@ -114,10 +115,8 @@ pi-contract = { path = "crates/pi-contract" }
 pi-provider-core = { path = "crates/pi-provider-core" }
 pi-tui-sdk = { path = "crates/pi-tui-sdk" }
 pi-channel-sdk = { path = "domains/daemon/channel-sdk" }
-pi-permissions = { path = "crates/pi-permissions" }
 pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
-pi-runtime = { path = "crates/pi-runtime" }
 pi-session-core = { path = "crates/pi-session-core" }
 pi-session-jsonl = { path = "crates/pi-session-jsonl" }
 pi-session = { path = "crates/pi-session" }

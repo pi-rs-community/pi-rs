@@ -15,10 +15,10 @@ use pi_core::{ContextCategory, PromptContribution, ToolExecutionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
-use crate::risk::{
+use super::risk::{
     InteractivePolicyEvaluator, PolicyDecision, is_mutating_file_tool, suggest_allow_rule,
 };
-use crate::rules::{
+use super::rules::{
     CompiledPermissionRules, OwnerPermissionMode, PermissionRuleBucket, PermissionRuleSet,
     canonicalize_rule_tool_name,
 };
@@ -994,7 +994,7 @@ mod tests {
 
     #[tokio::test]
     async fn interactive_gate_blocks_mutated_args_from_trailing_tool_call_plugin_in_scheduler() {
-        use pi_agent::{AgentEventSink, EventError, ToolScheduler};
+        use crate::{AgentEventSink, EventError, ToolScheduler};
         use pi_contract::{
             RegistriesBuilder, Tool, ToolCallEvent, ToolResult, ToolSpec, ToolUpdateSink,
         };

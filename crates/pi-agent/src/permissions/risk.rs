@@ -3,11 +3,12 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::rules::{
+use super::policy::PermissionPolicy;
+use super::rules::{
     CompiledPermissionRules, OwnerPermissionMode, PermissionRuleSet, canonicalize_rule_tool_name,
     extract_file_paths, normalize_path_for_match,
 };
-use crate::shell_classifier::{
+use super::shell_classifier::{
     basename_of, extract_git_subcommand, extract_shell_segments, is_safe_readonly_shell_command,
     loose_shell_words, split_shell_outside_quotes, suggest_safe_bash_allow_rule,
     unwrap_command_program,
@@ -186,150 +187,10 @@ impl InteractivePolicyEvaluator {
         tool_name: &str,
         canonical_args: &Value,
     ) -> (PolicyDecision, bool) {
-        let tool = tool_name.trim();
-
-        // 1. Explicit `deny` overrides everything, including `Bypass`.
-        if let Some(rule) = rules.match_deny(tool, canonical_args) {
-            return (
-                PolicyDecision::Deny {
-                    reason: format!("Tool `{tool}` is denied by `permissions.deny` rule `{rule}`."),
-                },
-                true,
-            );
-        }
-
-        // 2. Explicit `ask` overrides `allow` and mode defaults (skipped only in `Bypass`).
-        if mode != OwnerPermissionMode::Bypass
-            && let Some(rule) = rules.match_ask(tool, canonical_args)
-        {
-            return (
-                finalize_ask(
-                    mode,
-                    format!(
-                        "Tool `{tool}` matched `permissions.ask` rule `{rule}` and requires approval."
-                    ),
-                ),
-                true,
-            );
-        }
-
-        // 3. Explicit `allow` rules (Plan mode remains strictly read-only).
-        if rules.match_allow(tool, canonical_args).is_some() {
-            if mode == OwnerPermissionMode::Plan
-                && !self.is_plan_readonly_call(tool, canonical_args)
-            {
-                return (
-                    PolicyDecision::Deny {
-                        reason: format!(
-                            "Tool `{tool}` is denied in `plan` mode (read-only inspection only)."
-                        ),
-                    },
-                    false,
-                );
-            }
-            return (PolicyDecision::Allow, false);
-        }
-
-        // 4. Built-in high-risk guardrails (skipped only in `Bypass`).
-        if mode != OwnerPermissionMode::Bypass
-            && let Some(risk_reason) = detect_builtin_high_risk(tool, canonical_args)
-        {
-            return (finalize_ask(mode, risk_reason), true);
-        }
-
-        // 5. Orthogonal mode defaults.
-        if mode == OwnerPermissionMode::Bypass {
-            return (PolicyDecision::Allow, false);
-        }
-
-        if mode == OwnerPermissionMode::Plan {
-            if self.is_plan_readonly_call(tool, canonical_args) {
-                return (PolicyDecision::Allow, false);
-            }
-            return (
-                PolicyDecision::Deny {
-                    reason: format!(
-                        "Tool `{tool}` is denied in `plan` mode (read-only inspection only). Switch out of Plan mode to modify files or run mutating commands."
-                    ),
-                },
-                false,
-            );
-        }
-
-        if is_owner_always_allowed_builtin(tool)
-            || is_owner_readonly_first_party_builtin(tool)
-            || self.extra_readonly_tools.contains(tool)
-        {
-            return (PolicyDecision::Allow, false);
-        }
-
-        match tool {
-            "write" | "edit" | "hashline_edit" | "apply_patch" => {
-                if matches!(
-                    mode,
-                    OwnerPermissionMode::AcceptEdits | OwnerPermissionMode::Auto
-                ) {
-                    return (PolicyDecision::Allow, false);
-                }
-                let target_hint = canonical_args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(|path| format!(" on `{}`", summarize_snippet(path, 80)))
-                    .unwrap_or_default();
-                (
-                    finalize_ask(
-                        mode,
-                        format!("File modification via `{tool}`{target_hint} requires approval."),
-                    ),
-                    false,
-                )
-            }
-            "bash" | "powershell" => match canonical_args.get("command").and_then(Value::as_str) {
-                Some(cmd) => {
-                    if (tool == "bash" && is_safe_readonly_shell_command(cmd))
-                        || mode == OwnerPermissionMode::Auto
-                    {
-                        (PolicyDecision::Allow, false)
-                    } else {
-                        (
-                            finalize_ask(
-                                mode,
-                                format!(
-                                    "Shell command `{}` requires approval.",
-                                    summarize_snippet(cmd, 120)
-                                ),
-                            ),
-                            false,
-                        )
-                    }
-                }
-                None => (
-                    finalize_ask(
-                        mode,
-                        "Shell invocation without a string `command` argument requires approval."
-                            .to_owned(),
-                    ),
-                    false,
-                ),
-            },
-            "spawn_agent" => {
-                if mode == OwnerPermissionMode::Auto {
-                    (PolicyDecision::Allow, false)
-                } else {
-                    (
-                        finalize_ask(
-                            mode,
-                            "Spawning a subagent via `spawn_agent` requires approval.".to_owned(),
-                        ),
-                        false,
-                    )
-                }
-            }
-            _ => (
-                finalize_ask(mode, format!("Tool `{tool}` requires approval to execute.")),
-                false,
-            ),
-        }
+        let policy = PermissionPolicy::from_compiled(mode, rules.clone())
+            .with_readonly_tools(self.extra_readonly_tools.iter().cloned());
+        let (decision, high_risk) = policy.decide_interactive(tool_name, canonical_args);
+        (decision.into_policy_decision(), high_risk)
     }
 }
 

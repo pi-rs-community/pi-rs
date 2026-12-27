@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_bench::{
     BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure_with_setup, parameter_map,
 };
@@ -16,7 +17,6 @@ use pi_core::{
     Message, ModelId, PluginId, ProviderId, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay,
     ToolResult, ToolSpec, UserMessage,
 };
-use pi_runtime::PiRuntime;
 use pi_session::{
     ActiveToolsEntry, AgentMessage, BranchQuery, CompactionSettings, EntryQuery, ForkOptions,
     ForkPosition, ModelChangeEntry, QueueKind, Session, SessionEntry, SessionHeader,

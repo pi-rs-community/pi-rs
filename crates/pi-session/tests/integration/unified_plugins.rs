@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     PluginId, PrepareContext, PrepareError, RegisterContext, SessionHook, SessionInfoChangedEvent,
     SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
 };
-use pi_runtime::PiRuntime;
 use pi_session::{
     PreparedSessionGeneration, SessionError, SessionGenerationFactory, SessionGenerationRequest,
     SessionManager, SessionOptions,

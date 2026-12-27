@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::models::ModelsPlugin;
+use pi_agent::PiRuntime;
 use pi_core::{AbortHandle, ModelId, ProviderId};
 use pi_provider_core::AuthCredentialSource;
-use pi_runtime::PiRuntime;
 use pi_session::InitialModelRequest;
 use serde::Serialize;
 

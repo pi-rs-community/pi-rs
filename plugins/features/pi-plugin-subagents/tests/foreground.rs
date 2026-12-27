@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_coding_tools::find::FindPlugin;
 use pi_coding_tools::grep::GrepPlugin;
 use pi_coding_tools::ls::LsPlugin;
@@ -12,7 +13,6 @@ use pi_contract::{PluginContext, PresentationMode};
 use pi_core::{ContentBlock, ModelId, ModelSpec, PluginId, ProviderId, ToolCallId, ToolResult};
 use pi_plugin_subagents::{SubagentLoaderOptions, SubagentRuntime, SubagentsPlugin};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
-use pi_runtime::PiRuntime;
 use pi_session::{
     InMemorySessionRepository, PiPluginContext, PluginContextBinding, PreparedSessionGeneration,
     RepositorySessionFactory, Session, SessionError, SessionGenerationFactory,
@@ -1523,7 +1523,7 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
                 .plugin(subagents)
                 .plugin(ReadPlugin)
                 .plugin(GrepPlugin)
-                .system_prompt(pi_runtime::SystemPrompt::Final(
+                .system_prompt(pi_agent::SystemPrompt::Final(
                     "You are a coding assistant.\n\n<cwd>\n/repo\n</cwd>".into(),
                 ))
                 .agent_options(AgentOptions {

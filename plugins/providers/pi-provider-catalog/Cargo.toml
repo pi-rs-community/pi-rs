@@ -20,7 +20,6 @@ pi-agent.workspace = true
 pi-contract.workspace = true
 pi-core.workspace = true
 pi-provider-core.workspace = true
-pi-runtime.workspace = true
 pi-session.workspace = true
 pi-wire-anthropic.workspace = true
 pi-wire-cloud.workspace = true

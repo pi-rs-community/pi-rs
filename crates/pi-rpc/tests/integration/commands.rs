@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, RegisterContext,
 };
@@ -12,7 +13,6 @@ use pi_plugin_prompts::{PromptTemplateLoaderOptions, PromptTemplatesPlugin};
 use pi_plugin_skills::{SkillLoaderOptions, SkillsPlugin};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_rpc::rpc::dispatch;
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, CompactionSettings, CreateSessionOptions, InMemorySessionRepository,
     ModelSwitchPolicy, OpenSessionOptions, PreparedSessionGeneration, RepositorySessionFactory,

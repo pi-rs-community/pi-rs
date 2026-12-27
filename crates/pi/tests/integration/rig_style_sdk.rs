@@ -246,3 +246,113 @@ async fn catalog_router_and_custom_session_journal_operate_purely_in_memory() {
     agent.shutdown().await.unwrap();
     server.abort();
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+struct OrderSummary {
+    order_id: String,
+    eligible_for_refund: bool,
+    item_count: u32,
+}
+
+#[tokio::test]
+async fn sdk_agent_prompt_structured_validates_schema_and_streams_deltas() {
+    use futures::StreamExt;
+
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|AxumJson(body): AxumJson<Value>| async move {
+            let prompt_blob = serde_json::to_string(&body["messages"]).unwrap();
+            let sse = if prompt_blob.contains("bad-json") {
+                concat!(
+                    "data: {\"id\":\"cmpl-bad\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"{\\\"order_id\\\":\\\"ORD-9\\\"}\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl-bad\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+                    "data: [DONE]\n\n",
+                )
+            } else {
+                concat!(
+                    "data: {\"id\":\"cmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"{\\\"order_id\\\":\\\"ORD-9\\\",\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\"eligible_for_refund\\\":true,\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\\\"item_count\\\":3}\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"cmpl-ok\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":18,\"completion_tokens\":14,\"total_tokens\":32}}\n\n",
+                    "data: [DONE]\n\n",
+                )
+            };
+            ([("content-type", "text/event-stream")], sse)
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = openai_compatible::Client::new(&base_url, "structured-key").unwrap();
+    let agent = client
+        .agent("support-model")
+        .preamble("Return concise JSON order summaries.")
+        .build();
+
+    // 1. Typed structured output deserializes and validates against JsonSchema.
+    let summary: OrderSummary = agent
+        .prompt_structured::<OrderSummary>("summarize order #9")
+        .await
+        .unwrap();
+    assert_eq!(
+        summary,
+        OrderSummary {
+            order_id: "ORD-9".to_string(),
+            eligible_for_refund: true,
+            item_count: 3,
+        }
+    );
+    assert!(agent.harness().sessions().sessions().is_empty());
+
+    // 2. Schema mismatch fails closed cleanly without leaking ephemeral sessions.
+    let invalid = agent
+        .prompt_structured::<OrderSummary>("summarize order #9 bad-json")
+        .await;
+    assert!(
+        invalid.is_err(),
+        "incomplete JSON must fail schema validation"
+    );
+    assert!(agent.harness().sessions().sessions().is_empty());
+
+    // 3. Streaming deltas arrive incrementally and clean up ephemeral sessions on completion & early drop.
+    let mut stream = agent.prompt_stream("stream order #9").await.unwrap();
+    let mut deltas = Vec::new();
+    let mut final_text = None;
+    while let Some(item) = stream.next().await {
+        match item.unwrap() {
+            pi::PromptStreamEvent::TextDelta(delta) => deltas.push(delta),
+            pi::PromptStreamEvent::Done(response) => final_text = Some(response.text().to_owned()),
+            _ => {}
+        }
+    }
+    assert_eq!(deltas.len(), 3);
+    assert_eq!(
+        deltas.concat(),
+        "{\"order_id\":\"ORD-9\",\"eligible_for_refund\":true,\"item_count\":3}"
+    );
+    assert_eq!(final_text.as_deref(), Some(deltas.concat().as_str()));
+    assert!(agent.harness().sessions().sessions().is_empty());
+
+    // Early drop of an active stream must not leak the ephemeral session.
+    {
+        let mut dropped_stream = agent.prompt_stream("stream order #9").await.unwrap();
+        let first = dropped_stream.next().await;
+        assert!(first.is_some());
+    }
+    tokio::task::yield_now().await;
+    assert!(agent.harness().sessions().sessions().is_empty());
+
+    // 4. prompt_with_signal honors caller-owned AbortSignal cleanly.
+    let (abort, signal) = pi_core::AbortHandle::new();
+    abort.abort();
+    let aborted = agent.prompt_with_signal("aborted order #9", signal).await;
+    assert!(matches!(aborted, Err(PiError::Aborted)));
+    assert!(agent.harness().sessions().sessions().is_empty());
+
+    agent.shutdown().await.unwrap();
+    server.abort();
+}

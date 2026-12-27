@@ -4126,7 +4126,7 @@ fn assert_parallel_tool_interval_union(
                 TuiLifecycleEvent::Agent(&pi_core::AgentEvent::ToolExecutionEnd {
                     tool_call_id: id.clone(),
                     tool_name: name.clone(),
-                    result: Box::new(pi_core::ToolResult::text("done")),
+                    result: Arc::new(pi_core::ToolResult::text("done")),
                     is_error: false,
                     duration_ms: entry.meta.duration_ms,
                 }),

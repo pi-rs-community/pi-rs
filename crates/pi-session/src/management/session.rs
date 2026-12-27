@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use pi_agent::AgentLoopOutcome;
+use pi_agent::PiRuntime;
 use pi_contract::{InputStreamingBehavior, IsolatedMessageReceipt, PluginContextError};
 use pi_core::{AbortSignal, CustomMessageInput, Message};
-use pi_runtime::PiRuntime;
 #[cfg(test)]
 use tokio::sync::watch;
 

@@ -121,7 +121,7 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
             let version = version.load(Ordering::SeqCst);
             let fail = fail.load(Ordering::SeqCst);
             async move {
-                let mut builder = pi_runtime::PiRuntime::builder()
+                let mut builder = pi_agent::PiRuntime::builder()
                     .provider_arc(plugin)
                     .plugin(Commands(version))
                     .agent_options(pi_agent::AgentOptions {
@@ -129,7 +129,7 @@ async fn command_completion_snapshots_follow_only_successful_generation_replacem
                         model_id: ModelId::new("test"),
                         ..Default::default()
                     })
-                    .system_prompt(pi_runtime::SystemPrompt::Final("test".into()));
+                    .system_prompt(pi_agent::SystemPrompt::Final("test".into()));
                 if fail {
                     builder = builder.plugin(Commands(999));
                 }

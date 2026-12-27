@@ -22,5 +22,4 @@ uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 pi-agent.workspace = true
-pi-runtime.workspace = true
 pi-test-support.workspace = true

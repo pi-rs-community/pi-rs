@@ -3,14 +3,13 @@
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
-use pi_agent::AgentRuntime;
 use pi_contract::{PluginContext, PluginContextEpoch, PrepareContext, RegistriesBuilder};
 use pi_core::Environment;
 
-use crate::builder::{PluginSource, PreparedPluginEntry, ProviderPluginSource, ToolSelection};
+use super::builder::{PluginSource, PreparedPluginEntry, ProviderPluginSource, ToolSelection};
 use crate::{
-    CompletionRetryPolicy, PreparedSystemPrompt, PromptContext, PromptOutput, ResourceDiagnostic,
-    RuntimeError, SystemPrompt,
+    AgentRuntime, CompletionRetryPolicy, PreparedSystemPrompt, PromptContext, PromptOutput,
+    ResourceDiagnostic, RuntimeError, SystemPrompt,
 };
 
 pub(crate) struct RuntimeBlueprint {

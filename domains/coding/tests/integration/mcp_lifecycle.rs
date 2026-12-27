@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_coding::{Config, Features, ProductSessionFactory, ProjectTrustService};
 use pi_contract::{
     ContextParts, EphemeralSessionRequest, Plugin, PluginContextScope, ToolContext, ToolUpdateSink,
@@ -19,7 +20,6 @@ use pi_contract::{
 use pi_core::{AbortHandle, ContentBlock, Message, ModelId, PluginId, ProviderId, TextContent};
 use pi_mcp::McpSupervisor;
 use pi_plugin_mcp::McpLibrary;
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, AllocatedSessionTarget, CreateSessionOptions, ForkPosition,
     GenerationHandle, NewSessionAllocationRequest, PreparedSessionGeneration, Session,

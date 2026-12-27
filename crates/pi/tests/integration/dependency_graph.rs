@@ -13,7 +13,6 @@ const GENERIC_PACKAGES: &[&str] = &[
     "pi-provider-core",
     "pi-tui-sdk",
     "pi-agent",
-    "pi-runtime",
     "pi-session-core",
     "pi-session",
     "pi-eval",
@@ -569,15 +568,12 @@ fn pi_coding_tools_and_pi_workspace_are_consolidated_and_decoupled_from_session(
         .expect("locate pi-coding-tools and pi-workspace");
     let session_violations =
         trace_dependency_violations(&metadata, &decoupled_roots, true, |package| {
-            matches!(
-                package.name.as_str(),
-                "pi-session" | "pi-runtime" | "pi-agent"
-            )
+            matches!(package.name.as_str(), "pi-session" | "pi-agent")
         })
-        .expect("trace session/runtime/agent dependencies from pi-coding-tools and pi-workspace");
+        .expect("trace session/agent dependencies from pi-coding-tools and pi-workspace");
     assert!(
         session_violations.is_empty(),
-        "pi-coding-tools and pi-workspace must have zero transitive dependencies on pi-session, pi-runtime, or pi-agent:\n{}",
+        "pi-coding-tools and pi-workspace must have zero transitive dependencies on pi-session or pi-agent:\n{}",
         session_violations.join("\n")
     );
 
@@ -906,8 +902,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let metadata = load_workspace_metadata();
     let member_count = metadata.workspace_members.len();
     assert!(
-        member_count <= 56,
-        "Tranche 1 workspace crate count ceiling exceeded: found {member_count} members (expected <= 56, down from 74)"
+        member_count <= 55,
+        "Tranche 2 workspace crate count ceiling exceeded: found {member_count} members (expected <= 55, down from 74)"
     );
 
     let core_and_plugin_ids = metadata
@@ -923,8 +919,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let (core_plugin_edges, core_plugin_path) =
         longest_internal_normal_chain(&metadata, &core_and_plugin_ids);
     assert!(
-        core_plugin_edges <= 7,
-        "Core + plugin internal normal DAG depth exceeded 7 edges (found {core_plugin_edges}): {}",
+        core_plugin_edges <= 6,
+        "Core + plugin internal normal DAG depth exceeded 6 edges (found {core_plugin_edges}): {}",
         core_plugin_path.join(" -> ")
     );
 
@@ -936,10 +932,10 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let (full_workspace_edges, full_workspace_path) =
         longest_internal_normal_chain(&metadata, &all_workspace_ids);
     // With `--all-features` enabled (`pi-cli/daemon`), outer product/app/binding shells add
-    // `pi-napi -> pi-cli -> pi-daemon -> pi-coding` (4 hops) above the 7-edge core+plugin DAG.
+    // `pi-napi -> pi-cli -> pi-daemon -> pi-coding` (4 hops) above the 6-edge core+plugin DAG.
     assert!(
-        full_workspace_edges <= 11,
-        "Full workspace (--all-features) internal normal DAG depth exceeded 11 edges (found {full_workspace_edges}): {}",
+        full_workspace_edges <= 10,
+        "Full workspace (--all-features) internal normal DAG depth exceeded 10 edges (found {full_workspace_edges}): {}",
         full_workspace_path.join(" -> ")
     );
 }

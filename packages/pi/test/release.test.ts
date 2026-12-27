@@ -166,7 +166,6 @@ test("release builds discover every crate inheriting the workspace version", () 
       "pi-mcp",
       "pi-media",
       "pi-napi",
-      "pi-permissions",
       "pi-plugin-codemode",
       "pi-plugin-mcp",
       "pi-plugin-memory",

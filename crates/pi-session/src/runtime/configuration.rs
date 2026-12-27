@@ -6,8 +6,8 @@ use crate::{
     SessionInfoChangedEvent, ThinkingLevelEntry,
 };
 use pi_agent::QueueMode;
+use pi_agent::{PiRuntime, RuntimeConfigurationPatch};
 use pi_core::{ModelId, ProviderId, ThinkingLevel};
-use pi_runtime::{PiRuntime, RuntimeConfigurationPatch};
 
 impl Generation {
     pub fn update_setting(&self, setting: crate::SessionSetting) -> Result<(), SessionError> {

@@ -141,7 +141,7 @@ pub struct ToolExecutionUpdateEvent {
     pub tool_call_id: ToolCallId,
     pub tool_name: String,
     pub args: Arc<RawValue>,
-    pub partial_result: ToolResult,
+    pub partial_result: Arc<ToolResult>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -149,7 +149,7 @@ pub struct ToolExecutionEndEvent {
     pub duration_ms: Option<u64>,
     pub tool_call_id: ToolCallId,
     pub tool_name: String,
-    pub result: ToolResult,
+    pub result: Arc<ToolResult>,
     pub is_error: bool,
 }
 
@@ -178,7 +178,7 @@ pub trait ContextHookBatch: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct ToolCallEvent {
-    pub assistant_message: AssistantMessage,
+    pub assistant_message: Arc<AssistantMessage>,
     pub tool_call: ToolCall,
     pub validated_args: Arc<RawValue>,
     pub context: Arc<crate::AgentContext>,
@@ -229,10 +229,10 @@ impl ToolCallSuspend {
 
 #[derive(Debug, Clone)]
 pub struct ToolResultEvent {
-    pub assistant_message: AssistantMessage,
+    pub assistant_message: Arc<AssistantMessage>,
     pub tool_call: ToolCall,
     pub validated_args: Arc<RawValue>,
-    pub result: ToolResult,
+    pub result: Arc<ToolResult>,
     pub context: Arc<crate::AgentContext>,
     /// The run's abort signal settled this call before its tool returned, so
     /// `result` is the scheduler's placeholder rather than the tool's own.
@@ -255,6 +255,16 @@ pub struct ToolResultPatch {
 }
 
 impl ToolResultPatch {
+    pub fn is_empty(&self) -> bool {
+        self.content.is_none()
+            && self.structured_content.is_none()
+            && self.details.is_none()
+            && self.usage.is_none()
+            && self.added_tool_names.is_none()
+            && self.is_error.is_none()
+            && self.terminate.is_none()
+    }
+
     pub fn apply(self, result: &mut ToolResult) {
         if let Some(content) = self.content {
             result.content = content;

@@ -347,7 +347,7 @@ expected_cwd = "/definitely/not/matching"
     let runtime = discovery
         .plugins
         .apply_runtime_resilient(
-            pi_runtime::PiRuntime::builder(),
+            pi_agent::PiRuntime::builder(),
             std::sync::Arc::clone(&init_diagnostics),
         )
         .build()

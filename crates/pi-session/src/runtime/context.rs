@@ -12,8 +12,8 @@ use pi_core::{CustomMessage, Usage};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pi_agent::{PiRuntime, RuntimeRestoreState};
 use pi_core::{AssistantMessage, Message};
-use pi_runtime::{PiRuntime, RuntimeRestoreState};
 
 use super::configuration::clamp_thinking_for_model;
 use super::selection_intent::ToolSelection;

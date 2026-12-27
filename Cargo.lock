@@ -172,6 +172,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2970,6 +2979,7 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "axum",
+ "futures",
  "pi-agent",
  "pi-contract",
  "pi-core",
@@ -2980,7 +2990,6 @@ dependencies = [
  "pi-plugin-subagents",
  "pi-provider-catalog",
  "pi-provider-core",
- "pi-runtime",
  "pi-session",
  "pi-telemetry",
  "pi-test-support",
@@ -3005,7 +3014,6 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-mcp",
- "pi-runtime",
  "pi-session",
  "pi-test-support",
  "rustix",
@@ -3021,17 +3029,25 @@ dependencies = [
 name = "pi-agent"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "futures",
+ "parking_lot",
  "pi-contract",
  "pi-core",
  "pi-provider-core",
  "pi-telemetry",
  "pi-test-support",
+ "pi-tui-sdk",
  "proptest",
+ "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "smallvec",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3046,7 +3062,6 @@ dependencies = [
  "pi-js-plugin",
  "pi-plugin-skills",
  "pi-rpc",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
@@ -3099,7 +3114,6 @@ dependencies = [
  "pi-js-plugin",
  "pi-mcp",
  "pi-media",
- "pi-permissions",
  "pi-plugin-budget",
  "pi-plugin-codemode",
  "pi-plugin-feishu",
@@ -3112,7 +3126,6 @@ dependencies = [
  "pi-plugin-tidy",
  "pi-provider-core",
  "pi-rpc",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-settings",
@@ -3160,7 +3173,6 @@ dependencies = [
  "pi-js-plugin",
  "pi-mcp",
  "pi-media",
- "pi-permissions",
  "pi-plugin-budget",
  "pi-plugin-codemode",
  "pi-plugin-manager",
@@ -3175,7 +3187,6 @@ dependencies = [
  "pi-plugin-workspace",
  "pi-provider-catalog",
  "pi-provider-core",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-settings",
@@ -3275,6 +3286,7 @@ dependencies = [
  "fs2",
  "futures",
  "pi",
+ "pi-agent",
  "pi-channel-sdk",
  "pi-coding",
  "pi-coding-tools",
@@ -3284,7 +3296,6 @@ dependencies = [
  "pi-js-plugin",
  "pi-mcp",
  "pi-media",
- "pi-permissions",
  "pi-plugin-budget",
  "pi-plugin-manager",
  "pi-plugin-memory",
@@ -3325,9 +3336,7 @@ dependencies = [
  "pi-channel-sdk",
  "pi-contract",
  "pi-core",
- "pi-permissions",
  "pi-provider-core",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
@@ -3507,24 +3516,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-permissions"
-version = "1.0.6"
-dependencies = [
- "async-trait",
- "pi-agent",
- "pi-contract",
- "pi-core",
- "pi-runtime",
- "pi-session",
- "pi-test-support",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "pi-plugin-budget"
 version = "0.1.0"
 dependencies = [
@@ -3535,7 +3526,6 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-plugin-manager",
- "pi-runtime",
  "pi-session",
  "pi-test-support",
  "rusqlite",
@@ -3605,12 +3595,12 @@ dependencies = [
  "fs2",
  "futures",
  "libloading",
+ "pi-agent",
  "pi-channel-sdk",
  "pi-contract",
  "pi-core",
  "pi-macros",
  "pi-provider-core",
- "pi-runtime",
  "pi-tui-sdk",
  "reqwest",
  "rustls",
@@ -3690,7 +3680,6 @@ dependencies = [
  "pi-core",
  "pi-plugin-skills",
  "pi-provider-core",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
@@ -3716,9 +3705,9 @@ name = "pi-plugin-prompts"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "pi-agent",
  "pi-contract",
  "pi-core",
- "pi-runtime",
  "pi-test-support",
  "serde",
  "tempfile",
@@ -3737,7 +3726,6 @@ dependencies = [
  "pi-agent",
  "pi-contract",
  "pi-core",
- "pi-runtime",
  "pi-session",
  "pi-test-support",
  "pi-workspace",
@@ -3758,7 +3746,6 @@ dependencies = [
  "pi-agent",
  "pi-contract",
  "pi-core",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
@@ -3777,9 +3764,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "ignore",
+ "pi-agent",
  "pi-contract",
  "pi-core",
- "pi-runtime",
  "pi-test-support",
  "serde",
  "serde_json",
@@ -3819,7 +3806,6 @@ dependencies = [
  "pi-core",
  "pi-plugin-skills",
  "pi-provider-core",
- "pi-runtime",
  "pi-session",
  "pi-test-support",
  "pi-workspace",
@@ -3897,7 +3883,6 @@ dependencies = [
  "pi-core",
  "pi-media",
  "pi-provider-core",
- "pi-runtime",
  "pi-session",
  "pi-wire-anthropic",
  "pi-wire-cloud",
@@ -3947,11 +3932,9 @@ dependencies = [
  "pi-agent",
  "pi-contract",
  "pi-core",
- "pi-permissions",
  "pi-plugin-prompts",
  "pi-plugin-skills",
  "pi-provider-core",
- "pi-runtime",
  "pi-session",
  "pi-test-support",
  "rustix",
@@ -3960,26 +3943,6 @@ dependencies = [
  "serde_stacker",
  "tempfile",
  "time",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "pi-runtime"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "pi-agent",
- "pi-contract",
- "pi-core",
- "pi-provider-core",
- "pi-test-support",
- "pi-tui-sdk",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "uuid",
 ]
@@ -3994,7 +3957,6 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-provider-core",
- "pi-runtime",
  "pi-session-core",
  "pi-shell",
  "pi-telemetry",
@@ -4169,7 +4131,6 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-provider-core",
- "pi-runtime",
  "rand 0.10.5",
  "regex",
  "reqwest",

@@ -30,6 +30,7 @@ tool-images = ["dep:pi-media", "pi-media/plugin"]
 
 [dependencies]
 async-trait.workspace = true
+futures.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
 pi-macros.workspace = true
@@ -43,16 +44,15 @@ pi-plugin-subagents = { workspace = true, optional = true }
 pi-media = { workspace = true, optional = true }
 pi-provider-core.workspace = true
 pi-provider-catalog = { workspace = true, optional = true }
-pi-runtime.workspace = true
 pi-session.workspace = true
 pi-telemetry.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 axum = "0.8"
 pi-test-support.workspace = true
 tempfile = "3.21.0"
-tokio.workspace = true

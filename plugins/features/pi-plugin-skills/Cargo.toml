@@ -21,6 +21,6 @@ trash = "5.2"
 
 [dev-dependencies]
 pi-test-support.workspace = true
-pi-runtime.workspace = true
+pi-agent.workspace = true
 tempfile = "3.21.0"
 tokio.workspace = true

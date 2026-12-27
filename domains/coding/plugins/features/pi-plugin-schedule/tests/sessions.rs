@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_contract::{PluginContext, PresentationMode};
 use pi_core::{ModelId, ProviderId};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
-use pi_runtime::PiRuntime;
 use pi_session::{
     InMemorySessionRepository, PiPluginContext, PluginContextBinding, PreparedSessionGeneration,
     Session, SessionError, SessionGenerationFactory, SessionGenerationRequest, SessionManager,
@@ -118,9 +118,7 @@ impl SessionGenerationFactory for Factory {
             .env(workspace_environment(workspace))
             .plugin_context(access)
             .provider(provider)
-            .system_prompt(pi_runtime::SystemPrompt::Final(
-                "Test assistant".to_string(),
-            ))
+            .system_prompt(pi_agent::SystemPrompt::Final("Test assistant".to_string()))
             .plugin_factory({
                 let options = options.clone();
                 move || SchedulePlugin::new(options.clone())
@@ -448,7 +446,7 @@ impl SessionGenerationFactory for BackgroundFactory {
             .env(env)
             .plugin_context(access)
             .provider(provider)
-            .system_prompt(pi_runtime::SystemPrompt::Final(
+            .system_prompt(pi_agent::SystemPrompt::Final(
                 "Background daemon assistant".to_string(),
             ))
             .plugin_factory(move || SchedulePlugin::new(options.clone()))

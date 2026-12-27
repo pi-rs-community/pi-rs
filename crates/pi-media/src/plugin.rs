@@ -82,11 +82,12 @@ impl Plugin for ToolResultImageNormalizer {
             return Ok(ToolResultPatch::default());
         }
 
-        let content = event.result.content;
-        let structured_content = event.result.structured_content;
-        let normalized =
-            tokio::task::spawn_blocking(move || normalize_tool_result_images(&content, &policy))
-                .await;
+        let structured_content = event.result.structured_content.clone();
+        let result = event.result;
+        let normalized = tokio::task::spawn_blocking(move || {
+            normalize_tool_result_images(&result.content, &policy)
+        })
+        .await;
 
         match normalized {
             Ok(Some(content)) => Ok(ToolResultPatch {

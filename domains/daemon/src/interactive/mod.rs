@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use pi::SessionManager;
 use pi::session::{OpenSessionOptions, PluginContextBinding, Session};
+use pi_agent::permissions::{InteractivePermissionController, PermissionRuleSet};
 use pi_coding::CreateSessionOptionsWorkspaceExt;
 use pi_coding::{
     Config, ProjectTrustService, jsonl_session_options, load_coding_workspace,
@@ -26,7 +27,6 @@ use pi_contract::{PresentationMode, SessionExecutionOrigin};
 use pi_core::{ContentBlock, Message};
 use pi_daemon_kernel::{DaemonError, DaemonSessionHost, OwnerPermissionMode};
 use pi_js_plugin::JsPluginHost;
-use pi_permissions::{InteractivePermissionController, PermissionRuleSet};
 use pi_rpc::ui::{RpcChannelReceiver, RpcChannelSender, RpcConnection, RpcUiBridge};
 use pi_session_jsonl::{JsonlSessionRepo, jsonl_metadata};
 use pi_settings::SettingsManager;

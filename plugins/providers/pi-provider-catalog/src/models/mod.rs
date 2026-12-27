@@ -627,9 +627,9 @@ pub struct ProviderCatalogRequest {
 mod tests {
     use super::*;
     use pi_agent::AgentOptions;
+    use pi_agent::{PiRuntime, SystemPrompt};
     use pi_contract::RegistriesBuilder;
     use pi_core::{ModelId, ModelInput};
-    use pi_runtime::{PiRuntime, SystemPrompt};
     use pi_wire_anthropic::AnthropicPlugin;
 
     fn raw_value(value: &serde_json::value::RawValue) -> serde_json::Value {

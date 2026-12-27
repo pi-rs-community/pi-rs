@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_runtime::PiRuntime;
+use pi_agent::PiRuntime;
 use serde_json::{Value, json};
 
 use pi_core::{

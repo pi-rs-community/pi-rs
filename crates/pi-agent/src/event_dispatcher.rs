@@ -1,16 +1,19 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use pi_contract::{
     AgentEndEvent, AgentHook, AgentStartEvent, MessageEndEvent, MessageStartEvent,
     MessageUpdateEvent, PluginDriver, ToolExecutionEndEvent, ToolExecutionStartEvent,
     ToolExecutionUpdateEvent, TurnEndEvent, TurnStartEvent,
 };
 use pi_core::time::unix_timestamp_ms as now_ms;
-use pi_core::{AbortSignal, AgentEvent, Message, RunId, StopReason};
+use pi_core::{AbortSignal, AgentEvent, AssistantStream, Message, RunId, StopReason, StreamEvent};
+use pi_telemetry::{HookEnd, HookOutcome, HookSpan, HookStart, TelemetryContext};
 
-use crate::agent::{AgentState, RegisteredListeners};
+use crate::agent::{AgentMutableState, RegisteredListenersVec};
 
 #[derive(Debug, thiserror::Error)]
 #[error("event listener failed: {0}")]
@@ -20,6 +23,19 @@ pub struct EventError(pub String);
 pub trait AgentEventSink: Send + Sync {
     /// Observes the semantic request after context transforms and tool selection.
     fn record_context_request(&self, _request: &pi_provider_core::ProviderRequest) {}
+
+    /// Synchronous zero-allocation fast-path for streaming token deltas.
+    ///
+    /// Returns `Ok(true)` when no async `MessageUpdate` hooks or async listeners
+    /// are attached and the state update completed synchronously without boxing
+    /// a future or cloning `AgentEvent`.
+    fn try_emit_message_update_fast(
+        &self,
+        _stream: &AssistantStream,
+        _update: &Arc<StreamEvent>,
+    ) -> Result<bool, EventError> {
+        Ok(false)
+    }
 
     async fn emit(&self, event: AgentEvent, signal: AbortSignal) -> Result<AgentEvent, EventError>;
 }
@@ -41,40 +57,41 @@ where
 }
 
 pub(crate) struct AgentEventDispatcher {
-    state: Arc<Mutex<AgentState>>,
-    listeners: Arc<RwLock<RegisteredListeners>>,
+    mutable: Arc<Mutex<AgentMutableState>>,
+    listeners: Arc<ArcSwap<RegisteredListenersVec>>,
     plugins: Arc<PluginDriver>,
     run_id: RunId,
     turn_index: AtomicU64,
     turn_control: Arc<dyn crate::AgentTurnControl>,
     registries: Arc<pi_contract::FrozenRegistries>,
+    telemetry: TelemetryContext,
 }
 
 impl AgentEventDispatcher {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        state: Arc<Mutex<AgentState>>,
-        listeners: Arc<RwLock<RegisteredListeners>>,
+        mutable: Arc<Mutex<AgentMutableState>>,
+        listeners: Arc<ArcSwap<RegisteredListenersVec>>,
         plugins: Arc<PluginDriver>,
         run_id: RunId,
         turn_control: Arc<dyn crate::AgentTurnControl>,
         registries: Arc<pi_contract::FrozenRegistries>,
+        telemetry: TelemetryContext,
     ) -> Self {
         Self {
-            state,
+            mutable,
             listeners,
             plugins,
             run_id,
             turn_index: AtomicU64::new(0),
             turn_control,
             registries,
+            telemetry,
         }
     }
 
     fn reduce(&self, event: &AgentEvent) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.mutable.lock();
         match event {
             AgentEvent::MessageStart { .. } => {
                 state.snapshot.streaming_message = None;
@@ -121,14 +138,17 @@ impl AgentEventDispatcher {
             AgentEvent::AgentStart => {
                 self.turn_index.store(0, Ordering::Relaxed);
                 if self.plugins.has_hooks(AgentHook::AgentStart) {
+                    let span = self.start_hook_span(AgentHook::AgentStart);
                     self.plugins
                         .agent_start(&self.run_id, signal, AgentStartEvent)
                         .await;
+                    self.finish_hook_span(&span);
                 }
                 None
             }
             AgentEvent::AgentEnd { messages } => {
                 if self.plugins.has_hooks(AgentHook::AgentEnd) {
+                    let span = self.start_hook_span(AgentHook::AgentEnd);
                     self.plugins
                         .agent_end(
                             &self.run_id,
@@ -138,11 +158,13 @@ impl AgentEventDispatcher {
                             },
                         )
                         .await;
+                    self.finish_hook_span(&span);
                 }
                 None
             }
             AgentEvent::TurnStart => {
                 if self.plugins.has_hooks(AgentHook::TurnStart) {
+                    let span = self.start_hook_span(AgentHook::TurnStart);
                     self.plugins
                         .turn_start(
                             &self.run_id,
@@ -153,6 +175,7 @@ impl AgentEventDispatcher {
                             },
                         )
                         .await;
+                    self.finish_hook_span(&span);
                 }
                 None
             }
@@ -162,6 +185,7 @@ impl AgentEventDispatcher {
             } => {
                 let turn_index = self.turn_index.load(Ordering::Relaxed);
                 if self.plugins.has_hooks(AgentHook::TurnEnd) {
+                    let span = self.start_hook_span(AgentHook::TurnEnd);
                     self.plugins
                         .turn_end(
                             &self.run_id,
@@ -176,12 +200,14 @@ impl AgentEventDispatcher {
                             },
                         )
                         .await;
+                    self.finish_hook_span(&span);
                 }
                 self.turn_index.fetch_add(1, Ordering::Relaxed);
                 None
             }
             AgentEvent::MessageStart { message } => {
                 if self.plugins.has_hooks(AgentHook::MessageStart) {
+                    let span = self.start_hook_span(AgentHook::MessageStart);
                     self.plugins
                         .message_start(
                             &self.run_id,
@@ -191,6 +217,7 @@ impl AgentEventDispatcher {
                             },
                         )
                         .await;
+                    self.finish_hook_span(&span);
                 }
                 None
             }
@@ -202,7 +229,7 @@ impl AgentEventDispatcher {
                             signal,
                             MessageUpdateEvent {
                                 stream: stream.clone(),
-                                update: update.clone(),
+                                update: Arc::clone(update),
                             },
                         )
                         .await;
@@ -213,17 +240,19 @@ impl AgentEventDispatcher {
                 if !self.plugins.has_hooks(AgentHook::MessageEnd) {
                     return None;
                 }
-                Some(
-                    self.plugins
-                        .message_end(
-                            &self.run_id,
-                            signal,
-                            MessageEndEvent {
-                                message: message.clone(),
-                            },
-                        )
-                        .await,
-                )
+                let span = self.start_hook_span(AgentHook::MessageEnd);
+                let replaced = self
+                    .plugins
+                    .message_end(
+                        &self.run_id,
+                        signal,
+                        MessageEndEvent {
+                            message: message.clone(),
+                        },
+                    )
+                    .await;
+                self.finish_hook_span(&span);
+                Some(replaced)
             }
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
@@ -231,6 +260,7 @@ impl AgentEventDispatcher {
                 args,
             } => {
                 if self.plugins.has_hooks(AgentHook::ToolExecutionStart) {
+                    let span = self.start_hook_span(AgentHook::ToolExecutionStart);
                     self.plugins
                         .tool_execution_start(
                             &self.run_id,
@@ -238,10 +268,11 @@ impl AgentEventDispatcher {
                             ToolExecutionStartEvent {
                                 tool_call_id: tool_call_id.clone(),
                                 tool_name: tool_name.clone(),
-                                args: args.clone(),
+                                args: Arc::clone(args),
                             },
                         )
                         .await;
+                    self.finish_hook_span(&span);
                 }
                 None
             }
@@ -259,8 +290,8 @@ impl AgentEventDispatcher {
                             ToolExecutionUpdateEvent {
                                 tool_call_id: tool_call_id.clone(),
                                 tool_name: tool_name.clone(),
-                                args: args.clone(),
-                                partial_result: (**partial_result).clone(),
+                                args: Arc::clone(args),
+                                partial_result: Arc::clone(partial_result),
                             },
                         )
                         .await;
@@ -275,6 +306,7 @@ impl AgentEventDispatcher {
                 duration_ms,
             } => {
                 if self.plugins.has_hooks(AgentHook::ToolExecutionEnd) {
+                    let span = self.start_hook_span(AgentHook::ToolExecutionEnd);
                     self.plugins
                         .tool_execution_end(
                             &self.run_id,
@@ -283,33 +315,57 @@ impl AgentEventDispatcher {
                                 duration_ms: *duration_ms,
                                 tool_call_id: tool_call_id.clone(),
                                 tool_name: tool_name.clone(),
-                                result: (**result).clone(),
+                                result: Arc::clone(result),
                                 is_error: *is_error,
                             },
                         )
                         .await;
+                    self.finish_hook_span(&span);
                 }
                 None
             }
         }
+    }
+
+    fn start_hook_span(&self, hook: AgentHook) -> pi_telemetry::ActiveSpan<HookSpan> {
+        self.telemetry.start_span::<HookSpan>(HookStart {
+            lane_name: "main".to_string(),
+            operation_id: Some(self.run_id.to_string()),
+            name: hook.as_str().to_string(),
+            registration_id: None,
+        })
+    }
+
+    fn finish_hook_span(&self, span: &pi_telemetry::ActiveSpan<HookSpan>) {
+        span.set_end_attributes(HookEnd {
+            outcome: Some(HookOutcome::Completed),
+        });
+        span.finish();
     }
 }
 
 #[async_trait]
 impl AgentEventSink for AgentEventDispatcher {
     fn record_context_request(&self, request: &pi_provider_core::ProviderRequest) {
-        let contributions = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prompt_contributions
-            .clone();
+        let contributions = Arc::clone(&self.mutable.lock().prompt_contributions);
         let usage =
             crate::context_usage::estimate_request(request, &self.registries, &contributions);
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .context_request = Some(Arc::new(usage));
+        self.mutable.lock().context_request = Some(Arc::new(usage));
+    }
+
+    fn try_emit_message_update_fast(
+        &self,
+        stream: &AssistantStream,
+        _update: &Arc<StreamEvent>,
+    ) -> Result<bool, EventError> {
+        if self.plugins.has_hooks(AgentHook::MessageUpdate) || !self.listeners.load().is_empty() {
+            return Ok(false);
+        }
+        let mut state = self.mutable.lock();
+        if state.snapshot.streaming_message.as_ref() != Some(stream) {
+            state.snapshot.streaming_message = Some(stream.clone());
+        }
+        Ok(true)
     }
 
     async fn emit(
@@ -348,40 +404,26 @@ impl AgentEventSink for AgentEventDispatcher {
         };
         if !handled && let Some(message) = self.dispatch_plugin(&event, &signal).await {
             event = AgentEvent::MessageEnd { message };
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.mutable.lock();
             if let AgentEvent::MessageEnd { message } = &event
                 && let Some(last) = Arc::make_mut(&mut state.snapshot.messages).last_mut()
             {
                 *last = message.clone();
             }
         }
-        // Discoveries take effect only after the final message hook. Keep the
-        // original result metadata intact, but activate only names permitted
-        // by the frozen execution scope.
         if let AgentEvent::MessageEnd {
             message: Message::ToolResult(message),
         } = &event
             && !message.is_error
             && let Some(names) = &message.added_tool_names
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = self.mutable.lock();
             let additions = self
                 .registries
                 .tool_additions(names, &state.snapshot.active_tools);
             state.snapshot.active_tools.extend(additions);
         }
-        let listeners = Arc::clone(
-            &self
-                .listeners
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let listeners = self.listeners.load_full();
         for (_, listener) in listeners.iter() {
             listener.on_event(event.clone(), signal.clone()).await?;
         }

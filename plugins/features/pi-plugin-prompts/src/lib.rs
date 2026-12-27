@@ -1352,7 +1352,7 @@ mod tests {
             },
             "Review $2. Focus: ${1:-correctness}.",
         );
-        let runtime = pi_runtime::PiRuntime::builder()
+        let runtime = pi_agent::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::from_templates([template]))
             .build()
@@ -1380,7 +1380,7 @@ mod tests {
             "Review $1 with ${@:2}",
         )
         .with_argument_hint("<file> [focus]");
-        let runtime = pi_runtime::PiRuntime::builder()
+        let runtime = pi_agent::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::from_templates([template]))
             .build()
@@ -1484,7 +1484,7 @@ mod tests {
             ),
         ];
 
-        let runtime = pi_runtime::PiRuntime::builder()
+        let runtime = pi_agent::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::load(opts))
             .build()

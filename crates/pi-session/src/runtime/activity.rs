@@ -14,7 +14,7 @@ use crate::{
     OperationOutcome, SessionEntry, SessionStore, SharedLaneRecord, SharedSessionEntry,
     SharedSessionRecord, next_unique_id, now_ms,
 };
-use pi_runtime::QueuedTextOutcome;
+use pi_agent::QueuedTextOutcome;
 use tokio::sync::watch;
 
 mod queue;

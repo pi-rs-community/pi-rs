@@ -222,7 +222,7 @@ async fn session_with_setup(
         pi_contract::PresentationMode::Print,
         PluginContextBinding::new(),
     ));
-    let builder = pi_runtime::PiRuntime::builder()
+    let builder = pi_agent::PiRuntime::builder()
         .env(pi_workspace::workspace_environment(
             pi_workspace::WorkspaceSpec::from_cwd(root),
         ))
@@ -1157,13 +1157,10 @@ fn fork_runtime(
     root: &Path,
     plugin: Arc<HermesMemoryPlugin>,
     turns: Vec<ScriptedTurn>,
-) -> (
-    pi_runtime::PiRuntime,
-    Arc<pi_test_support::ScriptedProvider>,
-) {
+) -> (pi_agent::PiRuntime, Arc<pi_test_support::ScriptedProvider>) {
     let scripted = ScriptedProviderPlugin::scripted(turns);
     let provider = scripted.provider();
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .env(pi_workspace::workspace_environment(
             pi_workspace::WorkspaceSpec::from_cwd(root),
         ))
@@ -1188,7 +1185,7 @@ fn fork_runtime(
 }
 
 fn fork_request(
-    runtime: &pi_runtime::PiRuntime,
+    runtime: &pi_agent::PiRuntime,
     plugin: &HermesMemoryPlugin,
 ) -> pi_contract::EphemeralSessionRequest {
     transport::request(
@@ -1565,7 +1562,7 @@ async fn unified_memory_batches_are_atomic_and_overflow_stays_in_current_agent()
             ..HermesMemoryConfig::default()
         },
     );
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .plugin_arc(plugin.clone())
         .provider(ScriptedProviderPlugin::scripted([]))
         .build()
