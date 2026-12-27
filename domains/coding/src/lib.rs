@@ -144,3 +144,53 @@ pub fn builtin_tool_registries() -> std::sync::Arc<pi_contract::FrozenRegistries
         .expect("builtin CodingToolset registers without conflicts");
     std::sync::Arc::new(registries)
 }
+
+/// Returns a frozen registry catalog populated with [`pi_coding_tools::CodingToolset`] plus
+/// the configured built-in Ratatui TUI plugins (`Tidy` and `Starline`) so `pi attach` renders
+/// with full feature parity alongside local interactive sessions.
+#[cfg(feature = "ratatui")]
+pub fn builtin_tui_registries(
+    agent_dir: &std::path::Path,
+    cwd: &std::path::Path,
+    project_trusted: bool,
+) -> std::sync::Arc<pi_contract::FrozenRegistries> {
+    use std::sync::Arc;
+
+    let toolset = pi_coding_tools::CodingToolset::new()
+        .with_hashline(true)
+        .with_powershell(true);
+    let tidy_global = agent_dir.join("tidy.json");
+    let tidy_project = cwd.join(".pi").join("tidy.json");
+    let starline_global = agent_dir.join("starline.json");
+    let starline_project = cwd.join(".pi").join("starline.json");
+
+    let builder = pi_agent::PiRuntime::builder()
+        .plugin(toolset)
+        .prepare_tui_plugin_with(move |_| {
+            let store = Arc::new(pi_plugin_tidy::FileTidySettingsStore::new(
+                Some(tidy_global.clone()),
+                Some(tidy_project.clone()),
+                project_trusted,
+            ));
+            let plugin = Arc::new(pi_plugin_tidy::TidyPlugin::from_store(store)?);
+            let core: Arc<dyn pi_contract::Plugin> = plugin.clone();
+            let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = plugin;
+            Ok::<_, String>(Some((core, tui)))
+        })
+        .prepare_tui_plugin_with(move |_| {
+            let store = Arc::new(pi_plugin_starline::FileStarlineSettingsStore::new(
+                Some(starline_global.clone()),
+                Some(starline_project.clone()),
+                project_trusted,
+            ));
+            let plugin = Arc::new(pi_plugin_starline::StarlinePlugin::from_store(store)?);
+            let core: Arc<dyn pi_contract::Plugin> = plugin.clone();
+            let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = plugin;
+            Ok::<_, String>(Some((core, tui)))
+        });
+
+    match builder.build() {
+        Ok(runtime) => runtime.registries(),
+        Err(_) => builtin_tool_registries(),
+    }
+}

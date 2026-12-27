@@ -62,7 +62,7 @@ impl FakeSessionHost {
     pub(crate) fn bind_to(&self, runtime: &StarlineRuntimeState) {
         let epoch = PluginContextEpoch::new(Arc::new(self.clone()));
         let parts = epoch.context();
-        runtime.on_session_start(parts.session, parts.models, false, false);
+        runtime.on_session_start(parts.session, parts.models, None, false, false);
     }
 }
 

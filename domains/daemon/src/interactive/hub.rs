@@ -323,6 +323,247 @@ impl SessionBroadcastHub {
             rx,
         }
     }
+
+    /// Converts a cached hub `Arc<RawValue>` payload (either native `RpcEventFrame` or legacy
+    /// interactive v1 JSON event) into a typed `pi-rpc` v2 [`RpcEventFrame`] preserving `(epoch, seq)`.
+    pub fn decode_v2_event_frame(
+        session_id: &Arc<str>,
+        epoch: u64,
+        seq: u64,
+        raw: &RawValue,
+    ) -> Option<RpcEventFrame> {
+        if let Ok(mut frame) = serde_json::from_str::<RpcEventFrame>(raw.get()) {
+            frame.session_id = Arc::clone(session_id);
+            frame.epoch = epoch;
+            frame.seq = seq;
+            return Some(frame);
+        }
+        let val: Value = serde_json::from_str(raw.get()).ok()?;
+        let event = v1_raw_json_to_v2_stream_event(&val)?;
+        Some(RpcEventFrame {
+            session_id: Arc::clone(session_id),
+            epoch,
+            seq,
+            event,
+        })
+    }
+}
+
+fn v1_raw_json_to_v2_stream_event(val: &Value) -> Option<RpcStreamEvent> {
+    let kind = val.get("type").and_then(Value::as_str)?;
+    let stream_id: Arc<str> = Arc::from("daemon-interactive");
+    match kind {
+        "agent_start" => Some(RpcStreamEvent::AgentStart {}),
+        "agent_end" => Some(RpcStreamEvent::AgentEnd {
+            will_retry: val
+                .get("willRetry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            message_count: val
+                .get("messageCount")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .or_else(|| val.get("messages").and_then(Value::as_array).map(Vec::len))
+                .unwrap_or(0),
+        }),
+        "agent_settled" => Some(RpcStreamEvent::AgentSettled {
+            aborted: val.get("aborted").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "turn_start" => Some(RpcStreamEvent::TurnStart {}),
+        "turn_end" => Some(RpcStreamEvent::TurnEnd {
+            stop_reason: val
+                .get("stopReason")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            tool_result_count: val
+                .get("toolResultCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            message: val.get("message").cloned(),
+        }),
+        "message_start" => Some(RpcStreamEvent::MessageStart {
+            message: val.get("message").cloned().unwrap_or(Value::Null),
+        }),
+        "message_end" => Some(RpcStreamEvent::MessageEnd {
+            message: val.get("message").cloned().unwrap_or(Value::Null),
+        }),
+        "message_update" => {
+            let inner = val.get("assistantMessageEvent")?;
+            let sub = inner.get("type").and_then(Value::as_str)?;
+            let idx = inner
+                .get("contentIndex")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            match sub {
+                "start" => Some(RpcStreamEvent::StreamStart { stream_id }),
+                "text_start" => Some(RpcStreamEvent::TextStart {
+                    stream_id,
+                    content_index: idx,
+                }),
+                "text_delta" => Some(RpcStreamEvent::TextDelta {
+                    stream_id,
+                    content_index: idx,
+                    delta: inner
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                }),
+                "text_end" => Some(RpcStreamEvent::TextEnd {
+                    stream_id,
+                    content_index: idx,
+                    content: inner
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                }),
+                "thinking_start" => Some(RpcStreamEvent::ThinkingStart {
+                    stream_id,
+                    content_index: idx,
+                }),
+                "thinking_delta" => Some(RpcStreamEvent::ThinkingDelta {
+                    stream_id,
+                    content_index: idx,
+                    delta: inner
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                }),
+                "thinking_end" => Some(RpcStreamEvent::ThinkingEnd {
+                    stream_id,
+                    content_index: idx,
+                    content: inner
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                }),
+                "toolcall_delta" => Some(RpcStreamEvent::ToolCallDelta {
+                    stream_id,
+                    content_index: idx,
+                    arguments_delta: inner
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                }),
+                _ => None,
+            }
+        }
+        "tool_execution_start" => Some(RpcStreamEvent::ToolExecutionStart {
+            tool_call_id: val
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            tool_name: val
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            args: val.get("args").cloned().unwrap_or(Value::Null),
+        }),
+        "tool_execution_update" => Some(RpcStreamEvent::ToolExecutionUpdate {
+            tool_call_id: val
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            tool_name: val
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            args: val.get("args").cloned().unwrap_or(Value::Null),
+            partial_result: val.get("partialResult").cloned().unwrap_or(Value::Null),
+        }),
+        "tool_execution_end" => Some(RpcStreamEvent::ToolExecutionEnd {
+            tool_call_id: val
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            tool_name: val
+                .get("toolName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            result: val.get("result").cloned().unwrap_or(Value::Null),
+            is_error: val.get("isError").and_then(Value::as_bool).unwrap_or(false),
+            duration_ms: val.get("durationMs").and_then(Value::as_u64),
+        }),
+        "queue_update" => Some(RpcStreamEvent::QueueUpdate {
+            steering: val
+                .get("steering")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            follow_up: val
+                .get("followUp")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }),
+        "permission_request" => Some(RpcStreamEvent::ApprovalRequested {
+            approval: val.clone(),
+        }),
+        "extension_ui_request" => {
+            if val.get("method").and_then(Value::as_str) == Some("notify") {
+                Some(RpcStreamEvent::Notice {
+                    level: val
+                        .get("notifyType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("info")
+                        .to_owned(),
+                    message: val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                })
+            } else {
+                Some(RpcStreamEvent::UiRequest {
+                    request_id: Arc::from(
+                        val.get("id").and_then(Value::as_str).unwrap_or_default(),
+                    ),
+                    method: val
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("dialog")
+                        .to_owned(),
+                    payload: val.clone(),
+                })
+            }
+        }
+        "extension_error" => Some(RpcStreamEvent::ExtensionError {
+            extension_path: val
+                .get("extensionPath")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            event: val
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            error: val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        }),
+        _ => serde_json::from_value::<RpcStreamEvent>(val.clone()).ok(),
+    }
 }
 
 #[cfg(test)]

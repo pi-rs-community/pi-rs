@@ -327,8 +327,10 @@ pub struct TuiSessionMetrics {
     pub context_window: Option<u64>,
     pub git_branch: Option<String>,
     pub session_name: Option<String>,
+    pub workspace_preset: Option<String>,
     pub thinking_level: Option<pi_core::ThinkingLevel>,
-    pub queued_count: usize,
+    /// Authoritative host queue count (`Some(0)` clears stale plugin-cached counts).
+    pub queued_count: Option<usize>,
 }
 
 /// Read-only layout environment passed to [`TranscriptMiddleware`], widget renderers, and regions.

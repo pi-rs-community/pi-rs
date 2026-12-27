@@ -265,6 +265,13 @@ pub enum RpcPermissionDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    Dismiss {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Revise {
+        instruction: String,
+    },
 }
 
 impl From<RpcPermissionDecision> for InteractiveApprovalDecision {
@@ -273,7 +280,12 @@ impl From<RpcPermissionDecision> for InteractiveApprovalDecision {
             RpcPermissionDecision::AllowOnce => Self::AllowOnce,
             RpcPermissionDecision::AllowSession => Self::AllowSession,
             RpcPermissionDecision::AllowAlways { rule } => Self::AllowAlways { rule },
-            RpcPermissionDecision::Deny { reason } => Self::Reject { reason },
+            RpcPermissionDecision::Deny { reason } | RpcPermissionDecision::Dismiss { reason } => {
+                Self::Reject { reason }
+            }
+            RpcPermissionDecision::Revise { instruction } => Self::Reject {
+                reason: Some(format!("Revise: {instruction}")),
+            },
         }
     }
 }
@@ -766,6 +778,9 @@ pub enum RpcStreamEvent {
         deferred_for_approval: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    SnapshotResync {
+        snapshot: Value,
     },
     ExtensionError {
         extension_path: String,

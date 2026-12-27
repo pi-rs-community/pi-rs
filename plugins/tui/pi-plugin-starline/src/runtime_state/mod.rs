@@ -314,12 +314,26 @@ impl StarlineRuntimeState {
         &self,
         session: SessionContext,
         models: ModelsContext,
+        env_workspace_preset: Option<String>,
         git_probe_enabled: bool,
         runtime_probe_enabled: bool,
     ) {
         let model = models.current().ok().flatten();
         let thinking = models.thinking_level().ok().flatten();
         let session_name = session.name().ok().flatten();
+        let header_workspace_preset = session
+            .header()
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+            .and_then(|val| {
+                val.get("pi-rs.workspace")
+                    .and_then(|ws| ws.get("preset").or_else(|| ws.get("name")))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let workspace_preset = env_workspace_preset.or(header_workspace_preset);
         let context_usage = session.context_usage().ok().flatten();
         let usage = session.usage().unwrap_or_default();
         let cwd = session
@@ -349,7 +363,7 @@ impl StarlineRuntimeState {
                 snap.thinking = level.as_str().to_string();
             }
             snap.session_name = session_name;
-            snap.workspace_preset = None;
+            snap.workspace_preset = workspace_preset;
             snap.usage = usage;
             snap.latest_cache_hit_rate = latest_cache_hit_rate;
             if let Some(cu) = context_usage {

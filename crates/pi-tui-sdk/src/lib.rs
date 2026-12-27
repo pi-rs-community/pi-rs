@@ -214,7 +214,7 @@ mod tests {
                         env: &TuiLayoutEnv<'_>,
                         _host: &dyn TuiHost,
                     ) -> u16 {
-                        u16::from(env.metrics.queued_count > 0) + 1
+                        u16::from(env.metrics.queued_count.unwrap_or(0) > 0) + 1
                     }
                     fn render(
                         &self,
@@ -249,11 +249,11 @@ mod tests {
         );
 
         let metrics = TuiSessionMetrics {
-            queued_count: 2,
+            queued_count: Some(2),
             git_branch: Some("feat/pi-2.0".to_string()),
             ..Default::default()
         };
-        assert_eq!(metrics.queued_count, 2);
+        assert_eq!(metrics.queued_count, Some(2));
         assert_eq!(metrics.git_branch.as_deref(), Some("feat/pi-2.0"));
     }
 }

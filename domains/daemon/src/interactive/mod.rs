@@ -162,6 +162,8 @@ impl Drop for SubscriberGuard {
     }
 }
 
+type PendingRpcResponses = Arc<Mutex<HashMap<String, oneshot::Sender<(Value, u64)>>>>;
+
 /// One live interactive coding session hosted in-memory inside `pi-daemon`.
 pub struct InteractiveSessionEntry {
     session_id: String,
@@ -176,7 +178,7 @@ pub struct InteractiveSessionEntry {
     rpc_ui: Arc<RpcUiBridge>,
     permissions: Arc<InteractivePermissionController>,
     hub: Arc<SessionBroadcastHub>,
-    pending_responses: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pending_responses: PendingRpcResponses,
     shutdown_tx: watch::Sender<bool>,
     rpc_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pump_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -260,9 +262,21 @@ impl InteractiveSessionEntry {
     /// Sends one standard `pi-rpc` JSON command and awaits its correlated response frame.
     pub async fn send_rpc_command(
         &self,
-        mut command: Value,
+        command: Value,
         timeout: Duration,
     ) -> Result<Value, DaemonError> {
+        let (response, _seq) = self.send_rpc_command_with_seq(command, timeout).await?;
+        Ok(response)
+    }
+
+    /// Sends one standard `pi-rpc` JSON command and returns both the response AND the exact
+    /// linearizable [`SessionBroadcastHub`] `seq` at the moment the response passed through
+    /// the ordered FIFO RPC output pump.
+    pub async fn send_rpc_command_with_seq(
+        &self,
+        mut command: Value,
+        timeout: Duration,
+    ) -> Result<(Value, u64), DaemonError> {
         self.touch();
         let Some(obj) = command.as_object_mut() else {
             return Err(DaemonError::InvalidInput(
@@ -292,12 +306,12 @@ impl InteractiveSessionEntry {
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(mut response)) => {
+            Ok(Ok((mut response, hub_seq))) => {
                 if let Some(map) = response.as_object_mut() {
                     map.remove("id");
                 }
                 self.touch();
-                Ok(response)
+                Ok((response, hub_seq))
             }
             Ok(Err(_)) => Err(DaemonError::TransientStorage(format!(
                 "interactive session {} closed before answering RPC command",
@@ -357,17 +371,18 @@ impl InteractiveSessionEntry {
         Ok(())
     }
 
-    /// Captures a complete `pi-rpc`-compatible snapshot together with any live unanswered prompts.
+    /// Captures a linearizable `pi-rpc`-compatible snapshot whose `(epoch, seq)` is recorded
+    /// atomically in FIFO order inside the session's RPC output pump at the exact moment
+    /// `get_messages` passes through (zero skipped or duplicated events across `(seq, live]`).
     pub async fn snapshot(&self) -> Result<(u64, u64, InteractiveSessionSnapshot), DaemonError> {
-        let state_resp = self
-            .send_rpc_command(json!({"type": "get_state"}), INTERNAL_RPC_TIMEOUT)
+        let (state_resp, _) = self
+            .send_rpc_command_with_seq(json!({"type": "get_state"}), INTERNAL_RPC_TIMEOUT)
             .await?;
-        let messages_resp = self
-            .send_rpc_command(json!({"type": "get_messages"}), INTERNAL_RPC_TIMEOUT)
+        let (messages_resp, seq) = self
+            .send_rpc_command_with_seq(json!({"type": "get_messages"}), INTERNAL_RPC_TIMEOUT)
             .await?;
         let pending = self.rpc_ui.pending_requests_snapshot();
         let epoch = self.hub.epoch();
-        let seq = self.hub.current_seq();
 
         Ok((
             epoch,
@@ -640,6 +655,11 @@ impl InteractiveSessionManager {
 
     pub(crate) fn projects_cache_generation(&self) -> u64 {
         self.projects_cache_gen.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn projects_cache_generation_for_test(&self) -> u64 {
+        self.projects_cache_generation()
     }
 
     pub(crate) fn projects_cache(
@@ -1538,8 +1558,7 @@ impl InteractiveSessionManager {
         let session_id = session.id().to_string();
         let epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel);
         let hub = Arc::new(SessionBroadcastHub::new(session_id.clone(), epoch));
-        let pending_responses: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_responses: PendingRpcResponses = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let rpc_session = session.clone();
@@ -1591,7 +1610,7 @@ impl InteractiveSessionManager {
                         .remove(id);
                     if let Some(tx) = waiter {
                         if let Ok(value) = serde_json::from_str::<Value>(&raw_str) {
-                            let _ = tx.send(value);
+                            let _ = tx.send((value, pump_hub.current_seq()));
                         }
                         continue;
                     }

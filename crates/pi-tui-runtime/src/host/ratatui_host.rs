@@ -981,8 +981,11 @@ pub fn build_layout_env<'a>(
             context_window: crate::view::context_window(app),
             git_branch: app.session.git_branch.clone(),
             session_name: app.session.session_name.clone(),
+            workspace_preset: app.session.active_workspace_preset.clone(),
             thinking_level: app.session.thinking.parse().ok(),
-            queued_count: app.session.queue.steering.len() + app.session.queue.follow_up.len(),
+            queued_count: Some(
+                app.session.queue.steering.len() + app.session.queue.follow_up.len(),
+            ),
         },
         env: &app.session.runtime_env,
     }

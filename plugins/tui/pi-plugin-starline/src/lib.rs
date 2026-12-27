@@ -195,9 +195,23 @@ impl Plugin for StarlinePlugin {
     ) -> std::result::Result<(), PluginError> {
         let cfg = self.active_config();
         let allow_probes = self.probes_allowed(context.session.execution_origin().ok());
+        let env_workspace_preset = context
+            .env()
+            .metadata::<serde_json::Value>("pi-rs.workspace")
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                v.get("preset")
+                    .or_else(|| v.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
         self.runtime_state.on_session_start(
             context.session.clone(),
             context.models.clone(),
+            env_workspace_preset,
             allow_probes && cfg.git_probe_enabled(),
             allow_probes && cfg.runtime_probe_enabled(),
         );

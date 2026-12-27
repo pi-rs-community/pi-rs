@@ -109,8 +109,22 @@ async fn run_with_exit_code(
         return commands::daemon::run_reject(&cli, approval_id, reason.as_deref(), *silent, *json)
             .await;
     }
-    if let Some(CliCommand::Attach { target, takeover }) = cli.command.clone() {
-        match commands::daemon::run_attach(&cli, target.as_deref(), takeover).await? {
+    if let Some(CliCommand::Attach {
+        target,
+        takeover,
+        url,
+        token,
+    }) = cli.command.clone()
+    {
+        match commands::daemon::run_attach(
+            &cli,
+            target.as_deref(),
+            takeover,
+            url.as_deref(),
+            token.as_deref(),
+        )
+        .await?
+        {
             pi_daemon_cli::AttachExit::Detached => return Ok(0),
             pi_daemon_cli::AttachExit::Takeover(resume_target) => {
                 cli.command = None;
@@ -279,7 +293,13 @@ async fn run(
     plugin_surface_requests.theme = ui_settings.effective().theme.clone();
     plugin_surface_requests.external_editor = ui_settings.effective().external_editor.clone();
     plugin_surface_requests.show_images = ui_settings.effective().terminal.show_images;
-    let rpc_connection = matches!(cli_mode, CliMode::Rpc).then(pi_rpc::ui::RpcConnection::stdio);
+    let rpc_connection = matches!(cli_mode, CliMode::Rpc).then(|| {
+        if cli.rpc_v1_compat {
+            pi_rpc::ui::RpcConnection::stdio_v1_compat()
+        } else {
+            pi_rpc::ui::RpcConnection::stdio()
+        }
+    });
     let json_events =
         matches!(cli_mode, CliMode::Json { .. }).then(modes::json::JsonEventStream::new);
     let rpc_ui = rpc_connection

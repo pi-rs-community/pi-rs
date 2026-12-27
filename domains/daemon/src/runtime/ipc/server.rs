@@ -11,23 +11,26 @@ use pi_daemon_store::{
     DaemonError, DreamingState, PAIRING_CODE_TTL_MS, RemotePairReport, build_remote_pairing_uri,
     memory::dreaming::load_dreaming_state,
 };
+use pi_rpc::queue::BoundedCoalescingQueue;
 use pi_rpc::schema::{
     RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision, RpcRequest,
     RpcResponse, RpcSessionDescriptor, RpcStreamEvent, RpcWireEnvelope, RpcWireError,
-    encode_event_frame_ndjson, encode_response_ndjson, session_event_to_v2,
+    encode_response_ndjson,
 };
-use pi_session::SessionUpdate;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 
 use super::protocol::{
     DaemonPairReport, DaemonReloadReport, DaemonStatusReport, DaemonSteerReport, IpcRequest,
-    IpcResponse, MAX_IPC_FRAME_BYTES, read_ndjson_frame, write_ndjson_frame,
+    IpcResponse, read_bounded_ndjson_line, read_ndjson_frame, write_ndjson_frame,
 };
-use crate::interactive::{CreateInteractiveSessionRequest, InteractiveSessionManager};
+use crate::interactive::{
+    CreateInteractiveSessionRequest, InteractiveSessionManager, SessionBroadcastHub,
+    SessionHubEvent, SubscribePlan,
+};
 use crate::runtime::{EngineSharedState, log_daemon_event};
 
 fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
@@ -46,34 +49,6 @@ fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
     }
 }
 
-async fn read_raw_ndjson_line(
-    reader: &mut BufReader<OwnedReadHalf>,
-) -> Result<Option<String>, DaemonError> {
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        if buf.len() > MAX_IPC_FRAME_BYTES {
-            return Err(DaemonError::InvalidInput(format!(
-                "IPC frame exceeds maximum allowed size ({MAX_IPC_FRAME_BYTES} bytes)"
-            )));
-        }
-        while matches!(buf.last(), Some(b'\n' | b'\r')) {
-            buf.pop();
-        }
-        if buf.is_empty() {
-            continue;
-        }
-        let line = String::from_utf8(buf).map_err(|err| {
-            DaemonError::InvalidInput(format!("IPC frame is not valid UTF-8: {err}"))
-        })?;
-        return Ok(Some(line));
-    }
-}
-
 pub(in crate::runtime) async fn handle_ipc_connection(
     stream: UnixStream,
     state: Arc<EngineSharedState>,
@@ -83,7 +58,7 @@ pub(in crate::runtime) async fn handle_ipc_connection(
 
     let first_line = tokio::select! {
         () = state.stop_signal.wait() => return Ok(()),
-        read_res = read_raw_ndjson_line(&mut reader) => read_res?,
+        read_res = read_bounded_ndjson_line(&mut reader) => read_res?,
     };
     let Some(first_line) = first_line else {
         return Ok(());
@@ -667,7 +642,7 @@ fn resolve_and_wake_approval(
         now_ms,
     )?;
 
-    let _ = state.live_events_tx.send(Arc::new(RpcEventFrame {
+    state.publish_background_live_event(Arc::new(RpcEventFrame {
         session_id: Arc::from(resolution.approval.session_id.as_str()),
         epoch: 0,
         seq: 0,
@@ -699,7 +674,7 @@ fn resolve_approval_silently(
         .approvals
         .resolve_approval(approval_id, action, &actor, now_ms)?;
 
-    let _ = state.live_events_tx.send(Arc::new(RpcEventFrame {
+    state.publish_background_live_event(Arc::new(RpcEventFrame {
         session_id: Arc::from(resolution.approval.session_id.as_str()),
         epoch: 0,
         seq: 0,
@@ -737,13 +712,25 @@ async fn handle_rpc_v2_connection(
     first_request: RpcRequest,
     state: Arc<EngineSharedState>,
 ) -> Result<(), DaemonError> {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let out_queue = BoundedCoalescingQueue::with_default_budget();
+    let writer_queue = Arc::clone(&out_queue);
     let writer_task = tokio::spawn(async move {
-        while let Some(bytes) = out_rx.recv().await {
-            if write_half.write_all(&bytes).await.is_err() {
+        while let Some(items) = writer_queue.recv_batch(128).await {
+            let mut batch = Vec::new();
+            for item in items {
+                if let Ok((bytes, _)) = item.into_wire_bytes() {
+                    batch.extend_from_slice(&bytes);
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            if write_half.write_all(&batch).await.is_err() {
+                writer_queue.close();
                 break;
             }
             if write_half.flush().await.is_err() {
+                writer_queue.close();
                 break;
             }
         }
@@ -758,9 +745,20 @@ async fn handle_rpc_v2_connection(
         } else {
             let line = tokio::select! {
                 () = state.stop_signal.wait() => break,
-                res = read_raw_ndjson_line(&mut reader) => match res {
+                res = read_bounded_ndjson_line(&mut reader) => match res {
                     Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(err) => {
+                        let resp = RpcResponse {
+                            id: Arc::from(""),
+                            session_id: None,
+                            result: Err(RpcWireError::new(RpcErrorCode::ParseError, err.to_string())),
+                        };
+                        if let Ok(bytes) = encode_response_ndjson(&resp) {
+                            let _ = out_queue.enqueue_raw(bytes, None).await;
+                        }
+                        break;
+                    }
                 },
             };
             match serde_json::from_str::<RpcWireEnvelope>(&line) {
@@ -775,8 +773,10 @@ async fn handle_rpc_v2_connection(
                             format!("invalid pi-rpc v2 frame: {err}"),
                         )),
                     };
-                    if let Ok(bytes) = encode_response_ndjson(&resp) {
-                        let _ = out_tx.send(bytes);
+                    if let Ok(bytes) = encode_response_ndjson(&resp)
+                        && out_queue.enqueue_raw(bytes, None).await.is_err()
+                    {
+                        break;
                     }
                     continue;
                 }
@@ -786,7 +786,7 @@ async fn handle_rpc_v2_connection(
         let resp_id = Arc::clone(&request.id);
         let resp_session = request.session_id.clone();
         let result =
-            dispatch_rpc_v2_request(request, &state, &out_tx, &mut active_subscriptions).await;
+            dispatch_rpc_v2_request(request, &state, &out_queue, &mut active_subscriptions).await;
 
         let response = RpcResponse {
             id: resp_id,
@@ -794,7 +794,7 @@ async fn handle_rpc_v2_connection(
             result,
         };
         if let Ok(bytes) = encode_response_ndjson(&response)
-            && out_tx.send(bytes).is_err()
+            && out_queue.enqueue_raw(bytes, None).await.is_err()
         {
             break;
         }
@@ -803,7 +803,7 @@ async fn handle_rpc_v2_connection(
     for (_, task) in active_subscriptions {
         task.abort();
     }
-    drop(out_tx);
+    out_queue.close();
     let _ = writer_task.await;
     Ok(())
 }
@@ -811,7 +811,7 @@ async fn handle_rpc_v2_connection(
 async fn dispatch_rpc_v2_request(
     request: RpcRequest,
     state: &Arc<EngineSharedState>,
-    out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+    out_queue: &Arc<BoundedCoalescingQueue>,
     active_subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
 ) -> Result<RpcData, RpcWireError> {
     let now_ms = pi_core::time::unix_timestamp_ms();
@@ -912,64 +912,134 @@ async fn dispatch_rpc_v2_request(
             if let Some(mgr) = interactive_manager(state)
                 && let Some(entry) = mgr.get_live_session(target_id).await
             {
-                let mut obs = entry.session().observe();
-                let snap = entry.session().snapshot();
-                let pending = entry.ui_bridge().pending_requests_snapshot();
-                let epoch = entry.hub().epoch();
-                let seq = snap.revision;
                 let resolved_id = entry.session_id().to_owned();
-                let snapshot_json = json!({
-                    "sessionId": resolved_id,
-                    "epoch": epoch,
-                    "seq": seq,
-                    "cwd": entry.cwd().to_string_lossy(),
-                    "workspacePreset": entry.workspace_preset(),
-                    "sessionJsonlPath": entry.jsonl_path().map(|p| p.to_string_lossy().into_owned()),
-                    "isRunning": !entry.is_idle(),
-                    "provider": snap.agent.provider_id,
-                    "model": snap.agent.model_id,
-                    "thinking": snap.agent.thinking_level.as_str(),
-                    "sessionName": snap.name,
-                    "messages": snap.agent.messages,
-                    "pendingApprovals": pending.permissions,
-                });
-
                 let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
-                let out_clone = out_tx.clone();
-                let stop_signal = state.stop_signal.clone();
                 let sub_guard = entry.acquire_subscriber_guard();
+                let hub_epoch = entry.hub().epoch();
+                let plan = entry
+                    .hub()
+                    .subscribe_with_cursor(from_seq.map(|_| hub_epoch), from_seq);
+
+                let (epoch, seq, snapshot_json, replay_events, mut rx) = match plan {
+                    SubscribePlan::Replay {
+                        epoch,
+                        events,
+                        current_seq,
+                        rx,
+                    } => {
+                        let snap = entry.session().snapshot();
+                        let pending = entry.ui_bridge().pending_requests_snapshot();
+                        let snapshot_json = json!({
+                            "sessionId": resolved_id,
+                            "epoch": epoch,
+                            "seq": current_seq,
+                            "cwd": entry.cwd().to_string_lossy(),
+                            "workspacePreset": entry.workspace_preset(),
+                            "sessionJsonlPath": entry.jsonl_path().map(|p| p.to_string_lossy().into_owned()),
+                            "isRunning": !entry.is_idle(),
+                            "provider": snap.agent.provider_id,
+                            "model": snap.agent.model_id,
+                            "thinking": snap.agent.thinking_level.as_str(),
+                            "sessionName": snap.name,
+                            "messages": snap.agent.messages,
+                            "pendingApprovals": pending.permissions,
+                        });
+                        (epoch, current_seq, snapshot_json, events, rx)
+                    }
+                    SubscribePlan::NeedSnapshot { rx, .. } => {
+                        // Linearizable snapshot: `rx` was registered before `entry.snapshot()`
+                        // and `snap_seq` is captured inside the ordered FIFO pump at `get_messages`.
+                        let (snap_epoch, snap_seq, interactive_snap) =
+                            entry.snapshot().await.map_err(daemon_error_to_rpc)?;
+                        let state_obj = &interactive_snap.state;
+                        let snap = entry.session().snapshot();
+                        let snapshot_json = json!({
+                            "sessionId": resolved_id,
+                            "epoch": snap_epoch,
+                            "seq": snap_seq,
+                            "cwd": interactive_snap.cwd.to_string_lossy(),
+                            "workspacePreset": interactive_snap.workspace_preset,
+                            "sessionJsonlPath": interactive_snap.jsonl_path.map(|p| p.to_string_lossy().into_owned()),
+                            "isRunning": !entry.is_idle(),
+                            "provider": state_obj.get("model").and_then(|m| m.get("provider")).and_then(Value::as_str).unwrap_or(snap.agent.provider_id.as_str()),
+                            "model": state_obj.get("model").and_then(|m| m.get("id")).and_then(Value::as_str).unwrap_or(snap.agent.model_id.as_str()),
+                            "thinking": state_obj.get("thinkingLevel").and_then(Value::as_str).unwrap_or(snap.agent.thinking_level.as_str()),
+                            "sessionName": state_obj.get("sessionName").and_then(Value::as_str).or(snap.name.as_deref()),
+                            "messages": interactive_snap.messages,
+                            "pendingApprovals": interactive_snap.pending_permissions,
+                        });
+                        (snap_epoch, snap_seq, snapshot_json, Vec::new(), rx)
+                    }
+                };
+
+                let out_clone = Arc::clone(out_queue);
+                let stop_signal = state.stop_signal.clone();
+                let entry_clone = Arc::clone(&entry);
                 if let Some(prev) = active_subscriptions.remove(&resolved_id) {
                     prev.abort();
                 }
                 let forward_task = tokio::spawn(async move {
                     let _guard = sub_guard;
-                    let stream_id: Arc<str> = Arc::from("daemon-interactive");
-                    let mut live_seq = seq;
+                    // Deliver ring-replayed events first in exact order before live broadcast.
+                    for ev in replay_events {
+                        if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                            &sid_arc,
+                            epoch,
+                            ev.seq,
+                            ev.raw.as_ref(),
+                        ) && out_clone.enqueue_event(frame).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    let mut last_sent_seq = seq;
                     loop {
                         tokio::select! {
                             () = stop_signal.wait() => break,
-                            maybe_update = obs.recv() => {
-                                let Some(update) = maybe_update else {
-                                    break;
-                                };
-                                if let SessionUpdate::Event { event, .. } = update
-                                    && let Some(v2) = session_event_to_v2(&event, &stream_id)
-                                {
-                                    live_seq = live_seq.saturating_add(1);
-                                    if from_seq.is_some_and(|floor| live_seq <= floor) {
-                                        continue;
+                            recv = rx.recv() => {
+                                match recv {
+                                    Ok(SessionHubEvent::RpcEvent {
+                                        session_id: ev_sid,
+                                        epoch: ev_epoch,
+                                        seq: ev_seq,
+                                        payload,
+                                    }) => {
+                                        if ev_seq <= last_sent_seq {
+                                            continue;
+                                        }
+                                        last_sent_seq = ev_seq;
+                                        if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                                            &ev_sid,
+                                            ev_epoch,
+                                            ev_seq,
+                                            payload.as_ref(),
+                                        ) && out_clone.enqueue_event(frame).await.is_err()
+                                        {
+                                            break;
+                                        }
                                     }
-                                    let frame = RpcEventFrame {
-                                        session_id: Arc::clone(&sid_arc),
-                                        epoch,
-                                        seq: live_seq,
-                                        event: v2,
-                                    };
-                                    if let Ok(bytes) = encode_event_frame_ndjson(&frame)
-                                        && out_clone.send(bytes).is_err()
-                                    {
-                                        break;
+                                    Ok(SessionHubEvent::SessionClosed { .. }) => break,
+                                    Ok(SessionHubEvent::InteractionResolved { .. }) => {}
+                                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                                        if let Ok((resync_epoch, resync_seq, resync_snap)) =
+                                            entry_clone.snapshot().await
+                                        {
+                                            last_sent_seq = resync_seq;
+                                            let frame = RpcEventFrame {
+                                                session_id: Arc::clone(&sid_arc),
+                                                epoch: resync_epoch,
+                                                seq: resync_seq,
+                                                event: RpcStreamEvent::SnapshotResync {
+                                                    snapshot: serde_json::to_value(resync_snap)
+                                                        .unwrap_or(Value::Null),
+                                                },
+                                            };
+                                            if out_clone.enqueue_event(frame).await.is_err() {
+                                                break;
+                                            }
+                                        }
                                     }
+                                    Err(broadcast::error::RecvError::Closed) => break,
                                 }
                             }
                         }
@@ -985,16 +1055,42 @@ async fn dispatch_rpc_v2_request(
                 });
             }
 
-            let mut live_rx = state.live_events_tx.subscribe();
-            let snapshot = state
+            let mut snapshot = state
                 .host
                 .session_snapshot_v2(target_id, now_ms)
                 .await
                 .map_err(|err| RpcWireError::new(RpcErrorCode::SessionNotFound, err.to_string()))?;
             let resolved_id = snapshot.session_id.clone();
-            let epoch = snapshot.epoch;
-            let seq = snapshot.seq;
-            let min_seq = from_seq.map_or(seq, |floor| floor.max(seq));
+            let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
+            let hub = state.background_hub_for_session(&resolved_id);
+            let plan = hub.subscribe_with_cursor(from_seq.map(|_| hub.epoch()), from_seq);
+            let (epoch, seq, replay_events, mut rx) = match plan {
+                SubscribePlan::Replay {
+                    epoch,
+                    events,
+                    current_seq,
+                    rx,
+                } => (epoch, current_seq, events, rx),
+                SubscribePlan::NeedSnapshot {
+                    epoch,
+                    current_seq,
+                    rx,
+                } => {
+                    // Re-read snapshot after subscribing `rx` so any event published
+                    // before/during capture is either in `snapshot` or in `rx` with `seq > current_seq`.
+                    snapshot = state
+                        .host
+                        .session_snapshot_v2(&resolved_id, pi_core::time::unix_timestamp_ms())
+                        .await
+                        .map_err(|err| {
+                            RpcWireError::new(RpcErrorCode::SessionNotFound, err.to_string())
+                        })?;
+                    let post_seq = hub.current_seq().max(current_seq);
+                    (epoch, post_seq, Vec::new(), rx)
+                }
+            };
+            snapshot.epoch = epoch;
+            snapshot.seq = seq;
             let snapshot_json = serde_json::to_value(&snapshot).map_err(|err| {
                 RpcWireError::new(
                     RpcErrorCode::Internal,
@@ -1002,28 +1098,77 @@ async fn dispatch_rpc_v2_request(
                 )
             })?;
 
-            let out_clone = out_tx.clone();
+            let out_clone = Arc::clone(out_queue);
             let stop_signal = state.stop_signal.clone();
+            let host_clone = Arc::clone(&state.host);
+            let hub_clone = Arc::clone(&hub);
             let sub_id = resolved_id.clone();
             if let Some(prev) = active_subscriptions.remove(&resolved_id) {
                 prev.abort();
             }
             let forward_task = tokio::spawn(async move {
+                for ev in replay_events {
+                    if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                        &sid_arc,
+                        epoch,
+                        ev.seq,
+                        ev.raw.as_ref(),
+                    ) && out_clone.enqueue_event(frame).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                let mut last_sent_seq = seq;
                 loop {
                     tokio::select! {
                         () = stop_signal.wait() => break,
-                        recv = live_rx.recv() => {
+                        recv = rx.recv() => {
                             match recv {
-                                Ok(event) if event.session_id.as_ref() == sub_id.as_str()
-                                    && (min_seq == 0 || event.seq == 0 || event.seq > min_seq) =>
-                                {
-                                    if let Ok(bytes) = encode_event_frame_ndjson(event.as_ref())
-                                        && out_clone.send(bytes).is_err()
+                                Ok(SessionHubEvent::RpcEvent {
+                                    session_id: ev_sid,
+                                    epoch: ev_epoch,
+                                    seq: ev_seq,
+                                    payload,
+                                }) => {
+                                    if ev_seq <= last_sent_seq {
+                                        continue;
+                                    }
+                                    last_sent_seq = ev_seq;
+                                    if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                                        &ev_sid,
+                                        ev_epoch,
+                                        ev_seq,
+                                        payload.as_ref(),
+                                    ) && out_clone.enqueue_event(frame).await.is_err()
                                     {
                                         break;
                                     }
                                 }
-                                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Ok(SessionHubEvent::SessionClosed { .. }) => break,
+                                Ok(SessionHubEvent::InteractionResolved { .. }) => {}
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if let Ok(mut resync_snap) = host_clone
+                                        .session_snapshot_v2(&sub_id, pi_core::time::unix_timestamp_ms())
+                                        .await
+                                    {
+                                        let resync_seq = hub_clone.current_seq();
+                                        resync_snap.epoch = hub_clone.epoch();
+                                        resync_snap.seq = resync_seq;
+                                        last_sent_seq = resync_seq;
+                                        let frame = RpcEventFrame {
+                                            session_id: Arc::clone(&sid_arc),
+                                            epoch: hub_clone.epoch(),
+                                            seq: resync_seq,
+                                            event: RpcStreamEvent::SnapshotResync {
+                                                snapshot: serde_json::to_value(resync_snap)
+                                                    .unwrap_or(Value::Null),
+                                            },
+                                        };
+                                        if out_clone.enqueue_event(frame).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
                                 Err(broadcast::error::RecvError::Closed) => break,
                             }
                         }
@@ -1047,32 +1192,35 @@ async fn dispatch_rpc_v2_request(
             }
             Ok(RpcData::Empty)
         }
-        RpcCommand::Prompt { ref message, .. }
-        | RpcCommand::Steer { ref message, .. }
-        | RpcCommand::FollowUp { ref message, .. } => {
+        RpcCommand::Prompt {
+            message,
+            images,
+            streaming_behavior,
+        } => {
             let target_id = target.ok_or_else(|| {
-                RpcWireError::new(
-                    RpcErrorCode::InvalidCommand,
-                    "prompt/steer requires sessionId",
-                )
+                RpcWireError::new(RpcErrorCode::InvalidCommand, "prompt requires sessionId")
             })?;
             let trimmed = message.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() && images.is_empty() {
                 return Err(RpcWireError::new(
                     RpcErrorCode::InvalidCommand,
                     "prompt text must not be empty",
                 ));
             }
-            let is_steer = matches!(request.command, RpcCommand::Steer { .. });
             if let Some(mgr) = interactive_manager(state)
                 && let Some(entry) = mgr.get_live_session(target_id).await
             {
-                let cmd_type = if is_steer { "steer" } else { "prompt" };
+                let mut payload = json!({
+                    "type": "prompt",
+                    "message": trimmed,
+                    "images": images,
+                });
+                if let Some(behavior) = streaming_behavior {
+                    payload["streamingBehavior"] =
+                        serde_json::to_value(behavior).unwrap_or(Value::Null);
+                }
                 let resp = entry
-                    .send_rpc_command(
-                        json!({"type": cmd_type, "message": trimmed}),
-                        Duration::from_secs(30),
-                    )
+                    .send_rpc_command(payload, Duration::from_secs(30))
                     .await
                     .map_err(daemon_error_to_rpc)?;
                 if resp.get("success").and_then(Value::as_bool) == Some(false) {
@@ -1109,6 +1257,87 @@ async fn dispatch_rpc_v2_request(
             }
             Ok(RpcData::Empty)
         }
+        RpcCommand::Steer {
+            ref message,
+            ref images,
+        }
+        | RpcCommand::FollowUp {
+            ref message,
+            ref images,
+        } => {
+            let is_follow_up = matches!(request.command, RpcCommand::FollowUp { .. });
+            let cmd_type = if is_follow_up { "follow_up" } else { "steer" };
+            let target_id = target.ok_or_else(|| {
+                RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    format!("{cmd_type} requires sessionId"),
+                )
+            })?;
+            let trimmed = message.trim();
+            if trimmed.is_empty() && images.is_empty() {
+                return Err(RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    format!("{cmd_type} text must not be empty"),
+                ));
+            }
+            if let Some(mgr) = interactive_manager(state)
+                && let Some(entry) = mgr.get_live_session(target_id).await
+            {
+                let resp = entry
+                    .send_rpc_command(
+                        json!({
+                            "type": cmd_type,
+                            "message": trimmed,
+                            "images": images,
+                        }),
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .map_err(daemon_error_to_rpc)?;
+                if resp.get("success").and_then(Value::as_bool) == Some(false) {
+                    let msg = resp
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("interactive RPC command failed");
+                    return Err(RpcWireError::new(RpcErrorCode::Internal, msg));
+                }
+                return Ok(RpcData::Empty);
+            }
+
+            let (_session_id, thread, steered_live) = if is_follow_up {
+                // Follow-up queues cleanly via durable inbox rather than interrupting mid-turn.
+                let snap = state
+                    .host
+                    .session_snapshot_v2(target_id, now_ms)
+                    .await
+                    .map_err(daemon_error_to_rpc)?;
+                (snap.session_id, snap.thread, false)
+            } else {
+                state
+                    .host
+                    .steer_or_resolve_idle_session(target_id, trimmed)
+                    .await
+                    .map_err(daemon_error_to_rpc)?
+            };
+            if !steered_live {
+                let envelope = InboundEnvelope::new(
+                    thread,
+                    ChannelPrincipal::new("cli:owner").with_verified_owner(true),
+                    InboundKind::Prompt {
+                        text: trimmed.to_owned(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                );
+                state
+                    .inbox
+                    .admit_trusted(envelope, now_ms)
+                    .map_err(daemon_error_to_rpc)?;
+                state.wake_notify.notify_one();
+            }
+            Ok(RpcData::Empty)
+        }
         RpcCommand::Abort {} => {
             let target_id = target.ok_or_else(|| {
                 RpcWireError::new(RpcErrorCode::InvalidCommand, "abort requires sessionId")
@@ -1125,6 +1354,35 @@ async fn dispatch_rpc_v2_request(
                 .await
                 .map_err(daemon_error_to_rpc)?;
             Ok(RpcData::Empty)
+        }
+        RpcCommand::UiResponse { request_id, value } => {
+            let target_id = target.ok_or_else(|| {
+                RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "ui_response requires sessionId",
+                )
+            })?;
+            if let Some(mgr) = interactive_manager(state)
+                && let Some(entry) = mgr.get_live_session(target_id).await
+            {
+                let mut payload = if value.is_object() {
+                    value
+                } else {
+                    json!({ "value": value })
+                };
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("type".to_owned(), json!("extension_ui_response"));
+                    obj.insert("id".to_owned(), json!(request_id.as_ref()));
+                }
+                entry
+                    .send_rpc_raw(payload, "cli:attach")
+                    .map_err(daemon_error_to_rpc)?;
+                return Ok(RpcData::Empty);
+            }
+            Err(RpcWireError::new(
+                RpcErrorCode::SessionNotFound,
+                format!("interactive session `{target_id}` not found for ui_response"),
+            ))
         }
         RpcCommand::PermissionResponse {
             request_id,
@@ -1146,6 +1404,12 @@ async fn dispatch_rpc_v2_request(
                     RpcPermissionDecision::Deny { reason } => {
                         json!({"decision": "reject", "reason": reason})
                     }
+                    RpcPermissionDecision::Dismiss { reason } => {
+                        json!({"decision": "dismiss", "reason": reason})
+                    }
+                    RpcPermissionDecision::Revise { instruction } => {
+                        json!({"decision": "revise", "instruction": instruction})
+                    }
                 };
                 let mut payload = json!({
                     "type": "permission_response",
@@ -1163,21 +1427,47 @@ async fn dispatch_rpc_v2_request(
                 return Ok(RpcData::Empty);
             }
 
-            let action = match decision {
-                RpcPermissionDecision::AllowOnce => ApprovalAction::Approve,
-                RpcPermissionDecision::AllowSession | RpcPermissionDecision::AllowAlways { .. } => {
-                    ApprovalAction::ApproveForSession
+            match decision {
+                RpcPermissionDecision::Dismiss { reason } => {
+                    let _ = resolve_approval_silently(
+                        state,
+                        request_id.as_ref(),
+                        ApprovalAction::Reject { reason },
+                        Some("cli:attach".to_owned()),
+                        now_ms,
+                    )
+                    .map_err(daemon_error_to_rpc)?;
                 }
-                RpcPermissionDecision::Deny { reason } => ApprovalAction::Reject { reason },
-            };
-            let _ = resolve_and_wake_approval(
-                state,
-                request_id.as_ref(),
-                action,
-                Some("cli:attach".to_owned()),
-                now_ms,
-            )
-            .map_err(daemon_error_to_rpc)?;
+                other => {
+                    if let RpcPermissionDecision::AllowAlways {
+                        rule: Some(ref rule),
+                    } = other
+                        && let Some(ref persister) = state.options.rule_persister
+                    {
+                        let _ = persister(rule);
+                    }
+                    let action = match other {
+                        RpcPermissionDecision::AllowOnce => ApprovalAction::Approve,
+                        RpcPermissionDecision::AllowSession
+                        | RpcPermissionDecision::AllowAlways { .. } => {
+                            ApprovalAction::ApproveForSession
+                        }
+                        RpcPermissionDecision::Deny { reason } => ApprovalAction::Reject { reason },
+                        RpcPermissionDecision::Revise { instruction } => {
+                            ApprovalAction::Revise { instruction }
+                        }
+                        RpcPermissionDecision::Dismiss { .. } => unreachable!(),
+                    };
+                    let _ = resolve_and_wake_approval(
+                        state,
+                        request_id.as_ref(),
+                        action,
+                        Some("cli:attach".to_owned()),
+                        now_ms,
+                    )
+                    .map_err(daemon_error_to_rpc)?;
+                }
+            }
             Ok(RpcData::Empty)
         }
         RpcCommand::ReleaseSessionLease {} => {
@@ -1217,12 +1507,45 @@ async fn dispatch_rpc_v2_request(
                 storage_key: Some(release.session_jsonl_path.to_string_lossy().into_owned()),
             })
         }
-        other => Err(RpcWireError::new(
-            RpcErrorCode::UnknownCommand,
-            format!(
-                "command `{}` is not supported over daemon.sock",
-                other.name()
-            ),
-        )),
+        other => {
+            let target_id = target.ok_or_else(|| {
+                RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    format!("command `{}` requires sessionId", other.name()),
+                )
+            })?;
+            if let Some(mgr) = interactive_manager(state)
+                && let Some(entry) = mgr.get_live_session(target_id).await
+            {
+                let cmd_json = serde_json::to_value(&other).map_err(|err| {
+                    RpcWireError::new(
+                        RpcErrorCode::Internal,
+                        format!("failed encoding session RPC command: {err}"),
+                    )
+                })?;
+                let resp = entry
+                    .send_rpc_command(cmd_json, Duration::from_secs(30))
+                    .await
+                    .map_err(daemon_error_to_rpc)?;
+                if resp.get("success").and_then(Value::as_bool) == Some(false) {
+                    let msg = resp
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("interactive RPC command failed");
+                    return Err(RpcWireError::new(RpcErrorCode::Internal, msg));
+                }
+                return Ok(match resp.get("data").cloned() {
+                    Some(value) => RpcData::Payload { value },
+                    None => RpcData::Empty,
+                });
+            }
+            Err(RpcWireError::new(
+                RpcErrorCode::UnknownCommand,
+                format!(
+                    "command `{}` is not supported for background session `{target_id}` over daemon.sock",
+                    other.name()
+                ),
+            ))
+        }
     }
 }

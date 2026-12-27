@@ -1227,11 +1227,45 @@ pub(super) struct EngineSharedState {
     pub(super) reload_lock: tokio::sync::Mutex<()>,
     pub(super) wake_notify: Arc<Notify>,
     pub(super) live_events_tx: broadcast::Sender<Arc<RpcEventFrame>>,
+    pub(super) background_hubs: std::sync::Mutex<
+        std::collections::HashMap<String, Arc<crate::interactive::SessionBroadcastHub>>,
+    >,
+    pub(super) background_epoch_counter: std::sync::atomic::AtomicU64,
     pub(super) stop_handle: AbortHandle,
     pub(super) stop_signal: AbortSignal,
 }
 
 impl EngineSharedState {
+    pub(super) fn background_hub_for_session(
+        &self,
+        session_id: &str,
+    ) -> Arc<crate::interactive::SessionBroadcastHub> {
+        let mut hubs = self
+            .background_hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(hubs.entry(session_id.to_owned()).or_insert_with(|| {
+            let epoch = self
+                .background_epoch_counter
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Arc::new(crate::interactive::SessionBroadcastHub::new(
+                session_id, epoch,
+            ))
+        }))
+    }
+
+    pub(super) fn publish_background_live_event(&self, event: Arc<RpcEventFrame>) {
+        let hub = self.background_hub_for_session(&event.session_id);
+        let seq = hub.publish_rpc_v2_event(event.event.clone());
+        let stamped = Arc::new(RpcEventFrame {
+            session_id: Arc::clone(&event.session_id),
+            epoch: hub.epoch(),
+            seq,
+            event: event.event.clone(),
+        });
+        let _ = self.live_events_tx.send(stamped);
+    }
+
     pub(super) fn channel_runtime_context(&self) -> ChannelRuntimeContext {
         let sink: Arc<dyn InboxSink> = Arc::new(
             NotifyingInboxSink::new(
@@ -1468,11 +1502,11 @@ impl BoundDaemonRuntime {
         ));
 
         // Wire live session events from the host into both per-run progress actors and
-        // our unified `pi-rpc` v2 broadcast hub for `daemon.sock` and `WSS /v1/ws`.
-        let tx_for_host = state.live_events_tx.clone();
+        // our unified `pi-rpc` v2 `SessionBroadcastHub` + broadcast channel for `daemon.sock` and `WSS /v1/ws`.
+        let state_for_host = Arc::clone(&state);
         state.host.set_live_event_sink(Some(Arc::new(move |event| {
             let _ = progress_tx.send(Arc::clone(&event));
-            let _ = tx_for_host.send(event);
+            state_for_host.publish_background_live_event(event);
         })));
 
         // Start inbound `ChannelPlugin` listeners (`local-webhook`, Feishu, etc.).
@@ -1499,7 +1533,7 @@ impl BoundDaemonRuntime {
         // Start filesystem watcher on schedule directories so newly added/edited schedule jobs
         // wake the zero-poll scheduler immediately without periodic directory polling.
         let timers_dirty = Arc::new(AtomicBool::new(false));
-        let _schedule_watcher = start_schedule_dir_watcher(
+        let mut schedule_watcher = start_schedule_dir_watcher(
             state.timer_ticker.as_ref(),
             Arc::clone(&timers_dirty),
             Arc::clone(&state.wake_notify),
@@ -1573,8 +1607,13 @@ impl BoundDaemonRuntime {
             tokio::pin!(wake_fut);
             wake_fut.as_mut().enable();
 
-            if timers_dirty.swap(false, Ordering::AcqRel) && state.timer_ticker.is_some() {
-                run_timers = true;
+            if timers_dirty.swap(false, Ordering::AcqRel) {
+                if let Some(ref mut watcher) = schedule_watcher {
+                    watcher.rearm_newly_created_roots();
+                }
+                if state.timer_ticker.is_some() {
+                    run_timers = true;
+                }
             }
 
             if run_timers {
@@ -1843,9 +1882,6 @@ impl BoundDaemonRuntime {
                 () = &mut wake_fut => {
                     run_inbox = true;
                     run_outbox = true;
-                    if timers_dirty.swap(false, Ordering::AcqRel) && state.timer_ticker.is_some() {
-                        run_timers = true;
-                    }
                     if state.host.active_in_memory_session_count() > 0 {
                         run_idle = true;
                     }
@@ -1980,37 +2016,70 @@ fn deadline_from_epoch_ms(target_epoch_ms: i64) -> tokio::time::Instant {
     tokio::time::Instant::now() + Duration::from_millis(wait_ms)
 }
 
+struct ScheduleDirWatcher {
+    watcher: notify::RecommendedWatcher,
+    pending_roots: Vec<PathBuf>,
+}
+
+impl ScheduleDirWatcher {
+    fn rearm_newly_created_roots(&mut self) {
+        self.pending_roots.retain(|root| {
+            if root.exists() {
+                // Keep in pending list only if watch registration failed transiently.
+                self.watcher
+                    .watch(root, RecursiveMode::NonRecursive)
+                    .is_err()
+            } else {
+                true
+            }
+        });
+    }
+}
+
 fn start_schedule_dir_watcher(
     timer_ticker: Option<&GlobalTimerTicker>,
     timers_dirty: Arc<AtomicBool>,
     wake_notify: Arc<Notify>,
-) -> Option<notify::RecommendedWatcher> {
+) -> Option<ScheduleDirWatcher> {
     let ticker = timer_ticker?;
     let roots = ticker.watch_roots();
     if roots.is_empty() {
         return None;
     }
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
-            timers_dirty.store(true, Ordering::Release);
-            wake_notify.notify_one();
-        }
+    let mut watcher = notify::recommended_watcher(move |_res: notify::Result<notify::Event>| {
+        // Wake on both normal FS events and watcher overflow/rescan errors so no job is missed.
+        timers_dirty.store(true, Ordering::Release);
+        wake_notify.notify_one();
     })
     .ok()?;
     let mut watched_any = false;
+    let mut pending_roots = Vec::new();
     for root in roots {
-        let target = if root.exists() {
-            root
-        } else if let Some(parent) = root.parent().filter(|p| p.exists()) {
-            parent.to_path_buf()
+        if root.exists() {
+            if watcher.watch(&root, RecursiveMode::NonRecursive).is_ok() {
+                watched_any = true;
+            } else {
+                pending_roots.push(root);
+            }
         } else {
-            continue;
-        };
-        if watcher.watch(&target, RecursiveMode::NonRecursive).is_ok() {
-            watched_any = true;
+            pending_roots.push(root.clone());
+            // Watch the closest existing ancestor so directory creation wakes us to re-arm `root`.
+            let mut ancestor = root.parent();
+            while let Some(parent) = ancestor {
+                if parent.exists() {
+                    if watcher.watch(parent, RecursiveMode::NonRecursive).is_ok() {
+                        watched_any = true;
+                    }
+                    break;
+                }
+                ancestor = parent.parent();
+            }
         }
     }
-    watched_any.then_some(watcher)
+    watched_any.then_some(ScheduleDirWatcher {
+        watcher,
+        pending_roots,
+    })
 }
 
 /// Single-owner Always-On daemon runtime composition root (`daemon.lock`, `state.db`,
@@ -2125,6 +2194,8 @@ impl DaemonRuntime {
                 reload_lock: tokio::sync::Mutex::new(()),
                 wake_notify,
                 live_events_tx,
+                background_hubs: std::sync::Mutex::new(std::collections::HashMap::new()),
+                background_epoch_counter: std::sync::atomic::AtomicU64::new(1),
                 stop_handle,
                 stop_signal,
             });

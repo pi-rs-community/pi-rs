@@ -13,6 +13,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use crate::schema::{RpcEventFrame, RpcStreamEvent, encode_event_frame_ndjson};
+use crate::v1_compat::{RpcProtocolMode, v2_event_to_v1_json};
 
 /// Default maximum buffered outbound bytes per RPC connection (`16 MiB`).
 pub const DEFAULT_RPC_QUEUE_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -34,11 +35,27 @@ pub enum QueuedRpcItem {
 impl QueuedRpcItem {
     /// Encodes this item into wire NDJSON bytes plus any optional flush/write completion ack.
     pub fn into_wire_bytes(self) -> Result<(Vec<u8>, Option<WriteCompletion>), String> {
+        self.into_wire_bytes_with_mode(RpcProtocolMode::V2)
+    }
+
+    /// Encodes this item into wire NDJSON bytes for the requested protocol mode.
+    pub fn into_wire_bytes_with_mode(
+        self,
+        mode: RpcProtocolMode,
+    ) -> Result<(Vec<u8>, Option<WriteCompletion>), String> {
         match self {
-            Self::EventFrame(frame) => {
-                let bytes = encode_event_frame_ndjson(&frame).map_err(|e| e.to_string())?;
-                Ok((bytes, None))
-            }
+            Self::EventFrame(frame) => match mode {
+                RpcProtocolMode::V2 => {
+                    let bytes = encode_event_frame_ndjson(&frame).map_err(|e| e.to_string())?;
+                    Ok((bytes, None))
+                }
+                RpcProtocolMode::V1Compat => {
+                    let v1 = v2_event_to_v1_json(&frame);
+                    let mut bytes = serde_json::to_vec(&v1).map_err(|e| e.to_string())?;
+                    bytes.push(b'\n');
+                    Ok((bytes, None))
+                }
+            },
             Self::RawFrame { bytes, completion } => Ok((bytes, completion)),
         }
     }
@@ -177,6 +194,38 @@ impl BoundedCoalescingQueue {
             }
             space_waiter.await;
         }
+    }
+
+    /// Non-blocking enqueue of a typed [`RpcEventFrame`] for synchronous causal barriers.
+    ///
+    /// Still coalesces adjacent same-stream deltas in place once buffered bytes exceed
+    /// `coalesce_threshold` so synchronous bursts do not defeat coalescing.
+    pub fn enqueue_event_nowait(&self, frame: RpcEventFrame) -> Result<(), String> {
+        let est_bytes = estimate_event_frame_bytes(&frame);
+        let was_empty = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err("RPC output closed".to_owned());
+            }
+            let should_coalesce = state.queued_bytes >= self.coalesce_threshold
+                || state.queued_bytes.saturating_add(est_bytes) > self.max_bytes;
+            if should_coalesce && let Some(delta_len) = can_coalesce_delta_len(&state, &frame) {
+                apply_coalesce(&mut state, frame, delta_len);
+                return Ok(());
+            }
+            let empty = state.items.is_empty();
+            state.queued_bytes = state.queued_bytes.saturating_add(est_bytes);
+            state.peak_queued_bytes = state.peak_queued_bytes.max(state.queued_bytes);
+            state.items.push_back(StoredItem {
+                item: QueuedRpcItem::EventFrame(frame),
+                estimated_bytes: est_bytes,
+            });
+            empty
+        };
+        if was_empty {
+            self.data_notify.notify_one();
+        }
+        Ok(())
     }
 
     /// Non-blocking enqueue for synchronous control/response frames and flush barriers.

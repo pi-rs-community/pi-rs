@@ -108,20 +108,27 @@ pub(crate) async fn run_attach(
     cli: &Cli,
     target: Option<&str>,
     takeover: bool,
+    remote_ws_url: Option<&str>,
+    bearer_token: Option<&str>,
 ) -> Result<AttachExit, String> {
     let agent_dir = cli
         .agent_dir
         .clone()
         .or_else(pi_coding::default_agent_dir)
         .ok_or_else(|| "cannot determine agent directory; pass --agent-dir".to_owned())?;
+    let cwd = cli
+        .cwd
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let options = AttachOptions {
-        agent_dir,
-        remote_ws_url: None,
-        bearer_token: None,
+        agent_dir: agent_dir.clone(),
+        remote_ws_url: remote_ws_url.map(ToOwned::to_owned),
+        bearer_token: bearer_token.map(ToOwned::to_owned),
         target: target.map(ToOwned::to_owned),
         takeover,
         fullscreen: cli.fullscreen_enabled(),
     };
-    let registries = pi_coding::builtin_tool_registries();
+    let registries = pi_coding::builtin_tui_registries(&agent_dir, &cwd, cli.approve);
     pi_daemon_cli::run_attach(&options, registries).await
 }

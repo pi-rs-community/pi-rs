@@ -1588,8 +1588,9 @@ fn starline_renders_pills_from_tui_layout_env_metrics_without_jsonl_hooks() {
             context_window: Some(200_000),
             git_branch: Some("feat/metrics".to_string()),
             session_name: Some("sprint-plan".to_string()),
+            workspace_preset: None,
             thinking_level: Some(ThinkingLevel::High),
-            queued_count: 3,
+            queued_count: Some(3),
         },
         env: &env_store,
     };
@@ -1633,5 +1634,86 @@ fn starline_renders_pills_from_tui_layout_env_metrics_without_jsonl_hooks() {
     );
 
     // Ensure env stays valid after borrow check
-    env.metrics.queued_count = 0;
+    env.metrics.queued_count = Some(0);
+}
+
+#[test]
+fn authoritative_zero_queued_count_clears_stale_queue_and_workspace_preset_renders_from_metrics() {
+    use crate::StarlinePlugin;
+    use crate::runtime_state::test_support::{FakeSessionData, FakeSessionHost};
+
+    let cfg = StarlineConfig {
+        enabled: true,
+        segments: vec![StarlineSegment::Cwd, StarlineSegment::Queue],
+        ..StarlineConfig::default()
+    };
+    let plugin = StarlinePlugin::new(cfg);
+    let runtime = Arc::clone(&plugin.runtime_state);
+    // Simulate stale runtime pending messages while host metrics report authoritative 0 queued.
+    let fake_host = FakeSessionHost::new(FakeSessionData {
+        pending_messages: (
+            vec!["stale-steer".to_owned()],
+            vec!["stale-follow".to_owned()],
+        ),
+        header: Some(
+            serde_json::value::RawValue::from_string(
+                r#"{"pi-rs.workspace":{"preset":"monorepo"}}"#.to_owned(),
+            )
+            .unwrap()
+            .into(),
+        ),
+        ..FakeSessionData::default()
+    });
+    fake_host.bind_to(&runtime);
+    assert_eq!(
+        plugin.session_snapshot().workspace_preset.as_deref(),
+        Some("monorepo"),
+        "on_session_start must preserve workspace_preset from session header instead of wiping it to None"
+    );
+
+    let footer = StarlineFooterRegion::new(Arc::clone(&plugin.ui_state));
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: true },
+        extension_statuses: Vec::new(),
+    };
+    let activities = EmptyActivityLookup;
+    let env_store = Environment::default();
+    let env = TuiLayoutEnv {
+        width: 120,
+        pad: 0,
+        tools_expanded: false,
+        hide_thinking: false,
+        is_running: false,
+        animation_frame: 0,
+        now_ms: 10_000,
+        activities: &activities,
+        density: pi_tui_sdk::PresentationDensity::Comfortable,
+        icon_set: pi_tui_sdk::PresentationIconSet::Ascii,
+        active_provider: "anthropic",
+        active_model: "claude-sonnet-4",
+        expand_hint: "",
+        code_block_indent: "",
+        hyperlinks: false,
+        show_images: false,
+        expanded_tool_max_lines: None,
+        metrics: pi_tui_sdk::TuiSessionMetrics {
+            workspace_preset: Some("attached-preset".to_owned()),
+            queued_count: Some(0),
+            ..Default::default()
+        },
+        env: &env_store,
+    };
+
+    let area = Rect::new(0, 0, 120, 1);
+    let mut buf = Buffer::empty(area);
+    footer.render(area, &mut buf, &env, &host);
+    let rendered: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
+    assert!(
+        !rendered.contains("queued"),
+        "authoritative Some(0) queued_count must suppress stale queued pill: {rendered}"
+    );
+    assert!(
+        rendered.contains("[attached-preset]"),
+        "workspace_preset from env.metrics must render in Cwd pill: {rendered}"
+    );
 }

@@ -194,11 +194,14 @@ fn abi_fingerprints() {
                 ratatui_hash.field("lock-package", pkg_block.as_bytes());
             }
         }
+        let tui_sdk_root = workspace.join("crates/pi-tui-sdk");
+        println!("cargo:rerun-if-changed={}", tui_sdk_root.display());
         let mut ratatui_inputs = Vec::new();
-        collect_abi_inputs(&workspace.join("crates/pi-tui-sdk"), &mut ratatui_inputs);
+        collect_abi_inputs(&tui_sdk_root, &mut ratatui_inputs);
         ratatui_inputs.sort();
         ratatui_inputs.dedup();
         for path in ratatui_inputs {
+            println!("cargo:rerun-if-changed={}", path.display());
             let relative = path.strip_prefix(workspace).unwrap_or(&path);
             ratatui_hash.field("path", relative.to_string_lossy().as_bytes());
             ratatui_hash.field(

@@ -220,6 +220,12 @@ export type RpcPermissionDecision = {
 } | {
   decision: "deny";
   reason?: string | null;
+} | {
+  decision: "dismiss";
+  reason?: string | null;
+} | {
+  decision: "revise";
+  instruction: string;
 };
 
 export type RpcPermissionMode = "default" | "acceptEdits" | "plan" | "auto" | "dontAsk" | "bypass";
@@ -414,6 +420,9 @@ export type RpcStreamEvent = {
   deferredForApproval: boolean;
   error?: string | null;
   type: "run_finished";
+} | {
+  snapshot: unknown;
+  type: "snapshot_resync";
 } | {
   error: string;
   event: string;

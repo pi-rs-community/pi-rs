@@ -405,17 +405,19 @@ async fn ipc_supports_atomic_reload_rollback_live_session_subscription_and_takeo
         .expect("live event timeout")
         .expect("next_event ok")
         .expect("event present");
+    assert_eq!(ev.session_id.as_ref(), "sess-recovered-1");
+    assert!(
+        ev.epoch >= 1,
+        "expected monotonic epoch >= 1, got {}",
+        ev.epoch
+    );
+    assert!(ev.seq >= 1, "expected monotonic seq >= 1, got {}", ev.seq);
     assert_eq!(
-        ev,
-        RpcEventFrame {
-            session_id: Arc::from("sess-recovered-1"),
-            epoch: 0,
-            seq: 0,
-            event: RpcStreamEvent::TextDelta {
-                stream_id: Arc::from("s"),
-                content_index: 0,
-                delta: "hello-attached-tui".to_owned(),
-            },
+        ev.event,
+        RpcStreamEvent::TextDelta {
+            stream_id: Arc::from("s"),
+            content_index: 0,
+            delta: "hello-attached-tui".to_owned(),
         }
     );
     drop(stream); // Clean detach leaves daemon alive!

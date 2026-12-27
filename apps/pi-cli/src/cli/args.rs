@@ -28,6 +28,10 @@ pub struct Cli {
     #[arg(long, value_enum)]
     pub mode: Option<OutputMode>,
 
+    /// Opt in to legacy pi-rpc v1 flat JSON framing instead of native pi-rpc v2 (`--mode rpc` only).
+    #[arg(long)]
+    pub rpc_v1_compat: bool,
+
     /// Serve Agent Client Protocol stable v1 over stdin/stdout.
     #[arg(
         long,
@@ -334,6 +338,12 @@ pub enum CliCommand {
         /// Release the daemon session lease and resume the session locally in-process inside its worktree.
         #[arg(long)]
         takeover: bool,
+        /// Remote Gateway WebSocket URL (`ws://...` or `wss://.../v1/ws`) instead of local `daemon.sock`.
+        #[arg(long, value_name = "WS_URL")]
+        url: Option<String>,
+        /// Remote Gateway device bearer token or one-time WebSocket ticket (`wst_...`).
+        #[arg(long, env = "PI_REMOTE_TOKEN", hide_env_values = true)]
+        token: Option<String>,
     },
 }
 

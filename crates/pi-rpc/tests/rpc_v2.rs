@@ -154,6 +154,12 @@ fn rpc_v2_checked_in_schema_and_typescript_types_are_up_to_date() {
     let ts_path = repo_root.join("packages/rpc-types/index.d.ts");
 
     let expected_schema = generate_rpc_v2_json_schema();
+    let expected_ts = generate_rpc_v2_typescript();
+    if std::env::var_os("PI_RPC_UPDATE_SCHEMA").is_some() {
+        std::fs::write(&schema_path, &expected_schema).unwrap();
+        std::fs::write(&ts_path, &expected_ts).unwrap();
+    }
+
     let actual_schema = std::fs::read_to_string(&schema_path)
         .unwrap_or_else(|e| panic!("missing {}: {e}", schema_path.display()));
     assert_eq!(
@@ -161,7 +167,6 @@ fn rpc_v2_checked_in_schema_and_typescript_types_are_up_to_date() {
         "specs/rpc-v2.schema.json is out of date with pi_rpc::schema"
     );
 
-    let expected_ts = generate_rpc_v2_typescript();
     let actual_ts = std::fs::read_to_string(&ts_path)
         .unwrap_or_else(|e| panic!("missing {}: {e}", ts_path.display()));
     assert_eq!(
@@ -221,4 +226,228 @@ async fn rpc_v2_queue_backpressures_non_delta_frames_when_byte_budget_is_full() 
         .expect("producer must unblock once reader drains")
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn v1_compat_translates_extension_ui_response_permission_response_and_events() {
+    use pi_rpc::schema::RpcPermissionDecision;
+    use pi_rpc::v1_compat::{v1_frame_to_v2_request, v2_event_to_v1_json};
+
+    let ui_req = v1_frame_to_v2_request(
+        br#"{"type":"extension_ui_response","id":"dlg-7","confirmed":true}"#,
+        None,
+    )
+    .expect("extension_ui_response must translate cleanly to RpcCommand::UiResponse");
+    match ui_req.command {
+        RpcCommand::UiResponse { request_id, value } => {
+            assert_eq!(request_id.as_ref(), "dlg-7");
+            assert_eq!(value["confirmed"], serde_json::json!(true));
+        }
+        other => panic!("expected UiResponse, got {other:?}"),
+    }
+
+    let perm_req = v1_frame_to_v2_request(
+        br#"{"type":"permission_response","id":"perm-9","decision":"allow_always","rule":"Bash(git:*)"}"#,
+        None,
+    )
+    .expect("permission_response must translate cleanly to RpcCommand::PermissionResponse");
+    match perm_req.command {
+        RpcCommand::PermissionResponse {
+            request_id,
+            decision,
+        } => {
+            assert_eq!(request_id.as_ref(), "perm-9");
+            assert_eq!(
+                decision,
+                RpcPermissionDecision::AllowAlways {
+                    rule: Some("Bash(git:*)".to_owned()),
+                }
+            );
+        }
+        other => panic!("expected PermissionResponse, got {other:?}"),
+    }
+
+    let settled = v2_event_to_v1_json(&RpcEventFrame {
+        session_id: Arc::from("s1"),
+        epoch: 1,
+        seq: 5,
+        event: RpcStreamEvent::AgentSettled { aborted: true },
+    });
+    assert_eq!(settled["type"], "agent_settled");
+    assert_eq!(settled["aborted"], true);
+
+    let tool_end = v2_event_to_v1_json(&RpcEventFrame {
+        session_id: Arc::from("s1"),
+        epoch: 1,
+        seq: 6,
+        event: RpcStreamEvent::ToolExecutionEnd {
+            tool_call_id: "tc-1".to_owned(),
+            tool_name: "bash".to_owned(),
+            result: serde_json::json!({"content":[]}),
+            is_error: false,
+            duration_ms: Some(12),
+        },
+    });
+    assert_eq!(tool_end["type"], "tool_execution_end");
+    assert_eq!(tool_end["toolCallId"], "tc-1");
+    assert_eq!(tool_end["toolName"], "bash");
+    assert_eq!(tool_end["isError"], false);
+}
+
+#[tokio::test]
+async fn live_rpc_v2_connection_executes_typed_requests_and_coalesces_deltas_through_bounded_queue()
+{
+    use pi_agent::{AgentOptions, PiRuntime};
+    use pi_core::{ModelSpec, StopReason, StreamEvent};
+    use pi_session::{
+        CreateSessionOptions, PreparedSessionGeneration, SessionGenerationRequest, SessionManager,
+        SessionOptions,
+    };
+    use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut events = Vec::with_capacity(804);
+    events.push(StreamEvent::Start {
+        metadata: Box::new(pi_core::ResponseMetadata::new(
+            "scripted".into(),
+            "scripted-model".into(),
+            "scripted",
+            0,
+        )),
+    });
+    events.push(StreamEvent::TextStart { content_index: 0 });
+    for _ in 0..800 {
+        events.push(StreamEvent::TextDelta {
+            content_index: 0,
+            delta: "ab".to_owned(),
+        });
+    }
+    events.push(StreamEvent::TextEnd {
+        content_index: 0,
+        text_signature: None,
+    });
+    events.push(StreamEvent::Done {
+        reason: StopReason::Stop,
+        usage: Box::default(),
+    });
+
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(512);
+    let connection = pi_rpc::ui::RpcConnection::from_io_v2_with_budget(
+        BufReader::new(server_in),
+        server_out,
+        16 * 1024,
+    );
+    let bridge = connection.ui_bridge();
+    let scripted_plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Events(events)]);
+    let provider = scripted_plugin.provider();
+    let mgr = SessionManager::new(move |_req: SessionGenerationRequest| {
+        let provider = Arc::clone(&provider);
+        let bridge = bridge.clone();
+        async move {
+            let model = ModelSpec::new("scripted", "scripted-model", "scripted-model", "scripted");
+            let runtime = PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::from_provider(provider))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: model.id.clone(),
+                    ..AgentOptions::default()
+                })
+                .build()?;
+            Ok(
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_generation(move |generation| bridge.bind_generation(&generation)),
+            )
+        }
+    });
+    let session = mgr
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+
+    let server_task = tokio::spawn(pi_rpc::rpc::run_connection_v2(
+        session,
+        |_, _| Err("unsupported".to_owned()),
+        connection,
+        std::future::pending(),
+        None,
+    ));
+
+    let mut writer = client_in;
+    let state_req = RpcWireEnvelope::Request(RpcRequest {
+        id: Arc::from("r-state"),
+        session_id: None,
+        command: RpcCommand::GetState {},
+    });
+    writer
+        .write_all(format!("{}\n", serde_json::to_string(&state_req).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    let prompt_req = RpcWireEnvelope::Request(RpcRequest {
+        id: Arc::from("r-prompt"),
+        session_id: None,
+        command: RpcCommand::Prompt {
+            message: "go".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+        },
+    });
+    writer
+        .write_all(format!("{}\n", serde_json::to_string(&prompt_req).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+
+    // Intentionally pause reading from client_out briefly so server_out pipe fills
+    // and BoundedCoalescingQueue coalesces consecutive TextDelta frames under backpressure!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let mut lines = BufReader::new(client_out).lines();
+    let mut saw_state_resp = false;
+    let mut saw_prompt_resp = false;
+    let mut saw_settled = false;
+    let mut text = String::new();
+    let mut delta_frames = 0usize;
+
+    while !saw_settled {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("timed out reading v2 RPC output")
+            .unwrap()
+            .expect("EOF before agent_settled");
+        let env: RpcWireEnvelope = serde_json::from_str(&line)
+            .unwrap_or_else(|e| panic!("expected native RpcWireEnvelope v2, got `{line}`: {e}"));
+        match env {
+            RpcWireEnvelope::Response(resp) => {
+                assert!(resp.result.is_ok(), "unexpected RPC error: {resp:?}");
+                if resp.id.as_ref() == "r-state" {
+                    saw_state_resp = true;
+                } else if resp.id.as_ref() == "r-prompt" {
+                    saw_prompt_resp = true;
+                }
+            }
+            RpcWireEnvelope::Event(frame) => match frame.event {
+                RpcStreamEvent::TextDelta { delta, .. } => {
+                    delta_frames += 1;
+                    text.push_str(&delta);
+                }
+                RpcStreamEvent::AgentSettled { .. } => {
+                    saw_settled = true;
+                }
+                _ => {}
+            },
+            RpcWireEnvelope::Request(_) => {}
+        }
+    }
+
+    assert!(saw_state_resp, "missing GetState v2 response");
+    assert!(saw_prompt_resp, "missing Prompt v2 response");
+    assert_eq!(text, "ab".repeat(800), "lossless text concatenation failed");
+    assert!(
+        delta_frames < 800,
+        "expected BoundedCoalescingQueue to coalesce deltas under stalled reader, got {delta_frames} frames"
+    );
+
+    drop(writer);
+    server_task.await.unwrap().unwrap();
 }

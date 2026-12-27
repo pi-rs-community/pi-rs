@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use pi_daemon_store::DaemonError;
@@ -365,10 +366,13 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 }
 
 /// Generates a fresh RFC 5280 X.509 v3 self-signed ECDSA P-256 certificate and
-/// PKCS#8 private key in PEM format.
-pub fn generate_self_signed_p256_pem(
+/// PKCS#8 private key in PEM format valid for the explicit `[not_before_epoch_secs, not_after_epoch_secs]`
+/// UTC window, returning `(cert_pem, key_pem, raw_uncompressed_pubkey_65_bytes)`.
+pub fn generate_self_signed_cert_with_validity(
     extra_san_entries: &[String],
-) -> Result<(String, String), DaemonError> {
+    not_before_epoch_secs: u64,
+    not_after_epoch_secs: u64,
+) -> Result<(String, String, Vec<u8>), DaemonError> {
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
         .map_err(|err| DaemonError::InvalidInput(format!("ECDSA keygen failed: {err}")))?;
@@ -382,8 +386,17 @@ pub fn generate_self_signed_p256_pem(
     serial[0] |= 0x01; // non-zero leading byte
 
     let (dns_sans, ip_sans) = collect_sans(extra_san_entries);
-    let tbs_der =
-        build_tbs_certificate(&serial, key_pair.public_key().as_ref(), &dns_sans, &ip_sans);
+    let not_before_utc = format_utc_time(not_before_epoch_secs);
+    let not_after_utc = format_utc_time(not_after_epoch_secs);
+    let raw_pubkey = key_pair.public_key().as_ref().to_vec();
+    let tbs_der = build_tbs_certificate(
+        &serial,
+        &raw_pubkey,
+        &dns_sans,
+        &ip_sans,
+        &not_before_utc,
+        &not_after_utc,
+    );
 
     let sig = key_pair
         .sign(&rng, &tbs_der)
@@ -397,7 +410,48 @@ pub fn generate_self_signed_p256_pem(
 
     let cert_pem = encode_pem("CERTIFICATE", &cert_der);
     let key_pem = encode_pem("PRIVATE KEY", pkcs8.as_ref());
+    Ok((cert_pem, key_pem, raw_pubkey))
+}
+
+/// Generates a fresh RFC 5280 X.509 v3 self-signed ECDSA P-256 certificate and
+/// PKCS#8 private key in PEM format valid for 365 days relative to current UTC time.
+pub fn generate_self_signed_p256_pem(
+    extra_san_entries: &[String],
+) -> Result<(String, String), DaemonError> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_735_689_600);
+    let not_before = now_secs.saturating_sub(3600);
+    let not_after = now_secs.saturating_add(365 * 24 * 3600);
+    let (cert_pem, key_pem, _) =
+        generate_self_signed_cert_with_validity(extra_san_entries, not_before, not_after)?;
     Ok((cert_pem, key_pem))
+}
+
+fn format_utc_time(epoch_secs: u64) -> [u8; 13] {
+    let secs_of_day = epoch_secs % 86_400;
+    let mut days = (epoch_secs / 86_400) as i64;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    days += 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let doe = (days - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(month <= 2)) as u64;
+    let yy = year % 100;
+
+    let formatted = format!("{yy:02}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z");
+    let mut out = [0u8; 13];
+    out.copy_from_slice(&formatted.as_bytes()[..13]);
+    out
 }
 
 fn collect_sans(extra: &[String]) -> (Vec<String>, Vec<IpAddr>) {
@@ -473,6 +527,8 @@ fn build_tbs_certificate(
     public_key_bytes: &[u8],
     dns_sans: &[String],
     ip_sans: &[IpAddr],
+    not_before_utc: &[u8; 13],
+    not_after_utc: &[u8; 13],
 ) -> Vec<u8> {
     let mut tbs = Vec::with_capacity(512);
 
@@ -485,10 +541,10 @@ fn build_tbs_certificate(
     // issuer Name (CN=pi-daemon.local)
     let name = der_cn_name("pi-daemon.local");
     tbs.extend_from_slice(&name);
-    // validity Validity (2025-01-01 to 2037-12-31 UTCTime)
+    // validity Validity (UTCTime)
     let mut validity = Vec::new();
-    validity.extend_from_slice(&der_tlv(0x17, b"250101000000Z"));
-    validity.extend_from_slice(&der_tlv(0x17, b"371231235959Z"));
+    validity.extend_from_slice(&der_tlv(0x17, not_before_utc));
+    validity.extend_from_slice(&der_tlv(0x17, not_after_utc));
     tbs.extend_from_slice(&der_sequence(&validity));
     // subject Name
     tbs.extend_from_slice(&name);

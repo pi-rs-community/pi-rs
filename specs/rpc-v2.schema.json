@@ -1016,6 +1016,40 @@
           "required": [
             "decision"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "decision": {
+              "type": "string",
+              "const": "dismiss"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "decision": {
+              "type": "string",
+              "const": "revise"
+            },
+            "instruction": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "decision",
+            "instruction"
+          ]
         }
       ]
     },
@@ -2218,6 +2252,20 @@
           "required": [
             "type",
             "deferredForApproval"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "snapshot_resync"
+            },
+            "snapshot": true
+          },
+          "required": [
+            "type",
+            "snapshot"
           ]
         },
         {

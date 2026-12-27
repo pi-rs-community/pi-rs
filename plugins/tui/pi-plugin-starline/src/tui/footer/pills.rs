@@ -163,8 +163,11 @@ pub(super) fn build_pills(
                             .and_then(serde_json::Value::as_str)
                             .map(ToString::to_string)
                     });
-                let preset = env_preset
+                let preset = env
+                    .metrics
+                    .workspace_preset
                     .as_deref()
+                    .or(env_preset.as_deref())
                     .or(snap.workspace_preset.as_deref())
                     .filter(|s| !s.is_empty())
                     .map(|p| format!(" [{p}]"))
@@ -309,12 +312,10 @@ pub(super) fn build_pills(
                 }
             }
             StarlineSegment::Queue => {
-                let count = if env.metrics.queued_count > 0 {
-                    env.metrics.queued_count
-                } else {
+                let count = env.metrics.queued_count.unwrap_or_else(|| {
                     let (queued_steering, queued_follow_up) = runtime.pending_messages();
                     queued_steering.len() + queued_follow_up.len()
-                };
+                });
                 if count > 0 {
                     let icon = if use_nerd { "󰇘 " } else { "Q:" };
                     let accent = resolve_segment_color(cfg, segment, theme, ThemeToken::Warning);

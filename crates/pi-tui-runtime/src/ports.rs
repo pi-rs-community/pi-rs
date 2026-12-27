@@ -249,6 +249,7 @@ pub struct SessionTakeoverTarget {
 pub enum ApprovalDecisionInput {
     AllowOnce,
     AllowSession,
+    AllowAlways { rule: Option<String> },
     Reject { reason: Option<String> },
     Dismiss { reason: Option<String> },
     Revise { instruction: String },
@@ -269,7 +270,23 @@ pub trait SessionPort: Send + Sync {
             mpsc::UnboundedReceiver<RpcEventFrame>,
         ),
         String,
+    > {
+        self.subscribe_from(session_id, None).await
+    }
+
+    async fn subscribe_from(
+        &self,
+        session_id: &str,
+        from_seq: Option<u64>,
+    ) -> Result<
+        (
+            RemoteSessionSnapshot,
+            mpsc::UnboundedReceiver<RpcEventFrame>,
+        ),
+        String,
     >;
+
+    async fn unsubscribe(&self, session_id: &str) -> Result<(), String>;
 
     async fn send_prompt(&self, session_id: &str, text: &str, steer: bool) -> Result<(), String>;
 
@@ -328,9 +345,10 @@ impl SessionPort for LocalSessionPort {
         }])
     }
 
-    async fn subscribe(
+    async fn subscribe_from(
         &self,
         _session_id: &str,
+        _from_seq: Option<u64>,
     ) -> Result<
         (
             RemoteSessionSnapshot,
@@ -391,6 +409,10 @@ impl SessionPort for LocalSessionPort {
         Ok((initial, rx))
     }
 
+    async fn unsubscribe(&self, _session_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn send_prompt(&self, _session_id: &str, text: &str, steer: bool) -> Result<(), String> {
         let input = SessionInput::new(text.to_string());
         if steer {
@@ -449,6 +471,121 @@ pub struct RpcClientSessionPort {
     next_id: Arc<AtomicU64>,
 }
 
+const MAX_RPC_UNIX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+async fn read_bounded_rpc_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+                let take_len = newline_pos + 1;
+                if buf.len().saturating_add(take_len) > max_bytes {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("RPC frame exceeds maximum size ({max_bytes} bytes)"),
+                    ));
+                }
+                buf.extend_from_slice(&available[..newline_pos]);
+                reader.consume(take_len);
+                break;
+            }
+            let chunk_len = available.len();
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("RPC frame exceeds maximum size ({max_bytes} bytes)"),
+                ));
+            }
+            buf.extend_from_slice(available);
+            reader.consume(chunk_len);
+        }
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        return String::from_utf8(buf)
+            .map(Some)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err));
+    }
+}
+
+/// Exchanges a device bearer token for a one-time `/v1/ws` ticket over plain HTTP (`ws://`).
+async fn exchange_ws_ticket_over_http(ws_url: &str, bearer_token: &str) -> Result<String, String> {
+    let parsed =
+        url::Url::parse(ws_url).map_err(|err| format!("invalid websocket URL {ws_url}: {err}"))?;
+    if parsed.scheme() != "ws" {
+        return Err(
+            "passing a raw device bearer token to wss:// requires a one-time ws ticket (`wst_...`) or `?ticket=` query parameter"
+                .to_owned(),
+        );
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("websocket URL {ws_url} has no host"))?;
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let mut stream = tokio::net::TcpStream::connect((host, port))
+        .await
+        .map_err(|err| format!("failed connecting to {host}:{port} for ws-ticket: {err}"))?;
+    let host_header = if parsed.port().is_some() {
+        format!("{host}:{port}")
+    } else {
+        host.to_owned()
+    };
+    let http_req = format!(
+        "POST /v1/auth/ws-ticket HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {bearer_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(http_req.as_bytes())
+        .await
+        .map_err(|err| format!("failed requesting /v1/auth/ws-ticket: {err}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|err| format!("failed flushing /v1/auth/ws-ticket request: {err}"))?;
+
+    use tokio::io::AsyncReadExt as _;
+    let mut resp_bytes = Vec::new();
+    stream
+        .take(64 * 1024)
+        .read_to_end(&mut resp_bytes)
+        .await
+        .map_err(|err| format!("failed reading /v1/auth/ws-ticket response: {err}"))?;
+    let resp_text = String::from_utf8(resp_bytes)
+        .map_err(|err| format!("invalid UTF-8 in /v1/auth/ws-ticket response: {err}"))?;
+    let (head, body) = resp_text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from /v1/auth/ws-ticket".to_owned())?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        return Err(format!(
+            "failed minting one-time WS ticket from /v1/auth/ws-ticket: {status_line} ({})",
+            body.trim()
+        ));
+    }
+    let json_body: Value = serde_json::from_str(body.trim())
+        .map_err(|err| format!("invalid JSON from /v1/auth/ws-ticket: {err}"))?;
+    json_body
+        .get("ticket")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "missing `ticket` field in /v1/auth/ws-ticket response".to_owned())
+}
+
 impl RpcClientSessionPort {
     /// Connects to a local daemon Unix domain socket speaking multiplexed `pi-rpc` v2 NDJSON.
     #[cfg(unix)]
@@ -482,20 +619,11 @@ impl RpcClientSessionPort {
         let subs_reader = Arc::clone(&subscribers);
         tokio::spawn(async move {
             let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        if let Ok(env) = serde_json::from_str::<RpcWireEnvelope>(trimmed) {
-                            dispatch_rpc_envelope(env, &pending_reader, &subs_reader);
-                        }
-                    }
+            while let Ok(Some(line)) =
+                read_bounded_rpc_line(&mut reader, MAX_RPC_UNIX_LINE_BYTES).await
+            {
+                if let Ok(env) = serde_json::from_str::<RpcWireEnvelope>(&line) {
+                    dispatch_rpc_envelope(env, &pending_reader, &subs_reader);
                 }
             }
             pending_reader
@@ -517,15 +645,31 @@ impl RpcClientSessionPort {
     }
 
     /// Connects to a Remote Gateway WebSocket (`ws://` or `wss://` `/v1/ws`) speaking `pi-rpc` v2.
-    pub async fn connect_ws(url: &str, bearer_token: Option<&str>) -> Result<Self, String> {
+    ///
+    /// `token_or_ticket` accepts either a one-time WebSocket ticket (`wst_...`, sent directly in
+    /// `Sec-WebSocket-Protocol: pi-ticket.<t>`) or a device bearer token (exchanged via
+    /// `POST /v1/auth/ws-ticket` before upgrading). URLs already carrying `?ticket=...` are
+    /// upgraded directly.
+    pub async fn connect_ws(url: &str, token_or_ticket: Option<&str>) -> Result<Self, String> {
+        let has_query_ticket = url::Url::parse(url)
+            .ok()
+            .is_some_and(|u| u.query_pairs().any(|(k, v)| k == "ticket" && !v.is_empty()));
+        let ticket = match token_or_ticket.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(_) if has_query_ticket => None,
+            Some(tok) if tok.starts_with("wst_") => Some(tok.to_owned()),
+            Some(bearer) => Some(exchange_ws_ticket_over_http(url, bearer).await?),
+            None => None,
+        };
+
         let mut req = url
             .into_client_request()
             .map_err(|err| format!("invalid websocket URL {url}: {err}"))?;
-        if let Some(token) = bearer_token.filter(|t| !t.trim().is_empty()) {
-            let header = format!("Bearer {token}")
+        if let Some(ticket) = ticket {
+            let subprotocol = format!("pi-ticket.{ticket}")
                 .parse()
-                .map_err(|err| format!("invalid authorization header: {err}"))?;
-            req.headers_mut().insert("Authorization", header);
+                .map_err(|err| format!("invalid Sec-WebSocket-Protocol header: {err}"))?;
+            req.headers_mut()
+                .insert("Sec-WebSocket-Protocol", subprotocol);
         }
         let (ws_stream, _) = tokio_tungstenite::connect_async(req)
             .await
@@ -622,12 +766,6 @@ fn dispatch_rpc_envelope(env: RpcWireEnvelope, pending: &PendingMap, subscribers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(tx) = subs.get(frame.session_id.as_ref()) {
-                if tx.send(frame).is_err() {
-                    // drop dead subscriber lazily on next subscribe
-                }
-            } else if subs.len() == 1
-                && let Some((_, tx)) = subs.iter().next()
-            {
                 let _ = tx.send(frame);
             }
         }
@@ -656,9 +794,10 @@ impl SessionPort for RpcClientSessionPort {
         }
     }
 
-    async fn subscribe(
+    async fn subscribe_from(
         &self,
         session_id: &str,
+        from_seq: Option<u64>,
     ) -> Result<
         (
             RemoteSessionSnapshot,
@@ -672,12 +811,19 @@ impl SessionPort for RpcClientSessionPort {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.to_string(), tx.clone());
 
-        let data = self
-            .send_command(
-                Some(session_id),
-                RpcCommand::SubscribeSession { from_seq: None },
-            )
-            .await?;
+        let data = match self
+            .send_command(Some(session_id), RpcCommand::SubscribeSession { from_seq })
+            .await
+        {
+            Ok(data) => data,
+            Err(err) => {
+                self.subscribers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(session_id);
+                return Err(err);
+            }
+        };
 
         match data {
             RpcData::SessionSubscribed {
@@ -697,8 +843,25 @@ impl SessionPort for RpcClientSessionPort {
                 let parsed = parse_remote_snapshot(resolved_id.as_ref(), epoch, seq, &snapshot);
                 Ok((parsed, rx))
             }
-            other => Err(format!("unexpected subscribe_session response: {other:?}")),
+            other => {
+                self.subscribers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(session_id);
+                Err(format!("unexpected subscribe_session response: {other:?}"))
+            }
         }
+    }
+
+    async fn unsubscribe(&self, session_id: &str) -> Result<(), String> {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
+        let _ = self
+            .send_command(Some(session_id), RpcCommand::UnsubscribeSession {})
+            .await?;
+        Ok(())
     }
 
     async fn send_prompt(&self, session_id: &str, text: &str, steer: bool) -> Result<(), String> {
@@ -734,13 +897,14 @@ impl SessionPort for RpcClientSessionPort {
         let wire_decision = match decision {
             ApprovalDecisionInput::AllowOnce => RpcPermissionDecision::AllowOnce,
             ApprovalDecisionInput::AllowSession => RpcPermissionDecision::AllowSession,
+            ApprovalDecisionInput::AllowAlways { rule } => {
+                RpcPermissionDecision::AllowAlways { rule }
+            }
             ApprovalDecisionInput::Reject { reason } => RpcPermissionDecision::Deny { reason },
-            ApprovalDecisionInput::Dismiss { reason } => RpcPermissionDecision::Deny {
-                reason: Some(reason.unwrap_or_else(|| "dismissed".to_string())),
-            },
-            ApprovalDecisionInput::Revise { instruction } => RpcPermissionDecision::Deny {
-                reason: Some(format!("revise: {instruction}")),
-            },
+            ApprovalDecisionInput::Dismiss { reason } => RpcPermissionDecision::Dismiss { reason },
+            ApprovalDecisionInput::Revise { instruction } => {
+                RpcPermissionDecision::Revise { instruction }
+            }
         };
         let _ = self
             .send_command(
@@ -777,6 +941,15 @@ impl SessionPort for RpcClientSessionPort {
             )),
         }
     }
+}
+
+pub(crate) fn parse_remote_snapshot_public(
+    session_id: &str,
+    epoch: u64,
+    seq: u64,
+    value: &Value,
+) -> RemoteSessionSnapshot {
+    parse_remote_snapshot(session_id, epoch, seq, value)
 }
 
 fn parse_remote_snapshot(

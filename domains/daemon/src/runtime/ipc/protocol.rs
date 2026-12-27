@@ -599,45 +599,67 @@ where
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) async fn read_bounded_ndjson_line<R>(
+    reader: &mut R,
+) -> Result<Option<String>, DaemonError>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+                let take_len = newline_pos + 1;
+                if buf.len().saturating_add(take_len) > MAX_IPC_FRAME_BYTES {
+                    return Err(DaemonError::InvalidInput(format!(
+                        "IPC frame exceeds maximum size ({MAX_IPC_FRAME_BYTES} bytes)"
+                    )));
+                }
+                buf.extend_from_slice(&available[..newline_pos]);
+                reader.consume(take_len);
+                break;
+            }
+            let chunk_len = available.len();
+            if buf.len().saturating_add(chunk_len) > MAX_IPC_FRAME_BYTES {
+                return Err(DaemonError::InvalidInput(format!(
+                    "IPC frame exceeds maximum size ({MAX_IPC_FRAME_BYTES} bytes)"
+                )));
+            }
+            buf.extend_from_slice(available);
+            reader.consume(chunk_len);
+        }
+
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8(buf).map_err(|err| {
+            DaemonError::InvalidInput(format!("IPC frame is not valid UTF-8: {err}"))
+        })?;
+        return Ok(Some(line));
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn read_ndjson_frame<R, T>(reader: &mut R) -> Result<Option<T>, DaemonError>
 where
     R: AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
-    let mut buf = Vec::new();
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
-            let take_len = newline_pos + 1;
-            if buf.len().saturating_add(take_len) > MAX_IPC_FRAME_BYTES {
-                return Err(DaemonError::InvalidInput(format!(
-                    "IPC frame exceeds maximum size ({MAX_IPC_FRAME_BYTES} bytes)"
-                )));
-            }
-            buf.extend_from_slice(&available[..newline_pos]);
-            reader.consume(take_len);
-            break;
-        }
-        let chunk_len = available.len();
-        if buf.len().saturating_add(chunk_len) > MAX_IPC_FRAME_BYTES {
-            return Err(DaemonError::InvalidInput(format!(
-                "IPC frame exceeds maximum size ({MAX_IPC_FRAME_BYTES} bytes)"
-            )));
-        }
-        buf.extend_from_slice(available);
-        reader.consume(chunk_len);
-    }
-
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    let decoded = serde_json::from_slice::<T>(&buf)
+    let Some(line) = read_bounded_ndjson_line(reader).await? else {
+        return Ok(None);
+    };
+    let decoded = serde_json::from_str::<T>(&line)
         .map_err(|err| DaemonError::InvalidInput(format!("malformed IPC JSON frame: {err}")))?;
     Ok(Some(decoded))
 }

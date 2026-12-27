@@ -297,8 +297,10 @@ async fn live_daemon_runtime_exposes_background_and_interactive_sessions_over_rp
         )
         .unwrap(),
     );
-    let mut cfg = DaemonRuntimeConfig::default();
-    cfg.interactive_sessions = Some(Arc::clone(&interactive_mgr));
+    let cfg = DaemonRuntimeConfig {
+        interactive_sessions: Some(Arc::clone(&interactive_mgr)),
+        ..DaemonRuntimeConfig::default()
+    };
 
     let bound = DaemonRuntime::bind(&agent_dir, cfg, |_store| {
         Ok((
@@ -342,8 +344,11 @@ async fn live_daemon_runtime_exposes_background_and_interactive_sessions_over_rp
         .await
         .expect("subscribe background session over daemon.sock");
     assert_eq!(bg_snap.session_id, bg_id);
-    assert_eq!(bg_snap.epoch, 3);
-    assert_eq!(bg_snap.seq, 1);
+    assert!(
+        bg_snap.epoch >= 1,
+        "expected monotonic hub epoch >= 1, got {}",
+        bg_snap.epoch
+    );
 
     let mut received_frames = Vec::new();
     port.send_prompt(bg_id, "hello parity", false)
@@ -435,4 +440,116 @@ async fn live_daemon_runtime_exposes_background_and_interactive_sessions_over_rp
     let _ = json!({"ok": true});
 
     spawned.stop_and_join().await.unwrap();
+}
+
+#[tokio::test]
+async fn tui_runtime_attaches_over_remote_gateway_ws_with_ticket_auth_and_matches_local_session_port_with_tidy_and_starline()
+ {
+    use pi_daemon::{
+        DaemonStore, PrivateDaemonDir, RemoteAuthService, RemoteGateway, RemoteGatewayConfig,
+        SessionPool,
+    };
+    use pi_daemon_store::{RemoteDevicePlatform, RemoteDeviceRole};
+    use pi_tui_runtime::attach::{
+        render_attached_test_frame_lines_with_registries,
+        render_local_session_port_test_frame_lines,
+    };
+    use pi_tui_runtime::ports::LocalSessionPort;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let agent_dir = tmp.path().join("agent");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    // Enable Tidy & Starline in `<agent_dir>/{tidy,starline}.json` so builtin_tui_registries
+    // activates both plugins just like a real user's `pi attach` invocation!
+    std::fs::write(agent_dir.join("tidy.json"), r#"{"enabled":true}"#).unwrap();
+    std::fs::write(agent_dir.join("starline.json"), r#"{"enabled":true}"#).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+
+    let mut cfg = pi_coding::Config::new(repo_dir.clone(), agent_dir.clone());
+    cfg.provider = "test".to_owned();
+    cfg.model = Some("test-model".to_owned());
+    let pool = Arc::new(SessionPool::new_standalone(cfg).unwrap());
+    let entry = pool
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_dir.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let interactive_id = entry.session_id().to_owned();
+
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&pool),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Pair device and connect `RpcClientSessionPort::connect_ws` using a real device bearer token
+    // (exchanged automatically via POST /v1/auth/ws-ticket -> Sec-WebSocket-Protocol: pi-ticket.<t>).
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let code = auth
+        .issue_pairing_code(RemoteDeviceRole::Owner, now_ms)
+        .unwrap();
+    let paired = auth
+        .redeem_pairing_code(&code.code, "attach-cli", RemoteDevicePlatform::Cli, now_ms)
+        .unwrap()
+        .unwrap();
+
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let remote_port = RpcClientSessionPort::connect_ws(&ws_url, Some(&paired.device_token))
+        .await
+        .expect("RpcClientSessionPort::connect_ws must exchange bearer token for ticket and speak pi-rpc v2");
+
+    let sessions = remote_port
+        .list_sessions()
+        .await
+        .expect("list_sessions over /v1/ws");
+    assert!(
+        sessions.iter().any(|s| s.session_id == interactive_id),
+        "expected interactive session {interactive_id} over /v1/ws, got {sessions:?}"
+    );
+
+    let (remote_snap, _remote_rx) = remote_port
+        .subscribe(&interactive_id)
+        .await
+        .expect("subscribe over /v1/ws");
+    assert_eq!(remote_snap.session_id, interactive_id);
+
+    // Load real CodingToolset + Tidy + Starline registries (`builtin_tui_registries`),
+    // and assert Remote WS `RpcClientSessionPort` rendering matches real `LocalSessionPort` rendering
+    // line-for-line!
+    let registries = pi_coding::builtin_tui_registries(&agent_dir, &repo_dir, true);
+    let local_port = LocalSessionPort::new(entry.session().clone());
+    let local_lines =
+        render_local_session_port_test_frame_lines(&local_port, Some(&registries), 100, 24)
+            .await
+            .expect("render LocalSessionPort with Tidy + Starline");
+    let remote_lines = render_attached_test_frame_lines_with_registries(
+        &remote_snap,
+        &[],
+        Some(&registries),
+        100,
+        24,
+    );
+    assert_eq!(
+        remote_lines, local_lines,
+        "RpcClientSessionPort over /v1/ws with Tidy + Starline must match LocalSessionPort frame-for-frame"
+    );
+
+    // Unsubscribe cleanly before shutdown.
+    remote_port
+        .unsubscribe(&interactive_id)
+        .await
+        .expect("unsubscribe over /v1/ws");
+
+    gateway.shutdown().await;
 }

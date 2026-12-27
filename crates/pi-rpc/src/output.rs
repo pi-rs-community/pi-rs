@@ -7,15 +7,17 @@ use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::queue::BoundedCoalescingQueue;
+use crate::queue::{BoundedCoalescingQueue, DEFAULT_RPC_QUEUE_MAX_BYTES};
 use crate::raw_frame::RpcRequestId;
 use crate::schema::{RpcEventFrame, RpcResponse, encode_response_ndjson};
+use crate::v1_compat::RpcProtocolMode;
 
 type Completion = oneshot::Sender<Result<(), String>>;
 type StdoutFrame = (Vec<u8>, Option<Completion>);
 
 struct Output {
     queue: Arc<BoundedCoalescingQueue>,
+    protocol_mode: RpcProtocolMode,
     worker: tokio::task::JoinHandle<()>,
     closed: watch::Receiver<bool>,
 }
@@ -183,20 +185,52 @@ fn write_fd(
 }
 
 impl RpcOutput {
-    pub(crate) fn new() -> Self {
-        Self::with_destination(Destination::stdout())
+    pub(crate) fn new_with_mode(protocol_mode: RpcProtocolMode) -> Self {
+        Self::with_destination(
+            Destination::stdout(),
+            DEFAULT_RPC_QUEUE_MAX_BYTES,
+            protocol_mode,
+        )
     }
 
     pub(crate) fn with_writer(writer: impl AsyncWrite + Unpin + Send + 'static) -> Self {
-        Self::with_destination(Destination::Writer(Box::new(writer)))
+        Self::with_writer_and_budget(
+            writer,
+            DEFAULT_RPC_QUEUE_MAX_BYTES,
+            RpcProtocolMode::V1Compat,
+        )
+    }
+
+    pub(crate) fn with_writer_and_budget(
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+        max_bytes: usize,
+        protocol_mode: RpcProtocolMode,
+    ) -> Self {
+        Self::with_destination(
+            Destination::Writer(Box::new(writer)),
+            max_bytes,
+            protocol_mode,
+        )
     }
 
     pub(crate) fn with_channel(tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
-        Self::with_destination(Destination::Channel(tx))
+        Self::with_destination(
+            Destination::Channel(tx),
+            DEFAULT_RPC_QUEUE_MAX_BYTES,
+            RpcProtocolMode::V1Compat,
+        )
     }
 
-    fn with_destination(mut destination: Destination) -> Self {
-        let queue = BoundedCoalescingQueue::with_default_budget();
+    pub(crate) fn protocol_mode(&self) -> RpcProtocolMode {
+        self.0.protocol_mode
+    }
+
+    fn with_destination(
+        mut destination: Destination,
+        max_bytes: usize,
+        protocol_mode: RpcProtocolMode,
+    ) -> Self {
+        let queue = Arc::new(BoundedCoalescingQueue::new(max_bytes));
         let worker_queue = Arc::clone(&queue);
         let (closing, closed) = watch::channel(false);
         let coalesce = !matches!(destination, Destination::Channel(_));
@@ -205,15 +239,16 @@ impl RpcOutput {
                 if !coalesce {
                     let mut failed = false;
                     for item in items {
-                        let (bytes, completion) = match item.into_wire_bytes() {
-                            Ok(pair) => pair,
-                            Err(err) => {
-                                worker_queue.close();
-                                let _ = closing.send(true);
-                                let _ = err;
-                                return;
-                            }
-                        };
+                        let (bytes, completion) =
+                            match item.into_wire_bytes_with_mode(protocol_mode) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    worker_queue.close();
+                                    let _ = closing.send(true);
+                                    let _ = err;
+                                    return;
+                                }
+                            };
                         let result = destination.write(bytes, completion.is_some()).await;
                         failed = result.is_err();
                         if let Some(completion) = completion {
@@ -232,7 +267,7 @@ impl RpcOutput {
                 let mut batch = Vec::new();
                 let mut completions = Vec::new();
                 for item in items {
-                    match item.into_wire_bytes() {
+                    match item.into_wire_bytes_with_mode(protocol_mode) {
                         Ok((bytes, completion)) => {
                             batch.extend_from_slice(&bytes);
                             if let Some(completion) = completion {
@@ -265,6 +300,7 @@ impl RpcOutput {
         });
         Self(Arc::new(Output {
             queue,
+            protocol_mode,
             worker,
             closed,
         }))
@@ -328,12 +364,23 @@ impl RpcOutput {
         self.0.queue.enqueue_raw_nowait(prepared.0, completion)
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn enqueue_v2_event(&self, frame: RpcEventFrame) -> Result<(), String> {
         self.0.queue.enqueue_event(frame).await
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn enqueue_v2_event_nowait(&self, frame: RpcEventFrame) -> Result<(), String> {
+        self.0.queue.enqueue_event_nowait(frame)
+    }
+
+    pub(crate) async fn enqueue_raw_bounded(&self, bytes: Vec<u8>) -> Result<(), String> {
+        self.0.queue.enqueue_raw(bytes, None).await
+    }
+
+    pub(crate) fn enqueue_v2_response_nowait(&self, response: &RpcResponse) -> Result<(), String> {
+        let bytes = encode_response_ndjson(response).map_err(|err| err.to_string())?;
+        self.0.queue.enqueue_raw_nowait(bytes, None)
+    }
+
     pub(crate) async fn emit_v2_response(&self, response: &RpcResponse) -> Result<(), String> {
         let bytes = encode_response_ndjson(response).map_err(|err| err.to_string())?;
         let (completion, result) = oneshot::channel();
@@ -376,7 +423,10 @@ impl RpcOutput {
 
     pub(crate) async fn emit_prepared(&self, prepared: PreparedRpcWrite) -> Result<(), String> {
         let (completion, result) = oneshot::channel();
-        self.send_prepared(prepared, Some(completion))?;
+        self.0
+            .queue
+            .enqueue_raw(prepared.0, Some(completion))
+            .await?;
         result.await.map_err(|_| "RPC output closed".to_string())?
     }
 
@@ -385,7 +435,8 @@ impl RpcOutput {
         let (completion, result) = oneshot::channel();
         self.0
             .queue
-            .enqueue_raw_nowait(Vec::new(), Some(completion))?;
+            .enqueue_raw(Vec::new(), Some(completion))
+            .await?;
         result.await.map_err(|_| "RPC output closed".to_string())?
     }
 }

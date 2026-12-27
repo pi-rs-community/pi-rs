@@ -103,7 +103,9 @@ impl PairRedeemRateLimiter {
                 now.duration_since(bucket.last_refill) < Duration::from_secs(300)
             });
             if map.len() >= PAIR_REDEEM_MAX_TRACKED_IPS {
-                map.clear();
+                // Fail closed for untracked IPs while saturated so IP-spray attacks
+                // can never reset active rate-limit buckets.
+                return false;
             }
         }
         let bucket = map.entry(ip).or_insert_with(|| TokenBucket {
@@ -352,7 +354,16 @@ impl RemoteGateway {
                             match ev {
                                 Ok(frame) => {
                                     inv_interactive.publish_background_event(&frame).await;
-                                    inv_interactive.invalidate_discovered_projects_cache().await;
+                                    if matches!(
+                                        frame.event,
+                                        pi_rpc::schema::RpcStreamEvent::RunStarted { .. }
+                                            | pi_rpc::schema::RpcStreamEvent::RunFinished { .. }
+                                            | pi_rpc::schema::RpcStreamEvent::AgentEnd { .. }
+                                            | pi_rpc::schema::RpcStreamEvent::AgentSettled { .. }
+                                            | pi_rpc::schema::RpcStreamEvent::SessionInfoChanged { .. }
+                                    ) {
+                                        inv_interactive.invalidate_discovered_projects_cache().await;
+                                    }
                                 }
                                 Err(broadcast::error::RecvError::Lagged(_)) => {
                                     inv_interactive.invalidate_discovered_projects_cache().await;
