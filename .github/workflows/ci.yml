@@ -86,6 +86,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.3
@@ -99,6 +102,9 @@ jobs:
       - name: Synchronize inherited workspace versions in Cargo.lock
         working-directory: packages/pi
         run: npm run --silent release:sync-lock
+
+      - name: Check dependency bans
+        run: cargo deny --locked check bans
 
       - name: Check formatting
         run: cargo fmt --all -- --check

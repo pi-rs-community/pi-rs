@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }
-base64 = "0.23.1"
+base64.workspace = true
 fs2 = "0.4.3"
 futures.workspace = true
 pi.workspace = true
@@ -41,18 +41,18 @@ pi-session-jsonl.workspace = true
 pi-settings.workspace = true
 pi-utils.workspace = true
 pi-workspace = { workspace = true, features = ["plugin", "session"] }
-regex = "1.13.1"
+regex.workspace = true
 ring = "0.17.14"
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11.3"
-tempfile = "3.21.0"
+sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
-tokio-rustls = "0.26.6"
+tokio-rustls.workspace = true
 unicode-normalization = "0.1.25"
-uuid = { version = "1.18.1", features = ["v4", "v7"] }
+uuid = { workspace = true, features = ["v4", "v7"] }
 
 [dev-dependencies]
 reqwest.workspace = true
-tokio-tungstenite = "0.29.0"
+tokio-tungstenite.workspace = true

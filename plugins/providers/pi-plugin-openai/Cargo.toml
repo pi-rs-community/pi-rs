@@ -15,18 +15,18 @@ fs2 = "0.4.3"
 pi-core.workspace = true
 pi-provider.workspace = true
 pi-utils.workspace = true
-base64 = "0.23.1"
+base64.workspace = true
 rand = "0.10.5"
-regex = "1"
-sha2 = "0.11.3"
-uuid = "1.18.1"
+regex.workspace = true
+sha2.workspace = true
+uuid.workspace = true
 reqwest = { workspace = true, features = ["form"] }
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3.21.0"
+tempfile.workspace = true
 time = { version = "0.3", features = ["formatting"] }
 tokio.workspace = true
-tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite.workspace = true
 
 [dev-dependencies]
 dotenvy.workspace = true
