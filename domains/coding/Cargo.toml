@@ -56,8 +56,9 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.21.0"
 thiserror.workspace = true
-tokio.workspace = true
-uuid = { version = "1.18.1", features = ["v7"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
+url.workspace = true
+uuid = { version = "1.18.1", features = ["v4", "v7"] }
 
 [dev-dependencies]
 axum = "0.8"
@@ -68,6 +69,7 @@ pi-bench = { path = "../../crates/pi-bench" }
 pi-provider-catalog.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true
+reqwest.workspace = true
 tempfile.workspace = true
 
 [[bench]]

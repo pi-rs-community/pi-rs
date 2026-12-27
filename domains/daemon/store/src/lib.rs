@@ -8,6 +8,7 @@
 //! Quiet Hours, anti-nag ledger), host outbox/thread tools, signal router state, remote auth,
 //! and daily terminal-row retention GC.
 
+pub mod cli_types;
 pub mod inbox;
 pub mod memory;
 pub mod outbox;
@@ -25,6 +26,10 @@ pub use storage::fs_guard;
 
 use std::path::PathBuf;
 
+pub use cli_types::{
+    DaemonDevicesAction, DaemonDreamAction, DaemonHostCommand, DaemonServiceAction,
+    DaemonSignalsAction, DaemonWorktreeAction,
+};
 pub use inbox::{
     AdmitOutcome, DEDUPE_TTL_MS, DEFAULT_ALERT_COALESCE_WINDOW_MS, DurableInbox, InboxClaim,
     InboxQueueCounts, MAX_COALESCED_PROMPTS, MidRunPromptMode, OwnerPrecheckOutcome,

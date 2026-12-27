@@ -5,6 +5,7 @@
 //! [`pi_coding`] host runner, event-driven zero-wake [`DaemonRuntime`], unified
 //! `pi-rpc` v2 [`SessionPool`], and hardened HTTPS/WSS [`RemoteGateway`].
 
+pub mod cli_host;
 pub mod host;
 pub mod interactive;
 pub mod remote;

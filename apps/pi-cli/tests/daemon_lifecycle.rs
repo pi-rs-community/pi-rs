@@ -1964,7 +1964,7 @@ async fn cli_daemon_direct_single_writer_logs_and_service_managed_fatal_error_li
     );
     let logs_stdout = String::from_utf8_lossy(&logs_out.stdout);
     assert!(
-        logs_stdout.contains("[daemon.lifecycle] daemon engine started"),
+        logs_stdout.contains("[daemon.lifecycle] daemon runtime started"),
         "pi daemon logs must display live startup line: {logs_stdout}"
     );
     assert!(!logs_stdout.contains(SENTINEL_SECRET));
@@ -1976,11 +1976,11 @@ async fn cli_daemon_direct_single_writer_logs_and_service_managed_fatal_error_li
     let log_path = agent_dir.join("daemon").join("daemon.log");
     let log_contents = fs::read_to_string(&log_path).expect("daemon.log must exist");
     assert!(
-        log_contents.contains("[daemon.lifecycle] daemon engine started"),
+        log_contents.contains("[daemon.lifecycle] daemon runtime started"),
         "DaemonLogWriter must emit structured startup log: {log_contents}"
     );
     assert!(
-        log_contents.contains("[daemon.lifecycle] daemon engine stopped"),
+        log_contents.contains("[daemon.lifecycle] daemon runtime stopped"),
         "DaemonLogWriter must emit structured shutdown log: {log_contents}"
     );
     assert!(!log_contents.contains(SENTINEL_SECRET));

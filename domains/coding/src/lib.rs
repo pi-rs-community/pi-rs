@@ -4,9 +4,12 @@
 //! Coding product composition for the shared Pi runtime and session framework.
 
 mod auth;
+pub mod doctor;
 pub mod dreaming;
 mod generation;
 mod host;
+pub mod mcp_cli;
+pub mod memory_cli;
 pub mod plugins;
 mod prompt;
 mod raw_json;
@@ -17,7 +20,14 @@ pub mod skills;
 #[cfg(test)]
 mod test_support;
 
-pub use auth::{check_auth, modify_credentials, read_credentials, read_stored_credential};
+pub use auth::{
+    AuthPrompter, AuthProviderInfo, NativeMcpOAuthHost, check_auth, is_oauth_authenticated,
+    login_provider_catalog, logout_provider_catalog, modify_credentials, oauth_supported,
+    oauth_supported_in, open_browser, provider_catalog, radius_oauth_gateway, read_credentials,
+    read_stored_credential, run_amazon_bedrock_auth_with, run_cloudflare_auth_with,
+    run_google_vertex_auth_with, run_login_with_prompter, run_logout, run_provider_oauth_with,
+    validate_environment_value, validate_provider_id,
+};
 pub use dreaming::{
     CodingDreamHostFactory, CodingDreamSessionHost, DreamWarningSink, build_coding_dream_service,
     run_coding_wiki_dream,

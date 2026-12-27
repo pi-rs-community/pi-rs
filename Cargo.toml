@@ -10,6 +10,7 @@ members = [
     "crates/pi-tui-sdk",
     "crates/pi-markdown",
     "crates/pi-tui-kit",
+    "crates/pi-tui-runtime",
     "crates/pi-media",
     "crates/pi-agent",
     "crates/pi-session-core",
@@ -23,6 +24,7 @@ members = [
     "domains/coding",
     "domains/coding/eval",
     "domains/daemon",
+    "domains/daemon/cli",
     "domains/daemon/channel-sdk",
     "domains/daemon/channel-kit",
     "domains/daemon/store",
@@ -57,6 +59,7 @@ members = [
     "domains/coding/plugins/features/pi-plugin-session-transfer",
     "domains/coding/plugins/features/pi-plugin-memory-hermes",
     "domains/coding/plugins/features/pi-plugin-schedule",
+    "tests/cli-integration",
 ]
 resolver = "2"
 
@@ -120,6 +123,7 @@ pi-provider-core = { path = "crates/pi-provider-core" }
 pi-tui-sdk = { path = "crates/pi-tui-sdk" }
 pi-markdown = { path = "crates/pi-markdown" }
 pi-tui-kit = { path = "crates/pi-tui-kit" }
+pi-tui-runtime = { path = "crates/pi-tui-runtime" }
 pi-channel-sdk = { path = "domains/daemon/channel-sdk" }
 pi-channel-kit = { path = "domains/daemon/channel-kit" }
 pi-media = { path = "crates/pi-media" }
@@ -143,6 +147,7 @@ pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
 pi-mcp = { path = "crates/pi-mcp" }
 pi-daemon = { path = "domains/daemon" }
+pi-daemon-cli = { path = "domains/daemon/cli" }
 pi-daemon-store = { path = "domains/daemon/store" }
 pi-plugin-feishu = { path = "domains/daemon/plugins/channels/pi-plugin-feishu" }
 pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }

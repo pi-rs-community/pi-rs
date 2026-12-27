@@ -729,6 +729,7 @@ fn headless_products_exclude_tui_plugins() {
         "pi-plugin-tidy",
         "pi-plugin-starline",
         "pi-tui-kit",
+        "pi-tui-runtime",
         "pi-markdown",
     ];
 
@@ -915,8 +916,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let metadata = load_workspace_metadata();
     let member_count = metadata.workspace_members.len();
     assert!(
-        member_count <= 57,
-        "Tranche 3 Task 3 workspace crate count ceiling exceeded: found {member_count} members (expected <= 57)"
+        member_count <= 60,
+        "Tranche 3 Task 4 workspace crate count ceiling exceeded: found {member_count} members (expected <= 60)"
     );
 
     let core_and_plugin_ids = metadata
@@ -944,8 +945,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
         .collect::<HashSet<_>>();
     let (full_workspace_edges, full_workspace_path) =
         longest_internal_normal_chain(&metadata, &all_workspace_ids);
-    // With `--all-features` enabled (`pi-cli/daemon`), outer product/app/binding shells add
-    // `pi-napi -> pi-cli -> pi-daemon -> pi-coding` (4 hops) above the 6-edge core+plugin DAG.
+    // Outer product/app/binding shells add `pi-napi -> pi-cli -> pi-daemon -> pi-coding` (4 hops)
+    // above the 6-edge core+plugin DAG.
     assert!(
         full_workspace_edges <= 10,
         "Full workspace (--all-features) internal normal DAG depth exceeded 10 edges (found {full_workspace_edges}): {}",

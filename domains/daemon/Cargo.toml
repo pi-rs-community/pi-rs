@@ -10,6 +10,7 @@ publish = false
 async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
+chrono = "0.4.42"
 fs2 = "0.4.3"
 futures.workspace = true
 notify = "8.2.2"
@@ -25,6 +26,8 @@ pi-channel-sdk.workspace = true
 pi-contract.workspace = true
 pi-coding-tools.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
+pi-plugin-feishu.workspace = true
+pi-plugin-manager = { workspace = true, default-features = false, features = ["channel"] }
 pi-mcp.workspace = true
 pi-plugin-memory.workspace = true
 pi-plugin-schedule.workspace = true
@@ -42,13 +45,15 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-rustls.workspace = true
 unicode-normalization = "0.1.25"
 uuid = { workspace = true, features = ["v4", "v7"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
-pi-plugin-manager = { workspace = true, default-features = false, features = ["abi"] }
 pi-provider-core.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

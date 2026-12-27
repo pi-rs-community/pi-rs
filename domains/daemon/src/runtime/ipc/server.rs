@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pi_channel_sdk::{
     ApprovalAction, ChannelLogLevel, ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy,
@@ -8,16 +11,23 @@ use pi_daemon_store::{
     DaemonError, DreamingState, PAIRING_CODE_TTL_MS, RemotePairReport, build_remote_pairing_uri,
     memory::dreaming::load_dreaming_state,
 };
-use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use pi_rpc::schema::{
+    RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision, RpcRequest,
+    RpcResponse, RpcSessionDescriptor, RpcStreamEvent, RpcWireEnvelope, RpcWireError,
+    encode_event_frame_ndjson, encode_response_ndjson, session_event_to_v2,
+};
+use pi_session::SessionUpdate;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::broadcast;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{broadcast, mpsc};
 
 use super::protocol::{
     DaemonPairReport, DaemonReloadReport, DaemonStatusReport, DaemonSteerReport, IpcRequest,
-    IpcResponse, read_ndjson_frame, write_ndjson_frame,
+    IpcResponse, MAX_IPC_FRAME_BYTES, read_ndjson_frame, write_ndjson_frame,
 };
+use crate::interactive::{CreateInteractiveSessionRequest, InteractiveSessionManager};
 use crate::runtime::{EngineSharedState, log_daemon_event};
 
 fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
@@ -36,6 +46,34 @@ fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
     }
 }
 
+async fn read_raw_ndjson_line(
+    reader: &mut BufReader<OwnedReadHalf>,
+) -> Result<Option<String>, DaemonError> {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if buf.len() > MAX_IPC_FRAME_BYTES {
+            return Err(DaemonError::InvalidInput(format!(
+                "IPC frame exceeds maximum allowed size ({MAX_IPC_FRAME_BYTES} bytes)"
+            )));
+        }
+        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+            buf.pop();
+        }
+        if buf.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8(buf).map_err(|err| {
+            DaemonError::InvalidInput(format!("IPC frame is not valid UTF-8: {err}"))
+        })?;
+        return Ok(Some(line));
+    }
+}
+
 pub(in crate::runtime) async fn handle_ipc_connection(
     stream: UnixStream,
     state: Arc<EngineSharedState>,
@@ -43,10 +81,33 @@ pub(in crate::runtime) async fn handle_ipc_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
+    let first_line = tokio::select! {
+        () = state.stop_signal.wait() => return Ok(()),
+        read_res = read_raw_ndjson_line(&mut reader) => read_res?,
+    };
+    let Some(first_line) = first_line else {
+        return Ok(());
+    };
+
+    if let Ok(RpcWireEnvelope::Request(first_req)) =
+        serde_json::from_str::<RpcWireEnvelope>(&first_line)
+    {
+        return handle_rpc_v2_connection(reader, write_half, first_req, state).await;
+    }
+
+    let first_request: IpcRequest = serde_json::from_str(&first_line).map_err(|err| {
+        DaemonError::InvalidInput(format!("failed to decode IPC NDJSON frame: {err}"))
+    })?;
+    let mut next_request = Some(first_request);
+
     loop {
-        let maybe_request = tokio::select! {
-            () = state.stop_signal.wait() => return Ok(()),
-            read_res = read_ndjson_frame::<_, IpcRequest>(&mut reader) => read_res?,
+        let maybe_request = if let Some(req) = next_request.take() {
+            Some(req)
+        } else {
+            tokio::select! {
+                () = state.stop_signal.wait() => return Ok(()),
+                read_res = read_ndjson_frame::<_, IpcRequest>(&mut reader) => read_res?,
+            }
         };
         let Some(request) = maybe_request else {
             break;
@@ -651,4 +712,517 @@ fn resolve_approval_silently(
         resolution: Box::new(resolution),
         wake_receipt_id: None,
     })
+}
+
+fn interactive_manager(state: &EngineSharedState) -> Option<Arc<InteractiveSessionManager>> {
+    state
+        .interactive_sessions
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn daemon_error_to_rpc(err: DaemonError) -> RpcWireError {
+    let code = match &err {
+        DaemonError::PermissionDenied(_) => RpcErrorCode::PermissionDenied,
+        DaemonError::InvalidInput(_) => RpcErrorCode::InvalidCommand,
+        _ => RpcErrorCode::Internal,
+    };
+    RpcWireError::new(code, err.to_string())
+}
+
+async fn handle_rpc_v2_connection(
+    mut reader: BufReader<OwnedReadHalf>,
+    mut write_half: OwnedWriteHalf,
+    first_request: RpcRequest,
+    state: Arc<EngineSharedState>,
+) -> Result<(), DaemonError> {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(bytes) = out_rx.recv().await {
+            if write_half.write_all(&bytes).await.is_err() {
+                break;
+            }
+            if write_half.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut active_subscriptions: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut pending_first = Some(first_request);
+
+    loop {
+        let request = if let Some(req) = pending_first.take() {
+            req
+        } else {
+            let line = tokio::select! {
+                () = state.stop_signal.wait() => break,
+                res = read_raw_ndjson_line(&mut reader) => match res {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                },
+            };
+            match serde_json::from_str::<RpcWireEnvelope>(&line) {
+                Ok(RpcWireEnvelope::Request(req)) => req,
+                Ok(_) => continue,
+                Err(err) => {
+                    let resp = RpcResponse {
+                        id: Arc::from(""),
+                        session_id: None,
+                        result: Err(RpcWireError::new(
+                            RpcErrorCode::ParseError,
+                            format!("invalid pi-rpc v2 frame: {err}"),
+                        )),
+                    };
+                    if let Ok(bytes) = encode_response_ndjson(&resp) {
+                        let _ = out_tx.send(bytes);
+                    }
+                    continue;
+                }
+            }
+        };
+
+        let resp_id = Arc::clone(&request.id);
+        let resp_session = request.session_id.clone();
+        let result =
+            dispatch_rpc_v2_request(request, &state, &out_tx, &mut active_subscriptions).await;
+
+        let response = RpcResponse {
+            id: resp_id,
+            session_id: resp_session,
+            result,
+        };
+        if let Ok(bytes) = encode_response_ndjson(&response)
+            && out_tx.send(bytes).is_err()
+        {
+            break;
+        }
+    }
+
+    for (_, task) in active_subscriptions {
+        task.abort();
+    }
+    drop(out_tx);
+    let _ = writer_task.await;
+    Ok(())
+}
+
+async fn dispatch_rpc_v2_request(
+    request: RpcRequest,
+    state: &Arc<EngineSharedState>,
+    out_tx: &mpsc::UnboundedSender<Vec<u8>>,
+    active_subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+) -> Result<RpcData, RpcWireError> {
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let target = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match request.command {
+        RpcCommand::ListSessions {} => {
+            let mut by_id: HashMap<String, RpcSessionDescriptor> = HashMap::new();
+            let bg_sessions = state
+                .host
+                .list_sessions(now_ms)
+                .await
+                .map_err(daemon_error_to_rpc)?;
+            for bg in bg_sessions {
+                let cwd = bg
+                    .worktree_path
+                    .unwrap_or(bg.cwd)
+                    .to_string_lossy()
+                    .into_owned();
+                by_id.insert(
+                    bg.session_id.clone(),
+                    RpcSessionDescriptor {
+                        session_id: Arc::from(bg.session_id.as_str()),
+                        name: None,
+                        cwd: Some(cwd),
+                        workspace_preset: bg.workspace,
+                        is_idle: !bg.is_running,
+                        updated_at_ms: bg.updated_at_ms,
+                    },
+                );
+            }
+            if let Some(mgr) = interactive_manager(state)
+                && let Ok(unified) = mgr.list_unified_sessions(now_ms).await
+            {
+                for item in unified {
+                    by_id.insert(
+                        item.session_id.clone(),
+                        RpcSessionDescriptor {
+                            session_id: Arc::from(item.session_id.as_str()),
+                            name: item.title.or(item.first_user_message),
+                            cwd: Some(item.cwd.to_string_lossy().into_owned()),
+                            workspace_preset: item.workspace_preset,
+                            is_idle: !item.is_running,
+                            updated_at_ms: item.updated_at_ms,
+                        },
+                    );
+                }
+            }
+            let mut sessions: Vec<RpcSessionDescriptor> = by_id.into_values().collect();
+            sessions.sort_by(|a, b| {
+                a.is_idle
+                    .cmp(&b.is_idle)
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            Ok(RpcData::Sessions { sessions })
+        }
+        RpcCommand::CreateSession {
+            cwd,
+            workspace_preset,
+            ..
+        } => {
+            let Some(mgr) = interactive_manager(state) else {
+                return Err(RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "interactive session manager is not attached to this daemon",
+                ));
+            };
+            let cwd_path = cwd
+                .map(PathBuf::from)
+                .unwrap_or_else(|| mgr.base_config().cwd.clone());
+            let entry = mgr
+                .create_session(CreateInteractiveSessionRequest {
+                    cwd: cwd_path,
+                    workspace_preset,
+                    ..Default::default()
+                })
+                .await
+                .map_err(daemon_error_to_rpc)?;
+            Ok(RpcData::SessionCreated {
+                session_id: Arc::from(entry.session_id()),
+                epoch: entry.hub().epoch(),
+                seq: entry.hub().current_seq(),
+            })
+        }
+        RpcCommand::SubscribeSession { from_seq } => {
+            let target_id = target.ok_or_else(|| {
+                RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "subscribe_session requires sessionId",
+                )
+            })?;
+
+            if let Some(mgr) = interactive_manager(state)
+                && let Some(entry) = mgr.get_live_session(target_id).await
+            {
+                let mut obs = entry.session().observe();
+                let snap = entry.session().snapshot();
+                let pending = entry.ui_bridge().pending_requests_snapshot();
+                let epoch = entry.hub().epoch();
+                let seq = snap.revision;
+                let resolved_id = entry.session_id().to_owned();
+                let snapshot_json = json!({
+                    "sessionId": resolved_id,
+                    "epoch": epoch,
+                    "seq": seq,
+                    "cwd": entry.cwd().to_string_lossy(),
+                    "workspacePreset": entry.workspace_preset(),
+                    "sessionJsonlPath": entry.jsonl_path().map(|p| p.to_string_lossy().into_owned()),
+                    "isRunning": !entry.is_idle(),
+                    "provider": snap.agent.provider_id,
+                    "model": snap.agent.model_id,
+                    "thinking": snap.agent.thinking_level.as_str(),
+                    "sessionName": snap.name,
+                    "messages": snap.agent.messages,
+                    "pendingApprovals": pending.permissions,
+                });
+
+                let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
+                let out_clone = out_tx.clone();
+                let stop_signal = state.stop_signal.clone();
+                let sub_guard = entry.acquire_subscriber_guard();
+                if let Some(prev) = active_subscriptions.remove(&resolved_id) {
+                    prev.abort();
+                }
+                let forward_task = tokio::spawn(async move {
+                    let _guard = sub_guard;
+                    let stream_id: Arc<str> = Arc::from("daemon-interactive");
+                    let mut live_seq = seq;
+                    loop {
+                        tokio::select! {
+                            () = stop_signal.wait() => break,
+                            maybe_update = obs.recv() => {
+                                let Some(update) = maybe_update else {
+                                    break;
+                                };
+                                if let SessionUpdate::Event { event, .. } = update
+                                    && let Some(v2) = session_event_to_v2(&event, &stream_id)
+                                {
+                                    live_seq = live_seq.saturating_add(1);
+                                    if from_seq.is_some_and(|floor| live_seq <= floor) {
+                                        continue;
+                                    }
+                                    let frame = RpcEventFrame {
+                                        session_id: Arc::clone(&sid_arc),
+                                        epoch,
+                                        seq: live_seq,
+                                        event: v2,
+                                    };
+                                    if let Ok(bytes) = encode_event_frame_ndjson(&frame)
+                                        && out_clone.send(bytes).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                active_subscriptions.insert(resolved_id.clone(), forward_task);
+
+                return Ok(RpcData::SessionSubscribed {
+                    session_id: Arc::from(resolved_id.as_str()),
+                    epoch,
+                    seq,
+                    snapshot: snapshot_json,
+                });
+            }
+
+            let mut live_rx = state.live_events_tx.subscribe();
+            let snapshot = state
+                .host
+                .session_snapshot_v2(target_id, now_ms)
+                .await
+                .map_err(|err| RpcWireError::new(RpcErrorCode::SessionNotFound, err.to_string()))?;
+            let resolved_id = snapshot.session_id.clone();
+            let epoch = snapshot.epoch;
+            let seq = snapshot.seq;
+            let min_seq = from_seq.map_or(seq, |floor| floor.max(seq));
+            let snapshot_json = serde_json::to_value(&snapshot).map_err(|err| {
+                RpcWireError::new(
+                    RpcErrorCode::Internal,
+                    format!("failed to serialize session snapshot: {err}"),
+                )
+            })?;
+
+            let out_clone = out_tx.clone();
+            let stop_signal = state.stop_signal.clone();
+            let sub_id = resolved_id.clone();
+            if let Some(prev) = active_subscriptions.remove(&resolved_id) {
+                prev.abort();
+            }
+            let forward_task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = stop_signal.wait() => break,
+                        recv = live_rx.recv() => {
+                            match recv {
+                                Ok(event) if event.session_id.as_ref() == sub_id.as_str()
+                                    && (min_seq == 0 || event.seq == 0 || event.seq > min_seq) =>
+                                {
+                                    if let Ok(bytes) = encode_event_frame_ndjson(event.as_ref())
+                                        && out_clone.send(bytes).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            active_subscriptions.insert(resolved_id.clone(), forward_task);
+
+            Ok(RpcData::SessionSubscribed {
+                session_id: Arc::from(resolved_id.as_str()),
+                epoch,
+                seq,
+                snapshot: snapshot_json,
+            })
+        }
+        RpcCommand::UnsubscribeSession {} => {
+            if let Some(target_id) = target
+                && let Some(task) = active_subscriptions.remove(target_id)
+            {
+                task.abort();
+            }
+            Ok(RpcData::Empty)
+        }
+        RpcCommand::Prompt { ref message, .. }
+        | RpcCommand::Steer { ref message, .. }
+        | RpcCommand::FollowUp { ref message, .. } => {
+            let target_id = target.ok_or_else(|| {
+                RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "prompt/steer requires sessionId",
+                )
+            })?;
+            let trimmed = message.trim();
+            if trimmed.is_empty() {
+                return Err(RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "prompt text must not be empty",
+                ));
+            }
+            let is_steer = matches!(request.command, RpcCommand::Steer { .. });
+            if let Some(mgr) = interactive_manager(state)
+                && let Some(entry) = mgr.get_live_session(target_id).await
+            {
+                let cmd_type = if is_steer { "steer" } else { "prompt" };
+                let resp = entry
+                    .send_rpc_command(
+                        json!({"type": cmd_type, "message": trimmed}),
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    .map_err(daemon_error_to_rpc)?;
+                if resp.get("success").and_then(Value::as_bool) == Some(false) {
+                    let msg = resp
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("interactive RPC command failed");
+                    return Err(RpcWireError::new(RpcErrorCode::Internal, msg));
+                }
+                return Ok(RpcData::Empty);
+            }
+
+            let (_session_id, thread, steered_live) = state
+                .host
+                .steer_or_resolve_idle_session(target_id, trimmed)
+                .await
+                .map_err(daemon_error_to_rpc)?;
+            if !steered_live {
+                let envelope = InboundEnvelope::new(
+                    thread,
+                    ChannelPrincipal::new("cli:owner").with_verified_owner(true),
+                    InboundKind::Prompt {
+                        text: trimmed.to_owned(),
+                        attachments: Vec::new(),
+                        workspace_hint: None,
+                        reply_policy: ReplyPolicy::Conversational,
+                    },
+                );
+                state
+                    .inbox
+                    .admit_trusted(envelope, now_ms)
+                    .map_err(daemon_error_to_rpc)?;
+                state.wake_notify.notify_one();
+            }
+            Ok(RpcData::Empty)
+        }
+        RpcCommand::Abort {} => {
+            let target_id = target.ok_or_else(|| {
+                RpcWireError::new(RpcErrorCode::InvalidCommand, "abort requires sessionId")
+            })?;
+            if let Some(mgr) = interactive_manager(state)
+                && let Some(entry) = mgr.get_live_session(target_id).await
+            {
+                entry.session().abort();
+                return Ok(RpcData::Empty);
+            }
+            let _ = state
+                .host
+                .interrupt_session(target_id)
+                .await
+                .map_err(daemon_error_to_rpc)?;
+            Ok(RpcData::Empty)
+        }
+        RpcCommand::PermissionResponse {
+            request_id,
+            decision,
+        } => {
+            if let Some(target_id) = target
+                && let Some(mgr) = interactive_manager(state)
+                && let Some(entry) = mgr.get_live_session(target_id).await
+                && entry
+                    .ui_bridge()
+                    .has_pending_interaction("permission_response", request_id.as_ref())
+            {
+                let decision_json = match decision {
+                    RpcPermissionDecision::AllowOnce => json!({"decision": "allow_once"}),
+                    RpcPermissionDecision::AllowSession => json!({"decision": "allow_session"}),
+                    RpcPermissionDecision::AllowAlways { rule } => {
+                        json!({"decision": "allow_always", "rule": rule})
+                    }
+                    RpcPermissionDecision::Deny { reason } => {
+                        json!({"decision": "reject", "reason": reason})
+                    }
+                };
+                let mut payload = json!({
+                    "type": "permission_response",
+                    "id": request_id.as_ref(),
+                });
+                if let (Some(dst), Some(src)) = (payload.as_object_mut(), decision_json.as_object())
+                {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                entry
+                    .send_rpc_raw(payload, "cli:attach")
+                    .map_err(daemon_error_to_rpc)?;
+                return Ok(RpcData::Empty);
+            }
+
+            let action = match decision {
+                RpcPermissionDecision::AllowOnce => ApprovalAction::Approve,
+                RpcPermissionDecision::AllowSession | RpcPermissionDecision::AllowAlways { .. } => {
+                    ApprovalAction::ApproveForSession
+                }
+                RpcPermissionDecision::Deny { reason } => ApprovalAction::Reject { reason },
+            };
+            let _ = resolve_and_wake_approval(
+                state,
+                request_id.as_ref(),
+                action,
+                Some("cli:attach".to_owned()),
+                now_ms,
+            )
+            .map_err(daemon_error_to_rpc)?;
+            Ok(RpcData::Empty)
+        }
+        RpcCommand::ReleaseSessionLease {} => {
+            let target_id = target.ok_or_else(|| {
+                RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "release_session_lease requires sessionId",
+                )
+            })?;
+            if let Some(mgr) = interactive_manager(state)
+                && let Some(entry) = mgr.get_live_session(target_id).await
+            {
+                let session_id = entry.session_id().to_owned();
+                let cwd = entry.cwd().to_string_lossy().into_owned();
+                let storage_key = entry.jsonl_path().map(|p| p.to_string_lossy().into_owned());
+                let _ = mgr.release_session(&session_id).await;
+                return Ok(RpcData::SessionLeaseReleased {
+                    session_id: Arc::from(session_id.as_str()),
+                    cwd,
+                    worktree_path: None,
+                    branch: None,
+                    storage_key,
+                });
+            }
+            let release = state
+                .host
+                .release_session_lease(target_id)
+                .await
+                .map_err(daemon_error_to_rpc)?;
+            Ok(RpcData::SessionLeaseReleased {
+                session_id: Arc::from(release.session_id.as_str()),
+                cwd: release.cwd.to_string_lossy().into_owned(),
+                worktree_path: release
+                    .worktree_path
+                    .map(|p| p.to_string_lossy().into_owned()),
+                branch: release.branch,
+                storage_key: Some(release.session_jsonl_path.to_string_lossy().into_owned()),
+            })
+        }
+        other => Err(RpcWireError::new(
+            RpcErrorCode::UnknownCommand,
+            format!(
+                "command `{}` is not supported over daemon.sock",
+                other.name()
+            ),
+        )),
+    }
 }

@@ -319,6 +319,7 @@ pub struct DaemonRuntimeConfig {
     pub webhook_channels: Option<Arc<Mutex<Vec<Weak<LocalWebhookChannelPlugin>>>>>,
     pub remote_gateway_info: Option<RemoteGatewayRuntimeInfo>,
     pub active_ws: Option<Arc<ActiveWsRegistry>>,
+    pub interactive_sessions: Option<Arc<crate::interactive::InteractiveSessionManager>>,
     pub remote_auth: Option<RemoteAuthService>,
     pub permission_config: Option<Arc<RwLock<PermissionConfig>>>,
     pub rule_persister: Option<RulePersister>,
@@ -364,6 +365,7 @@ impl Default for DaemonRuntimeConfig {
             webhook_channels: None,
             remote_gateway_info: None,
             active_ws: None,
+            interactive_sessions: None,
             remote_auth: None,
             permission_config: None,
             rule_persister: None,
@@ -1220,6 +1222,8 @@ pub(super) struct EngineSharedState {
     pub(super) options: DaemonRuntimeConfig,
     pub(super) remote_gateway_info: RwLock<Option<RemoteGatewayRuntimeInfo>>,
     pub(super) active_ws: RwLock<Option<Arc<ActiveWsRegistry>>>,
+    pub(super) interactive_sessions:
+        RwLock<Option<Arc<crate::interactive::InteractiveSessionManager>>>,
     pub(super) reload_lock: tokio::sync::Mutex<()>,
     pub(super) wake_notify: Arc<Notify>,
     pub(super) live_events_tx: broadcast::Sender<Arc<RpcEventFrame>>,
@@ -1420,6 +1424,17 @@ impl BoundDaemonRuntime {
             .active_ws
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub fn attach_interactive_sessions(
+        &self,
+        manager: Arc<crate::interactive::InteractiveSessionManager>,
+    ) {
+        *self
+            .state
+            .interactive_sessions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(manager);
     }
 
     pub fn spawn(self) -> SpawnedDaemonRuntime {
@@ -2089,6 +2104,7 @@ impl DaemonRuntime {
                 .unwrap_or_else(|| RemoteAuthService::new(inbox.store().clone()));
             let initial_remote_info = options.remote_gateway_info.clone();
             let initial_active_ws = options.active_ws.clone();
+            let initial_interactive_sessions = options.interactive_sessions.clone();
             let state = Arc::new(EngineSharedState {
                 started_at_ms: now_ms,
                 last_ordinary_activity_ms: AtomicI64::new(now_ms),
@@ -2105,6 +2121,7 @@ impl DaemonRuntime {
                 options,
                 remote_gateway_info: RwLock::new(initial_remote_info),
                 active_ws: RwLock::new(initial_active_ws),
+                interactive_sessions: RwLock::new(initial_interactive_sessions),
                 reload_lock: tokio::sync::Mutex::new(()),
                 wake_notify,
                 live_events_tx,

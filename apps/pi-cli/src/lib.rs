@@ -2,9 +2,7 @@
 
 mod cli;
 mod commands;
-pub(crate) use pi_markdown as markdown;
 mod modes;
-mod tui;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -77,7 +75,7 @@ fn completed_with_exit_code(code: i32) -> Result<(), String> {
 }
 
 async fn run_with_exit_code(
-    #[cfg_attr(not(feature = "daemon"), allow(unused_mut))] mut cli: Cli,
+    mut cli: Cli,
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
 ) -> Result<i32, String> {
@@ -87,14 +85,12 @@ async fn run_with_exit_code(
     if let Some(CliCommand::Doctor { json }) = &cli.command {
         return commands::doctor::run(&cli, *json).await;
     }
-    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Daemon { command }) = &cli.command {
         return commands::daemon::run_daemon(&cli, command, js_host.clone()).await;
     }
     if let Some(CliCommand::Memory { command }) = &cli.command {
         return commands::memory::run_memory(&cli, command).await;
     }
-    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Approve {
         approval_id,
         session,
@@ -103,7 +99,6 @@ async fn run_with_exit_code(
     {
         return commands::daemon::run_approve(&cli, approval_id, *session, *json).await;
     }
-    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Reject {
         approval_id,
         reason,
@@ -114,17 +109,16 @@ async fn run_with_exit_code(
         return commands::daemon::run_reject(&cli, approval_id, reason.as_deref(), *silent, *json)
             .await;
     }
-    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Attach { target, takeover }) = cli.command.clone() {
-        match modes::attach::run_attach(&cli, target.as_deref(), takeover).await? {
-            modes::attach::AttachExit::Detached => return Ok(0),
-            modes::attach::AttachExit::Takeover(resume_target) => {
+        match commands::daemon::run_attach(&cli, target.as_deref(), takeover).await? {
+            pi_daemon_cli::AttachExit::Detached => return Ok(0),
+            pi_daemon_cli::AttachExit::Takeover(resume_target) => {
                 cli.command = None;
                 cli.prompt.clear();
                 cli.workspace = None;
                 cli.session_id = None;
-                cli.session = Some(resume_target.session_jsonl_path);
-                cli.cwd = Some(resume_target.worktree_cwd);
+                cli.session = resume_target.storage_key.map(std::path::PathBuf::from);
+                cli.cwd = Some(resume_target.worktree_path.unwrap_or(resume_target.cwd));
             }
         }
     }
@@ -280,7 +274,8 @@ async fn run(
     // Preserve the CLI's --no-mcp / --no-extensions ceiling in every other mode.
     config.load_mcp_config &= !matches!(cli_mode, CliMode::Acp);
 
-    let (plugin_ui, mut plugin_surface_requests) = tui::extensions::PluginUiService::channel();
+    let (plugin_ui, mut plugin_surface_requests) =
+        pi_tui_runtime::extensions::PluginUiService::channel();
     plugin_surface_requests.theme = ui_settings.effective().theme.clone();
     plugin_surface_requests.external_editor = ui_settings.effective().external_editor.clone();
     plugin_surface_requests.show_images = ui_settings.effective().terminal.show_images;
@@ -318,14 +313,14 @@ async fn run(
     });
     let sync_policy = config.session_sync_policy;
     let (tui_overlay_launcher, tui_overlays, tui_repaint) =
-        tui::ratatui_host::tui_overlay_channel();
+        pi_tui_runtime::ratatui_host::tui_overlay_channel();
     let mut factory = ProductSessionFactory::new(config, trust.service.clone(), settings)
         .with_plugin_context(cli_mode.presentation_mode(), plugin_context_binding.clone())
         .with_plugin_ui_bridge(plugin_ui)
         .with_permission_controller(Arc::clone(&permission_controller));
     if matches!(cli_mode, CliMode::Tui { .. }) {
         factory = factory
-            .with_mcp_oauth_host(Arc::new(commands::mcp_oauth::NativeMcpOAuthHost::default()))
+            .with_mcp_oauth_host(Arc::new(pi_coding::NativeMcpOAuthHost::default()))
             .with_tui_overlay_launcher(tui_overlay_launcher);
     }
     if let Some(bridge) = rpc_ui.clone() {
@@ -407,7 +402,7 @@ async fn run(
         }
     };
     let session = if matches!(cli_mode.presentation_mode(), PresentationMode::Tui) {
-        tui::extensions::during_startup(
+        pi_tui_runtime::extensions::during_startup(
             startup,
             &mut plugin_surface_requests,
             cli.fullscreen_enabled(),
@@ -487,7 +482,19 @@ async fn run(
 
 #[doc(hidden)]
 pub mod bench_support {
-    pub use crate::tui::bench_support::*;
+    pub use pi_tui_runtime::bench_support::*;
+}
+
+#[doc(hidden)]
+pub mod test_support {
+    pub use crate::cli::{
+        AppConfig, AuthCommand, Cli, CliCommand, MemoryCommand, OutputMode, PluginCommand,
+        PluginPublishCommand, PreparedSessionLaunch, ResolvedProjectTrust,
+        ensure_javascript_host_available, evaluate_noninteractive_project_trust,
+        javascript_host_required, normalize_pi_arg, prepare_session_launch, resolve_app_config,
+        resolve_ephemeral_mcp_servers, resolve_project_trust_with_js_host, split_extension_flags,
+    };
+    pub use crate::modes::{CliMode, CodingToolPreviewProvider, finish_run, input, json, print};
 }
 
 fn build_interactive_permission_controller(

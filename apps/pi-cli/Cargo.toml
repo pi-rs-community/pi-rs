@@ -16,75 +16,47 @@ test = false
 name = "tui_perf"
 harness = false
 
-[[test]]
-name = "daemon_lifecycle"
-required-features = ["daemon"]
-
-[features]
-default = []
-daemon = [
-    "dep:pi-daemon",
-    "dep:pi-plugin-feishu",
-    "dep:pi-channel-sdk",
-    "dep:fs2",
-    "pi-plugin-manager/channel",
-]
-
 [dependencies]
-pi-channel-sdk = { workspace = true, optional = true }
-pi-contract.workspace = true
-pi-markdown.workspace = true
-pi-provider-core.workspace = true
-pi-tui-kit = { workspace = true, features = ["widgets"] }
-pi-tui-sdk.workspace = true
-arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control", "image-data"] }
 async-trait.workspace = true
 base64.workspace = true
-chrono = "0.4.42"
-image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 dotenvy.workspace = true
 futures.workspace = true
-fs2 = { version = "0.4.3", optional = true }
-rpassword = "7.4"
-pi-agent = { workspace = true, features = ["ratatui"] }
 pi-acp.workspace = true
-pi-daemon = { workspace = true, optional = true }
-pi-plugin-feishu = { workspace = true, optional = true }
-pi-rpc.workspace = true
+pi-agent = { workspace = true, features = ["ratatui"] }
+pi-coding = { workspace = true, features = ["ratatui"] }
+pi-contract.workspace = true
 pi-core.workspace = true
-pi-media.workspace = true
-pi-plugin-budget = { workspace = true, features = ["sqlite"] }
-pi-plugin-manager = { workspace = true, features = ["authoring"] }
-pi-mcp.workspace = true
-pi-plugin-mcp.workspace = true
-pi-plugin-memory.workspace = true
+pi-daemon.workspace = true
+pi-daemon-cli.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
+pi-markdown.workspace = true
+pi-mcp.workspace = true
+pi-media.workspace = true
+pi-plugin-manager = { workspace = true, features = ["authoring", "channel"] }
+pi-plugin-memory.workspace = true
+pi-plugin-session-transfer.workspace = true
+pi-provider-core.workspace = true
+pi-rpc.workspace = true
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry = { workspace = true, features = ["flight-recorder"] }
-pi-coding = { workspace = true, features = ["ratatui"] }
-pi-plugin-session-transfer.workspace = true
-ratatui.workspace = true
-ratatui-textarea = { version = "0.9.2", default-features = false }
-regex.workspace = true
+pi-tui-kit = { workspace = true, features = ["widgets"] }
+pi-tui-runtime.workspace = true
+pi-tui-sdk.workspace = true
+rpassword = "7.4"
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-sha2.workspace = true
-similar.workspace = true
-termina = "0.4.0"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "signal", "net"] }
-pulldown-cmark = "0.13"
 url.workspace = true
-unicode-width = "0.2"
-uuid = { workspace = true, features = ["v7"] }
+uuid = { version = "1.18.1", features = ["v7"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "termios", "process"] }
@@ -92,10 +64,12 @@ rustix = { version = "1", features = ["fs", "termios", "process"] }
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
 pi-bench = { path = "../../crates/pi-bench" }
+pi-channel-sdk.workspace = true
 pi-coding-tools.workspace = true
 pi-plugin-codemode.workspace = true
 pi-plugin-skills.workspace = true
 pi-plugin-subagents.workspace = true
 pi-plugin-tidy = { workspace = true, features = ["ratatui"] }
-reqwest.workspace = true
 pi-test-support.workspace = true
+ratatui.workspace = true
+reqwest.workspace = true
