@@ -15,6 +15,12 @@ pub struct PublishLockGuard {
     _file: File,
 }
 
+impl Drop for PublishLockGuard {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -557,5 +563,25 @@ mod tests {
             );
         }
         drop(guard);
+    }
+
+    #[test]
+    fn test_publish_lock_drop_unlocks_immediately_even_when_spawn_holds_duplicated_ofd() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("wiki-store");
+        let guard = acquire_publish_lock(&store_dir).unwrap();
+        let transient_child_dup = guard._file.try_clone().unwrap();
+        drop(guard);
+
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(store_dir.join(PUBLISH_LOCK_FILENAME))
+            .unwrap();
+        probe
+            .try_lock_exclusive()
+            .expect("dropping PublishLockGuard must explicitly unlock the OS file description");
+        let _ = probe.unlock();
+        drop(transient_child_dup);
     }
 }
