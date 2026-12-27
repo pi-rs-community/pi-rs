@@ -296,43 +296,43 @@ const PATTERNS: &[PatternSpec] = &[
     },
     PatternSpec {
         id: "private_key_block",
-        regex: r"-----BEGIN\s+(?:RSA\s+)?PRIVATE\sKEY-----",
+        regex: r"-----BEGIN\s+(?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED)\s+)?PRIVATE\s+KEY-----",
         is_threat: false,
         medium_secret: false,
     },
     PatternSpec {
         id: "env_anthropic_key",
-        regex: r"\bANTHROPIC_API_KEY\b",
+        regex: r"\bANTHROPIC_API_KEY\s*[=:]\s*\S{6,}",
         is_threat: false,
         medium_secret: true,
     },
     PatternSpec {
         id: "env_openai_key",
-        regex: r"\bOPENAI_API_KEY\b",
+        regex: r"\bOPENAI_API_KEY\s*[=:]\s*\S{6,}",
         is_threat: false,
         medium_secret: true,
     },
     PatternSpec {
         id: "env_openrouter_key",
-        regex: r"\bOPENROUTER_API_KEY\b",
+        regex: r"\bOPENROUTER_API_KEY\s*[=:]\s*\S{6,}",
         is_threat: false,
         medium_secret: true,
     },
     PatternSpec {
         id: "env_github_token",
-        regex: r"\bGITHUB_TOKEN\b",
+        regex: r"\bGITHUB_TOKEN\s*[=:]\s*\S{6,}",
         is_threat: false,
         medium_secret: true,
     },
     PatternSpec {
         id: "env_aws_secret",
-        regex: r"\bAWS_SECRET_ACCESS_KEY\b",
+        regex: r"\bAWS_SECRET_ACCESS_KEY\s*[=:]\s*\S{6,}",
         is_threat: false,
         medium_secret: true,
     },
     PatternSpec {
         id: "env_database_url",
-        regex: r"\bDATABASE_URL\b",
+        regex: r"\bDATABASE_URL\s*[=:]\s*\S{6,}",
         is_threat: false,
         medium_secret: true,
     },
@@ -494,5 +494,37 @@ mod tests {
             scanner.sanitize_prompt_text("SOUL.md", "Be concise and rigorous."),
             "Be concise and rigorous."
         );
+    }
+
+    #[test]
+    fn scanner_allows_bare_env_var_docs_blocks_assignments_and_all_pem_headers() {
+        let scanner = MemorySecurityScanner::global();
+        // Bare env-var documentation must NOT be hard-blocked
+        assert!(
+            scanner
+                .scan_content("Set OPENAI_API_KEY and GITHUB_TOKEN in .env before running evals.")
+                .is_ok(),
+            "bare env var names in prose should not be hard-blocked"
+        );
+        // Assignments with values MUST still be blocked
+        assert!(
+            scanner
+                .scan_content("OPENAI_API_KEY=demo_secret_value_12345")
+                .is_err(),
+            "env var assignment must be blocked"
+        );
+        // All PEM private key variants must be blocked
+        for pem in [
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN EC PRIVATE KEY-----",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+            "-----BEGIN DSA PRIVATE KEY-----",
+        ] {
+            assert!(
+                scanner.scan_content(pem).is_err(),
+                "PEM header should be blocked: {pem}"
+            );
+        }
     }
 }

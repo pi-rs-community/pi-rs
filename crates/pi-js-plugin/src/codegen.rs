@@ -492,3 +492,103 @@ fn render_object(schema: &Value, indent: usize) -> String {
     }
     format!("{{\n{}\n{close_pad}}}", lines.join("\n"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{
+        JsGenerationRequest, JsHookBatchInvocation, JsInvocation, JsInvocationKind,
+        JsProjectTrustDecision, JsProjectTrustOutcome, JsProjectTrustRequest,
+    };
+    use pi_contract::PresentationMode;
+    use std::collections::BTreeSet;
+
+    fn schema_property_keys<T: JsonSchema>() -> BTreeSet<String> {
+        let root = serde_json::to_value(schema_for!(T)).unwrap();
+        root.get("properties")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn serialized_keys<T: serde::Serialize>(val: &T) -> BTreeSet<String> {
+        serde_json::to_value(val)
+            .unwrap()
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn live_wire_structs_conform_to_codegen_schemas() {
+        let trust_req = JsProjectTrustRequest {
+            agent_dir: "/tmp/agent".into(),
+            cwd: "/tmp/cwd".into(),
+            extension_paths: vec!["ext.ts".into()],
+            mode: PresentationMode::Tui,
+        };
+        let schema_keys = schema_property_keys::<ProjectTrustRequestSchema>();
+        assert_eq!(serialized_keys(&trust_req), schema_keys);
+
+        let trust_out = JsProjectTrustOutcome {
+            decision: Some(JsProjectTrustDecision::Yes),
+            remember: true,
+            errors: Vec::new(),
+        };
+        let out_schema_keys = schema_property_keys::<ProjectTrustOutcomeSchema>();
+        for key in serialized_keys(&trust_out) {
+            assert!(
+                out_schema_keys.contains(&key),
+                "JsProjectTrustOutcome field `{key}` missing from ProjectTrustOutcomeSchema"
+            );
+        }
+
+        let gen_req = JsGenerationRequest {
+            project_trusted: true,
+            agent_dir: "/tmp/agent".into(),
+            extension_paths: vec![],
+            output_pad: 0,
+            show_images: false,
+            mode: PresentationMode::Tui,
+            cwd: "/tmp/cwd".into(),
+            workspace: None,
+            flag_values: Default::default(),
+            mcp_server_mutations: vec![],
+            mcp_servers_changed: false,
+            reason: crate::manifest::JsResourceDiscoverReason::Startup,
+            offline: false,
+            settings: Default::default(),
+        };
+        let gen_schema_keys = schema_property_keys::<GenerationRequestSchema>();
+        for key in serialized_keys(&gen_req) {
+            assert!(
+                gen_schema_keys.contains(&key),
+                "JsGenerationRequest field `{key}` missing from GenerationRequestSchema"
+            );
+        }
+
+        let inv = JsInvocation {
+            invocation_id: "i1".into(),
+            generation_id: "g1".into(),
+            callback_id: "c1".into(),
+            kind: JsInvocationKind::Tool,
+            payload: Default::default(),
+        };
+        assert_eq!(
+            serialized_keys(&inv),
+            schema_property_keys::<InvocationSchema>()
+        );
+
+        let batch = JsHookBatchInvocation {
+            invocation_id: "i2".into(),
+            generation_id: "g1".into(),
+            hook: "context".into(),
+            callbacks: vec![],
+            event: serde_json::json!({}),
+        };
+        assert_eq!(
+            serialized_keys(&batch),
+            schema_property_keys::<HookBatchInvocationSchema>()
+        );
+    }
+}

@@ -350,7 +350,7 @@ pub(super) struct PinnedLibrary {
 
 struct FactoryCommon {
     library: Arc<PinnedLibrary>,
-    vtable: &'static PluginVTableV1,
+    vtable: PluginVTableV1,
     descriptor: NativePluginDescriptor,
     options: PluginOptionsValue,
 }
@@ -553,7 +553,7 @@ fn load_library(
 ) -> Result<LoadedFactory, NativePluginError> {
     let load_path = snapshot_artifact(&package.artifact, agent_dir)?;
     let pinned = pinned_library(&load_path, &package.artifact)?;
-    let vtable: &'static PluginVTableV1 = {
+    let vtable: PluginVTableV1 = {
         // SAFETY: `PI_PLUGIN_VTABLE_SYMBOL` is the stable C-ABI v1 entry point (`extern "C"`).
         let vtable_fn: Symbol<'_, PluginVTableFnV1> = unsafe {
             pinned
@@ -573,7 +573,7 @@ fn load_library(
             });
         }
         // SAFETY: Read only the 2-field prefix (`struct_size`, `abi_version`) before reading the
-        // full `PluginVTableV1` so older/smaller or mismatched vtables never read out of bounds.
+        // rest of `PluginVTableV1` so older/smaller or mismatched vtables never read out of bounds.
         let struct_size = unsafe { std::ptr::addr_of!((*pointer).struct_size).read() };
         if struct_size < std::mem::size_of::<usize>() + std::mem::size_of::<u32>() {
             return Err(NativePluginError::InvalidDescriptor {
@@ -584,19 +584,38 @@ fn load_library(
         }
         let abi_version = unsafe { std::ptr::addr_of!((*pointer).abi_version).read() };
         verify_abi_version(&package.artifact, abi_version)?;
-        if struct_size < std::mem::size_of::<PluginVTableV1>() {
+        if struct_size < pi_plugin_abi::PI_PLUGIN_VTABLE_V1_BASE_SIZE {
             return Err(NativePluginError::InvalidDescriptor {
                 path: package.artifact,
                 field: "struct_size",
                 message: format!(
-                    "vtable struct_size {struct_size} is smaller than required {}",
-                    std::mem::size_of::<PluginVTableV1>()
+                    "vtable struct_size {struct_size} is smaller than base v1 size {}",
+                    pi_plugin_abi::PI_PLUGIN_VTABLE_V1_BASE_SIZE
                 ),
             });
         }
-        // SAFETY: `abi_version == PI_C_ABI_VERSION_V1`, `struct_size >= size_of::<PluginVTableV1>()`,
-        // and the owning library is pinned for `'static` via `ManuallyDrop<Library>`.
-        unsafe { &*pointer }
+        // SAFETY: `struct_size >= PI_PLUGIN_VTABLE_V1_BASE_SIZE`, so all base fields through
+        // `invoke_async` are in-bounds; `invoke_sync` is only read when `struct_size` covers it.
+        unsafe {
+            PluginVTableV1 {
+                struct_size,
+                abi_version,
+                kind: std::ptr::addr_of!((*pointer).kind).read(),
+                id: std::ptr::addr_of!((*pointer).id).read(),
+                version: std::ptr::addr_of!((*pointer).version).read(),
+                hook_mask: std::ptr::addr_of!((*pointer).hook_mask).read(),
+                options_schema: std::ptr::addr_of!((*pointer).options_schema).read(),
+                create: std::ptr::addr_of!((*pointer).create).read(),
+                destroy: std::ptr::addr_of!((*pointer).destroy).read(),
+                describe: std::ptr::addr_of!((*pointer).describe).read(),
+                invoke_async: std::ptr::addr_of!((*pointer).invoke_async).read(),
+                invoke_sync: if struct_size >= std::mem::size_of::<PluginVTableV1>() {
+                    std::ptr::addr_of!((*pointer).invoke_sync).read()
+                } else {
+                    None
+                },
+            }
+        }
     };
 
     let kind = NativePluginKind::from_u32(vtable.kind).ok_or_else(|| {

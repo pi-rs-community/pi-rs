@@ -1501,3 +1501,126 @@ fn plugin_revision_check(root: &Path) -> u64 {
     let p = SkillsPlugin::load(opts);
     p.revision()
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn skill_manage_rejects_intermediate_symlinks_and_respects_explicit_scope() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_skills = dir.path().join("agent/skills");
+    let project_skills = dir.path().join("project/.pi/skills");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&user_skills).unwrap();
+    std::fs::create_dir_all(&project_skills).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // 1. Create a normal user skill, then symlink `references -> outside`
+    let skill_dir = user_skills.join("safe-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: safe-skill\ndescription: Normal skill\n---\nbody\n",
+    )
+    .unwrap();
+    symlink(&outside, skill_dir.join("references")).unwrap();
+
+    // 2. Symlinked skill dir inside user_skills (`evil-skill -> outside`)
+    symlink(&outside, user_skills.join("evil-skill")).unwrap();
+
+    // 3. Project-only skill
+    let proj_skill_dir = project_skills.join("proj-only");
+    std::fs::create_dir_all(&proj_skill_dir).unwrap();
+    std::fs::write(
+        proj_skill_dir.join("SKILL.md"),
+        "---\nname: proj-only\ndescription: Project only\n---\nproject body\n",
+    )
+    .unwrap();
+
+    let mut opts = SkillLoaderOptions::new(dir.path().join("project"), dir.path().join("agent"));
+    opts.project_trusted = true;
+    let plugin =
+        SkillsPlugin::load(opts).with_tools(user_skills.clone(), Some(project_skills.clone()));
+
+    let runtime = PiRuntime::builder().plugin(plugin).build().unwrap();
+    let regs = runtime.registries();
+    let manage = regs.tool(SKILL_MANAGE_TOOL_NAME).expect("skill_manage");
+    let view = regs.tool(SKILL_VIEW_TOOL_NAME).expect("skill_view");
+    let call_tool = |tool: Arc<dyn pi_contract::Tool>, id: &str, args: serde_json::Value| {
+        let (_abort, signal) = AbortHandle::new();
+        let ctx = pi_contract::ToolContext::standalone(signal);
+        let raw = Arc::from(serde_json::value::to_raw_value(&args).unwrap());
+        let call_id = pi_core::ToolCallId::new(id);
+        let (sink, _rx) = pi_contract::ToolUpdateSink::channel();
+        async move { tool.execute(ctx, call_id, raw, sink).await.unwrap() }
+    };
+
+    // Intermediate symlink in support path must be rejected on write_file and skill_view
+    let write_escape = call_tool(
+        Arc::clone(&manage),
+        "s1",
+        serde_json::json!({
+            "action": "write_file",
+            "name": "safe-skill",
+            "file_path": "references/pwn.txt",
+            "content": "escaped"
+        }),
+    )
+    .await;
+    assert!(
+        write_escape.is_error,
+        "write_file through symlinked references/ must be rejected: {write_escape:?}"
+    );
+    assert!(!outside.join("pwn.txt").exists());
+
+    std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+    let view_escape = call_tool(
+        Arc::clone(&view),
+        "s2",
+        serde_json::json!({
+            "name": "safe-skill",
+            "file_path": "references/secret.txt"
+        }),
+    )
+    .await;
+    assert!(
+        view_escape.is_error,
+        "skill_view through symlinked references/ must be rejected: {view_escape:?}"
+    );
+
+    // Creating into a symlinked skill directory must be rejected
+    let create_escape = call_tool(
+        Arc::clone(&manage),
+        "s3",
+        serde_json::json!({
+            "action": "create",
+            "name": "evil-skill",
+            "scope": "user",
+            "description": "Escape attempt",
+            "content": "hello"
+        }),
+    )
+    .await;
+    assert!(
+        create_escape.is_error,
+        "create into symlinked skill dir must be rejected: {create_escape:?}"
+    );
+    assert!(!outside.join("SKILL.md").exists());
+
+    // Explicit scope="user" delete must NOT delete a project-only skill
+    let wrong_scope_delete = call_tool(
+        Arc::clone(&manage),
+        "s4",
+        serde_json::json!({
+            "action": "delete",
+            "name": "proj-only",
+            "scope": "user"
+        }),
+    )
+    .await;
+    assert!(
+        wrong_scope_delete.is_error,
+        "delete with scope=user must not touch project-only skill: {wrong_scope_delete:?}"
+    );
+    assert!(proj_skill_dir.join("SKILL.md").exists());
+}

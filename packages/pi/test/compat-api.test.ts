@@ -60,6 +60,7 @@ import {
 } from "../src/compat/index.js";
 import { ExtensionHost } from "../src/runtime/extension-host.js";
 import { parseGenerationManifest } from "../src/protocol/extension.js";
+import { setActiveNativeBinding } from "../src/protocol/native-types.js";
 import { piTheme } from "../src/ui/component-adapter.js";
 
 test("truncation, formatting, and file-mutation-queue helpers match legacy Pi semantics", async () => {
@@ -114,6 +115,7 @@ test("truncation, formatting, and file-mutation-queue helpers match legacy Pi se
     await rm(dir, { recursive: true, force: true });
   }
 });
+
 
 test("diff, highlighting, and frontmatter helpers work without external dependencies", () => {
   const oldText = "alpha\nbeta\ngamma\ndelta\n";
@@ -396,6 +398,7 @@ test("UI components, image MIME detection, package paths, and coding tool factor
   }
 });
 
+
 test("loaded JS extension can import compat-api helpers from both Pi package scopes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-compat-ext-"));
   try {
@@ -451,5 +454,50 @@ test("loaded JS extension can import compat-api helpers from both Pi package sco
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("createBashTool preserves streaming onUpdate and mid-flight AbortSignal when native binding is active", async () => {
+  if (process.platform === "win32") return;
+
+  let nativeCalled = 0;
+  setActiveNativeBinding({
+    runPi: async () => 0,
+    executeCodingTool: async () => {
+      nativeCalled += 1;
+      return JSON.stringify({ content: [{ type: "text", text: "native-blocked" }] });
+    },
+  });
+  try {
+    const bash = createBashTool(process.cwd());
+    const updates: string[] = [];
+    const res = await bash.execute(
+      "t1",
+      { command: "printf 'chunk1\\n'; sleep 0.05; printf 'chunk2\\n'" },
+      undefined,
+      (u) => {
+        const txt = contentText((u.content ?? []) as readonly { type: string; text?: string }[]);
+        if (txt) updates.push(txt);
+      },
+    );
+    assert.equal(nativeCalled, 0, "onUpdate streaming call must bypass synchronous native executeCodingTool");
+    assert.ok(updates.length >= 1, "expected at least one streaming onUpdate callback");
+    assert.match(
+      contentText(res.content as readonly { type: string; text?: string }[]),
+      /chunk2/,
+    );
+
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 60);
+    try {
+      const start = Date.now();
+      await bash.execute("t2", { command: "sleep 5" }, ac.signal).catch(() => {});
+      assert.ok(Date.now() - start < 2000, "mid-flight AbortSignal must terminate bash promptly");
+      assert.equal(nativeCalled, 0, "abortable bash call must bypass non-cancellable native executeCodingTool");
+    } finally {
+      clearTimeout(timer);
+    }
+  } finally {
+    setActiveNativeBinding(undefined);
   }
 });

@@ -377,13 +377,13 @@ impl Tool for SkillManageTool {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ToolError::InvalidArguments("missing `name`".into()))?;
-        let scope = args
+        let explicit_scope = args
             .get("scope")
             .and_then(Value::as_str)
             .map(str::trim)
-            .unwrap_or("user");
+            .filter(|s| !s.is_empty());
 
-        match self.dispatch(action, name, scope, &args) {
+        match self.dispatch(action, name, explicit_scope, &args) {
             Ok((msg, details)) => Ok(tool_result(msg, details, false)),
             Err(err) => Ok(tool_result(err.clone(), json!({ "error": err }), true)),
         }
@@ -395,12 +395,13 @@ impl SkillManageTool {
         &self,
         action: &str,
         name: &str,
-        scope: &str,
+        explicit_scope: Option<&str>,
         args: &Value,
     ) -> Result<(String, Value), String> {
         validate_slug(name)?;
         match action {
             "create" => {
+                let scope = explicit_scope.unwrap_or("user");
                 let root = self.writable_root(scope)?;
                 let description = args
                     .get("description")
@@ -415,14 +416,15 @@ impl SkillManageTool {
                 self.validate_content(&doc)?;
                 let skill_dir = root.join(name);
                 let skill_file = skill_dir.join("SKILL.md");
+                reject_symlinks_under(&root, &skill_file)?;
                 if skill_file.exists() {
                     return Err(format!(
                         "Skill `{name}` already exists at {}",
                         skill_file.display()
                     ));
                 }
-                reject_symlinks(&root)?;
                 fs::create_dir_all(&skill_dir).map_err(|e| e.to_string())?;
+                reject_symlinks_under(&root, &skill_file)?;
                 atomic_write(&skill_file, &doc)?;
                 Ok((
                     format!("Created skill `{name}` at {}", skill_file.display()),
@@ -435,7 +437,7 @@ impl SkillManageTool {
                 ))
             }
             "edit" | "update" => {
-                let skill_file = self.locate_writable_skill(name, scope)?;
+                let (root, skill_file) = self.locate_writable_skill(name, explicit_scope)?;
                 let content = args
                     .get("content")
                     .and_then(Value::as_str)
@@ -456,6 +458,7 @@ impl SkillManageTool {
                 };
                 let doc = format_skill_document(name, &existing_desc, content)?;
                 self.validate_content(&doc)?;
+                reject_symlinks_under(&root, &skill_file)?;
                 atomic_write(&skill_file, &doc)?;
                 Ok((
                     format!("Updated skill `{name}` at {}", skill_file.display()),
@@ -467,7 +470,7 @@ impl SkillManageTool {
                 ))
             }
             "patch" => {
-                let skill_file = self.locate_writable_skill(name, scope)?;
+                let (root, skill_file) = self.locate_writable_skill(name, explicit_scope)?;
                 let old_text = args
                     .get("old_string")
                     .or_else(|| args.get("old_text"))
@@ -500,6 +503,7 @@ impl SkillManageTool {
                 };
                 self.validate_content(&updated)?;
                 validate_parsed_skill(&skill_file, &updated)?;
+                reject_symlinks_under(&root, &skill_file)?;
                 atomic_write(&skill_file, &updated)?;
                 Ok((
                     format!("Patched skill `{name}` ({matches} replacement(s))."),
@@ -512,7 +516,7 @@ impl SkillManageTool {
                 ))
             }
             "write_file" => {
-                let skill_file = self.locate_writable_skill(name, scope)?;
+                let (_root, skill_file) = self.locate_writable_skill(name, explicit_scope)?;
                 let rel_path = args
                     .get("file_path")
                     .and_then(Value::as_str)
@@ -529,6 +533,7 @@ impl SkillManageTool {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
+                reject_symlinks_under(skill_dir, &target)?;
                 atomic_write(&target, content)?;
                 Ok((
                     format!("Wrote supporting file `{rel_path}` for skill `{name}`."),
@@ -541,7 +546,7 @@ impl SkillManageTool {
                 ))
             }
             "remove_file" => {
-                let skill_file = self.locate_writable_skill(name, scope)?;
+                let (_root, skill_file) = self.locate_writable_skill(name, explicit_scope)?;
                 let rel_path = args
                     .get("file_path")
                     .and_then(Value::as_str)
@@ -564,9 +569,9 @@ impl SkillManageTool {
                 ))
             }
             "delete" => {
-                let skill_file = self.locate_writable_skill(name, scope)?;
+                let (root, skill_file) = self.locate_writable_skill(name, explicit_scope)?;
                 let skill_dir = skill_file.parent().ok_or("Skill has no parent directory")?;
-                reject_symlinks(skill_dir)?;
+                reject_symlinks_under(&root, skill_dir)?;
                 if skill_file.file_name().is_some_and(|f| f == "SKILL.md")
                     && skill_dir != self.roots.user_root
                     && self.roots.project_root.as_deref() != Some(skill_dir)
@@ -600,44 +605,49 @@ impl SkillManageTool {
         }
     }
 
-    fn locate_writable_skill(&self, name: &str, scope: &str) -> Result<PathBuf, String> {
-        let mut candidates = Vec::new();
-        if scope == "project" {
-            if let Some(project) = &self.roots.project_root {
-                candidates.push(project.join(name).join("SKILL.md"));
+    fn locate_writable_skill(
+        &self,
+        name: &str,
+        explicit_scope: Option<&str>,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let mut allowed_roots: Vec<PathBuf> = Vec::new();
+        match explicit_scope {
+            Some("project") => {
+                if let Some(project) = &self.roots.project_root {
+                    allowed_roots.push(project.clone());
+                } else {
+                    return Err("Project skills require a trusted project workspace".to_string());
+                }
             }
-        } else if scope == "user" || scope == "global" {
-            candidates.push(self.roots.user_root.join(name).join("SKILL.md"));
-            if let Some(project) = &self.roots.project_root {
-                candidates.push(project.join(name).join("SKILL.md"));
+            Some("user" | "global") => {
+                allowed_roots.push(self.roots.user_root.clone());
             }
-        } else {
-            return Err(format!("Unsupported skill scope `{scope}`"));
+            None => {
+                allowed_roots.push(self.roots.user_root.clone());
+                if let Some(project) = &self.roots.project_root {
+                    allowed_roots.push(project.clone());
+                }
+            }
+            Some(other) => return Err(format!("Unsupported skill scope `{other}`")),
         }
 
-        for candidate in candidates {
-            if candidate.is_file() {
-                reject_symlinks(&candidate)?;
-                return Ok(candidate);
+        for root in &allowed_roots {
+            let candidate = root.join(name).join("SKILL.md");
+            if candidate.exists() || fs::symlink_metadata(&candidate).is_ok() {
+                reject_symlinks_under(root, &candidate)?;
+                if candidate.is_file() {
+                    return Ok((root.clone(), candidate));
+                }
             }
         }
         if let Some(skill) = find_skill_by_name(&self.catalog, &self.roots, name)
             && let Some(path) = skill.file_path()
-            && self.is_under_writable_root(path)
+            && let Some(root) = allowed_roots.iter().find(|r| path.starts_with(r))
         {
-            reject_symlinks(path)?;
-            return Ok(path.to_path_buf());
+            reject_symlinks_under(root, path)?;
+            return Ok((root.clone(), path.to_path_buf()));
         }
         Err(format!("Writable skill `{name}` not found"))
-    }
-
-    fn is_under_writable_root(&self, path: &Path) -> bool {
-        path.starts_with(&self.roots.user_root)
-            || self
-                .roots
-                .project_root
-                .as_ref()
-                .is_some_and(|root| path.starts_with(root))
     }
 
     fn validate_content(&self, content: &str) -> Result<(), String> {
@@ -717,22 +727,53 @@ fn validate_parsed_skill(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn reject_symlinks(path: &Path) -> Result<(), String> {
+fn reject_symlinks_under(root: &Path, path: &Path) -> Result<(), String> {
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Parent directory traversal is not allowed".to_string());
     }
-    for ancestor in path.ancestors() {
-        match fs::symlink_metadata(ancestor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                // Allow macOS system /var -> /private/var or /tmp -> /private/tmp prefix symlinks
-                // only above the writable root; reject symlinks at the target itself.
-                if ancestor == path {
-                    return Err("Symlink skill targets are not writable".to_string());
+    match fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("Symlink skill roots are not writable".to_string());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let rel = path
+        .strip_prefix(root)
+        .map_err(|_| "Skill path escapes writable root".to_string())?;
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err("Symlink skill paths are not allowed".to_string());
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
                 }
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Skill path escapes writable root".to_string());
+            }
+        }
+    }
+    if let Ok(canonical_root) = fs::canonicalize(root) {
+        let mut check = current.as_path();
+        while !check.exists() {
+            let Some(parent) = check.parent() else {
+                break;
+            };
+            check = parent;
+        }
+        if let Ok(canonical_existing) = fs::canonicalize(check)
+            && !canonical_existing.starts_with(&canonical_root)
+        {
+            return Err("Skill path resolves outside writable root".to_string());
         }
     }
     Ok(())
@@ -769,12 +810,11 @@ fn resolve_safe_support_path(
             ));
         }
     }
-    let target = skill_dir.join(rel);
-    if let Ok(meta) = fs::symlink_metadata(&target)
-        && meta.file_type().is_symlink()
-    {
-        return Err("Symlink supporting files are not allowed".to_string());
+    let mut target = skill_dir.to_path_buf();
+    for part in &components {
+        target.push(part);
     }
+    reject_symlinks_under(skill_dir, &target)?;
     Ok(target)
 }
 

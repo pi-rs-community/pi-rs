@@ -239,7 +239,7 @@ function makeShellDef(name: "bash" | "powershell", cwd: string, options?: BashTo
     name, label: name, description: `Run ${name} command`, parameters: bashSchema,
     async execute(_id, input, signal, onUpdate) {
       if (signal?.aborted) throw new Error("Operation aborted");
-      if (!options?.operations && !options?.spawnHook && !options?.commandPrefix) {
+      if (!options?.operations && !options?.spawnHook && !options?.commandPrefix && !onUpdate && !signal) {
         const native = await tryNativeTool<BashToolDetails>(cwd, name, input);
         if (native) return native;
       }

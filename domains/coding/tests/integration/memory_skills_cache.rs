@@ -286,7 +286,8 @@ async fn wiki_and_upgraded_hermes_share_security_scanner_and_orthogonal_session_
         r#"{"version":1,"enabled":false}"#,
     )
     .unwrap();
-    let off_factory = ProductSessionFactory::new(cfg, trust, SettingsManager::new(&agent_dir));
+    let off_factory =
+        ProductSessionFactory::new(cfg.clone(), trust.clone(), SettingsManager::new(&agent_dir));
     let off_gen = off_factory
         .prepare_generation(SessionGenerationRequest {
             storage_key: None,
@@ -310,5 +311,38 @@ async fn wiki_and_upgraded_hermes_share_security_scanner_and_orthogonal_session_
             .tool("session_search")
             .is_some(),
         "memory-disabled mode must still expose orthogonal session_search"
+    );
+
+    // Mode D: `features.memory = false` in settings.json MUST STILL register `session_search`
+    fs::write(
+        agent_dir.join("settings.json"),
+        r#"{"features":{"memory":false}}"#,
+    )
+    .unwrap();
+    let no_mem_feat_factory =
+        ProductSessionFactory::new(cfg, trust, SettingsManager::new(&agent_dir));
+    let no_mem_feat_gen = no_mem_feat_factory
+        .prepare_generation(SessionGenerationRequest {
+            storage_key: None,
+            session_file: None,
+            runtime_scope: LiveRuntimeScopeId::new(),
+            reason: SessionStartReason::Startup,
+            generation_overlay: SessionGenerationOverlay::new(),
+            initial_state: None,
+            reload_model: None,
+            reload_registered_tools: None,
+            restored_configuration: None,
+            header_metadata: None,
+            header_wire_fields: Default::default(),
+        })
+        .await
+        .expect("prepare features.memory=false generation");
+    assert!(
+        no_mem_feat_gen
+            .runtime()
+            .registries()
+            .tool("session_search")
+            .is_some(),
+        "features.memory=false must still register orthogonal session_search"
     );
 }

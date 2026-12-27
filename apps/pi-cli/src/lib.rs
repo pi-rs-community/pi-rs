@@ -220,6 +220,31 @@ async fn run(
         return commands::package::run(&cli, &config, command, &settings).await;
     }
 
+    // Native-first zero-Node fast path: if JS extensions are already required (global,
+    // explicit `-e`, or previously-trusted project), hand off BEFORE acquiring any
+    // SQLite session lease or prompting interactively for trust.
+    if js_host.is_none() {
+        let pre_trusted = evaluate_noninteractive_project_trust(
+            &config.agent_dir,
+            &config.cwd,
+            config.trust_override,
+            &settings,
+        )
+        .map(|(_, trusted)| trusted)
+        .unwrap_or(false);
+        if let Some(plan) = resolve_js_host_exec_plan(
+            &config,
+            pre_trusted,
+            false,
+            &settings,
+            None,
+            std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
+        ) {
+            let code = try_exec_js_host(&plan)?;
+            return completed_with_exit_code(code);
+        }
+    }
+
     let startup_cwd = config.cwd.clone();
     let session_dir_override = cli
         .session_dir
@@ -279,6 +304,9 @@ async fn run(
             std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
         )
     {
+        // Drop `launch` before spawning Node (critical on Windows so any resumed
+        // SQLite session lease is released prior to child process startup).
+        drop(launch);
         let code = try_exec_js_host(&plan)?;
         return completed_with_exit_code(code);
     }

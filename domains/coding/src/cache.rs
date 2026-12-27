@@ -525,29 +525,43 @@ fn codex_watched_paths() -> Vec<WatchedPath> {
     paths
 }
 
+fn collect_watched_dirs(root: &Path, max_depth: usize, watched: &mut Vec<WatchedPath>) {
+    watched.push(WatchedPath::capture(root.to_path_buf()));
+    if max_depth == 0 || !root.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_watched_dirs(&path, max_depth - 1, watched);
+        }
+    }
+}
+
 fn skill_watched_paths(options: &SkillLoaderOptions, catalog: &SkillCatalog) -> Vec<WatchedPath> {
-    let mut watched = Vec::with_capacity(catalog.skills().len() + 16);
+    let mut watched = Vec::with_capacity(catalog.skills().len() + 32);
     if options.include_defaults {
-        watched.push(WatchedPath::capture(options.agent_dir.join("skills")));
-        watched.push(WatchedPath::capture(options.cwd.join(".pi").join("skills")));
-        watched.push(WatchedPath::capture(
-            options.cwd.join(".agents").join("skills"),
-        ));
+        collect_watched_dirs(&options.agent_dir.join("skills"), 4, &mut watched);
+        collect_watched_dirs(&options.cwd.join(".pi").join("skills"), 4, &mut watched);
+        collect_watched_dirs(&options.cwd.join(".agents").join("skills"), 4, &mut watched);
     }
     for entry in &options.sourced_paths {
-        watched.push(WatchedPath::capture(entry.path.clone()));
+        collect_watched_dirs(&entry.path, 4, &mut watched);
     }
     for path in &options.user_additional_paths {
-        watched.push(WatchedPath::capture(path.clone()));
+        collect_watched_dirs(path, 4, &mut watched);
     }
     for path in &options.project_additional_paths {
-        watched.push(WatchedPath::capture(path.clone()));
+        collect_watched_dirs(path, 4, &mut watched);
     }
     for path in &options.additional_paths {
-        watched.push(WatchedPath::capture(path.clone()));
+        collect_watched_dirs(path, 4, &mut watched);
     }
     for path in &options.fallback_paths {
-        watched.push(WatchedPath::capture(path.clone()));
+        collect_watched_dirs(path, 4, &mut watched);
     }
     for skill in catalog.skills() {
         if let Some(path) = skill.file_path() {
@@ -561,18 +575,16 @@ fn prompt_watched_paths(
     options: &PromptTemplateLoaderOptions,
     plugin: &PromptTemplatesPlugin,
 ) -> Vec<WatchedPath> {
-    let mut watched = Vec::with_capacity(plugin.templates().len() + 8);
+    let mut watched = Vec::with_capacity(plugin.templates().len() + 16);
     if options.include_defaults {
-        watched.push(WatchedPath::capture(options.agent_dir.join("prompts")));
-        watched.push(WatchedPath::capture(
-            options.cwd.join(".pi").join("prompts"),
-        ));
+        collect_watched_dirs(&options.agent_dir.join("prompts"), 4, &mut watched);
+        collect_watched_dirs(&options.cwd.join(".pi").join("prompts"), 4, &mut watched);
     }
     for entry in &options.sourced_paths {
-        watched.push(WatchedPath::capture(entry.path.clone()));
+        collect_watched_dirs(&entry.path, 4, &mut watched);
     }
     for path in &options.additional_paths {
-        watched.push(WatchedPath::capture(path.clone()));
+        collect_watched_dirs(path, 4, &mut watched);
     }
     for template in plugin.templates() {
         if let Some(path) = template.file_path() {
@@ -586,7 +598,7 @@ fn resource_watched_paths(
     options: &ResourceLoaderOptions,
     loaded: &LoadedResources,
 ) -> Vec<WatchedPath> {
-    let mut watched = Vec::with_capacity(loaded.context_files.len() + 16);
+    let mut watched = Vec::with_capacity(loaded.context_files.len() + 24);
     if options.discover_prompt_files {
         watched.push(WatchedPath::capture(options.agent_dir.join("SYSTEM.md")));
         watched.push(WatchedPath::capture(
@@ -605,6 +617,7 @@ fn resource_watched_paths(
         watched.push(WatchedPath::capture(options.agent_dir.clone()));
         for dir in options.cwd.ancestors() {
             watched.push(WatchedPath::capture(dir.to_path_buf()));
+            watched.push(WatchedPath::capture(dir.join(".pi")));
         }
         for file in &loaded.context_files {
             watched.push(WatchedPath::capture(file.path.clone()));
@@ -617,12 +630,11 @@ fn native_plugin_watched_paths(
     options: &NativePluginLoaderOptions,
     plugins: &NativePlugins,
 ) -> Vec<WatchedPath> {
-    let mut watched = vec![
-        WatchedPath::capture(options.agent_dir.join("plugins")),
-        WatchedPath::capture(options.cwd.join(".pi").join("plugins")),
-    ];
+    let mut watched = Vec::with_capacity(plugins.descriptors().len() * 2 + 16);
+    collect_watched_dirs(&options.agent_dir.join("plugins"), 4, &mut watched);
+    collect_watched_dirs(&options.cwd.join(".pi").join("plugins"), 4, &mut watched);
     for path in &options.explicit_paths {
-        watched.push(WatchedPath::capture(path.clone()));
+        collect_watched_dirs(path, 4, &mut watched);
     }
     for desc in plugins.descriptors() {
         watched.push(WatchedPath::capture(desc.artifact.clone()));
@@ -701,5 +713,48 @@ mod tests {
             "mutating SKILL.md must invalidate cached SkillCatalog"
         );
         assert_eq!(skills_4.skills()[0].description, "v2 refreshed description");
+    }
+
+    #[test]
+    fn nested_dot_pi_agents_and_nested_skill_subdir_invalidate_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(cwd.join(".pi")).unwrap();
+        std::fs::create_dir_all(agent.join("skills/group")).unwrap();
+
+        let cache = WorkspaceGenerationCache::new();
+        let mut skill_opts = SkillLoaderOptions::new(&cwd, &agent);
+        skill_opts.include_defaults = false;
+        skill_opts.user_additional_paths.push(agent.join("skills"));
+        let mut res_opts = ResourceLoaderOptions::new(&cwd, &agent);
+        res_opts.project_trusted = true;
+
+        let skills_1 = cache.load_skills(&skill_opts);
+        let res_1 = cache.load_resources(&res_opts);
+        assert!(skills_1.skills().is_empty());
+        assert!(res_1.system_prompt.is_none());
+
+        // Add SYSTEM.md inside pre-existing cwd/.pi/ (cwd mtime does NOT change)
+        std::fs::write(cwd.join(".pi/SYSTEM.md"), "nested dot-pi system prompt").unwrap();
+        // Add nested skill inside pre-existing agent/skills/group/ (agent/skills mtime does NOT change)
+        std::fs::create_dir_all(agent.join("skills/group/beta")).unwrap();
+        std::fs::write(
+            agent.join("skills/group/beta/SKILL.md"),
+            "---\nname: beta\ndescription: nested beta skill\n---\nbody\n",
+        )
+        .unwrap();
+
+        let res_2 = cache.load_resources(&res_opts);
+        assert_eq!(
+            res_2.system_prompt.as_deref(),
+            Some("nested dot-pi system prompt"),
+            "creating cwd/.pi/SYSTEM.md inside existing .pi/ must invalidate resource cache"
+        );
+        let skills_2 = cache.load_skills(&skill_opts);
+        assert!(
+            skills_2.skills().iter().any(|s| s.name == "beta"),
+            "creating a skill inside existing nested skill subdir must invalidate skill cache"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use pi_plugin_abi::{PI_C_ABI_VERSION_V1, PluginVTableV1};
+use pi_plugin_abi::PI_C_ABI_VERSION_V1;
 use pi_plugin_manager::loader::{NativePluginError, NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_manager::native::NATIVE_PLUGIN_ABI_VERSION;
 
@@ -67,7 +67,7 @@ pub extern "C" fn pi_plugin_vtable_v1() -> *const PrefixVTable {{ &VTABLE }}
 #[test]
 fn rejects_truncated_vtable_struct_size() {
     let temp = tempfile::tempdir().unwrap();
-    let truncated_size = std::mem::size_of::<PluginVTableV1>() - 8;
+    let truncated_size = pi_plugin_abi::PI_PLUGIN_VTABLE_V1_BASE_SIZE - 8;
     let code = format!(
         r#"
 #[repr(C)]

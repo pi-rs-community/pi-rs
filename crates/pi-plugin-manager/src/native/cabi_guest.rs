@@ -408,6 +408,7 @@ where
         destroy: plugin_destroy_ffi,
         describe: plugin_describe_ffi,
         invoke_async: plugin_invoke_async_ffi,
+        invoke_sync: Some(plugin_invoke_sync_ffi),
     }
 }
 
@@ -552,6 +553,45 @@ unsafe extern "C" fn plugin_describe_ffi(instance: *mut c_void) -> CResult {
     }
 }
 
+unsafe extern "C" fn plugin_invoke_sync_ffi(instance: *mut c_void, op_json: CSlice) -> CResult {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if instance.is_null() {
+            return CResult::error("null plugin instance");
+        }
+        // SAFETY: `op_json` is valid for this synchronous call.
+        let op_bytes = unsafe { op_json.as_slice() };
+        let op: PluginInvokeOp = match serde_json::from_slice(op_bytes) {
+            Ok(op) => op,
+            Err(err) => return CResult::error(format!("invalid plugin sync op JSON: {err}")),
+        };
+        // SAFETY: `instance` is live until `destroy`.
+        let inst = unsafe { &*(instance as *const GuestPluginInstance) };
+        match op {
+            PluginInvokeOp::ToolValidateArguments { tool_name, args } => {
+                let Some(tool) = inst.registries.tool(&tool_name) else {
+                    return CResult::error(format!("unknown tool: {tool_name}"));
+                };
+                match tool.validate_arguments(&json_value_to_raw(&args)) {
+                    Ok(()) => CResult::ok_json("{}"),
+                    Err(pi_contract::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
+                    Err(err) => CResult::error(err.to_string()),
+                }
+            }
+            PluginInvokeOp::ToolSecurityProfile { tool_name, args } => {
+                let Some(tool) = inst.registries.tool(&tool_name) else {
+                    return CResult::error(format!("unknown tool: {tool_name}"));
+                };
+                let profile = tool.security_profile(&json_value_to_raw(&args));
+                ok_json(&profile)
+            }
+            _ => CResult::error("unsupported synchronous plugin operation"),
+        }
+    })) {
+        Ok(res) => res,
+        Err(payload) => CResult::panic(panic_payload_message(payload)),
+    }
+}
+
 unsafe extern "C" fn plugin_invoke_async_ffi(
     instance: *mut c_void,
     op_json: CSlice,
@@ -559,36 +599,43 @@ unsafe extern "C" fn plugin_invoke_async_ffi(
     signal: CAbortSignal,
     stream: CStreamSink,
 ) -> FfiFuture<CResult> {
-    if instance.is_null() {
-        return FfiFuture::ready(CResult::error("null plugin instance"));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if instance.is_null() {
+            return FfiFuture::ready(CResult::error("null plugin instance"));
+        }
+        let op_bytes = unsafe { op_json.as_slice() }.to_vec();
+        let raw_host = match validate_host_vtable(host) {
+            Ok(h) => h,
+            Err(msg) => return FfiFuture::ready(CResult::error(msg)),
+        };
+        let inst = unsafe { &*(instance as *const GuestPluginInstance) };
+        let plugin = Arc::clone(&inst.plugin);
+        let registries = Arc::clone(&inst.registries);
+
+        let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
+        let host_slot = Arc::new(Mutex::new(raw_host));
+        let bridge = HostBridge {
+            slot: Arc::clone(&host_slot),
+        };
+
+        let task = GuestFfiTask {
+            abort_slot,
+            host_slot,
+            future: async move {
+                let op: PluginInvokeOp = match serde_json::from_slice(&op_bytes) {
+                    Ok(op) => op,
+                    Err(err) => {
+                        return CResult::error(format!("invalid plugin invoke JSON: {err}"));
+                    }
+                };
+                dispatch_plugin_op(plugin, registries, bridge, abort_signal, stream, op).await
+            },
+        };
+        FfiFuture::new_catching_panic(task)
+    })) {
+        Ok(fut) => fut,
+        Err(payload) => FfiFuture::ready(CResult::panic(panic_payload_message(payload))),
     }
-    let op_bytes = unsafe { op_json.as_slice() }.to_vec();
-    let raw_host = match validate_host_vtable(host) {
-        Ok(h) => h,
-        Err(msg) => return FfiFuture::ready(CResult::error(msg)),
-    };
-    let inst = unsafe { &*(instance as *const GuestPluginInstance) };
-    let plugin = Arc::clone(&inst.plugin);
-    let registries = Arc::clone(&inst.registries);
-
-    let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
-    let host_slot = Arc::new(Mutex::new(raw_host));
-    let bridge = HostBridge {
-        slot: Arc::clone(&host_slot),
-    };
-
-    let task = GuestFfiTask {
-        abort_slot,
-        host_slot,
-        future: async move {
-            let op: PluginInvokeOp = match serde_json::from_slice(&op_bytes) {
-                Ok(op) => op,
-                Err(err) => return CResult::error(format!("invalid plugin invoke JSON: {err}")),
-            };
-            dispatch_plugin_op(plugin, registries, bridge, abort_signal, stream, op).await
-        },
-    };
-    FfiFuture::new_catching_panic(task)
 }
 
 async fn dispatch_plugin_op(
@@ -1280,6 +1327,7 @@ mod provider_guest {
             destroy: provider_destroy_ffi,
             describe: provider_describe_ffi,
             invoke_async: provider_invoke_async_ffi,
+            invoke_sync: None,
         }
     }
 
@@ -1413,38 +1461,43 @@ mod provider_guest {
         signal: CAbortSignal,
         stream: CStreamSink,
     ) -> FfiFuture<CResult> {
-        if instance.is_null() {
-            return FfiFuture::ready(CResult::error("null provider instance"));
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if instance.is_null() {
+                return FfiFuture::ready(CResult::error("null provider instance"));
+            }
+            let op_bytes = unsafe { op_json.as_slice() }.to_vec();
+            let raw_host = match validate_host_vtable(host) {
+                Ok(h) => h,
+                Err(msg) => return FfiFuture::ready(CResult::error(msg)),
+            };
+            let inst = unsafe { &*(instance as *const GuestProviderInstance) };
+            let plugin = Arc::clone(&inst.plugin);
+            let catalog = Arc::clone(&inst.catalog);
+
+            let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
+            let host_slot = Arc::new(Mutex::new(raw_host));
+            let bridge = HostBridge {
+                slot: Arc::clone(&host_slot),
+            };
+
+            let task = GuestFfiTask {
+                abort_slot,
+                host_slot,
+                future: async move {
+                    let op: ProviderInvokeOp = match serde_json::from_slice(&op_bytes) {
+                        Ok(op) => op,
+                        Err(err) => {
+                            return CResult::error(format!("invalid provider invoke JSON: {err}"));
+                        }
+                    };
+                    dispatch_provider_op(plugin, catalog, bridge, abort_signal, stream, op).await
+                },
+            };
+            FfiFuture::new_catching_panic(task)
+        })) {
+            Ok(fut) => fut,
+            Err(payload) => FfiFuture::ready(CResult::panic(panic_payload_message(payload))),
         }
-        let op_bytes = unsafe { op_json.as_slice() }.to_vec();
-        let raw_host = match validate_host_vtable(host) {
-            Ok(h) => h,
-            Err(msg) => return FfiFuture::ready(CResult::error(msg)),
-        };
-        let inst = unsafe { &*(instance as *const GuestProviderInstance) };
-        let plugin = Arc::clone(&inst.plugin);
-        let catalog = Arc::clone(&inst.catalog);
-
-        let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
-        let host_slot = Arc::new(Mutex::new(raw_host));
-        let bridge = HostBridge {
-            slot: Arc::clone(&host_slot),
-        };
-
-        let task = GuestFfiTask {
-            abort_slot,
-            host_slot,
-            future: async move {
-                let op: ProviderInvokeOp = match serde_json::from_slice(&op_bytes) {
-                    Ok(op) => op,
-                    Err(err) => {
-                        return CResult::error(format!("invalid provider invoke JSON: {err}"));
-                    }
-                };
-                dispatch_provider_op(plugin, catalog, bridge, abort_signal, stream, op).await
-            },
-        };
-        FfiFuture::new_catching_panic(task)
     }
 
     async fn dispatch_provider_op(
@@ -1662,6 +1715,7 @@ mod channel_guest {
             destroy: channel_destroy_ffi,
             describe: channel_describe_ffi,
             invoke_async: channel_invoke_async_ffi,
+            invoke_sync: None,
         }
     }
 
@@ -1769,37 +1823,42 @@ mod channel_guest {
         signal: CAbortSignal,
         _stream: CStreamSink,
     ) -> FfiFuture<CResult> {
-        if instance.is_null() {
-            return FfiFuture::ready(CResult::error("null channel instance"));
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if instance.is_null() {
+                return FfiFuture::ready(CResult::error("null channel instance"));
+            }
+            let op_bytes = unsafe { op_json.as_slice() }.to_vec();
+            let raw_host = match validate_host_vtable(host) {
+                Ok(h) => h,
+                Err(msg) => return FfiFuture::ready(CResult::error(msg)),
+            };
+            let inst = unsafe { &*(instance as *const GuestChannelInstance) };
+            let plugin = Arc::clone(&inst.plugin);
+
+            let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
+            let host_slot = Arc::new(Mutex::new(raw_host));
+            let bridge = HostBridge {
+                slot: Arc::clone(&host_slot),
+            };
+
+            let task = GuestFfiTask {
+                abort_slot,
+                host_slot,
+                future: async move {
+                    let op: ChannelInvokeOp = match serde_json::from_slice(&op_bytes) {
+                        Ok(op) => op,
+                        Err(err) => {
+                            return CResult::error(format!("invalid channel invoke JSON: {err}"));
+                        }
+                    };
+                    dispatch_channel_op(plugin, bridge, abort_signal, op).await
+                },
+            };
+            FfiFuture::new_catching_panic(task)
+        })) {
+            Ok(fut) => fut,
+            Err(payload) => FfiFuture::ready(CResult::panic(panic_payload_message(payload))),
         }
-        let op_bytes = unsafe { op_json.as_slice() }.to_vec();
-        let raw_host = match validate_host_vtable(host) {
-            Ok(h) => h,
-            Err(msg) => return FfiFuture::ready(CResult::error(msg)),
-        };
-        let inst = unsafe { &*(instance as *const GuestChannelInstance) };
-        let plugin = Arc::clone(&inst.plugin);
-
-        let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
-        let host_slot = Arc::new(Mutex::new(raw_host));
-        let bridge = HostBridge {
-            slot: Arc::clone(&host_slot),
-        };
-
-        let task = GuestFfiTask {
-            abort_slot,
-            host_slot,
-            future: async move {
-                let op: ChannelInvokeOp = match serde_json::from_slice(&op_bytes) {
-                    Ok(op) => op,
-                    Err(err) => {
-                        return CResult::error(format!("invalid channel invoke JSON: {err}"));
-                    }
-                };
-                dispatch_channel_op(plugin, bridge, abort_signal, op).await
-            },
-        };
-        FfiFuture::new_catching_panic(task)
     }
 
     fn channel_err_to_cresult(err: ChannelDeliveryError) -> CResult {

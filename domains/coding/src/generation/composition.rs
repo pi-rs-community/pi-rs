@@ -550,7 +550,7 @@ impl GenerationComponents<'_> {
             }
             None => builder,
         };
-        if features.memory && (!self.is_subagent || overlay_allows_any(&["session_search"])) {
+        if !self.is_subagent || overlay_allows_any(&["session_search"]) {
             let agent_dir = config.agent_dir.clone();
             builder =
                 builder.plugin_factory(move || SessionSearchPlugin::from_agent_dir(&agent_dir));
@@ -920,6 +920,7 @@ fn is_known_registered_first_party_tool(
 ) -> bool {
     is_ordinary_builtin_tool(name, background_tasks_enabled)
         || (features.skills && matches!(name, "skill_view" | "skills_list" | "skill_manage"))
+        || name == "session_search"
         || FEATURE_DEFAULT_TOOLS
             .iter()
             .any(|(tool, activation)| *tool == name && activation.is_active(features, memory))

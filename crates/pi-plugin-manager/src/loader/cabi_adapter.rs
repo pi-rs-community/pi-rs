@@ -21,12 +21,12 @@ use pi_contract::{
     ContextEvent, ContextPatch, InputContext, InputEvent, InputPatch, MessageEndEvent,
     MessageEndPatch, MessageStartEvent, ModelSelectEvent, Plugin, PluginContextError,
     PluginContextHandle, PluginError, PrepareContext, RegisterContext, SessionBeforeForkEvent,
-    SessionBeforeForkResult, SessionBeforeSwitchEvent, SessionBeforeSwitchResult,
+    SessionBeforeForkResult, SessionBeforeSwitchEvent, SessionBeforeSwitchResult, SessionHook,
     SessionHookInterests, SessionInfoChangedEvent, SessionPluginContext, SessionShutdownEvent,
     SessionStartEvent, ThinkingLevelSelectEvent, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch,
     ToolContext, ToolError, ToolExecutionEndEvent, ToolExecutionStartEvent,
-    ToolExecutionUpdateEvent, ToolResultEvent, ToolResultPatch, ToolUpdate, ToolUpdateSink,
-    TurnEndEvent, TurnStartEvent, UserBashEvent, UserBashOverride, UserBashResult,
+    ToolExecutionUpdateEvent, ToolResultEvent, ToolResultPatch, ToolSecurityProfile, ToolUpdate,
+    ToolUpdateSink, TurnEndEvent, TurnStartEvent, UserBashEvent, UserBashOverride, UserBashResult,
 };
 use pi_core::{
     AbortHandle, AbortSignal, AnyModelSpec, ModelSpec, PluginId, ProviderId, StreamEvent,
@@ -61,7 +61,7 @@ use crate::native::wire::{
 
 pub(super) struct CAbiInstance {
     _library: Arc<PinnedLibrary>,
-    vtable: &'static PluginVTableV1,
+    vtable: PluginVTableV1,
     raw: *mut c_void,
     plugin_id: PluginId,
 }
@@ -86,7 +86,7 @@ impl Drop for CAbiInstance {
 impl CAbiInstance {
     pub(super) fn create(
         library: Arc<PinnedLibrary>,
-        vtable: &'static PluginVTableV1,
+        vtable: PluginVTableV1,
         plugin_id: &str,
         context: &PrepareContext,
         options: &serde_json::Value,
@@ -178,6 +178,15 @@ impl CAbiInstance {
         })
     }
 
+    fn invoke_sync<Op: Serialize>(&self, op: &Op) -> Option<CResult> {
+        let invoke_sync = self.vtable.invoke_sync?;
+        let Ok(op_bytes) = serde_json::to_vec(op) else {
+            return Some(CResult::error("failed to serialize invoke_sync operation"));
+        };
+        // SAFETY: `self.raw` is live while `self` exists and `invoke_sync` is a valid C-ABI fn.
+        Some(unsafe { invoke_sync(self.raw, CSlice::from_slice(&op_bytes)) })
+    }
+
     async fn invoke_async<Op: Serialize>(
         &self,
         op: &Op,
@@ -213,12 +222,15 @@ impl CAbiInstance {
 }
 
 unsafe extern "C" fn host_abort_is_aborted(user_data: *const c_void) -> bool {
-    if user_data.is_null() {
-        return false;
-    }
-    // SAFETY: `user_data` points to a live `AbortSignal` owned by `invoke_async`.
-    let signal = unsafe { &*(user_data as *const AbortSignal) };
-    signal.is_aborted()
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return false;
+        }
+        // SAFETY: `user_data` points to a live `AbortSignal` owned by `invoke_async`.
+        let signal = unsafe { &*(user_data as *const AbortSignal) };
+        signal.is_aborted()
+    }))
+    .unwrap_or(true)
 }
 
 // ---- HostVTableV1 backing state ----
@@ -363,106 +375,118 @@ unsafe extern "C" fn host_call_async_ffi(
     user_data: *mut c_void,
     op_json: CSlice,
 ) -> FfiFuture<CResult> {
-    if user_data.is_null() {
-        return FfiFuture::ready(context_err_cresult(&PluginContextError::Unbound));
-    }
-    let bytes = unsafe { op_json.as_slice() }.to_vec();
-    // SAFETY: `user_data` points to `HostBackend` alive for the call; clone owned handles
-    // immediately so the returned `FfiFuture` has `'static` ownership!
-    let backend = unsafe { &*(user_data as *const HostBackend) };
-    let owned_handle = match backend {
-        HostBackend::PluginContext(h) => Some(h.clone()),
-        _ => None,
-    };
-    let owned_channel = match backend {
-        HostBackend::Channel(r) => Some(r.clone()),
-        _ => None,
-    };
-
-    FfiFuture::new_catching_panic(async move {
-        let op: HostCallAsyncOp = match serde_json::from_slice(&bytes) {
-            Ok(op) => op,
-            Err(err) => return CResult::error(format!("invalid host async op: {err}")),
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if user_data.is_null() {
+            return FfiFuture::ready(context_err_cresult(&PluginContextError::Unbound));
+        }
+        let bytes = unsafe { op_json.as_slice() }.to_vec();
+        // SAFETY: `user_data` points to `HostBackend` alive for the call; clone owned handles
+        // immediately so the returned `FfiFuture` has `'static` ownership!
+        let backend = unsafe { &*(user_data as *const HostBackend) };
+        let owned_handle = match backend {
+            HostBackend::PluginContext(h) => Some(h.clone()),
+            _ => None,
         };
-        match op {
-            HostCallAsyncOp::UiSurfaceExchange { frame } => {
-                let Some(handle) = owned_handle else {
-                    return context_err_cresult(&PluginContextError::Unbound);
-                };
-                let access = match handle.access_for_adapter() {
-                    Ok(a) => a,
-                    Err(err) => return context_err_cresult(&err),
-                };
-                match access.ui_surface_exchange(frame).await {
-                    Ok(ev) => ok_cresult(&ev),
-                    Err(err) => context_err_cresult(&err),
+        let owned_channel = match backend {
+            HostBackend::Channel(r) => Some(r.clone()),
+            _ => None,
+        };
+
+        FfiFuture::new_catching_panic(async move {
+            let op: HostCallAsyncOp = match serde_json::from_slice(&bytes) {
+                Ok(op) => op,
+                Err(err) => return CResult::error(format!("invalid host async op: {err}")),
+            };
+            match op {
+                HostCallAsyncOp::UiSurfaceExchange { frame } => {
+                    let Some(handle) = owned_handle else {
+                        return context_err_cresult(&PluginContextError::Unbound);
+                    };
+                    let access = match handle.access_for_adapter() {
+                        Ok(a) => a,
+                        Err(err) => return context_err_cresult(&err),
+                    };
+                    match access.ui_surface_exchange(frame).await {
+                        Ok(ev) => ok_cresult(&ev),
+                        Err(err) => context_err_cresult(&err),
+                    }
                 }
-            }
-            HostCallAsyncOp::UiDialog {
-                request,
-                timeout_ms,
-            } => {
-                let Some(handle) = owned_handle else {
-                    return context_err_cresult(&PluginContextError::Unbound);
-                };
-                let access = match handle.access_for_adapter() {
-                    Ok(a) => a,
-                    Err(err) => return context_err_cresult(&err),
-                };
-                match access.ui_dialog(request, timeout_ms).await {
-                    Ok(resp) => ok_cresult(&resp),
-                    Err(err) => context_err_cresult(&err),
+                HostCallAsyncOp::UiDialog {
+                    request,
+                    timeout_ms,
+                } => {
+                    let Some(handle) = owned_handle else {
+                        return context_err_cresult(&PluginContextError::Unbound);
+                    };
+                    let access = match handle.access_for_adapter() {
+                        Ok(a) => a,
+                        Err(err) => return context_err_cresult(&err),
+                    };
+                    match access.ui_dialog(request, timeout_ms).await {
+                        Ok(resp) => ok_cresult(&resp),
+                        Err(err) => context_err_cresult(&err),
+                    }
                 }
-            }
-            HostCallAsyncOp::UiConfirm { title, message } => {
-                let Some(handle) = owned_handle else {
-                    return context_err_cresult(&PluginContextError::Unbound);
-                };
-                let access = match handle.access_for_adapter() {
-                    Ok(a) => a,
-                    Err(err) => return context_err_cresult(&err),
-                };
-                match access.ui_confirm(title, message).await {
-                    Ok(ans) => ok_cresult(&ans),
-                    Err(err) => context_err_cresult(&err),
+                HostCallAsyncOp::UiConfirm { title, message } => {
+                    let Some(handle) = owned_handle else {
+                        return context_err_cresult(&PluginContextError::Unbound);
+                    };
+                    let access = match handle.access_for_adapter() {
+                        Ok(a) => a,
+                        Err(err) => return context_err_cresult(&err),
+                    };
+                    match access.ui_confirm(title, message).await {
+                        Ok(ans) => ok_cresult(&ans),
+                        Err(err) => context_err_cresult(&err),
+                    }
                 }
-            }
-            HostCallAsyncOp::ChannelAdmit { envelope } => {
-                let Some(runtime) = owned_channel else {
-                    return context_err_cresult(&PluginContextError::Unbound);
-                };
-                match runtime.admit(*envelope).await {
-                    Ok(receipt) => ok_cresult(&receipt),
-                    Err(err) => {
-                        let json = serde_json::to_string(&InboxAdmitErrorWire::from(&err))
-                            .unwrap_or_else(|_| err.to_string());
-                        CResult::error(json)
+                HostCallAsyncOp::ChannelAdmit { envelope } => {
+                    let Some(runtime) = owned_channel else {
+                        return context_err_cresult(&PluginContextError::Unbound);
+                    };
+                    match runtime.admit(*envelope).await {
+                        Ok(receipt) => ok_cresult(&receipt),
+                        Err(err) => {
+                            let json = serde_json::to_string(&InboxAdmitErrorWire::from(&err))
+                                .unwrap_or_else(|_| err.to_string());
+                            CResult::error(json)
+                        }
                     }
                 }
             }
-        }
-    })
+        })
+    })) {
+        Ok(fut) => fut,
+        Err(payload) => FfiFuture::ready(CResult::panic(pi_plugin_abi::panic_payload_message(
+            payload,
+        ))),
+    }
 }
 
 // ---- Stream sink helpers ----
 
 fn make_tool_update_sink(updates: ToolUpdateSink) -> CStreamSink {
     unsafe extern "C" fn emit_fn(user_data: *mut c_void, data: CSlice) -> bool {
-        if user_data.is_null() {
-            return false;
-        }
-        let sink = unsafe { &*(user_data as *const ToolUpdateSink) };
-        let bytes = unsafe { data.as_slice() };
-        if let Ok(update) = serde_json::from_slice::<ToolUpdate>(bytes) {
-            sink.send(update).is_ok()
-        } else {
-            true
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if user_data.is_null() {
+                return false;
+            }
+            let sink = unsafe { &*(user_data as *const ToolUpdateSink) };
+            let bytes = unsafe { data.as_slice() };
+            if let Ok(update) = serde_json::from_slice::<ToolUpdate>(bytes) {
+                sink.send(update).is_ok()
+            } else {
+                true
+            }
+        }))
+        .unwrap_or(false)
     }
     unsafe extern "C" fn drop_fn(user_data: *mut c_void) {
-        if !user_data.is_null() {
-            let _ = unsafe { Box::from_raw(user_data as *mut ToolUpdateSink) };
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !user_data.is_null() {
+                let _ = unsafe { Box::from_raw(user_data as *mut ToolUpdateSink) };
+            }
+        }));
     }
     CStreamSink {
         user_data: Box::into_raw(Box::new(updates)) as *mut c_void,
@@ -475,31 +499,36 @@ fn make_provider_stream_sink(
     tx: mpsc::UnboundedSender<Result<StreamEvent, ProviderError>>,
 ) -> CStreamSink {
     unsafe extern "C" fn emit_fn(user_data: *mut c_void, data: CSlice) -> bool {
-        if user_data.is_null() {
-            return false;
-        }
-        let tx = unsafe {
-            &*(user_data as *const mpsc::UnboundedSender<Result<StreamEvent, ProviderError>>)
-        };
-        let bytes = unsafe { data.as_slice() };
-        match serde_json::from_slice::<ProviderStreamChunkWire>(bytes) {
-            Ok(ProviderStreamChunkWire::Event { event }) => tx.send(Ok(event)).is_ok(),
-            Ok(ProviderStreamChunkWire::Error { error }) => tx.send(Err(error.into())).is_ok(),
-            Err(err) => tx
-                .send(Err(ProviderError::Protocol(format!(
-                    "invalid provider stream chunk JSON: {err}"
-                ))))
-                .is_ok(),
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if user_data.is_null() {
+                return false;
+            }
+            let tx = unsafe {
+                &*(user_data as *const mpsc::UnboundedSender<Result<StreamEvent, ProviderError>>)
+            };
+            let bytes = unsafe { data.as_slice() };
+            match serde_json::from_slice::<ProviderStreamChunkWire>(bytes) {
+                Ok(ProviderStreamChunkWire::Event { event }) => tx.send(Ok(event)).is_ok(),
+                Ok(ProviderStreamChunkWire::Error { error }) => tx.send(Err(error.into())).is_ok(),
+                Err(err) => tx
+                    .send(Err(ProviderError::Protocol(format!(
+                        "invalid provider stream chunk JSON: {err}"
+                    ))))
+                    .is_ok(),
+            }
+        }))
+        .unwrap_or(false)
     }
     unsafe extern "C" fn drop_fn(user_data: *mut c_void) {
-        if !user_data.is_null() {
-            let _ = unsafe {
-                Box::from_raw(
-                    user_data as *mut mpsc::UnboundedSender<Result<StreamEvent, ProviderError>>,
-                )
-            };
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !user_data.is_null() {
+                let _ = unsafe {
+                    Box::from_raw(
+                        user_data as *mut mpsc::UnboundedSender<Result<StreamEvent, ProviderError>>,
+                    )
+                };
+            }
+        }));
     }
     CStreamSink {
         user_data: Box::into_raw(Box::new(tx)) as *mut c_void,
@@ -569,7 +598,20 @@ impl Plugin for CAbiPluginAdapter {
     }
 
     fn session_hook_interests(&self) -> SessionHookInterests {
-        SessionHookInterests::from_bits(self.describe.session_hook_bits)
+        const SUPPORTED_CABI_SESSION_HOOKS: SessionHookInterests =
+            SessionHookInterests::from_hooks(&[
+                SessionHook::Start,
+                SessionHook::InfoChanged,
+                SessionHook::ModelSelect,
+                SessionHook::ThinkingLevelSelect,
+                SessionHook::UserBash,
+                SessionHook::BeforeSwitch,
+                SessionHook::BeforeFork,
+                SessionHook::Shutdown,
+            ]);
+        SessionHookInterests::from_bits(
+            self.describe.session_hook_bits & SUPPORTED_CABI_SESSION_HOOKS.bits(),
+        )
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
@@ -1207,6 +1249,50 @@ impl Tool for CAbiToolAdapter {
 
     fn replay_policy(&self) -> ToolReplay {
         self.replay
+    }
+
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        let op = PluginInvokeOp::ToolValidateArguments {
+            tool_name: self.spec.name.clone(),
+            args: raw_to_json_value(input),
+        };
+        let Some(res) = self.instance.invoke_sync(&op) else {
+            return if input.get().starts_with('{') {
+                Ok(())
+            } else {
+                Err(ToolError::InvalidArguments(
+                    "arguments must be a JSON object".to_string(),
+                ))
+            };
+        };
+        match res.status {
+            C_RESULT_OK => Ok(()),
+            C_RESULT_INVALID_OPTIONS => Err(ToolError::InvalidArguments(
+                res.payload_str().unwrap_or("invalid arguments").to_string(),
+            )),
+            _ => Err(ToolError::Execution(
+                res.payload_str()
+                    .unwrap_or("validate_arguments failed")
+                    .to_string(),
+            )),
+        }
+    }
+
+    fn security_profile(&self, args: &RawValue) -> ToolSecurityProfile {
+        let op = PluginInvokeOp::ToolSecurityProfile {
+            tool_name: self.spec.name.clone(),
+            args: raw_to_json_value(args),
+        };
+        let Some(res) = self.instance.invoke_sync(&op) else {
+            return ToolSecurityProfile::default();
+        };
+        if res.status != C_RESULT_OK {
+            return ToolSecurityProfile::default();
+        }
+        res.payload_str()
+            .ok()
+            .and_then(|text| serde_json::from_str::<ToolSecurityProfile>(text).ok())
+            .unwrap_or_default()
     }
 
     async fn prepare_arguments(

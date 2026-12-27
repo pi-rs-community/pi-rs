@@ -339,9 +339,9 @@ impl Drop for CStreamSink {
 #[repr(C)]
 pub struct FfiWakerVTable {
     pub clone: unsafe extern "C" fn(*const c_void) -> *const FfiWaker,
-    pub wake: unsafe extern "C" fn(*const c_void),
+    pub wake: unsafe extern "C" fn(*const FfiWaker),
     pub wake_by_ref: unsafe extern "C" fn(*const c_void),
-    pub drop: unsafe extern "C" fn(*const c_void),
+    pub drop: unsafe extern "C" fn(*const FfiWaker),
 }
 
 #[repr(C)]
@@ -377,30 +377,70 @@ pub struct FfiFuture<T> {
 // SAFETY: `FfiFuture::new` requires `F: Send + 'static`, so moving the boxed future across threads is sound.
 unsafe impl<T> Send for FfiFuture<T> {}
 
+unsafe extern "C" fn noop_ffi_clone(_data: *const c_void) -> *const FfiWaker {
+    &NOOP_FFI_WAKER
+}
+unsafe extern "C" fn noop_ffi_wake(_wrapper: *const FfiWaker) {}
+unsafe extern "C" fn noop_ffi_wake_by_ref(_data: *const c_void) {}
+unsafe extern "C" fn noop_ffi_drop(_wrapper: *const FfiWaker) {}
+
+static NOOP_WAKER_VTABLE: FfiWakerVTable = FfiWakerVTable {
+    clone: noop_ffi_clone,
+    wake: noop_ffi_wake,
+    wake_by_ref: noop_ffi_wake_by_ref,
+    drop: noop_ffi_drop,
+};
+
+static NOOP_FFI_WAKER: FfiWaker = FfiWaker {
+    data: ptr::null(),
+    vtable: &NOOP_WAKER_VTABLE,
+};
+
 fn waker_to_ffi(waker: &Waker) -> FfiWaker {
     unsafe extern "C" fn ffi_clone(data: *const c_void) -> *const FfiWaker {
-        // SAFETY: `data` is a `Waker` pointer allocated by `Box::into_raw`.
-        let waker = unsafe { &*(data as *const Waker) };
-        let cloned = Box::new(waker.clone());
-        let wrapper = Box::new(FfiWaker {
-            data: Box::into_raw(cloned) as *const c_void,
-            vtable: &HOST_WAKER_VTABLE,
-        });
-        Box::into_raw(wrapper)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `data` points to a live `Waker` (either stack-borrowed or heap-owned).
+            let waker = unsafe { &*(data as *const Waker) };
+            let cloned = Box::new(waker.clone());
+            let wrapper = Box::new(FfiWaker {
+                data: Box::into_raw(cloned) as *const c_void,
+                vtable: &HOST_WAKER_VTABLE,
+            });
+            Box::into_raw(wrapper) as *const FfiWaker
+        })) {
+            Ok(ptr) => ptr,
+            Err(_) => &NOOP_FFI_WAKER,
+        }
     }
-    unsafe extern "C" fn ffi_wake(data: *const c_void) {
-        // SAFETY: Consumes the owned `Box<Waker>`.
-        let waker = unsafe { Box::from_raw(data as *mut Waker) };
-        waker.wake();
+    unsafe extern "C" fn ffi_wake(wrapper_ptr: *const FfiWaker) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !wrapper_ptr.is_null() {
+                // SAFETY: Reclaims BOTH the outer `Box<FfiWaker>` and inner `Box<Waker>` strictly
+                // inside the allocating module's allocator!
+                let wrapper = unsafe { Box::from_raw(wrapper_ptr as *mut FfiWaker) };
+                let waker = unsafe { Box::from_raw(wrapper.data as *mut Waker) };
+                waker.wake();
+            }
+        }));
     }
     unsafe extern "C" fn ffi_wake_by_ref(data: *const c_void) {
-        // SAFETY: Borrows the live `Waker`.
-        let waker = unsafe { &*(data as *const Waker) };
-        waker.wake_by_ref();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !data.is_null() {
+                // SAFETY: Borrows the live `Waker`.
+                let waker = unsafe { &*(data as *const Waker) };
+                waker.wake_by_ref();
+            }
+        }));
     }
-    unsafe extern "C" fn ffi_drop(data: *const c_void) {
-        // SAFETY: Drops the owned `Box<Waker>`.
-        let _ = unsafe { Box::from_raw(data as *mut Waker) };
+    unsafe extern "C" fn ffi_drop(wrapper_ptr: *const FfiWaker) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !wrapper_ptr.is_null() {
+                // SAFETY: Reclaims BOTH the outer `Box<FfiWaker>` and inner `Box<Waker>` strictly
+                // inside the allocating module's allocator!
+                let wrapper = unsafe { Box::from_raw(wrapper_ptr as *mut FfiWaker) };
+                let _ = unsafe { Box::from_raw(wrapper.data as *mut Waker) };
+            }
+        }));
     }
 
     static HOST_WAKER_VTABLE: FfiWakerVTable = FfiWakerVTable {
@@ -425,10 +465,11 @@ unsafe fn ffi_waker_to_std(ffi: *const FfiWaker) -> Waker {
         RawWaker::new(cloned as *const (), &OWNED_RAW_VTABLE)
     }
     unsafe fn raw_wake(ptr: *const ()) {
-        // SAFETY: Consumes owned `Box<FfiWaker>` returned by `ffi_clone`.
-        let ffi = unsafe { Box::from_raw(ptr as *mut FfiWaker) };
-        let vtable = unsafe { &*ffi.vtable };
-        unsafe { (vtable.wake)(ffi.data) };
+        // SAFETY: Delegates consuming wake + deallocation of `FfiWaker` strictly to the
+        // allocating module's `vtable.wake` (zero cross-allocator free).
+        let ffi_ptr = ptr as *const FfiWaker;
+        let vtable = unsafe { &*(*ffi_ptr).vtable };
+        unsafe { (vtable.wake)(ffi_ptr) };
     }
     unsafe fn raw_wake_by_ref(ptr: *const ()) {
         // SAFETY: Borrows live `FfiWaker`.
@@ -437,10 +478,11 @@ unsafe fn ffi_waker_to_std(ffi: *const FfiWaker) -> Waker {
         unsafe { (vtable.wake_by_ref)(ffi.data) };
     }
     unsafe fn raw_drop(ptr: *const ()) {
-        // SAFETY: Drops owned `Box<FfiWaker>` returned by `ffi_clone`.
-        let ffi = unsafe { Box::from_raw(ptr as *mut FfiWaker) };
-        let vtable = unsafe { &*ffi.vtable };
-        unsafe { (vtable.drop)(ffi.data) };
+        // SAFETY: Delegates deallocation of `FfiWaker` strictly to the allocating module's
+        // `vtable.drop` (zero cross-allocator free).
+        let ffi_ptr = ptr as *const FfiWaker;
+        let vtable = unsafe { &*(*ffi_ptr).vtable };
+        unsafe { (vtable.drop)(ffi_ptr) };
     }
     unsafe fn borrowed_drop(_ptr: *const ()) {}
 
@@ -450,7 +492,8 @@ unsafe fn ffi_waker_to_std(ffi: *const FfiWaker) -> Waker {
         RawWakerVTable::new(raw_clone, raw_wake_by_ref, raw_wake_by_ref, borrowed_drop);
 
     // SAFETY: `BORROWED_RAW_VTABLE` never drops the stack-pinned host `FfiWaker`; cloning
-    // calls `vtable.clone` to produce an owned heap `FfiWaker` managed by `OWNED_RAW_VTABLE`.
+    // calls `vtable.clone` to produce an owned `FfiWaker` whose `wake`/`drop` run back in the
+    // allocating module via `vtable.wake`/`vtable.drop`.
     unsafe { Waker::from_raw(RawWaker::new(ffi as *const (), &BORROWED_RAW_VTABLE)) }
 }
 
@@ -577,6 +620,10 @@ unsafe impl Send for HostVTableV1 {}
 unsafe impl Sync for HostVTableV1 {}
 
 /// Stable C-ABI v1 plugin descriptor & function table exported via `pi_plugin_vtable_v1`.
+///
+/// New fields may ONLY be appended at the end; hosts validate `struct_size >= PI_PLUGIN_VTABLE_V1_BASE_SIZE`
+/// and read trailing optional fields only when `struct_size` covers them.
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct PluginVTableV1 {
     pub struct_size: usize,
@@ -601,7 +648,14 @@ pub struct PluginVTableV1 {
         signal: CAbortSignal,
         stream: CStreamSink,
     ) -> FfiFuture<CResult>,
+    /// Optional trailing v1.1 synchronous invocation entrypoint (used for `Tool::validate_arguments`
+    /// and `Tool::security_profile`). Only read when `struct_size >= size_of::<PluginVTableV1>()`.
+    pub invoke_sync:
+        Option<unsafe extern "C" fn(instance: *mut c_void, op_json: CSlice) -> CResult>,
 }
+
+/// Minimum `struct_size` required for a valid base C-ABI v1 `PluginVTableV1` (all fields through `invoke_async`).
+pub const PI_PLUGIN_VTABLE_V1_BASE_SIZE: usize = std::mem::offset_of!(PluginVTableV1, invoke_sync);
 
 // SAFETY: `PluginVTableV1` lives in immutable static storage inside the loaded dynamic library.
 unsafe impl Send for PluginVTableV1 {}
@@ -635,6 +689,52 @@ mod tests {
             assert_eq!(buf.as_str().unwrap(), "hello");
         }
         assert_eq!(FREED.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ffi_waker_clone_wake_and_drop_never_free_across_allocators() {
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+        // Static non-Box `FfiWaker`: if `ffi_waker_to_std` ever called `Box::from_raw`,
+        // freeing this static address would abort immediately!
+        static STATIC_CLONED: FfiWaker = FfiWaker {
+            data: ptr::null(),
+            vtable: &CUSTOM_VTABLE,
+        };
+        unsafe extern "C" fn custom_clone(_data: *const c_void) -> *const FfiWaker {
+            CLONES.fetch_add(1, Ordering::SeqCst);
+            &STATIC_CLONED
+        }
+        unsafe extern "C" fn custom_wake(wrapper: *const FfiWaker) {
+            assert!(ptr::eq(wrapper, &STATIC_CLONED));
+            WAKES.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn custom_wake_by_ref(_data: *const c_void) {
+            WAKES.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn custom_drop(wrapper: *const FfiWaker) {
+            assert!(ptr::eq(wrapper, &STATIC_CLONED));
+            DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+        static CUSTOM_VTABLE: FfiWakerVTable = FfiWakerVTable {
+            clone: custom_clone,
+            wake: custom_wake,
+            wake_by_ref: custom_wake_by_ref,
+            drop: custom_drop,
+        };
+
+        let borrowed = unsafe { ffi_waker_to_std(&STATIC_CLONED) };
+        let owned_for_wake = borrowed.clone();
+        let owned_for_drop = borrowed.clone();
+        owned_for_wake.wake();
+        drop(owned_for_drop);
+        drop(borrowed);
+
+        assert_eq!(CLONES.load(Ordering::SeqCst), 2);
+        assert_eq!(WAKES.load(Ordering::SeqCst), 1);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
     }
 
     #[test]

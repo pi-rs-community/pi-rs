@@ -758,20 +758,34 @@ impl SessionGenerationFactory for ProductSessionFactory {
             prompts,
             diagnostics,
         } = built_runtime;
-        let base_tool_candidate = self
-            .base_tool_scopes
-            .candidate(runtime_scope, resolved_base_tools);
-        let reload_added_base_tools = base_tool_candidate.added_on_reload(reloading);
-        let theme_paths = settings
-            .theme_paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>();
         let effective_features = config.effective_features(&settings.values);
         let memory_flags = memory
             .as_ref()
             .map(composition::ActiveMemoryPlugin::flags)
             .unwrap_or_default();
+        let mut activated_feature_tools = Vec::new();
+        if effective_features.memory {
+            activated_feature_tools.push("session_search".to_string());
+            if effective_features.skills {
+                activated_feature_tools.extend([
+                    "skill_view".to_string(),
+                    "skills_list".to_string(),
+                    "skill_manage".to_string(),
+                ]);
+            }
+        }
+        let base_tool_candidate = self.base_tool_scopes.candidate(
+            runtime_scope,
+            resolved_base_tools,
+            activated_feature_tools,
+        );
+        let reload_added_base_tools = base_tool_candidate.added_on_reload(reloading);
+        let reload_removed_feature_tools = base_tool_candidate.removed_on_reload(reloading);
+        let theme_paths = settings
+            .theme_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
         let mut session_options = session_options(
             &settings.values,
             initial_model_request(
@@ -791,6 +805,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             reload_registered_tools.as_deref(),
             &reload_added_base_tools,
         ))
+        .removed_active_tools(reload_removed_feature_tools)
         .tool_selection_availability(mcp_phase.tool_selection)
         .runtime_inventory(
             SessionRuntimeInventory::new(js_phase.extension_labels, configured_native_plugins)

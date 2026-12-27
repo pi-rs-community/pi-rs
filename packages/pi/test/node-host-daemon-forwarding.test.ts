@@ -276,6 +276,8 @@ test("runs daemon run and start via NAPI runPi with lazy ExtensionHost while kee
       ["daemon", "run", "--no-supervisor"],
       ["daemon", "start", "--json"],
       ["--agent-dir", "/tmp/agent", "daemon", "run"],
+      ["daemon", "--agent-dir", "/tmp/agent", "run"],
+      ["daemon", "--cwd", "/tmp/ws", "start"],
     ]) {
       let seenArgs: string[] = [];
       let capturedCallback: Parameters<NativeBinding["runPi"]>[1] | undefined;

@@ -86,6 +86,9 @@ pub struct SessionOptions {
     /// The product owns this policy; session replay only reconciles names
     /// against the new registry and persists the resulting selection.
     pub additional_active_tools: Vec<String>,
+    /// Generation-local tools the product deactivates when a feature flag turns off
+    /// across reload while the tool remains registered for explicit opt-in.
+    pub removed_active_tools: Vec<String>,
     /// Exact product-approved names whose selection may outlive temporary absence
     /// from this generation's registry. This does not select or register tools.
     /// Desired names remain in ordinary v4 selection records; only registered
@@ -217,6 +220,11 @@ impl SessionOptions {
 
     pub fn additional_active_tools(mut self, tools: Vec<String>) -> Self {
         self.additional_active_tools = tools;
+        self
+    }
+
+    pub fn removed_active_tools(mut self, tools: Vec<String>) -> Self {
+        self.removed_active_tools = tools;
         self
     }
 

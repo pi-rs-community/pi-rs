@@ -249,13 +249,10 @@ impl SessionSearchIndex {
         if !self.sessions_db_path.is_file() {
             return Ok(0);
         }
-        let src = match Connection::open_with_flags(
+        let src = Connection::open_with_flags(
             &self.sessions_db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(conn) => conn,
-            Err(_) => return Ok(0),
-        };
+        )?;
         let _ = src.execute_batch("PRAGMA busy_timeout = 3000; PRAGMA query_only = ON;");
 
         // Read current watermarks from FTS DB.
@@ -276,14 +273,11 @@ impl SessionSearchIndex {
         }
 
         // Scan only top-level user sessions (`isolated_parent_key IS NULL`).
-        let mut src_sessions_stmt = match src.prepare(
+        let mut src_sessions_stmt = src.prepare(
             "SELECT session_id, cwd, created_at_ms, updated_at_ms, parent_session_id, metadata_json
              FROM sessions
              WHERE isolated_parent_key IS NULL",
-        ) {
-            Ok(stmt) => stmt,
-            Err(_) => return Ok(0),
-        };
+        )?;
         struct SourceSessionRow {
             session_id: String,
             cwd: Option<String>,
@@ -482,7 +476,12 @@ impl SessionSearchIndex {
         })
     }
 
-    pub fn query(&self, req: &SessionQuery) -> Result<SessionQueryResult, SearchError> {
+    /// Syncs once under a single lock and executes `req`, returning `Ok(None)` when
+    /// no user sessions or messages have been indexed yet.
+    pub fn query_or_empty(
+        &self,
+        req: &SessionQuery,
+    ) -> Result<Option<SessionQueryResult>, SearchError> {
         let _guard = self
             .lock
             .lock()
@@ -490,17 +489,42 @@ impl SessionSearchIndex {
         let mut fts = self.open_fts()?;
         let _ = self.sync_incremental_locked(&mut fts)?;
 
+        let total_sessions: i64 =
+            fts.query_row("SELECT COUNT(*) FROM indexed_sessions", [], |r| r.get(0))?;
+        let total_messages: i64 =
+            fts.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
+        if total_sessions == 0 && total_messages == 0 {
+            return Ok(None);
+        }
+        self.execute_query_locked(&fts, req).map(Some)
+    }
+
+    pub fn query(&self, req: &SessionQuery) -> Result<SessionQueryResult, SearchError> {
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut fts = self.open_fts()?;
+        let _ = self.sync_incremental_locked(&mut fts)?;
+        self.execute_query_locked(&fts, req)
+    }
+
+    fn execute_query_locked(
+        &self,
+        fts: &Connection,
+        req: &SessionQuery,
+    ) -> Result<SessionQueryResult, SearchError> {
         if let Some(session_ref) = req.session_id.as_deref() {
-            let resolved = resolve_session_id(&fts, session_ref)?;
+            let resolved = resolve_session_id(fts, session_ref)?;
             let Some((session_id, project, source)) = resolved else {
                 return Ok(SessionQueryResult::NotFound {
                     message: format!("No session matched '{session_ref}'."),
                 });
             };
             if let Some(anchor) = req.around_message_id.as_deref() {
-                return query_scroll(&fts, &session_id, &project, &source, anchor, req);
+                return query_scroll(fts, &session_id, &project, &source, anchor, req);
             }
-            return query_read(&fts, &session_id, &project, &source, req);
+            return query_read(fts, &session_id, &project, &source, req);
         }
 
         if let Some(query_str) = req
@@ -509,11 +533,23 @@ impl SessionSearchIndex {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return query_discovery(&fts, query_str, req);
+            return query_discovery(fts, query_str, req);
         }
 
-        query_browse(&fts, req)
+        query_browse(fts, req)
     }
+}
+
+fn escape_like_prefix(prefix: &str) -> String {
+    let mut escaped = String::with_capacity(prefix.len() + 4);
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('%');
+    escaped
 }
 
 fn resolve_session_id(
@@ -530,10 +566,10 @@ fn resolve_session_id(
     {
         return Ok(Some(exact));
     }
-    let pattern = format!("{session_ref}%");
+    let pattern = escape_like_prefix(session_ref);
     let mut stmt = conn.prepare(
         "SELECT session_id, project, source FROM indexed_sessions
-         WHERE session_id LIKE ?1
+         WHERE session_id LIKE ?1 ESCAPE '\\'
          ORDER BY updated_at_ms DESC
          LIMIT 2",
     )?;
@@ -648,7 +684,7 @@ fn query_discovery(
         }
     }
 
-    let mut stmt = conn.prepare(
+    let mut sql = String::from(
         "SELECT m.session_id, s.project, s.source, s.parent_session_id,
                 m.entry_id, m.seq, m.role, m.timestamp_ms,
                 m.tool_name, m.tool_calls, m.tool_args, m.content
@@ -658,35 +694,54 @@ fn query_discovery(
          WHERE messages_fts MATCH ?1
            AND (?2 IS NULL OR LOWER(s.project) = LOWER(?2))
            AND (?3 IS NULL OR LOWER(s.source) = LOWER(?3))
-           AND (?4 IS NULL OR m.timestamp_ms >= ?4)
-         ORDER BY bm25(messages_fts), m.timestamp_ms DESC
-         LIMIT 200",
-    )?;
+           AND (?4 IS NULL OR m.timestamp_ms >= ?4)",
+    );
+    let mut bound: Vec<rusqlite::types::Value> = vec![
+        rusqlite::types::Value::Text(fts_query),
+        req.project
+            .as_deref()
+            .map(|v| rusqlite::types::Value::Text(v.to_string()))
+            .unwrap_or(rusqlite::types::Value::Null),
+        req.source
+            .as_deref()
+            .map(|v| rusqlite::types::Value::Text(v.to_string()))
+            .unwrap_or(rusqlite::types::Value::Null),
+        since_ms
+            .map(rusqlite::types::Value::Integer)
+            .unwrap_or(rusqlite::types::Value::Null),
+    ];
+    if !req.role_filter.is_empty() {
+        let placeholders: Vec<String> = req
+            .role_filter
+            .iter()
+            .enumerate()
+            .map(|(idx, role)| {
+                bound.push(rusqlite::types::Value::Text(role.clone()));
+                format!("?{}", 5 + idx)
+            })
+            .collect();
+        sql.push_str(&format!(" AND m.role IN ({})", placeholders.join(", ")));
+    }
+    sql.push_str(" ORDER BY bm25(messages_fts), m.timestamp_ms DESC LIMIT 200");
+
+    let mut stmt = conn.prepare(&sql)?;
     let candidates = stmt
-        .query_map(
-            params![
-                fts_query,
-                req.project.as_deref(),
-                req.source.as_deref(),
-                since_ms
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, String>(10)?,
-                    r.get::<_, String>(11)?,
-                ))
-            },
-        )?
+        .query_map(rusqlite::params_from_iter(bound.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, String>(11)?,
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut hits: Vec<SessionDiscoveryHit> = Vec::new();
@@ -1232,5 +1287,121 @@ mod tests {
             }
             other => panic!("expected Scroll, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_escapes_like_wildcards_role_filter_runs_before_limit_and_corrupt_db_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_db = dir.path().join("sessions.db");
+        let fts_db = dir.path().join("cache/session-search-fts.db");
+
+        // Create a valid sessions.db with 1 session containing 205 assistant matches and 1 user match
+        let conn = Connection::open(&sessions_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                session_id TEXT PRIMARY KEY,
+                cwd TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                parent_session_id TEXT,
+                isolated_parent_key TEXT,
+                metadata_json TEXT
+            );
+            CREATE TABLE session_entries (
+                session_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                entry_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY (session_id, seq)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions VALUES ('alpha-session-1', '/tmp/proj', 1000, 2000, NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        for seq in 1..=205_i64 {
+            conn.execute(
+                "INSERT INTO session_entries VALUES (?1, ?2, ?3, 'message', ?4, ?5)",
+                params![
+                    "alpha-session-1",
+                    seq,
+                    format!("e-{seq}"),
+                    1000 + seq,
+                    r#"{"message":{"role":"assistant","content":[{"type":"text","text":"needle token match"}]}}"#
+                ],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO session_entries VALUES ('alpha-session-1', 206, 'e-user', 'message', 1000, ?1)",
+            params![r#"{"message":{"role":"user","content":[{"type":"text","text":"needle token match"}]}}"#],
+        )
+        .unwrap();
+        drop(conn);
+
+        let index = SessionSearchIndex::new(sessions_db, fts_db);
+
+        // 1. Wildcard `%` must NOT match `alpha-session-1`
+        let wildcard = index
+            .query(&SessionQuery {
+                query: None,
+                session_id: Some("%".into()),
+                around_message_id: None,
+                window: 5,
+                role_filter: Vec::new(),
+                project: None,
+                source: None,
+                since: None,
+                offset: 0,
+                limit: 10,
+                snippet_chars: 1200,
+            })
+            .unwrap();
+        assert!(
+            matches!(wildcard, SessionQueryResult::NotFound { .. }),
+            "LIKE wildcard `%` must not match arbitrary sessions: {wildcard:?}"
+        );
+
+        // 2. role_filter = ["user"] must find the user hit even behind 205 assistant hits
+        let filtered = index
+            .query(&SessionQuery {
+                query: Some("needle".into()),
+                session_id: None,
+                around_message_id: None,
+                window: 5,
+                role_filter: vec!["user".into()],
+                project: None,
+                source: None,
+                since: None,
+                offset: 0,
+                limit: 10,
+                snippet_chars: 1200,
+            })
+            .unwrap();
+        match filtered {
+            SessionQueryResult::Discovery { hits, .. } => {
+                assert_eq!(
+                    hits.len(),
+                    1,
+                    "role_filter must be applied in SQL before LIMIT 200"
+                );
+                assert_eq!(hits[0].role, "user");
+            }
+            other => panic!("expected Discovery, got {other:?}"),
+        }
+
+        // 3. Corrupt sessions.db must surface an Err instead of silently returning Ok(0)
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_sessions = bad_dir.path().join("sessions.db");
+        std::fs::write(&bad_sessions, b"this is definitely not a sqlite database").unwrap();
+        let bad_index = SessionSearchIndex::new(bad_sessions, bad_dir.path().join("cache/fts.db"));
+        assert!(
+            bad_index.stats().is_err(),
+            "corrupt sessions.db must return an error instead of silently returning empty"
+        );
     }
 }

@@ -9,8 +9,9 @@ use async_trait::async_trait;
 use pi_coding::{Config, ProductSessionFactory, ProjectTrustService};
 use pi_contract::PluginContextHandle;
 use pi_js_plugin::{
-    JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsGenerationManifest,
-    JsGenerationRequest, JsInvocation, JsPluginHost, JsToolManifest,
+    JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsCommandManifest,
+    JsGenerationManifest, JsGenerationRequest, JsInvocation, JsInvocationKind, JsPluginHost,
+    JsToolManifest,
 };
 use pi_session::{CreateSessionOptions, SessionManager};
 use pi_settings::SettingsManager;
@@ -38,10 +39,13 @@ impl JsCallbackDispatcher for StubJsExtensionHost {
         _context: PluginContextHandle,
     ) -> Result<Value, JsCallbackError> {
         self.tool_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(json!({
-            "content": [{"type": "text", "text": format!("hello from {}", invocation.callback_id)}],
-            "isError": false
-        }))
+        match invocation.kind {
+            JsInvocationKind::Command => Ok(json!({ "action": "handled" })),
+            _ => Ok(json!({
+                "content": [{"type": "text", "text": format!("hello from {}", invocation.callback_id)}],
+                "isError": false
+            })),
+        }
     }
 }
 
@@ -73,7 +77,14 @@ impl JsPluginHost for StubJsExtensionHost {
                     namespace: None,
                     execution_mode: Default::default(),
                 }],
-                commands: Vec::new(),
+                commands: vec![JsCommandManifest {
+                    callback_id: "cb-hello-cmd".to_string(),
+                    name: "hello-cmd".to_string(),
+                    invocation_name: "hello-cmd".to_string(),
+                    description: "Test JS extension command".to_string(),
+                    argument_hint: None,
+                    source_info: None,
+                }],
                 hooks: Vec::new(),
             }],
             ..JsGenerationManifest::default()
@@ -116,9 +127,15 @@ async fn daemon_and_acp_sessions_load_js_extensions_via_js_plugin_host() {
             .any(|tool| tool.name == "hello_js_ext"),
         "expected JS extension tool `hello_js_ext` in ACP session catalog"
     );
+    // Execute the JS extension command end-to-end through the live ACP session!
+    acp_session
+        .invoke_command("hello-cmd", "ping")
+        .await
+        .expect("JS extension command must execute cleanly through ACP session");
+    assert_eq!(host.tool_calls.load(Ordering::SeqCst), 1);
     manager.shutdown().await.unwrap();
 
-    // 2. DaemonSessionRunner wired with JsPluginHost exposes the same host for interactive/background sessions
+    // 2. DaemonSessionRunner wired with JsPluginHost exposes the same host and loads hello.ts on reload_host
     let daemon_dir = pi_daemon::PrivateDaemonDir::open(&agent_dir).unwrap();
     let store = pi_daemon::DaemonStore::open(&daemon_dir).unwrap();
     let runner = pi_daemon::DaemonSessionRunner::new(config, store)
@@ -128,6 +145,7 @@ async fn daemon_and_acp_sessions_load_js_extensions_via_js_plugin_host() {
         runner.js_plugin_host().is_some(),
         "DaemonSessionRunner must preserve wired JsPluginHost"
     );
+    let _ = runner.reload_host().await.unwrap();
 
     let prepared = host.prepared_paths.lock().unwrap();
     assert!(

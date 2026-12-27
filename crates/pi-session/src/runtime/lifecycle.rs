@@ -268,10 +268,14 @@ impl Generation {
         let stored_model = context.model.clone();
         let stored_thinking_level = context.thinking_level.clone();
         let stored_active_tools = context.active_tool_names.clone();
-        context
+        let active_names = context
             .active_tool_names
-            .get_or_insert_with(|| runtime.active_tools())
-            .extend(std::mem::take(&mut options.additional_active_tools));
+            .get_or_insert_with(|| runtime.active_tools());
+        let removed_active_tools = std::mem::take(&mut options.removed_active_tools);
+        if !removed_active_tools.is_empty() {
+            active_names.retain(|name| !removed_active_tools.contains(name));
+        }
+        active_names.extend(std::mem::take(&mut options.additional_active_tools));
         options.initial_model_fallback_message = restore_runtime_context_with_request(
             &runtime,
             &context,

@@ -13,7 +13,7 @@ use serde_json::json;
 mod command;
 
 const CORE_TOOLS: &[&str] = &["read", "write", "edit", "bash"];
-const MEMORY_TOOLS: &[&str] = &["memory", "session_search"];
+const MEMORY_TOOLS: &[&str] = &["memory"];
 const SKILL_TOOLS: &[&str] = &["skill_view", "skills_list", "skill_manage"];
 const SUBAGENT_TOOLS: &[&str] = &[
     "spawn_agent",
@@ -152,6 +152,15 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
             assert_eq!(active.contains(*name), enabled, "active tool {name}");
         }
     }
+    assert!(
+        tools.contains("session_search"),
+        "orthogonal session_search must always be registered"
+    );
+    assert_eq!(
+        active.contains("session_search"),
+        features.memory,
+        "active tool session_search"
+    );
     for name in SKILL_TOOLS {
         assert_eq!(
             tools.contains(*name),

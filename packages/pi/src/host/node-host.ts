@@ -86,7 +86,33 @@ export function detectNativeDaemonSubcommand(
       return undefined;
     }
     if (arg === "daemon") {
-      const action = arguments_.slice(i + 1).find((token) => !token.startsWith("-"));
+      let actionConsumesNext = false;
+      let action: string | undefined;
+      for (let j = i + 1; j < arguments_.length; j += 1) {
+        const token = arguments_[j]!;
+        if (actionConsumesNext) {
+          actionConsumesNext = false;
+          continue;
+        }
+        if (token === "--") break;
+        if (token.startsWith("--")) {
+          const eqIdx = token.indexOf("=");
+          const flagName = eqIdx === -1 ? token.slice(2) : token.slice(2, eqIdx);
+          if (eqIdx === -1 && TOP_LEVEL_LONG_VALUE_OPTIONS.has(flagName)) {
+            actionConsumesNext = true;
+          }
+          continue;
+        }
+        if (TOP_LEVEL_SHORT_VALUE_OPTIONS.has(token)) {
+          actionConsumesNext = true;
+          continue;
+        }
+        if (token.startsWith("-")) {
+          continue;
+        }
+        action = token;
+        break;
+      }
       if (action !== undefined && DAEMON_JS_HOST_ACTIONS.has(action)) {
         return undefined;
       }

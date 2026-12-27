@@ -24,6 +24,7 @@ pub(super) struct BaseToolSelectionScopes {
 #[derive(Default)]
 struct BaseToolScopeState {
     committed: Option<Option<Vec<String>>>,
+    committed_features: Option<Vec<String>>,
     leases: usize,
 }
 
@@ -43,6 +44,8 @@ pub(super) struct BaseToolSelectionCandidate {
     scope: LiveRuntimeScopeId,
     previous: Option<Option<Vec<String>>>,
     next: Option<Vec<String>>,
+    previous_features: Option<Vec<String>>,
+    next_features: Vec<String>,
     _lease: ScopedBaseToolLease,
 }
 
@@ -51,18 +54,45 @@ impl BaseToolSelectionCandidate {
         if !reloading {
             return Vec::new();
         }
-        let (Some(Some(previous)), Some(next)) = (&self.previous, &self.next) else {
+        let mut added = Vec::new();
+        if let (Some(Some(previous)), Some(next)) = (&self.previous, &self.next) {
+            let previous_set: HashSet<&str> = previous.iter().map(String::as_str).collect();
+            for name in next {
+                if !previous_set.contains(name.as_str()) {
+                    added.push(name.clone());
+                }
+            }
+        }
+        if let Some(previous_features) = &self.previous_features {
+            let previous_set: HashSet<&str> =
+                previous_features.iter().map(String::as_str).collect();
+            for name in &self.next_features {
+                if !previous_set.contains(name.as_str()) && !added.contains(name) {
+                    added.push(name.clone());
+                }
+            }
+        }
+        added
+    }
+
+    pub(super) fn removed_on_reload(&self, reloading: bool) -> Vec<String> {
+        if !reloading {
+            return Vec::new();
+        }
+        let Some(previous_features) = &self.previous_features else {
             return Vec::new();
         };
-        let previous_set: HashSet<&str> = previous.iter().map(String::as_str).collect();
-        next.iter()
-            .filter(|name| !previous_set.contains(name.as_str()))
+        let next_set: HashSet<&str> = self.next_features.iter().map(String::as_str).collect();
+        previous_features
+            .iter()
+            .filter(|name| !next_set.contains(name.as_str()))
             .cloned()
             .collect()
     }
 
     pub(super) fn commit(self) {
-        self.scopes.commit(self.scope, self.next.clone());
+        self.scopes
+            .commit(self.scope, self.next.clone(), self.next_features.clone());
     }
 }
 
@@ -83,30 +113,43 @@ impl BaseToolSelectionScopes {
         &self,
         scope: LiveRuntimeScopeId,
         resolved_base_tools: Option<Vec<String>>,
+        next_features: Vec<String>,
     ) -> BaseToolSelectionCandidate {
         let lease = self.lease(scope);
-        let previous = self
-            .scopes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&scope)
-            .and_then(|state| state.committed.clone());
+        let (previous, previous_features) = {
+            let scopes = self
+                .scopes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match scopes.get(&scope) {
+                Some(state) => (state.committed.clone(), state.committed_features.clone()),
+                None => (None, None),
+            }
+        };
         BaseToolSelectionCandidate {
             scopes: self.clone(),
             scope,
             previous,
             next: resolved_base_tools,
+            previous_features,
+            next_features,
             _lease: lease,
         }
     }
 
-    fn commit(&self, scope: LiveRuntimeScopeId, next: Option<Vec<String>>) {
+    fn commit(
+        &self,
+        scope: LiveRuntimeScopeId,
+        next: Option<Vec<String>>,
+        next_features: Vec<String>,
+    ) {
         let mut scopes = self
             .scopes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(state) = scopes.get_mut(&scope) {
             state.committed = Some(next);
+            state.committed_features = Some(next_features);
         }
     }
 

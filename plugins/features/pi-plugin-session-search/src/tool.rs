@@ -135,16 +135,10 @@ impl Tool for SessionSearchTool {
         };
 
         let index = Arc::clone(&self.index);
-        let outcome = tokio::task::spawn_blocking(move || {
-            let stats = index.stats()?;
-            if stats.total_sessions == 0 && stats.total_messages == 0 {
-                return Ok(None);
-            }
-            index.query(&request).map(Some)
-        })
-        .await
-        .map_err(|err| ToolError::Execution(format!("session_search task failed: {err}")))?
-        .map_err(|err| ToolError::Execution(err.to_string()))?;
+        let outcome = tokio::task::spawn_blocking(move || index.query_or_empty(&request))
+            .await
+            .map_err(|err| ToolError::Execution(format!("session_search task failed: {err}")))?
+            .map_err(|err| ToolError::Execution(err.to_string()))?;
 
         let Some(result) = outcome else {
             return Ok(tool_json(

@@ -97,7 +97,28 @@ impl Plugin for CabiV1Fixture {{
         context.register_tool(Arc::new(EchoTool));
         context.register_tool(Arc::new(PanicTool));
         context.register_tool(Arc::new(TokioSpawnTool));
+        context.register_tool(Arc::new(SecurityValidatedTool));
+        context.register_tool(Arc::new(AsyncHostCallTool));
         Ok(())
+    }}
+
+    async fn before_agent_start(
+        &self,
+        _context: AgentPluginContext,
+        _event: BeforeAgentStartEvent,
+    ) -> std::result::Result<BeforeAgentStartPatch, PluginError> {{
+        Ok(BeforeAgentStartPatch {{
+            system_prompt: Some("cabi-hook-prompt".to_string()),
+            ..BeforeAgentStartPatch::default()
+        }})
+    }}
+
+    async fn session_before_compact(
+        &self,
+        _context: &SessionPluginContext,
+        _event: &SessionBeforeCompactEvent,
+    ) -> std::result::Result<Option<SessionBeforeCompactResult>, PluginError> {{
+        Ok(None)
     }}
 }}
 
@@ -191,6 +212,86 @@ impl Tool for TokioSpawnTool {{
         Ok(ToolResult::text(out))
     }}
 }}
+
+struct SecurityValidatedTool;
+#[async_trait]
+impl Tool for SecurityValidatedTool {{
+    fn spec(&self) -> ToolSpec {{
+        ToolSpec {{
+            name: "security_validated_cabi".into(),
+            label: "Security Validated C-ABI".into(),
+            description: "Tests security_profile and validate_arguments over C-ABI v1".into(),
+            parameters: pi_core::json::parse_raw_value(br#"{{"type":"object"}}"#).unwrap(),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        }}
+    }}
+
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> std::result::Result<(), ToolError> {{
+        let val: serde_json::Value = serde_json::from_str(input.get())
+            .map_err(|e| ToolError::InvalidArguments(e.to_string()))?;
+        if val.get("forbidden").and_then(|v| v.as_bool()).unwrap_or(false) {{
+            return Err(ToolError::InvalidArguments("forbidden argument rejected".into()));
+        }}
+        Ok(())
+    }}
+
+    fn security_profile(&self, args: &RawValue) -> ToolSecurityProfile {{
+        let val: serde_json::Value = serde_json::from_str(args.get()).unwrap_or_default();
+        let target = val.get("target").and_then(|v| v.as_str()).unwrap_or("default");
+        ToolSecurityProfile {{
+            effect: ToolEffect::Network,
+            target_paths: vec![std::path::PathBuf::from(target)],
+            commands: vec!["fetch".to_string()],
+        }}
+    }}
+
+    async fn execute(
+        &self,
+        _ctx: ToolContext,
+        _call_id: ToolCallId,
+        _args: Arc<RawValue>,
+        _updates: ToolUpdateSink,
+    ) -> std::result::Result<ToolResult, ToolError> {{
+        Ok(ToolResult::text("validated-ok"))
+    }}
+}}
+
+struct AsyncHostCallTool;
+#[async_trait]
+impl Tool for AsyncHostCallTool {{
+    fn spec(&self) -> ToolSpec {{
+        ToolSpec {{
+            name: "async_host_call_cabi".into(),
+            label: "Async Host Call C-ABI".into(),
+            description: "Calls host async UI confirm across HostVTableV1".into(),
+            parameters: pi_core::json::parse_raw_value(br#"{{"type":"object"}}"#).unwrap(),
+            output_schema: None,
+            constrained_sampling: None,
+            execution_mode: ToolExecutionMode::Parallel,
+            prompt_snippet: None,
+            prompt_guidelines: Vec::new(),
+        }}
+    }}
+
+    async fn execute(
+        &self,
+        ctx: ToolContext,
+        _call_id: ToolCallId,
+        _args: Arc<RawValue>,
+        _updates: ToolUpdateSink,
+    ) -> std::result::Result<ToolResult, ToolError> {{
+        let answer = ctx
+            .ui
+            .confirm("Confirm?", "Cross-FFI async wake")
+            .await
+            .map_err(|e| ToolError::Execution(e.to_string()))?;
+        Ok(ToolResult::text(format!("confirm:{{answer:?}}")))
+    }}
+}}
 "##,
     );
     std::fs::write(crate_dir.join("src/lib.rs"), lib_rs).unwrap();
@@ -259,6 +360,92 @@ async fn c_abi_v1_plugin_survives_additive_schema_evolution_catches_panic_and_re
     let spawn_tool = regs
         .tool("tokio_spawn_cabi")
         .expect("tokio_spawn_cabi registered");
+    let sec_tool = regs
+        .tool("security_validated_cabi")
+        .expect("security_validated_cabi registered");
+    let host_call_tool = regs
+        .tool("async_host_call_cabi")
+        .expect("async_host_call_cabi registered");
+
+    // 1b. Security profile and validate_arguments must survive C-ABI v1 synchronously
+    let sec_args = std::sync::Arc::from(
+        RawValue::from_string(r#"{"target":"/tmp/api"}"#.to_string()).unwrap(),
+    );
+    let profile = sec_tool.security_profile(&sec_args);
+    assert_eq!(
+        profile.effect,
+        pi_contract::ToolEffect::Network,
+        "CAbiToolAdapter must forward Tool::security_profile across C-ABI v1"
+    );
+    assert_eq!(profile.commands, vec!["fetch".to_string()]);
+    assert!(sec_tool.validate_arguments(&sec_args).is_ok());
+    let bad_sec_args =
+        std::sync::Arc::from(RawValue::from_string(r#"{"forbidden":true}"#.to_string()).unwrap());
+    let val_err = sec_tool
+        .validate_arguments(&bad_sec_args)
+        .expect_err("CAbiToolAdapter must forward Tool::validate_arguments across C-ABI v1");
+    assert!(val_err.to_string().contains("forbidden argument rejected"));
+
+    // 1c. Unsupported session hooks must be masked out of CAbiPluginAdapter::session_hook_interests
+    let raw_plugin = loaded.plugin_factories()[0]
+        .create(&PrepareContext::default())
+        .unwrap()
+        .unwrap();
+    assert!(
+        !raw_plugin
+            .session_hook_interests()
+            .contains(pi_contract::SessionHook::BeforeCompact),
+        "unsupported session_before_compact must be masked out of CAbiPluginAdapter::session_hook_interests"
+    );
+    assert!(
+        raw_plugin
+            .hook_interests()
+            .contains(pi_contract::AgentHook::BeforeAgentStart),
+        "supported before_agent_start hook must be advertised"
+    );
+    drop(raw_plugin);
+
+    // 1d. Cross-module HostVTableV1::call_host async waker cloning/waking across cdylib
+    {
+        struct DelayedConfirmHost;
+        impl pi_contract::SessionContextAccess for DelayedConfirmHost {}
+        impl pi_contract::ModelsContextAccess for DelayedConfirmHost {}
+        #[pi_contract::prelude::async_trait]
+        impl pi_contract::UiContextAccess for DelayedConfirmHost {
+            fn has_ui(&self) -> std::result::Result<bool, pi_contract::PluginContextError> {
+                Ok(false)
+            }
+            fn has_confirm(&self) -> std::result::Result<bool, pi_contract::PluginContextError> {
+                Ok(true)
+            }
+            async fn ui_confirm(
+                &self,
+                _title: String,
+                _message: String,
+            ) -> std::result::Result<Option<bool>, pi_contract::PluginContextError> {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                Ok(Some(true))
+            }
+        }
+        let epoch = pi_contract::PluginContextEpoch::new(std::sync::Arc::new(DelayedConfirmHost));
+        let handle = epoch.handle(pi_contract::PluginContextScope::Base);
+        let (_a, sig) = AbortHandle::new();
+        let (up, _rx) = ToolUpdateSink::channel();
+        let parts = pi_contract::ContextParts::new(handle);
+        let host_out = host_call_tool
+            .execute(
+                ToolContext::with_plugin_context(sig, parts),
+                ToolCallId::new("c-host"),
+                std::sync::Arc::from(RawValue::from_string("{}".to_string()).unwrap()),
+                up,
+            )
+            .await
+            .expect("cross-module HostVTableV1::call_host async wake must succeed");
+        assert!(
+            format!("{host_out:?}").contains("confirm:true"),
+            "unexpected host_out: {host_out:?}"
+        );
+    }
 
     let (_abort, signal) = AbortHandle::new();
     let (updates, _rx) = ToolUpdateSink::channel();
