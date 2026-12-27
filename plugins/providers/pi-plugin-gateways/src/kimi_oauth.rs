@@ -67,7 +67,7 @@ fn credential(value: serde_json::Value) -> Result<Credential, String> {
     if credential.access.is_empty() || credential.refresh.is_empty() || credential.expires == 0 {
         return Err("incomplete Kimi OAuth token response".into());
     }
-    credential.expires = pi_utils::time::unix_timestamp_ms_u64()
+    credential.expires = pi_core::time::unix_timestamp_ms_u64()
         .saturating_add(credential.expires.saturating_mul(1000));
     Ok(credential)
 }
@@ -252,7 +252,7 @@ mod tests {
             assert_eq!(device.user_code, "user");
             let token = poll(&device).await.unwrap();
             assert_eq!(token.access, "access");
-            assert!(token.expires > pi_utils::time::unix_timestamp_ms_u64());
+            assert!(token.expires > pi_core::time::unix_timestamp_ms_u64());
             let rotated = refresh_at(&host, &token.refresh).await.unwrap();
             assert_eq!(rotated.access, "rotated");
             assert_eq!(rotated.refresh, "rotated-refresh");

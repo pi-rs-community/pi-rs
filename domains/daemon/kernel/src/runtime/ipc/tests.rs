@@ -870,7 +870,7 @@ async fn resolve_and_wake_approval_commits_wake_ticket_atomically_with_inbox_row
         let outbox = crate::DurableOutbox::new(store.clone(), pairing);
         let approvals = crate::ApprovalService::new(store, outbox);
 
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         let mut ids = Vec::new();
         for idx in 0..12 {
             let thread = ThreadKey::new("feishu", format!("dm-race-{idx}"));
@@ -1067,7 +1067,7 @@ async fn silent_reject_closes_approval_and_notifies_attach_without_waking_inbox(
     let pairing = PairingService::new(store.clone());
     let outbox = crate::DurableOutbox::new(store.clone(), pairing);
     let approvals = crate::ApprovalService::new(store.clone(), outbox);
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let thread = ThreadKey::new("local-webhook", "chat-1");
     let run_ctx = crate::RunOutboxContext::conversational(thread.clone()).with_now_ms(now_ms);
     let args_val = serde_json::json!({ "code": "1 + 1" });

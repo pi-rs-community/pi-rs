@@ -32,7 +32,7 @@ use pi_plugin::{
     PluginContextScope, PluginDiagnostic, ProviderCallContext, ProviderError, ProviderErrorClass,
     ProviderRequest, classify_provider_error_message,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 
 use crate::builder::ToolSelection;
 use crate::generation::{RuntimeBlueprint, RuntimeGeneration, assemble_prompt, build_generation};

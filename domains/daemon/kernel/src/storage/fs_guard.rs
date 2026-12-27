@@ -274,7 +274,7 @@ fn normalize_agent_dir_path(path: &Path) -> Result<PathBuf, DaemonError> {
         }
     }
 
-    let resolved = pi_utils::path::absolute_from_current_dir(path);
+    let resolved = pi_core::path::absolute_from_current_dir(path);
     let mut normalized = PathBuf::new();
     for component in resolved.components() {
         match component {
@@ -300,7 +300,7 @@ fn normalize_agent_dir_path(path: &Path) -> Result<PathBuf, DaemonError> {
 }
 
 fn normalize_comparison_path(path: &Path) -> PathBuf {
-    let resolved = pi_utils::path::absolute_from_current_dir(path);
+    let resolved = pi_core::path::absolute_from_current_dir(path);
     let mut normalized = PathBuf::new();
     for component in resolved.components() {
         match component {

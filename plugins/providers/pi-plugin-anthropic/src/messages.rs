@@ -18,7 +18,7 @@ use pi_provider::{
     apply_openrouter_reported_cost, clamp_max_tokens_to_context, is_openrouter_endpoint,
     resolve_cache_retention, split_error_tool_result_images, transform_messages,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

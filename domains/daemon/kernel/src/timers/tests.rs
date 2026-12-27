@@ -411,7 +411,7 @@ async fn global_timer_ticker_run_loop_ticks_and_exits_on_abort_signal() {
     abort.abort();
     handle.await.expect("join ticker task");
     let claimed = inbox
-        .claim_next_ready(pi_utils::time::unix_timestamp_ms(), 4)
+        .claim_next_ready(pi_core::time::unix_timestamp_ms(), 4)
         .expect("claim from inbox")
         .expect("timer wake present");
     assert_eq!(effective_chain_depth_for_claim(&claimed), 1);

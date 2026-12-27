@@ -464,7 +464,7 @@ impl GlobalTimerTicker {
         };
         while !cancel.is_aborted() {
             let ticker = self.clone();
-            let now_ms = pi_utils::time::unix_timestamp_ms();
+            let now_ms = pi_core::time::unix_timestamp_ms();
             tokio::task::spawn_blocking(move || ticker.tick_once(now_ms))
                 .await
                 .map_err(|error| {

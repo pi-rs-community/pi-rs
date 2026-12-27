@@ -67,7 +67,7 @@ impl ManagedWorktreeService {
         let safe_workspace = sanitize_workspace_segment(workspace_name)?;
         let short_id = derive_short_session_id(session_id)?;
         let canonical_repo = resolve_git_repo_root(repo_root)?;
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
 
         let _lock = self.acquire_service_lock()?;
         let workspace_dir = self.worktrees_root.join(&safe_workspace);
@@ -195,7 +195,7 @@ impl ManagedWorktreeService {
     ///   clean worktrees idle for at least 24h), or
     /// - an absolute Unix epoch millisecond cutoff (`>= 1_000_000_000_000`).
     pub fn prune_clean_idle(&self, idle_cutoff_ms: i64) -> Result<Vec<ManagedWorktree>, String> {
-        self.prune_clean_idle_at(idle_cutoff_ms, pi_utils::time::unix_timestamp_ms())
+        self.prune_clean_idle_at(idle_cutoff_ms, pi_core::time::unix_timestamp_ms())
     }
 
     pub fn prune_clean_idle_at(

@@ -384,7 +384,7 @@ impl DaemonSessionState {
 
     pub(super) fn effective_now_ms(&self) -> i64 {
         self.current_run_context()
-            .map_or_else(pi_utils::time::unix_timestamp_ms, |ctx| {
+            .map_or_else(pi_core::time::unix_timestamp_ms, |ctx| {
                 ctx.now_ms_or_wall_clock()
             })
     }

@@ -17,7 +17,7 @@ use pi_plugin::{
     IsolatedSessionStop, IsolatedSessionTurnHandle, IsolatedToolProgressStatus,
     IsolatedToolProgressStep, MessageDelivery, SendMessageOptions, SessionContext, SessionSnapshot,
 };
-use pi_utils::time::unix_timestamp_ms_u64 as now_ms;
+use pi_core::time::unix_timestamp_ms_u64 as now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;

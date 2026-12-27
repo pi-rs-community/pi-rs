@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use pi_core::PluginId;
 use pi_plugin::{Plugin, RegisterContext};
-pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;
+pub(crate) use pi_core::time::unix_timestamp_ms as now_ms;
 
 use pi_plugin::{PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent};
 

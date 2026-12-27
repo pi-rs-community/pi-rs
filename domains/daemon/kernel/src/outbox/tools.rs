@@ -630,7 +630,7 @@ impl Tool for OutboxSendTool {
         }
 
         let now_ms = active_run_ctx.map_or_else(
-            pi_utils::time::unix_timestamp_ms,
+            pi_core::time::unix_timestamp_ms,
             RunOutboxContext::now_ms_or_wall_clock,
         );
 

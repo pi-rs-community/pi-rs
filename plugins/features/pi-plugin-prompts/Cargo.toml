@@ -10,7 +10,6 @@ publish = false
 pi-plugin.workspace = true
 async-trait.workspace = true
 pi-core.workspace = true
-pi-utils = { workspace = true, features = ["frontmatter"] }
 serde.workspace = true
 
 [dev-dependencies]

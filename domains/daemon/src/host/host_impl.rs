@@ -235,7 +235,7 @@ fn resolve_claim_now_ms(claim_ts_ms: i64) -> i64 {
     if claim_ts_ms > 0 && claim_ts_ms < SYNTHETIC_CLOCK_CEILING_MS {
         claim_ts_ms
     } else {
-        pi_utils::time::unix_timestamp_ms().max(claim_ts_ms)
+        pi_core::time::unix_timestamp_ms().max(claim_ts_ms)
     }
 }
 
@@ -243,7 +243,7 @@ fn advance_claim_now_ms(start_now_ms: i64) -> i64 {
     if start_now_ms > 0 && start_now_ms < SYNTHETIC_CLOCK_CEILING_MS {
         start_now_ms
     } else {
-        pi_utils::time::unix_timestamp_ms().max(start_now_ms)
+        pi_core::time::unix_timestamp_ms().max(start_now_ms)
     }
 }
 
@@ -377,7 +377,7 @@ impl DaemonSessionRunner {
         if let Err(ref error) = result
             && let Some(ref ticker) = self.timer_ticker
         {
-            let now_ms = pi_utils::time::unix_timestamp_ms();
+            let now_ms = pi_core::time::unix_timestamp_ms();
             let _ = ticker.settle_claim(
                 &claim,
                 TimerRunOutcome::failed(now_ms, None, error.to_string()),
@@ -1447,7 +1447,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
         target: &str,
         text: &str,
     ) -> Result<(String, ThreadKey, bool), DaemonError> {
-        let summary = self.resolve_target_summary(target, pi_utils::time::unix_timestamp_ms())?;
+        let summary = self.resolve_target_summary(target, pi_core::time::unix_timestamp_ms())?;
         let maybe_cached = self
             .cache
             .lock()
@@ -1550,7 +1550,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
             }
         }
 
-        let summary = self.resolve_target_summary(target, pi_utils::time::unix_timestamp_ms())?;
+        let summary = self.resolve_target_summary(target, pi_core::time::unix_timestamp_ms())?;
         let maybe_cached = self
             .cache
             .lock()
@@ -1570,7 +1570,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
         &self,
         target: &str,
     ) -> Result<SessionLeaseRelease, DaemonError> {
-        let summary = self.resolve_target_summary(target, pi_utils::time::unix_timestamp_ms())?;
+        let summary = self.resolve_target_summary(target, pi_core::time::unix_timestamp_ms())?;
         let maybe_cached = self
             .cache
             .lock()

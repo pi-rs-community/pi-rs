@@ -16,7 +16,7 @@ use pi_plugin::{
     Plugin, Provider, ProviderCallContext, ProviderError, ProviderPlugin, ProviderRegisterContext,
     ProviderRequest, ProviderStream, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Serialize;
 use serde_json::value::RawValue;
 

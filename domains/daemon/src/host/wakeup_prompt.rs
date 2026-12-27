@@ -275,7 +275,7 @@ impl Plugin for DaemonSessionPlugin {
             .clone();
         let run_ctx = self.state.current_run_context();
         let now_ms = run_ctx.as_ref().map_or_else(
-            pi_utils::time::unix_timestamp_ms,
+            pi_core::time::unix_timestamp_ms,
             RunOutboxContext::now_ms_or_wall_clock,
         );
 

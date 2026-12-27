@@ -18,7 +18,6 @@ pi-core.workspace = true
 pi-plugin.workspace = true
 pi-plugin-tool-search.workspace = true
 pi-tool-support.workspace = true
-pi-utils.workspace = true
 serde_json.workspace = true
 serde_stacker.workspace = true
 serde.workspace = true

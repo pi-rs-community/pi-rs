@@ -43,7 +43,7 @@ use pi_tool_support::background::{
     INITIAL_TAIL_MAX_BYTES, INITIAL_TAIL_MAX_LINES, PREVIEW_TAIL_MAX_BYTES, PREVIEW_TAIL_MAX_LINES,
     SETTLED_TAIL_MAX_BYTES, SETTLED_TAIL_MAX_LINES, bound_tail, truncate_single_line, unix_now_ms,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};

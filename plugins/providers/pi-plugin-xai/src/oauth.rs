@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use pi_utils::time::unix_timestamp_ms_u64 as now_ms;
+use pi_core::time::unix_timestamp_ms_u64 as now_ms;
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 

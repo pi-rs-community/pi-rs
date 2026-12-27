@@ -47,7 +47,7 @@ pub use command::{
 };
 pub use error::{CoreError, Result};
 pub use model_runtime::{ModelRuntime, ProviderStatus};
-pub use pi_plugin_macros::{plugin, provider_plugin};
+pub use pi_macros::{plugin, provider_plugin};
 pub use plugin::{
     AfterProviderResponseEvent, AgentActivityOutcome, AgentBeforeSettleEvent, AgentEndEvent,
     AgentHook, AgentHookInterests, AgentPluginContext, AgentSettledEvent, AgentStartEvent,
@@ -137,12 +137,12 @@ pub mod ratatui;
 #[cfg(feature = "channel")]
 pub mod channel;
 #[cfg(feature = "channel")]
-pub use pi_plugin_macros::channel_plugin;
+pub use pi_macros::channel_plugin;
 
 #[cfg(all(feature = "native", feature = "channel"))]
-pub use pi_plugin_macros::{channel, channel as native_channel};
+pub use pi_macros::{channel, channel as native_channel};
 #[cfg(feature = "native")]
-pub use pi_plugin_macros::{native_plugin, provider as native_provider};
+pub use pi_macros::{native_plugin, provider as native_provider};
 
 /// Author-facing contracts and callbacks for static and native plugins.
 pub mod prelude {

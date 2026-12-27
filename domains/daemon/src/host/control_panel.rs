@@ -1012,7 +1012,7 @@ impl DaemonSessionRunner {
                 .run_with_guard(&guard, dream_req, now_ms, active_ids)
                 .await;
             drop(guard);
-            let finished_ms = pi_utils::time::unix_timestamp_ms().max(now_ms);
+            let finished_ms = pi_core::time::unix_timestamp_ms().max(now_ms);
             let message = render_dream_outcome_message(outcome, worker.log_sink.as_ref());
             let req =
                 OutboxEnqueueRequest::to_thread(target_thread, OutboundLevel::DirectReply, message)

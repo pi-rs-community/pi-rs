@@ -1176,7 +1176,7 @@ fn prompt_to_guest_signal_envelope(envelope: &InboundEnvelope) -> Option<Inbound
 #[async_trait]
 impl InboxSink for NotifyingInboxSink {
     async fn admit(&self, envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
-        self.admit_with_now_ms(envelope, pi_utils::time::unix_timestamp_ms())
+        self.admit_with_now_ms(envelope, pi_core::time::unix_timestamp_ms())
             .await
     }
 }
@@ -1301,7 +1301,7 @@ impl Drop for ClaimSettlementGuard {
         if self.settled {
             return;
         }
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         if let Some(ref ticker) = self.state.timer_ticker {
             let _ = ticker.settle_claim(
                 &self.claim,
@@ -1524,7 +1524,7 @@ impl BoundDaemonEngine {
                 run_timers = false;
                 if let Some(ref ticker) = state.timer_ticker {
                     let ticker = ticker.clone();
-                    let now_ms = pi_utils::time::unix_timestamp_ms();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     let tick_result = tokio::task::spawn_blocking(move || ticker.tick_once(now_ms))
                         .await
                         .map_err(|err| {
@@ -1551,7 +1551,7 @@ impl BoundDaemonEngine {
                 run_inbox = false;
                 while active_runs.len() < max_concurrent && !state.stop_signal.is_aborted() {
                     let inbox = state.inbox.clone();
-                    let claim_now = pi_utils::time::unix_timestamp_ms();
+                    let claim_now = pi_core::time::unix_timestamp_ms();
                     let claimed = tokio::task::spawn_blocking(move || {
                         inbox.claim_next_ready(claim_now, max_concurrent)
                     })
@@ -1570,7 +1570,7 @@ impl BoundDaemonEngine {
                             if let Some(ref signal_policy) = claim.signal_policy
                                 && signal_policy.dispatch == SignalDispatch::Forward
                             {
-                                let finish_now = pi_utils::time::unix_timestamp_ms();
+                                let finish_now = pi_core::time::unix_timestamp_ms();
                                 let forward_res = handle_signal_forward_claim(
                                     &state,
                                     &claim,
@@ -1610,7 +1610,7 @@ impl BoundDaemonEngine {
                                     Arc::clone(&run_state),
                                 );
                                 let res = run_state.host.execute_claim(claim).await;
-                                let finish_now = pi_utils::time::unix_timestamp_ms();
+                                let finish_now = pi_core::time::unix_timestamp_ms();
                                 if is_ordinary {
                                     update_max_timestamp(
                                         &run_state.last_ordinary_activity_ms,
@@ -1659,7 +1659,7 @@ impl BoundDaemonEngine {
                         .and_then(Result::ok)
                         .flatten();
                 pending_inbox_deadline = next_ready.map(|ready_at_ms| {
-                    let now_ms = pi_utils::time::unix_timestamp_ms();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     let wait_ms =
                         u64::try_from(ready_at_ms.saturating_sub(now_ms).max(0)).unwrap_or(0);
                     tokio::time::Instant::now() + Duration::from_millis(wait_ms)
@@ -1668,7 +1668,7 @@ impl BoundDaemonEngine {
 
             if run_outbox {
                 run_outbox = false;
-                let dispatch_now = pi_utils::time::unix_timestamp_ms();
+                let dispatch_now = pi_core::time::unix_timestamp_ms();
                 if let Err(err) = state
                     .outbox_dispatcher
                     .dispatch_due(&state.channel_driver, dispatch_now)
@@ -1697,7 +1697,7 @@ impl BoundDaemonEngine {
                     && active_dream.is_none()
                     && !state.stop_signal.is_aborted()
                 {
-                    let dream_now_ms = pi_utils::time::unix_timestamp_ms();
+                    let dream_now_ms = pi_core::time::unix_timestamp_ms();
                     let last_activity_ms = state.last_ordinary_activity_ms.load(Ordering::Acquire);
                     if state
                         .host
@@ -1706,7 +1706,7 @@ impl BoundDaemonEngine {
                     {
                         let dream_state = Arc::clone(&state);
                         active_dream = Some(tokio::spawn(async move {
-                            let recheck_now_ms = pi_utils::time::unix_timestamp_ms();
+                            let recheck_now_ms = pi_core::time::unix_timestamp_ms();
                             let recheck_activity_ms = dream_state
                                 .last_ordinary_activity_ms
                                 .load(Ordering::Acquire);
@@ -1823,7 +1823,7 @@ impl BoundDaemonEngine {
 
         let _ = state
             .outbox_dispatcher
-            .dispatch_due(&state.channel_driver, pi_utils::time::unix_timestamp_ms())
+            .dispatch_due(&state.channel_driver, pi_core::time::unix_timestamp_ms())
             .await;
 
         // 3. Tear down live host sessions and wait for IPC accept loop and progress bridge to finish.
@@ -1921,7 +1921,7 @@ impl DaemonEngine {
             };
             daemon_dir.enforce_socket_permissions()?;
 
-            let now_ms = pi_utils::time::unix_timestamp_ms();
+            let now_ms = pi_core::time::unix_timestamp_ms();
             let pairing = PairingService::new(store.clone());
             let inbox = DurableInbox::new(store.clone(), pairing.clone());
             let outbox = DurableOutbox::new(store.clone(), pairing.clone());

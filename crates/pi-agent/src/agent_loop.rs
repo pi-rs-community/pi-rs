@@ -16,7 +16,7 @@ use pi_telemetry::{
     ActiveSpan, AiOperation, AiRequestEnd, AiRequestSpan, AiRequestStart, AiStopReason, SpanStatus,
     TelemetryContext,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 
 use crate::llm_callbacks::StreamFnError;
 use crate::{

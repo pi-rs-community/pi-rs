@@ -271,7 +271,7 @@ async fn mint_api_key_at(mint_url: &str, identity_token: &str) -> Result<Credent
                 None => "Meta did not issue an API key.".to_string(),
             });
         };
-        let expires = pi_utils::time::unix_timestamp_ms_u64().saturating_add(API_KEY_LIFETIME_MS);
+        let expires = pi_core::time::unix_timestamp_ms_u64().saturating_add(API_KEY_LIFETIME_MS);
         return Ok(Credential {
             access: api_key.to_owned(),
             refresh: identity_token.to_owned(),

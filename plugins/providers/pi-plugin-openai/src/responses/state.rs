@@ -3,7 +3,7 @@ use pi_core::{
     StopReason, StreamEvent, ToolCallId, Usage,
 };
 use pi_plugin::ProviderError;
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};

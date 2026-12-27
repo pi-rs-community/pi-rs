@@ -318,14 +318,14 @@ pub fn write_models_store_all_models(
         provider_id.to_owned(),
         ModelsStoreEntry {
             models: serialized_models,
-            checked_at: pi_utils::time::unix_timestamp_ms_u64(),
+            checked_at: pi_core::time::unix_timestamp_ms_u64(),
         },
     );
     let encoded = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
     let temp = agent_dir.join(format!(
         ".models-store.json.tmp.{}.{}",
         std::process::id(),
-        pi_utils::time::unix_timestamp_ms_u64()
+        pi_core::time::unix_timestamp_ms_u64()
     ));
     std::fs::write(&temp, format!("{encoded}\n")).map_err(|error| error.to_string())?;
     std::fs::rename(&temp, &path).map_err(|error| {
@@ -398,14 +398,14 @@ pub fn write_models_store_chat_models(
         provider_id.to_owned(),
         ModelsStoreEntry {
             models: serialized_models,
-            checked_at: pi_utils::time::unix_timestamp_ms_u64(),
+            checked_at: pi_core::time::unix_timestamp_ms_u64(),
         },
     );
     let encoded = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
     let temp = agent_dir.join(format!(
         ".models-store.json.tmp.{}.{}",
         std::process::id(),
-        pi_utils::time::unix_timestamp_ms_u64()
+        pi_core::time::unix_timestamp_ms_u64()
     ));
     std::fs::write(&temp, format!("{encoded}\n")).map_err(|error| error.to_string())?;
     std::fs::rename(&temp, &path).map_err(|error| {
@@ -861,7 +861,7 @@ pub mod oauth {
         if parsed.access_token.is_empty() || parsed.refresh_token.is_empty() {
             return Err((None, "Incomplete Radius OAuth token response".to_owned()));
         }
-        let now = pi_utils::time::unix_timestamp_ms_u64();
+        let now = pi_core::time::unix_timestamp_ms_u64();
         let expires = now
             .saturating_add(parsed.expires_in.saturating_mul(1000))
             .saturating_sub(TOKEN_EXPIRY_SKEW_MS);
@@ -1036,7 +1036,7 @@ mod tests {
             let path = std::env::temp_dir().join(format!(
                 "pi-rs-radius-test-{tag}-{}-{}",
                 std::process::id(),
-                pi_utils::time::unix_timestamp_ms_u64()
+                pi_core::time::unix_timestamp_ms_u64()
             ));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)

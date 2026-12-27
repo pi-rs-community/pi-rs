@@ -49,7 +49,7 @@ pub(in crate::runtime) async fn handle_ipc_connection(
         };
         if let IpcRequest::SubscribeSession { target } = request {
             let mut live_rx = state.live_events_tx.subscribe();
-            let now_ms = pi_utils::time::unix_timestamp_ms();
+            let now_ms = pi_core::time::unix_timestamp_ms();
             match state.host.session_snapshot(&target, now_ms).await {
                 Ok(snapshot) => {
                     let subscribed_id = snapshot.session_id.clone();
@@ -122,7 +122,7 @@ async fn dispatch_ipc_request(
     request: IpcRequest,
     state: &Arc<EngineSharedState>,
 ) -> Result<IpcResponse, DaemonError> {
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
 
     match request {
         IpcRequest::Status => {

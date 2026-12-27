@@ -14,7 +14,6 @@ futures.workspace = true
 pi-core.workspace = true
 pi-provider.workspace = true
 pi-plugin-openai.workspace = true
-pi-utils.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

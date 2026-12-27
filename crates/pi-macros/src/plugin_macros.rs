@@ -46,15 +46,11 @@ impl Parse for ExportArgs {
     }
 }
 
-#[proc_macro_attribute]
-pub fn native_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn native_plugin_impl(args: TokenStream, item: TokenStream) -> TokenStream {
     export_plugin(args, item, PluginKind::Plugin)
 }
 
-/// Prepares a statically linked `Plugin` by deriving hook interests and
-/// expanding async callback methods.
-#[proc_macro_attribute]
-pub fn plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn plugin_impl(args: TokenStream, item: TokenStream) -> TokenStream {
     let args = proc_macro2::TokenStream::from(args);
     if !args.is_empty() {
         return syn::Error::new_spanned(args, "`plugin` does not accept arguments")
@@ -75,9 +71,7 @@ pub fn plugin(args: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Expands async callbacks for a statically linked `ProviderPlugin`.
-#[proc_macro_attribute]
-pub fn provider_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn provider_plugin_impl(args: TokenStream, item: TokenStream) -> TokenStream {
     expand_static_plugin(
         args,
         item,
@@ -86,14 +80,11 @@ pub fn provider_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
     )
 }
 
-#[proc_macro_attribute]
-pub fn provider(args: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn provider_impl(args: TokenStream, item: TokenStream) -> TokenStream {
     export_plugin(args, item, PluginKind::Provider)
 }
 
-/// Expands async callbacks for a statically linked `ChannelPlugin`.
-#[proc_macro_attribute]
-pub fn channel_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn channel_plugin_impl(args: TokenStream, item: TokenStream) -> TokenStream {
     expand_static_plugin(
         args,
         item,
@@ -102,8 +93,7 @@ pub fn channel_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
     )
 }
 
-#[proc_macro_attribute]
-pub fn channel(args: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn channel_impl(args: TokenStream, item: TokenStream) -> TokenStream {
     export_plugin(args, item, PluginKind::Channel)
 }
 

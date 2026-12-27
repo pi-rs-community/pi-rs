@@ -22,7 +22,7 @@ use pi_provider::{
     clamp_prompt_cache_key, get_with_provider_hooks, insert_header, post_json_with_provider_hooks,
     read_error_response, resolve_cache_retention, resolve_sampling_params,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

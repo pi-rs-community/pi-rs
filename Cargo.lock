@@ -3009,7 +3009,6 @@ dependencies = [
  "pi-runtime",
  "pi-session",
  "pi-test-support",
- "pi-utils",
  "rustix",
  "serde_json",
  "tempfile",
@@ -3029,7 +3028,6 @@ dependencies = [
  "pi-plugin",
  "pi-telemetry",
  "pi-test-support",
- "pi-utils",
  "proptest",
  "serde_json",
  "thiserror 2.0.21",
@@ -3187,7 +3185,6 @@ dependencies = [
  "pi-telemetry",
  "pi-test-support",
  "pi-tool-support",
- "pi-utils",
  "pi-workspace",
  "serde",
  "serde_json",
@@ -3215,6 +3212,7 @@ dependencies = [
 name = "pi-core"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "indexmap 2.15.0",
  "serde",
  "serde_json",
@@ -3260,7 +3258,6 @@ dependencies = [
  "pi-session",
  "pi-session-jsonl",
  "pi-settings",
- "pi-utils",
  "pi-workspace",
  "regex",
  "reqwest",
@@ -3294,7 +3291,6 @@ dependencies = [
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
- "pi-utils",
  "regex",
  "rusqlite",
  "serde",
@@ -3316,7 +3312,6 @@ dependencies = [
  "pi-plugin",
  "pi-session",
  "pi-test-support",
- "pi-utils",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3377,7 +3372,6 @@ dependencies = [
  "futures-core",
  "pi-core",
  "pi-plugin",
- "pi-utils",
  "serde",
  "serde_json",
  "serde_stacker",
@@ -3494,7 +3488,7 @@ dependencies = [
  "futures",
  "futures-core",
  "pi-core",
- "pi-plugin-macros",
+ "pi-macros",
  "ratatui-core",
  "ratatui-widgets",
  "regex",
@@ -3518,7 +3512,6 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-provider",
- "pi-utils",
  "rand 0.10.5",
  "reqwest",
  "serde",
@@ -3571,7 +3564,6 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-provider",
- "pi-utils",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3618,7 +3610,6 @@ dependencies = [
  "pi-plugin",
  "pi-plugin-tool-search",
  "pi-tool-support",
- "pi-utils",
  "ryu-js",
  "serde",
  "serde_json",
@@ -3714,7 +3705,6 @@ dependencies = [
  "pi-plugin-google",
  "pi-plugin-openai",
  "pi-provider",
- "pi-utils",
  "reqwest",
  "serde",
  "serde_json",
@@ -3732,7 +3722,6 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-provider",
- "pi-utils",
  "serde",
  "serde_json",
  "tokio",
@@ -3782,15 +3771,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "pi-plugin-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -3858,7 +3838,6 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-session",
- "pi-utils",
  "rustix",
  "serde",
  "serde_json",
@@ -3889,7 +3868,6 @@ dependencies = [
  "pi-session-jsonl",
  "pi-test-support",
  "pi-tool-support",
- "pi-utils",
  "pi-workspace",
  "regex",
  "reqwest",
@@ -3917,7 +3895,6 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-provider",
- "pi-utils",
  "serde",
  "serde_json",
  "tokio",
@@ -3966,7 +3943,6 @@ dependencies = [
  "pi-plugin",
  "pi-provider",
  "pi-runtime",
- "pi-utils",
  "rand 0.10.5",
  "regex",
  "reqwest",
@@ -4024,7 +4000,6 @@ dependencies = [
  "pi-plugin",
  "pi-runtime",
  "pi-test-support",
- "pi-utils",
  "serde",
  "tempfile",
  "tokio",
@@ -4062,7 +4037,6 @@ dependencies = [
  "pi-runtime",
  "pi-session",
  "pi-test-support",
- "pi-utils",
  "pi-workspace",
  "serde",
  "serde_json",
@@ -4085,7 +4059,6 @@ dependencies = [
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
- "pi-utils",
  "pi-workspace",
  "pulldown-cmark",
  "serde",
@@ -4105,7 +4078,6 @@ dependencies = [
  "pi-plugin",
  "pi-runtime",
  "pi-test-support",
- "pi-utils",
  "serde",
  "serde_json",
  "serde_stacker",
@@ -4147,7 +4119,6 @@ dependencies = [
  "pi-runtime",
  "pi-session",
  "pi-test-support",
- "pi-utils",
  "pi-workspace",
  "serde",
  "serde_json",
@@ -4246,7 +4217,6 @@ dependencies = [
  "pi-plugin",
  "pi-plugin-openai",
  "pi-provider",
- "pi-utils",
  "reqwest",
  "serde",
  "serde_json",
@@ -4265,7 +4235,6 @@ dependencies = [
  "memchr",
  "pi-core",
  "pi-plugin",
- "pi-utils",
  "proptest",
  "reqwest",
  "rustls",
@@ -4340,7 +4309,6 @@ dependencies = [
  "pi-core",
  "pi-plugin",
  "pi-test-support",
- "pi-utils",
  "serde",
  "serde_json",
  "tempfile",
@@ -4358,14 +4326,12 @@ dependencies = [
  "pi-agent",
  "pi-core",
  "pi-plugin",
- "pi-plugin-macros",
  "pi-plugin-openai",
  "pi-runtime",
  "pi-session-core",
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
- "pi-utils",
  "proptest",
  "serde",
  "serde_json",
@@ -4382,7 +4348,6 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "pi-core",
- "pi-utils",
  "serde",
  "serde_json",
  "serde_stacker",
@@ -4397,7 +4362,6 @@ dependencies = [
  "async-trait",
  "pi-core",
  "pi-session-core",
- "pi-utils",
  "same-file",
  "serde",
  "serde_json",
@@ -4447,7 +4411,6 @@ dependencies = [
  "futures",
  "pi-core",
  "pi-plugin",
- "pi-utils",
  "serde",
  "serde_json",
  "tokio",
@@ -4478,14 +4441,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "pi-utils"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_yaml",
 ]
 
 [[package]]
@@ -5480,19 +5435,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap 2.15.0",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
-]
-
-[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6349,12 +6291,6 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
-
-[[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

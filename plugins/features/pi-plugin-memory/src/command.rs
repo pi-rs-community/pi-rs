@@ -469,7 +469,7 @@ impl Command for DreamCommand {
         arguments: String,
     ) -> Result<CommandOutcome, CommandError> {
         let action = parse_dream_command(&arguments).map_err(CommandError::InvalidArguments)?;
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         let mut active_extra = BTreeSet::new();
         if let Ok(sid) = context.session.id()
             && !sid.trim().is_empty()

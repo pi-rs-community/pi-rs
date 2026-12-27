@@ -151,7 +151,7 @@ impl Tool for WikiNoteSaveTool {
         }
 
         let args = WikiNoteSaveArgs::parse(&input)?;
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         let session_id = context.session.id().ok();
         let saved_path = save_inbox_note(
             &self.store,
@@ -186,7 +186,7 @@ struct AutoDreamRuntime {
 impl AutoDreamRuntime {
     fn new(poll_interval: Duration) -> Self {
         Self {
-            last_activity_ms: AtomicI64::new(pi_utils::time::unix_timestamp_ms()),
+            last_activity_ms: AtomicI64::new(pi_core::time::unix_timestamp_ms()),
             agent_running: AtomicBool::new(false),
             poll_interval,
             task: Mutex::new(None),
@@ -195,7 +195,7 @@ impl AutoDreamRuntime {
 
     fn touch_activity(&self) {
         self.last_activity_ms
-            .store(pi_utils::time::unix_timestamp_ms(), Ordering::Release);
+            .store(pi_core::time::unix_timestamp_ms(), Ordering::Release);
     }
 
     fn set_agent_running(&self, running: bool) {
@@ -228,7 +228,7 @@ impl AutoDreamRuntime {
                         if runtime.agent_running.load(Ordering::Acquire) || service.is_run_in_progress() {
                             continue;
                         }
-                        let now_ms = pi_utils::time::unix_timestamp_ms();
+                        let now_ms = pi_core::time::unix_timestamp_ms();
                         let last_ms = runtime.last_activity_ms.load(Ordering::Acquire);
                         let idle_elapsed = Duration::from_millis(
                             u64::try_from(now_ms.saturating_sub(last_ms).max(0)).unwrap_or(0),

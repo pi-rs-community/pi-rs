@@ -583,7 +583,7 @@ impl Provider for AmazonBedrockProvider {
             pi_provider::disable_preferred_strict_tools(&mut request.tools);
             let diagnostic_value = serde_json::json!({
                 "type": "bedrock_strict_tools_fallback",
-                "timestamp": pi_utils::time::unix_timestamp_ms(),
+                "timestamp": pi_core::time::unix_timestamp_ms(),
                 "error": {"message": message},
                 "details": {"reason": "strict_tool_limits_exceeded"}
             });

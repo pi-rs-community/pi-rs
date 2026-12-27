@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, RwLock};
 
 use fs2::FileExt;
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 
 use crate::config::{
     ENTRY_DELIMITER, FAILURE_FILE, HermesMemoryConfig, MEMORY_FILE, MemoryOverflowStrategy,

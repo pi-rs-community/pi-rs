@@ -12,7 +12,7 @@ use pi_plugin::{
     SystemPromptResolver,
 };
 use pi_telemetry::TelemetryContext;
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use tokio::sync::watch;
 
 mod model_configuration;

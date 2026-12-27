@@ -1,21 +1,24 @@
 #![forbid(unsafe_code)]
 
-mod patterns;
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_core::PluginId;
+use pi_core::{
+    PluginId,
+    frontmatter::parse_frontmatter,
+    glob_overrides::{GlobOverrideMatcher, normalize_lexical},
+    path::absolute_from_current_dir as absolute,
+};
 use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, RegisterContext,
 };
-use pi_utils::{frontmatter::parse_frontmatter, path::absolute_from_current_dir as absolute};
 use serde::{Deserialize, Serialize};
 
-pub use patterns::{has_glob_pattern, is_override_pattern, is_pattern, split_patterns};
-use patterns::{is_enabled_by_overrides, is_enabled_by_patterns, normalize_lexical};
+pub use pi_core::glob_overrides::{
+    has_glob_pattern, is_override_pattern, is_pattern, split_patterns,
+};
 
 const CONFIG_DIR_NAME: &str = ".pi";
 
@@ -628,6 +631,9 @@ fn load_entry(
         path.as_path()
     };
     let pattern_base = entry.pattern_base_dir.as_deref().unwrap_or(default_base);
+    let compiled_matcher = (!entry.patterns.is_empty())
+        .then(|| GlobOverrideMatcher::compile(&entry.patterns).ok())
+        .flatten();
 
     let mut templates = Vec::new();
     for candidate in candidates {
@@ -635,10 +641,12 @@ fn load_entry(
             continue;
         }
         if !entry.patterns.is_empty() {
-            let enabled = if entry.overrides_only {
-                is_enabled_by_overrides(&candidate, &entry.patterns, pattern_base)
-            } else {
-                is_enabled_by_patterns(&candidate, &entry.patterns, pattern_base)
+            let enabled = match &compiled_matcher {
+                Some(matcher) if entry.overrides_only => {
+                    matcher.is_enabled_by_overrides(&candidate, pattern_base, false)
+                }
+                Some(matcher) => matcher.is_enabled_by_patterns(&candidate, pattern_base, false),
+                None => entry.overrides_only,
             };
             if !enabled {
                 if !entry.overrides_only {

@@ -28,7 +28,7 @@ use pi_session::{
     SessionGenerationOverlay, SessionHeader, SessionManager, SessionObservation, SessionRepository,
     SessionResetReason, SessionSource, SessionUpdate,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde_json::{Value, value::RawValue};
 use tokio::sync::Mutex;
 

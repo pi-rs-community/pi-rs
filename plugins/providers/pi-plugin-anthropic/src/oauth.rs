@@ -1,5 +1,5 @@
 use base64::Engine;
-use pi_utils::time::unix_timestamp_ms_u64 as now_ms;
+use pi_core::time::unix_timestamp_ms_u64 as now_ms;
 use rand::Rng;
 use reqwest::{Client, Url};
 use serde::Deserialize;

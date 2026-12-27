@@ -12,7 +12,7 @@ use djs_core::heap::{Handle, Heap};
 use djs_core::interp::{ErrorKind, ExecOptions, Intrinsic, Status, intrinsic};
 use djs_core::value::Value as VmVal;
 use djs_core::vm::{BUILD_HASH, Vm, VmOptions, WeakRefs};
-use pi_utils::time::unix_timestamp_ms;
+use pi_core::time::unix_timestamp_ms;
 use serde_json::Value;
 use serde_json::value::RawValue;
 

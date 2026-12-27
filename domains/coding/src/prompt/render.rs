@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use pi_utils::path::slash_path;
+use pi_core::path::slash_path;
 use serde::{Deserialize, Serialize};
 
 use super::documentation_root;

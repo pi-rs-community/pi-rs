@@ -8,7 +8,7 @@ use pi_core::{
     ModelInput, ModelSpec, ProviderId, StopReason, TextContent, ToolCallId, ToolResultMessage,
     UserMessage,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 
 pub const NON_VISION_USER_IMAGE_PLACEHOLDER: &str =
     "(image omitted: model does not support images)";

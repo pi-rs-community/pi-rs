@@ -15,7 +15,6 @@ fs2 = "0.4.3"
 pi-core.workspace = true
 pi-permissions.workspace = true
 pi-plugin = { workspace = true, features = ["channel"] }
-pi-utils.workspace = true
 regex = "1.13.1"
 rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
 serde.workspace = true

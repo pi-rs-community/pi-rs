@@ -354,7 +354,7 @@ impl DaemonSessionRunner {
         let outbox_for_budget = outbox.clone();
         let budget_service = pi_plugin_budget::BudgetService::from_agent_dir(&config.agent_dir)
             .with_alert_sink(Arc::new(move |alert: pi_plugin_budget::BudgetAlert| {
-                let now_ms = pi_utils::time::unix_timestamp_ms();
+                let now_ms = pi_core::time::unix_timestamp_ms();
                 let mut req = OutboxEnqueueRequest::to_default_owner(
                     OutboundLevel::Digest,
                     alert.owner_message,
@@ -394,7 +394,7 @@ impl DaemonSessionRunner {
         let initial_wiki_store = WikiMemoryStore::open(initial_wiki_cfg.clone())
             .map_err(|err| DaemonError::InsecurePath(err.to_string()))?;
         let _ = initial_wiki_store
-            .migrate_legacy_markdown_dir(&home_dir, pi_utils::time::unix_timestamp_ms());
+            .migrate_legacy_markdown_dir(&home_dir, pi_core::time::unix_timestamp_ms());
         let initial_dreaming_cfg = DreamingConfig {
             enabled: initial_wiki_cfg.dreaming.enabled,
             interval_ms: initial_wiki_cfg.dreaming.interval_ms,
@@ -736,7 +736,7 @@ impl DaemonSessionRunner {
         let next_store = WikiMemoryStore::open(fresh_wiki_cfg)
             .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
         let _ = next_store
-            .migrate_legacy_markdown_dir(&self.home_dir, pi_utils::time::unix_timestamp_ms());
+            .migrate_legacy_markdown_dir(&self.home_dir, pi_core::time::unix_timestamp_ms());
         *self
             .wiki_store
             .write()
@@ -833,7 +833,7 @@ impl DaemonSessionRunner {
             .clone();
         if let Ok(next_store) = WikiMemoryStore::open(current_cfg) {
             let _ = next_store
-                .migrate_legacy_markdown_dir(&self.home_dir, pi_utils::time::unix_timestamp_ms());
+                .migrate_legacy_markdown_dir(&self.home_dir, pi_core::time::unix_timestamp_ms());
             *self
                 .wiki_store
                 .write()

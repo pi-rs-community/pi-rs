@@ -8,7 +8,7 @@ use pi_plugin::{
     MessageUpdateEvent, PluginDriver, ToolExecutionEndEvent, ToolExecutionStartEvent,
     ToolExecutionUpdateEvent, TurnEndEvent, TurnStartEvent,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 
 use crate::agent::{AgentState, RegisteredListeners};
 

@@ -313,7 +313,7 @@ impl Config {
 
     /// Resolve startup skill paths once so later sessions keep the same explicit resources.
     pub fn set_skill_paths(&mut self, paths: impl IntoIterator<Item = String>) {
-        let cwd = pi_utils::path::absolute_from_current_dir(&self.cwd);
+        let cwd = pi_core::path::absolute_from_current_dir(&self.cwd);
         self.explicit_skill_paths = paths
             .into_iter()
             .map(|path| cwd.join(expand_tilde_path(&path)))
@@ -322,7 +322,7 @@ impl Config {
 
     /// Resolve startup prompt template paths once so later sessions keep the same explicit resources.
     pub fn set_prompt_paths(&mut self, paths: impl IntoIterator<Item = String>) {
-        let cwd = pi_utils::path::absolute_from_current_dir(&self.cwd);
+        let cwd = pi_core::path::absolute_from_current_dir(&self.cwd);
         self.explicit_prompt_paths = paths
             .into_iter()
             .map(|path| cwd.join(expand_tilde_path(&path)))

@@ -526,7 +526,7 @@ impl RunOutboxContext {
 
     pub fn now_ms_or_wall_clock(&self) -> i64 {
         self.now_ms_override
-            .unwrap_or_else(pi_utils::time::unix_timestamp_ms)
+            .unwrap_or_else(pi_core::time::unix_timestamp_ms)
     }
 
     pub fn run_id(&self) -> &str {

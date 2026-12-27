@@ -132,7 +132,7 @@ pub(super) async fn ws_handler(
     let ticket_candidate = header_ticket.or(query.ticket);
 
     let pre_auth = if let Some(ticket) = ticket_candidate {
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         match state.auth.consume_ws_ticket(&ticket, now_ms) {
             Ok(Some(auth)) => Some(auth),
             Ok(None) => {
@@ -205,7 +205,7 @@ async fn handle_socket(
 
     let host_id = state
         .auth
-        .ensure_host_id(pi_utils::time::unix_timestamp_ms())
+        .ensure_host_id(pi_core::time::unix_timestamp_ms())
         .unwrap_or_default();
     let _ = out_tx.try_send(WsServerFrame::AuthOk {
         host_id,
@@ -352,7 +352,7 @@ async fn handle_socket(
                     &slow_abort_tx,
                     WsServerFrame::Pong {
                         ts,
-                        server_ts: pi_utils::time::unix_timestamp_ms(),
+                        server_ts: pi_core::time::unix_timestamp_ms(),
                     },
                 ) {
                     break;
@@ -745,7 +745,7 @@ async fn authenticate_first_frame(
             "first WebSocket frame must be `{\"type\":\"auth\",\"ticket\":\"...\"}`".to_owned(),
         ));
     };
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     match state.auth.consume_ws_ticket(&ticket, now_ms) {
         Ok(Some(auth)) => Ok(auth),
         Ok(None) => Err((
@@ -779,7 +779,7 @@ async fn subscribe_session(
         .is_none()
         && let Some(runner) = state.interactive.daemon_runner()
     {
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         let is_bg = runner
             .list_sessions(now_ms)
             .await
@@ -1182,7 +1182,7 @@ pub(super) async fn resolve_daemon_approval_action(
             "background daemon approval service is not enabled".to_owned(),
         ));
     };
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     if !state.allowed_roots.is_empty() {
         let approval = runner
             .approvals()
@@ -1392,7 +1392,7 @@ mod tests {
                 },
             )
             .await;
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         let pending = runner
             .approvals()
             .list_pending_approvals(Some("secret-bg-1"), now_ms + 1_000)

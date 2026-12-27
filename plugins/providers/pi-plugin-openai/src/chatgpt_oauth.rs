@@ -162,7 +162,7 @@ fn parse(value: serde_json::Value, client_id: &str) -> Result<Credential, String
     Ok(Credential {
         access: required("access_token")?,
         refresh: required("refresh_token")?,
-        expires: pi_utils::time::unix_timestamp_ms_u64()
+        expires: pi_core::time::unix_timestamp_ms_u64()
             .saturating_add(expires.saturating_mul(1000))
             .saturating_sub(180_000),
         metadata: BTreeMap::from([

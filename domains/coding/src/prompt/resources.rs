@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use pi::runtime::{DiagnosticKind, ResourceDiagnostic};
-use pi_utils::path::absolute_from_current_dir as absolute;
+use pi_core::path::absolute_from_current_dir as absolute;
 use serde::{Deserialize, Serialize};
 
 use super::render::{BuildSystemPromptOptions, ContextFile};

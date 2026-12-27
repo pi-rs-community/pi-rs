@@ -869,7 +869,7 @@ impl DurableInbox {
 #[async_trait]
 impl InboxSink for DurableInbox {
     async fn admit(&self, envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
-        match DurableInbox::admit(self, envelope, pi_utils::time::unix_timestamp_ms()) {
+        match DurableInbox::admit(self, envelope, pi_core::time::unix_timestamp_ms()) {
             Ok(outcome) => Ok(outcome.to_receipt()),
             Err(DaemonError::InvalidInput(message)) => Err(InboxAdmitError::Rejected(message)),
             Err(error) => Err(InboxAdmitError::Storage(error.to_string())),

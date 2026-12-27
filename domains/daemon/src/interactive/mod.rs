@@ -716,7 +716,7 @@ impl InteractiveSessionManager {
         }
 
         if let Some(ref runner) = self.daemon_runner {
-            let now_ms = pi_utils::time::unix_timestamp_ms();
+            let now_ms = pi_core::time::unix_timestamp_ms();
             if let Ok(bg_list) = runner.list_sessions(now_ms).await
                 && let Some(bg) = bg_list.into_iter().find(|s| s.session_id == trimmed)
             {

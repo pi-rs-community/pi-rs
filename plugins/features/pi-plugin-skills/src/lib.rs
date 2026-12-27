@@ -6,23 +6,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use pi_core::PluginId;
+use pi_core::{
+    PluginId,
+    frontmatter::{FrontmatterStatus, parse_frontmatter},
+    glob_overrides::{GlobOverrideMatcher, normalize_lexical},
+    path::absolute_from_current_dir as absolute,
+    xml::escape_xml,
+};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, CommandContext,
     CommandError, CommandOutcome, CommandSpec, Plugin, PluginError, RegisterContext,
 };
-use pi_utils::{
-    frontmatter::{FrontmatterStatus, parse_frontmatter},
-    path::absolute_from_current_dir as absolute,
-    text::escape_xml,
-};
 use serde::{Deserialize, Serialize};
 
 pub mod management;
-mod patterns;
 
-pub use patterns::{has_glob_pattern, is_override_pattern, is_pattern, split_patterns};
-use patterns::{is_enabled_by_overrides, is_enabled_by_patterns, normalize_lexical};
+pub use pi_core::glob_overrides::{
+    has_glob_pattern, is_override_pattern, is_pattern, split_patterns,
+};
 
 const CONFIG_DIR_NAME: &str = ".pi";
 const AGENTS_DIR_NAME: &str = ".agents";
@@ -1257,6 +1258,9 @@ fn collect_skill_entry(
         root.as_path()
     };
     let pattern_base = entry.pattern_base_dir.as_deref().unwrap_or(default_base);
+    let compiled_matcher = (!entry.patterns.is_empty())
+        .then(|| GlobOverrideMatcher::compile(&entry.patterns).ok())
+        .flatten();
 
     let mut candidates = Vec::new();
     for candidate in discovered {
@@ -1264,10 +1268,14 @@ fn collect_skill_entry(
             continue;
         }
         if !entry.patterns.is_empty() {
-            let enabled = if entry.overrides_only {
-                is_enabled_by_overrides(&candidate.path, &entry.patterns, pattern_base)
-            } else {
-                is_enabled_by_patterns(&candidate.path, &entry.patterns, pattern_base)
+            let enabled = match &compiled_matcher {
+                Some(matcher) if entry.overrides_only => {
+                    matcher.is_enabled_by_overrides(&candidate.path, pattern_base, true)
+                }
+                Some(matcher) => {
+                    matcher.is_enabled_by_patterns(&candidate.path, pattern_base, true)
+                }
+                None => entry.overrides_only,
             };
             if !enabled {
                 if !entry.overrides_only {

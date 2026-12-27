@@ -11,6 +11,7 @@ deny = [
     { name = "ratatui-termwiz", reason = "Use ratatui crossterm backend exclusively" },
     { name = "ratatui-termina", reason = "Use ratatui crossterm backend exclusively" },
     { name = "termwiz", reason = "Use crossterm terminal backend exclusively" },
+    { name = "serde_yaml", reason = "Deprecated and unmaintained; use pi_core::frontmatter" },
 ]
 
 # Minimal explicit skip list restricted strictly to unavoidable upstream transitive pairs.

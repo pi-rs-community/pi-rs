@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use pi_core::{
@@ -2261,7 +2261,7 @@ mod tests {
                     self.0
                         .lock()
                         .unwrap()
-                        .push((tool_call_id.clone(), pi_utils::time::unix_timestamp_ms()));
+                        .push((tool_call_id.clone(), pi_core::time::unix_timestamp_ms()));
                     // The next immediate tool future won't be polled until this
                     // callback returns. Separate the two completions on the wall clock.
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2273,7 +2273,7 @@ mod tests {
         let scheduler = scheduler(Arc::default());
         let (_abort, signal) = AbortHandle::new();
         let events = Arc::new(EndEvents::default());
-        let before = pi_utils::time::unix_timestamp_ms();
+        let before = pi_core::time::unix_timestamp_ms();
         let result = scheduler
             .execute_batch(
                 &RunId::new("tool-timestamps"),

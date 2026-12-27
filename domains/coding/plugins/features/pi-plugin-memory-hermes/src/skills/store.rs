@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use fs2::FileExt;
-use pi_utils::frontmatter::{FrontmatterStatus, split_frontmatter};
+use pi_core::frontmatter::{FrontmatterStatus, split_frontmatter};
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 use thiserror::Error;

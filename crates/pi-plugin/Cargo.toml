@@ -16,7 +16,7 @@ pi-core.workspace = true
 async-trait.workspace = true
 futures-core.workspace = true
 futures.workspace = true
-pi-plugin-macros.workspace = true
+pi-macros.workspace = true
 # Native Ratatui plugins share `ratatui_core::{Buffer, Cell, Style, Line, Span}` with their host
 # across the Rust ABI. `ratatui` enables `underline-color` and `layout-cache` on `ratatui-core`,
 # which changes `Cell` and `Style` struct layouts, so every artifact pins them to keep layouts equal.

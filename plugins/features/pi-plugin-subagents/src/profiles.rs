@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use pi_core::ThinkingLevel;
 use pi_plugin::IsolatedContextMode;
-use pi_utils::text::escape_xml;
+use pi_core::xml::escape_xml;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +221,7 @@ fn strip_project_context(prompt: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_utils::frontmatter::split_frontmatter;
+    use pi_core::frontmatter::split_frontmatter;
 
     fn definition_body(definition: &str) -> String {
         split_frontmatter(definition).body.trim().to_string()

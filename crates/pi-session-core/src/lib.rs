@@ -85,7 +85,7 @@ pub fn validate_session_id(id: &str) -> Result<(), HistoryError> {
     }
 }
 
-pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;
+pub(crate) use pi_core::time::unix_timestamp_ms as now_ms;
 
 pub(crate) fn next_unique_id(_kind: &str) -> String {
     uuid::Uuid::now_v7().to_string()

@@ -316,7 +316,7 @@ pub fn needs_oauth_refresh(credential: Option<&StoredCredential>) -> bool {
     matches!(
         credential,
         Some(StoredCredential::Oauth { expires, .. })
-            if *expires <= pi_utils::time::unix_timestamp_ms_u64() as f64 + 300_000.0
+            if *expires <= pi_core::time::unix_timestamp_ms_u64() as f64 + 300_000.0
     )
 }
 

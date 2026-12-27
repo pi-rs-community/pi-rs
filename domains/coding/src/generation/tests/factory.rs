@@ -1231,7 +1231,7 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
                     Ok(serde_json::json!({
                         "access": "fresh-access",
                         "refresh": "refresh-2",
-                        "expires": (pi_utils::time::unix_timestamp_ms_u64() + 3_600_000) as f64,
+                        "expires": (pi_core::time::unix_timestamp_ms_u64() + 3_600_000) as f64,
                         "tenant": "acme"
                     }))
                 }

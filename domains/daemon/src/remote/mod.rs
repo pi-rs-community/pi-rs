@@ -219,7 +219,7 @@ impl RemoteGateway {
             let service_name = std::env::var("HOSTNAME")
                 .or_else(|_| std::env::var("COMPUTERNAME"))
                 .unwrap_or_else(|_| "pi-daemon".to_owned());
-            let host_id = auth.ensure_host_id(pi_utils::time::unix_timestamp_ms())?;
+            let host_id = auth.ensure_host_id(pi_core::time::unix_timestamp_ms())?;
             BonjourAdvertisement::start(
                 &service_name,
                 local_addr.port(),
@@ -446,7 +446,7 @@ fn require_bearer(
                 "missing Bearer authorization header",
             )
         })?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let auth = state
         .auth
         .authenticate_bearer(raw, now_ms)
@@ -471,7 +471,7 @@ fn require_bearer(
 }
 
 fn build_host_info(state: &RemoteGatewayState) -> Result<HostInfoResponse, DaemonError> {
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let host_id = state.auth.ensure_host_id(now_ms)?;
     let hostname = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
@@ -525,7 +525,7 @@ async fn pair_redeem_handler(
     State(state): State<Arc<RemoteGatewayState>>,
     Json(req): Json<RedeemPairRequest>,
 ) -> ApiResult<Json<RedeemPairResponse>> {
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let paired = state
         .auth
         .redeem_pairing_code(&req.code, &req.device_name, req.platform, now_ms)
@@ -552,7 +552,7 @@ async fn pair_issue_handler(
     Json(req): Json<IssuePairRequest>,
 ) -> ApiResult<Json<Value>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::AdminPair))?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let issued = state
         .auth
         .issue_pairing_code(req.role, now_ms)
@@ -578,7 +578,7 @@ async fn ws_ticket_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<WsTicketResponse>> {
     let auth = require_bearer(&headers, &state, None)?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let grant = state.auth.mint_ws_ticket(&auth, now_ms);
     Ok(Json(WsTicketResponse {
         ticket: grant.ticket,
@@ -620,7 +620,7 @@ async fn device_revoke_handler(
             "revoking another device requires `admin:pair` scope",
         ));
     }
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let revoked = state
         .auth
         .revoke_device(&device_id, now_ms)
@@ -651,7 +651,7 @@ async fn sessions_list_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<SessionsResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let mut sessions = state
         .interactive
         .list_unified_sessions(now_ms)
@@ -1123,7 +1123,7 @@ async fn approvals_list_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<ApprovalsListResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let mut approvals = Vec::new();
 
     // 1. Background Always-On daemon pending approvals.

@@ -681,7 +681,7 @@ async fn stream_messages(
                 };
                 diagnostics.push(make_diagnostic(serde_json::json!({
                     "type": "anthropic_thread_fallback",
-                    "timestamp": pi_utils::time::unix_timestamp_ms(),
+                    "timestamp": pi_core::time::unix_timestamp_ms(),
                     "error": {"message": message},
                     "details": {"reason": reason}
                 })));
@@ -723,7 +723,7 @@ async fn stream_messages(
                     pi_provider::disable_preferred_strict_tools(&mut request.tools);
                     diagnostics.push(make_diagnostic(serde_json::json!({
                         "type": "anthropic_strict_tools_fallback",
-                        "timestamp": pi_utils::time::unix_timestamp_ms(),
+                        "timestamp": pi_core::time::unix_timestamp_ms(),
                         "error": {"message": retry_message},
                         "details": {"reason": "strict_tool_limits_exceeded"}
                     })));
@@ -748,7 +748,7 @@ async fn stream_messages(
                 pi_provider::disable_preferred_strict_tools(&mut request.tools);
                 diagnostics.push(make_diagnostic(serde_json::json!({
                     "type": "anthropic_strict_tools_fallback",
-                    "timestamp": pi_utils::time::unix_timestamp_ms(),
+                    "timestamp": pi_core::time::unix_timestamp_ms(),
                     "error": {"message": message},
                     "details": {"reason": "strict_tool_limits_exceeded"}
                 })));
@@ -795,7 +795,7 @@ async fn stream_messages(
         pi_provider::disable_preferred_strict_tools(&mut request.tools);
         diagnostics.push(make_diagnostic(serde_json::json!({
             "type": "anthropic_strict_tools_fallback",
-            "timestamp": pi_utils::time::unix_timestamp_ms(),
+            "timestamp": pi_core::time::unix_timestamp_ms(),
             "error": {"message": message},
             "details": {"reason": "strict_tool_limits_exceeded"}
         })));

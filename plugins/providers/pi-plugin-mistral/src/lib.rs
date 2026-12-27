@@ -26,7 +26,7 @@ use pi_provider::{
     post_json_with_provider_hooks, read_error_response, resolve_cache_retention,
     transform_messages,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 

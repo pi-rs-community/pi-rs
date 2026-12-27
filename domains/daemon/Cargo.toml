@@ -39,7 +39,6 @@ pi-rpc.workspace = true
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-settings.workspace = true
-pi-utils.workspace = true
 pi-workspace = { workspace = true, features = ["plugin", "session"] }
 regex.workspace = true
 ring = "0.17.14"

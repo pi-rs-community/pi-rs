@@ -11,7 +11,6 @@ members = [
     "crates/pi-agent",
     "crates/pi-runtime",
     "crates/pi-provider",
-    "crates/pi-utils",
     "crates/pi-session-core",
     "crates/pi-session-jsonl",
     "crates/pi-session",
@@ -25,7 +24,6 @@ members = [
     "domains/daemon/kernel",
     "domains/daemon/plugins/channels/pi-plugin-feishu",
     "examples/order-agent",
-    "crates/pi-plugin-macros",
     "crates/pi-plugin-manager",
     "crates/pi-js-package-manager",
     "crates/pi-js-plugin",
@@ -92,6 +90,7 @@ futures = "0.3.34"
 futures-core = "0.3.34"
 gcp_auth = { version = "0.13.1", default-features = false, features = ["ring"] }
 garde = { version = "0.23.0", features = ["derive"] }
+globset = "0.4.22"
 indexmap = { version = "2.15.0", features = ["serde"] }
 memchr = "2.8.4"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-rendered-line-info"] }
@@ -133,7 +132,6 @@ pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
 pi-runtime = { path = "crates/pi-runtime" }
 pi-provider = { path = "crates/pi-provider" }
-pi-utils = { path = "crates/pi-utils" }
 pi-session-core = { path = "crates/pi-session-core" }
 pi-session-jsonl = { path = "crates/pi-session-jsonl" }
 pi-session = { path = "crates/pi-session" }
@@ -142,7 +140,6 @@ pi-settings = { path = "domains/coding/settings" }
 pi-workspace = { path = "domains/coding/workspace" }
 pi-coding = { path = "domains/coding" }
 pi-coding-eval = { path = "domains/coding/eval" }
-pi-plugin-macros = { path = "crates/pi-plugin-macros" }
 pi-plugin-manager = { path = "crates/pi-plugin-manager" }
 pi-js-package-manager = { path = "crates/pi-js-package-manager" }
 pi-js-plugin = { path = "crates/pi-js-plugin" }
@@ -198,7 +195,7 @@ pi-plugin-schedule = { path = "domains/coding/plugins/features/pi-plugin-schedul
 # Optimize release artifacts for binary size (`opt-level = "s"` + thin LTO, which
 # preserves per-crate `opt-level = 3` hot-crate codegen better than fat LTO here)
 # while keeping default `panic = "unwind"` because plugin isolation (`pi-plugin`,
-# `pi-plugin-macros`), session observers, MCP/subagent supervisors, and NAPI rely on
+# `pi-macros`), session observers, MCP/subagent supervisors, and NAPI rely on
 # `catch_unwind`.
 opt-level = "s"
 lto = "thin"

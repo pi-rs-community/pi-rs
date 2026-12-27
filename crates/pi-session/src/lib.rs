@@ -89,7 +89,7 @@ pub use runtime::{
     is_cache_warming_replayable, resolve_model_scope, validate_initial_model_scope,
 };
 
-pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;
+pub(crate) use pi_core::time::unix_timestamp_ms as now_ms;
 
 pub(crate) fn next_unique_id(_kind: &str) -> String {
     uuid::Uuid::now_v7().to_string()

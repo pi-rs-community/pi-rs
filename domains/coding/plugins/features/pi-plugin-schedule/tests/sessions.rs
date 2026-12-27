@@ -653,7 +653,7 @@ async fn background_session_allows_bounded_one_shot_follow_up_but_rejects_recurr
     );
 
     // 4. `claim_due_jobs` claims all 8 due follow-up jobs once, holds per-job OS locks, and records completion.
-    let future_ms = pi_utils::time::unix_timestamp_ms() + 120_000;
+    let future_ms = pi_core::time::unix_timestamp_ms() + 120_000;
     let claims = pi_plugin_schedule::claim_due_jobs(&agent_dir.join("schedule"), future_ms)
         .expect("claim due follow-up jobs");
     assert_eq!(claims.len(), 8);

@@ -14,7 +14,7 @@ use pi_provider::{
     insert_openrouter_attribution_headers, is_openrouter_endpoint, post_json_with_provider_hooks,
     read_error_response,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 
 use crate::config::{OpenAiCompatibleConfig, OpenAiConfig, validate_config};
 use crate::request::{

@@ -11,7 +11,7 @@ use pi_plugin::{
 use pi_session::{
     PromptOutcome, Session, SessionGenerationOverlay, SessionManager, SessionManagerError,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 

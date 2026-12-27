@@ -13,7 +13,7 @@ use pi_provider::{
     TransformTarget, clamp_thinking_budget_to_answer_room, resolve_cache_retention,
     split_error_tool_result_images, thinking_budget_for_level, transform_messages,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde_json::{Map, Value, json};
 
 pub(crate) mod raw_payload_adapter {

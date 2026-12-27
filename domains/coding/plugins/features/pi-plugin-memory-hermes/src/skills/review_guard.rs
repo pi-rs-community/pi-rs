@@ -5,7 +5,7 @@ use crate::review::execution::{HermesRunKind, ReviewObservations};
 use crate::{parse_json, raw_json};
 use pi_core::ToolResult;
 use pi_plugin::{ToolContext, ToolError};
-use pi_utils::frontmatter::{FrontmatterStatus, parse_frontmatter};
+use pi_core::frontmatter::{FrontmatterStatus, parse_frontmatter};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;

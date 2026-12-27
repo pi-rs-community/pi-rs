@@ -16,7 +16,6 @@ pi-core.workspace = true
 pi-plugin-skills.workspace = true
 pi-session.workspace = true
 pi-tool-support.workspace = true
-pi-utils = { workspace = true, features = ["frontmatter"] }
 pi-workspace = { workspace = true, features = ["plugin", "session"] }
 regex = "1.13.1"
 reqwest.workspace = true

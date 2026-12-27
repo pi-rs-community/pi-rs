@@ -29,7 +29,7 @@ use pi_provider::{
     HttpBodyStream, HttpTransport, ReqwestTransport, SseDecoder, TransformTarget, TransportError,
     insert_header, post_json_with_provider_hooks, read_error_response, transform_messages,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 

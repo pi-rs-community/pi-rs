@@ -131,7 +131,7 @@ fn export_snapshot(
         ));
     }
     let mutations = snapshot()?;
-    header.created_at = pi_utils::time::unix_timestamp_ms();
+    header.created_at = pi_core::time::unix_timestamp_ms();
     header.parent_session_id = None;
     atomic_write_with(destination, |file| {
         serde_json::to_writer(&mut *file, &header)?;

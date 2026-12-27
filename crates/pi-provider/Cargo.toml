@@ -15,7 +15,6 @@ futures.workspace = true
 httpdate = "1.0.3"
 memchr.workspace = true
 pi-core.workspace = true
-pi-utils.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 rustls.workspace = true
 serde.workspace = true

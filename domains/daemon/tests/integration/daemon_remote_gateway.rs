@@ -31,7 +31,7 @@ async fn pair_device_http(
     name: &str,
     platform: RemoteDevicePlatform,
 ) -> (String, String) {
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let issued = auth.issue_pairing_code(role, now_ms).expect("issue code");
     let resp = http
         .post(format!("{base_url}/v1/auth/pair/redeem"))
@@ -442,7 +442,7 @@ async fn remote_gateway_enforces_scopes_broadcasts_to_multi_clients_and_kicks_re
 
     // Revoke Observer device -> active WebSocket immediately receives `auth_revoked` and HTTP returns 401.
     assert!(
-        auth.revoke_device(&observer_id, pi_utils::time::unix_timestamp_ms())
+        auth.revoke_device(&observer_id, pi_core::time::unix_timestamp_ms())
             .unwrap()
     );
     assert_eq!(gateway.revoke_device_connections(&observer_id), 1);

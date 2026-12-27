@@ -2,11 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ABI_SOURCE_ROOTS: &[&str] = &[
-    "crates/pi-core",
-    "crates/pi-plugin-macros",
-    "crates/pi-plugin",
-];
+const ABI_SOURCE_ROOTS: &[&str] = &["crates/pi-core", "crates/pi-macros", "crates/pi-plugin"];
 
 fn main() {
     if std::env::var_os("CARGO_FEATURE_NATIVE").is_none() {

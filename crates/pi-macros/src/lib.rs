@@ -1,3 +1,5 @@
+mod plugin_macros;
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
@@ -333,4 +335,38 @@ fn is_tool_context_type(ty: &Type) -> bool {
         Type::Reference(reference) => is_tool_context_type(&reference.elem),
         _ => false,
     }
+}
+
+#[proc_macro_attribute]
+pub fn native_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::native_plugin_impl(args, item)
+}
+
+/// Prepares a statically linked `Plugin` by deriving hook interests and
+/// expanding async callback methods.
+#[proc_macro_attribute]
+pub fn plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::plugin_impl(args, item)
+}
+
+/// Expands async callbacks for a statically linked `ProviderPlugin`.
+#[proc_macro_attribute]
+pub fn provider_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::provider_plugin_impl(args, item)
+}
+
+#[proc_macro_attribute]
+pub fn provider(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::provider_impl(args, item)
+}
+
+/// Expands async callbacks for a statically linked `ChannelPlugin`.
+#[proc_macro_attribute]
+pub fn channel_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::channel_plugin_impl(args, item)
+}
+
+#[proc_macro_attribute]
+pub fn channel(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::channel_impl(args, item)
 }

@@ -104,7 +104,7 @@ impl ApprovalGatePlugin {
             session_id_override: None,
             observed_session_id: RwLock::new(None),
             cached_readonly_mcp_tools: RwLock::new(None),
-            clock: Arc::new(pi_utils::time::unix_timestamp_ms),
+            clock: Arc::new(pi_core::time::unix_timestamp_ms),
             has_custom_clock: false,
             async_risk_classifier: None,
         }

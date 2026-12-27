@@ -12,7 +12,6 @@ flate2.workspace = true
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-provider.workspace = true
-pi-utils.workspace = true
 pi-plugin-openai.workspace = true
 pi-plugin-anthropic.workspace = true
 pi-plugin-google.workspace = true

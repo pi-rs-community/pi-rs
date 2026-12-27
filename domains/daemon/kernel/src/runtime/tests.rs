@@ -245,7 +245,7 @@ mod webhook_channel_tests {
             "non-loopback bind_addr must be rejected"
         );
 
-        let t0 = pi_utils::time::unix_timestamp_ms();
+        let t0 = pi_core::time::unix_timestamp_ms();
         let webhook_thread = ThreadKey::new(LOCAL_WEBHOOK_CHANNEL_ID, "ci-pipeline");
         pairing
             .bind_owner(
@@ -300,7 +300,7 @@ mod webhook_channel_tests {
         assert_eq!(wrong_auth_status, 401);
         assert_eq!(
             inbox
-                .claim_next_ready(pi_utils::time::unix_timestamp_ms(), 4)
+                .claim_next_ready(pi_core::time::unix_timestamp_ms(), 4)
                 .expect("claim after unauthorized"),
             None
         );
@@ -325,7 +325,7 @@ mod webhook_channel_tests {
         assert!(!receipt.receipt_id.is_empty());
         assert!(!receipt.ignored);
 
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         let claim = inbox
             .claim_next_ready(now_ms, 4)
             .expect("claim admitted webhook event")
@@ -401,7 +401,7 @@ mod webhook_channel_tests {
                 "local-owner",
                 &webhook_thread,
                 true,
-                pi_utils::time::unix_timestamp_ms(),
+                pi_core::time::unix_timestamp_ms(),
             )
             .expect("bind owner");
 
@@ -524,7 +524,7 @@ mod webhook_channel_tests {
                 "local-owner",
                 &webhook_thread,
                 true,
-                pi_utils::time::unix_timestamp_ms(),
+                pi_core::time::unix_timestamp_ms(),
             )
             .expect("bind local-webhook owner");
 
@@ -627,7 +627,7 @@ mod webhook_channel_tests {
         }
         assert_eq!(
             inbox
-                .claim_next_ready(pi_utils::time::unix_timestamp_ms(), 4)
+                .claim_next_ready(pi_core::time::unix_timestamp_ms(), 4)
                 .expect("claim after dropped signal"),
             None,
             "dropped ObservedSignal must never enqueue an inbox claim"
@@ -698,7 +698,7 @@ mod webhook_channel_tests {
         assert!(!legacy_receipt.receipt_id.is_empty());
 
         let claim = inbox
-            .claim_next_ready(pi_utils::time::unix_timestamp_ms(), 4)
+            .claim_next_ready(pi_core::time::unix_timestamp_ms(), 4)
             .expect("claim legacy alert")
             .expect("legacy alert must be queued");
         assert_eq!(claim.thread, webhook_thread);
@@ -1311,7 +1311,7 @@ mod engine_tests {
         assert_eq!(host.calls().len(), 1);
 
         // After 60s TTL expires, same dedupe_key is admitted again.
-        let future_ms = pi_utils::time::unix_timestamp_ms() + 61_000;
+        let future_ms = pi_core::time::unix_timestamp_ms() + 61_000;
         let r3 = sink
             .admit_with_now_ms(env, future_ms)
             .await

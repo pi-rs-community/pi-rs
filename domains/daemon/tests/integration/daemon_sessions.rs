@@ -685,7 +685,7 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
     )
     .unwrap();
 
-    let t0 = pi_utils::time::unix_timestamp_ms();
+    let t0 = pi_core::time::unix_timestamp_ms();
 
     // 1. Owner prompt schedules a `follow_up`.
     inbox
@@ -708,7 +708,7 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
     runner.execute_claim(claim1).await.unwrap();
 
     // 2. Fast-forward 35s: `CodingTimerSource` claims the due `follow_up` job and holds its OS flock lease.
-    let t1 = pi_utils::time::unix_timestamp_ms() + 35_000;
+    let t1 = pi_core::time::unix_timestamp_ms() + 35_000;
     let tick_report = ticker.tick_once(t1).unwrap();
     assert_eq!(tick_report.claimed_from_source, 1);
     assert_eq!(tick_report.enqueued, 1);
@@ -878,7 +878,7 @@ async fn warm_cached_session_refreshes_approval_clock_and_workspace_across_wakes
         .unwrap()
         .with_permission_mode(pi_daemon::OwnerPermissionMode::Default);
 
-    let t1 = pi_utils::time::unix_timestamp_ms();
+    let t1 = pi_core::time::unix_timestamp_ms();
     inbox
         .admit(
             InboundEnvelope::new(

@@ -391,7 +391,7 @@ impl ChannelPlugin for LocalWebhookChannelPlugin {
         };
 
         let external_message_id = format!("{}:out-{seq}", self.options.channel_id);
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
 
         {
             let mut history = self
@@ -623,10 +623,10 @@ async fn handle_inbox_post(
             let msg_id = envelope
                 .external_message_id
                 .clone()
-                .unwrap_or_else(|| format!("in-{}", pi_utils::time::unix_timestamp_ms()));
+                .unwrap_or_else(|| format!("in-{}", pi_core::time::unix_timestamp_ms()));
             let ts = envelope
                 .received_at_ms
-                .unwrap_or_else(pi_utils::time::unix_timestamp_ms);
+                .unwrap_or_else(pi_core::time::unix_timestamp_ms);
             Some((
                 thread,
                 ThreadContextMessage {

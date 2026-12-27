@@ -31,7 +31,7 @@ async fn pair_device_http(
     name: &str,
     platform: RemoteDevicePlatform,
 ) -> (String, String) {
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let issued = auth.issue_pairing_code(role, now_ms).expect("issue code");
     let resp = http
         .post(format!("{base_url}/v1/auth/pair/redeem"))

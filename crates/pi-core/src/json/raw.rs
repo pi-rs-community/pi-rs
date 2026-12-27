@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 use serde_json::error::Category;
@@ -15,6 +15,14 @@ pub enum JsonKind {
     String,
     Array,
     Object,
+}
+
+/// Returns a zero-allocation static `"{}"` raw JSON object singleton.
+pub fn empty_raw_object() -> &'static Arc<RawValue> {
+    static EMPTY: OnceLock<Arc<RawValue>> = OnceLock::new();
+    EMPTY.get_or_init(|| {
+        Arc::from(RawValue::from_string("{}".to_string()).expect("static empty JSON object"))
+    })
 }
 
 /// Returns the root kind of a validated raw value.
