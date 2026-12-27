@@ -214,6 +214,8 @@ async fn run(
         .session_dir
         .as_deref()
         .or(configured_session_dir_str.as_deref());
+    let use_explicit_jsonl =
+        cli.session.is_some() || session_dir_override.is_some_and(|path| !path.trim().is_empty());
     let launch = prepare_session_launch(&cli, &mut config, session_dir_override).await?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let interactive =
@@ -376,7 +378,7 @@ async fn run(
             use pi_coding::CreateSessionOptionsWorkspaceExt;
             let mut options = if cli.no_session {
                 pi_session::CreateSessionOptions::ephemeral()
-            } else {
+            } else if use_explicit_jsonl {
                 let session_path = session_path.clone();
                 tokio::task::spawn_blocking(move || {
                     pi_coding::jsonl_session_options_with_sync_policy(&session_path, sync_policy)
@@ -384,6 +386,8 @@ async fn run(
                 .await
                 .map_err(|error| format!("session setup task failed: {error}"))?
                 .map_err(|error| error.to_string())?
+            } else {
+                pi_session::CreateSessionOptions::repository()
             }
             .session_id(launch.create_session_id);
             if let Some(workspace) = initial_workspace {

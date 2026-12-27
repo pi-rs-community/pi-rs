@@ -3189,6 +3189,7 @@ dependencies = [
  "pi-provider-core",
  "pi-session",
  "pi-session-jsonl",
+ "pi-session-sqlite",
  "pi-settings",
  "pi-shell",
  "pi-telemetry",
@@ -3998,6 +3999,23 @@ dependencies = [
  "pi-core",
  "pi-session-core",
  "same-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pi-session-sqlite"
+version = "1.0.6"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "pi-core",
+ "pi-session-core",
+ "pi-session-jsonl",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

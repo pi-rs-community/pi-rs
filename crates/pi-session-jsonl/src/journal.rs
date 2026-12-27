@@ -30,11 +30,11 @@ pub(crate) enum JsonlJournalState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncPolicy {
     /// Every append invokes `sync_data()`, ignoring [`CommitDurability::Buffered`].
-    #[default]
     Strict,
     /// [`CommitDurability::Buffered`] writes to the OS page cache and defers
     /// `sync_data()` until the next [`CommitDurability::Durable`] commit or
     /// explicit [`SessionJournal::sync`].
+    #[default]
     Boundary,
 }
 
@@ -64,11 +64,11 @@ impl std::fmt::Debug for JsonlJournal {
 
 impl JsonlJournal {
     /// Creates a deferred JSONL journal whose file is created only when
-    /// [`SessionJournal::materialize`] runs (defaulting to [`SyncPolicy::Strict`]).
+    /// [`SessionJournal::materialize`] runs (defaulting to [`SyncPolicy::Boundary`]).
     ///
     /// Rejects paths that already exist with [`HistoryError::AlreadyExists`].
     pub fn deferred(path: impl Into<PathBuf>) -> Result<Self, HistoryError> {
-        Self::deferred_with_sync_policy(path, SyncPolicy::Strict)
+        Self::deferred_with_sync_policy(path, SyncPolicy::Boundary)
     }
 
     /// Creates a deferred JSONL journal configured with an explicit [`SyncPolicy`].
@@ -658,9 +658,13 @@ mod tests {
     #[tokio::test]
     async fn strict_sync_policy_syncs_even_on_buffered_durability() {
         let dir = tempfile::tempdir().unwrap();
+        let default_journal = JsonlJournal::deferred(dir.path().join("default.jsonl")).unwrap();
+        assert_eq!(default_journal.sync_policy(), SyncPolicy::Boundary);
+
         let path = dir.path().join("strict.jsonl");
         let header = SessionHeader::new("strict");
-        let mut journal = JsonlJournal::deferred(&path).unwrap();
+        let mut journal =
+            JsonlJournal::deferred_with_sync_policy(&path, SyncPolicy::Strict).unwrap();
         assert_eq!(journal.sync_policy(), SyncPolicy::Strict);
         let mut state = pi_session_core::SessionState::new();
 
@@ -680,6 +684,11 @@ mod tests {
         state.apply(b2);
         assert_eq!(journal.test_sync_count(), 1);
         assert!(!journal.test_needs_sync());
+        assert_eq!(
+            journal.test_writer_state(),
+            (true, 0),
+            "materialized JsonlJournal must reuse its single persistent writer handle across appends"
+        );
     }
 
     #[tokio::test]

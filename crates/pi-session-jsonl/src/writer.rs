@@ -187,10 +187,6 @@ impl JournalWriter {
         if !path_matches_stamp(&self.identity, path, &self.stamp)? {
             return Err(changed_file());
         }
-        #[cfg(not(unix))]
-        {
-            self.file = None;
-        }
         if self.file.is_none() {
             let file = OpenOptions::new().append(true).open(path)?;
             if !file_matches_stamp(&self.identity, &file, &self.stamp)? {
@@ -244,10 +240,6 @@ impl JournalWriter {
             self.pending_tail_repair = PendingTailRepair::None;
         }
 
-        #[cfg(not(unix))]
-        {
-            self.file = None;
-        }
         if self.file.is_none() {
             let file = OpenOptions::new().append(true).open(path)?;
             #[cfg(test)]

@@ -2781,3 +2781,98 @@ async fn background_shells_enabled_only_for_user_tui_and_rpc_modes() {
     );
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn product_session_factory_defaults_repository_sessions_to_sqlite_wal_store() {
+    use pi::session::SessionRepository;
+
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+
+    // Seed a legacy .jsonl session under <agent_dir>/sessions before booting ProductSessionFactory.
+    let legacy_path = agent_dir.join("sessions/2026-12-27_legacy-seed.jsonl");
+    let mut legacy_header = pi::SessionHeader::new("legacy-seed");
+    legacy_header
+        .set_wire_field(
+            pi_workspace::WORKSPACE_WIRE_CWD_KEY,
+            Some(pi_workspace::encode_wire_cwd(&project).unwrap()),
+        )
+        .unwrap();
+    let legacy_state = pi::session::SessionState::new();
+    let (_, legacy_batch) = legacy_state
+        .prepare_append_message(pi_core::Message::user(pi_core::UserMessage::text(
+            "legacy message",
+            1,
+        )))
+        .unwrap();
+    let _ = pi_session_jsonl::create_jsonl_journal(
+        &legacy_path,
+        legacy_header,
+        legacy_batch.mutations(),
+    )
+    .await
+    .unwrap();
+
+    let config = native_only_config(&project, &agent_dir);
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new());
+    let sqlite_repo = factory.sqlite_session_repository().unwrap();
+    let manager = SessionManager::new(factory);
+
+    // 1. Default repository-backed session uses sqlite://<agent_dir>/sessions.db/<id>.
+    let session = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::repository(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let first_id = session.id();
+    assert!(
+        session
+            .location()
+            .storage_key()
+            .is_some_and(|k| k.starts_with("sqlite://")),
+        "expected default repository session to use sqlite:// storage key, got {:?}",
+        session.location()
+    );
+    assert!(session.location().file_path().is_none());
+    assert!(agent_dir.join("sessions.db").exists());
+
+    // 2. Legacy .jsonl session was transparently auto-imported into sessions.db without deleting it.
+    assert!(legacy_path.exists());
+    let migrated = sqlite_repo
+        .find_by_id("legacy-seed")
+        .await
+        .unwrap()
+        .expect("legacy-seed auto-imported into sessions.db");
+    assert_eq!(migrated.id, "legacy-seed");
+
+    // 3. /new on a repository-backed session stays repository-backed in SQLite.
+    session
+        .new_session(pi_contract::NewSessionOptions::default())
+        .await
+        .unwrap();
+    assert_ne!(session.id(), first_id);
+    assert!(
+        session
+            .location()
+            .storage_key()
+            .is_some_and(|k| k.starts_with("sqlite://"))
+    );
+
+    manager.shutdown().await.unwrap();
+}

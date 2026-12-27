@@ -34,6 +34,7 @@ use pi_js_plugin::{
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_mcp::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
 use pi_session_jsonl::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
+use pi_session_sqlite::SqliteSessionRepo;
 use pi_settings::{SettingsContext, SettingsManager};
 use pi_workspace::SessionHeaderWorkspaceExt;
 
@@ -160,6 +161,7 @@ pub struct ProductSessionFactory {
     js_fallback_warned: Arc<AtomicBool>,
     shared_transport: Arc<Mutex<Option<CachedHostTransport>>>,
     cached_builtin_providers: Arc<Mutex<Option<CachedBuiltinProviders>>>,
+    sqlite_repo: Arc<Mutex<Option<Arc<SqliteSessionRepo>>>>,
     #[cfg(feature = "ratatui")]
     tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher,
 }
@@ -198,9 +200,27 @@ impl ProductSessionFactory {
             js_fallback_warned: Arc::new(AtomicBool::new(false)),
             shared_transport: Arc::new(Mutex::new(None)),
             cached_builtin_providers: Arc::new(Mutex::new(None)),
+            sqlite_repo: Arc::new(Mutex::new(None)),
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         }
+    }
+
+    /// Opens (or reuses) the factory's primary WAL-backed `<agent_dir>/sessions.db` repository,
+    /// performing lazy one-time auto-import of legacy `<agent_dir>/sessions/**/*.jsonl` files.
+    pub fn sqlite_session_repository(&self) -> Result<Arc<SqliteSessionRepo>, pi::HistoryError> {
+        let mut guard = self
+            .sqlite_repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let db_path = self.config.agent_dir.join("sessions.db");
+        let legacy_root = self.config.agent_dir.join("sessions");
+        let repo = SqliteSessionRepo::open(&db_path, Some(&legacy_root))?;
+        *guard = Some(Arc::clone(&repo));
+        Ok(repo)
     }
 
     /// Configures this factory for native-only daemon hosting: when JavaScript extensions
@@ -291,10 +311,13 @@ impl SessionGenerationFactory for ProductSessionFactory {
     }
 
     fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
-        Some(Arc::new(
-            JsonlSessionRepo::new(self.config.agent_dir.join("sessions"))
-                .with_sync_policy(self.config.session_sync_policy),
-        ))
+        match self.sqlite_session_repository() {
+            Ok(repo) => Some(repo),
+            Err(_) => Some(Arc::new(
+                JsonlSessionRepo::new(self.config.agent_dir.join("sessions"))
+                    .with_sync_policy(self.config.session_sync_policy),
+            )),
+        }
     }
 
     async fn allocate_new_session(

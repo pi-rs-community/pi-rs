@@ -55,7 +55,7 @@ impl JsonlSessionRepo {
     pub fn new(sessions_root: impl Into<PathBuf>) -> Self {
         Self {
             sessions_root: sessions_root.into(),
-            sync_policy: SyncPolicy::Strict,
+            sync_policy: SyncPolicy::Boundary,
         }
     }
 

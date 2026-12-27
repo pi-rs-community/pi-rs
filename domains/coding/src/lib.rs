@@ -51,6 +51,10 @@ pub use pi_session_jsonl::{
     ExactSessionIdResolution, JsonlJournal, JsonlSessionMetadata, JsonlSessionRepo,
     NewSessionTarget, SyncPolicy, stage_session_import,
 };
+pub use pi_session_sqlite as session_sqlite;
+pub use pi_session_sqlite::{
+    LeaseHolderKind, SessionLease, SessionLeaseInfo, SqliteJournal, SqliteSessionRepo,
+};
 pub use pi_workspace::{
     AGENT_DIR_ENV_KEY, CodingContextExt, CodingHostContext, MissingWorkspaceError,
     PROJECT_TRUSTED_ENV_KEY, SessionHeaderWorkspaceExt, WORKSPACE_METADATA_KEY,
@@ -66,11 +70,11 @@ pub use session::{CodingCompactionPolicy, CodingShellExecutor};
 pub use session_workspace::CreateSessionOptionsWorkspaceExt;
 
 /// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`
-/// using [`SyncPolicy::Strict`].
+/// using [`SyncPolicy::Boundary`].
 pub fn jsonl_session_options(
     path: impl Into<std::path::PathBuf>,
 ) -> Result<pi::CreateSessionOptions, pi::HistoryError> {
-    jsonl_session_options_with_sync_policy(path, SyncPolicy::Strict)
+    jsonl_session_options_with_sync_policy(path, SyncPolicy::Boundary)
 }
 
 /// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`

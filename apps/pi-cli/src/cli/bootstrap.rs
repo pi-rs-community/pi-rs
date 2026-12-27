@@ -167,7 +167,7 @@ pub(crate) async fn prepare_session_launch(
     let continue_session = cli.continue_session;
     let acp = cli.acp;
     let has_explicit_session = cli.session.is_some();
-    let session_dir_override = session_dir_override.map(str::to_owned);
+    let owned_session_dir_override = session_dir_override.map(str::to_owned);
     let mut session_path = config.session_path.clone();
     let agent_dir = config.agent_dir.clone();
     let cwd = config.cwd.clone();
@@ -183,7 +183,7 @@ pub(crate) async fn prepare_session_launch(
                     .parent()
                     .map_or_else(|| agent_dir.join("sessions"), PathBuf::from);
                 let resolution = if let Some(preset) = workspace_preset.as_deref() {
-                    if session_dir_override
+                    if owned_session_dir_override
                         .as_deref()
                         .is_some_and(|path| !path.trim().is_empty())
                     {
@@ -211,7 +211,7 @@ pub(crate) async fn prepare_session_launch(
                     }
                 }
             } else if continue_session && !no_session {
-                let probe_target = if session_dir_override
+                let probe_target = if owned_session_dir_override
                     .as_deref()
                     .is_some_and(|path| !path.trim().is_empty())
                 {
@@ -243,7 +243,7 @@ pub(crate) async fn prepare_session_launch(
             } else if !acp
                 && !no_session
                 && !has_explicit_session
-                && session_dir_override
+                && owned_session_dir_override
                     .as_deref()
                     .is_none_or(|path| path.trim().is_empty())
             {
@@ -264,44 +264,113 @@ pub(crate) async fn prepare_session_launch(
         .await
         .map_err(|error| format!("session launch preparation task failed: {error}"))??;
 
+    let use_sqlite_default = !acp
+        && !no_session
+        && !has_explicit_session
+        && cli
+            .session_dir
+            .as_deref()
+            .or(session_dir_override)
+            .is_none_or(|path| path.trim().is_empty());
+
     config.session_path = session_path;
-    let resumed_journal = if session_exists {
+    let mut sqlite_resumed = None;
+    if !session_exists && use_sqlite_default && config.agent_dir.join("sessions.db").exists() {
+        use pi_session::SessionRepository;
+        if let Ok(repo) = pi_coding::SqliteSessionRepo::open(
+            config.agent_dir.join("sessions.db"),
+            Some(&config.agent_dir.join("sessions")),
+        ) {
+            if let Some(ref exact_id) = cli.session_id {
+                if let Ok(opened) = repo.open(exact_id).await {
+                    sqlite_resumed = Some(opened);
+                }
+            } else if cli.continue_session
+                && let Ok(summaries) = repo.list().await
+            {
+                let target_cwd = comparable_cwd(&config.cwd);
+                let target_preset = config.workspace_preset.as_deref();
+                let matched = summaries.into_iter().find(|summary| {
+                    let (preset, _) =
+                        pi_coding::parse_workspace_preset_metadata(summary.metadata.as_deref());
+                    if target_preset.is_some() {
+                        preset.as_deref() == target_preset
+                    } else {
+                        preset.is_none()
+                            && summary
+                                .wire_fields
+                                .get(pi_coding::WORKSPACE_WIRE_CWD_KEY)
+                                .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok())
+                                .is_some_and(|saved_cwd: PathBuf| {
+                                    comparable_cwd(saved_cwd.as_path()) == target_cwd
+                                })
+                    }
+                });
+                if let Some(summary) = matched
+                    && let Some(ref key) = summary.storage_key
+                    && let Ok(opened) = repo.open(key).await
+                {
+                    sqlite_resumed = Some(opened);
+                }
+            }
+        }
+    }
+
+    let resumed_journal = if let Some(opened) = sqlite_resumed {
+        adopt_resumed_opened_journal(opened, cli, config).await?
+    } else if session_exists {
         let opened = pi_session_jsonl::open_jsonl_journal_with_sync_policy(
             &config.session_path,
             config.session_sync_policy,
         )
         .await
         .map_err(|error| error.to_string())?;
-        use pi_coding::SessionHeaderWorkspaceExt;
-        let resumed_cwd = opened
-            .header()
-            .cwd()
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "resumed session header does not contain a cwd".to_string())?;
-        config.cwd = tokio::task::spawn_blocking(move || {
-            std::fs::canonicalize(&resumed_cwd).map_err(|error| {
-                format!(
-                    "cannot access resumed session cwd {}: {error}",
-                    resumed_cwd.display()
-                )
-            })
-        })
-        .await
-        .map_err(|error| format!("resumed cwd canonicalization task failed: {error}"))??;
-        if cli.workspace.is_none() {
-            let (saved_preset, _) =
-                pi_coding::parse_workspace_preset_metadata(opened.header().metadata.as_deref());
-            config.workspace_preset = saved_preset;
-        }
-        Some(opened)
+        adopt_resumed_opened_journal(opened, cli, config).await?
     } else {
         None
     };
     Ok(PreparedSessionLaunch {
         startup_name,
-        create_session_id,
+        create_session_id: if resumed_journal.is_some() {
+            None
+        } else {
+            create_session_id
+        },
         resumed_journal,
     })
+}
+
+fn comparable_cwd(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+async fn adopt_resumed_opened_journal(
+    opened: pi_session::OpenedJournal,
+    cli: &Cli,
+    config: &mut AppConfig,
+) -> Result<Option<pi_session::OpenedJournal>, String> {
+    use pi_coding::SessionHeaderWorkspaceExt;
+    let resumed_cwd = opened
+        .header()
+        .cwd()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "resumed session header does not contain a cwd".to_string())?;
+    config.cwd = tokio::task::spawn_blocking(move || {
+        std::fs::canonicalize(&resumed_cwd).map_err(|error| {
+            format!(
+                "cannot access resumed session cwd {}: {error}",
+                resumed_cwd.display()
+            )
+        })
+    })
+    .await
+    .map_err(|error| format!("resumed cwd canonicalization task failed: {error}"))??;
+    if cli.workspace.is_none() {
+        let (saved_preset, _) =
+            pi_coding::parse_workspace_preset_metadata(opened.header().metadata.as_deref());
+        config.workspace_preset = saved_preset;
+    }
+    Ok(Some(opened))
 }
 
 pub(crate) fn ensure_javascript_host_available(

@@ -26,8 +26,14 @@ const FORBIDDEN_PI_CONTRACT_NORMAL_DEPS: &[&str] = &[
     "reqwest",
     "rusqlite",
 ];
-const FORBIDDEN_SESSION_CORE_DISK_DEPS: &[&str] = &["same-file", "tempfile", "pi-session-jsonl"];
-const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] = &["same-file", "pi-session-jsonl"];
+const FORBIDDEN_SESSION_CORE_DISK_DEPS: &[&str] = &[
+    "same-file",
+    "tempfile",
+    "pi-session-jsonl",
+    "pi-session-sqlite",
+];
+const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] =
+    &["same-file", "pi-session-jsonl", "pi-session-sqlite"];
 const SDK_FACADE_PACKAGES: &[&str] = &["pi", "pi-macros"];
 const DOMAIN_PRODUCTS: &[&str] = &[
     "pi-coding",

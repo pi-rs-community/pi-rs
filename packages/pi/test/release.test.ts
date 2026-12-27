@@ -177,6 +177,7 @@ test("release builds discover every crate inheriting the workspace version", () 
       "pi-provider-catalog",
       "pi-rpc",
       "pi-session-jsonl",
+      "pi-session-sqlite",
       "pi-settings",
       "pi-tui-support",
       "pi-wire-anthropic",

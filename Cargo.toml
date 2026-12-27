@@ -12,6 +12,7 @@ members = [
     "crates/pi-agent",
     "crates/pi-session-core",
     "crates/pi-session-jsonl",
+    "crates/pi-session-sqlite",
     "crates/pi-session",
     "crates/pi-shell",
     "domains/coding/settings",
@@ -82,6 +83,7 @@ ratatui-core = "0.1.2"
 ratatui-widgets = "0.3.2"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
@@ -119,6 +121,7 @@ pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
 pi-session-core = { path = "crates/pi-session-core" }
 pi-session-jsonl = { path = "crates/pi-session-jsonl" }
+pi-session-sqlite = { path = "crates/pi-session-sqlite" }
 pi-session = { path = "crates/pi-session" }
 pi-shell = { path = "crates/pi-shell" }
 pi-settings = { path = "domains/coding/settings" }
@@ -182,6 +185,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.pi-session-jsonl]
+opt-level = 3
+
+[profile.release.package.pi-session-sqlite]
 opt-level = 3
 
 [profile.release.package.pi-plugin-skills]
