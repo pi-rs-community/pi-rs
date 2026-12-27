@@ -15,13 +15,14 @@ use crate::validation::{
     validate_new_lane_record, validate_provisioned_entry, validate_record_query,
 };
 use crate::{
-    AgentMessage, BranchQuery, CustomEntry, EntryOrder, EntryQuery, ForkOptions, ForkPosition,
-    HistoryError, LanePointer, LaneRecord, LaneRecordEntry, LoadedSessionJournal, LogItem,
-    MAIN_LANE, MessageEntry, NewLaneRecord, ProvisionedEntry, RecordQuery, SESSION_SCHEMA_VERSION,
-    SessionContext, SessionContextBuildOptions, SessionDocument, SessionEntry, SessionEntryType,
-    SessionFact, SessionHeader, SessionLocation, SessionMutation, SessionRecord, SessionStats,
-    SessionSummary, SessionUsage, SharedLaneRecord, SharedSessionEntry, SharedSessionRecord,
-    UsageAttribution, build_session_context, next_unique_id, now_ms,
+    AgentMessage, BranchQuery, CustomEntry, EntryArena, EntryId, EntryOrder, EntryQuery,
+    ForkOptions, ForkPosition, HistoryError, LanePointer, LaneRecord, LaneRecordEntry,
+    LoadedSessionJournal, LogItem, MAIN_LANE, NewLaneRecord, ProvisionedEntry, RecordQuery,
+    SESSION_SCHEMA_VERSION, SessionContext, SessionContextBuildOptions, SessionDocument,
+    SessionEntry, SessionEntryType, SessionFact, SessionHeader, SessionLocation, SessionMutation,
+    SessionRecord, SessionStats, SessionSummary, SessionUsage, SharedLaneRecord,
+    SharedSessionEntry, SharedSessionRecord, UsageAttribution, build_session_context,
+    next_unique_id, now_ms,
 };
 
 /// Fallible conversion accepted by journal message append APIs.
@@ -140,6 +141,7 @@ pub struct SessionState {
     sequence: u64,
     has_conversation: bool,
     record_ids: HashSet<String>,
+    arena: EntryArena,
     entries: Vec<SharedSessionRecord>,
     entries_by_id: HashMap<String, usize>,
     records: Vec<SharedLaneRecord>,
@@ -221,6 +223,7 @@ impl Default for SessionState {
             sequence: 0,
             has_conversation: false,
             record_ids: HashSet::new(),
+            arena: EntryArena::default(),
             entries: Vec::new(),
             entries_by_id: HashMap::new(),
             records: Vec::new(),
@@ -275,6 +278,7 @@ impl SessionState {
     ) -> Self {
         Self {
             record_ids: HashSet::with_capacity(record_capacity),
+            arena: EntryArena::with_capacity(entry_capacity),
             entries: Vec::with_capacity(entry_capacity),
             entries_by_id: HashMap::with_capacity(entry_capacity),
             records: Vec::with_capacity(record_capacity),
@@ -748,6 +752,7 @@ impl SessionState {
                 None => pointer.leaf_id = Some(record.id.clone()),
             }
         }
+        self.arena.insert(Arc::clone(&record));
         self.entries.push(record);
         self.log.push(StoredLogItem::Entry {
             seq,
@@ -791,6 +796,7 @@ impl SessionState {
                 None => pointer.leaf_id = Some(entry_id.clone()),
             }
         }
+        self.arena.insert(Arc::clone(&record));
         self.entries.push(record);
         self.entries_by_id.insert(entry_id, entry_index);
         self.log.push(StoredLogItem::Entry {
@@ -805,10 +811,16 @@ impl SessionState {
         self.record_ids.insert(record.id.clone());
         // Normal work is billed by its durable entry. Attributed records may
         // mirror that usage; only detached adjustments add another charge.
-        if let LaneRecordEntry::Usage(usage) = record.record.as_ref()
-            && matches!(usage.attribution, UsageAttribution::Adjustment { .. })
-        {
-            self.add_usage(&usage.usage);
+        match record.record.as_ref() {
+            LaneRecordEntry::Usage(usage)
+                if matches!(usage.attribution, UsageAttribution::Adjustment { .. }) =>
+            {
+                self.add_usage(&usage.usage);
+            }
+            LaneRecordEntry::CacheWarm { usage, .. } => {
+                self.add_usage(&SessionUsage::from(usage));
+            }
+            _ => {}
         }
         let record_index = self.records.len();
         let operation_key = if matches!(
@@ -1181,24 +1193,14 @@ impl SessionState {
         anchor_seq: u64,
         attempt: u32,
     ) -> Result<(SharedLaneRecord, ValidatedBatch), HistoryError> {
-        let details = crate::raw_json::document(&serde_json::json!({
-            "piRs.recoveryAttempt": {
-                "anchorSeq": anchor_seq,
-                "attempt": attempt,
-            }
-        }))
-        .map_err(HistoryError::InvalidPayload)?;
         self.prepare_append_lane_record(NewLaneRecord {
             id: next_unique_id("recovery-attempt"),
             lane: lane.to_string(),
-            record: Arc::new(LaneRecordEntry::Usage(crate::UsageRecord {
-                usage: SessionUsage::default(),
-                attribution: UsageAttribution::Adjustment {
-                    run_id: Some(run_id.to_string()),
-                    entry_id: None,
-                    details: Some(details),
-                },
-            })),
+            record: Arc::new(LaneRecordEntry::RecoveryAttempt {
+                run_id: pi_core::RunId::from(run_id),
+                anchor_seq: Some(anchor_seq),
+                attempt,
+            }),
         })
     }
 
@@ -1298,6 +1300,34 @@ impl SessionState {
     // -------------------------------------------------------------------------
     // Pure queries, projections, snapshots, and documents
     // -------------------------------------------------------------------------
+
+    #[inline]
+    pub fn arena(&self) -> &EntryArena {
+        &self.arena
+    }
+
+    #[inline]
+    pub fn entry_id_of(&self, wire_id: &str) -> Option<EntryId> {
+        self.arena.lookup(wire_id)
+    }
+
+    pub fn tip_entry_id(&self, lane: &str) -> Result<Option<EntryId>, HistoryError> {
+        let Some(leaf_wire) = self.require_lane_ref(lane)? else {
+            return Ok(None);
+        };
+        self.arena
+            .lookup(leaf_wire)
+            .map(Some)
+            .ok_or_else(|| HistoryError::NotFound(leaf_wire.to_string()))
+    }
+
+    pub fn active_context_at(
+        &self,
+        header: &SessionHeader,
+        tip: EntryId,
+    ) -> Result<SessionContext, HistoryError> {
+        header.with_initial_tools(self.arena.active_context_at(Some(tip))?)
+    }
 
     pub fn leaf_id(&self) -> Option<String> {
         self.leaf_id_for_lane(MAIN_LANE).ok().flatten()
@@ -1481,38 +1511,49 @@ impl SessionState {
         let records = self.find_records(&RecordQuery {
             lane: Some(lane.to_string()),
             run_id: Some(run_id.to_string()),
-            record_type: Some(crate::LaneRecordType::Usage),
             order: EntryOrder::OldestFirst,
             ..Default::default()
         })?;
         let mut count = 0_u32;
         let mut max_attempt = 0_u32;
         for record in records {
-            let LaneRecordEntry::Usage(usage) = record.record.as_ref() else {
-                continue;
-            };
-            let UsageAttribution::Adjustment {
-                details: Some(details),
-                ..
-            } = &usage.attribution
-            else {
-                continue;
-            };
-            let Ok(parsed) = serde_json::from_str::<Value>(details.get()) else {
-                continue;
-            };
-            let Some(marker) = parsed.get("piRs.recoveryAttempt") else {
-                continue;
-            };
-            if marker.get("anchorSeq").and_then(Value::as_u64) == Some(anchor_seq) {
-                count = count.saturating_add(1);
-                if let Some(attempt) = marker
-                    .get("attempt")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                {
-                    max_attempt = max_attempt.max(attempt);
+            match record.record.as_ref() {
+                LaneRecordEntry::RecoveryAttempt {
+                    anchor_seq: rec_anchor,
+                    attempt,
+                    ..
+                } => {
+                    if rec_anchor.is_none_or(|seq| seq == anchor_seq) {
+                        count = count.saturating_add(1);
+                        max_attempt = max_attempt.max(*attempt);
+                    }
                 }
+                LaneRecordEntry::Usage(usage) => {
+                    let UsageAttribution::Adjustment {
+                        details: Some(details),
+                        ..
+                    } = &usage.attribution
+                    else {
+                        continue;
+                    };
+                    let Ok(parsed) = serde_json::from_str::<Value>(details.get()) else {
+                        continue;
+                    };
+                    let Some(marker) = parsed.get("piRs.recoveryAttempt") else {
+                        continue;
+                    };
+                    if marker.get("anchorSeq").and_then(Value::as_u64) == Some(anchor_seq) {
+                        count = count.saturating_add(1);
+                        if let Some(attempt) = marker
+                            .get("attempt")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                        {
+                            max_attempt = max_attempt.max(attempt);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ok(max_attempt.max(count))
@@ -1522,19 +1563,23 @@ impl SessionState {
         &self,
         lane: &str,
     ) -> Result<SessionContext, HistoryError> {
-        self.default_context_at(self.require_lane(lane)?.as_deref())
+        self.default_context_at(self.require_lane_ref(lane)?)
     }
 
     pub(crate) fn default_context_at(
         &self,
         leaf_id: Option<&str>,
     ) -> Result<SessionContext, HistoryError> {
-        let mut path = match leaf_id {
-            Some(id) => self.walk_to_root(id)?,
-            None => Vec::new(),
-        };
-        path.reverse();
-        crate::projection::build_default_session_context_from_refs(&path)
+        match leaf_id {
+            None => self.arena.active_context_at(None),
+            Some(id) => {
+                let tip = self
+                    .arena
+                    .lookup(id)
+                    .ok_or_else(|| HistoryError::NotFound(id.to_string()))?;
+                self.arena.active_context_at(Some(tip))
+            }
+        }
     }
 
     pub fn find_records(&self, query: &RecordQuery) -> Result<Vec<SharedLaneRecord>, HistoryError> {
@@ -1834,34 +1879,7 @@ impl SessionState {
             target_header.set_initial_active_tools(tools)?;
         }
         validate_header(&target_header)?;
-        let mut mutations = self.create_fork_mutations(options)?;
-        for mutation in &mut mutations {
-            let SessionMutation::Entry { record, .. } = mutation else {
-                continue;
-            };
-            let SessionEntry::Message(entry) = record.entry.as_ref() else {
-                continue;
-            };
-            let message = entry
-                .message
-                .compact_replay_source()
-                .map_err(HistoryError::from)?;
-            if entry.message.ptr_eq(&message) {
-                continue;
-            }
-            let entry = Arc::new(SessionEntry::Message(MessageEntry {
-                message,
-                terminate: entry.terminate,
-            }));
-            *record = Arc::new(SessionRecord {
-                id: record.id.clone(),
-                seq: record.seq,
-                parent_id: record.parent_id.clone(),
-                timestamp_ms: record.timestamp_ms,
-                entry,
-                raw: record.raw.clone(),
-            });
-        }
+        let mutations = self.create_fork_mutations(options)?;
         let mut validation_state = SessionState::with_replay_capacities(
             mutations.len(),
             mutations.len(),
@@ -2820,5 +2838,95 @@ mod tests {
                 .unwrap()
         );
         assert!(!state.has_cached_document());
+    }
+
+    #[test]
+    fn context_projection_after_compaction_reads_only_checkpoint_suffix() {
+        let hdr = header();
+        let mut state = SessionState::new();
+        let b_model = state
+            .prepare_append(SessionEntry::ModelChange(crate::ModelChangeEntry {
+                provider: ProviderId::new("anthropic"),
+                model_id: ModelId::new("claude-sonnet-4"),
+            }))
+            .unwrap()
+            .1;
+        state.apply(b_model);
+        let b_think = state
+            .prepare_append(SessionEntry::ThinkingLevelChange(
+                crate::ThinkingLevelEntry {
+                    thinking_level: "high".to_string(),
+                },
+            ))
+            .unwrap()
+            .1;
+        state.apply(b_think);
+        let b_tools = state
+            .prepare_append(SessionEntry::ActiveToolsChange(crate::ActiveToolsEntry {
+                active_tool_names: vec!["read".to_string(), "edit".to_string()],
+            }))
+            .unwrap()
+            .1;
+        state.apply(b_tools);
+
+        let mut ids = Vec::with_capacity(2_000);
+        for index in 0..2_000_i64 {
+            let (id, batch) = state
+                .prepare_append_message(Message::user(UserMessage::text(
+                    format!("turn-{index}"),
+                    index + 1,
+                )))
+                .unwrap();
+            state.apply(batch);
+            ids.push(id);
+        }
+
+        let first_kept_id = ids[1_990].clone();
+        let (_comp_id, comp_batch) = state
+            .prepare_append(SessionEntry::compaction(crate::CompactionEntry {
+                first_kept_entry_id: Some(first_kept_id.clone()),
+                from_hook: None,
+                system_message: None,
+                summary: "compacted 1990 turns".to_string(),
+                retained_tail: Vec::new(),
+                retained_entry_ids: ids[1_990..2_000].iter().cloned().map(Some).collect(),
+                tokens_before: 120_000,
+                details: None,
+                usage: None,
+            }))
+            .unwrap();
+        state.apply(comp_batch);
+
+        for index in 0..5_i64 {
+            let (_id, batch) = state
+                .prepare_append_message(Message::user(UserMessage::text(
+                    format!("post-{index}"),
+                    3_000 + index,
+                )))
+                .unwrap();
+            state.apply(batch);
+        }
+
+        let tip = state.tip_entry_id(MAIN_LANE).unwrap().expect("main tip");
+        let projected = state.active_context_at(&hdr, tip).unwrap();
+        assert!(
+            state.arena().entries_visited_in_last_projection() <= 20,
+            "expected <= 20 arena reads after compaction, visited {}",
+            state.arena().entries_visited_in_last_projection()
+        );
+        assert_eq!(projected.thinking_level, "high");
+        assert_eq!(
+            projected.model,
+            Some(crate::SessionModel {
+                provider: ProviderId::new("anthropic"),
+                model_id: ModelId::new("claude-sonnet-4"),
+            })
+        );
+        assert_eq!(
+            projected.active_tool_names,
+            Some(vec!["read".to_string(), "edit".to_string()])
+        );
+        // 1 compaction summary + 10 retained via EntryId arena + 5 post-compaction = 16 messages
+        assert_eq!(projected.messages.len(), 16);
     }
 }

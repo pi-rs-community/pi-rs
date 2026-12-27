@@ -359,11 +359,8 @@ async fn fork_detaches_replay_backing_without_mutating_the_source() {
         panic!("expected message")
     };
     let source_message_before = source_entry.message.clone();
-    assert!(
-        source_entry
-            .message
-            .shares_replay_source_with(&source_message_before)
-    );
+    assert!(!source_entry.message.has_raw_backing());
+    assert!(source_entry.message.ptr_eq(&source_message_before));
 
     let (fork_header, _, fork_state) = source
         .prepare_fork(SessionHeader::new("fork"), &ForkOptions::Tree)
@@ -375,21 +372,11 @@ async fn fork_detaches_replay_backing_without_mutating_the_source() {
         panic!("expected message")
     };
     assert!(!Arc::ptr_eq(&source_record, &fork_record));
-    assert!(!Arc::ptr_eq(&source_record.entry, &fork_record.entry));
     assert_eq!(
         serde_json::to_value(&source_entry.message).unwrap(),
         serde_json::to_value(&fork_entry.message).unwrap()
     );
-    assert!(
-        source_entry
-            .message
-            .shares_replay_source_with(&source_message_before)
-    );
-    assert!(
-        !source_entry
-            .message
-            .shares_replay_source_with(&fork_entry.message)
-    );
+    assert!(!fork_entry.message.has_raw_backing());
 }
 
 #[tokio::test]

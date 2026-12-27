@@ -74,6 +74,7 @@ impl SessionActivity {
                 provisioned_assistant_entry_id: None,
                 last_assistant_entry_id: None,
                 provisioned_tool_results: Vec::new(),
+                last_turn_tool_result_ids: std::collections::HashMap::new(),
                 pending_durable_tool_flush: false,
             });
             self.phase.send_replace(ActivityPhase::Running);

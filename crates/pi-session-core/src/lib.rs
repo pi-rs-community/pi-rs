@@ -8,6 +8,7 @@
 //! SQLite, Postgres, Redis, S3, or memory implement [`SessionJournal`] and
 //! [`SessionRepository`].
 
+mod arena;
 mod cache_stats;
 mod codec;
 mod journal;
@@ -24,6 +25,7 @@ mod types;
 mod usage;
 mod validation;
 
+pub use arena::{ArenaNode, CompactionCheckpoint, EntryArena, EntryId};
 pub use cache_stats::{
     CACHE_MISS_NOISE_FLOOR_TOKENS, CACHE_MISS_NOTICE_MIN_COST, CACHE_MISS_NOTICE_MIN_TOKENS,
     CACHE_TTL_MS, CACHE_WARM_USAGE_KIND, CacheMiss, CacheMissTracker, CacheWasteTotals,

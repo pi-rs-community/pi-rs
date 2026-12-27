@@ -103,32 +103,55 @@ fn as_previous_request(
 }
 
 fn cache_warm_record_as_previous(record: &SharedLaneRecord) -> Option<PreviousRequest> {
-    let LaneRecordEntry::Usage(usage_record) = record.record.as_ref() else {
-        return None;
-    };
-    let UsageAttribution::Adjustment {
-        details: Some(raw_details),
-        ..
-    } = &usage_record.attribution
-    else {
-        return None;
-    };
-    let details: CacheWarmUsageDetails = serde_json::from_str(raw_details.get()).ok()?;
-    if details.kind != CACHE_WARM_USAGE_KIND {
-        return None;
+    match record.record.as_ref() {
+        LaneRecordEntry::CacheWarm {
+            provider,
+            model,
+            usage,
+            ..
+        } => {
+            let prompt_tokens = usage
+                .input
+                .saturating_add(usage.cache_read)
+                .saturating_add(usage.cache_write);
+            if prompt_tokens == 0 {
+                return None;
+            }
+            let provider_str = provider.as_ref().map_or("", pi_core::ProviderId::as_str);
+            Some(PreviousRequest {
+                prompt_tokens,
+                model_key: format!("{provider_str}/{model}"),
+                timestamp_ms: record.timestamp_ms,
+                reported_cache: true,
+            })
+        }
+        LaneRecordEntry::Usage(usage_record) => {
+            let UsageAttribution::Adjustment {
+                details: Some(raw_details),
+                ..
+            } = &usage_record.attribution
+            else {
+                return None;
+            };
+            let details: CacheWarmUsageDetails = serde_json::from_str(raw_details.get()).ok()?;
+            if details.kind != CACHE_WARM_USAGE_KIND {
+                return None;
+            }
+            let prompt_tokens = i128::from(usage_record.usage.input)
+                .saturating_add(i128::from(usage_record.usage.cache_read))
+                .saturating_add(i128::from(usage_record.usage.cache_write));
+            let prompt_tokens = u64::try_from(prompt_tokens).ok().filter(|&v| v > 0)?;
+            let provider = details.provider.unwrap_or_default();
+            let model = details.model.unwrap_or_default();
+            Some(PreviousRequest {
+                prompt_tokens,
+                model_key: format!("{provider}/{model}"),
+                timestamp_ms: record.timestamp_ms,
+                reported_cache: true,
+            })
+        }
+        _ => None,
     }
-    let prompt_tokens = i128::from(usage_record.usage.input)
-        .saturating_add(i128::from(usage_record.usage.cache_read))
-        .saturating_add(i128::from(usage_record.usage.cache_write));
-    let prompt_tokens = u64::try_from(prompt_tokens).ok().filter(|&v| v > 0)?;
-    let provider = details.provider.unwrap_or_default();
-    let model = details.model.unwrap_or_default();
-    Some(PreviousRequest {
-        prompt_tokens,
-        model_key: format!("{provider}/{model}"),
-        timestamp_ms: record.timestamp_ms,
-        reported_cache: true,
-    })
 }
 
 fn detect_miss<F>(

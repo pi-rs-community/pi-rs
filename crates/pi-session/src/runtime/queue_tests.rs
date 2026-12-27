@@ -29,6 +29,7 @@ async fn queue_copies_accepted_deep_user_values_on_the_default_stack() {
             crate::test_raw_json(arguments),
         ))],
         timestamp_ms: 2,
+        display_text: None,
     });
     let PromptOutcome::Queued { entry_id, .. } = session
         .activity

@@ -371,6 +371,7 @@ mod tests {
         let messages = [Message::user(UserMessage {
             content: vec![ContentBlock::Text(TextContent::new("ordinary task"))],
             timestamp_ms: 0,
+            display_text: None,
         })];
         assert_eq!(marker_from_messages(&messages), None);
     }

@@ -4,10 +4,10 @@ use pi_core::session::{AgentMessage, SessionEntry, SessionRecord};
 use serde_json::json;
 
 #[test]
-fn compact_message_releases_unselected_replay_bytes_and_preserves_wire_fields() {
+fn replayed_standard_message_immediately_releases_shared_replay_bytes_and_preserves_wire_fields() {
     let expected = json!({
         "role": "user",
-        "content": [{"type": "text", "text": "hello", "extension": {"kept": true}}],
+        "content": [{"type": "text", "text": "hello"}],
         "timestamp": 1,
         "piRs": {"displayText": "original input"},
         "unknown": [1, 2, 3]
@@ -18,27 +18,27 @@ fn compact_message_releases_unselected_replay_bytes_and_preserves_wire_fields() 
     let range = start..bytes.len();
     let source = Arc::<[u8]>::from(bytes);
     let weak_source = Arc::downgrade(&source);
-    let original = AgentMessage::from_shared_raw_json(source.clone(), range).unwrap();
-    let compact = original.compact_replay_source().unwrap();
+    let replayed = AgentMessage::from_shared_raw_json(source.clone(), range).unwrap();
 
-    assert_eq!(compact.as_standard(), original.as_standard());
-    assert_eq!(compact.display_text(), Some("original input"));
-    assert_eq!(serde_json::to_value(&compact).unwrap(), expected);
-    assert!(!compact.shares_replay_source_with(&original));
-    drop(original);
+    assert!(!replayed.has_raw_backing());
+    assert_eq!(replayed.display_text(), Some("original input"));
+    assert_eq!(serde_json::to_value(&replayed).unwrap(), expected);
     drop(source);
-    assert!(weak_source.upgrade().is_none());
-    assert_eq!(serde_json::to_value(compact).unwrap(), expected);
+    assert!(
+        weak_source.upgrade().is_none(),
+        "standard AgentMessage must not retain the shared 1 MiB replay buffer"
+    );
+    assert_eq!(serde_json::to_value(&replayed).unwrap(), expected);
 }
 
 #[test]
-fn shared_record_detachment_releases_a_deep_original_replay_buffer() {
+fn shared_record_immediately_releases_a_deep_original_replay_buffer() {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
         .spawn(|| {
             let deep = format!("{}0{}", "[".repeat(512), "]".repeat(512));
             let expected = format!(
-                r#"{{"role":"user","content":[{{"type":"text","text":"retained"}}],"timestamp":2,"unknown":{{"preserved":true}},"deepUnknown":{deep}}}"#
+                r#"{{"role":"user","content":[{{"type":"text","text":"retained"}}],"timestamp":2,"deepUnknown":{deep},"unknown":{{"preserved":true}}}}"#
             );
             let mut bytes = vec![b' '; 1024 * 1024];
             let start = bytes.len();
@@ -56,28 +56,17 @@ fn shared_record_detachment_releases_a_deep_original_replay_buffer() {
                 raw: None,
             });
 
-            let SessionEntry::Message(message_entry) = record.entry.as_ref() else {
-                panic!("the fixture must remain a message entry");
-            };
-            let detached = message_entry.message.compact_replay_source().unwrap();
-            assert!(!detached.shares_replay_source_with(&message_entry.message));
-            let detached_record = Arc::new(SessionRecord {
-                id: record.id.clone(),
-                seq: record.seq,
-                parent_id: record.parent_id.clone(),
-                timestamp_ms: record.timestamp_ms,
-                entry: Arc::new(SessionEntry::message(detached)),
-                raw: None,
-            });
-
-            drop(record);
             drop(source);
             assert!(weak_source.upgrade().is_none());
 
-            let SessionEntry::Message(message_entry) = detached_record.entry.as_ref() else {
-                panic!("the detached record must remain a message entry");
+            let SessionEntry::Message(message_entry) = record.entry.as_ref() else {
+                panic!("the record must remain a message entry");
             };
-            assert_eq!(serde_json::to_string(&message_entry.message).unwrap(), expected);
+            assert!(!message_entry.message.has_raw_backing());
+            assert_eq!(
+                serde_json::to_string(&message_entry.message).unwrap(),
+                expected
+            );
         })
         .unwrap()
         .join()

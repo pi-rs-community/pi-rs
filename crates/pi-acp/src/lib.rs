@@ -740,6 +740,7 @@ impl AcpState {
                 .map(acp_prompt_block_to_pi)
                 .collect::<agent_client_protocol::Result<Vec<_>>>()?,
             timestamp_ms: now_ms(),
+            display_text: None,
         })];
         let (_sync_guard, mut observation_sync) =
             ActiveObservationSync::arm(&managed.observation_sync);

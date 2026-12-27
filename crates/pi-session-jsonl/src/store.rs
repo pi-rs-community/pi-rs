@@ -761,7 +761,7 @@ mod tests {
             let SessionEntry::Message(copied) = actual.entries[0].entry.as_ref() else {
                 panic!()
             };
-            assert!(!copied.message.shares_replay_source_with(&original.message));
+            assert!(!copied.message.has_raw_backing());
             assert_eq!(
                 serde_json::to_value(&copied.message).unwrap(),
                 serde_json::to_value(&original.message).unwrap()

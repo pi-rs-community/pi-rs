@@ -2,7 +2,7 @@
 //! session lifecycle plugins.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -50,6 +50,8 @@ pub enum ForkPosition {
     At,
 }
 
+pub type UnknownWireFields = BTreeMap<Box<str>, Box<RawValue>>;
+
 #[derive(Debug, Clone)]
 pub struct AgentMessage(Arc<AgentMessageKind>);
 
@@ -57,15 +59,10 @@ pub struct AgentMessage(Arc<AgentMessageKind>);
 enum AgentMessageKind {
     Standard {
         message: Message,
-        original: Option<Arc<RawValue>>,
-    },
-    StandardWithDisplay {
-        message: Message,
-        original: Arc<RawValue>,
-        display_text: Box<str>,
+        unknown_fields: Option<Box<UnknownWireFields>>,
     },
     Custom {
-        role: String,
+        role: Box<str>,
         raw: Arc<RawValue>,
     },
 }
@@ -75,52 +72,264 @@ struct MessageHead {
     role: String,
 }
 
+fn is_known_standard_message_key(role: &str, key: &str, value: &RawValue) -> bool {
+    if key == "role" {
+        return true;
+    }
+    match role {
+        "system" => matches!(
+            key,
+            "content" | "sections" | "toolsAdded" | "toolsRemoved" | "timestamp"
+        ),
+        "user" => match key {
+            "content" | "timestamp" | "displayText" => true,
+            "piRs" => pi_rs_contains_only_display_text(value),
+            _ => false,
+        },
+        "assistant" => matches!(
+            key,
+            "durationMs"
+                | "thinkingLevel"
+                | "providerThinkingLevel"
+                | "content"
+                | "api"
+                | "provider"
+                | "model"
+                | "responseModel"
+                | "responseId"
+                | "diagnostics"
+                | "usage"
+                | "stopReason"
+                | "errorMessage"
+                | "deferred"
+                | "rawStopReason"
+                | "endTurn"
+                | "timestamp"
+        ),
+        "toolResult" => matches!(
+            key,
+            "durationMs"
+                | "toolCallId"
+                | "toolName"
+                | "content"
+                | "details"
+                | "usage"
+                | "addedToolNames"
+                | "isError"
+                | "timestamp"
+        ),
+        _ => false,
+    }
+}
+
+fn pi_rs_contains_only_display_text(raw: &RawValue) -> bool {
+    struct PiRsKeyCheckVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PiRsKeyCheckVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a piRs JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                let _: &'de RawValue = map.next_value()?;
+                if key.as_ref() != "displayText" {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    serde::de::Deserializer::deserialize_map(&mut de, PiRsKeyCheckVisitor)
+        .is_ok_and(|only_display| only_display && de.end().is_ok())
+}
+
+const RAW_CONTENT_EXTENSION_SENTINEL: &str = "$pi_raw_content";
+
+fn content_blocks_have_unknown_keys(raw: &RawValue) -> bool {
+    struct BlockCheck(bool);
+    impl<'de> Deserialize<'de> for BlockCheck {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct BlockVisitor;
+            impl<'de> serde::de::Visitor<'de> for BlockVisitor {
+                type Value = BlockCheck;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a content block object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut has_unknown = false;
+                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                        let _: &'de RawValue = map.next_value()?;
+                        if !matches!(
+                            key.as_ref(),
+                            "type"
+                                | "text"
+                                | "textSignature"
+                                | "phase"
+                                | "thinking"
+                                | "thinkingSignature"
+                                | "redacted"
+                                | "data"
+                                | "mimeType"
+                                | "id"
+                                | "name"
+                                | "arguments"
+                                | "thoughtSignature"
+                                | "namespace"
+                        ) {
+                            has_unknown = true;
+                        }
+                    }
+                    Ok(BlockCheck(has_unknown))
+                }
+            }
+            deserializer.deserialize_map(BlockVisitor)
+        }
+    }
+
+    if !raw.get().trim_start().starts_with('[') {
+        return false;
+    }
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    Vec::<BlockCheck>::deserialize(&mut de).is_ok_and(|blocks| blocks.into_iter().any(|b| b.0))
+}
+
+fn extract_unknown_standard_fields(
+    role: &str,
+    raw: &RawValue,
+) -> Result<Option<Box<UnknownWireFields>>, SessionWireError> {
+    struct UnknownFieldsVisitor<'a>(&'a str);
+
+    impl<'de> serde::de::Visitor<'de> for UnknownFieldsVisitor<'_> {
+        type Value = Option<Box<UnknownWireFields>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a message JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut extra: Option<Box<UnknownWireFields>> = None;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                let value: &'de RawValue = map.next_value()?;
+                if key.as_ref() == "content" && content_blocks_have_unknown_keys(value) {
+                    extra
+                        .get_or_insert_with(|| Box::new(BTreeMap::new()))
+                        .insert(RAW_CONTENT_EXTENSION_SENTINEL.into(), value.to_owned());
+                } else if !is_known_standard_message_key(self.0, key.as_ref(), value) {
+                    extra
+                        .get_or_insert_with(|| Box::new(BTreeMap::new()))
+                        .insert(key.into_owned().into_boxed_str(), value.to_owned());
+                }
+            }
+            Ok(extra)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    let fields = serde::de::Deserializer::deserialize_map(&mut de, UnknownFieldsVisitor(role))
+        .map_err(invalid_json_payload)?;
+    de.end().map_err(invalid_json_payload)?;
+    Ok(fields)
+}
+
 impl AgentMessage {
     pub fn from_message(message: Message) -> Result<Self, SessionWireError> {
         match message {
             message @ Message::Custom(_) => Self::custom(serialize_raw(&message)?),
             message => Ok(Self(Arc::new(AgentMessageKind::Standard {
                 message,
-                original: None,
+                unknown_fields: None,
             }))),
         }
     }
 
-    fn from_standard_raw(message: Message, raw: Arc<RawValue>) -> Self {
-        let json = raw.get();
-        if (json.contains("piRs") || json.contains("\\u"))
-            && let Some(display_text) = display_text_from_raw(&raw)
-        {
-            return Self(Arc::new(AgentMessageKind::StandardWithDisplay {
+    pub fn from_message_with_unknown_fields(
+        message: Message,
+        unknown_fields: Option<Box<UnknownWireFields>>,
+    ) -> Result<Self, SessionWireError> {
+        let unknown_fields = unknown_fields.filter(|fields| !fields.is_empty());
+        match message {
+            message @ Message::Custom(_) if unknown_fields.is_none() => {
+                Self::custom(serialize_raw(&message)?)
+            }
+            message @ Message::Custom(_) => {
+                let mut buf = Vec::new();
+                let mut ser = serde_json::Serializer::new(&mut buf);
+                let mut map = ser.serialize_map(None).map_err(invalid_json_payload)?;
+                message
+                    .serialize_fields(&mut map)
+                    .map_err(invalid_json_payload)?;
+                if let Some(extra) = &unknown_fields {
+                    for (key, val) in extra.iter() {
+                        map.serialize_entry(key.as_ref(), val.as_ref())
+                            .map_err(invalid_json_payload)?;
+                    }
+                }
+                map.end().map_err(invalid_json_payload)?;
+                Self::custom(parse_session_raw(&buf)?)
+            }
+            message => Ok(Self(Arc::new(AgentMessageKind::Standard {
                 message,
-                original: raw,
-                display_text: display_text.into_boxed_str(),
-            }));
+                unknown_fields,
+            }))),
         }
-        Self(Arc::new(AgentMessageKind::Standard {
+    }
+
+    fn from_standard_raw(role: &str, raw: &RawValue) -> Result<Self, SessionWireError> {
+        let message =
+            Message::deserialize_raw_with_role(role, raw).map_err(invalid_json_payload)?;
+        let unknown_fields = extract_unknown_standard_fields(role, raw)?;
+        Ok(Self(Arc::new(AgentMessageKind::Standard {
             message,
-            original: Some(raw),
-        }))
+            unknown_fields,
+        })))
     }
 
     pub fn custom(raw: Arc<RawValue>) -> Result<Self, SessionWireError> {
+        let owned = Arc::clone(&raw);
+        Self::from_raw_value(raw.as_ref(), Some(owned))
+    }
+
+    fn from_raw_value(
+        raw: &RawValue,
+        owned: Option<Arc<RawValue>>,
+    ) -> Result<Self, SessionWireError> {
         if let Some(role) = Message::peek_standard_role(raw.get())
             && role != "custom"
         {
-            let message = Message::deserialize_raw_with_role(role, raw.as_ref())
-                .map_err(invalid_json_payload)?;
-            return Ok(Self::from_standard_raw(message, raw));
+            return Self::from_standard_raw(role, raw);
         }
-        let MessageHead { role } = deserialize_raw(raw.as_ref())?;
+        let MessageHead { role } = deserialize_raw(raw)?;
         if matches!(
             role.as_str(),
             "system" | "user" | "assistant" | "toolResult"
         ) {
-            let message = Message::deserialize_raw_with_role(role.as_str(), raw.as_ref())
-                .map_err(invalid_json_payload)?;
-            Ok(Self::from_standard_raw(message, raw))
+            Self::from_standard_raw(role.as_str(), raw)
         } else {
-            Ok(Self(Arc::new(AgentMessageKind::Custom { role, raw })))
+            let owned_raw = match owned {
+                Some(arc) => arc,
+                None => Arc::from(raw.to_owned()),
+            };
+            Ok(Self(Arc::new(AgentMessageKind::Custom {
+                role: role.into_boxed_str(),
+                raw: owned_raw,
+            })))
         }
     }
 
@@ -132,13 +341,18 @@ impl AgentMessage {
         let bytes = source
             .get(range)
             .ok_or_else(|| SessionWireError::InvalidPayload("invalid shared JSON range".into()))?;
-        Self::custom(parse_session_raw(bytes)?)
+        let text = std::str::from_utf8(bytes).map_err(invalid_json_payload)?;
+        let mut de = serde_json::Deserializer::from_str(text);
+        de.disable_recursion_limit();
+        let borrowed: &RawValue =
+            Deserialize::deserialize(&mut de).map_err(invalid_json_payload)?;
+        de.end().map_err(invalid_json_payload)?;
+        Self::from_raw_value(borrowed, None)
     }
 
     pub fn role(&self) -> &str {
         match self.0.as_ref() {
-            AgentMessageKind::Standard { message, .. }
-            | AgentMessageKind::StandardWithDisplay { message, .. } => match message {
+            AgentMessageKind::Standard { message, .. } => match message {
                 Message::System(_) => "system",
                 Message::User(_) => "user",
                 Message::Assistant(_) => "assistant",
@@ -151,8 +365,7 @@ impl AgentMessage {
 
     pub fn as_standard(&self) -> Option<&Message> {
         match self.0.as_ref() {
-            AgentMessageKind::Standard { message, .. }
-            | AgentMessageKind::StandardWithDisplay { message, .. } => Some(message),
+            AgentMessageKind::Standard { message, .. } => Some(message),
             AgentMessageKind::Custom { .. } => None,
         }
     }
@@ -160,8 +373,19 @@ impl AgentMessage {
     pub fn as_custom(&self) -> Option<&Arc<RawValue>> {
         match self.0.as_ref() {
             AgentMessageKind::Custom { raw, .. } => Some(raw),
-            _ => None,
+            AgentMessageKind::Standard { .. } => None,
         }
+    }
+
+    pub fn unknown_fields(&self) -> Option<&UnknownWireFields> {
+        match self.0.as_ref() {
+            AgentMessageKind::Standard { unknown_fields, .. } => unknown_fields.as_deref(),
+            AgentMessageKind::Custom { .. } => None,
+        }
+    }
+
+    pub fn has_raw_backing(&self) -> bool {
+        matches!(self.0.as_ref(), AgentMessageKind::Custom { .. })
     }
 
     #[doc(hidden)]
@@ -169,298 +393,133 @@ impl AgentMessage {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    #[doc(hidden)]
-    pub fn shares_replay_source_with(&self, other: &Self) -> bool {
-        matches!((self.wire_raw(), other.wire_raw()), (Some(a), Some(b)) if Arc::ptr_eq(a,b))
-    }
-
-    #[doc(hidden)]
-    pub fn compact_replay_source(&self) -> Result<Self, SessionWireError> {
-        match self.0.as_ref() {
-            AgentMessageKind::Standard {
-                message,
-                original: Some(raw),
-            } => Ok(Self(Arc::new(AgentMessageKind::Standard {
-                message: message.clone(),
-                original: Some(Arc::from(raw.as_ref().to_owned())),
-            }))),
-            AgentMessageKind::StandardWithDisplay {
-                message,
-                original,
-                display_text,
-            } => Ok(Self(Arc::new(AgentMessageKind::StandardWithDisplay {
-                message: message.clone(),
-                original: Arc::from(original.as_ref().to_owned()),
-                display_text: display_text.clone(),
-            }))),
-            AgentMessageKind::Standard { original: None, .. } => Ok(self.clone()),
-            AgentMessageKind::Custom { role, raw } => {
-                Ok(Self(Arc::new(AgentMessageKind::Custom {
-                    role: role.clone(),
-                    raw: Arc::from(raw.as_ref().to_owned()),
-                })))
-            }
-        }
-    }
-
     pub fn with_display_text(
         message: Message,
         display_text: impl Into<String>,
     ) -> Result<Self, SessionWireError> {
-        if !matches!(message, Message::User(_)) {
+        let Message::User(user) = message else {
             return Err(SessionWireError::InvalidPayload(
                 "display text can only annotate a user message".into(),
             ));
-        }
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Metadata<'a> {
-            display_text: &'a str,
-        }
-        let display_text = display_text.into();
-        let raw = serialize_raw(&message)?;
-        let metadata = serialize_raw(&Metadata {
-            display_text: &display_text,
-        })?;
-        let rewritten = rewrite_object_member(&raw, "piRs", &metadata)?;
-        Ok(Self(Arc::new(AgentMessageKind::StandardWithDisplay {
-            message,
-            original: rewritten,
-            display_text: display_text.into_boxed_str(),
+        };
+        let mut updated = (*user).clone();
+        updated.display_text = Some(display_text.into().into_boxed_str());
+        Ok(Self(Arc::new(AgentMessageKind::Standard {
+            message: Message::user(updated),
+            unknown_fields: None,
         })))
     }
 
     pub fn display_text(&self) -> Option<&str> {
-        match self.0.as_ref() {
-            AgentMessageKind::StandardWithDisplay { display_text, .. } => Some(display_text),
+        match self.as_standard() {
+            Some(Message::User(user)) => user.display_text.as_deref(),
             _ => None,
-        }
-    }
-
-    fn wire_raw(&self) -> Option<&Arc<RawValue>> {
-        match self.0.as_ref() {
-            AgentMessageKind::Standard { original, .. } => original.as_ref(),
-            AgentMessageKind::StandardWithDisplay { original, .. } => Some(original),
-            AgentMessageKind::Custom { raw, .. } => Some(raw),
-        }
-    }
-
-    fn to_raw(&self) -> Result<Arc<RawValue>, SessionWireError> {
-        if let Some(raw) = self.wire_raw() {
-            return Ok(Arc::clone(raw));
-        }
-        match self.0.as_ref() {
-            AgentMessageKind::Standard { message, .. } => serialize_raw(message),
-            _ => unreachable!(),
         }
     }
 }
 
 impl PartialEq for AgentMessage {
     fn eq(&self, other: &Self) -> bool {
-        match (self.as_standard(), other.as_standard()) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => match (self.as_custom(), other.as_custom()) {
-                (Some(a), Some(b)) => a.get() == b.get(),
-                _ => false,
-            },
+        match (self.0.as_ref(), other.0.as_ref()) {
+            (
+                AgentMessageKind::Standard {
+                    message: left_msg,
+                    unknown_fields: left_extra,
+                },
+                AgentMessageKind::Standard {
+                    message: right_msg,
+                    unknown_fields: right_extra,
+                },
+            ) => left_msg == right_msg && unknown_fields_eq(left_extra, right_extra),
+            (
+                AgentMessageKind::Custom { raw: left, .. },
+                AgentMessageKind::Custom { raw: right, .. },
+            ) => left.get() == right.get(),
             _ => false,
         }
+    }
+}
+
+fn unknown_fields_eq(
+    left: &Option<Box<UnknownWireFields>>,
+    right: &Option<Box<UnknownWireFields>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(l), Some(r)) => {
+            l.len() == r.len()
+                && l.iter()
+                    .zip(r.iter())
+                    .all(|((lk, lv), (rk, rv))| lk == rk && lv.get() == rv.get())
+        }
+        _ => false,
     }
 }
 
 impl Serialize for AgentMessage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0.as_ref() {
-            AgentMessageKind::Standard { message, original } => match original {
-                Some(raw) => raw.serialize(serializer),
-                None => message.serialize(serializer),
-            },
-            AgentMessageKind::StandardWithDisplay { original, .. } => {
-                original.serialize(serializer)
+            AgentMessageKind::Standard {
+                message,
+                unknown_fields: None,
+            } => message.serialize(serializer),
+            AgentMessageKind::Standard {
+                message,
+                unknown_fields: Some(extra),
+            } => {
+                let mut map = serializer.serialize_map(None)?;
+                let content_override = extra.get(RAW_CONTENT_EXTENSION_SENTINEL).map(Box::as_ref);
+                message.serialize_fields_with_content_override(&mut map, content_override)?;
+                for (key, value) in extra.iter() {
+                    if key.as_ref() != RAW_CONTENT_EXTENSION_SENTINEL {
+                        map.serialize_entry(key.as_ref(), value.as_ref())?;
+                    }
+                }
+                map.end()
             }
             AgentMessageKind::Custom { raw, .. } => raw.serialize(serializer),
         }
     }
 }
+
 impl<'de> Deserialize<'de> for AgentMessage {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::custom(Arc::<RawValue>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Self::from_raw_value(&raw, None).map_err(serde::de::Error::custom)
     }
 }
 
-struct RawMember {
-    raw_name: String,
-    name: String,
-    value: Arc<RawValue>,
-}
+type RawObjectMember = (Box<str>, Box<RawValue>);
 
-struct RawObject(Vec<RawMember>);
+fn collect_raw_object_members(raw: &RawValue) -> Result<Vec<RawObjectMember>, SessionWireError> {
+    struct MembersVisitor;
 
-fn raw_object(raw: &RawValue) -> Result<RawObject, SessionWireError> {
-    let bytes = raw.get().as_bytes();
-    if bytes.first() != Some(&b'{') {
-        return Err(SessionWireError::InvalidPayload(
-            "session value must be an object".into(),
-        ));
-    }
-    let mut offset = 1;
-    let mut members = Vec::new();
-    loop {
-        skip_whitespace(bytes, &mut offset);
-        if bytes.get(offset) == Some(&b'}') {
-            offset += 1;
-            break;
+    impl<'de> serde::de::Visitor<'de> for MembersVisitor {
+        type Value = Vec<RawObjectMember>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a session JSON object")
         }
-        let name_start = offset;
-        let name_end = string_end(bytes, name_start)?;
-        let raw_name = std::str::from_utf8(&bytes[name_start..name_end])
-            .map_err(invalid_json_payload)?
-            .to_owned();
-        let name = serde_json::from_str(&raw_name).map_err(invalid_json_payload)?;
-        offset = name_end;
-        skip_whitespace(bytes, &mut offset);
-        if bytes.get(offset) != Some(&b':') {
-            return Err(SessionWireError::InvalidPayload(
-                "session object member is missing ':'".into(),
-            ));
-        }
-        offset += 1;
-        skip_whitespace(bytes, &mut offset);
-        let mut values =
-            serde_json::Deserializer::from_slice(&bytes[offset..]).into_iter::<Box<RawValue>>();
-        let value = values
-            .next()
-            .ok_or_else(|| SessionWireError::InvalidPayload("missing object value".into()))?
-            .map_err(invalid_json_payload)?;
-        offset += values.byte_offset();
-        members.push(RawMember {
-            raw_name,
-            name,
-            value: Arc::from(value),
-        });
-        skip_whitespace(bytes, &mut offset);
-        match bytes.get(offset) {
-            Some(b',') => offset += 1,
-            Some(b'}') => {
-                offset += 1;
-                break;
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut members = Vec::new();
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                let value: &'de RawValue = map.next_value()?;
+                members.push((key.into_owned().into_boxed_str(), value.to_owned()));
             }
-            _ => {
-                return Err(SessionWireError::InvalidPayload(
-                    "invalid session object separator".into(),
-                ));
-            }
+            Ok(members)
         }
     }
-    skip_whitespace(bytes, &mut offset);
-    if offset != bytes.len() {
-        return Err(SessionWireError::InvalidPayload(
-            "trailing session object data".into(),
-        ));
-    }
-    Ok(RawObject(members))
-}
 
-fn skip_whitespace(bytes: &[u8], offset: &mut usize) {
-    while bytes
-        .get(*offset)
-        .is_some_and(|byte| byte.is_ascii_whitespace())
-    {
-        *offset += 1;
-    }
-}
-
-fn string_end(bytes: &[u8], start: usize) -> Result<usize, SessionWireError> {
-    if bytes.get(start) != Some(&b'"') {
-        return Err(SessionWireError::InvalidPayload(
-            "session object member name must be a string".into(),
-        ));
-    }
-    let mut offset = start + 1;
-    while let Some(byte) = bytes.get(offset) {
-        match byte {
-            b'\\' => offset += 2,
-            b'"' => return Ok(offset + 1),
-            _ => offset += 1,
-        }
-    }
-    Err(SessionWireError::InvalidPayload(
-        "unterminated session object member name".into(),
-    ))
-}
-
-fn rewrite_object_member(
-    raw: &RawValue,
-    target: &str,
-    replacement: &RawValue,
-) -> Result<Arc<RawValue>, SessionWireError> {
-    let object = raw_object(raw)?;
-    let occurrences = object
-        .0
-        .iter()
-        .filter(|member| member.name == target)
-        .count();
-    if occurrences > 1 {
-        return Err(SessionWireError::InvalidPayload(format!(
-            "duplicate session object member: {target}"
-        )));
-    }
-    let mut output = Vec::with_capacity(raw.get().len() + replacement.get().len());
-    output.push(b'{');
-    let mut emitted = false;
-    for (index, member) in object.0.iter().enumerate() {
-        if index > 0 {
-            output.push(b',');
-        }
-        output.extend_from_slice(member.raw_name.as_bytes());
-        output.push(b':');
-        if member.name == target {
-            output.extend_from_slice(replacement.get().as_bytes());
-            emitted = true;
-        } else {
-            output.extend_from_slice(member.value.get().as_bytes());
-        }
-    }
-    if !emitted {
-        if !object.0.is_empty() {
-            output.push(b',');
-        }
-        output.extend_from_slice(
-            serde_json::to_string(target)
-                .map_err(invalid_json_payload)?
-                .as_bytes(),
-        );
-        output.push(b':');
-        output.extend_from_slice(replacement.get().as_bytes());
-    }
-    output.push(b'}');
-    parse_session_raw(&output)
-}
-fn display_text_from_raw(raw: &Arc<RawValue>) -> Option<String> {
-    let metadata = raw_object(raw)
-        .ok()?
-        .0
-        .into_iter()
-        .rev()
-        .find(|member| member.name == "piRs")?
-        .value;
-    raw_object(&metadata)
-        .ok()?
-        .0
-        .into_iter()
-        .rev()
-        .find(|member| member.name == "displayText")
-        .and_then(|member| deserialize_raw(member.value.as_ref()).ok())
-}
-fn raw_i64_member(raw: &RawValue, name: &str) -> Result<Option<i64>, SessionWireError> {
-    raw_object(raw)?
-        .0
-        .into_iter()
-        .rev()
-        .find(|member| member.name == name)
-        .map(|member| deserialize_raw(member.value.as_ref()))
-        .transpose()
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    let members = serde::de::Deserializer::deserialize_map(&mut de, MembersVisitor)
+        .map_err(invalid_json_payload)?;
+    de.end().map_err(invalid_json_payload)?;
+    Ok(members)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -513,23 +572,28 @@ impl SystemMessageSnapshot {
     pub fn timestamp_ms(&self) -> Option<i64> {
         match self.0.as_standard() {
             Some(Message::System(message)) => Some(message.timestamp_ms),
-            _ => self
-                .0
-                .as_custom()
-                .and_then(|raw| raw_i64_member(raw, "timestamp").ok().flatten()),
+            _ => None,
         }
     }
 
     /// Bind a newly appended checkpoint snapshot to its authoritative entry time.
     /// Existing replayed records are not rewritten.
     pub fn with_timestamp(&self, timestamp_ms: i64) -> Result<Self, SessionWireError> {
-        let raw = self.0.to_raw()?;
-        let timestamp = serialize_raw(&timestamp_ms)?;
-        Self::new(AgentMessage::custom(rewrite_object_member(
-            &raw,
-            "timestamp",
-            &timestamp,
-        )?)?)
+        let AgentMessageKind::Standard {
+            message: Message::System(system),
+            unknown_fields,
+        } = self.0.0.as_ref()
+        else {
+            return Err(SessionWireError::InvalidPayload(
+                "compaction systemMessage must have the system role".into(),
+            ));
+        };
+        let mut updated = system.as_ref().clone();
+        updated.timestamp_ms = timestamp_ms;
+        Self::new(AgentMessage::from_message_with_unknown_fields(
+            Message::system(updated),
+            unknown_fields.clone(),
+        )?)
     }
 }
 
@@ -667,20 +731,78 @@ impl ContextEditEntry {
         let Some(replacement) = self.replacement.as_ref() else {
             return Ok(None);
         };
-        let raw = message.to_raw()?;
-        let content = match &replacement.content {
-            CustomMessageContent::Text(text)
-                if matches!(message.role(), "assistant" | "toolResult") =>
-            {
-                CustomMessageContent::Blocks(vec![crate::ContentBlock::Text(
-                    crate::TextContent::new(text.clone()),
-                )])
+        match message.0.as_ref() {
+            AgentMessageKind::Standard {
+                message: std_msg,
+                unknown_fields,
+            } => {
+                let blocks = replacement.content.to_blocks();
+                let updated = match std_msg {
+                    Message::System(msg) => {
+                        let mut next = (**msg).clone();
+                        next.content = blocks;
+                        Message::system(next)
+                    }
+                    Message::User(msg) => {
+                        let mut next = (**msg).clone();
+                        next.content = blocks;
+                        Message::user(next)
+                    }
+                    Message::Assistant(msg) => {
+                        let mut next = (**msg).clone();
+                        next.content = blocks;
+                        Message::assistant(next)
+                    }
+                    Message::ToolResult(msg) => {
+                        let mut next = (**msg).clone();
+                        next.content = blocks;
+                        Message::tool_result(next)
+                    }
+                    Message::Custom(msg) => {
+                        let mut next = (**msg).clone();
+                        next.content = replacement.content.clone();
+                        Message::custom(next)
+                    }
+                };
+                let mut cleaned_extra = unknown_fields.clone();
+                if let Some(extra) = &mut cleaned_extra {
+                    extra.remove(RAW_CONTENT_EXTENSION_SENTINEL);
+                }
+                AgentMessage::from_message_with_unknown_fields(updated, cleaned_extra).map(Some)
             }
-            content => content.clone(),
-        };
-        let content = serialize_raw(&content)?;
-        // Journal admission validates content against the target role.
-        AgentMessage::custom(rewrite_object_member(&raw, "content", &content)?).map(Some)
+            AgentMessageKind::Custom { raw, .. } => {
+                let members = collect_raw_object_members(raw)?;
+                let occurrences = members
+                    .iter()
+                    .filter(|(name, _)| name.as_ref() == "content")
+                    .count();
+                if occurrences > 1 {
+                    return Err(SessionWireError::InvalidPayload(
+                        "duplicate session object member: content".into(),
+                    ));
+                }
+                let mut buf = Vec::with_capacity(raw.get().len());
+                let mut ser = serde_json::Serializer::new(&mut buf);
+                let mut map = ser.serialize_map(None).map_err(invalid_json_payload)?;
+                let mut emitted = false;
+                for (name, value) in &members {
+                    if name.as_ref() == "content" {
+                        map.serialize_entry("content", &replacement.content)
+                            .map_err(invalid_json_payload)?;
+                        emitted = true;
+                    } else {
+                        map.serialize_entry(name.as_ref(), value.as_ref())
+                            .map_err(invalid_json_payload)?;
+                    }
+                }
+                if !emitted {
+                    map.serialize_entry("content", &replacement.content)
+                        .map_err(invalid_json_payload)?;
+                }
+                map.end().map_err(invalid_json_payload)?;
+                AgentMessage::custom(parse_session_raw(&buf)?).map(Some)
+            }
+        }
     }
 }
 
@@ -1077,9 +1199,9 @@ impl SessionRecord {
     #[doc(hidden)]
     pub fn serialize_record_fields<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
         if let Some(raw) = &self.raw {
-            let unknown = raw_object(raw).map_err(serde::ser::Error::custom)?;
-            for member in unknown.0 {
-                let name = member.name.as_str();
+            let unknown = collect_raw_object_members(raw).map_err(serde::ser::Error::custom)?;
+            for (name, value) in unknown {
+                let name = name.as_ref();
                 if matches!(
                     name,
                     "kind" | "lane" | "id" | "seq" | "parentId" | "timestamp" | "type"
@@ -1087,7 +1209,7 @@ impl SessionRecord {
                 {
                     continue;
                 }
-                map.serialize_entry(name, member.value.as_ref())?;
+                map.serialize_entry(name, value.as_ref())?;
             }
         }
         map.serialize_entry("id", &self.id)?;
@@ -1206,5 +1328,34 @@ fn option_document_eq(left: &Option<Arc<RawValue>>, right: &Option<Arc<RawValue>
         (Some(left), Some(right)) => left.get() == right.get(),
         (None, None) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replayed_standard_message_retains_no_duplicate_raw_json_and_preserves_unknown_keys() {
+        let std_msg: AgentMessage =
+            serde_json::from_str(r#"{"role":"user","content":"hello"}"#).unwrap();
+        assert!(std_msg.unknown_fields().is_none());
+        assert!(!std_msg.has_raw_backing());
+
+        let ext_msg: AgentMessage = serde_json::from_str(
+            r#"{"role":"user","content":"hi","timestamp":7,"piRs":{"displayText":"shown"},"vendorX":42}"#,
+        )
+        .unwrap();
+        assert_eq!(ext_msg.display_text(), Some("shown"));
+        let Some(Message::User(user)) = ext_msg.as_standard() else {
+            panic!("expected user message");
+        };
+        assert_eq!(user.display_text.as_deref(), Some("shown"));
+        assert_eq!(ext_msg.unknown_fields().map(|m| m.len()), Some(1));
+        assert!(!ext_msg.has_raw_backing());
+
+        let roundtrip = serde_json::to_value(&ext_msg).unwrap();
+        assert_eq!(roundtrip["vendorX"], 42);
+        assert_eq!(roundtrip["piRs"]["displayText"], "shown");
     }
 }

@@ -2477,12 +2477,14 @@ mod tests {
             description: "Read file".into(),
             parameters: raw(&json!({"type": "object", "properties": {}})),
             constrained_sampling: None,
+            unknown_fields: None,
         };
         let grep_decl = ToolDeclaration {
             name: "grep".into(),
             description: "Grep files".into(),
             parameters: raw(&json!({"type": "object", "properties": {}})),
             constrained_sampling: None,
+            unknown_fields: None,
         };
         let assistant1: Message = serde_json::from_value(json!({
             "role": "assistant",

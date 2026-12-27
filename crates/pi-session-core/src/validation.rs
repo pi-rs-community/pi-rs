@@ -160,11 +160,22 @@ fn validate_record_payload(record: &LaneRecordEntry) -> Result<(), HistoryError>
             validate_entry_payload(&target.entry)
         }
         LaneRecordEntry::WriteDeferred { target, .. } => validate_entry_payload(&target.entry),
+        LaneRecordEntry::CacheWarm {
+            saved_usd, usage, ..
+        } => {
+            if !saved_usd.is_finite() {
+                return Err(HistoryError::InvalidPayload(
+                    "durable payload contains a non-finite number".to_string(),
+                ));
+            }
+            validate_usage(usage)
+        }
         LaneRecordEntry::Usage(usage) => validate_usage_cost(&usage.usage.cost),
         LaneRecordEntry::AbortRequested { .. }
         | LaneRecordEntry::OperationFinished { .. }
         | LaneRecordEntry::ToolStarted { .. }
-        | LaneRecordEntry::QueueCancelled { .. } => Ok(()),
+        | LaneRecordEntry::QueueCancelled { .. }
+        | LaneRecordEntry::RecoveryAttempt { .. } => Ok(()),
     }
 }
 

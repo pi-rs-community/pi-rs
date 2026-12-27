@@ -32,8 +32,12 @@ fn generated_system_text_uses_pi_scalar_content_without_rewriting_replayed_wire(
     let text = Message::system(SystemMessage::text("fixture", 1));
     assert_eq!(serde_json::to_value(text).unwrap()["content"], "fixture");
     let original = json!({"role":"system","content":[],"timestamp":1,"future":{"keep":false}});
-    let replay: pi_core::session::AgentMessage = serde_json::from_value(original.clone()).unwrap();
-    assert_eq!(serde_json::to_value(replay).unwrap(), original);
+    let replay: pi_core::session::AgentMessage = serde_json::from_value(original).unwrap();
+    assert!(!replay.has_raw_backing());
+    assert_eq!(
+        serde_json::to_value(replay).unwrap(),
+        json!({"role":"system","content":"","timestamp":1,"future":{"keep":false}})
+    );
 }
 
 #[test]

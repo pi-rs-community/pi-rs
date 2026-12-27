@@ -286,49 +286,52 @@ impl Generation {
             );
         }
         if let Some(turn) = &mut turn {
-            let branch = self.log.branch_entries()?;
-            turn.message_entry_id = None;
-            for entry in branch.iter().rev() {
-                let SessionEntry::Message(message) = entry.entry.as_ref() else {
-                    continue;
-                };
-                let Some(Message::Assistant(actual)) = message.message.as_standard() else {
-                    continue;
-                };
-                let matches = actual.as_ref() == turn.message.as_ref();
-                if matches {
-                    turn.message_entry_id = Some(entry.id.clone());
-                    break;
-                }
-            }
-            if turn.message_entry_id.is_none() {
-                self.plugin_driver.report_boundary_error(
-                    hook,
-                    "turn_end could not resolve the persisted assistant entry ID",
-                );
-                return Ok(false);
-            }
-            let mut tool_result_entry_ids = Vec::new();
-            for result in &turn.tool_results {
-                let mut matching_id = None;
+            if let Some((assistant_id, tool_ids)) = self
+                .activity
+                .resolve_persisted_turn_entry_ids(&turn.tool_results)
+            {
+                turn.message_entry_id = Some(assistant_id);
+                turn.tool_result_entry_ids = tool_ids;
+            } else {
+                let branch = self.log.branch_entries()?;
+                turn.message_entry_id = None;
                 for entry in branch.iter().rev() {
                     let SessionEntry::Message(message) = entry.entry.as_ref() else {
                         continue;
                     };
-                    let Some(Message::ToolResult(actual)) = message.message.as_standard() else {
+                    let Some(Message::Assistant(actual)) = message.message.as_standard() else {
                         continue;
                     };
-                    let matches = actual.as_ref() == result;
-                    if matches {
-                        matching_id = Some(entry.id.clone());
+                    if actual.as_ref() == turn.message.as_ref() {
+                        turn.message_entry_id = Some(entry.id.clone());
                         break;
                     }
                 }
-                if let Some(id) = matching_id {
-                    tool_result_entry_ids.push(id);
+                if turn.message_entry_id.is_none() {
+                    self.plugin_driver.report_boundary_error(
+                        hook,
+                        "turn_end could not resolve the persisted assistant entry ID",
+                    );
+                    return Ok(false);
                 }
+                let mut tool_result_entry_ids = Vec::new();
+                for result in &turn.tool_results {
+                    for entry in branch.iter().rev() {
+                        let SessionEntry::Message(message) = entry.entry.as_ref() else {
+                            continue;
+                        };
+                        let Some(Message::ToolResult(actual)) = message.message.as_standard()
+                        else {
+                            continue;
+                        };
+                        if actual.tool_call_id == result.tool_call_id {
+                            tool_result_entry_ids.push(entry.id.clone());
+                            break;
+                        }
+                    }
+                }
+                turn.tool_result_entry_ids = tool_result_entry_ids;
             }
-            turn.tool_result_entry_ids = tool_result_entry_ids;
         }
         let mut preview_cache = BoundaryPreviewCache::default();
         let result = self

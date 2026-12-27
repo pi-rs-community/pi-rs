@@ -615,6 +615,38 @@ impl Generation {
         Ok(id)
     }
 
+    pub(super) async fn record_cache_warm(
+        &self,
+        provider: pi_core::ProviderId,
+        model: pi_core::ModelId,
+        saved_usd: f64,
+        usage: Usage,
+    ) -> Result<String, SessionError> {
+        if !self.usage_recording_open.load(Ordering::Acquire) {
+            return Err(SessionError::Closed);
+        }
+        match self.lifecycle.phase() {
+            LifecyclePhase::Open | LifecyclePhase::ShuttingDown => {}
+            LifecyclePhase::Closed => return Err(SessionError::Closed),
+            LifecyclePhase::Transitioning => return Err(SessionError::Busy),
+        }
+        let id = next_unique_id("cache-warm");
+        self.log
+            .append_record(NewLaneRecord {
+                id: id.clone(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::CacheWarm {
+                    provider: Some(provider),
+                    model,
+                    saved_usd,
+                    usage: usage.clone(),
+                }),
+            })
+            .await?;
+        self.events.publish_usage(usage);
+        Ok(id)
+    }
+
     /// Persists a custom agent message without triggering a provider turn.
     /// Rebuilding runtime context keeps the next turn and resumed sessions in
     /// agreement with the JSONL tree.

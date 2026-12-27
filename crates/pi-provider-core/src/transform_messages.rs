@@ -159,6 +159,7 @@ where
                             NON_VISION_USER_IMAGE_PLACEHOLDER,
                         ),
                         timestamp_ms: user.timestamp_ms,
+                        display_text: user.display_text.clone(),
                     }));
                 }
             }
@@ -468,6 +469,7 @@ mod tests {
                     mime_type: "image/png".to_string(),
                 })],
                 timestamp_ms: 1,
+                display_text: None,
             }),
             Message::assistant(foreign),
             Message::system(SystemMessage::text("mid-convo", 2)),

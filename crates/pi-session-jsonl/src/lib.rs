@@ -18,6 +18,13 @@ mod writer;
 pub use import::stage_session_import;
 pub use journal::{JsonlJournal, SyncPolicy};
 pub use paths::{comparable_path, isolated_session_directory, isolated_session_path};
+pub use pi_session_core::{
+    DecodedJsonl, DecodedSessionState, JsonlTailRepair, decode_header_line, decode_jsonl_bytes,
+    decode_jsonl_slice, decode_jsonl_transcript_bytes, decode_jsonl_transcript_slice,
+    decode_mutation_raw, decode_session_record, encode_header_line, encode_mutation_line,
+    encode_mutations_jsonl, encode_session_jsonl, normalize_entry_for_commit, validate_header,
+    write_json_line, write_mutations_jsonl,
+};
 pub use repo::{ExactSessionIdResolution, JsonlSessionRepo, NewSessionTarget};
 pub use store::{
     JsonlSessionMetadata, create_jsonl_journal, create_jsonl_journal_with_sync_policy,

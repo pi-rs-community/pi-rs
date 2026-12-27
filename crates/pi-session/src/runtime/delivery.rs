@@ -106,6 +106,7 @@ impl Generation {
                 let message = Message::user(UserMessage {
                     content: blocks.clone(),
                     timestamp_ms: crate::now_ms(),
+                    display_text: None,
                 });
                 if running {
                     DeliveryPlan::Enqueue {

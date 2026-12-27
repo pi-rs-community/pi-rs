@@ -2175,12 +2175,14 @@ mod tests {
             description: "Alpha".into(),
             parameters: raw(json!({"type": "object"})),
             constrained_sampling: None,
+            unknown_fields: None,
         };
         let t2 = ToolDeclaration {
             name: "beta".into(),
             description: "Beta".into(),
             parameters: raw(json!({"type": "object"})),
             constrained_sampling: None,
+            unknown_fields: None,
         };
         let mut head = SystemMessage::text("base", 0);
         head.tools_added = Some(vec![t1]);

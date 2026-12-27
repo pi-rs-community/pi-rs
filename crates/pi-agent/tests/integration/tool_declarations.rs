@@ -190,6 +190,7 @@ async fn pending_intent_reconciles_replayed_definitions_and_hidden_requests_do_n
         description: "old definition".into(),
         parameters: raw_json("{}"),
         constrained_sampling: Some(pi_core::ConstrainedSampling::Disabled),
+        unknown_fields: None,
     }]);
     let previous = Message::system(previous);
     let mut intent = pi_core::SystemMessage::text("keep instruction", 2);
@@ -199,6 +200,7 @@ async fn pending_intent_reconciles_replayed_definitions_and_hidden_requests_do_n
         description: "discard intent".into(),
         parameters: raw_json("{}"),
         constrained_sampling: None,
+        unknown_fields: None,
     }]);
     intent.tools_removed = Some(vec![pi_core::ToolReference {
         name: "unknown".into(),

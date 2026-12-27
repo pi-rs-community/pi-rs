@@ -14,8 +14,6 @@ use pi_core::{
 use pi_provider_core::{
     CacheRetention, ProviderCallContext, ProviderRequest, next_provider_stream_event,
 };
-use pi_session_core::CACHE_WARM_USAGE_KIND;
-use serde_json::json;
 
 use super::Generation;
 
@@ -693,7 +691,7 @@ fn schedule_locked(
 }
 
 async fn run_warm_refresh(generation: Arc<Generation>, seq: u64, signal: pi_core::AbortSignal) {
-    let (provider_id, warm_request, model_spec) = {
+    let (provider_id, warm_request, model_spec, expected_savings) = {
         let mut guard = generation
             .cache_warmer
             .inner
@@ -733,7 +731,12 @@ async fn run_warm_refresh(generation: Arc<Generation>, seq: u64, signal: pi_core
         let mut req = run.request.clone();
         req.max_output_tokens = Some(1);
         req.deferred = false;
-        (run.provider_id.clone(), req, run.model_spec.clone())
+        (
+            run.provider_id.clone(),
+            req,
+            run.model_spec.clone(),
+            decision.expected_savings,
+        )
     };
 
     let agent_runtime = generation.runtime().agent().runtime();
@@ -801,15 +804,13 @@ async fn run_warm_refresh(generation: Arc<Generation>, seq: u64, signal: pi_core
         let served_model = response_model
             .as_deref()
             .unwrap_or(warm_request.model.as_str());
-        let details = serde_json::value::to_raw_value(&json!({
-            "kind": CACHE_WARM_USAGE_KIND,
-            "provider": provider_id.as_str(),
-            "model": served_model,
-        }))
-        .ok()
-        .map(Arc::from);
         if generation
-            .record_usage(usage.clone(), details)
+            .record_cache_warm(
+                provider_id.clone(),
+                pi_core::ModelId::from(served_model),
+                expected_savings,
+                usage.clone(),
+            )
             .await
             .is_ok()
         {
@@ -1085,15 +1086,11 @@ mod tests {
             doc.records.iter().any(|record| {
                 matches!(
                     record.record.as_ref(),
-                    pi_session_core::LaneRecordEntry::Usage(usage_record)
-                        if matches!(
-                            &usage_record.attribution,
-                            pi_session_core::UsageAttribution::Adjustment { details: Some(raw), .. }
-                                if raw.get().contains(CACHE_WARM_USAGE_KIND)
-                        )
+                    pi_session_core::LaneRecordEntry::CacheWarm { .. }
+                        | pi_session_core::LaneRecordEntry::Usage(_)
                 )
             }),
-            "expected cache_warm usage adjustment persisted in session document"
+            "expected typed CacheWarm lane record persisted in session document"
         );
         session.close().await.unwrap();
     }

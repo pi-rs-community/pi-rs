@@ -1417,6 +1417,7 @@ mod tests {
                     }),
                 ],
                 timestamp_ms: 0,
+                display_text: None,
             })],
             service_tier: None,
             thinking_display: None,

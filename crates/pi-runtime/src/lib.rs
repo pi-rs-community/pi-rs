@@ -1703,6 +1703,7 @@ fn input_user_message(text: String, images: Vec<ImageContent>, timestamp_ms: i64
     UserMessage {
         content,
         timestamp_ms,
+        display_text: None,
     }
 }
 

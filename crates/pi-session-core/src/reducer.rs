@@ -629,7 +629,9 @@ pub fn validate_record_log(input: &RecordLogSlice) -> Result<(), RecordLogCorrup
             LaneRecordEntry::WriteDeferred { target, .. } => {
                 validate_exact_provisioned_entry(&entries_by_id, target)?;
             }
-            LaneRecordEntry::Usage(_) => {}
+            LaneRecordEntry::Usage(_)
+            | LaneRecordEntry::RecoveryAttempt { .. }
+            | LaneRecordEntry::CacheWarm { .. } => {}
             LaneRecordEntry::OperationStarted { .. } => unreachable!(),
         }
     }

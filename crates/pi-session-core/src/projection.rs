@@ -162,6 +162,7 @@ fn session_entry_to_context_messages_inner(
     Ok(messages)
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_default_session_context_from_refs(
     path_entries: &[&SharedSessionRecord],
 ) -> Result<SessionContext, HistoryError> {
@@ -812,6 +813,7 @@ pub fn agent_message_to_provider_message(message: &AgentMessage) -> Option<Messa
             Some(Message::user(UserMessage {
                 content,
                 timestamp_ms: projection.timestamp_ms?,
+                display_text: None,
             }))
         }
         "bashExecution" if projection.exclude_from_context == Some(true) => None,

@@ -65,6 +65,7 @@ struct ActiveSessionRun {
     pending: Vec<PendingSessionMessage>,
     provisioned_assistant_entry_id: Option<String>,
     last_assistant_entry_id: Option<String>,
+    last_turn_tool_result_ids: std::collections::HashMap<pi_core::ToolCallId, String>,
     provisioned_tool_results: Vec<ProvisionedToolResult>,
     /// Tracks whether an intermediate non-safe tool result in the current parallel
     /// wave was buffered so the final result in the wave (or next turn boundary)
@@ -290,6 +291,7 @@ impl SessionActivity {
                 pending,
                 provisioned_assistant_entry_id: None,
                 last_assistant_entry_id: None,
+                last_turn_tool_result_ids: std::collections::HashMap::new(),
                 provisioned_tool_results: Vec::new(),
                 pending_durable_tool_flush: false,
             });
@@ -876,8 +878,11 @@ impl SessionActivity {
                                     run.provisioned_assistant_entry_id = None;
                                 }
                                 run.last_assistant_entry_id = Some(record.id.clone());
+                                run.last_turn_tool_result_ids.clear();
                             }
                             Message::ToolResult(tool_result) => {
+                                run.last_turn_tool_result_ids
+                                    .insert(tool_result.tool_call_id.clone(), record.id.clone());
                                 if let Some(pos) =
                                     run.provisioned_tool_results.iter().position(|entry| {
                                         entry.tool_call_id == tool_result.tool_call_id.as_str()
@@ -1260,6 +1265,7 @@ impl SessionActivity {
             pending,
             provisioned_assistant_entry_id: None,
             last_assistant_entry_id,
+            last_turn_tool_result_ids: std::collections::HashMap::new(),
             provisioned_tool_results,
             pending_durable_tool_flush: false,
         });
@@ -1688,6 +1694,27 @@ fn input_user_message(text: &str, images: &[ImageContent], timestamp_ms: i64) ->
     UserMessage {
         content,
         timestamp_ms,
+        display_text: None,
+    }
+}
+
+impl SessionActivity {
+    pub(super) fn resolve_persisted_turn_entry_ids(
+        &self,
+        tool_results: &[pi_core::ToolResultMessage],
+    ) -> Option<(String, Vec<String>)> {
+        let state = self.lock();
+        let run = state.active_run.as_ref()?;
+        let assistant_id = run.last_assistant_entry_id.clone()?;
+        let mut resolved_tools = Vec::with_capacity(tool_results.len());
+        for result in tool_results {
+            let id = run
+                .last_turn_tool_result_ids
+                .get(&result.tool_call_id)?
+                .clone();
+            resolved_tools.push(id);
+        }
+        Some((assistant_id, resolved_tools))
     }
 }
 

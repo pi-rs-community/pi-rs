@@ -719,6 +719,7 @@ async fn before_agent_start_exposes_pi_prompt_and_images_to_javascript() {
                         }),
                     ],
                     timestamp_ms: 1,
+                    display_text: None,
                 })],
                 active_tools: vec!["read".to_string()],
                 provider_id: ProviderId::new("provider"),

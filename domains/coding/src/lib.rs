@@ -58,6 +58,10 @@ pub use pi_workspace::{
     WorkspaceSnapshot, WorkspaceSpec, attach_coding_environment, coding_environment,
     coding_prepare_context, workspace_environment,
 };
+pub use session::{
+    CODING_LEGACY_LABEL_TYPE, CODING_LEGACY_METADATA_PREFIX, CODING_LEGACY_SESSION_INFO_TYPE,
+    CODING_PARENT_SESSION_METADATA_KEY, get_coding_parent_session, set_coding_parent_session,
+};
 pub use session::{CodingCompactionPolicy, CodingShellExecutor};
 pub use session_workspace::CreateSessionOptionsWorkspaceExt;
 

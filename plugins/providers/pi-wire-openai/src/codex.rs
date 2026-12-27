@@ -1033,6 +1033,7 @@ mod tests {
             messages: vec![Message::user(pi_core::UserMessage {
                 content: vec![ContentBlock::Text(pi_core::TextContent::new("hello"))],
                 timestamp_ms: 0,
+                display_text: None,
             })],
             tools: Vec::new(),
             thinking_level: pi_core::ThinkingLevel::High,
@@ -1082,6 +1083,7 @@ mod tests {
             messages: vec![Message::user(pi_core::UserMessage {
                 content: vec![ContentBlock::Text(pi_core::TextContent::new("hello"))],
                 timestamp_ms: 0,
+                display_text: None,
             })],
             tools: Vec::new(),
             thinking_level: pi_core::ThinkingLevel::Minimal,
@@ -1686,6 +1688,7 @@ mod tests {
         Message::user(pi_core::UserMessage {
             content: vec![ContentBlock::Text(TextContent::new(text))],
             timestamp_ms: 0,
+            display_text: None,
         })
     }
 

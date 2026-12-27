@@ -1048,6 +1048,7 @@ fn user_message(content: CustomMessageContent) -> Message {
     Message::user(UserMessage {
         content: content.into_blocks(),
         timestamp_ms: now_ms(),
+        display_text: None,
     })
 }
 
