@@ -56,6 +56,14 @@ pub fn session_event_json(
     generation: &GenerationHandle,
     run_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
+    session_event_json_optional_generation(event, Some(generation), run_id)
+}
+
+pub(crate) fn session_event_json_optional_generation(
+    event: AgentSessionEvent,
+    generation: Option<&GenerationHandle>,
+    run_id: Option<&str>,
+) -> Result<Option<Value>, String> {
     let attach_run_id = match &event {
         AgentSessionEvent::Agent(event) => !matches!(
             event.as_ref(),
@@ -115,10 +123,15 @@ pub fn session_event_json(
             object.insert("aborted".to_string(), json!(aborted));
             object.insert("willRetry".to_string(), json!(will_retry));
             if let Some(record) = result {
-                let document = generation
-                    .history()
-                    .shared_document()
-                    .map_err(|error| error.to_string())?;
+                let document = match generation {
+                    Some(g) => g
+                        .history()
+                        .shared_document()
+                        .map_err(|error| error.to_string())?,
+                    None => Arc::new(
+                        pi_session::SessionState::new().document(&SessionHeader::new("closed")),
+                    ),
+                };
                 let mut result = compaction_result_json(&record, &document)?;
                 if let Some(tokens) = estimated_tokens_after {
                     result["estimatedTokensAfter"] = json!(tokens);
@@ -176,10 +189,15 @@ pub fn session_event_json(
             if origin != pi_session::EntryAppendOrigin::Explicit {
                 return Ok(None);
             }
-            let document = generation
-                .history()
-                .shared_document()
-                .map_err(|error| error.to_string())?;
+            let document = match generation {
+                Some(g) => g
+                    .history()
+                    .shared_document()
+                    .map_err(|error| error.to_string())?,
+                None => Arc::new(
+                    pi_session::SessionState::new().document(&SessionHeader::new("closed")),
+                ),
+            };
             json!({"type":"entry_appended","entry":session_entry_json(&entry, &document)?})
         }
         AgentSessionEvent::SessionInfoChanged { name } => {

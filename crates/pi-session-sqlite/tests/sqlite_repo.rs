@@ -295,3 +295,212 @@ async fn sqlite_repo_acid_fork_rollback_commit_and_isolated_children() {
     assert!(!repo.delete("fork-kept").await.unwrap());
     assert_eq!(repo.list().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn sqlite_repo_enforces_cross_holder_open_leases_and_delete_clears_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sessions.db");
+
+    let repo_cli = SqliteSessionRepo::open(&db_path, None).unwrap();
+    let header = SessionHeader::new("leased-sess");
+    let mut journal = repo_cli.create(&header).await.unwrap();
+    let state = SessionState::new();
+    let (_, b1) = state
+        .prepare_append_message(Message::user(UserMessage::text("turn 1", 1)))
+        .unwrap();
+    journal.materialize(&header, b1.mutations()).await.unwrap();
+    let storage_key = journal.location().storage_key().unwrap().to_owned();
+    drop(journal);
+
+    // Simulate a live daemon PID holding a lease on `leased-sess`.
+    let daemon_lease = repo_cli
+        .acquire_lease_with_pid(
+            "leased-sess",
+            LeaseHolderKind::Daemon,
+            "daemon",
+            999_999,
+            30_000,
+        )
+        .unwrap();
+
+    // Opening `leased-sess` for writing via `SessionRepository::open` MUST fail while daemon holds lease.
+    let err = repo_cli
+        .open("leased-sess")
+        .await
+        .expect_err("CLI open must fail deterministically while daemon lease is active");
+    assert!(
+        err.to_string().contains("currently leased"),
+        "expected lease collision error, got {err}"
+    );
+
+    // Read-only `read_document` and `export_jsonl` remain permitted while leased.
+    let readonly_doc = repo_cli.read_document("leased-sess").await.unwrap();
+    assert_eq!(readonly_doc.messages().len(), 1);
+
+    // Once daemon releases the lease (`--takeover`), CLI `open` succeeds and acquires a live CLI lease.
+    assert!(daemon_lease.release().unwrap());
+    let opened = repo_cli
+        .open("leased-sess")
+        .await
+        .expect("CLI open must succeed after daemon lease release");
+    let active = repo_cli
+        .inspect_lease("leased-sess")
+        .unwrap()
+        .expect("opened writable SqliteJournal must hold active lease");
+    assert_eq!(active.holder_kind, LeaseHolderKind::Cli);
+    drop(opened);
+
+    // Re-acquire a lease and delete by `sqlite://...` storage_key: delete MUST clear `session_leases`.
+    let _held = repo_cli
+        .acquire_lease_with_pid(
+            "leased-sess",
+            LeaseHolderKind::Daemon,
+            "daemon",
+            888_888,
+            30_000,
+        )
+        .unwrap();
+    assert!(repo_cli.delete(&storage_key).await.unwrap());
+    assert!(
+        repo_cli.inspect_lease("leased-sess").unwrap().is_none(),
+        "deleting session by storage_key must also purge its session_leases row"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_repo_discovers_deep_nested_and_post_open_jsonl_skips_corrupt_once_and_omits_duplicate_compaction_tail()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_root = dir.path().join("sessions");
+    let deep_dir = sessions_root.join("org").join("team").join("project");
+    std::fs::create_dir_all(&deep_dir).unwrap();
+
+    // 1. Seed a deeply nested (depth = 3) legacy .jsonl file and a corrupt .jsonl file before open.
+    let deep_jsonl = deep_dir.join("2026-12-27_deep-sess.jsonl");
+    let deep_header = SessionHeader::new("deep-sess");
+    let deep_state = SessionState::new();
+    let (_, db) = deep_state
+        .prepare_append_message(Message::user(UserMessage::text("from deep folder", 10)))
+        .unwrap();
+    let _ = create_jsonl_journal(&deep_jsonl, deep_header, db.mutations())
+        .await
+        .unwrap();
+
+    let corrupt_jsonl = sessions_root.join("corrupt.jsonl");
+    std::fs::write(&corrupt_jsonl, b"{not valid jsonl\n").unwrap();
+
+    let db_path = dir.path().join("sessions.db");
+    let repo = SqliteSessionRepo::open(&db_path, Some(&sessions_root)).unwrap();
+
+    assert!(
+        repo.find_by_id("deep-sess").await.unwrap().is_some(),
+        "deeply nested legacy .jsonl session must be imported"
+    );
+    assert_eq!(
+        repo.imported_jsonl_count().await.unwrap(),
+        2,
+        "corrupt .jsonl file must be stamped in imported_jsonl_files so it is not re-read on every sync"
+    );
+
+    // 2. Write a new .jsonl file AFTER `SqliteSessionRepo::open()` -> `repo.list()` must discover it!
+    let post_open_jsonl = sessions_root.join("2026-12-27_post-open.jsonl");
+    let post_header = SessionHeader::new("post-open");
+    let post_state = SessionState::new();
+    let (_, pb) = post_state
+        .prepare_append_message(Message::user(UserMessage::text("added after open", 20)))
+        .unwrap();
+    let _ = create_jsonl_journal(&post_open_jsonl, post_header, pb.mutations())
+        .await
+        .unwrap();
+
+    let listed = repo.list().await.unwrap();
+    assert!(
+        listed.iter().any(|s| s.id == "post-open"),
+        "repo.list() must discover legacy .jsonl files added after SqliteSessionRepo::open()"
+    );
+
+    // 3. Compaction persisted to SQLite with `retained_entry_ids` omits duplicate `retainedTail` JSON on disk
+    //    and shares arena `Arc` allocations upon reload.
+    let comp_header = SessionHeader::new("compact-dedup");
+    let mut comp_journal = repo.create(&comp_header).await.unwrap();
+    let mut comp_state = SessionState::new();
+    let (_r1_id, b1) = comp_state
+        .prepare_append_message(Message::user(UserMessage::text("old msg", 1)))
+        .unwrap();
+    comp_state.apply(b1.clone());
+    comp_journal
+        .materialize(&comp_header, b1.mutations())
+        .await
+        .unwrap();
+    let kept_user_msg = Message::user(UserMessage::text("kept tail msg", 2));
+    let kept_agent_msg =
+        pi_session_core::AgentMessage::from_message(kept_user_msg.clone()).unwrap();
+    let (r2_id, b2) = comp_state.prepare_append_message(kept_user_msg).unwrap();
+    comp_state.apply(b2.clone());
+    comp_journal
+        .append(b2.mutations(), CommitDurability::Buffered)
+        .await
+        .unwrap();
+    let (_, bc) = comp_state
+        .prepare_append_entry(
+            SessionEntry::compaction(CompactionEntry {
+                first_kept_entry_id: Some(r2_id.clone()),
+                from_hook: None,
+                system_message: None,
+                retained_entry_ids: vec![Some(r2_id.clone())],
+                summary: "summary of r1".to_owned(),
+                retained_tail: vec![kept_agent_msg],
+                tokens_before: 100,
+                details: None,
+                usage: None,
+            }),
+            MAIN_LANE,
+        )
+        .unwrap();
+    comp_state.apply(bc.clone());
+    comp_journal
+        .append(bc.mutations(), CommitDurability::Buffered)
+        .await
+        .unwrap();
+    comp_journal.sync().await.unwrap();
+    drop(comp_journal);
+
+    let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let raw_payload: String = raw_conn
+        .query_row(
+            "SELECT payload_json FROM session_entries WHERE session_id = 'compact-dedup' AND kind = 'compaction'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        !raw_payload.contains("kept tail msg"),
+        "SQLite compaction payload_json must omit duplicate retainedTail message payload when retained_entry_ids is complete: {raw_payload}"
+    );
+
+    let reopened = repo.open("compact-dedup").await.unwrap();
+    let (_, reopened_state) = reopened.into_state().unwrap();
+    let ctx = reopened_state.context(&comp_header).unwrap();
+    assert_eq!(ctx.messages.len(), 2);
+
+    // Rehydrated `retained_tail` shares the exact `Arc<UserMessage>` allocation with the arena entry.
+    let doc = reopened_state.document(&comp_header);
+    let arena_user = match doc.entries[1].entry.as_ref() {
+        SessionEntry::Message(m) => match m.message.as_standard().unwrap() {
+            Message::User(u) => u,
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    let tail_user = match doc.entries[2].entry.as_ref() {
+        SessionEntry::Compaction(c) => match c.retained_tail[0].as_standard().unwrap() {
+            Message::User(u) => u,
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    };
+    assert!(
+        std::sync::Arc::ptr_eq(arena_user, tail_user),
+        "reloaded compaction retained_tail must share the exact Arc allocation with the arena entry"
+    );
+}

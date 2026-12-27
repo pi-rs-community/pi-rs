@@ -119,7 +119,29 @@ fn session_entry_to_context_messages_inner(
                 )
                 .map_err(HistoryError::from)?,
             );
-            messages.extend(compaction.retained_tail.clone());
+            if !compaction.retained_tail.is_empty() {
+                messages.extend(compaction.retained_tail.clone());
+            } else if !compaction.retained_entry_ids.is_empty()
+                && let Some(entries) = entries
+            {
+                for maybe_id in &compaction.retained_entry_ids {
+                    if let Some(id) = maybe_id
+                        && let Some((src_idx, src_rec)) = entries
+                            .iter()
+                            .enumerate()
+                            .take(index)
+                            .find(|(_, r)| &r.id == id)
+                        && !matches!(src_rec.entry.as_ref(), SessionEntry::Compaction(_))
+                    {
+                        messages.extend(session_entry_to_context_messages_inner(
+                            src_rec,
+                            src_idx,
+                            Some(entries),
+                            options,
+                        )?);
+                    }
+                }
+            }
             messages
         }
         SessionEntry::BranchSummary(summary) if !summary.summary.is_empty() => {

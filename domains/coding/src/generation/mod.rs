@@ -218,7 +218,21 @@ impl ProductSessionFactory {
         }
         let db_path = self.config.agent_dir.join("sessions.db");
         let legacy_root = self.config.agent_dir.join("sessions");
-        let repo = SqliteSessionRepo::open(&db_path, Some(&legacy_root))?;
+        let holder_kind = if self.daemon_native_only {
+            pi_session_sqlite::LeaseHolderKind::Daemon
+        } else if self.presentation_mode == PresentationMode::Rpc {
+            pi_session_sqlite::LeaseHolderKind::Rpc
+        } else {
+            pi_session_sqlite::LeaseHolderKind::Cli
+        };
+        let holder_id = holder_kind.as_str().to_owned();
+        let repo = SqliteSessionRepo::open_with_lease_owner(
+            &db_path,
+            Some(&legacy_root),
+            holder_kind,
+            holder_id,
+            60_000,
+        )?;
         *guard = Some(Arc::clone(&repo));
         Ok(repo)
     }
@@ -313,11 +327,38 @@ impl SessionGenerationFactory for ProductSessionFactory {
     fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
         match self.sqlite_session_repository() {
             Ok(repo) => Some(repo),
-            Err(_) => Some(Arc::new(
-                JsonlSessionRepo::new(self.config.agent_dir.join("sessions"))
-                    .with_sync_policy(self.config.session_sync_policy),
-            )),
+            Err(err) => {
+                eprintln!(
+                    "pi: failed to open SQLite session repository {}: {err}",
+                    self.config.agent_dir.join("sessions.db").display()
+                );
+                None
+            }
         }
+    }
+
+    async fn open_session_store(
+        &self,
+        locator: &str,
+    ) -> Result<pi::session::SessionStore, SessionError> {
+        let path = Path::new(locator);
+        if path.extension() == Some(std::ffi::OsStr::new("jsonl")) {
+            let opened = pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+                path,
+                self.config.session_sync_policy,
+            )
+            .await?;
+            return Ok(pi::session::SessionStore::from_opened(
+                opened,
+                tokio::runtime::Handle::current(),
+            )?);
+        }
+        let repo = self.sqlite_session_repository()?;
+        let opened = repo.open(locator).await?;
+        Ok(pi::session::SessionStore::from_opened(
+            opened,
+            tokio::runtime::Handle::current(),
+        )?)
     }
 
     async fn allocate_new_session(

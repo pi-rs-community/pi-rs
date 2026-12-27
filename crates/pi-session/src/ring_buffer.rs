@@ -210,6 +210,14 @@ impl EventRingBuffer {
         self.inner.lock().closed
     }
 
+    pub fn latest_generation(&self) -> Option<crate::GenerationHandle> {
+        self.inner
+            .lock()
+            .latest_generation
+            .as_ref()
+            .and_then(WeakGenerationHandle::upgrade)
+    }
+
     pub(crate) fn close(&self) {
         {
             let mut guard = self.inner.lock();
@@ -219,13 +227,19 @@ impl EventRingBuffer {
         self.space_notify.notify_waiters();
     }
 
-    /// Waits until new data is published or the ring closes.
-    pub async fn wait_for_data(&self) {
-        let notified = self.data_notify.notified();
-        if self.is_closed() {
-            return;
+    /// Waits until `head_seq() > last_seen_seq` or the ring closes, registering the
+    /// `Notify` waiter *before* checking the sequence predicate so no wakeup is ever lost.
+    pub async fn wait_for_data_after(&self, last_seen_seq: u64) {
+        loop {
+            let notified = self.data_notify.notified();
+            {
+                let guard = self.inner.lock();
+                if guard.closed || guard.head_seq > last_seen_seq {
+                    return;
+                }
+            }
+            notified.await;
         }
-        notified.await;
     }
 
     /// Waits when any `LosslessBackpressured` cursor has hit its `high_watermark`.

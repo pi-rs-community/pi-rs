@@ -356,3 +356,28 @@ async fn sdk_agent_prompt_structured_validates_schema_and_streams_deltas() {
     agent.shutdown().await.unwrap();
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_prompt_stream_closed_ring_does_not_busy_spin() {
+    use futures::StreamExt;
+
+    let client = openai_compatible::Client::new("http://127.0.0.1:9/v1", "k").unwrap();
+    let agent = client.agent("support-model").build();
+    let sdk_sess = agent.session().open().await.unwrap();
+    agent
+        .harness()
+        .sessions()
+        .close_session(sdk_sess.raw())
+        .await
+        .unwrap();
+    let mut closed_stream = sdk_sess.prompt_stream("after close");
+    let closed_next =
+        tokio::time::timeout(std::time::Duration::from_millis(200), closed_stream.next())
+            .await
+            .expect("prompt_stream must not busy-spin when session ring is already closed");
+    assert!(
+        matches!(closed_next, Some(Err(_))),
+        "expected closed session error on prompt_stream, got {closed_next:?}"
+    );
+    agent.shutdown().await.unwrap();
+}

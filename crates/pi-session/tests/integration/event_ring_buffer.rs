@@ -125,5 +125,18 @@ async fn lossless_cursor_delivers_10k_burst_without_lag_error_while_ui_cursor_re
         other => panic!("expected Lagged Reset on UI cursor, got {other:?}"),
     }
 
+    // Verify `wait_for_data_after` never loses a wakeup when an event is published BEFORE awaiting.
+    let ring = Arc::clone(ui.ring());
+    let seen_seq = ring.head_seq();
+    session
+        .notify_plugin_async("post-burst".into(), NoticeLevel::Info)
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        ring.wait_for_data_after(seen_seq),
+    )
+    .await
+    .expect("wait_for_data_after must return immediately when head_seq already advanced");
+
     manager.shutdown().await.unwrap();
 }

@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use pi_session_core::{HistoryError, decode_jsonl_bytes};
@@ -13,6 +15,8 @@ use rusqlite::Connection;
 
 use crate::schema::sqlite_err;
 use crate::writer::{LegacyImportItem, SqliteWriterHandle, prepare_session_insert};
+
+const MAX_LEGACY_SCAN_DEPTH: usize = 8;
 
 struct LegacyCandidate {
     path: PathBuf,
@@ -25,11 +29,15 @@ struct LegacyCandidate {
 
 /// Scans `legacy_root` for `.jsonl` session files not yet recorded in `imported_jsonl_files`
 /// with matching `(mtime_ns, size)`, decodes them, and imports them into `sessions.db`.
-pub(crate) fn sync_legacy_jsonl_tree(
+pub(crate) fn sync_legacy_jsonl_tree<'a>(
     legacy_root: &Path,
     db_key_prefix: &str,
-    reader: &Connection,
+    with_reader: impl FnOnce(
+        &dyn Fn(&Connection) -> Result<HashMap<String, (i64, i64)>, HistoryError>,
+    ) -> Result<HashMap<String, (i64, i64)>, HistoryError>
+    + 'a,
     writer: &SqliteWriterHandle,
+    last_tree_hash: &AtomicU64,
 ) -> Result<usize, HistoryError> {
     if !legacy_root.exists() {
         return Ok(0);
@@ -39,12 +47,18 @@ pub(crate) fn sync_legacy_jsonl_tree(
         return Ok(0);
     }
 
-    let known = load_imported_stamps(reader)?;
+    let tree_hash = hash_legacy_candidates(&candidates);
+    if tree_hash != 0 && last_tree_hash.load(Ordering::Acquire) == tree_hash {
+        return Ok(0);
+    }
+
+    let known = with_reader(&load_imported_stamps)?;
     let pending: Vec<LegacyCandidate> = candidates
         .into_iter()
         .filter(|c| known.get(&c.canonical_path) != Some(&(c.mtime_ns, c.size)))
         .collect();
     if pending.is_empty() {
+        last_tree_hash.store(tree_hash, Ordering::Release);
         return Ok(0);
     }
 
@@ -64,14 +78,14 @@ pub(crate) fn sync_legacy_jsonl_tree(
     let mut batch_items = Vec::with_capacity(top_level.len() + children.len());
 
     for cand in top_level {
-        if let Some(stem) = cand.path.file_stem().and_then(OsStr::to_str)
-            && let Some(item) = decode_candidate(&cand, db_key_prefix, None)
-        {
-            if let Some(ref s) = item.session {
-                stem_to_session_id.insert(stem.to_owned(), s.session_id.clone());
-            }
-            batch_items.push(item);
+        let item = decode_candidate(&cand, db_key_prefix, None);
+        if let (Some(stem), Some(s)) = (
+            cand.path.file_stem().and_then(OsStr::to_str),
+            item.session.as_ref(),
+        ) {
+            stem_to_session_id.insert(stem.to_owned(), s.session_id.clone());
         }
+        batch_items.push(item);
     }
 
     for cand in children {
@@ -85,42 +99,113 @@ pub(crate) fn sync_legacy_jsonl_tree(
                     .or_else(|| infer_session_id_from_stem(parent_stem))
             })
             .map(|parent_id| format!("{db_key_prefix}/{parent_id}"));
-        if let Some(item) = decode_candidate(&cand, db_key_prefix, parent_key) {
-            batch_items.push(item);
-        }
+        batch_items.push(decode_candidate(&cand, db_key_prefix, parent_key));
     }
 
-    writer.import_legacy_batch_sync(batch_items)
+    let imported = writer.import_legacy_batch_sync(batch_items)?;
+    last_tree_hash.store(tree_hash, Ordering::Release);
+    Ok(imported)
+}
+
+pub(crate) fn sync_single_jsonl_file(
+    path: &Path,
+    db_key_prefix: &str,
+    writer: &SqliteWriterHandle,
+) -> Result<bool, HistoryError> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let mtime_dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let cand = LegacyCandidate {
+        path: path.to_path_buf(),
+        canonical_path: comparable_path(path).to_string_lossy().into_owned(),
+        mtime_ns: i64::try_from(mtime_dur.as_nanos()).unwrap_or(i64::MAX),
+        size: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+        mtime_ms: i64::try_from(mtime_dur.as_millis()).unwrap_or(0),
+        isolated_parent_stem: None,
+    };
+    let item = decode_candidate(&cand, db_key_prefix, None);
+    let count = writer.import_legacy_batch_sync(vec![item])?;
+    Ok(count > 0)
+}
+
+fn hash_legacy_candidates(candidates: &[LegacyCandidate]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    candidates.len().hash(&mut hasher);
+    for c in candidates {
+        c.canonical_path.hash(&mut hasher);
+        c.mtime_ns.hash(&mut hasher);
+        c.size.hash(&mut hasher);
+    }
+    let h = hasher.finish();
+    if h == 0 { 1 } else { h }
 }
 
 fn decode_candidate(
     cand: &LegacyCandidate,
     db_key_prefix: &str,
     isolated_parent_key: Option<String>,
-) -> Option<LegacyImportItem> {
-    let bytes = std::fs::read(&cand.path).ok()?;
-    let decoded = decode_jsonl_bytes(Arc::from(bytes)).ok()?;
+) -> LegacyImportItem {
+    let skipped = || LegacyImportItem {
+        path: cand.canonical_path.clone(),
+        mtime_ns: cand.mtime_ns,
+        size: cand.size,
+        session: None,
+    };
+    let bytes = match std::fs::read(&cand.path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!(
+                "pi-session-sqlite: skipping unreadable legacy JSONL session {}: {err}",
+                cand.path.display()
+            );
+            return skipped();
+        }
+    };
+    let decoded = match decode_jsonl_bytes(Arc::from(bytes)) {
+        Ok(decoded) => decoded,
+        Err(err) => {
+            eprintln!(
+                "pi-session-sqlite: skipping corrupt legacy JSONL session {}: {err}",
+                cand.path.display()
+            );
+            return skipped();
+        }
+    };
     let loaded = decoded.into_loaded(Some(cand.mtime_ms as f64));
     let storage_key = match &isolated_parent_key {
         Some(parent_key) => format!("{parent_key}/isolated/{}", loaded.header.id),
         None => format!("{db_key_prefix}/{}", loaded.header.id),
     };
     let updated_at_ms = cand.mtime_ms.max(loaded.header.created_at);
-    let session = prepare_session_insert(
+    let session = match prepare_session_insert(
         &loaded.header,
         storage_key,
         isolated_parent_key,
         None,
         updated_at_ms,
         &loaded.mutations,
-    )
-    .ok()?;
-    Some(LegacyImportItem {
+    ) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!(
+                "pi-session-sqlite: skipping invalid legacy JSONL session {}: {err}",
+                cand.path.display()
+            );
+            return skipped();
+        }
+    };
+    LegacyImportItem {
         path: cand.canonical_path.clone(),
         mtime_ns: cand.mtime_ns,
         size: cand.size,
         session: Some(session),
-    })
+    }
 }
 
 fn infer_session_id_from_stem(stem: &str) -> Option<String> {
@@ -161,21 +246,28 @@ fn collect_legacy_jsonl_files(root: &Path) -> Vec<LegacyCandidate> {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            let Ok(meta) = entry.metadata() else {
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if meta.is_dir() {
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                if depth >= MAX_LEGACY_SCAN_DEPTH {
+                    continue;
+                }
                 let dir_name = entry.file_name();
                 let dir_str = dir_name.to_string_lossy();
                 if let Some(stem) = dir_str.strip_suffix(".isolated") {
-                    if depth <= 2 {
-                        stack.push((path, depth + 1, Some(stem.to_owned())));
-                    }
-                } else if depth == 0 {
-                    stack.push((path, 1, None));
+                    stack.push((path, depth + 1, Some(stem.to_owned())));
+                } else if isolated_parent_stem.is_none() {
+                    stack.push((path, depth + 1, None));
                 }
-            } else if meta.is_file() && path.extension() == Some(OsStr::new("jsonl")) {
+            } else if ft.is_file() && path.extension() == Some(OsStr::new("jsonl")) {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
                 let mtime_dur = meta
                     .modified()
                     .ok()
@@ -184,7 +276,9 @@ fn collect_legacy_jsonl_files(root: &Path) -> Vec<LegacyCandidate> {
                 let mtime_ns = i64::try_from(mtime_dur.as_nanos()).unwrap_or(i64::MAX);
                 let mtime_ms = i64::try_from(mtime_dur.as_millis()).unwrap_or(0);
                 let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-                let canonical_path = comparable_path(&path).to_string_lossy().into_owned();
+                // `root` is pre-canonicalized in `SqliteSessionRepo::open` and symlinks are skipped above,
+                // so `path` is already canonical without a per-file `realpath` syscall.
+                let canonical_path = path.to_string_lossy().into_owned();
                 out.push(LegacyCandidate {
                     path,
                     canonical_path,

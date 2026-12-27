@@ -3755,3 +3755,101 @@ async fn guest_playbook_failure_fails_closed_native_plugins_ignored_and_manual_m
 
     runner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn daemon_holds_sqlite_session_lease_blocking_cli_until_takeover_release() {
+    use pi_session::SessionRepository as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_a = root.join("repo-a");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_a);
+
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([{ "name": "repo-a", "primaryRoot": repo_a }]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+
+    let owner_dm = ThreadKey::new("feishu", "oc_takeover_dm");
+    pairing
+        .bind_owner("feishu", "ou_owner", &owner_dm, true, 1_000)
+        .unwrap();
+
+    let provider = MockOpenAiServer::start(vec![ScriptedTurn::Reply("Daemon turn ok.")]).await;
+    write_models_json(&agent_dir, &provider.base_url);
+
+    let runner =
+        Arc::new(DaemonSessionRunner::new(daemon_config(&repo_a, &agent_dir), store).unwrap());
+
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                owner_dm.clone(),
+                ChannelPrincipal::new("ou_owner"),
+                InboundKind::Prompt {
+                    text: "start leased daemon session".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("lease-dm-1"),
+            2_000,
+        )
+        .unwrap();
+    let claim = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
+    let outcome = runner.execute_claim(claim).await.unwrap();
+    let session_id = outcome.session_id.clone();
+
+    // 1. Daemon MUST hold an active cross-process `daemon` lease in `<agent_dir>/sessions.db`.
+    let cli_repo = pi_coding::SqliteSessionRepo::open(
+        agent_dir.join("sessions.db"),
+        Some(&agent_dir.join("sessions")),
+    )
+    .unwrap();
+    let lease_info = cli_repo.inspect_lease(&session_id).unwrap().expect(
+        "daemon must register a durable session_leases entry while caching an active session",
+    );
+    assert_eq!(lease_info.holder_kind, pi_coding::LeaseHolderKind::Daemon);
+
+    // 2. Attempting to open `session_id` via CLI `SqliteSessionRepo` before `--takeover` MUST fail deterministically.
+    let collision = cli_repo
+        .open(&session_id)
+        .await
+        .expect_err("CLI open must fail while daemon holds active SQLite session lease");
+    assert!(
+        collision.to_string().contains("currently leased"),
+        "expected lease collision error, got {collision}"
+    );
+
+    // 3. Running `--takeover` (`DaemonSessionHost::release_session_lease`) releases the SQLite lease immediately,
+    //    allowing CLI takeover open to succeed.
+    let released = DaemonSessionHost::release_session_lease(runner.as_ref(), &session_id)
+        .await
+        .unwrap();
+    assert_eq!(released.session_id, session_id);
+    assert!(
+        cli_repo.inspect_lease(&session_id).unwrap().is_none(),
+        "ReleaseSessionLease takeover must clear the daemon's SQLite session_leases row"
+    );
+    let taken_over = cli_repo
+        .open(&session_id)
+        .await
+        .expect("CLI takeover open must succeed after ReleaseSessionLease");
+    drop(taken_over);
+
+    runner.shutdown().await.unwrap();
+}

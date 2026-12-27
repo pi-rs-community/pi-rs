@@ -1,21 +1,22 @@
 //! `SqliteSessionRepo` and `SqliteJournal` implementing `pi_session_core` storage ports
 //! backed by a dedicated group-commit SQLite WAL writer thread and 4 read-only WAL readers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pi_core::time::unix_timestamp_ms;
 use pi_session_core::{
-    CommitDurability, HistoryError, LoadedSessionJournal, OpenedJournal, PreparedFork,
-    SessionDocument, SessionHeader, SessionJournal, SessionLocation, SessionMutation,
-    SessionRepository, SessionSummary, StagedJournal, decode_header_line, decode_jsonl_bytes,
-    decode_mutation_raw, encode_session_jsonl, validate_header, validate_session_id,
+    AgentMessage, CommitDurability, HistoryError, LoadedSessionJournal, OpenedJournal,
+    PreparedFork, SessionDocument, SessionEntry, SessionHeader, SessionJournal, SessionLocation,
+    SessionMutation, SessionRecord, SessionRepository, SessionState, SessionSummary, StagedJournal,
+    decode_header_line, decode_jsonl_bytes, decode_mutation_raw, encode_session_jsonl,
+    validate_header, validate_session_id,
 };
 use pi_session_jsonl::{JsonlSessionRepo, comparable_path, open_jsonl_journal};
 use rusqlite::types::ValueRef;
@@ -23,17 +24,28 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::value::RawValue;
 
 use crate::leases::{LeaseHolderKind, SessionLease, SessionLeaseInfo};
-use crate::migrate_jsonl::sync_legacy_jsonl_tree;
+use crate::migrate_jsonl::{sync_legacy_jsonl_tree, sync_single_jsonl_file};
 use crate::schema::{init_reader_connection, sqlite_err};
 use crate::writer::{SqliteWriterHandle, encode_mutations_for_sqlite, prepare_session_insert};
 
 const READER_POOL_SIZE: usize = 4;
+const DEFAULT_LEASE_TTL_MS: i64 = 60_000;
+
+#[derive(Debug, Clone)]
+struct DefaultLeaseOwner {
+    holder_kind: LeaseHolderKind,
+    holder_id: String,
+    pid: u32,
+    ttl_ms: i64,
+}
 
 pub struct SqliteSessionRepo {
     weak_self: Weak<Self>,
     db_path: PathBuf,
     db_key_prefix: String,
     legacy_jsonl_root: Option<PathBuf>,
+    last_legacy_tree_hash: AtomicU64,
+    lease_owner: DefaultLeaseOwner,
     writer: Arc<SqliteWriterHandle>,
     readers: [Mutex<Connection>; READER_POOL_SIZE],
     next_reader: AtomicUsize,
@@ -55,6 +67,24 @@ impl SqliteSessionRepo {
     pub fn open(
         db_path: impl AsRef<Path>,
         legacy_jsonl_root: Option<&Path>,
+    ) -> Result<Arc<Self>, HistoryError> {
+        Self::open_with_lease_owner(
+            db_path,
+            legacy_jsonl_root,
+            LeaseHolderKind::Cli,
+            "cli",
+            DEFAULT_LEASE_TTL_MS,
+        )
+    }
+
+    /// Opens `sessions.db` with an explicit default lease holder identity enforced on every
+    /// writable [`SqliteJournal`] handle (`open`, `materialize`, `fork`, `import`).
+    pub fn open_with_lease_owner(
+        db_path: impl AsRef<Path>,
+        legacy_jsonl_root: Option<&Path>,
+        holder_kind: LeaseHolderKind,
+        holder_id: impl Into<String>,
+        ttl_ms: i64,
     ) -> Result<Arc<Self>, HistoryError> {
         let raw_db_path = db_path.as_ref();
         if let Some(parent) = raw_db_path.parent()
@@ -80,17 +110,35 @@ impl SqliteSessionRepo {
             open_reader()?,
         ];
 
+        let last_legacy_tree_hash = AtomicU64::new(0);
         let legacy_jsonl_root = legacy_jsonl_root.map(comparable_path);
         if let Some(ref root) = legacy_jsonl_root {
-            let reader_guard = readers[0].lock();
-            sync_legacy_jsonl_tree(root, &db_key_prefix, &reader_guard, &writer)?;
+            sync_legacy_jsonl_tree(
+                root,
+                &db_key_prefix,
+                |f| {
+                    let reader_guard = readers[0].lock();
+                    f(&reader_guard)
+                },
+                &writer,
+                &last_legacy_tree_hash,
+            )?;
         }
+
+        let lease_owner = DefaultLeaseOwner {
+            holder_kind,
+            holder_id: holder_id.into(),
+            pid: std::process::id(),
+            ttl_ms: ttl_ms.max(1),
+        };
 
         Ok(Arc::new_cyclic(|weak| Self {
             weak_self: weak.clone(),
             db_path: canonical_db_path,
             db_key_prefix,
             legacy_jsonl_root,
+            last_legacy_tree_hash,
+            lease_owner,
             writer,
             readers,
             next_reader: AtomicUsize::new(0),
@@ -120,9 +168,45 @@ impl SqliteSessionRepo {
 
     fn sync_legacy_if_configured(&self) -> Result<(), HistoryError> {
         if let Some(ref root) = self.legacy_jsonl_root {
-            self.with_reader(|conn| {
-                sync_legacy_jsonl_tree(root, &self.db_key_prefix, conn, &self.writer).map(|_| ())
-            })?;
+            sync_legacy_jsonl_tree(
+                root,
+                &self.db_key_prefix,
+                |f| self.with_reader(f),
+                &self.writer,
+                &self.last_legacy_tree_hash,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Synchronously imports or refreshes a single `.jsonl` session file into `sessions.db`.
+    pub fn sync_jsonl_file(&self, path: &Path) -> Result<bool, HistoryError> {
+        sync_single_jsonl_file(path, &self.db_key_prefix, &self.writer)
+    }
+
+    fn acquire_default_lease(&self, session_id: &str) -> Result<SessionLease, HistoryError> {
+        self.acquire_lease_with_pid(
+            session_id,
+            self.lease_owner.holder_kind.clone(),
+            &self.lease_owner.holder_id,
+            self.lease_owner.pid,
+            self.lease_owner.ttl_ms,
+        )
+    }
+
+    fn ensure_not_leased_by_other(&self, session_id: &str) -> Result<(), HistoryError> {
+        if let Some(active) = self.inspect_lease(session_id)?
+            && !(active.holder_kind == self.lease_owner.holder_kind
+                && active.holder_id == self.lease_owner.holder_id
+                && active.pid == self.lease_owner.pid)
+        {
+            return Err(HistoryError::Storage(format!(
+                "session {session_id} is currently leased by {}:{} (pid {}) until {}",
+                active.holder_kind.as_str(),
+                active.holder_id,
+                active.pid,
+                active.expires_at_ms
+            )));
         }
         Ok(())
     }
@@ -205,8 +289,7 @@ impl SqliteSessionRepo {
         locator: &str,
         destination: &Path,
     ) -> Result<(), HistoryError> {
-        let opened = self.open(locator).await?;
-        let (header, state) = opened.into_state()?;
+        let (header, state) = self.load_readonly_state(locator)?;
         let bytes = encode_session_jsonl(&header, &state.mutations())?;
         let dest = destination.to_path_buf();
         tokio::task::spawn_blocking(move || -> Result<(), HistoryError> {
@@ -284,6 +367,7 @@ impl SqliteSessionRepo {
                 .map_err(|err| sqlite_err("failed to read session mutations", err))?;
 
             let mut mutations = Vec::new();
+            let mut messages_by_entry_id: HashMap<String, AgentMessage> = HashMap::new();
             for (idx, item) in rows.enumerate() {
                 let (_seq, payload_json) =
                     item.map_err(|err| sqlite_err("failed to decode mutation row", err))?;
@@ -293,12 +377,66 @@ impl SqliteSessionRepo {
                         message: err.to_string(),
                     }
                 })?;
-                mutations.push(decode_mutation_raw(Arc::from(raw)).map_err(|err| {
+                let mut decoded = decode_mutation_raw(Arc::from(raw)).map_err(|err| {
                     HistoryError::InvalidJson {
                         line: idx + 2,
                         message: err.to_string(),
                     }
-                })?);
+                })?;
+                if let SessionMutation::Entry {
+                    ref lane,
+                    ref record,
+                } = decoded
+                {
+                    match record.entry.as_ref() {
+                        SessionEntry::Message(m) => {
+                            messages_by_entry_id.insert(record.id.clone(), m.message.clone());
+                        }
+                        SessionEntry::CustomMessage(cm) => {
+                            if let Ok(am) =
+                                AgentMessage::from_message(cm.to_message(record.timestamp_ms))
+                            {
+                                messages_by_entry_id.insert(record.id.clone(), am);
+                            }
+                        }
+                        SessionEntry::Compaction(compaction)
+                            if compaction.retained_tail.is_empty()
+                                && !compaction.retained_entry_ids.is_empty() =>
+                        {
+                            let mut rehydrated =
+                                Vec::with_capacity(compaction.retained_entry_ids.len());
+                            let mut complete = true;
+                            for maybe_id in &compaction.retained_entry_ids {
+                                if let Some(eid) = maybe_id
+                                    && let Some(msg) = messages_by_entry_id.get(eid)
+                                {
+                                    rehydrated.push(msg.clone());
+                                } else {
+                                    complete = false;
+                                    break;
+                                }
+                            }
+                            if complete {
+                                let mut hydrated_comp = (**compaction).clone();
+                                hydrated_comp.retained_tail = rehydrated;
+                                let hydrated_rec = Arc::new(SessionRecord {
+                                    seq: record.seq,
+                                    id: record.id.clone(),
+                                    parent_id: record.parent_id.clone(),
+                                    timestamp_ms: record.timestamp_ms,
+                                    entry: Arc::new(SessionEntry::compaction(hydrated_comp)),
+                                    raw: None,
+                                });
+                                decoded = SessionMutation::Entry {
+                                    lane: lane.clone(),
+                                    record: hydrated_rec,
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                mutations.push(decoded);
             }
 
             Ok(Some((
@@ -324,6 +462,24 @@ impl SqliteSessionRepo {
         }
     }
 
+    fn load_readonly_state(
+        &self,
+        locator: &str,
+    ) -> Result<(SessionHeader, SessionState), HistoryError> {
+        let key = self.resolve_sqlite_key(locator);
+        let loaded = if let Some((_, loaded)) = self.load_session_by_key_or_id(&key, locator)? {
+            loaded
+        } else {
+            self.sync_legacy_if_configured()?;
+            let Some((_, loaded)) = self.load_session_by_key_or_id(&key, locator)? else {
+                return Err(HistoryError::NotFound(locator.to_owned()));
+            };
+            loaded
+        };
+        let state = SessionState::from_loaded(&loaded)?;
+        Ok((loaded.header, state))
+    }
+
     fn jsonl_fallback_repo(&self) -> JsonlSessionRepo {
         let root = self.legacy_jsonl_root.clone().unwrap_or_else(|| {
             self.db_path
@@ -341,6 +497,7 @@ pub struct SqliteJournal {
     location: SessionLocation,
     storage_key: String,
     isolated_parent_key: Option<String>,
+    lease: Option<SessionLease>,
     materialized: AtomicBool,
 }
 
@@ -369,6 +526,7 @@ impl SqliteJournal {
             location,
             storage_key,
             isolated_parent_key,
+            lease: None,
             materialized: AtomicBool::new(false),
         }
     }
@@ -377,6 +535,7 @@ impl SqliteJournal {
         repo: Arc<SqliteSessionRepo>,
         storage_key: String,
         isolated_parent_key: Option<String>,
+        lease: SessionLease,
     ) -> Self {
         let writer = Arc::clone(&repo.writer);
         let location = SessionLocation::Opaque {
@@ -388,6 +547,7 @@ impl SqliteJournal {
             location,
             storage_key,
             isolated_parent_key,
+            lease: Some(lease),
             materialized: AtomicBool::new(true),
         }
     }
@@ -428,6 +588,7 @@ impl SessionJournal for SqliteJournal {
         if self.is_materialized() {
             return Ok(false);
         }
+        let lease = self.repo.acquire_default_lease(&header.id)?;
         let now = unix_timestamp_ms();
         let insert = prepare_session_insert(
             header,
@@ -438,6 +599,7 @@ impl SessionJournal for SqliteJournal {
             backlog,
         )?;
         self.writer.insert_session(insert, false).await?;
+        self.lease = Some(lease);
         self.materialized.store(true, Ordering::Release);
         Ok(true)
     }
@@ -456,6 +618,9 @@ impl SessionJournal for SqliteJournal {
         if batch.is_empty() {
             return Ok(());
         }
+        if let Some(ref mut lease) = self.lease {
+            let _ = lease.renew(self.repo.lease_owner.ttl_ms);
+        }
         let encoded = encode_mutations_for_sqlite(batch)?;
         let now = unix_timestamp_ms();
         self.writer
@@ -466,6 +631,9 @@ impl SessionJournal for SqliteJournal {
     async fn sync(&mut self) -> Result<(), HistoryError> {
         if !self.is_materialized() {
             return Ok(());
+        }
+        if let Some(ref mut lease) = self.lease {
+            let _ = lease.renew(self.repo.lease_owner.ttl_ms);
         }
         self.writer.barrier_sync().await
     }
@@ -540,6 +708,7 @@ fn decode_summary_row_fast(row: &rusqlite::Row<'_>) -> Result<SessionSummary, Hi
 #[async_trait]
 impl SessionRepository for SqliteSessionRepo {
     async fn list(&self) -> Result<Vec<SessionSummary>, HistoryError> {
+        self.sync_legacy_if_configured()?;
         self.with_reader(|conn| {
             let mut stmt = conn
                 .prepare_cached(
@@ -554,7 +723,7 @@ impl SessionRepository for SqliteSessionRepo {
             let mut rows = stmt
                 .query([])
                 .map_err(|err| sqlite_err("failed to execute sessions list query", err))?;
-            let mut summaries = Vec::with_capacity(256);
+            let mut summaries = Vec::with_capacity(1024);
             while let Some(row) = rows
                 .next()
                 .map_err(|err| sqlite_err("failed to step sessions list row", err))?
@@ -632,18 +801,21 @@ impl SessionRepository for SqliteSessionRepo {
         if path.extension() == Some(OsStr::new("jsonl")) && path.exists() {
             return open_jsonl_journal(path).await;
         }
+        self.ensure_not_leased_by_other(locator)?;
         let key = self.resolve_sqlite_key(locator);
         if let Some((resolved_key, loaded)) = self.load_session_by_key_or_id(&key, locator)? {
+            let lease = self.acquire_default_lease(&loaded.header.id)?;
             let isolated_parent = extract_isolated_parent(&resolved_key);
             let journal =
-                SqliteJournal::materialized(self.clone_arc(), resolved_key, isolated_parent);
+                SqliteJournal::materialized(self.clone_arc(), resolved_key, isolated_parent, lease);
             return Ok(OpenedJournal::from_loaded(loaded, Box::new(journal)));
         }
         self.sync_legacy_if_configured()?;
         if let Some((resolved_key, loaded)) = self.load_session_by_key_or_id(&key, locator)? {
+            let lease = self.acquire_default_lease(&loaded.header.id)?;
             let isolated_parent = extract_isolated_parent(&resolved_key);
             let journal =
-                SqliteJournal::materialized(self.clone_arc(), resolved_key, isolated_parent);
+                SqliteJournal::materialized(self.clone_arc(), resolved_key, isolated_parent, lease);
             return Ok(OpenedJournal::from_loaded(loaded, Box::new(journal)));
         }
         Err(HistoryError::NotFound(locator.to_owned()))
@@ -657,8 +829,7 @@ impl SessionRepository for SqliteSessionRepo {
                 .await
                 .map_err(|err| HistoryError::Storage(format!("JSONL read task failed: {err}")))?;
         }
-        let opened = self.open(locator).await?;
-        let (header, state) = opened.into_state()?;
+        let (header, state) = self.load_readonly_state(locator)?;
         Ok(state.document(&header))
     }
 
@@ -675,6 +846,7 @@ impl SessionRepository for SqliteSessionRepo {
             return self.jsonl_fallback_repo().fork(fork).await;
         }
 
+        let lease = self.acquire_default_lease(&fork.header().id)?;
         let target_key = self.storage_key_for(&fork.header().id);
         let now = unix_timestamp_ms();
         let insert = prepare_session_insert(
@@ -691,6 +863,7 @@ impl SessionRepository for SqliteSessionRepo {
             self.clone_arc(),
             target_key.clone(),
             None,
+            lease,
         ));
         let rollback_writer = Arc::clone(&self.writer);
         let rollback_key = target_key;
@@ -801,6 +974,7 @@ impl SessionRepository for SqliteSessionRepo {
         if self.find_by_id(&imported_header.id).await?.is_some() {
             imported_header.id = uuid::Uuid::now_v7().to_string();
         }
+        let lease = self.acquire_default_lease(&imported_header.id)?;
         let target_key = self.storage_key_for(&imported_header.id);
         let insert = prepare_session_insert(
             &imported_header,
@@ -816,6 +990,7 @@ impl SessionRepository for SqliteSessionRepo {
             self.clone_arc(),
             target_key.clone(),
             None,
+            lease,
         ));
         let rollback_writer = Arc::clone(&self.writer);
         let rollback_key = target_key;

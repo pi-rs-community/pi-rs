@@ -1486,3 +1486,73 @@ async fn rpc_bash_command_is_gated_by_permission_controller() {
         .unwrap();
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rpc_event_stream_delivers_pre_reload_events_after_old_generation_drops() {
+    let (writer, raw_output) = tokio::io::duplex(4);
+    let mut output = BufReader::new(raw_output);
+    let rpc_output = RpcOutput::with_writer(writer);
+    let stream = Arc::new(crate::events::RpcEventStream::with_high_watermark(
+        rpc_output.clone(),
+        64,
+    ));
+
+    let stream_for_factory = Arc::clone(&stream);
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let stream_for_factory = Arc::clone(&stream_for_factory);
+        async move {
+            let runtime = PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            Ok(
+                PreparedSessionGeneration::new(runtime, SessionOptions::default()).bind_generation(
+                    move |generation| {
+                        stream_for_factory.bind(&generation);
+                    },
+                ),
+            )
+        }
+    });
+
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let old_weak = session.current_generation().downgrade();
+
+    // Fill the tiny 4-byte duplex pipe so the background pump task blocks inside `output.flush().await`.
+    rpc_output
+        .enqueue(json!({"type":"filler","pad":"0123456789abcdef"}))
+        .unwrap();
+    tokio::task::yield_now().await;
+
+    // Emit a non-PluginNotice event (`thinking_level_changed`) on generation 0, then reload so
+    // generation 0 is retired and its strong Arc drops completely BEFORE the pump drains it.
+    session
+        .config()
+        .set_thinking_level(pi_core::ThinkingLevel::High)
+        .await
+        .unwrap();
+    session.reload().await.unwrap();
+    assert!(
+        old_weak.upgrade().is_none(),
+        "retired generation 0 must be dropped immediately after reload"
+    );
+
+    // Drain the duplex output and verify `thinking_level_changed` was NOT silently dropped.
+    let first = record(&mut output).await;
+    assert_eq!(first["type"], "filler");
+    let second = tokio::time::timeout(Duration::from_millis(500), record(&mut output))
+        .await
+        .expect("thinking_level_changed frame should not be lost after old generation drops");
+    assert_eq!(second["type"], "thinking_level_changed");
+    assert_eq!(second["level"], "high");
+
+    stream.close();
+    manager.shutdown().await.unwrap();
+}

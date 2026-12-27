@@ -316,10 +316,11 @@ impl EntryArena {
                         )
                         .map_err(HistoryError::from)?,
                     );
-                    if !compaction.retained_tail.is_empty() {
-                        messages.extend(compaction.retained_tail.iter().cloned());
-                    } else if idx == 0
+                    if idx == 0
                         && let Some(cp) = hit_checkpoint
+                        && !cp.retained_ids.is_empty()
+                        && (compaction.retained_tail.is_empty()
+                            || cp.retained_ids.len() == compaction.retained_tail.len())
                     {
                         for &ret_id in cp.retained_ids.iter() {
                             let ret_node = self.visit_node(ret_id)?;
@@ -329,6 +330,8 @@ impl EntryArena {
                                 &mut messages,
                             )?;
                         }
+                    } else if !compaction.retained_tail.is_empty() {
+                        messages.extend(compaction.retained_tail.iter().cloned());
                     }
                 }
                 _ => {

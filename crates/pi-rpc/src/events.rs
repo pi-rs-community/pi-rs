@@ -9,7 +9,6 @@ use pi_session::{
 };
 use serde_json::json;
 
-use crate::json_wire::session_event_json;
 use crate::output::RpcOutput;
 
 /// Batch backpressure watermark on [`pi_session::EventRingBuffer`] for RPC event projection.
@@ -87,15 +86,15 @@ impl RpcEventStream {
                     if ring_closed || closed.load(Ordering::Acquire) {
                         break;
                     }
-                    let has_more = {
+                    let wait_after_seq = {
                         let guard = state.lock();
-                        guard
-                            .cursor
-                            .as_ref()
-                            .is_some_and(|c| c.seq() < ring.head_seq())
+                        guard.cursor.as_ref().and_then(|c| {
+                            let seq = c.seq();
+                            (seq >= ring.head_seq()).then_some(seq)
+                        })
                     };
-                    if !has_more {
-                        ring.wait_for_data().await;
+                    if let Some(seen_seq) = wait_after_seq {
+                        ring.wait_for_data_after(seen_seq).await;
                     }
                 }
             }));
@@ -188,7 +187,8 @@ fn drain_cursor_locked(
                             fallback_weak
                                 .as_ref()
                                 .and_then(WeakGenerationHandle::upgrade)
-                        });
+                        })
+                        .or_else(|| cursor.ring().latest_generation());
                     let value = match payload {
                         AgentSessionEvent::PluginNotice { message, level } => Some(json!({
                             "type": "extension_ui_request",
@@ -197,24 +197,19 @@ fn drain_cursor_locked(
                             "message": message,
                             "notifyType": level,
                         })),
-                        other => {
-                            let Some(ref generation) = generation else {
-                                continue;
-                            };
-                            match session_event_json(
-                                other.clone(),
-                                generation,
-                                ev.run_id.as_deref(),
-                            ) {
-                                Ok(value) => value,
-                                Err(error) => Some(json!({
-                                    "type": "extension_error",
-                                    "extensionPath": "pi-rs/json-wire",
-                                    "event": "projection",
-                                    "error": error,
-                                })),
-                            }
-                        }
+                        other => match crate::json_wire::session_event_json_optional_generation(
+                            other.clone(),
+                            generation.as_ref(),
+                            ev.run_id.as_deref(),
+                        ) {
+                            Ok(value) => value,
+                            Err(error) => Some(json!({
+                                "type": "extension_error",
+                                "extensionPath": "pi-rs/json-wire",
+                                "event": "projection",
+                                "error": error,
+                            })),
+                        },
                     };
                     if let Some(value) = value {
                         if let Err(err) = output.enqueue(value) {

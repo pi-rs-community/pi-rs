@@ -228,3 +228,6 @@ opt-level = 1
 
 [profile.dev.package.djs-libm]
 opt-level = 1
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2

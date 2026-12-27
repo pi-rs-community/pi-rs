@@ -1,13 +1,15 @@
 //! Dedicated group-commit SQLite writer thread coalescing concurrent `Buffered` and
 //! `Durable` session mutations into single `BEGIN IMMEDIATE ... COMMIT` WAL batches.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
+use parking_lot::Mutex;
 use pi_core::time::unix_timestamp_ms;
 use pi_session_core::{
     HistoryError, SESSION_SCHEMA_VERSION, SessionEntry, SessionFact, SessionHeader,
-    SessionMutation, validate_header, validate_session_id,
+    SessionMutation, SessionRecord, validate_header, validate_session_id,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tokio::sync::oneshot;
@@ -67,7 +69,6 @@ pub(crate) struct LegacyImportItem {
 enum Reply<T> {
     Async(oneshot::Sender<Result<T, HistoryError>>),
     Sync(mpsc::SyncSender<Result<T, HistoryError>>),
-    Ignore,
 }
 
 impl<T> Reply<T> {
@@ -79,7 +80,6 @@ impl<T> Reply<T> {
             Self::Sync(tx) => {
                 let _ = tx.send(value);
             }
-            Self::Ignore => {}
         }
     }
 }
@@ -132,9 +132,12 @@ enum WriteCommand {
     },
 }
 
+type LeaseRefKey = (String, String, String, u32);
+
 #[derive(Debug)]
 pub struct SqliteWriterHandle {
     tx: mpsc::Sender<WriteCommand>,
+    local_lease_refs: Mutex<HashMap<LeaseRefKey, usize>>,
 }
 
 impl SqliteWriterHandle {
@@ -181,7 +184,10 @@ impl SqliteWriterHandle {
             HistoryError::Storage(format!("pi-sqlite-writer startup channel closed: {err}"))
         })??;
 
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            local_lease_refs: Mutex::new(HashMap::new()),
+        })
     }
 
     pub(crate) async fn insert_session(
@@ -225,11 +231,15 @@ impl SqliteWriterHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(WriteCommand::DeleteSession {
-                locator_key_or_id,
+                locator_key_or_id: locator_key_or_id.clone(),
                 reply: Reply::Async(tx),
             })
             .map_err(|_| writer_closed_err())?;
-        rx.await.map_err(|_| writer_closed_err())?
+        let deleted = rx.await.map_err(|_| writer_closed_err())??;
+        if deleted {
+            self.purge_local_lease_refs_matching(&locator_key_or_id);
+        }
+        Ok(deleted)
     }
 
     pub(crate) fn delete_session_sync(
@@ -239,11 +249,15 @@ impl SqliteWriterHandle {
         let (tx, rx) = mpsc::sync_channel(1);
         self.tx
             .send(WriteCommand::DeleteSession {
-                locator_key_or_id,
+                locator_key_or_id: locator_key_or_id.clone(),
                 reply: Reply::Sync(tx),
             })
             .map_err(|_| writer_closed_err())?;
-        rx.recv().map_err(|_| writer_closed_err())?
+        let deleted = rx.recv().map_err(|_| writer_closed_err())??;
+        if deleted {
+            self.purge_local_lease_refs_matching(&locator_key_or_id);
+        }
+        Ok(deleted)
     }
 
     pub(crate) fn import_legacy_batch_sync(
@@ -271,6 +285,12 @@ impl SqliteWriterHandle {
         pid: u32,
         ttl_ms: i64,
     ) -> Result<SessionLeaseInfo, HistoryError> {
+        let key: LeaseRefKey = (
+            session_id.clone(),
+            holder_kind.as_str().to_owned(),
+            holder_id.clone(),
+            pid,
+        );
         let (tx, rx) = mpsc::sync_channel(1);
         self.tx
             .send(WriteCommand::AcquireLease {
@@ -282,7 +302,9 @@ impl SqliteWriterHandle {
                 reply: Reply::Sync(tx),
             })
             .map_err(|_| writer_closed_err())?;
-        rx.recv().map_err(|_| writer_closed_err())?
+        let info = rx.recv().map_err(|_| writer_closed_err())??;
+        *self.local_lease_refs.lock().entry(key).or_insert(0) += 1;
+        Ok(info)
     }
 
     pub(crate) fn renew_lease_sync(
@@ -307,13 +329,29 @@ impl SqliteWriterHandle {
         rx.recv().map_err(|_| writer_closed_err())?
     }
 
-    pub(crate) fn release_lease_sync(
+    pub(crate) fn release_lease_ref_sync(
         &self,
         session_id: String,
         holder_kind: LeaseHolderKind,
         holder_id: String,
         pid: u32,
     ) -> Result<bool, HistoryError> {
+        let key: LeaseRefKey = (
+            session_id.clone(),
+            holder_kind.as_str().to_owned(),
+            holder_id.clone(),
+            pid,
+        );
+        {
+            let mut refs = self.local_lease_refs.lock();
+            if let Some(count) = refs.get_mut(&key) {
+                if *count > 1 {
+                    *count -= 1;
+                    return Ok(true);
+                }
+                refs.remove(&key);
+            }
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         self.tx
             .send(WriteCommand::ReleaseLease {
@@ -327,19 +365,12 @@ impl SqliteWriterHandle {
         rx.recv().map_err(|_| writer_closed_err())?
     }
 
-    pub(crate) fn release_lease_fire_and_forget(
-        &self,
-        session_id: String,
-        holder_kind: LeaseHolderKind,
-        holder_id: String,
-        pid: u32,
-    ) {
-        let _ = self.tx.send(WriteCommand::ReleaseLease {
-            session_id,
-            holder_kind,
-            holder_id,
-            pid,
-            reply: Reply::Ignore,
+    fn purge_local_lease_refs_matching(&self, locator_key_or_id: &str) {
+        let suffix = format!("/{locator_key_or_id}");
+        self.local_lease_refs.lock().retain(|(sid, _, _, _), _| {
+            sid != locator_key_or_id
+                && !locator_key_or_id.ends_with(&format!("/{sid}"))
+                && !sid.ends_with(&suffix)
         });
     }
 
@@ -527,25 +558,42 @@ fn exec_insert_session(
     insert: &PreparedSessionInsert,
     replace_if_newer: bool,
 ) -> Result<bool, HistoryError> {
-    let existing: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT storage_key, updated_at_ms FROM sessions WHERE session_id = ?1 OR storage_key = ?2",
-            params![insert.session_id, insert.storage_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|err| sqlite_err("failed to check existing session", err))?;
-
-    if let Some((existing_key, existing_updated)) = existing {
-        if !replace_if_newer {
-            return Err(HistoryError::AlreadyExists(existing_key));
+    let existing_rows: Vec<(String, String, i64)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT session_id, storage_key, updated_at_ms
+                 FROM sessions
+                 WHERE session_id = ?1 OR storage_key = ?2",
+            )
+            .map_err(|err| sqlite_err("failed to prepare existing session lookup", err))?;
+        let rows = stmt
+            .query_map(params![insert.session_id, insert.storage_key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|err| sqlite_err("failed to check existing session", err))?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected
+                .push(row.map_err(|err| sqlite_err("failed to decode existing session", err))?);
         }
-        if existing_updated >= insert.updated_at_ms {
+        collected
+    };
+
+    if !existing_rows.is_empty() {
+        if !replace_if_newer {
+            return Err(HistoryError::AlreadyExists(existing_rows[0].1.clone()));
+        }
+        let max_existing_updated = existing_rows
+            .iter()
+            .map(|(_, _, ts)| *ts)
+            .max()
+            .unwrap_or(i64::MIN);
+        if max_existing_updated >= insert.updated_at_ms {
             return Ok(false);
         }
         conn.execute(
-            "DELETE FROM sessions WHERE session_id = ?1",
-            params![insert.session_id],
+            "DELETE FROM sessions WHERE session_id = ?1 OR storage_key = ?2",
+            params![insert.session_id, insert.storage_key],
         )
         .map_err(|err| sqlite_err("failed to replace older imported session", err))?;
     }
@@ -687,18 +735,37 @@ fn exec_insert_encoded_mutations(
 }
 
 fn exec_delete_session(conn: &Connection, locator_key_or_id: &str) -> Result<bool, HistoryError> {
+    let matched_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT session_id FROM sessions WHERE storage_key = ?1 OR session_id = ?1",
+            )
+            .map_err(|err| sqlite_err("failed to prepare session delete lookup", err))?;
+        let rows = stmt
+            .query_map(params![locator_key_or_id], |row| row.get(0))
+            .map_err(|err| sqlite_err("failed to lookup session before delete", err))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(|err| sqlite_err("failed to decode session_id for delete", err))?);
+        }
+        ids
+    };
     let changed = conn
         .execute(
             "DELETE FROM sessions WHERE storage_key = ?1 OR session_id = ?1",
             params![locator_key_or_id],
         )
         .map_err(|err| sqlite_err("failed to delete session", err))?;
-    if changed > 0 {
+    for sid in &matched_ids {
         let _ = conn.execute(
             "DELETE FROM session_leases WHERE session_id = ?1",
-            params![locator_key_or_id],
+            params![sid],
         );
     }
+    let _ = conn.execute(
+        "DELETE FROM session_leases WHERE session_id = ?1",
+        params![locator_key_or_id],
+    );
     Ok(changed > 0)
 }
 
@@ -725,6 +792,15 @@ fn exec_import_legacy_batch(
                 ])
                 .map_err(|err| sqlite_err("failed to record imported_jsonl_files row", err))?;
             imported += 1;
+        } else {
+            mark_stmt
+                .execute(params![item.path, item.mtime_ns, item.size, ""])
+                .map_err(|err| {
+                    sqlite_err(
+                        "failed to record skipped corrupt imported_jsonl_files row",
+                        err,
+                    )
+                })?;
         }
     }
     Ok(imported)
@@ -881,11 +957,40 @@ pub(crate) fn encode_mutations_for_sqlite(
 ) -> Result<Vec<EncodedMutation>, HistoryError> {
     let mut out = Vec::with_capacity(mutations.len());
     for mutation in mutations {
-        let payload_json = serde_json::to_string(mutation).map_err(|err| {
-            HistoryError::InvalidPayload(format!("failed to serialize session mutation: {err}"))
-        })?;
         match mutation {
             SessionMutation::Entry { lane, record } => {
+                let payload_json = if let SessionEntry::Compaction(compaction) =
+                    record.entry.as_ref()
+                    && !compaction.retained_tail.is_empty()
+                    && compaction.retained_entry_ids.len() == compaction.retained_tail.len()
+                    && compaction.retained_entry_ids.iter().all(Option::is_some)
+                {
+                    let mut slim = (**compaction).clone();
+                    slim.retained_tail = Vec::new();
+                    let slim_record = Arc::new(SessionRecord {
+                        seq: record.seq,
+                        id: record.id.clone(),
+                        parent_id: record.parent_id.clone(),
+                        timestamp_ms: record.timestamp_ms,
+                        entry: Arc::new(SessionEntry::compaction(slim)),
+                        raw: None,
+                    });
+                    let slim_mutation = SessionMutation::Entry {
+                        lane: lane.clone(),
+                        record: slim_record,
+                    };
+                    serde_json::to_string(&slim_mutation).map_err(|err| {
+                        HistoryError::InvalidPayload(format!(
+                            "failed to serialize slimmed compaction mutation: {err}"
+                        ))
+                    })?
+                } else {
+                    serde_json::to_string(mutation).map_err(|err| {
+                        HistoryError::InvalidPayload(format!(
+                            "failed to serialize session mutation: {err}"
+                        ))
+                    })?
+                };
                 out.push(EncodedMutation::Entry {
                     seq: record.seq as i64,
                     entry_id: record.id.clone(),
@@ -897,6 +1002,11 @@ pub(crate) fn encode_mutations_for_sqlite(
                 });
             }
             SessionMutation::Record { record } => {
+                let payload_json = serde_json::to_string(mutation).map_err(|err| {
+                    HistoryError::InvalidPayload(format!(
+                        "failed to serialize session mutation: {err}"
+                    ))
+                })?;
                 out.push(EncodedMutation::LaneRecord {
                     seq: record.seq as i64,
                     record_id: Some(record.id.clone()),
@@ -907,6 +1017,11 @@ pub(crate) fn encode_mutations_for_sqlite(
                 });
             }
             SessionMutation::Lane { seq, lane, .. } => {
+                let payload_json = serde_json::to_string(mutation).map_err(|err| {
+                    HistoryError::InvalidPayload(format!(
+                        "failed to serialize session mutation: {err}"
+                    ))
+                })?;
                 out.push(EncodedMutation::LaneRecord {
                     seq: *seq as i64,
                     record_id: None,
@@ -917,6 +1032,11 @@ pub(crate) fn encode_mutations_for_sqlite(
                 });
             }
             SessionMutation::Fact { seq, fact } => {
+                let payload_json = serde_json::to_string(mutation).map_err(|err| {
+                    HistoryError::InvalidPayload(format!(
+                        "failed to serialize session mutation: {err}"
+                    ))
+                })?;
                 out.push(EncodedMutation::LaneRecord {
                     seq: *seq as i64,
                     record_id: None,

@@ -2876,3 +2876,41 @@ async fn product_session_factory_defaults_repository_sessions_to_sqlite_wal_stor
 
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn product_session_factory_surfaces_corrupt_sqlite_db_instead_of_silent_jsonl_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let project = directory.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+
+    // Corrupt `<agent_dir>/sessions.db` on disk.
+    std::fs::write(agent_dir.join("sessions.db"), b"NOT_A_VALID_SQLITE_HEADER").unwrap();
+
+    let config = native_only_config(&project, &agent_dir);
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new());
+    let manager = SessionManager::new(factory);
+
+    let result = manager
+        .create_session(
+            crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+                pi_session::CreateSessionOptions::repository(),
+                &project,
+            )
+            .unwrap(),
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "corrupt sessions.db must fail loudly instead of silently splitting history into .jsonl"
+    );
+}

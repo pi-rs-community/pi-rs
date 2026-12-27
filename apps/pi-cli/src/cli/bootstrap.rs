@@ -275,43 +275,54 @@ pub(crate) async fn prepare_session_launch(
 
     config.session_path = session_path;
     let mut sqlite_resumed = None;
-    if !session_exists && use_sqlite_default && config.agent_dir.join("sessions.db").exists() {
+    if !session_exists
+        && use_sqlite_default
+        && (cli.session_id.is_some() || cli.continue_session)
+        && (config.agent_dir.join("sessions.db").exists()
+            || config.agent_dir.join("sessions").exists())
+    {
         use pi_session::SessionRepository;
-        if let Ok(repo) = pi_coding::SqliteSessionRepo::open(
+        let repo = pi_coding::SqliteSessionRepo::open_with_lease_owner(
             config.agent_dir.join("sessions.db"),
             Some(&config.agent_dir.join("sessions")),
-        ) {
-            if let Some(ref exact_id) = cli.session_id {
-                if let Ok(opened) = repo.open(exact_id).await {
+            pi_coding::LeaseHolderKind::Cli,
+            "cli",
+            60_000,
+        )
+        .map_err(|err| err.to_string())?;
+        if let Some(ref exact_id) = cli.session_id {
+            match repo.open(exact_id).await {
+                Ok(opened) => {
                     sqlite_resumed = Some(opened);
                 }
-            } else if cli.continue_session
-                && let Ok(summaries) = repo.list().await
+                Err(pi_session::HistoryError::NotFound(_)) => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        } else if cli.continue_session {
+            let summaries = repo.list().await.map_err(|err| err.to_string())?;
+            let target_cwd = comparable_cwd(&config.cwd);
+            let target_preset = config.workspace_preset.as_deref();
+            let matched = summaries.into_iter().find(|summary| {
+                let (preset, _) =
+                    pi_coding::parse_workspace_preset_metadata(summary.metadata.as_deref());
+                if target_preset.is_some() {
+                    preset.as_deref() == target_preset
+                } else {
+                    preset.is_none()
+                        && summary
+                            .wire_fields
+                            .get(pi_coding::WORKSPACE_WIRE_CWD_KEY)
+                            .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok())
+                            .is_some_and(|saved_cwd: PathBuf| {
+                                comparable_cwd(saved_cwd.as_path()) == target_cwd
+                            })
+                }
+            });
+            if let Some(summary) = matched
+                && let Some(ref key) = summary.storage_key
             {
-                let target_cwd = comparable_cwd(&config.cwd);
-                let target_preset = config.workspace_preset.as_deref();
-                let matched = summaries.into_iter().find(|summary| {
-                    let (preset, _) =
-                        pi_coding::parse_workspace_preset_metadata(summary.metadata.as_deref());
-                    if target_preset.is_some() {
-                        preset.as_deref() == target_preset
-                    } else {
-                        preset.is_none()
-                            && summary
-                                .wire_fields
-                                .get(pi_coding::WORKSPACE_WIRE_CWD_KEY)
-                                .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok())
-                                .is_some_and(|saved_cwd: PathBuf| {
-                                    comparable_cwd(saved_cwd.as_path()) == target_cwd
-                                })
-                    }
-                });
-                if let Some(summary) = matched
-                    && let Some(ref key) = summary.storage_key
-                    && let Ok(opened) = repo.open(key).await
-                {
-                    sqlite_resumed = Some(opened);
-                }
+                let opened = repo.open(key).await.map_err(|err| err.to_string())?;
+                sqlite_resumed = Some(opened);
             }
         }
     }

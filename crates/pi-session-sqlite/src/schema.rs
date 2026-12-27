@@ -93,7 +93,7 @@ pub fn init_writer_connection(conn: &Connection) -> Result<(), HistoryError> {
             path TEXT PRIMARY KEY,
             mtime_ns INTEGER NOT NULL,
             size INTEGER NOT NULL,
-            session_id TEXT NOT NULL
+            session_id TEXT NOT NULL DEFAULT ''
         );
         ",
     )

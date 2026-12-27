@@ -722,7 +722,7 @@ pub enum PromptStreamEvent {
 
 /// Cancel-safe async [`Stream`] of [`PromptStreamEvent`]s.
 pub struct PromptStream {
-    rx: mpsc::UnboundedReceiver<Result<PromptStreamEvent, PiError>>,
+    rx: mpsc::Receiver<Result<PromptStreamEvent, PiError>>,
     cancel_on_drop: AbortHandle,
 }
 
@@ -740,46 +740,41 @@ impl Drop for PromptStream {
     }
 }
 
-fn emit_prompt_stream_event(
-    tx: &mpsc::UnboundedSender<Result<PromptStreamEvent, PiError>>,
-    session_event: AgentSessionEvent,
-) {
+const PROMPT_STREAM_HIGH_WATERMARK: usize = 256;
+
+fn map_prompt_stream_event(session_event: AgentSessionEvent) -> Option<PromptStreamEvent> {
     let AgentSessionEvent::Agent(event) = session_event else {
-        return;
+        return None;
     };
     match *event {
         AgentEvent::MessageUpdate { update, .. } => match update.as_ref() {
             StreamEvent::TextDelta { delta, .. } if !delta.is_empty() => {
-                let _ = tx.send(Ok(PromptStreamEvent::TextDelta(delta.clone())));
+                Some(PromptStreamEvent::TextDelta(delta.clone()))
             }
             StreamEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
-                let _ = tx.send(Ok(PromptStreamEvent::ThinkingDelta(delta.clone())));
+                Some(PromptStreamEvent::ThinkingDelta(delta.clone()))
             }
-            _ => {}
+            _ => None,
         },
         AgentEvent::ToolExecutionStart {
             tool_call_id,
             tool_name,
             ..
-        } => {
-            let _ = tx.send(Ok(PromptStreamEvent::ToolStart {
-                tool_call_id,
-                tool_name,
-            }));
-        }
+        } => Some(PromptStreamEvent::ToolStart {
+            tool_call_id,
+            tool_name,
+        }),
         AgentEvent::ToolExecutionEnd {
             tool_call_id,
             tool_name,
             is_error,
             ..
-        } => {
-            let _ = tx.send(Ok(PromptStreamEvent::ToolEnd {
-                tool_call_id,
-                tool_name,
-                is_error,
-            }));
-        }
-        _ => {}
+        } => Some(PromptStreamEvent::ToolEnd {
+            tool_call_id,
+            tool_name,
+            is_error,
+        }),
+        _ => None,
     }
 }
 
@@ -788,10 +783,10 @@ fn spawn_prompt_stream(
     session: Session,
     input: SessionInput,
 ) -> PromptStream {
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(PROMPT_STREAM_HIGH_WATERMARK);
     let (cancel_on_drop, signal) = AbortHandle::new();
     let mut cursor = session.subscribe(pi_session::CursorDeliveryMode::LosslessBackpressured {
-        high_watermark: 2_048,
+        high_watermark: PROMPT_STREAM_HIGH_WATERMARK,
     });
 
     tokio::spawn(async move {
@@ -801,22 +796,34 @@ fn spawn_prompt_stream(
                 input,
                 signal.clone()
             ));
+            let mut cursor_open = true;
             loop {
                 tokio::select! {
                     biased;
-                    update = cursor.recv() => {
-                        if let Some(pi_session::SessionStreamUpdate::Event(ev)) = update
-                            && let pi_session::SessionStreamPayload::Event(ref payload) = ev.payload
-                        {
-                            emit_prompt_stream_event(&tx, payload.clone());
+                    update = cursor.recv(), if cursor_open => {
+                        match update {
+                            Some(pi_session::SessionStreamUpdate::Event(ev)) => {
+                                if let pi_session::SessionStreamPayload::Event(ref payload) = ev.payload
+                                    && let Some(mapped) = map_prompt_stream_event(payload.clone())
+                                    && tx.send(Ok(mapped)).await.is_err()
+                                {
+                                    break Err(PiError::Aborted);
+                                }
+                            }
+                            Some(pi_session::SessionStreamUpdate::Reset { .. }) => {}
+                            None => {
+                                cursor_open = false;
+                            }
                         }
                     }
                     res = &mut prompt_fut => {
                         while let Some(update) = cursor.try_recv() {
                             if let pi_session::SessionStreamUpdate::Event(ev) = update
                                 && let pi_session::SessionStreamPayload::Event(ref payload) = ev.payload
+                                && let Some(mapped) = map_prompt_stream_event(payload.clone())
+                                && tx.send(Ok(mapped)).await.is_err()
                             {
-                                emit_prompt_stream_event(&tx, payload.clone());
+                                break;
                             }
                         }
                         break res;
@@ -830,10 +837,10 @@ fn spawn_prompt_stream(
         if !signal.is_aborted() {
             match result {
                 Ok(response) => {
-                    let _ = tx.send(Ok(PromptStreamEvent::Done(response)));
+                    let _ = tx.send(Ok(PromptStreamEvent::Done(response))).await;
                 }
                 Err(err) => {
-                    let _ = tx.send(Err(err));
+                    let _ = tx.send(Err(err)).await;
                 }
             }
         }

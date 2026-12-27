@@ -78,12 +78,12 @@ impl SessionLease {
         Ok(())
     }
 
-    /// Explicitly releases this lease and returns `Ok(true)` if the row was still owned by it.
+    /// Explicitly releases this lease and returns `Ok(true)` if the lease handle was active.
     pub fn release(mut self) -> Result<bool, HistoryError> {
         let Some(writer) = self.writer.take() else {
             return Ok(false);
         };
-        writer.release_lease_sync(
+        writer.release_lease_ref_sync(
             self.info.session_id.clone(),
             self.info.holder_kind.clone(),
             self.info.holder_id.clone(),
@@ -95,7 +95,7 @@ impl SessionLease {
 impl Drop for SessionLease {
     fn drop(&mut self) {
         if let Some(writer) = self.writer.take() {
-            writer.release_lease_fire_and_forget(
+            let _ = writer.release_lease_ref_sync(
                 self.info.session_id.clone(),
                 self.info.holder_kind.clone(),
                 self.info.holder_id.clone(),

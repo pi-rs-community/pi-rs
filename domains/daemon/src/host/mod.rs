@@ -136,6 +136,7 @@ struct CachedDaemonSession {
     thread: ThreadKey,
     session: Session,
     kind: CachedSessionKind,
+    sqlite_lease: Option<Arc<Mutex<Option<pi_coding::SessionLease>>>>,
     use_subagent_origin: bool,
     last_target: OutboxTarget,
     last_active_at: Instant,
@@ -229,6 +230,7 @@ pub struct DaemonSessionRunner {
     approvals: ApprovalService,
     worktrees: ManagedWorktreeService,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
+    sqlite_lease_repo: Option<Arc<pi_coding::SqliteSessionRepo>>,
     owner_manager: SessionManager,
     guest_manager: SessionManager,
     idle_ttl: Duration,
@@ -462,6 +464,23 @@ impl DaemonSessionRunner {
             .prompt_debounce_ms
             .unwrap_or(0);
 
+        let sqlite_lease_repo = match pi_coding::SqliteSessionRepo::open_with_lease_owner(
+            config.agent_dir.join("sessions.db"),
+            Some(&config.agent_dir.join("sessions")),
+            pi_coding::LeaseHolderKind::Daemon,
+            "daemon",
+            60_000,
+        ) {
+            Ok(repo) => Some(repo),
+            Err(err) => {
+                eprintln!(
+                    "pi-daemon: could not open {} for cross-process session leases: {err}",
+                    config.agent_dir.join("sessions.db").display()
+                );
+                None
+            }
+        };
+
         Ok(Self {
             base_config: config,
             owner_config,
@@ -479,6 +498,7 @@ impl DaemonSessionRunner {
             approvals,
             worktrees,
             budget_service,
+            sqlite_lease_repo,
             owner_manager,
             guest_manager,
             idle_ttl: DEFAULT_DAEMON_SESSION_IDLE_TTL,
@@ -1031,6 +1051,20 @@ impl DaemonSessionRunner {
         } else {
             let _ = self.owner_manager.close_session(&entry.session).await;
         }
+        if let (Some(repo), Some(jsonl_path)) =
+            (&self.sqlite_lease_repo, entry.standard_jsonl_path())
+            && jsonl_path.exists()
+        {
+            let _ = repo.sync_jsonl_file(jsonl_path);
+        }
+        if let Some(ref lease_slot) = entry.sqlite_lease
+            && let Some(lease) = lease_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = lease.release();
+        }
     }
 
     /// Closes and evicts idle sessions from memory whose idle time has reached `self.idle_ttl`,
@@ -1140,12 +1174,31 @@ impl DaemonSessionRunner {
 
     /// Gracefully closes all cached daemon sessions.
     pub async fn shutdown(&self) -> Result<(), DaemonError> {
-        self.cache
+        let cached_entries: Vec<CachedDaemonSession> = self
+            .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
         let owner_res = self.owner_manager.shutdown().await;
         let guest_res = self.guest_manager.shutdown().await;
+        for entry in &cached_entries {
+            if let (Some(repo), Some(jsonl_path)) =
+                (&self.sqlite_lease_repo, entry.standard_jsonl_path())
+                && jsonl_path.exists()
+            {
+                let _ = repo.sync_jsonl_file(jsonl_path);
+            }
+            if let Some(ref lease_slot) = entry.sqlite_lease
+                && let Some(lease) = lease_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            {
+                let _ = lease.release();
+            }
+        }
         owner_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
         guest_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
         Ok(())
@@ -1375,6 +1428,7 @@ impl DaemonSessionRunner {
             thread: thread.clone(),
             session,
             kind: CachedSessionKind::Guest { state: guest_state },
+            sqlite_lease: None,
             use_subagent_origin: true,
             last_target: run_ctx.target().clone(),
             last_active_at: Instant::now(),
@@ -1420,6 +1474,13 @@ impl DaemonSessionRunner {
             if let Some(existing) = guard.get_mut(thread) {
                 if !existing.is_guest() && existing.use_subagent_origin == use_subagent_origin {
                     existing.last_active_at = Instant::now();
+                    if let Some(ref slot) = existing.sqlite_lease
+                        && let Some(ref mut lease) = *slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    {
+                        let _ = lease.renew(60_000);
+                    }
                     return Ok(existing.clone());
                 }
                 guard.remove(thread)
@@ -1591,6 +1652,27 @@ impl DaemonSessionRunner {
         }
 
         let session_id = session.id();
+        let sqlite_lease = if let Some(ref repo) = self.sqlite_lease_repo {
+            match repo.acquire_lease(
+                &session_id,
+                pi_coding::LeaseHolderKind::Daemon,
+                "daemon",
+                60_000,
+            ) {
+                Ok(lease) => {
+                    if jsonl_path.exists() {
+                        let _ = repo.sync_jsonl_file(&jsonl_path);
+                    }
+                    Some(Arc::new(Mutex::new(Some(lease))))
+                }
+                Err(err) => {
+                    let _ = self.owner_manager.close_session(&session).await;
+                    return Err(DaemonError::TransientStorage(err.to_string()));
+                }
+            }
+        } else {
+            None
+        };
         state.set_session_id_hint(session_id.clone());
         self.record_thread_binding_with_manual(
             thread,
@@ -1603,6 +1685,7 @@ impl DaemonSessionRunner {
             thread: thread.clone(),
             session,
             kind: CachedSessionKind::Standard { state, jsonl_path },
+            sqlite_lease,
             use_subagent_origin,
             last_target: run_ctx.target().clone(),
             last_active_at: Instant::now(),

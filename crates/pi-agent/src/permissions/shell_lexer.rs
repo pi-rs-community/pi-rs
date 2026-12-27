@@ -12,6 +12,7 @@ use std::ops::Range;
 pub enum ShellLexError {
     UnterminatedSingleQuote,
     UnterminatedAnsiSingleQuote,
+    InvalidAnsiEscape,
     UnterminatedDoubleQuote,
     UnterminatedBacktick,
     UnterminatedParen,
@@ -55,6 +56,7 @@ pub enum ShellToken {
         value: String,
         has_unquoted_glob_or_brace: bool,
         has_unquoted_var_expansion: bool,
+        has_ansi_c_quote: bool,
         substitutions: Vec<String>,
     },
     Operator {
@@ -110,6 +112,7 @@ impl ShellLexer {
         let mut word_buf = String::new();
         let mut has_glob = false;
         let mut has_var = false;
+        let has_ansi_c_quote = std::cell::Cell::new(false);
         let mut word_subs: Vec<String> = Vec::new();
 
         let flush_word = |tokens: &mut Vec<ShellToken>,
@@ -125,6 +128,7 @@ impl ShellLexer {
                     value: std::mem::take(word_buf),
                     has_unquoted_glob_or_brace: std::mem::replace(has_glob, false),
                     has_unquoted_var_expansion: std::mem::replace(has_var, false),
+                    has_ansi_c_quote: has_ansi_c_quote.replace(false),
                     substitutions: std::mem::take(word_subs),
                 });
             }
@@ -321,6 +325,7 @@ impl ShellLexer {
                         word_buf.clear();
                         has_glob = false;
                         has_var = false;
+                        has_ansi_c_quote.set(false);
                         word_subs.clear();
                         let end = advance_redirect_op(bytes, idx);
                         tokens.push(ShellToken::Redirect { span: start..end });
@@ -415,9 +420,13 @@ impl ShellLexer {
                     idx += 1;
                 }
                 b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' => {
-                    // ANSI-C `$'...'` quoting: `\'` and `\\` are escaped inside the string!
+                    // ANSI-C `$'...'` quoting: decode full bash ANSI-C escapes (`\xHH`, `\NNN`,
+                    // `\uHHHH`, `\UHHHHHHHH`, `\cX`, control shorthands) so obfuscated flags
+                    // like `$'\x2dexec'` decode identically to bash (`-exec`).
+                    has_ansi_c_quote.set(true);
                     idx += 2;
                     let mut closed = false;
+                    let mut raw_bytes: Vec<u8> = Vec::new();
                     while idx < bytes.len() {
                         if bytes[idx] == b'\'' {
                             idx += 1;
@@ -435,21 +444,118 @@ impl ShellLexer {
                             let esc = cmd[idx..].chars().next().unwrap();
                             idx += esc.len_utf8();
                             match esc {
-                                'n' => word_buf.push('\n'),
-                                'r' => word_buf.push('\r'),
-                                't' => word_buf.push('\t'),
-                                '\'' => word_buf.push('\''),
-                                '"' => word_buf.push('"'),
-                                '\\' => word_buf.push('\\'),
-                                '0' => word_buf.push('\0'),
-                                other => word_buf.push(other),
+                                '0'..='7' => {
+                                    let mut val = (esc as u32) - ('0' as u32);
+                                    let mut count = 1usize;
+                                    while count < 3
+                                        && idx < bytes.len()
+                                        && matches!(bytes[idx], b'0'..=b'7')
+                                    {
+                                        val = (val * 8) + u32::from(bytes[idx] - b'0');
+                                        idx += 1;
+                                        count += 1;
+                                    }
+                                    raw_bytes.push((val & 0xff) as u8);
+                                }
+                                'x' => {
+                                    let mut val = 0u8;
+                                    let mut count = 0usize;
+                                    while count < 2
+                                        && idx < bytes.len()
+                                        && bytes[idx].is_ascii_hexdigit()
+                                    {
+                                        val = (val << 4) | ansi_hex_nibble(bytes[idx]);
+                                        idx += 1;
+                                        count += 1;
+                                    }
+                                    if count == 0 {
+                                        if strict {
+                                            return Err(ShellLexError::InvalidAnsiEscape);
+                                        }
+                                        flush_ansi_bytes(&mut raw_bytes, &mut word_buf, strict)?;
+                                        word_buf.push_str("\\x");
+                                    } else {
+                                        raw_bytes.push(val);
+                                    }
+                                }
+                                'u' | 'U' => {
+                                    flush_ansi_bytes(&mut raw_bytes, &mut word_buf, strict)?;
+                                    let max_digits = if esc == 'u' { 4 } else { 8 };
+                                    let mut val = 0u32;
+                                    let mut count = 0usize;
+                                    while count < max_digits
+                                        && idx < bytes.len()
+                                        && bytes[idx].is_ascii_hexdigit()
+                                    {
+                                        val = (val << 4) | u32::from(ansi_hex_nibble(bytes[idx]));
+                                        idx += 1;
+                                        count += 1;
+                                    }
+                                    if count == 0 {
+                                        if strict {
+                                            return Err(ShellLexError::InvalidAnsiEscape);
+                                        }
+                                        word_buf.push('\\');
+                                        word_buf.push(esc);
+                                    } else if let Some(ch) = char::from_u32(val) {
+                                        word_buf.push(ch);
+                                    } else if strict {
+                                        return Err(ShellLexError::InvalidAnsiEscape);
+                                    } else {
+                                        word_buf.push('\u{FFFD}');
+                                    }
+                                }
+                                'c' => {
+                                    flush_ansi_bytes(&mut raw_bytes, &mut word_buf, strict)?;
+                                    if idx >= bytes.len() {
+                                        if strict {
+                                            return Err(ShellLexError::InvalidAnsiEscape);
+                                        }
+                                        word_buf.push_str("\\c");
+                                        break;
+                                    }
+                                    let ctrl = cmd[idx..].chars().next().unwrap();
+                                    idx += ctrl.len_utf8();
+                                    if !ctrl.is_ascii() {
+                                        if strict {
+                                            return Err(ShellLexError::InvalidAnsiEscape);
+                                        }
+                                        word_buf.push_str("\\c");
+                                        word_buf.push(ctrl);
+                                    } else {
+                                        word_buf.push(((ctrl as u8) & 0x1f) as char);
+                                    }
+                                }
+                                _ => {
+                                    flush_ansi_bytes(&mut raw_bytes, &mut word_buf, strict)?;
+                                    match esc {
+                                        'a' => word_buf.push('\x07'),
+                                        'b' => word_buf.push('\x08'),
+                                        'e' | 'E' => word_buf.push('\x1b'),
+                                        'f' => word_buf.push('\x0c'),
+                                        'n' => word_buf.push('\n'),
+                                        'r' => word_buf.push('\r'),
+                                        't' => word_buf.push('\t'),
+                                        'v' => word_buf.push('\x0b'),
+                                        '\'' => word_buf.push('\''),
+                                        '"' => word_buf.push('"'),
+                                        '\\' => word_buf.push('\\'),
+                                        '?' => word_buf.push('?'),
+                                        other => {
+                                            word_buf.push('\\');
+                                            word_buf.push(other);
+                                        }
+                                    }
+                                }
                             }
                         } else {
+                            flush_ansi_bytes(&mut raw_bytes, &mut word_buf, strict)?;
                             let ch = cmd[idx..].chars().next().unwrap();
                             word_buf.push(ch);
                             idx += ch.len_utf8();
                         }
                     }
+                    flush_ansi_bytes(&mut raw_bytes, &mut word_buf, strict)?;
                     if !closed && strict {
                         return Err(ShellLexError::UnterminatedAnsiSingleQuote);
                     }
@@ -785,6 +891,38 @@ fn find_closing_paren(cmd: &str, content_start: usize, depth: u8) -> Option<usiz
     None
 }
 
+fn ansi_hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => unreachable!("pre-checked with is_ascii_hexdigit"),
+    }
+}
+
+fn flush_ansi_bytes(
+    raw_bytes: &mut Vec<u8>,
+    word_buf: &mut String,
+    strict: bool,
+) -> Result<(), ShellLexError> {
+    if raw_bytes.is_empty() {
+        return Ok(());
+    }
+    match std::str::from_utf8(raw_bytes) {
+        Ok(valid) => {
+            word_buf.push_str(valid);
+            raw_bytes.clear();
+            Ok(())
+        }
+        Err(_) if strict => Err(ShellLexError::InvalidAnsiEscape),
+        Err(_) => {
+            word_buf.push_str(&String::from_utf8_lossy(raw_bytes));
+            raw_bytes.clear();
+            Ok(())
+        }
+    }
+}
+
 fn find_closing_backtick(bytes: &[u8], content_start: usize) -> Option<usize> {
     let mut j = content_start;
     while j < bytes.len() {
@@ -798,4 +936,58 @@ fn find_closing_backtick(bytes: &[u8], content_start: usize) -> Option<usize> {
         j += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permissions::shell_classifier::{
+        is_safe_readonly_shell_command, tokenize_simple_shell_words,
+    };
+
+    #[test]
+    fn ansi_c_hex_octal_unicode_and_control_escapes_decode_flags_and_block_readonly_bypass() {
+        assert_eq!(
+            tokenize_simple_shell_words(r"find . $'\x2dexec' id \;"),
+            Some(vec![
+                "find".to_owned(),
+                ".".to_owned(),
+                "-exec".to_owned(),
+                "id".to_owned(),
+                ";".to_owned(),
+            ])
+        );
+        assert_eq!(
+            tokenize_simple_shell_words(r"git $'\055c' core.sshCommand=evil status"),
+            Some(vec![
+                "git".to_owned(),
+                "-c".to_owned(),
+                "core.sshCommand=evil".to_owned(),
+                "status".to_owned(),
+            ])
+        );
+        assert_eq!(
+            tokenize_simple_shell_words(r"git $'\u002dc' $'\U0000002dc'"),
+            Some(vec!["git".to_owned(), "-c".to_owned(), "-c".to_owned()])
+        );
+        assert_eq!(
+            tokenize_simple_shell_words(r"printf $'\z'"),
+            Some(vec!["printf".to_owned(), r"\z".to_owned()])
+        );
+
+        assert!(!is_safe_readonly_shell_command(r"find . $'\x2dexec' id \;"));
+        assert!(!is_safe_readonly_shell_command(
+            r"find . $'\055delete' -name '*.rs'"
+        ));
+        assert!(!is_safe_readonly_shell_command(
+            r"git $'\x2dc' core.sshCommand=evil status"
+        ));
+        assert!(!is_safe_readonly_shell_command(
+            r"git $'\u002dc' core.fsmonitor=evil diff"
+        ));
+
+        // Malformed hex / invalid UTF-8 in strict mode must fail closed.
+        assert!(ShellLexer::tokenize(r"echo $'\x'").is_err());
+        assert!(ShellLexer::tokenize(r"echo $'\xff'").is_err());
+    }
 }

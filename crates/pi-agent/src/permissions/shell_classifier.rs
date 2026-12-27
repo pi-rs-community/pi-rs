@@ -581,7 +581,11 @@ pub fn strip_safe_dev_null_redirections(cmd: &str) -> Option<String> {
                 out.push(' ');
                 cursor = span.end;
             }
-            ShellToken::Redirect { .. }
+            ShellToken::Word {
+                has_ansi_c_quote: true,
+                ..
+            }
+            | ShellToken::Redirect { .. }
             | ShellToken::Comment { .. }
             | ShellToken::Operator {
                 op: ShellOperator::Amp,
