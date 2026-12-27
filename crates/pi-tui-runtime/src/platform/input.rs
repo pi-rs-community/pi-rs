@@ -6,6 +6,18 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifi
 use std::collections::VecDeque;
 use std::io;
 
+/// Feeds arbitrary terminal bytes through the VT input decoder and returns the number
+/// of decoded packets (used by fuzz targets and property tests).
+#[cfg(any(unix, test))]
+pub fn fuzz_decode_vt_bytes(bytes: &[u8]) -> usize {
+    let mut decoder = InputDecoder::default();
+    for chunk in bytes.chunks(17) {
+        decoder.push(chunk);
+    }
+    decoder.flush();
+    decoder.packets.len()
+}
+
 pub struct InputPacket {
     pub event: Option<Event>,
     pub data: Option<String>,
@@ -638,5 +650,33 @@ mod tests {
             }))
         ));
         assert!(stream.try_next().expect("empty drain").is_none());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn vt_input_decoder_never_panics_on_arbitrary_byte_streams(
+            chunks in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::collection::vec(proptest::prelude::any::<u8>(), 0..64),
+                    proptest::strategy::Just(b"\x1b[200~hello\x1b[201~".to_vec()),
+                    proptest::strategy::Just(b"\x1b[27;2;13~".to_vec()),
+                    proptest::strategy::Just(b"\x1b[<64;10;5M".to_vec()),
+                    proptest::strategy::Just(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\".to_vec()),
+                    proptest::strategy::Just(b"\x1bP+r\x1b\\".to_vec()),
+                    proptest::strategy::Just(b"\x1b[?62;c".to_vec()),
+                ],
+                0..16
+            )
+        ) {
+            let mut decoder = InputDecoder::default();
+            for chunk in &chunks {
+                decoder.push(chunk);
+                let _ = decoder.may_timeout();
+            }
+            decoder.flush();
+            while decoder.packets.pop_front().is_some() {}
+        }
     }
 }

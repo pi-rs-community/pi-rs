@@ -990,4 +990,24 @@ mod tests {
         assert!(ShellLexer::tokenize(r"echo $'\x'").is_err());
         assert!(ShellLexer::tokenize(r"echo $'\xff'").is_err());
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn shell_lexer_never_panics_on_arbitrary_commands(
+            cmd in proptest::prop_oneof![
+                proptest::prelude::any::<String>(),
+                "[a-zA-Z0-9 _./'\"$`\\\\|&;()<>{}\\[\\]\n\t-]{0,160}",
+            ]
+        ) {
+            let strict = ShellLexer::tokenize(&cmd);
+            let lossy = ShellLexer::tokenize_lossy(&cmd);
+            if let Ok(tokens) = strict {
+                assert_eq!(tokens.len(), lossy.len());
+            }
+            let _ = is_safe_readonly_shell_command(&cmd);
+            let _ = tokenize_simple_shell_words(&cmd);
+        }
+    }
 }

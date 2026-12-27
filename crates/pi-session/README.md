@@ -20,7 +20,7 @@ Runtime depends on `pi-session-core` and executable `pi-plugin` contracts. Manag
 Runtime; the Plugin Adapter translates capabilities to Runtime/Management operations. Runtime has
 zero `runtime/` → `management/` coupling (enforced by `tests/module_boundaries.rs`) and never
 imports concrete storage adapters. The dependency diagram and invariants are in
-[the architecture guide](../../docs/architecture.md#session-modules).
+[the session architecture guide](../../docs/architecture/session.md).
 
 `pi_session::SessionStore` owns a session's recorded history behind a cancel-safe, write-ahead async
 journal writer with non-blocking `RwLock` reads (readers never wait on journal I/O). Commits run on

@@ -38,6 +38,22 @@ const IGNORED_STATUSES = new Set(["INFO", "SKIPPED"]);
 const here = fileURLToPath(new URL(".", import.meta.url));
 const repoRoot = resolve(here, "../..");
 const baselinePath = join(here, "baseline.json");
+const localConformanceBin = join(
+	here,
+	"node_modules",
+	".bin",
+	process.platform === "win32" ? "conformance.cmd" : "conformance",
+);
+
+function resolveConformanceBinary() {
+	if (!existsSync(localConformanceBin)) {
+		throw new Error(
+			`Pinned local MCP conformance CLI not found at ${localConformanceBin}. ` +
+				`Install it first with: npm --prefix conformance/mcp-conformance ci --ignore-scripts --no-audit --no-fund`,
+		);
+	}
+	return localConformanceBin;
+}
 
 function runCommand(command, args, options) {
 	return new Promise((resolvePromise, reject) => {
@@ -113,8 +129,8 @@ async function buildClientBinary(verbose) {
 
 async function listScenarios(mode, workDir) {
 	const result = await runCommand(
-		"npx",
-		["--yes", CONFORMANCE_PACKAGE, "list", "--client", "--spec-version", mode],
+		resolveConformanceBinary(),
+		["list", "--client", "--spec-version", mode],
 		{
 			cwd: workDir,
 			env: conformanceEnv(),
@@ -150,10 +166,8 @@ async function runScenario(mode, scenario, launcher, workDir, verbose) {
 	const reportPath = join(scenarioDir, "pi-client.json");
 	const result = { mode, scenario, checks: new Map(), messages: new Map() };
 	const run = await runCommand(
-		"npx",
+		resolveConformanceBinary(),
 		[
-			"--yes",
-			CONFORMANCE_PACKAGE,
 			"client",
 			"--command",
 			launcher,

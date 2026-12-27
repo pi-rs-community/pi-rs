@@ -17,8 +17,11 @@ from typing import Callable, Optional, Sequence
 
 try:
     import pyte  # type: ignore
-except ImportError:  # pragma: no cover - optional fallback when pyte is not installed
-    pyte = None
+except ImportError as exc:
+    raise ImportError(
+        "pyte is required for 2D VT screen assertions in pty_driver.py "
+        "(install with `python3 -m pip install pyte==0.8.2`)"
+    ) from exc
 
 CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -61,12 +64,8 @@ class TerminalHarness:
         self._closed = False
         self.exit_status: Optional[int] = None
 
-        if pyte is not None:
-            self._screen = pyte.Screen(cols, rows)
-            self._stream = pyte.ByteStream(self._screen)
-        else:
-            self._screen = None
-            self._stream = None
+        self._screen = pyte.Screen(cols, rows)
+        self._stream = pyte.ByteStream(self._screen)
 
         self.pid, self.master = pty.fork()
         if self.pid == 0:
@@ -82,6 +81,8 @@ class TerminalHarness:
     def _reply_terminal_queries(self, chunk: bytes) -> None:
         if b"\x1b[6n" in chunk:
             self.send(b"\x1b[1;1R")
+        if b"\x1b[c" in chunk or b"\x1b[0c" in chunk:
+            self.send(b"\x1b[?62;c")
         if b"\x1b]10;?" in chunk:
             self.send(b"\x1b]10;rgb:ffff/ffff/ffff\x1b\\")
         if b"\x1b]11;?" in chunk:
@@ -106,8 +107,7 @@ class TerminalHarness:
                 break
             self.raw_chunks.append(data)
             self._decoded += self._decoder.decode(data)
-            if self._stream is not None:
-                self._stream.feed(data)
+            self._stream.feed(data)
             self._reply_terminal_queries(data)
 
     def send(self, data: bytes | str) -> None:
@@ -125,8 +125,7 @@ class TerminalHarness:
         self.cols = cols
         if not self._closed:
             fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-            if self._screen is not None:
-                self._screen.resize(rows, cols)
+            self._screen.resize(rows, cols)
             try:
                 os.kill(self.pid, signal.SIGWINCH)
             except ProcessLookupError:
@@ -136,9 +135,7 @@ class TerminalHarness:
         return self._decoded
 
     def screen_text(self) -> str:
-        if self._screen is not None:
-            return "\n".join(self._screen.display)
-        return strip_ansi(self._decoded)
+        return "\n".join(self._screen.display)
 
     def terminal_modes(self) -> dict[str, bool]:
         raw = self._decoded

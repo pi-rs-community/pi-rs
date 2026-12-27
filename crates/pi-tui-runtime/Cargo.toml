@@ -53,4 +53,5 @@ rustix = { version = "1", features = ["fs", "termios", "process"] }
 pi-plugin-tidy = { workspace = true, features = ["ratatui"] }
 pi-plugin-starline = { workspace = true, features = ["ratatui"] }
 pi-test-support.workspace = true
+proptest.workspace = true
 tempfile.workspace = true

@@ -1,4 +1,7 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod alloc;
+pub use alloc::{AllocationStats, CountingAlloc, measure_allocations};
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -70,6 +73,8 @@ pub struct BenchmarkCase {
     pub fixture_hash: String,
     pub parameters: BTreeMap<String, String>,
     pub stats: DurationStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocations: Option<AllocationStats>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -184,18 +189,38 @@ where
     E: Display,
 {
     let mut samples = Vec::with_capacity(config.sample_iterations);
+    let mut alloc_samples: Vec<AllocationStats> = Vec::with_capacity(config.sample_iterations);
     for index in 0..config.warmup_iterations + config.sample_iterations {
         let mut fixture = setup().map_err(|error| format!("benchmark setup failed: {error}"))?;
         let started = Instant::now();
-        let output = black_box(operation(&mut fixture));
+        let (output, alloc_stats) = measure_allocations(|| black_box(operation(&mut fixture)));
         let elapsed = duration_ns(started.elapsed().as_nanos());
         let output = output.map_err(|error| format!("benchmark operation failed: {error}"))?;
         verify(&fixture, &output)
             .map_err(|error| format!("benchmark verification failed: {error}"))?;
         if index >= config.warmup_iterations {
             samples.push(elapsed);
+            if alloc_stats.alloc_count > 0 {
+                alloc_samples.push(alloc_stats);
+            }
         }
     }
+
+    let allocations = (!alloc_samples.is_empty()).then(|| {
+        let len = alloc_samples.len() as u64;
+        let alloc_count = alloc_samples.iter().map(|s| s.alloc_count).sum::<u64>() / len;
+        let allocated_bytes = alloc_samples.iter().map(|s| s.allocated_bytes).sum::<u64>() / len;
+        let peak_live_bytes = alloc_samples
+            .iter()
+            .map(|s| s.peak_live_bytes)
+            .max()
+            .unwrap_or(0);
+        AllocationStats {
+            alloc_count,
+            allocated_bytes,
+            peak_live_bytes,
+        }
+    });
 
     Ok(BenchmarkCase {
         name: name.into(),
@@ -205,6 +230,7 @@ where
         fixture_hash: fixture_hash.into(),
         parameters,
         stats: duration_stats(&mut samples),
+        allocations,
     })
 }
 

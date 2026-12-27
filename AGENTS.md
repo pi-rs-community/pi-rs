@@ -10,7 +10,8 @@ only a library port.
 Treat `legacy/pi` as the local behavior oracle. User-visible behavior, the Pi v4 session wire format,
 hook contracts, commands, session rules, and resource precedence follow its current TypeScript
 source by default. Verify that source before claiming Pi compatibility; do not implement from
-memory or from an older Pi shape. Record any deliberate divergence in `docs/architecture.md`.
+memory or from an older Pi shape. Record any deliberate divergence in
+[`docs/architecture/README.md`](docs/architecture/README.md) and [`docs/adr/`](docs/adr/0001-pi-rs-2.0-platform-architecture.md).
 
 ## Breaking changes
 
@@ -27,52 +28,54 @@ accidental complexity:
 
 ## Context pointers
 
-- **Architecture changes:** read [`docs/architecture.md`](docs/architecture.md) before changing
-  cross-crate boundaries, plugin lifecycles, runtime generations, prompt assembly, event ordering,
-  model selection, or session persistence.
-- **CLI/TUI changes:** read [`apps/pi-cli/README.md`](apps/pi-cli/README.md) and the focused tests in
-  `apps/pi-cli/src/tui/tests/` before changing terminal modes, input behavior, commands, transcript
-  rendering, scrolling, selection, or status presentation.
-- **Native plugins:** read [`crates/pi-plugin/docs/native.md`](crates/pi-plugin/docs/native.md) before
-  changing export macros, descriptors, manifests, compatibility checks, discovery, or library
-  lifetime.
-- **Historical status:** treat `docs/incomplete-handoff.md` as a historical snapshot. Derive current
-  status from code and tests instead of copying its milestone or test counts.
+- **Architecture changes (Spec/ADR-first):** read
+  [`docs/architecture/README.md`](docs/architecture/README.md) (and the relevant topic guide under
+  `docs/architecture/` plus [`docs/adr/`](docs/adr/0001-pi-rs-2.0-platform-architecture.md)) before
+  changing cross-crate boundaries, plugin lifecycles, runtime generations, prompt assembly, event
+  ordering, model selection, or session persistence.
+- **CLI/TUI changes:** read [`apps/pi-cli/README.md`](apps/pi-cli/README.md) and
+  [`docs/architecture/tui.md`](docs/architecture/tui.md) before changing terminal modes, input
+  behavior, commands, transcript rendering, scrolling, selection, or status presentation.
+- **Native plugins (Stable C-ABI v1):** read
+  [`crates/pi-plugin-manager/docs/native.md`](crates/pi-plugin-manager/docs/native.md) and
+  [`docs/architecture/plugins.md`](docs/architecture/plugins.md) before changing `pi-plugin-abi`,
+  export macros, descriptors, manifests, compatibility checks, discovery, or library lifetime.
+- **Archived 1.x snapshots:** historical plans and status snapshots live under `docs/archive/`.
+  Derive current status from code, ADRs, and tests rather than historical milestone notes.
 
 ## Architectural invariants
 
 ### Boundaries
 
-- Dependencies point inward. `pi-core` owns foundational values; `pi-plugin` owns executable
-  contracts, not product policy, filesystem discovery, vendor routing, session storage, or
-  terminal setup/event-loop ownership.
+- Dependencies point inward. `pi-core` owns foundational values; `pi-contract` owns executable
+  contracts (`Plugin`, `Tool`, `Command`, `Presentation` IR, `FrozenRegistries`), not product policy,
+  filesystem discovery, vendor routing, session storage, or terminal setup/event-loop ownership.
 - Terminal setup, alternate-screen control, raw input decoding, clipboard/OSC emission, and the
-  Ratatui draw loop stay in `apps/pi-cli`, a thin, plugin-agnostic terminal shell. First-party
-  (`pi-plugin-tidy`, `pi-plugin-starline`) and external native TUI plugins implement
-  `pi_plugin::ratatui::TuiPlugin` through the default-off `ratatui` feature of `pi-plugin`
-  (`ratatui-core` + `ratatui-widgets`, no `crossterm` or terminal I/O).
+  Ratatui draw loop stay in `crates/pi-tui-runtime` + `apps/pi-cli`, a thin, plugin-agnostic terminal
+  shell. First-party (`pi-plugin-tidy`, `pi-plugin-starline`) and external native TUI plugins
+  implement `pi_tui_sdk::TuiPlugin` (`ratatui-core` + `ratatui-widgets`, no `crossterm` or terminal
+  I/O).
 - Put policy in the module that owns the concept. Keep app wiring thin; avoid command-name,
   provider-name, tool-name, or skill-name switches in generic runtimes.
 
 ### Plugins and reload
 
-- Use one `pi-plugin::Plugin` instance for Agent/tool/command and Session lifecycle callbacks.
-  Keep provider/catalog plugins (`ProviderPlugin`) independent. The same `PluginDriver` directly
-  dispatches both callback families, with Session metadata supplied as context parameters.
+- Use one `pi_contract::Plugin` instance for Agent/tool/command and Session lifecycle callbacks.
+  Keep provider/catalog plugins (`pi_provider_core::ProviderPlugin`) independent.
 - Registration happens while building a generation. Registries are immutable after publication,
   duplicate identities fail construction, and hooks run in registration order.
 - Every product plugin must be reloadable through a factory-backed next generation. Prepare and
   validate the complete generation before swapping it; a failed reload keeps the previous
   generation intact. Never mutate live registries in place.
-- Native dynamic-library loading stays behind the existing fallible generation factory seams. A
-  dynamic library exports exactly one unified Plugin or ProviderPlugin, optionally with a companion
-  `TuiPlugin` via `#[pi_plugin::native_plugin(ratatui)]`; package metadata and pinned-library
-  lifetime remain loader concerns rather than a fourth lifecycle.
+- External binary dynamic libraries export Stable C-ABI v1 (`pi_plugin_vtable_v1` via
+  `crates/pi-plugin-abi` + `#[pi::native_plugin]`) and load through `CAbiPluginAdapter` with
+  content-hashed staging and `catch_unwind` isolation.
 - Provider plugins own provider implementations, routing overlays, and their model catalog entries.
-  Keep the frozen `ModelRuntime` as the generation-local query surface; do not reintroduce a
-  separate model-plugin lifecycle for catalog registration alone.
-- `SkillsPlugin` owns skill roots, discovery, parsing, collisions, catalog prompt contribution, and
-  `/skill:<name>` commands. Generic resources and prompt assembly remain skill-agnostic.
+  Keep the frozen `ModelRuntime` as the generation-local query surface (and cached across subagent
+  generations via `WorkspaceGenerationCache`).
+- `SkillsPlugin` (`pi-plugin-skills`) owns skill roots, 4 KiB frontmatter discovery, lazy body
+  loading, collisions, `skills_list`/`skill_view`/`skill_manage` tools, and `/skill:<name>` commands.
+  Generic resources and prompt assembly remain skill-agnostic.
 
 ### Domain composition
 
@@ -133,16 +136,19 @@ accidental complexity:
 - Native plugin packaging is local and version-locked; signed content-addressed installation and a
   remote registry are not implemented.
 
-## Change workflow
+## Change workflow (Spec & ADR-first)
 
-1. Locate the owning Rust module and the matching `legacy/pi` source. State whether the change is
-   conformance or a deliberate divergence.
-2. Write or identify a focused regression at the owning seam. For cross-layer behavior, add the
-   smallest integration test that proves the handoff between layers.
+1. For architectural or cross-crate changes, write or update a focused spec or ADR under
+   `docs/adr/` and check the owning guide under `docs/architecture/` before touching code. Locate
+   the owning Rust module and (for Pi parity) the matching `legacy/pi` source, stating whether the
+   change is conformance or a deliberate divergence.
+2. Write or identify a focused failing regression test (TDD RED) at the owning seam. For
+   cross-layer behavior, add the smallest integration test that proves the handoff between layers.
 3. Implement in the deepest owning module, then adapt outward (see
    [Breaking changes](#breaking-changes)). Preserve unrelated work in the worktree.
-4. Update `docs/architecture.md` when an architectural invariant, lifecycle, persistence rule, or
-   Pi divergence changes.
+4. Update the owning guide under `docs/architecture/` (and add an ADR under `docs/adr/` for major
+   trade-offs) when an architectural invariant, lifecycle, persistence rule, or Pi divergence
+   changes, then run `python3 scripts/check-doc-links.py`.
 5. Validate proportionally, starting at the owning seam and expanding only when the change invalidates
    broader evidence:
 

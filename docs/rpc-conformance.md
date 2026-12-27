@@ -350,8 +350,8 @@ Normal retirement queue preservation is reviewed separately as S3, not asserted 
 
 ## Reproducible validation environment
 
-- [`sikemux.json`](../sikemux.json) declares locked Node dependency setup for new worktrees,
-  quick TypeScript/RPC checks, and final Rust, Node and native-host checks.
+- Standard validation runs `npm --prefix packages/pi ci --ignore-scripts` and `cargo test --locked`
+  for quick TypeScript/RPC checks, and final Rust, Node and native-host checks.
 - The product is a CLI; no server/database port is fabricated. Current validation uses checkout-local
   `packages/pi/node_modules` and the guarded `.build/rpc-validation/cargo` target, selected per command
   with `CARGO_TARGET_DIR`. A missing or replaced dedicated directory stops the run rather than
@@ -431,7 +431,7 @@ to old artifacts or failures.
   tree, tracked-diff digest, input/fixture digests, binary SHA and normalization mappings. They did
   **not** cover the Node/NAPI entrypoint. Oracle regeneration from the isolated clone passed
   `--check` (`8259ed7f-5462-4415-931b-1db6e5c51040`).
-- To run those recipes with fresh pinned inputs, use the [RPC acceptance runner](../scripts/rpc/acceptance/README.md):
+- To run those recipes with fresh pinned inputs, use `conformance/legacy-pi-core/test/C09-rpc.test.mjs` (previously `scripts/rpc/acceptance/run.mjs`):
   `node scripts/rpc/acceptance/run.mjs --inputs <pinned-inputs.json> --evidence-dir <persistent-directory> --scenarios idle,clear-queue,models --targets rust`.
   The runner records complete ordered stdout, exit status, input and artifact hashes, and explicit
   normalization mappings. Run results apply only to the selected scenarios and targets.

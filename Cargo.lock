@@ -3592,6 +3592,7 @@ name = "pi-markdown"
 version = "1.0.6"
 dependencies = [
  "pi-tui-sdk",
+ "proptest",
  "pulldown-cmark",
  "ratatui-core",
  "regex",
@@ -4173,6 +4174,7 @@ dependencies = [
  "async-trait",
  "pi-core",
  "pi-session-core",
+ "proptest",
  "same-file",
  "serde",
  "serde_json",
@@ -4292,6 +4294,7 @@ dependencies = [
  "pi-test-support",
  "pi-tui-kit",
  "pi-tui-sdk",
+ "proptest",
  "ratatui",
  "ratatui-textarea",
  "regex",

@@ -12,3 +12,6 @@ pulldown-cmark = "0.13"
 ratatui-core.workspace = true
 regex.workspace = true
 unicode-width = "0.2"
+
+[dev-dependencies]
+proptest.workspace = true

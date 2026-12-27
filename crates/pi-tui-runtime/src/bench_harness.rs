@@ -226,5 +226,27 @@ pub mod bench_support {
             self.base_streaming_text = body;
             self.reset_streaming_tail()
         }
+
+        /// Appends a large tool result payload (e.g. 5 MiB) and warms layout caches to benchmark
+        /// viewport painting and clamping under oversized tool output.
+        pub fn seed_large_tool_payload(&mut self, bytes: usize) -> Result<(), String> {
+            let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+            let repeats = bytes / chunk.len() + 1;
+            let mut payload = String::with_capacity(bytes + chunk.len());
+            for _ in 0..repeats {
+                payload.push_str(chunk);
+            }
+            payload.truncate(bytes);
+            self.app.transcript.items.push(TranscriptItem::Tool {
+                render_result: None,
+                id: ToolCallId::new("call-5mb"),
+                name: "bash".to_string(),
+                detail: Some("cat large-5mb.log".to_string()),
+                input: Some("{\"command\":\"cat large-5mb.log\"}".to_string()),
+                output: Some(payload),
+                state: ToolState::Succeeded,
+            });
+            self.warm_cache()
+        }
     }
 }

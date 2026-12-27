@@ -50,4 +50,4 @@ Existing focused conformance tracks retain their original oracle revisions:
 - [`docs/prompt-conformance.md`](./prompt-conformance.md)
 - [`docs/tool-test-conformance.md`](./tool-test-conformance.md)
 - [`docs/rpc-conformance.md`](./rpc-conformance.md)
-- [`docs/mcp-post-auth-gap-matrix.md`](./mcp-post-auth-gap-matrix.md)
+- [`docs/archive/mcp-post-auth-gap-matrix.md`](./archive/mcp-post-auth-gap-matrix.md)

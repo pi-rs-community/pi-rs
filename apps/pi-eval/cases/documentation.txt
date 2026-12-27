@@ -11,6 +11,6 @@ crates/pi-plugin-manager/docs/native.md
 crates/pi-plugin-manager/docs/authoring.md
 crates/pi/README.md
 domains/coding/README.md
-docs/architecture.md
+docs/architecture/README.md
 docs/js-extension-compatibility.md
 packages/pi/README.md

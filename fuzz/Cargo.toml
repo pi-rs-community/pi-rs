@@ -1,0 +1,45 @@
+[package]
+name = "pi-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pi-agent = { path = "../crates/pi-agent" }
+pi-markdown = { path = "../crates/pi-markdown" }
+pi-session-jsonl = { path = "../crates/pi-session-jsonl" }
+pi-tui-runtime = { path = "../crates/pi-tui-runtime" }
+
+[[bin]]
+name = "vt_decoder"
+path = "fuzz_targets/vt_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown_parser"
+path = "fuzz_targets/markdown_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shell_lexer"
+path = "fuzz_targets/shell_lexer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_jsonl"
+path = "fuzz_targets/session_jsonl.rs"
+test = false
+doc = false
+bench = false

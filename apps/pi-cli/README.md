@@ -771,7 +771,7 @@ instructions remain Rust product extensions, not Hermes Agent's exact CLI. Corre
 longer trigger automatic writes.
 Extra pre-compaction/shutdown flushes are opt-in, off by default.
 
-See [architecture](../../docs/architecture.md#memory-systems) for the pinned baseline, verified
+See [architecture](../../docs/architecture/plugins.md) for the pinned baseline, verified
 mechanisms, and remaining Rust-specific adaptations; this is not a byte-for-byte Hermes port.
 
 `<agent-dir>/memory.json` selects the provider (defaulting to `"wiki"` when `features.memory` is
