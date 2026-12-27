@@ -21,11 +21,11 @@ use pi_tui_sdk::{
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use crate::bash_highlight::highlight_bash_spans;
 use crate::colors::{MessageColorKind, format_message_time, message_border_color};
 use crate::config::TidyConfig;
 use crate::extension_notice::{notice_body_text, notice_label};
 use crate::icons::{MESSAGE_ICON_USER, MessageIconKind, chip_labels, message_icon, tool_kind_icon};
+use crate::shell_highlight::highlight_shell_spans;
 
 use super::super::chrome::{
     ACTION_SKILL_TOGGLE, TidyFrameOptions, hug_content_width, make_spot, message_header_spans,
@@ -516,12 +516,7 @@ pub(crate) fn render_tidy_shell_card(
         border_style.add_modifier(Modifier::BOLD),
     ));
     if cfg.highlight_bash {
-        for span in highlight_bash_spans(command) {
-            cmd_spans.push(Span::styled(
-                span.text,
-                theme.resolve_view_style(&span.style),
-            ));
-        }
+        cmd_spans.extend(highlight_shell_spans(command, theme));
     } else {
         cmd_spans.push(Span::styled(
             command.to_string(),

@@ -15,7 +15,7 @@ use pi_tui_sdk::layout::Rect;
 use pi_tui_sdk::text::{Line, Span};
 use pi_tui_sdk::{
     DefaultTuiTheme, DiffRenderRequest, MarkdownContext, MarkdownOpts, RenderedBlock, RenderedView,
-    ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
+    SharedToolArgs, ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
     TranscriptEntryMeta, TranscriptLayout, TranscriptRunOutcome, TranscriptRunSummary,
     TranscriptShellState, TranscriptToolState, TuiCopyRange, TuiEffect, TuiHost, TuiKeyCode,
     TuiKeyEvent, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlay, TuiOverlayLauncher, TuiOverlayUpdate,
@@ -151,7 +151,7 @@ impl TuiHost for MockHost {
                     };
                     let mut lines = vec![Line::from(format!("stock:{name}"))];
                     if let Some(out) = output {
-                        lines.push(Line::from(out.clone()));
+                        lines.push(Line::from(out.to_string()));
                     }
                     Some(RenderedView::from_lines(lines))
                 };
@@ -169,7 +169,9 @@ impl TuiHost for MockHost {
                              _w: usize,
                              _env: &TuiLayoutEnv<'_>,
                              _host: &dyn TuiHost| {
-                    Some(RenderedView::from_lines(vec![Line::from(fallback.clone())]))
+                    Some(RenderedView::from_lines(vec![Line::from(
+                        fallback.to_string(),
+                    )]))
                 };
                 let view = self
                     .registry
@@ -179,12 +181,12 @@ impl TuiHost for MockHost {
             TranscriptEntryKind::User { text } | TranscriptEntryKind::Notice { text } => {
                 Some(RenderedBlock::from_view(
                     Some(index),
-                    RenderedView::from_lines(vec![Line::from(text.clone())]),
+                    RenderedView::from_lines(vec![Line::from(text.to_string())]),
                 ))
             }
             TranscriptEntryKind::Assistant { text, .. } => Some(RenderedBlock::from_view(
                 Some(index),
-                RenderedView::from_lines(vec![Line::from(text.clone())]),
+                RenderedView::from_lines(vec![Line::from(text.to_string())]),
             )),
             _ => None,
         }
@@ -213,7 +215,7 @@ impl TuiHost for MockHost {
             };
             let mut lines = vec![Line::from(format!("stock:{name}"))];
             if let Some(out) = output {
-                lines.push(Line::from(out.clone()));
+                lines.push(Line::from(out.to_string()));
             }
             Some(RenderedView::from_lines(lines))
         };
@@ -476,9 +478,9 @@ fn tidy_tool_renderer_wraps_builtin_mcp_and_nested_calls_with_collapsible_sectio
                 id: ToolCallId::new("c-bash"),
                 name: "bash".into(),
                 detail: None,
-                input: Some(json!({"command": "cargo test"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"command": "cargo test"}))),
                 output: Some("ok\n".into()),
-                render_result: Some(json!({"durationMs": 250.0})),
+                render_result: Some(Arc::new(json!({"durationMs": 250.0}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -495,16 +497,18 @@ fn tidy_tool_renderer_wraps_builtin_mcp_and_nested_calls_with_collapsible_sectio
                 id: ToolCallId::new("c-code"),
                 name: "codemode".into(),
                 detail: None,
-                input: Some(json!({"code": "const x = 1;\nreturn x;"}).to_string()),
+                input: Some(SharedToolArgs::from_value(
+                    json!({"code": "const x = 1;\nreturn x;"}),
+                )),
                 output: Some("done".into()),
-                render_result: Some(json!({
+                render_result: Some(Arc::new(json!({
                     "content": [{"type": "text", "text": "done"}],
                     "details": {
                         "calls": [
                             {"id": "n1", "name": "read", "status": "ok", "durationMs": 5.0, "args": {"path": "src/lib.rs"}}
                         ]
                     }
-                })),
+                }))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -704,9 +708,9 @@ fn tidy_tool_groups_three_levels_running_delay_and_pinned_joints() {
                 id: ToolCallId::new("t1"),
                 name: "read".into(),
                 detail: None,
-                input: Some(json!({"path": "a.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "a.rs"}))),
                 output: Some("line1\nline2\n".into()),
-                render_result: Some(json!({"durationMs": 120.0})),
+                render_result: Some(Arc::new(json!({"durationMs": 120.0}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -723,7 +727,7 @@ fn tidy_tool_groups_three_levels_running_delay_and_pinned_joints() {
                 id: ToolCallId::new("t2"),
                 name: "bash".into(),
                 detail: None,
-                input: Some(json!({"command": "sleep 2"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"command": "sleep 2"}))),
                 output: None,
                 render_result: None,
                 state: TranscriptToolState::Running,
@@ -798,7 +802,7 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
-                text: String::new(),
+                text: "".into(),
                 thinking: "checking file".into(),
                 segments: vec![TranscriptAssistantSegment::Thinking("checking file".into())],
                 streaming: false,
@@ -820,9 +824,9 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
                 id: ToolCallId::new("tool-1"),
                 name: "read".into(),
                 detail: None,
-                input: Some(json!({"path": "a.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "a.rs"}))),
                 output: Some("fn a() {}".into()),
-                render_result: Some(json!({"durationMs": 500.0})),
+                render_result: Some(Arc::new(json!({"durationMs": 500.0}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -844,7 +848,7 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Color #ff00aa\n> Quoted line\n```rs\nlet x = 1;\n```".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text(
                     "Color #ff00aa\n> Quoted line\n```rs\nlet x = 1;\n```".into(),
                 )],
@@ -1007,7 +1011,7 @@ fn rail_final_reply_keeps_left_bracket_code_blocks_and_bottom_breathing_row() {
         meta_version: 0,
         kind: TranscriptEntryKind::Assistant {
             text: "First paragraph.\n\n```bash\necho hi\n```\n\nClosing line.".into(),
-            thinking: String::new(),
+            thinking: "".into(),
             segments: vec![TranscriptAssistantSegment::Text(
                 "First paragraph.\n\n```bash\necho hi\n```\n\nClosing line.".into(),
             )],
@@ -1108,7 +1112,7 @@ fn folded_reply_gap_inserts_blank_row_between_summary_and_reply_and_exposes_over
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
-                text: String::new(),
+                text: "".into(),
                 thinking: "checking".into(),
                 segments: vec![TranscriptAssistantSegment::Thinking("checking".into())],
                 streaming: false,
@@ -1128,9 +1132,9 @@ fn folded_reply_gap_inserts_blank_row_between_summary_and_reply_and_exposes_over
                 id: ToolCallId::new("t1"),
                 name: "read".into(),
                 detail: None,
-                input: Some(json!({"path": "src/lib.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "src/lib.rs"}))),
                 output: Some("ok".into()),
-                render_result: Some(json!({"durationMs": 100.0})),
+                render_result: Some(Arc::new(json!({"durationMs": 100.0}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -1145,7 +1149,7 @@ fn folded_reply_gap_inserts_blank_row_between_summary_and_reply_and_exposes_over
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "All done.".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("All done.".into())],
                 streaming: false,
                 error: None,
@@ -1214,7 +1218,7 @@ fn tidy_closed_frame_wrapped_blockquote_chip_falls_back_to_last_line_with_room()
         meta_version: 0,
         kind: TranscriptEntryKind::Assistant {
             text: "> alpha beta gamma delta epsilon\n> tail".into(),
-            thinking: String::new(),
+            thinking: "".into(),
             segments: vec![TranscriptAssistantSegment::Text(
                 "> alpha beta gamma delta epsilon\n> tail".into(),
             )],
@@ -1277,11 +1281,11 @@ fn tidy_anchors_delegate_notices_through_codemode_and_counts_in_turn() {
                 id: ToolCallId::new("parent-cm"),
                 name: "codemode".into(),
                 detail: None,
-                input: Some(json!({"code": "spawn()"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"code": "spawn()"}))),
                 output: Some("launched".into()),
-                render_result: Some(json!({
+                render_result: Some(Arc::new(json!({
                     "details": { "calls": [{ "id": "child-sub", "name": "spawn_agent", "status": "ok" }] }
-                })),
+                }))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -1295,13 +1299,13 @@ fn tidy_anchors_delegate_notices_through_codemode_and_counts_in_turn() {
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Custom {
-                entry: json!({
+                entry: Arc::new(json!({
                     "customType": "billion-context:delegate-notification",
                     "details": {
                         "version": 1,
                         "runs": [{ "runId": "r1", "status": "completed", "originToolCallId": "child-sub" }]
                     }
-                }),
+                })),
                 fallback: "Subagent finished".into(),
                 is_message: true,
             },
@@ -1316,7 +1320,7 @@ fn tidy_anchors_delegate_notices_through_codemode_and_counts_in_turn() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "All set".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("All set".into())],
                 streaming: false,
                 error: None,
@@ -1688,7 +1692,7 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::User {
-                text: "first question".to_string(),
+                text: "first question".into(),
             },
             meta: TranscriptEntryMeta {
                 timestamp_ms: Some(1_700_000_000_000),
@@ -1700,8 +1704,8 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
-                thinking: String::new(),
-                text: "First settled answer with `code`.".to_string(),
+                thinking: "".into(),
+                text: "First settled answer with `code`.".into(),
                 segments: Vec::new(),
                 streaming: false,
                 error: None,
@@ -1713,7 +1717,7 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::User {
-                text: "second question".to_string(),
+                text: "second question".into(),
             },
             meta: TranscriptEntryMeta {
                 timestamp_ms: Some(1_700_000_005_000),
@@ -1725,8 +1729,8 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
-                thinking: String::new(),
-                text: "Streaming reply".to_string(),
+                thinking: "".into(),
+                text: "Streaming reply".into(),
                 segments: Vec::new(),
                 streaming: true,
                 error: None,
@@ -1782,7 +1786,7 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
 
     // Appending a streaming token only re-renders the streaming assistant reply, NOT settled items.
     if let TranscriptEntryKind::Assistant { text, .. } = &mut host.entries[3].kind {
-        text.push_str(" more tokens");
+        *text = Arc::from(format!("{text} more tokens"));
     }
     let (_second, delta_calls) = run(&host);
     assert_eq!(
@@ -1881,7 +1885,7 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
-                text: String::new(),
+                text: "".into(),
                 thinking: "plan".into(),
                 segments: vec![TranscriptAssistantSegment::Thinking("plan".into())],
                 streaming: false,
@@ -1900,7 +1904,7 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
                 id: ToolCallId::new("call_1"),
                 name: "bash".into(),
                 detail: None,
-                input: Some(r#"{"command":"ls"}"#.into()),
+                input: SharedToolArgs::from_json_str(r#"{"command":"ls"}"#),
                 output: Some("ok".into()),
                 render_result: None,
                 state: TranscriptToolState::Succeeded,
@@ -1917,7 +1921,7 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "[查看 Deploy 部署单 #1042](https://deploy.example/1042) · [查看 canary_rollout_r3 频道](https://chat.example/canary)".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text(
                     "[查看 Deploy 部署单 #1042](https://deploy.example/1042) · [查看 canary_rollout_r3 频道](https://chat.example/canary)".into(),
                 )],
@@ -1992,12 +1996,12 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
         item_version: 0,
         meta_version: 0,
         kind: TranscriptEntryKind::Assistant {
-            text: "First [A](https://a.example)\n\nSecond [B](https://b.example)".to_string(),
-            thinking: "step 1".to_string(),
+            text: "First [A](https://a.example)\n\nSecond [B](https://b.example)".into(),
+            thinking: "step 1".into(),
             segments: vec![
-                TranscriptAssistantSegment::Thinking("step 1".to_string()),
-                TranscriptAssistantSegment::Text("First [A](https://a.example)".to_string()),
-                TranscriptAssistantSegment::Text("Second [B](https://b.example)".to_string()),
+                TranscriptAssistantSegment::Thinking("step 1".into()),
+                TranscriptAssistantSegment::Text("First [A](https://a.example)".into()),
+                TranscriptAssistantSegment::Text("Second [B](https://b.example)".into()),
             ],
             streaming: true,
             error: None,
@@ -2049,7 +2053,7 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Check [Spec](https://spec.example)".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text(
                     "Check [Spec](https://spec.example)".into(),
                 )],
@@ -2069,7 +2073,7 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
                 id: ToolCallId::new("call_open"),
                 name: "bash".into(),
                 detail: None,
-                input: Some(r#"{"command":"ls"}"#.into()),
+                input: SharedToolArgs::from_json_str(r#"{"command":"ls"}"#),
                 output: Some("ok".into()),
                 render_result: None,
                 state: TranscriptToolState::Succeeded,
@@ -2086,7 +2090,7 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Done".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("Done".into())],
                 streaming: false,
                 error: None,
@@ -2196,9 +2200,9 @@ fn tidy_standalone_expanded_tool_scroll_clips_in_rail_and_frame_with_aligned_nes
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("t-scroll"),
                 name: "bash".to_string(),
-                detail: Some("seq 1 60".to_string()),
-                input: Some(r#"{"command":"seq 1 60"}"#.to_string()),
-                output: Some(long_output.clone()),
+                detail: Some("seq 1 60".into()),
+                input: SharedToolArgs::from_json_str(r#"{"command":"seq 1 60"}"#),
+                output: Some(Arc::from(long_output.as_str())),
                 render_result: None,
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
@@ -2315,16 +2319,16 @@ fn tidy_standalone_expanded_tool_scroll_clips_in_rail_and_frame_with_aligned_nes
             id: ToolCallId::new("cm-scroll"),
             name: "codemode".to_string(),
             detail: None,
-            input: Some(json!({ "code": script }).to_string()),
-            output: Some("nested final result".to_string()),
-            render_result: Some(json!({
+            input: Some(SharedToolArgs::from_value(json!({ "code": script }))),
+            output: Some("nested final result".into()),
+            render_result: Some(Arc::new(json!({
                 "content": [{ "type": "text", "text": "nested final result" }],
                 "details": {
                     "calls": [
                         { "id": "n1", "name": "read", "status": "ok", "durationMs": 5.0, "args": { "path": "src/lib.rs" } }
                     ]
                 }
-            })),
+            }))),
             state: TranscriptToolState::Succeeded,
             started_elapsed_ms: None,
             expanded: true,
@@ -2381,9 +2385,9 @@ fn tidy_level3_grouped_tool_scroll_clips_invalidates_cache_and_resets_on_collaps
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("g-1"),
                 name: "bash".to_string(),
-                detail: Some("seq 1 60".to_string()),
-                input: Some(r#"{"command":"seq 1 60"}"#.to_string()),
-                output: Some(long_output),
+                detail: Some("seq 1 60".into()),
+                input: SharedToolArgs::from_json_str(r#"{"command":"seq 1 60"}"#),
+                output: Some(long_output.into()),
                 render_result: None,
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
@@ -2400,9 +2404,9 @@ fn tidy_level3_grouped_tool_scroll_clips_invalidates_cache_and_resets_on_collaps
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("g-2"),
                 name: "read".to_string(),
-                detail: Some("Cargo.toml".to_string()),
-                input: Some(r#"{"path":"Cargo.toml"}"#.to_string()),
-                output: Some("[package]".to_string()),
+                detail: Some("Cargo.toml".into()),
+                input: SharedToolArgs::from_json_str(r#"{"path":"Cargo.toml"}"#),
+                output: Some("[package]".into()),
                 render_result: None,
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
@@ -2519,7 +2523,7 @@ fn tidy_open_turn_rail_shifts_boxed_tool_scroll_regions_right_by_two_columns() {
             item_version: 1,
             meta_version: 1,
             kind: TranscriptEntryKind::User {
-                text: "run it".to_string(),
+                text: "run it".into(),
             },
             meta: TranscriptEntryMeta::default(),
         },
@@ -2530,9 +2534,9 @@ fn tidy_open_turn_rail_shifts_boxed_tool_scroll_regions_right_by_two_columns() {
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new("rt-1"),
                 name: "bash".to_string(),
-                detail: Some("seq 1 40".to_string()),
-                input: Some(r#"{"command":"seq 1 40"}"#.to_string()),
-                output: Some(long_output),
+                detail: Some("seq 1 40".into()),
+                input: SharedToolArgs::from_json_str(r#"{"command":"seq 1 40"}"#),
+                output: Some(long_output.into()),
                 render_result: None,
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
@@ -2550,9 +2554,9 @@ fn tidy_open_turn_rail_shifts_boxed_tool_scroll_regions_right_by_two_columns() {
             item_version: 1,
             meta_version: 1,
             kind: TranscriptEntryKind::Assistant {
-                text: "all done".to_string(),
-                thinking: String::new(),
-                segments: vec![TranscriptAssistantSegment::Text("all done".to_string())],
+                text: "all done".into(),
+                thinking: "".into(),
+                segments: vec![TranscriptAssistantSegment::Text("all done".into())],
                 streaming: false,
                 error: None,
             },
@@ -2612,7 +2616,7 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
                 meta_version: 0,
                 kind: TranscriptEntryKind::Assistant {
                     text: "Updating models.json.".into(),
-                    thinking: String::new(),
+                    thinking: "".into(),
                     segments: vec![TranscriptAssistantSegment::Text(
                         "Updating models.json.".into(),
                     )],
@@ -2629,7 +2633,7 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
                 item_version: 0,
                 meta_version: 0,
                 kind: TranscriptEntryKind::Assistant {
-                    text: String::new(),
+                    text: "".into(),
                     thinking: "Considering edit placement".into(),
                     segments: vec![TranscriptAssistantSegment::Thinking(
                         "Considering edit placement".into(),
@@ -2650,9 +2654,9 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
                     id: ToolCallId::new("g1-read"),
                     name: "read".into(),
                     detail: None,
-                    input: Some(json!({"path": "models.json"}).to_string()),
+                    input: Some(SharedToolArgs::from_value(json!({"path": "models.json"}))),
                     output: Some("{\"models\":[]}\n".into()),
-                    render_result: Some(json!({"durationMs": 50.0})),
+                    render_result: Some(Arc::new(json!({"durationMs": 50.0}))),
                     state: TranscriptToolState::Succeeded,
                     started_elapsed_ms: None,
                     expanded: false,
@@ -2669,12 +2673,14 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
                     id: ToolCallId::new("pinned-edit"),
                     name: "edit".into(),
                     detail: None,
-                    input: Some(json!({"path": "/tmp/models.json"}).to_string()),
+                    input: Some(SharedToolArgs::from_value(
+                        json!({"path": "/tmp/models.json"}),
+                    )),
                     output: Some("ok".into()),
-                    render_result: Some(json!({
+                    render_result: Some(Arc::new(json!({
                         "durationMs": 3.0,
                         "details": { "diff": "-1 old\n+1 new" }
-                    })),
+                    }))),
                     state: TranscriptToolState::Succeeded,
                     started_elapsed_ms: None,
                     expanded: false,
@@ -2691,9 +2697,9 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
                     id: ToolCallId::new("g2-read"),
                     name: "read".into(),
                     detail: None,
-                    input: Some(json!({"path": "models.json"}).to_string()),
+                    input: Some(SharedToolArgs::from_value(json!({"path": "models.json"}))),
                     output: Some("{\"models\":[\"ok\"]}\n".into()),
-                    render_result: Some(json!({"durationMs": 20.0})),
+                    render_result: Some(Arc::new(json!({"durationMs": 20.0}))),
                     state: TranscriptToolState::Succeeded,
                     started_elapsed_ms: None,
                     expanded: false,
@@ -2708,7 +2714,7 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
                 meta_version: 0,
                 kind: TranscriptEntryKind::Assistant {
                     text: "Done.".into(),
-                    thinking: String::new(),
+                    thinking: "".into(),
                     segments: vec![TranscriptAssistantSegment::Text("Done.".into())],
                     streaming: false,
                     error: None,
@@ -2907,7 +2913,7 @@ fn pinned_tool_outside_open_turn_keeps_unjoined_corners() {
                     id: ToolCallId::new("r1"),
                     name: "read".into(),
                     detail: None,
-                    input: Some(json!({"path": "a.rs"}).to_string()),
+                    input: Some(SharedToolArgs::from_value(json!({"path": "a.rs"}))),
                     output: Some("ok\n".into()),
                     render_result: None,
                     state: TranscriptToolState::Succeeded,
@@ -2926,9 +2932,9 @@ fn pinned_tool_outside_open_turn_keeps_unjoined_corners() {
                     id: ToolCallId::new("e1"),
                     name: "edit".into(),
                     detail: None,
-                    input: Some(json!({"path": "/tmp/a.rs"}).to_string()),
+                    input: Some(SharedToolArgs::from_value(json!({"path": "/tmp/a.rs"}))),
                     output: Some("ok".into()),
-                    render_result: Some(json!({"details": { "diff": "-1 a\n+1 b" }})),
+                    render_result: Some(Arc::new(json!({"details": { "diff": "-1 a\n+1 b" }}))),
                     state: TranscriptToolState::Succeeded,
                     started_elapsed_ms: None,
                     expanded: false,
@@ -2945,7 +2951,7 @@ fn pinned_tool_outside_open_turn_keeps_unjoined_corners() {
                     id: ToolCallId::new("r2"),
                     name: "read".into(),
                     detail: None,
-                    input: Some(json!({"path": "b.rs"}).to_string()),
+                    input: Some(SharedToolArgs::from_value(json!({"path": "b.rs"}))),
                     output: Some("ok\n".into()),
                     render_result: None,
                     state: TranscriptToolState::Succeeded,
@@ -3004,7 +3010,7 @@ fn default_tidy_border_colors_distinguish_user_and_assistant_messages() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "world".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("world".into())],
                 streaming: false,
                 error: None,
@@ -3118,11 +3124,13 @@ fn tidy_renders_linked_shell_background_activity_on_bash_group() {
             id: tool_call_id.clone(),
             name: "bash".into(),
             detail: None,
-            input: Some(json!({"command": "gh run watch 50119707730"}).to_string()),
+            input: Some(SharedToolArgs::from_value(
+                json!({"command": "gh run watch 50119707730"}),
+            )),
             output: Some("Command moved to background as bg-1.".into()),
-            render_result: Some(json!({
+            render_result: Some(Arc::new(json!({
                 "details": { "background": true, "taskId": "bg-1" }
-            })),
+            }))),
             state: TranscriptToolState::Succeeded,
             started_elapsed_ms: None,
             expanded: false,
@@ -3182,7 +3190,7 @@ fn tidy_cards_span_full_width_and_map_output_pad_to_inner_padding() {
                 item_version: 0,
                 meta_version: 0,
                 kind: TranscriptEntryKind::Assistant {
-                    thinking: String::new(),
+                    thinking: "".into(),
                     text: "hello world\n\n> quoted note".into(),
                     segments: vec![TranscriptAssistantSegment::Text(
                         "hello world\n\n> quoted note".into(),
@@ -3297,7 +3305,7 @@ fn notice_remains_visible_after_folded_and_unfolded_process_turn() {
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
-                text: String::new(),
+                text: "".into(),
                 thinking: "reading".into(),
                 segments: vec![TranscriptAssistantSegment::Thinking("reading".into())],
                 streaming: false,
@@ -3317,9 +3325,9 @@ fn notice_remains_visible_after_folded_and_unfolded_process_turn() {
                 id: ToolCallId::new("tool-1"),
                 name: "read".into(),
                 detail: None,
-                input: Some(json!({"path": "a.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "a.rs"}))),
                 output: Some("fn a() {}".into()),
-                render_result: Some(json!({"durationMs": 100.0})),
+                render_result: Some(Arc::new(json!({"durationMs": 100.0}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -3334,7 +3342,7 @@ fn notice_remains_visible_after_folded_and_unfolded_process_turn() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Done.".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("Done.".into())],
                 streaming: false,
                 error: None,
@@ -3663,7 +3671,7 @@ fn error_notices_still_dedupe_after_folded_process_turn() {
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
-                text: String::new(),
+                text: "".into(),
                 thinking: "checking".into(),
                 segments: vec![TranscriptAssistantSegment::Thinking("checking".into())],
                 streaming: false,
@@ -3683,9 +3691,9 @@ fn error_notices_still_dedupe_after_folded_process_turn() {
                 id: ToolCallId::new("tool-1"),
                 name: "read".into(),
                 detail: None,
-                input: Some(json!({"path": "a.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "a.rs"}))),
                 output: Some("fn a() {}".into()),
-                render_result: Some(json!({"durationMs": 100.0})),
+                render_result: Some(Arc::new(json!({"durationMs": 100.0}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -3700,7 +3708,7 @@ fn error_notices_still_dedupe_after_folded_process_turn() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Done.".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("Done.".into())],
                 streaming: false,
                 error: None,
@@ -3806,9 +3814,9 @@ fn async_wakeup_run_splits_turns_without_swallowing_previous_reply_or_idle_gap()
                 id: ToolCallId::new("call-spawn"),
                 name: "spawn_agent".into(),
                 detail: Some("reviewer".into()),
-                input: Some(json!({"agent": "reviewer"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"agent": "reviewer"}))),
                 output: Some("spawned".into()),
-                render_result: Some(json!({"isError": false})),
+                render_result: Some(Arc::new(json!({"isError": false}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -3829,7 +3837,7 @@ fn async_wakeup_run_splits_turns_without_swallowing_previous_reply_or_idle_gap()
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Spawned reviewer in background.".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text(
                     "Spawned reviewer in background.".into(),
                 )],
@@ -3852,11 +3860,11 @@ fn async_wakeup_run_splits_turns_without_swallowing_previous_reply_or_idle_gap()
             item_version: 0,
             meta_version: 0,
             kind: TranscriptEntryKind::Custom {
-                entry: json!({
+                entry: Arc::new(json!({
                     "customType": "agent_settled",
                     "content": "reviewer finished",
                     "timestamp": 500_000
-                }),
+                })),
                 fallback: "[agent_settled]\nreviewer finished".into(),
                 is_message: true,
             },
@@ -3875,9 +3883,9 @@ fn async_wakeup_run_splits_turns_without_swallowing_previous_reply_or_idle_gap()
                 id: ToolCallId::new("call-read"),
                 name: "read".into(),
                 detail: Some("src/lib.rs".into()),
-                input: Some(json!({"path": "src/lib.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "src/lib.rs"}))),
                 output: Some("ok".into()),
-                render_result: Some(json!({"isError": false})),
+                render_result: Some(Arc::new(json!({"isError": false}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -3898,7 +3906,7 @@ fn async_wakeup_run_splits_turns_without_swallowing_previous_reply_or_idle_gap()
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Reviewer approved all changes.".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text(
                     "Reviewer approved all changes.".into(),
                 )],
@@ -4009,10 +4017,14 @@ fn assert_parallel_tool_interval_union(
             kind: TranscriptEntryKind::Tool {
                 id: ToolCallId::new(id),
                 name: "read".into(),
-                detail: Some(format!("{id}.rs")),
-                input: Some(json!({"path": format!("{id}.rs")}).to_string()),
+                detail: Some(format!("{id}.rs").into()),
+                input: Some(SharedToolArgs::from_value(
+                    json!({"path": format!("{id}.rs")}),
+                )),
                 output: Some("fn x() {}".into()),
-                render_result: Some(json!({"isError": false, "timestamp": timestamp_ms})),
+                render_result: Some(Arc::new(
+                    json!({"isError": false, "timestamp": timestamp_ms}),
+                )),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -4055,7 +4067,7 @@ fn assert_parallel_tool_interval_union(
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Read all three.".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("Read all three.".into())],
                 streaming: false,
                 error: None,
@@ -4165,9 +4177,9 @@ fn tool_groups_split_across_run_boundaries_when_collapse_turns_is_off() {
                 id: ToolCallId::new("t1"),
                 name: "read".into(),
                 detail: Some("a.rs".into()),
-                input: Some(json!({"path": "a.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "a.rs"}))),
                 output: Some("a".into()),
-                render_result: Some(json!({"isError": false})),
+                render_result: Some(Arc::new(json!({"isError": false}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -4189,9 +4201,9 @@ fn tool_groups_split_across_run_boundaries_when_collapse_turns_is_off() {
                 id: ToolCallId::new("t2"),
                 name: "read".into(),
                 detail: Some("b.rs".into()),
-                input: Some(json!({"path": "b.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "b.rs"}))),
                 output: Some("b".into()),
-                render_result: Some(json!({"isError": false})),
+                render_result: Some(Arc::new(json!({"isError": false}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -4246,7 +4258,7 @@ fn text_phase_commentary_and_aborted_run_outcome_do_not_frame_as_final_reply() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Let me inspect the files first...".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text(
                     "Let me inspect the files first...".into(),
                 )],
@@ -4320,9 +4332,9 @@ fn steering_user_within_same_run_splits_segments_with_accurate_timing() {
                 id: ToolCallId::new("t1"),
                 name: "read".into(),
                 detail: Some("a.rs".into()),
-                input: Some(json!({"path": "a.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "a.rs"}))),
                 output: Some("a".into()),
-                render_result: Some(json!({"isError": false})),
+                render_result: Some(Arc::new(json!({"isError": false}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -4343,7 +4355,7 @@ fn steering_user_within_same_run_splits_segments_with_accurate_timing() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Read a.rs.".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("Read a.rs.".into())],
                 streaming: false,
                 error: None,
@@ -4380,9 +4392,9 @@ fn steering_user_within_same_run_splits_segments_with_accurate_timing() {
                 id: ToolCallId::new("t2"),
                 name: "read".into(),
                 detail: Some("b.rs".into()),
-                input: Some(json!({"path": "b.rs"}).to_string()),
+                input: Some(SharedToolArgs::from_value(json!({"path": "b.rs"}))),
                 output: Some("b".into()),
-                render_result: Some(json!({"isError": false})),
+                render_result: Some(Arc::new(json!({"isError": false}))),
                 state: TranscriptToolState::Succeeded,
                 started_elapsed_ms: None,
                 expanded: false,
@@ -4403,7 +4415,7 @@ fn steering_user_within_same_run_splits_segments_with_accurate_timing() {
             meta_version: 0,
             kind: TranscriptEntryKind::Assistant {
                 text: "Checked b.rs too.".into(),
-                thinking: String::new(),
+                thinking: "".into(),
                 segments: vec![TranscriptAssistantSegment::Text("Checked b.rs too.".into())],
                 streaming: false,
                 error: None,
@@ -4451,4 +4463,69 @@ fn steering_user_within_same_run_splits_segments_with_accurate_timing() {
     );
     assert!(text.contains("Read a.rs."), "{text}");
     assert!(text.contains("Checked b.rs too."), "{text}");
+}
+
+#[test]
+fn tidy_tool_widget_renderer_wraps_tool_owned_and_extension_presenters() {
+    let (_plugin, reg) = build_tidy_registry(TidyConfig {
+        style: TidyStyle::Frame,
+        group_tools: false,
+        collapse_turns: TidyCollapseTurns::Off,
+        ..TidyConfig::default()
+    });
+    let entries = vec![
+        TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("c-custom"),
+                name: "grep".into(),
+                detail: None,
+                input: Some(SharedToolArgs::from_value(json!({"pattern": "hello"}))),
+                output: Some("src/lib.rs:1: hello".into()),
+                render_result: None,
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: false,
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+        TranscriptEntry {
+            index: 1,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("c-ext-bash"),
+                name: "bash".into(),
+                detail: None,
+                input: Some(SharedToolArgs::from_value(json!({"command": "echo hi"}))),
+                output: Some("custom-ext-body".into()),
+                render_result: None,
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: false,
+                preview_diff: None,
+                has_extension_override: true,
+            },
+            meta: TranscriptEntryMeta::default(),
+        },
+    ];
+    let host = MockHost::new(Arc::clone(&reg), entries);
+    let text = layout_text(&host.run_layout());
+    assert!(text.contains("╭─"), "tidy frame wraps tool:\n{text}");
+    assert!(
+        text.contains("stock:grep"),
+        "tool-owned presenter output preserved inside tidy chrome:\n{text}"
+    );
+    assert!(
+        text.contains("stock:bash"),
+        "extension-overridden bash presenter preserved inside tidy chrome:\n{text}"
+    );
+    assert!(
+        text.contains("custom-ext-body"),
+        "extension-overridden body content preserved:\n{text}"
+    );
 }

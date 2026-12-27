@@ -1318,16 +1318,16 @@ const HIGHLIGHT_PREFIX_CACHE_CAP: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HighlightStylePalette {
-    highlighted_base: ratatui::style::Style,
-    plain_base: ratatui::style::Style,
-    token_styles: [ratatui::style::Style; 10],
+    highlighted_base: ratatui_core::style::Style,
+    plain_base: ratatui_core::style::Style,
+    token_styles: [ratatui_core::style::Style; 10],
 }
 
 impl HighlightStylePalette {
     fn from_fn(
-        highlighted_base: ratatui::style::Style,
-        plain_base: ratatui::style::Style,
-        style_for: &impl Fn(TokenClass) -> ratatui::style::Style,
+        highlighted_base: ratatui_core::style::Style,
+        plain_base: ratatui_core::style::Style,
+        style_for: &impl Fn(TokenClass) -> ratatui_core::style::Style,
     ) -> Self {
         Self {
             highlighted_base,
@@ -1348,7 +1348,7 @@ impl HighlightStylePalette {
     }
 
     #[inline]
-    fn style_for(&self, class: TokenClass) -> ratatui::style::Style {
+    fn style_for(&self, class: TokenClass) -> ratatui_core::style::Style {
         self.token_styles[class as usize]
     }
 }
@@ -1359,7 +1359,7 @@ struct CachedHighlightedPrefix {
     styles: HighlightStylePalette,
     /// Exact settled prefix before the final `\n` (all lines `0..k-1`, without the trailing `\n`).
     settled_text: String,
-    settled_lines: Vec<ratatui::text::Line<'static>>,
+    settled_lines: Vec<ratatui_core::text::Line<'static>>,
     ending_carry: Carry,
 }
 
@@ -1376,8 +1376,8 @@ fn render_single_line(
     styles: &HighlightStylePalette,
     carry: Carry,
     tokens_buf: &mut Vec<Token>,
-) -> (ratatui::text::Line<'static>, Carry) {
-    use ratatui::text::{Line, Span};
+) -> (ratatui_core::text::Line<'static>, Carry) {
+    use ratatui_core::text::{Line, Span};
 
     let mut spans = Vec::new();
     if !indent.is_empty() {
@@ -1415,20 +1415,59 @@ fn render_single_line(
     (Line::from(spans), next_carry)
 }
 
+/// Highlights one single source line in `lang`, returning styled spans and next multi-line carry state.
+pub fn highlight_line(
+    lang: Lang,
+    line: &str,
+    carry: Carry,
+    base: ratatui_core::style::Style,
+    style_for: impl Fn(TokenClass) -> ratatui_core::style::Style,
+) -> (Vec<ratatui_core::text::Span<'static>>, Carry) {
+    let (tokens, next) = tokenize_line(lang, line, carry);
+    if tokens.is_empty() {
+        return (
+            vec![ratatui_core::text::Span::styled(line.to_owned(), base)],
+            next,
+        );
+    }
+    let mut spans = Vec::with_capacity(tokens.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for tok in tokens {
+        if tok.range.start > cursor {
+            spans.push(ratatui_core::text::Span::styled(
+                line[cursor..tok.range.start].to_owned(),
+                base,
+            ));
+        }
+        spans.push(ratatui_core::text::Span::styled(
+            line[tok.range.clone()].to_owned(),
+            style_for(tok.class),
+        ));
+        cursor = tok.range.end;
+    }
+    if cursor < line.len() {
+        spans.push(ratatui_core::text::Span::styled(
+            line[cursor..].to_owned(),
+            base,
+        ));
+    }
+    (spans, next)
+}
+
 /// Renders syntax-highlighted Ratatui lines for `source` using `lang`, shared by both the
 /// Markdown code-block renderer and `CliTuiHost::highlight_code`.
 ///
 /// Maintains a small thread-local settled-line prefix cache keyed by `(lang, indent, styles)` so
 /// streaming open code blocks highlight only newly completed lines plus the volatile tail (`O(1)`
 /// lexing per delta instead of re-tokenizing every preceding line on every token).
-pub(crate) fn render_highlighted_lines(
+pub fn render_highlighted_lines(
     lang: Option<&str>,
     source: &str,
     indent: &str,
-    highlighted_base: ratatui::style::Style,
-    plain_base: ratatui::style::Style,
-    style_for: impl Fn(TokenClass) -> ratatui::style::Style,
-) -> Vec<ratatui::text::Line<'static>> {
+    highlighted_base: ratatui_core::style::Style,
+    plain_base: ratatui_core::style::Style,
+    style_for: impl Fn(TokenClass) -> ratatui_core::style::Style,
+) -> Vec<ratatui_core::text::Line<'static>> {
     let parsed_lang = lang.and_then(lang_for_tag);
     let lang_spec = parsed_lang.map(spec);
     let styles = HighlightStylePalette::from_fn(highlighted_base, plain_base, &style_for);
@@ -1830,7 +1869,7 @@ mod tests {
 
     #[test]
     fn incremental_highlighted_lines_match_fresh_render_for_every_prefix() {
-        use ratatui::style::{Color, Style};
+        use ratatui_core::style::{Color, Style};
 
         let samples = [
             (

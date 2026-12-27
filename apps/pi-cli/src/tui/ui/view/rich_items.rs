@@ -77,7 +77,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
     let pad = usize::from(app.host.ui_settings.output_pad);
     let width_usize = usize::from(width.max(1));
     let expand_hint = app.expand_key_hint();
-    let md_theme = crate::markdown::MarkdownTheme::from_theme(theme);
+    let md_theme = theme.markdown_theme();
     let hyperlinks = crate::tui::terminal::supports_osc8_hyperlinks();
     let code_indent = app.host.ui_settings.code_block_indent.as_str();
     let mermaid_mode = app.host.ui_settings.mermaid_mode;
@@ -107,7 +107,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
                     code_block_indent: code_indent,
                     default_style: Some(theme.fg(theme::FgToken::UserMessageText)),
                     hyperlinks,
-                    mermaid_mode,
+                    mermaid_mode: crate::tui::mermaid_rendering_mode(mermaid_mode),
                     allow_mermaid: true,
                     show_images,
                     quantize_256: app.viewport.quantize_256,
@@ -617,7 +617,7 @@ fn render_assistant_with_thinking_impl(
     animation_frame: usize,
 ) -> RenderedTranscriptItem {
     use crate::tui::transcript::AssistantSegment;
-    let md_theme = crate::markdown::MarkdownTheme::from_theme(theme);
+    let md_theme = theme.markdown_theme();
     let thinking_style = theme
         .fg(theme::FgToken::ThinkingText)
         .add_modifier(Modifier::ITALIC);
@@ -674,7 +674,7 @@ fn render_assistant_with_thinking_impl(
                         code_block_indent: code_indent,
                         default_style: Some(thinking_style),
                         hyperlinks,
-                        mermaid_mode: pi_settings::MermaidModeSetting::Off,
+                        mermaid_mode: crate::markdown::MermaidRenderingMode::Off,
                         allow_mermaid: false,
                         show_images: false,
                         ascii_only: app_ctx.is_some_and(|(app, ..)| {
@@ -737,7 +737,7 @@ fn render_assistant_with_thinking_impl(
                     code_block_indent: code_indent,
                     default_style: None,
                     hyperlinks,
-                    mermaid_mode,
+                    mermaid_mode: crate::tui::mermaid_rendering_mode(mermaid_mode),
                     allow_mermaid: true,
                     show_images,
                     quantize_256,
@@ -823,7 +823,7 @@ fn render_custom_box_card(
     theme: &theme::Theme,
 ) -> RenderedTranscriptItem {
     let pad_str = " ".repeat(pad);
-    let md_theme = crate::markdown::MarkdownTheme::from_theme(theme);
+    let md_theme = theme.markdown_theme();
     let mut lines = vec![
         Line::default(),
         Line::from(vec![
@@ -852,7 +852,7 @@ fn render_custom_box_card(
                 code_block_indent: code_indent,
                 default_style: Some(theme.fg(theme::FgToken::CustomMessageText)),
                 hyperlinks,
-                mermaid_mode,
+                mermaid_mode: crate::tui::mermaid_rendering_mode(mermaid_mode),
                 allow_mermaid: true,
                 show_images,
                 ..Default::default()
@@ -905,7 +905,7 @@ fn render_skill_box_card(
     theme: &theme::Theme,
 ) -> RenderedTranscriptItem {
     let pad_str = " ".repeat(pad);
-    let md_theme = crate::markdown::MarkdownTheme::from_theme(theme);
+    let md_theme = theme.markdown_theme();
     let mut lines = vec![Line::default()];
     let mut links = Vec::new();
     let mut images = Vec::new();
@@ -989,7 +989,7 @@ fn render_always_open_custom_card(
     theme: &theme::Theme,
 ) -> RenderedTranscriptItem {
     let pad_str = " ".repeat(pad);
-    let md_theme = crate::markdown::MarkdownTheme::from_theme(theme);
+    let md_theme = theme.markdown_theme();
     let mut lines = vec![
         Line::default(),
         Line::from(vec![

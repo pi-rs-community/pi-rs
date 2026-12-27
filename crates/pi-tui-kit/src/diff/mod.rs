@@ -5,10 +5,9 @@
 mod inline;
 mod split;
 
-#[cfg(test)]
-pub(crate) use inline::render_diff_lines;
-pub(crate) use inline::{render_diff_lines_with_width, replace_tabs};
-pub(crate) use split::{SplitDiffOptions, render_split_diff, render_unified_diff};
+pub use inline::render_diff_lines;
+pub use inline::{render_diff_lines_with_width, replace_tabs};
+pub use split::{SplitDiffOptions, render_split_diff, render_unified_diff};
 
 fn is_diff_change_row(row: &str) -> bool {
     row.starts_with('+') || row.starts_with('-')
@@ -50,7 +49,7 @@ fn is_unified_change_row(row: &str) -> bool {
 
 /// Trims a numbered Pi display diff or standard unified diff to keep at most `context` unchanged
 /// rows on each side of every change, replacing omitted stretches with a `...` skip marker.
-pub(in crate::tui) fn trim_diff_context(diff: &str, context: usize) -> String {
+pub fn trim_diff_context(diff: &str, context: usize) -> String {
     let rows: Vec<&str> = diff.split('\n').collect();
     if let Some(width) = rows.iter().find_map(|row| diff_numbered_width(row)) {
         if !rows.iter().any(|row| is_diff_change_row(row)) {
@@ -149,14 +148,31 @@ pub(in crate::tui) fn trim_diff_context(diff: &str, context: usize) -> String {
     out.join("\n")
 }
 
+/// Reusable side-by-side and unified syntax-highlighted diff renderer.
+pub struct SplitDiffRenderer;
+
+impl SplitDiffRenderer {
+    pub fn render_split(
+        opts: SplitDiffOptions<'_>,
+    ) -> Option<Vec<ratatui_core::text::Line<'static>>> {
+        render_split_diff(opts)
+    }
+
+    pub fn render_unified(
+        opts: SplitDiffOptions<'_>,
+    ) -> Option<Vec<ratatui_core::text::Line<'static>>> {
+        render_unified_diff(opts)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::split::{SPLIT_EMPHASIS_MIN_CONTRAST, build_split_palette, contrast_ratio_rgb};
     use super::*;
-    use crate::tui::terminal::TerminalAppearance;
-    use crate::tui::theme::{FgToken, Theme, color_to_rgb};
-    use ratatui::style::{Modifier, Style};
-    use ratatui::text::Line;
+    use crate::color::TerminalAppearance;
+    use crate::theme::{FgToken, Theme, color_to_rgb};
+    use ratatui_core::style::{Modifier, Style};
+    use ratatui_core::text::Line;
     use unicode_width::UnicodeWidthStr;
 
     #[test]

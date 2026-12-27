@@ -371,9 +371,6 @@ impl Plugin for StarlinePlugin {
 mod tests {
     use super::*;
     use crate::probes::{detect_runtime_marker, parse_git_porcelain_v2, parse_runtime_version};
-    use crate::runtime_state::{
-        aggregate_entries_usage, parse_workspace_preset_from_header, read_fast_git_branch,
-    };
 
     #[test]
     fn config_decodes_both_settings_and_legacy_starline_json_shapes() {
@@ -484,45 +481,13 @@ mod tests {
     }
 
     #[test]
-    fn runtime_state_parses_workspace_preset_aggregates_usage_and_reads_git_head() {
-        let header_json = serde_json::json!({
-            "type": "session",
-            "metadata": { "pi-rs.workspace-preset": "order-fullstack" }
-        });
-        let raw_header = serde_json::value::to_raw_value(&header_json).unwrap();
-        assert_eq!(
-            parse_workspace_preset_from_header(&raw_header).as_deref(),
-            Some("order-fullstack")
-        );
-
-        let e1 = serde_json::value::to_raw_value(&serde_json::json!({
-            "type": "message",
-            "message": {
-                "role": "assistant",
-                "usage": {
-                    "input": 600,
-                    "output": 200,
-                    "cacheRead": 400,
-                    "cacheWrite": 0,
-                    "totalTokens": 1200,
-                    "cost": { "input": 0.01, "output": 0.02, "cacheRead": 0.001, "cacheWrite": 0.0, "total": 0.031 }
-                }
-            }
-        }))
-        .unwrap();
-        let (usage, cache_rate) = aggregate_entries_usage(&[Arc::from(e1)]);
-        assert_eq!(usage.input, 600);
-        assert_eq!(usage.output, 200);
-        assert_eq!(usage.cache_read, 400);
-        assert!((usage.cost.total - 0.031).abs() < 1e-6);
-        assert!((cache_rate.unwrap() - 40.0).abs() < 0.01);
-
+    fn fast_git_branch_uses_pi_tui_kit_git_head_reader() {
         let dir = tempfile::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         std::fs::create_dir_all(&git_dir).unwrap();
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/clean-hooks\n").unwrap();
         assert_eq!(
-            read_fast_git_branch(dir.path()).as_deref(),
+            pi_tui_kit::detect_git_branch(dir.path()).as_deref(),
             Some("feat/clean-hooks")
         );
     }

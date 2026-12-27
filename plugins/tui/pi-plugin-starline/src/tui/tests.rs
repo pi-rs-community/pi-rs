@@ -1401,8 +1401,10 @@ fn session_start_uses_canonical_session_usage_including_adjustments() {
     let snap = runtime.snapshot();
     assert_eq!(snap.usage.total_tokens, canonical_usage.total_tokens);
     assert!((snap.usage.cost.total - 1.60).abs() < 1e-9);
-    // Cache hit rate still reflects the latest assistant message (70 / 100 = 70%).
-    assert!((snap.latest_cache_hit_rate.unwrap() - 70.0).abs() < 0.01);
+    // Without JSONL entry scanning, session_start derives cache hit rate from canonical session usage
+    // (470 / (60 + 470 + 450) = 47.96%); live TUI frames override via `TuiLayoutEnv.metrics`.
+    let expected_rate = 470.0 / (60.0 + 470.0 + 450.0) * 100.0;
+    assert!((snap.latest_cache_hit_rate.unwrap() - expected_rate).abs() < 0.01);
 }
 
 #[test]
@@ -1523,4 +1525,113 @@ fn tool_result_message_end_accumulates_tool_usage() {
         before.total_tokens + tool_usage.total_tokens
     );
     assert!((after.cost.total - (before.cost.total + 0.05)).abs() < 1e-9);
+}
+
+#[test]
+fn starline_renders_pills_from_tui_layout_env_metrics_without_jsonl_hooks() {
+    let cfg = StarlineConfig {
+        enabled: true,
+        icon_mode: StarlineIconMode::Ascii,
+        segments: vec![
+            StarlineSegment::Model,
+            StarlineSegment::Thinking,
+            StarlineSegment::Git,
+            StarlineSegment::Context,
+            StarlineSegment::Cost,
+            StarlineSegment::Queue,
+            StarlineSegment::Session,
+        ],
+        ..StarlineConfig::default()
+    };
+    let runtime = Arc::new(StarlineRuntimeState::new(Arc::new(cfg)));
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
+    let footer = StarlineFooterRegion::new(ui_state);
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: true },
+        extension_statuses: Vec::new(),
+    };
+    let activities = EmptyActivityLookup;
+    let env_store = Environment::default();
+    let mut env = TuiLayoutEnv {
+        width: 160,
+        pad: 0,
+        tools_expanded: false,
+        hide_thinking: false,
+        is_running: false,
+        animation_frame: 0,
+        now_ms: 10_000,
+        activities: &activities,
+        density: pi_tui_sdk::PresentationDensity::Comfortable,
+        icon_set: pi_tui_sdk::PresentationIconSet::Ascii,
+        active_provider: "anthropic",
+        active_model: "claude-sonnet-4",
+        expand_hint: "",
+        code_block_indent: "",
+        hyperlinks: false,
+        show_images: false,
+        expanded_tool_max_lines: None,
+        metrics: pi_tui_sdk::TuiSessionMetrics {
+            usage: Usage {
+                input: 1_000,
+                output: 500,
+                cache_read: 4_000,
+                cache_write: 0,
+                total_tokens: 5_500,
+                cost: UsageCost {
+                    total: 0.123,
+                    ..UsageCost::default()
+                },
+                ..Usage::default()
+            },
+            cache_hit_rate: Some(80.0),
+            context_tokens: Some(50_000),
+            context_window: Some(200_000),
+            git_branch: Some("feat/metrics".to_string()),
+            session_name: Some("sprint-plan".to_string()),
+            thinking_level: Some(ThinkingLevel::High),
+            queued_count: 3,
+        },
+        env: &env_store,
+    };
+
+    let area = Rect::new(0, 0, 160, 1);
+    let mut buf = Buffer::empty(area);
+    footer.render(area, &mut buf, &env, &host);
+
+    let rendered: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
+    assert!(
+        rendered.contains("claude-sonnet-4"),
+        "missing model: {rendered}"
+    );
+    assert!(
+        rendered.contains("high"),
+        "missing thinking from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("feat/metrics"),
+        "missing git_branch from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("25%"),
+        "missing context pct from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("$0.123"),
+        "missing cost from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("80%"),
+        "missing cache hit rate from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("3 queued"),
+        "missing queued_count from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("sprint-plan"),
+        "missing session_name from env.metrics: {rendered}"
+    );
+
+    // Ensure env stays valid after borrow check
+    env.metrics.queued_count = 0;
 }

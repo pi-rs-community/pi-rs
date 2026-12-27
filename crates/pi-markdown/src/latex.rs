@@ -1112,7 +1112,7 @@ fn has_balanced_delimiters(source: &str) -> bool {
 
 /// Render inline LaTeX math into a single Unicode string. Returns `None` on unsupported syntax
 /// or unfinished streaming input so the caller can fall back to the raw source.
-pub(crate) fn render_inline_math(source: &str, streaming: bool) -> Option<String> {
+pub fn render_inline_math(source: &str, streaming: bool) -> Option<String> {
     let trimmed = source.trim();
     if trimmed.is_empty() || (streaming && !has_balanced_delimiters(trimmed)) {
         return None;
@@ -1128,7 +1128,7 @@ pub(crate) fn render_inline_math(source: &str, streaming: bool) -> Option<String
 
 /// Render display LaTeX math into 2D terminal lines. Returns `None` when unsupported,
 /// unfinished while streaming, or wider than `max_width`.
-pub(crate) fn render_display_math(
+pub fn render_display_math(
     source: &str,
     max_width: Option<usize>,
     streaming: bool,
@@ -1335,11 +1335,11 @@ fn find_math_spans(source: &str) -> Vec<MathSpan> {
 
 fn highlight_latex_segment(
     raw: &str,
-    theme: &crate::tui::theme::Theme,
-) -> Vec<ratatui::text::Span<'static>> {
-    use crate::markdown::highlight::{Carry, Lang, TokenClass, tokenize_line};
-    use crate::tui::theme::FgToken;
-    use ratatui::text::Span;
+    theme: &dyn pi_tui_sdk::TuiTheme,
+) -> Vec<ratatui_core::text::Span<'static>> {
+    use crate::highlight::{Carry, Lang, TokenClass, tokenize_line};
+    use pi_tui_sdk::ThemeToken as FgToken;
+    use ratatui_core::text::Span;
 
     let (tokens, _) = tokenize_line(Lang::Latex, raw, Carry::None);
     let base = theme.fg(FgToken::ToolOutput);
@@ -1371,14 +1371,14 @@ fn highlight_latex_segment(
 
 /// Renders a `.tex`/`.latex`/`.bib` document preview matching TS `markdown-latex-preview.ts`:
 /// syntax-highlighted LaTeX source with inline & display math spans converted into 2D Unicode math.
-pub(crate) fn render_latex_preview_lines(
+pub fn render_latex_preview_lines(
     content: &str,
     render_math: bool,
     max_width: Option<usize>,
-    theme: &crate::tui::theme::Theme,
-) -> Vec<ratatui::text::Line<'static>> {
-    use crate::tui::theme::FgToken;
-    use ratatui::text::{Line, Span};
+    theme: &dyn pi_tui_sdk::TuiTheme,
+) -> Vec<ratatui_core::text::Line<'static>> {
+    use pi_tui_sdk::ThemeToken as FgToken;
+    use ratatui_core::text::{Line, Span};
 
     // Strip control chars (except \n and \t) so untrusted files cannot inject escapes.
     let source: String = content

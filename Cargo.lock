@@ -3199,6 +3199,7 @@ dependencies = [
  "pi-daemon",
  "pi-js-package-manager",
  "pi-js-plugin",
+ "pi-markdown",
  "pi-mcp",
  "pi-media",
  "pi-plugin-budget",
@@ -3219,6 +3220,7 @@ dependencies = [
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
+ "pi-tui-kit",
  "pi-tui-sdk",
  "pulldown-cmark",
  "ratatui",
@@ -3527,6 +3529,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "pi-markdown"
+version = "1.0.6"
+dependencies = [
+ "pi-tui-sdk",
+ "pulldown-cmark",
+ "ratatui-core",
+ "regex",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -3875,8 +3888,8 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-plugin-manager",
+ "pi-tui-kit",
  "pi-tui-sdk",
- "pi-tui-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -3915,9 +3928,10 @@ dependencies = [
  "chrono",
  "pi-contract",
  "pi-core",
+ "pi-markdown",
  "pi-plugin-manager",
+ "pi-tui-kit",
  "pi-tui-sdk",
- "pi-tui-support",
  "serde",
  "serde_json",
  "tempfile",
@@ -4161,6 +4175,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-tui-kit"
+version = "1.0.6"
+dependencies = [
+ "crossterm",
+ "pi-contract",
+ "pi-core",
+ "pi-markdown",
+ "pi-tui-sdk",
+ "ratatui",
+ "ratatui-core",
+ "ratatui-textarea",
+ "ratatui-widgets",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "unicode-width 0.2.3",
+]
+
+[[package]]
 name = "pi-tui-sdk"
 version = "0.1.0"
 dependencies = [
@@ -4173,16 +4207,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-width 0.2.3",
-]
-
-[[package]]
-name = "pi-tui-support"
-version = "1.0.6"
-dependencies = [
- "pi-core",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

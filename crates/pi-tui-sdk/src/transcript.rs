@@ -7,6 +7,8 @@ use std::sync::Arc;
 use ratatui_core::style::Color;
 use ratatui_core::text::Line;
 
+use serde_json::value::RawValue;
+
 use crate::{
     ActivityLookup, AgentEvent, Environment, PresentationDensity, PresentationIconSet,
     SessionEntryView, ToolCallId,
@@ -17,11 +19,70 @@ use super::{
     TuiSpotEvent, TuiTheme,
 };
 
+/// Pre-parsed, zero-copy-shared tool call arguments (`Arc<RawValue>` + pre-parsed `Arc<Value>`).
+///
+/// Eliminates repeated per-frame `serde_json::from_str` over pretty-printed argument strings
+/// across `pi-cli`, `pi-tui-runtime`, and `pi-plugin-tidy`.
+#[derive(Debug, Clone)]
+pub struct SharedToolArgs {
+    raw: Arc<RawValue>,
+    parsed: Arc<serde_json::Value>,
+}
+
+impl PartialEq for SharedToolArgs {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw.get() == other.raw.get()
+    }
+}
+
+impl Eq for SharedToolArgs {}
+
+impl SharedToolArgs {
+    pub fn from_raw(raw: Arc<RawValue>) -> Self {
+        let parsed = serde_json::from_str::<serde_json::Value>(raw.get())
+            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
+        Self {
+            raw,
+            parsed: Arc::new(parsed),
+        }
+    }
+
+    pub fn from_json_str(text: &str) -> Option<Self> {
+        let raw = RawValue::from_string(text.to_owned()).ok()?;
+        let parsed = serde_json::from_str::<serde_json::Value>(raw.get()).ok()?;
+        Some(Self {
+            raw: Arc::from(raw),
+            parsed: Arc::new(parsed),
+        })
+    }
+
+    pub fn from_value(value: serde_json::Value) -> Self {
+        let raw = serde_json::value::to_raw_value(&value)
+            .unwrap_or_else(|_| RawValue::from_string("{}".to_owned()).expect("valid json"));
+        Self {
+            raw: Arc::from(raw),
+            parsed: Arc::new(value),
+        }
+    }
+
+    pub fn raw(&self) -> &Arc<RawValue> {
+        &self.raw
+    }
+
+    pub fn value(&self) -> &serde_json::Value {
+        &self.parsed
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.raw.get()
+    }
+}
+
 /// Assistant text/thinking segment matching the host's transcript model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptAssistantSegment {
-    Thinking(String),
-    Text(String),
+    Thinking(Arc<str>),
+    Text(Arc<str>),
 }
 
 /// Execution state of a tool entry in the transcript.
@@ -50,56 +111,56 @@ pub enum TranscriptShellState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptEntryKind {
     User {
-        text: String,
+        text: Arc<str>,
     },
     Notice {
-        text: String,
+        text: Arc<str>,
     },
     Custom {
-        entry: serde_json::Value,
-        fallback: String,
+        entry: Arc<serde_json::Value>,
+        fallback: Arc<str>,
         is_message: bool,
     },
     Assistant {
-        text: String,
-        thinking: String,
+        text: Arc<str>,
+        thinking: Arc<str>,
         segments: Vec<TranscriptAssistantSegment>,
         streaming: bool,
-        error: Option<String>,
+        error: Option<Arc<str>>,
     },
     Tool {
         id: ToolCallId,
         name: String,
-        detail: Option<String>,
-        input: Option<String>,
-        output: Option<String>,
-        render_result: Option<serde_json::Value>,
+        detail: Option<Arc<str>>,
+        input: Option<SharedToolArgs>,
+        output: Option<Arc<str>>,
+        render_result: Option<Arc<serde_json::Value>>,
         state: TranscriptToolState,
         /// Wall-clock elapsed time since the tool started executing (if currently running).
         started_elapsed_ms: Option<u64>,
         /// Effective expansion state for this tool entry.
         expanded: bool,
         /// Optional streaming diff preview before tool completion (e.g. `edit` / `hashline_edit`).
-        preview_diff: Option<String>,
+        preview_diff: Option<Arc<str>>,
         /// True when a JS extension or custom surface override owns this tool's presentation.
         has_extension_override: bool,
     },
     Shell {
-        command: String,
-        output: String,
+        command: Arc<str>,
+        output: Arc<str>,
         excluded_from_context: bool,
         state: TranscriptShellState,
     },
     CompactionSummary {
         tokens_before: u64,
-        summary: String,
+        summary: Arc<str>,
     },
     BranchSummary {
-        summary: String,
+        summary: Arc<str>,
     },
     SkillInvocation {
-        name: String,
-        content: String,
+        name: Arc<str>,
+        content: Arc<str>,
     },
 }
 

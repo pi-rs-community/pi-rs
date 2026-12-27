@@ -2,7 +2,7 @@
 
 mod cli;
 mod commands;
-mod markdown;
+pub(crate) use pi_markdown as markdown;
 mod modes;
 mod tui;
 

@@ -2,15 +2,26 @@
 //!
 //! Purely semantic data — returns glyphs and RGB tuples without emitting ANSI escapes.
 
-use crate::icons_data::{FILE_EXT_ALIASES, FILE_EXT_ICONS, FILE_NAME_ICONS};
+use crate::icons_data::{FILE_EXT_RULES, FILE_NAME_RULES, FILE_STEM_RULES, PackedIconRule};
 
 /// File icon glyph and its nvim-web-devicons truecolor RGB tint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIconEntry {
-    pub icon: &'static str,
+    pub glyph: char,
     pub rgb: (u8, u8, u8),
 }
 
+impl FileIconEntry {
+    #[inline]
+    const fn from_rule(rule: &PackedIconRule) -> Self {
+        Self {
+            glyph: rule.glyph,
+            rgb: (rule.rgb[0], rule.rgb[1], rule.rgb[2]),
+        }
+    }
+}
+
+pub const DEFAULT_FILE_GLYPH: char = '\u{f016}'; // fa-file-o
 pub const DEFAULT_FILE_ICON: &str = "\u{f016}"; // fa-file-o
 pub const FOLDER_ICON: &str = "\u{f07b}"; // fa-folder
 pub const DEFAULT_TOOL_ICON: &str = "\u{f0ad}"; // fa-wrench
@@ -62,40 +73,127 @@ pub const fn chip_labels(icons: bool) -> (&'static str, &'static str) {
     }
 }
 
-/// Looks up the nvim-web-devicons entry for a file path (exact basename first, then extension).
-pub fn file_icon(path: &str) -> Option<FileIconEntry> {
-    let base = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+fn is_config_stem_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "js" | "cjs"
+            | "mjs"
+            | "ts"
+            | "cts"
+            | "mts"
+            | "jsx"
+            | "tsx"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "rc"
+            | "env"
+            | "local"
+            | "dev"
+            | "prod"
+            | "staging"
+            | "override"
+            | "dist"
+            | "example"
+            | "sample"
+    )
+}
+
+fn lookup_file_icon_lower(base: &str) -> Option<FileIconEntry> {
     if base.is_empty() {
         return None;
     }
-    if let Ok(idx) = FILE_NAME_ICONS.binary_search_by_key(&base.as_str(), |row| row.0) {
-        let (_, icon, rgb) = FILE_NAME_ICONS[idx];
-        return Some(FileIconEntry { icon, rgb });
+    if let Ok(idx) = FILE_NAME_RULES.binary_search_by(|rule| rule.key().cmp(base)) {
+        return Some(FileIconEntry::from_rule(&FILE_NAME_RULES[idx]));
     }
-    let ext = base.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    if ext.is_empty() {
-        return None;
+
+    // Config stem rules (`webpack.prod.mts`, `vite.staging.mts`, `tsconfig.custom.json`, `dockerfile.prod`).
+    if let Some((stem, rest)) = base.split_once('.') {
+        let last_ext = rest.rsplit('.').next().unwrap_or(rest);
+        if is_config_stem_ext(last_ext)
+            && let Ok(idx) = FILE_STEM_RULES.binary_search_by(|rule| rule.key().cmp(stem))
+        {
+            return Some(FileIconEntry::from_rule(&FILE_STEM_RULES[idx]));
+        }
+    } else if let Ok(idx) = FILE_STEM_RULES.binary_search_by(|rule| rule.key().cmp(base)) {
+        return Some(FileIconEntry::from_rule(&FILE_STEM_RULES[idx]));
     }
-    let resolved = FILE_EXT_ALIASES
-        .binary_search_by_key(&ext, |row| row.0)
-        .ok()
-        .map_or(ext, |idx| FILE_EXT_ALIASES[idx].1);
-    FILE_EXT_ICONS
-        .binary_search_by_key(&resolved, |row| row.0)
-        .ok()
-        .map(|idx| {
-            let (_, icon, rgb) = FILE_EXT_ICONS[idx];
-            FileIconEntry { icon, rgb }
-        })
+
+    // Multi-dot and single-dot extension lookup (`.d.mts`, `.spec.ts`, `.rs`, `.zshrc`).
+    if base.starts_with('.')
+        && let Ok(idx) = FILE_EXT_RULES.binary_search_by(|rule| rule.key().cmp(base))
+    {
+        return Some(FileIconEntry::from_rule(&FILE_EXT_RULES[idx]));
+    }
+    let mut search = base;
+    while let Some((_, tail)) = search.split_once('.') {
+        if !tail.is_empty()
+            && let Ok(idx) = FILE_EXT_RULES.binary_search_by(|rule| rule.key().cmp(tail))
+        {
+            return Some(FileIconEntry::from_rule(&FILE_EXT_RULES[idx]));
+        }
+        search = tail;
+    }
+    None
 }
 
-/// Returns the bare Nerd Font glyph for a file path, falling back to `DEFAULT_FILE_ICON`.
-pub fn file_glyph(path: &str) -> &'static str {
-    file_icon(path).map_or(DEFAULT_FILE_ICON, |entry| entry.icon)
+/// Zero-allocation lookup of the nvim-web-devicons entry for a file path
+/// (exact basename -> config stem -> multi-dot/single-dot extension).
+pub fn lookup_file_icon(path: &str) -> Option<FileIconEntry> {
+    let base_raw = path.rsplit(['/', '\\']).next().unwrap_or("");
+    if base_raw.is_empty() {
+        return None;
+    }
+    if base_raw.len() <= 128 && base_raw.is_ascii() {
+        let mut stack = [0u8; 128];
+        for (dst, &src) in stack.iter_mut().zip(base_raw.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&stack[..base_raw.len()]).ok()?;
+        return lookup_file_icon_lower(lower);
+    }
+    let owned = base_raw.to_ascii_lowercase();
+    lookup_file_icon_lower(&owned)
+}
+
+/// Alias for [`lookup_file_icon`].
+#[inline]
+pub fn file_icon(path: &str) -> Option<FileIconEntry> {
+    lookup_file_icon(path)
+}
+
+/// Returns the bare Nerd Font glyph for a file path, falling back to `DEFAULT_FILE_GLYPH`.
+pub fn file_glyph(path: &str) -> char {
+    lookup_file_icon(path).map_or(DEFAULT_FILE_GLYPH, |entry| entry.glyph)
+}
+
+fn file_extension(path: &str) -> &str {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    name.rsplit_once('.')
+        .filter(|(stem, _)| !stem.is_empty())
+        .map_or("", |(_, ext)| ext)
+}
+
+/// Returns true when `path` targets a Markdown document.
+pub fn is_markdown_path(path: &str) -> bool {
+    matches!(
+        file_extension(path).to_ascii_lowercase().as_str(),
+        "md" | "markdown" | "mdx" | "rmd"
+    )
+}
+
+/// Returns true when `path` targets a LaTeX document.
+pub fn is_latex_path(path: &str) -> bool {
+    matches!(
+        file_extension(path).to_ascii_lowercase().as_str(),
+        "tex" | "latex" | "ltx" | "sty" | "cls" | "bib"
+    )
 }
 
 /// Returns true when the tool's primary argument carries a file path that should show a file-type icon.
@@ -196,17 +294,19 @@ mod tests {
 
     #[test]
     fn generated_icon_tables_are_strictly_sorted_and_resolvable() {
-        assert!(FILE_EXT_ICONS.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!(FILE_EXT_ALIASES.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!(FILE_NAME_ICONS.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(FILE_EXT_RULES.windows(2).all(|w| w[0].key() < w[1].key()));
+        assert!(FILE_NAME_RULES.windows(2).all(|w| w[0].key() < w[1].key()));
+        assert!(FILE_STEM_RULES.windows(2).all(|w| w[0].key() < w[1].key()));
 
         let rs = file_icon("src/lib.rs").expect("rust icon");
-        assert!(!rs.icon.is_empty());
+        assert_ne!(rs.glyph, '\0');
         assert!(file_icon("Cargo.toml").is_some());
         assert!(file_icon("Dockerfile").is_some());
         assert!(file_icon("README.md").is_some());
         assert!(file_icon("notes.tex").is_some());
-        assert_eq!(file_glyph("no_extension_unknown_xyz"), DEFAULT_FILE_ICON);
+        assert_eq!(file_glyph("no_extension_unknown_xyz"), DEFAULT_FILE_GLYPH);
+        assert!(is_markdown_path("docs/README.MD"));
+        assert!(is_latex_path("paper/main.tex"));
     }
 
     #[test]
@@ -223,5 +323,30 @@ mod tests {
             reply_label(Some("anthropic"), Some("claude-sonnet-4"), true),
             "\u{ec82} claude-sonnet-4"
         );
+    }
+
+    #[test]
+    fn packed_icon_lookup_matches_extension_exact_filename_and_config_stems_zero_alloc() {
+        use crate::icons_data::PackedIconRule;
+
+        assert!(
+            std::mem::size_of::<PackedIconRule>() <= 12,
+            "PackedIconRule must be <= 12 bytes, got {}",
+            std::mem::size_of::<PackedIconRule>()
+        );
+        assert_eq!(
+            lookup_file_icon("webpack.prod.mts"),
+            lookup_file_icon("webpack.config.js")
+        );
+        assert_eq!(
+            lookup_file_icon("vite.staging.mts"),
+            lookup_file_icon("vite.config.ts")
+        );
+        assert_eq!(
+            lookup_file_icon("tsconfig.custom.json"),
+            lookup_file_icon("tsconfig.json")
+        );
+        assert!(lookup_file_icon("src/lib.rs").is_some());
+        assert!(lookup_file_icon("Cargo.toml").is_some());
     }
 }

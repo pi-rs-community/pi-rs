@@ -1,7 +1,6 @@
 //! Generation-local runtime state maintained directly by [`crate::StarlinePlugin`]'s
 //! `Plugin` lifecycle hooks (zero Ratatui dependencies).
 
-mod jsonl;
 #[cfg(feature = "ratatui")]
 mod pickers;
 mod snapshot;
@@ -22,9 +21,6 @@ use crate::context_breakdown::{
 };
 use crate::probes::ProbeManager;
 
-pub use jsonl::{
-    aggregate_entries_usage, parse_workspace_preset_from_header, read_fast_git_branch,
-};
 #[cfg(feature = "ratatui")]
 pub(crate) use pickers::{ModelPickerChoices, ThinkingPickerChoices};
 pub(crate) use snapshot::now_epoch_ms;
@@ -305,7 +301,7 @@ impl StarlineRuntimeState {
                 return guard.1.clone();
             }
         }
-        let branch = read_fast_git_branch(Path::new(cwd));
+        let branch = pi_tui_kit::detect_git_branch(Path::new(cwd));
         let mut guard = self
             .fast_git_branch
             .write()
@@ -324,10 +320,8 @@ impl StarlineRuntimeState {
         let model = models.current().ok().flatten();
         let thinking = models.thinking_level().ok().flatten();
         let session_name = session.name().ok().flatten();
-        let header = session.header().ok();
         let context_usage = session.context_usage().ok().flatten();
-        let entries = session.entries().unwrap_or_default();
-        let session_usage = session.usage().ok();
+        let usage = session.usage().unwrap_or_default();
         let cwd = session
             .directory()
             .ok()
@@ -343,11 +337,7 @@ impl StarlineRuntimeState {
             ctxs.models = Some(models);
         }
 
-        let (entry_usage, latest_cache_hit_rate) = aggregate_entries_usage(&entries);
-        let usage = session_usage.unwrap_or(entry_usage);
-        let workspace_preset = header
-            .as_deref()
-            .and_then(parse_workspace_preset_from_header);
+        let latest_cache_hit_rate = cache_hit_rate(&usage);
 
         self.mutate_snapshot(|snap| {
             if let Some(m) = model {
@@ -359,7 +349,7 @@ impl StarlineRuntimeState {
                 snap.thinking = level.as_str().to_string();
             }
             snap.session_name = session_name;
-            snap.workspace_preset = workspace_preset;
+            snap.workspace_preset = None;
             snap.usage = usage;
             snap.latest_cache_hit_rate = latest_cache_hit_rate;
             if let Some(cu) = context_usage {
@@ -442,9 +432,8 @@ impl StarlineRuntimeState {
 
     pub(crate) fn on_session_tree(&self, session: &SessionContext) {
         let context_usage = session.context_usage().ok().flatten();
-        let entries = session.entries().unwrap_or_default();
-        let (entry_usage, latest_cache_hit_rate) = aggregate_entries_usage(&entries);
-        let usage = session.usage().unwrap_or(entry_usage);
+        let usage = session.usage().unwrap_or_default();
+        let latest_cache_hit_rate = cache_hit_rate(&usage);
         self.mutate_snapshot(|snap| {
             snap.usage = usage;
             snap.latest_cache_hit_rate = latest_cache_hit_rate;

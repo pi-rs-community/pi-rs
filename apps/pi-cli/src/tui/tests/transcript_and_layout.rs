@@ -2706,7 +2706,7 @@ fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old
     let area = app.viewport.last_transcript_area.get();
     let content_width = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.host.ui_settings.fullscreen_scrollbar,
+        super::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,
@@ -2898,7 +2898,7 @@ fn collapsing_long_stock_tool_card_from_middle_reveals_collapsed_card() {
     let area = app.viewport.last_transcript_area.get();
     let content_width = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.host.ui_settings.fullscreen_scrollbar,
+        super::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,
@@ -3022,7 +3022,7 @@ fn expanded_tool_scroll_clamps_stock_tool_cards_and_respects_zero_opt_out() {
     let area = app.viewport.last_transcript_area.get();
     let content_w = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.host.ui_settings.fullscreen_scrollbar,
+        super::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,

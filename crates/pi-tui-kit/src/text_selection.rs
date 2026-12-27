@@ -1,10 +1,10 @@
-use ratatui::buffer::Buffer;
-use ratatui::layout::{Position, Rect};
-use ratatui::style::Modifier;
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::{Position, Rect};
+use ratatui_core::style::Modifier;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum SelectionGranularity {
+pub enum SelectionGranularity {
     #[default]
     Character,
     Word,
@@ -12,7 +12,7 @@ pub(crate) enum SelectionGranularity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ScreenSelection {
+pub struct ScreenSelection {
     anchor: Position,
     focus: Position,
     dragging: bool,
@@ -22,8 +22,7 @@ pub(crate) struct ScreenSelection {
 }
 
 impl ScreenSelection {
-    #[cfg(test)]
-    pub(crate) const fn new(anchor: Position, focus: Position) -> Self {
+    pub const fn new(anchor: Position, focus: Position) -> Self {
         Self {
             anchor,
             focus,
@@ -34,7 +33,7 @@ impl ScreenSelection {
         }
     }
 
-    pub(crate) fn begin(surface: &ScreenTextSurface, position: Position) -> Option<Self> {
+    pub fn begin(surface: &ScreenTextSurface, position: Position) -> Option<Self> {
         let anchor = surface.point(position)?;
         Some(Self {
             anchor,
@@ -46,7 +45,7 @@ impl ScreenSelection {
         })
     }
 
-    pub(crate) fn begin_word(surface: &ScreenTextSurface, position: Position) -> Option<Self> {
+    pub fn begin_word(surface: &ScreenTextSurface, position: Position) -> Option<Self> {
         let (start, end) = surface.word_range_at(position)?;
         Some(Self {
             anchor: start,
@@ -58,7 +57,7 @@ impl ScreenSelection {
         })
     }
 
-    pub(crate) fn begin_line(surface: &ScreenTextSurface, position: Position) -> Option<Self> {
+    pub fn begin_line(surface: &ScreenTextSurface, position: Position) -> Option<Self> {
         let (start, end) = surface.line_range_at(position)?;
         Some(Self {
             anchor: start,
@@ -70,11 +69,11 @@ impl ScreenSelection {
         })
     }
 
-    pub(crate) fn is_dragging(self) -> bool {
+    pub fn is_dragging(self) -> bool {
         self.dragging
     }
 
-    pub(crate) fn drag_to(&mut self, surface: &ScreenTextSurface, position: Position) {
+    pub fn drag_to(&mut self, surface: &ScreenTextSurface, position: Position) {
         if !self.dragging {
             return;
         }
@@ -113,7 +112,7 @@ impl ScreenSelection {
         }
     }
 
-    pub(crate) fn finish(&mut self, surface: &ScreenTextSurface, position: Position) -> bool {
+    pub fn finish(&mut self, surface: &ScreenTextSurface, position: Position) -> bool {
         if self.dragging {
             if self.granularity == SelectionGranularity::Character {
                 if let Some(focus) = surface.clamped_point(position) {
@@ -129,7 +128,7 @@ impl ScreenSelection {
 
     /// Adjusts selection row coordinates when the viewport scrolls by `delta_rows`
     /// (`+delta` when content moves down on screen, `-delta` when content moves up).
-    pub(crate) fn shift_rows(&mut self, delta_rows: isize, area: Rect) {
+    pub fn shift_rows(&mut self, delta_rows: isize, area: Rect) {
         if area.is_empty() || delta_rows == 0 {
             return;
         }
@@ -201,7 +200,7 @@ struct SurfaceCell {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ScreenTextSurface {
+pub struct ScreenTextSurface {
     area: Rect,
     rows: Vec<Vec<SurfaceCell>>,
 }
@@ -227,7 +226,7 @@ impl ScreenTextSurface {
     ///
     /// Keeping the area implicit prevents callers from accidentally limiting
     /// selection to one widget or layout region.
-    pub(crate) fn capture(buffer: &Buffer) -> Self {
+    pub fn capture(buffer: &Buffer) -> Self {
         let mut surface = Self::default();
         surface.capture_into(buffer);
         surface
@@ -235,7 +234,7 @@ impl ScreenTextSurface {
 
     /// Reuses existing row `Vec` capacities to capture a rendered `Buffer` with zero heap
     /// allocations on steady-state frames.
-    pub(crate) fn capture_into(&mut self, buffer: &Buffer) {
+    pub fn capture_into(&mut self, buffer: &Buffer) {
         let area = *buffer.area();
         self.area = area;
         let width_usize = usize::from(area.width);
@@ -310,7 +309,7 @@ impl ScreenTextSurface {
 
     /// Computes word bounds at `position`, matching `legacy/pi`'s iTerm2 word joiners
     /// (`/ - + \ ~ _ .`) so paths, identifiers, and hyphenated tokens select cleanly.
-    pub(crate) fn word_range_at(&self, position: Position) -> Option<(Position, Position)> {
+    pub fn word_range_at(&self, position: Position) -> Option<(Position, Position)> {
         let point = self.point(position)?;
         let row = &self.rows[usize::from(point.y.saturating_sub(self.area.y))];
         let col = usize::from(point.x.saturating_sub(self.area.x));
@@ -368,7 +367,7 @@ impl ScreenTextSurface {
     }
 
     /// Computes full-line bounds for triple-click selection.
-    pub(crate) fn line_range_at(&self, position: Position) -> Option<(Position, Position)> {
+    pub fn line_range_at(&self, position: Position) -> Option<(Position, Position)> {
         let point = self.point(position)?;
         let row = &self.rows[usize::from(point.y.saturating_sub(self.area.y))];
         let last_non_space = row
@@ -391,7 +390,7 @@ impl ScreenTextSurface {
         idx
     }
 
-    pub(crate) fn plain_rows(&self) -> Vec<String> {
+    pub fn plain_rows(&self) -> Vec<String> {
         self.rows
             .iter()
             .map(|row| {
@@ -408,7 +407,7 @@ impl ScreenTextSurface {
 
     /// Returns 0-based buffer-relative `(start_row, start_col, end_row, end_col_excl)` for a
     /// valid selection within this surface.
-    pub(crate) fn selection_row_col_bounds(
+    pub fn selection_row_col_bounds(
         &self,
         selection: ScreenSelection,
     ) -> Option<(usize, usize, usize, usize)> {
@@ -436,7 +435,7 @@ impl ScreenTextSurface {
         Some((start_row, start_col, end_row, end_col_lead + end_cell_w))
     }
 
-    pub(crate) fn selected_text(&self, selection: ScreenSelection) -> Option<String> {
+    pub fn selected_text(&self, selection: ScreenSelection) -> Option<String> {
         if self.area.is_empty() {
             return None;
         }
@@ -474,7 +473,7 @@ impl ScreenTextSurface {
     /// Paints selection using reverse video (`Modifier::REVERSED`), toggling existing
     /// reverse state while preserving inner foreground/background/bold/italic styling
     /// (matching `legacy/pi/packages/tui/src/tui-alt-screen.ts`).
-    pub(crate) fn paint(&self, buffer: &mut Buffer, selection: ScreenSelection) {
+    pub fn paint(&self, buffer: &mut Buffer, selection: ScreenSelection) {
         if self.area.is_empty() {
             return;
         }
@@ -511,7 +510,7 @@ impl ScreenTextSurface {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::style::{Color, Style};
+    use ratatui_core::style::{Color, Style};
 
     use super::*;
 

@@ -4,8 +4,7 @@
 //!
 //! - **Default build (`default = []`, zero Ratatui dependencies):** provides semantic configuration,
 //!   `/tidy` command backed by an optional [`TidySettingsStore`], box-border copy cleaner,
-//!   bash highlighter, diff context trimmer, Nerd Font icons, and headless `Presentation` IR
-//!   presenters.
+//!   diff context trimmer, and packed zero-relocation Nerd Font icons.
 //! - **TUI build (`features = ["ratatui"]`):** implements [`pi_tui_sdk::TuiPlugin`],
 //!   registering `TidyTranscriptMiddleware` (whole-turn folding driven by durable session run
 //!   projections, 3-level tool & thinking groups, error dedupe, anchored delegate notices,
@@ -14,7 +13,6 @@
 //!   code-block rules & copy chips, blockquote copy chips), `TidyCopyFilter`, and the live-preview
 //!   `/tidy settings` Ratatui overlay — with zero tidy code inside `apps/pi-cli`.
 
-pub mod bash_highlight;
 pub mod clean_copy;
 pub mod colors;
 mod command;
@@ -24,7 +22,8 @@ pub mod extension_notice;
 pub mod icons;
 mod icons_data;
 pub mod nested_calls;
-mod presenter;
+#[cfg(feature = "ratatui")]
+pub mod shell_highlight;
 mod store;
 
 #[cfg(feature = "ratatui")]
@@ -37,13 +36,13 @@ use pi_contract::{Plugin, PluginId, PrepareContext, PrepareResult, RegisterConte
 /// Canonical plugin identity for first-party and external native tidy plugins.
 pub const TIDY_PLUGIN_ID: &str = "tidy";
 
+pub use clean_copy::clean_copy_text;
 pub use config::{
     TidyAlign, TidyCollapseTurns, TidyConfig, TidyConfigPatch, TidyHeaderStyle, TidyMaxWidth,
     TidyMessageBorderColors, TidyStyle, TidySurfaceStyle, default_tool_colors,
 };
-pub use presenter::{
-    TidyMessagePresenter, TidyToolPresenter, clean_copy_text, is_latex_path, is_markdown_path,
-};
+pub use icons::{FileIconEntry, is_latex_path, is_markdown_path, lookup_file_icon};
+pub use icons_data::PackedIconRule;
 pub use store::{
     FileTidySettingsStore, InMemoryTidySettingsStore, TidySettingsScopeInfo, TidySettingsStore,
 };
@@ -133,14 +132,6 @@ impl Plugin for TidyPlugin {
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         #[cfg(feature = "ratatui")]
         {
-            context.register_tool_presenter(Arc::new(
-                TidyToolPresenter::new(self.config.clone())
-                    .with_ui_state(Arc::clone(&self.ui_state)),
-            ));
-            context.register_message_presenter(Arc::new(
-                TidyMessagePresenter::new(self.config.clone())
-                    .with_ui_state(Arc::clone(&self.ui_state)),
-            ));
             context.register_command_with_completions(
                 Arc::new(command::TidyCommand::new(
                     Arc::clone(&self.ui_state),
@@ -151,15 +142,6 @@ impl Plugin for TidyPlugin {
         }
         #[cfg(not(feature = "ratatui"))]
         {
-            if self.config.enabled {
-                context
-                    .register_tool_presenter(Arc::new(TidyToolPresenter::new(self.config.clone())));
-                if self.config.frame_messages {
-                    context.register_message_presenter(Arc::new(TidyMessagePresenter::new(
-                        self.config.clone(),
-                    )));
-                }
-            }
             context.register_command_with_completions(
                 Arc::new(command::TidyCommand::new(
                     self.config.clone(),

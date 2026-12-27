@@ -1715,7 +1715,7 @@ fn render_transcript_lines(
     theme_revision: u64,
     presenters: &PresentationRegistry,
 ) -> Vec<Line<'static>> {
-    let md_theme = MarkdownTheme::from_theme(theme);
+    let md_theme = theme.markdown_theme();
 
     let mut out: Vec<Line<'static>> = Vec::new();
 

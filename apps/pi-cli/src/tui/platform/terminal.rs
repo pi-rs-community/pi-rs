@@ -14,10 +14,10 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use pi_coding::ProjectTrustOption;
+pub(crate) use pi_tui_kit::{RgbColor, TerminalAppearance};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::Color;
-pub(crate) use termina::style::RgbColor;
 
 use crate::tui::extensions;
 use crate::tui::input::InputStream as EventStream;
@@ -479,13 +479,6 @@ async fn select_project_trust_loop(
             None => return Ok(None),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum TerminalAppearance {
-    Light,
-    #[default]
-    Dark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

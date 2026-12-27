@@ -1063,7 +1063,7 @@ fn render_block_with_prefix(
             }
         }
         ViewBlock::Markdown { text, max_lines } => {
-            let md_theme = crate::markdown::MarkdownTheme::from_theme(ctx.theme);
+            let md_theme = ctx.theme.markdown_theme();
             let rendered = crate::markdown::render_with_options(
                 text,
                 false,
@@ -1075,7 +1075,7 @@ fn render_block_with_prefix(
                     code_block_indent: ctx.code_indent,
                     default_style: None,
                     hyperlinks: ctx.hyperlinks,
-                    mermaid_mode: ctx.mermaid_mode,
+                    mermaid_mode: crate::tui::mermaid_rendering_mode(ctx.mermaid_mode),
                     allow_mermaid: true,
                     show_images: ctx.show_images,
                     ascii_only: ctx.preferences.icon_set == PresentationIconSet::Ascii,

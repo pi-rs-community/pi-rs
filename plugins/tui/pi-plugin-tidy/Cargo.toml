@@ -25,9 +25,10 @@ async-trait.workspace = true
 chrono = "0.4.42"
 pi-core.workspace = true
 pi-contract.workspace = true
+pi-markdown.workspace = true
 pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["ratatui-abi"] }
+pi-tui-kit.workspace = true
 pi-tui-sdk = { workspace = true, optional = true }
-pi-tui-support.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -1662,12 +1662,7 @@ fn lines(node: &UiNode, _width: u16, theme: &Theme) -> Vec<Line<'static>> {
             theme.fg(FgToken::MdLink).add_modifier(Modifier::UNDERLINED),
         ))],
         UiNodeKind::Markdown { text } => {
-            crate::markdown::render(
-                text,
-                false,
-                crate::markdown::MarkdownTheme::from_theme(theme),
-            )
-            .lines
+            crate::markdown::render(text, false, theme.markdown_theme()).lines
         }
         UiNodeKind::Spacer { height } => (0..*height).map(|_| Line::default()).collect(),
         UiNodeKind::Progress { text } => vec![Line::from(Span::styled(

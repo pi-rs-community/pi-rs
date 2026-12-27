@@ -27,8 +27,8 @@ use ratatui::text::{Line, Span};
 use tokio::sync::mpsc;
 
 use crate::markdown::{
-    Appearance as MarkdownAppearance, MarkdownRenderOptions, MarkdownTheme, RenderedImage,
-    RenderedLink, highlight, latex,
+    Appearance as MarkdownAppearance, MarkdownRenderOptions, RenderedImage, RenderedLink,
+    highlight, latex,
 };
 use crate::tui::clipboard::ClipboardWriter;
 use crate::tui::diff::{
@@ -385,7 +385,7 @@ impl TuiHost for CliTuiHost<'_> {
     }
 
     fn render_markdown(&self, source: &str, opts: MarkdownOpts<'_>) -> RenderedView {
-        let md_theme = MarkdownTheme::from_theme(self.theme.theme);
+        let md_theme = self.theme.theme.markdown_theme();
         let hooks = if opts.run_middleware && self.app.host.tui_registry.has_markdown_middleware() {
             Some(self.app.host.tui_registry.as_ref())
         } else {
@@ -398,7 +398,9 @@ impl TuiHost for CliTuiHost<'_> {
             code_block_indent: opts.code_block_indent,
             default_style: opts.default_style,
             hyperlinks: opts.hyperlinks,
-            mermaid_mode: self.app.host.ui_settings.mermaid_mode,
+            mermaid_mode: crate::tui::mermaid_rendering_mode(
+                self.app.host.ui_settings.mermaid_mode,
+            ),
             allow_mermaid: opts.allow_mermaid,
             show_images: opts.show_images,
             image_rows: 10,
@@ -632,17 +634,22 @@ pub(in crate::tui) fn build_single_transcript_entry(
     index: usize,
 ) -> Option<TranscriptEntry> {
     let item = app.transcript.items.get(index)?;
+    let item_version = app.transcript.items.version_at(index);
     let expanded = app.item_expanded(index);
     let kind = match item {
-        TranscriptItem::User(text) => TranscriptEntryKind::User { text: text.clone() },
-        TranscriptItem::Notice(text) => TranscriptEntryKind::Notice { text: text.clone() },
+        TranscriptItem::User(text) => TranscriptEntryKind::User {
+            text: Arc::from(text.as_str()),
+        },
+        TranscriptItem::Notice(text) => TranscriptEntryKind::Notice {
+            text: Arc::from(text.as_str()),
+        },
         TranscriptItem::Custom {
             entry,
             fallback,
             message,
         } => TranscriptEntryKind::Custom {
-            entry: entry.clone(),
-            fallback: fallback.clone(),
+            entry: Arc::new(entry.clone()),
+            fallback: Arc::from(fallback.as_str()),
             is_message: *message,
         },
         TranscriptItem::Assistant {
@@ -652,19 +659,21 @@ pub(in crate::tui) fn build_single_transcript_entry(
             streaming,
             error,
         } => TranscriptEntryKind::Assistant {
-            text: text.clone(),
-            thinking: thinking.clone(),
+            text: Arc::from(text.as_str()),
+            thinking: Arc::from(thinking.as_str()),
             segments: segments
                 .iter()
                 .map(|seg| match seg {
                     AssistantSegment::Thinking(s) => {
-                        TranscriptAssistantSegment::Thinking(s.clone())
+                        TranscriptAssistantSegment::Thinking(Arc::from(s.as_str()))
                     }
-                    AssistantSegment::Text(s) => TranscriptAssistantSegment::Text(s.clone()),
+                    AssistantSegment::Text(s) => {
+                        TranscriptAssistantSegment::Text(Arc::from(s.as_str()))
+                    }
                 })
                 .collect(),
             streaming: *streaming,
-            error: error.clone(),
+            error: error.as_deref().map(Arc::from),
         },
         TranscriptItem::Tool {
             id,
@@ -674,47 +683,64 @@ pub(in crate::tui) fn build_single_transcript_entry(
             output,
             render_result,
             state,
-        } => TranscriptEntryKind::Tool {
-            id: id.clone(),
-            name: name.clone(),
-            detail: detail.clone(),
-            input: input.clone(),
-            output: output.clone(),
-            render_result: render_result.clone(),
-            state: match state {
-                ToolState::Pending => TranscriptToolState::Pending,
-                ToolState::Running => TranscriptToolState::Running,
-                ToolState::Succeeded => TranscriptToolState::Succeeded,
-                ToolState::Failed(msg) => TranscriptToolState::Failed(msg.clone()),
-            },
-            started_elapsed_ms: app
-                .transcript
-                .tool_started_at
-                .get(id)
-                .map(|started| started.elapsed().as_millis() as u64),
-            expanded,
-            preview_diff: app
-                .transcript
-                .tool_edit_previews
-                .get(id)
-                .and_then(|entry| entry.preview.as_ref())
-                .and_then(|res| res.as_ref().ok())
-                .cloned(),
-            has_extension_override: app
-                .host
-                .extension_surface
-                .transcript_presentation(index)
-                .is_some()
-                || app.host.extension_surface.transcript_lines(index).is_some(),
-        },
+        } => {
+            let shared_input = {
+                let mut cache = app.caches.parsed_tool_args.borrow_mut();
+                if let Some(cached) = cache.get(&item_version) {
+                    cached.clone()
+                } else {
+                    let parsed = input
+                        .as_deref()
+                        .and_then(pi_tui_sdk::SharedToolArgs::from_json_str);
+                    if cache.len() > 2048 {
+                        cache.clear();
+                    }
+                    cache.insert(item_version, parsed.clone());
+                    parsed
+                }
+            };
+            TranscriptEntryKind::Tool {
+                id: id.clone(),
+                name: name.clone(),
+                detail: detail.as_deref().map(Arc::from),
+                input: shared_input,
+                output: output.as_deref().map(Arc::from),
+                render_result: render_result.clone().map(Arc::new),
+                state: match state {
+                    ToolState::Pending => TranscriptToolState::Pending,
+                    ToolState::Running => TranscriptToolState::Running,
+                    ToolState::Succeeded => TranscriptToolState::Succeeded,
+                    ToolState::Failed(msg) => TranscriptToolState::Failed(msg.clone()),
+                },
+                started_elapsed_ms: app
+                    .transcript
+                    .tool_started_at
+                    .get(id)
+                    .map(|started| started.elapsed().as_millis() as u64),
+                expanded,
+                preview_diff: app
+                    .transcript
+                    .tool_edit_previews
+                    .get(id)
+                    .and_then(|entry| entry.preview.as_ref())
+                    .and_then(|res| res.as_ref().ok())
+                    .map(|s| Arc::from(s.as_str())),
+                has_extension_override: app
+                    .host
+                    .extension_surface
+                    .transcript_presentation(index)
+                    .is_some()
+                    || app.host.extension_surface.transcript_lines(index).is_some(),
+            }
+        }
         TranscriptItem::Shell {
             command,
             output,
             excluded_from_context,
             state,
         } => TranscriptEntryKind::Shell {
-            command: command.clone(),
-            output: output.clone(),
+            command: Arc::from(command.as_str()),
+            output: Arc::from(output.as_str()),
             excluded_from_context: *excluded_from_context,
             state: match state {
                 ShellState::Running => TranscriptShellState::Running,
@@ -737,14 +763,14 @@ pub(in crate::tui) fn build_single_transcript_entry(
             summary,
         } => TranscriptEntryKind::CompactionSummary {
             tokens_before: *tokens_before,
-            summary: summary.clone(),
+            summary: Arc::from(summary.as_str()),
         },
         TranscriptItem::BranchSummary { summary } => TranscriptEntryKind::BranchSummary {
-            summary: summary.clone(),
+            summary: Arc::from(summary.as_str()),
         },
         TranscriptItem::SkillInvocation { name, content } => TranscriptEntryKind::SkillInvocation {
-            name: name.clone(),
-            content: content.clone(),
+            name: Arc::from(name.as_str()),
+            content: Arc::from(content.as_str()),
         },
     };
     let meta = app

@@ -2,19 +2,15 @@
 //!
 //! Ported from `legacy/pi/packages/coding-agent/src/modes/interactive/components/{dynamic-border,model-selector,session-selector,settings-selector,tree-selector}.ts`.
 
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui_core::style::{Modifier, Style};
+use ratatui_core::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::theme::{BgToken, FgToken, Theme};
-use crate::tui::transcript::truncate_end;
+use crate::theme::{BgToken, FgToken, Theme};
+use pi_tui_sdk::chrome::truncate_width as truncate_end;
 
 /// Full-width horizontal `─` border line styled with the given theme token.
-pub(in crate::tui) fn dynamic_border_line(
-    width: u16,
-    token: FgToken,
-    theme: &Theme,
-) -> Line<'static> {
+pub fn dynamic_border_line(width: u16, token: FgToken, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(
         "─".repeat(usize::from(width.max(1))),
         theme.fg(token),
@@ -22,7 +18,7 @@ pub(in crate::tui) fn dynamic_border_line(
 }
 
 /// Single-line `> query` fuzzy search input bar with reversed block cursor or dim placeholder.
-pub(in crate::tui) fn search_input_line(
+pub fn search_input_line(
     query: &str,
     placeholder: &str,
     width: usize,
@@ -51,7 +47,7 @@ pub(in crate::tui) fn search_input_line(
 
 /// Arrow-style selector row (`→ ` in `Accent` + optional `✓ ` current marker),
 /// used by `/model`, `/settings`, `/theme`, `/thinking`, `/scoped-models`, `/trust`, `/login`.
-pub(in crate::tui) fn arrow_select_row(
+pub fn arrow_select_row(
     selected: bool,
     current_marker: Option<&str>,
     label: &str,
@@ -98,7 +94,7 @@ pub(in crate::tui) fn arrow_select_row(
 }
 
 /// Chevron + full-row `SelectedBg` highlight row, used by `/resume` and `/tree`.
-pub(in crate::tui) fn chevron_highlight_row(
+pub fn chevron_highlight_row(
     selected: bool,
     mut body: Vec<Span<'static>>,
     total_width: usize,
@@ -133,11 +129,7 @@ pub(in crate::tui) fn chevron_highlight_row(
 }
 
 /// Renders `  ({selected}/{total})` scroll counter when total exceeds viewport.
-pub(in crate::tui) fn scroll_counter_line(
-    selected: usize,
-    total: usize,
-    theme: &Theme,
-) -> Line<'static> {
+pub fn scroll_counter_line(selected: usize, total: usize, theme: &Theme) -> Line<'static> {
     Line::from(Span::styled(
         format!("  ({}/{})", selected.saturating_add(1).min(total), total),
         theme.fg(FgToken::Muted),
@@ -145,7 +137,7 @@ pub(in crate::tui) fn scroll_counter_line(
 }
 
 /// Renders component-specific keybinding hints (`Dim` key + `Muted` label, ` · ` separator).
-pub(in crate::tui) fn key_hints_line(hints: &[(&str, &str)], theme: &Theme) -> Line<'static> {
+pub fn key_hints_line(hints: &[(&str, &str)], theme: &Theme) -> Line<'static> {
     let dim = theme.fg(FgToken::Dim);
     let muted = theme.fg(FgToken::Muted);
     let mut spans = vec![Span::raw(" ")];
@@ -159,7 +151,7 @@ pub(in crate::tui) fn key_hints_line(hints: &[(&str, &str)], theme: &Theme) -> L
     Line::from(spans)
 }
 
-pub(in crate::tui) use pi_tui_sdk::chrome::centered_window;
+pub use pi_tui_sdk::chrome::centered_window;
 
 #[cfg(test)]
 mod tests {

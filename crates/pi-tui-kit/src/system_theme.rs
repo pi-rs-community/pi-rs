@@ -8,36 +8,36 @@
 //! - Tier 2 (background only): built-in color families + OKLab contrast curves + WCAG guarantee.
 //! - Tier 3 (no background): ANSI palette indices + SGR 2 `DIM` neutrals + no panel fills.
 
-use ratatui::style::Color;
+use ratatui_core::style::Color;
 
-use crate::tui::terminal::{RgbColor, TerminalAppearance};
-use crate::tui::theme::{
+use crate::color::{RgbColor, TerminalAppearance};
+use crate::theme::{
     BgToken, FgToken, SYSTEM_THEME_NAME, Theme, okhsl_to_rgb, oklab_to_okhsl_lightness,
     oklch_to_rgb, rgb_to_okhsl, rgb_to_oklab, rgb_to_oklch,
 };
 
 /// Colors reported by the terminal via OSC 10 (fg), OSC 11 (bg), and OSC 4 (ANSI 0-15).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TerminalColors {
-    pub(crate) foreground: Option<RgbColor>,
-    pub(crate) background: Option<RgbColor>,
-    pub(crate) palette: Option<[RgbColor; 16]>,
+pub struct TerminalColors {
+    pub foreground: Option<RgbColor>,
+    pub background: Option<RgbColor>,
+    pub palette: Option<[RgbColor; 16]>,
 }
 
 /// Inputs to the adaptive `system` theme generator.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SystemThemeInput {
-    pub(crate) foreground: Option<RgbColor>,
-    pub(crate) background: Option<RgbColor>,
-    pub(crate) palette: Option<[RgbColor; 16]>,
+pub struct SystemThemeInput {
+    pub foreground: Option<RgbColor>,
+    pub background: Option<RgbColor>,
+    pub palette: Option<[RgbColor; 16]>,
     /// Saturation multiplier in `0.0..=1.0` (`0.0` produces grayscale while waiting for probe).
-    pub(crate) saturation: f64,
+    pub saturation: f64,
     /// Fallback appearance when the terminal did not report its background.
-    pub(crate) appearance_hint: TerminalAppearance,
+    pub appearance_hint: TerminalAppearance,
 }
 
 impl SystemThemeInput {
-    pub(crate) fn from_terminal_colors(
+    pub fn from_terminal_colors(
         colors: &TerminalColors,
         appearance_hint: TerminalAppearance,
     ) -> Self {
@@ -853,7 +853,7 @@ const RULES: &[Rule] = &[
 ];
 
 /// WCAG 2 relative luminance.
-pub(crate) fn relative_luminance(rgb: RgbColor) -> f64 {
+pub fn relative_luminance(rgb: RgbColor) -> f64 {
     let linear = |channel: u8| -> f64 {
         let value = f64::from(channel) / 255.0;
         if value <= 0.04045 {
@@ -866,7 +866,7 @@ pub(crate) fn relative_luminance(rgb: RgbColor) -> f64 {
 }
 
 /// WCAG 2 contrast ratio (`1.0..=21.0`).
-pub(crate) fn wcag_contrast(first: RgbColor, second: RgbColor) -> f64 {
+pub fn wcag_contrast(first: RgbColor, second: RgbColor) -> f64 {
     let a = relative_luminance(first);
     let b = relative_luminance(second);
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
@@ -877,7 +877,7 @@ fn oklab_lightness(rgb: RgbColor) -> f64 {
 }
 
 /// Classify a terminal as dark or light from its reported background and optional foreground.
-pub(crate) fn detect_terminal_appearance(
+pub fn detect_terminal_appearance(
     background: RgbColor,
     foreground: Option<RgbColor>,
 ) -> TerminalAppearance {
@@ -1002,7 +1002,7 @@ fn with_text_contrast(color: RgbColor, surfaces: &[RgbColor], lighter: bool) -> 
 }
 
 /// Generate the adaptive `system` theme from terminal colors (3 tiers).
-pub(crate) fn generate_system_theme(input: &SystemThemeInput) -> Theme {
+pub fn generate_system_theme(input: &SystemThemeInput) -> Theme {
     let saturation = input.saturation.clamp(0.0, 1.0);
     let Some(background) = input.background else {
         let mut theme = Theme::system_ansi(input.appearance_hint);
@@ -1216,6 +1216,23 @@ pub(crate) fn generate_system_theme(input: &SystemThemeInput) -> Theme {
         bg_colors,
         [false; FgToken::ALL.len()],
     )
+}
+
+/// Convenience namespace wrapper for generating adaptive [`Theme`] instances from terminal colors.
+pub struct SystemTheme;
+
+impl SystemTheme {
+    pub fn generate(input: &SystemThemeInput) -> Theme {
+        generate_system_theme(input)
+    }
+
+    pub fn from_terminal_colors(
+        colors: &TerminalColors,
+        appearance_hint: TerminalAppearance,
+    ) -> Theme {
+        let input = SystemThemeInput::from_terminal_colors(colors, appearance_hint);
+        generate_system_theme(&input)
+    }
 }
 
 #[cfg(test)]

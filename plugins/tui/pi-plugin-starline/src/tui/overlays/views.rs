@@ -7,7 +7,7 @@ use pi_tui_sdk::text::{Line, Span};
 use pi_tui_sdk::{ThemeToken, TuiHost};
 use unicode_width::UnicodeWidthStr;
 
-use pi_tui_support::format::format_elapsed_secs as format_elapsed;
+use pi_tui_kit::format::format_elapsed_secs as format_elapsed;
 
 use crate::config::StarlineSegment;
 use crate::context_breakdown::{

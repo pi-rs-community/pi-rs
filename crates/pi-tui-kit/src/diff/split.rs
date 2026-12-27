@@ -1,13 +1,13 @@
 //! Side-by-side split diff and tinted unified diff rendering with syntax highlighting.
 
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::text::{Line, Span};
 use similar::ChangeTag;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::inline::{is_cjk_char, split_diff_tokens};
-use crate::tui::terminal::TerminalAppearance;
-use crate::tui::theme::{BgToken, FgToken, Theme, color_to_rgb};
+use crate::color::TerminalAppearance;
+use crate::theme::{BgToken, FgToken, Theme, color_to_rgb};
 
 // ── Delta-inspired side-by-side and unified diff renderer ───────────────────────────────────────
 
@@ -25,16 +25,16 @@ const SPLIT_SIMILARITY_MAX_CHARS: usize = 240;
 /// Minimum WCAG contrast ratio for syntax foregrounds over emphasized diff backgrounds.
 pub(super) const SPLIT_EMPHASIS_MIN_CONTRAST: f32 = 4.5;
 
-pub(crate) struct SplitDiffOptions<'a> {
-    pub(crate) diff: &'a str,
-    pub(crate) width: usize,
-    pub(crate) theme: &'a Theme,
-    pub(crate) file_path: Option<&'a str>,
-    pub(crate) max_lines: Option<usize>,
-    pub(crate) numbered: bool,
-    pub(crate) show_expand_hint: bool,
-    pub(crate) expand_hint: &'a str,
-    pub(crate) ascii: bool,
+pub struct SplitDiffOptions<'a> {
+    pub diff: &'a str,
+    pub width: usize,
+    pub theme: &'a Theme,
+    pub file_path: Option<&'a str>,
+    pub max_lines: Option<usize>,
+    pub numbered: bool,
+    pub show_expand_hint: bool,
+    pub expand_hint: &'a str,
+    pub ascii: bool,
 }
 
 #[derive(Clone)]
@@ -554,14 +554,14 @@ struct StyledCellChar {
 
 fn highlight_split_chars(
     raw: &str,
-    lang: Option<crate::markdown::highlight::Lang>,
-    carry: crate::markdown::highlight::Carry,
+    lang: Option<pi_markdown::highlight::Lang>,
+    carry: pi_markdown::highlight::Carry,
     theme: &Theme,
     base_bg: Option<TintedBg>,
     emph_bg: Option<TintedBg>,
     emph_ranges: &[std::ops::Range<usize>],
-) -> (Vec<StyledCellChar>, crate::markdown::highlight::Carry) {
-    use crate::markdown::highlight::{TokenClass, tokenize_line};
+) -> (Vec<StyledCellChar>, pi_markdown::highlight::Carry) {
+    use pi_markdown::highlight::{TokenClass, tokenize_line};
 
     let chars: Vec<char> = raw.chars().collect();
     let default_fg = theme.fg(FgToken::Text);
@@ -805,16 +805,16 @@ fn wrap_styled_chars_smart(
     rows
 }
 
-fn resolve_diff_lang(file_path: Option<&str>) -> Option<crate::markdown::highlight::Lang> {
+fn resolve_diff_lang(file_path: Option<&str>) -> Option<pi_markdown::highlight::Lang> {
     file_path.and_then(|path| {
         let p = std::path::Path::new(path);
         p.extension()
             .and_then(|e| e.to_str())
-            .and_then(crate::markdown::highlight::lang_for_tag)
+            .and_then(pi_markdown::highlight::lang_for_tag)
             .or_else(|| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .and_then(crate::markdown::highlight::lang_for_tag)
+                    .and_then(pi_markdown::highlight::lang_for_tag)
             })
     })
 }
@@ -954,7 +954,7 @@ struct SplitPaneCtx<'a> {
     numbered: bool,
     num_width: usize,
     ascii: bool,
-    lang: Option<crate::markdown::highlight::Lang>,
+    lang: Option<pi_markdown::highlight::Lang>,
     theme: &'a Theme,
     palette: &'a SplitPalette,
     wrap_max_lines: Option<usize>,
@@ -1023,7 +1023,7 @@ fn render_split_pane_cell(
     is_add: bool,
     content_w: usize,
     emph_ranges: &[std::ops::Range<usize>],
-    carry: &mut crate::markdown::highlight::Carry,
+    carry: &mut pi_markdown::highlight::Carry,
     ctx: &SplitPaneCtx<'_>,
 ) -> Vec<Vec<Span<'static>>> {
     let clean = sanitize_diff_text(&cell.text);
@@ -1134,7 +1134,7 @@ fn render_split_pane_cell(
 ///
 /// Returns `None` when the width cannot hold readable 20-column panes so the caller falls back
 /// to unified diff rendering.
-pub(crate) fn render_split_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'static>>> {
+pub fn render_split_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'static>>> {
     let parsed = parse_split_diff_input(opts.diff, opts.numbered);
     if parsed.is_empty() {
         return None;
@@ -1196,8 +1196,8 @@ pub(crate) fn render_split_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'
         wrap_max_lines: opts.max_lines.map(|_| SPLIT_COLLAPSED_WRAP_MAX_LINES),
     };
 
-    let mut left_carry = crate::markdown::highlight::Carry::None;
-    let mut right_carry = crate::markdown::highlight::Carry::None;
+    let mut left_carry = pi_markdown::highlight::Carry::None;
+    let mut right_carry = pi_markdown::highlight::Carry::None;
     let mut prev_left_num: Option<usize> = None;
     let mut prev_right_num: Option<usize> = None;
     let mut rendered_rows: Vec<RenderedSplitRow> = Vec::with_capacity(rows.len());
@@ -1205,8 +1205,8 @@ pub(crate) fn render_split_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'
     for (row_idx, row) in rows.iter().enumerate() {
         match row {
             SplitRow::Skip => {
-                left_carry = crate::markdown::highlight::Carry::None;
-                right_carry = crate::markdown::highlight::Carry::None;
+                left_carry = pi_markdown::highlight::Carry::None;
+                right_carry = pi_markdown::highlight::Carry::None;
                 prev_left_num = None;
                 prev_right_num = None;
                 let mid_hunk = row_idx > 0 && row_idx + 1 < rows.len();
@@ -1241,7 +1241,7 @@ pub(crate) fn render_split_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'
                     if let (Some(prev), Some(curr)) = (prev_left_num, cell.num)
                         && curr != prev + 1
                     {
-                        left_carry = crate::markdown::highlight::Carry::None;
+                        left_carry = pi_markdown::highlight::Carry::None;
                     }
                     prev_left_num = cell.num;
                 }
@@ -1249,7 +1249,7 @@ pub(crate) fn render_split_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'
                     if let (Some(prev), Some(curr)) = (prev_right_num, cell.num)
                         && curr != prev + 1
                     {
-                        right_carry = crate::markdown::highlight::Carry::None;
+                        right_carry = pi_markdown::highlight::Carry::None;
                     }
                     prev_right_num = cell.num;
                 }
@@ -1338,7 +1338,7 @@ pub(crate) fn render_split_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'
 /// Renders a single-column unified diff using the same `delta`-inspired syntax highlighting,
 /// tinted backgrounds, similarity-based token emphasis, word-aware wrapping, and anchored
 /// `max_lines` windowing as [`render_split_diff`].
-pub(crate) fn render_unified_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'static>>> {
+pub fn render_unified_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line<'static>>> {
     let parsed = parse_split_diff_input(opts.diff, opts.numbered);
     if parsed.is_empty() {
         return None;
@@ -1394,16 +1394,16 @@ pub(crate) fn render_unified_diff(opts: SplitDiffOptions<'_>) -> Option<Vec<Line
         wrap_max_lines: opts.max_lines.map(|_| SPLIT_COLLAPSED_WRAP_MAX_LINES),
     };
 
-    let mut left_carry = crate::markdown::highlight::Carry::None;
-    let mut right_carry = crate::markdown::highlight::Carry::None;
+    let mut left_carry = pi_markdown::highlight::Carry::None;
+    let mut right_carry = pi_markdown::highlight::Carry::None;
     let mut rendered_rows: Vec<RenderedSplitRow> = Vec::with_capacity(rows.len());
 
     let mut i = 0usize;
     while i < rows.len() {
         match &rows[i] {
             SplitRow::Skip => {
-                left_carry = crate::markdown::highlight::Carry::None;
-                right_carry = crate::markdown::highlight::Carry::None;
+                left_carry = pi_markdown::highlight::Carry::None;
+                right_carry = pi_markdown::highlight::Carry::None;
                 let mid_hunk = i > 0 && i + 1 < rows.len();
                 let spans = render_split_skip_pane(
                     opts.numbered,

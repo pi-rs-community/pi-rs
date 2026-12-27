@@ -32,6 +32,11 @@ pub(crate) use host::{extensions, ratatui_host};
 pub(crate) use model::state::InputHistory;
 pub(crate) use model::transcript::{ShellState, ToolPreviewProvider, ToolState};
 #[cfg(feature = "daemon")]
+pub(crate) use pi_tui_kit::components::ComposerInput;
+#[cfg(feature = "daemon")]
+pub(crate) use pi_tui_kit::text_selection::{ScreenSelection, ScreenTextSurface};
+pub(crate) use pi_tui_kit::theme;
+#[cfg(feature = "daemon")]
 pub(crate) use platform::clipboard::{ClipboardWriter, SystemClipboard};
 #[cfg(feature = "daemon")]
 pub(crate) use platform::input::InputStream;
@@ -39,28 +44,44 @@ pub(crate) use platform::input::InputStream;
 pub(crate) use platform::keybindings::{AppAction, KeybindingsManager};
 #[cfg(all(test, feature = "daemon"))]
 pub(crate) use platform::terminal::RgbColor;
+#[cfg(all(test, feature = "daemon"))]
+pub(crate) use platform::terminal::TerminalAppearance;
 #[cfg(feature = "daemon")]
 pub(crate) use platform::terminal::{
     ScrollDirection, ScrollInputNormalizer, UiPalette, hardware_cursor_enabled, sync_ime_cursor,
 };
 pub(crate) use platform::terminal::{
-    TerminalAppearance, TerminalSession, install_terminal_panic_hook_once,
-    mark_raw_terminal_active, select_project_trust, take_active_terminal_fullscreen,
+    TerminalSession, install_terminal_panic_hook_once, mark_raw_terminal_active,
+    select_project_trust, take_active_terminal_fullscreen,
 };
-#[cfg(feature = "daemon")]
-pub(crate) use ui::components::ComposerInput;
-#[cfg(feature = "daemon")]
-pub(crate) use ui::text_selection::{ScreenSelection, ScreenTextSurface};
-pub(crate) use ui::{presentation, settings_view, theme, tool_renderers};
+pub(crate) use ui::{presentation, settings_view, tool_renderers};
 
 // Ergonomic intra-TUI module aliases so internal layers keep concise imports.
 pub(in crate::tui) use commands as slash_commands;
 pub(in crate::tui) use model::{message, search, session_catalog, state, transcript};
-pub(in crate::tui) use platform::{clipboard, input, keybindings, system_theme, terminal};
-pub(in crate::tui) use ui::{
-    bottom_pane, components, diff, footer, layout_cache, login_dialog, pi_logo, text_selection,
-    view,
-};
+pub(in crate::tui) use pi_tui_kit::{components, diff, system_theme, text_selection};
+pub(in crate::tui) use platform::{clipboard, input, keybindings, terminal};
+pub(in crate::tui) use ui::{bottom_pane, footer, layout_cache, login_dialog, pi_logo, view};
+
+pub(in crate::tui) const fn mermaid_rendering_mode(
+    setting: pi_settings::MermaidModeSetting,
+) -> pi_markdown::MermaidRenderingMode {
+    match setting {
+        pi_settings::MermaidModeSetting::Off => pi_markdown::MermaidRenderingMode::Off,
+        pi_settings::MermaidModeSetting::Final => pi_markdown::MermaidRenderingMode::Final,
+        pi_settings::MermaidModeSetting::Streaming => pi_markdown::MermaidRenderingMode::Streaming,
+    }
+}
+
+pub(in crate::tui) const fn scrollbar_mode(
+    setting: pi_settings::FullscreenScrollbarSetting,
+) -> pi_tui_kit::ScrollbarMode {
+    match setting {
+        pi_settings::FullscreenScrollbarSetting::Hidden => pi_tui_kit::ScrollbarMode::Hidden,
+        pi_settings::FullscreenScrollbarSetting::Auto => pi_tui_kit::ScrollbarMode::Auto,
+        pi_settings::FullscreenScrollbarSetting::Always => pi_tui_kit::ScrollbarMode::Always,
+    }
+}
 
 pub(crate) const ACTIVITY_ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
 pub(crate) const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(8_333_334);

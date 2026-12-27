@@ -725,7 +725,12 @@ fn providers_and_mcp_are_consolidated_and_decoupled() {
 #[test]
 fn headless_products_exclude_tui_plugins() {
     let workspace = workspace_root();
-    let forbidden = ["pi-plugin-tidy", "pi-plugin-starline"];
+    let forbidden = [
+        "pi-plugin-tidy",
+        "pi-plugin-starline",
+        "pi-tui-kit",
+        "pi-markdown",
+    ];
 
     for (label, args) in [
         (
@@ -910,8 +915,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let metadata = load_workspace_metadata();
     let member_count = metadata.workspace_members.len();
     assert!(
-        member_count <= 56,
-        "Tranche 3 Task 2 workspace crate count ceiling exceeded: found {member_count} members (expected <= 56)"
+        member_count <= 57,
+        "Tranche 3 Task 3 workspace crate count ceiling exceeded: found {member_count} members (expected <= 57)"
     );
 
     let core_and_plugin_ids = metadata

@@ -4,10 +4,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use pi_core::{Message, ToolCallId};
+use pi_tui_kit::RgbColor;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
-use termina::style::RgbColor;
 
 use super::session_catalog::discover_session_choices;
 use super::state::App;

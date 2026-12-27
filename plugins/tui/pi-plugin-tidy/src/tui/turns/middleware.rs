@@ -687,12 +687,12 @@ impl TidyTranscriptMiddleware {
         } else {
             let mut built = Vec::new();
             if !thinking.trim().is_empty() {
-                built.push(TranscriptAssistantSegment::Thinking(
-                    thinking.trim().to_string(),
-                ));
+                built.push(TranscriptAssistantSegment::Thinking(Arc::from(
+                    thinking.trim(),
+                )));
             }
             if !text.trim().is_empty() {
-                built.push(TranscriptAssistantSegment::Text(text.trim().to_string()));
+                built.push(TranscriptAssistantSegment::Text(Arc::from(text.trim())));
             }
             fallback_segments = built;
             &fallback_segments
@@ -895,7 +895,7 @@ impl TidyTranscriptMiddleware {
                     .then(|| entries.get(index + 1))
                     .flatten()
                     .and_then(|next| match &next.kind {
-                        TranscriptEntryKind::User { text } => Some(text.as_str()),
+                        TranscriptEntryKind::User { text } => Some(text.as_ref()),
                         _ => None,
                     });
                 let view = render_tidy_skill_invocation(

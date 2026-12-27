@@ -89,7 +89,7 @@ pub use theme::{
 };
 pub use transcript::{
     AttachmentTransform, MessageWidgetRenderer, NextMessageWidget, NextToolWidget,
-    NextTranscriptLayout, RenderedBlock, RenderedView, ToolWidgetRenderer,
+    NextTranscriptLayout, RenderedBlock, RenderedView, SharedToolArgs, ToolWidgetRenderer,
     TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta,
     TranscriptLayout, TranscriptMiddleware, TranscriptRunOutcome, TranscriptRunSummary,
     TranscriptShellState, TranscriptToolState, TuiHost, TuiLayoutEnv, TuiLifecycleEvent,
@@ -106,16 +106,16 @@ pub mod prelude {
         AttachmentTransform, DiffRenderRequest, MarkdownContext, MarkdownMiddleware, MarkdownOpts,
         MessageWidgetRenderer, NextMessageWidget, NextToolWidget, NextTranscriptLayout,
         PopoverOutsideClick, RenderedBlock, RenderedView, ScrollClipMeta, ScrollClippedView,
-        StatefulWidget, ThemeBgToken, ThemeToken, ToolWidgetRenderer, TranscriptAssistantSegment,
-        TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta, TranscriptLayout,
-        TranscriptMiddleware, TranscriptRunOutcome, TranscriptRunSummary, TranscriptShellState,
-        TranscriptToolState, TuiAppearance, TuiCopyFilter, TuiCopyRange, TuiCursor, TuiEditorHint,
-        TuiEffect, TuiFrozenRegistriesExt, TuiHost, TuiHoverBand, TuiKeyCode, TuiKeyEvent,
-        TuiKeyModifiers, TuiLayoutEnv, TuiLifecycleEvent, TuiMouseButton, TuiMouseEvent,
-        TuiMouseEventKind, TuiOverlay, TuiOverlayLauncher, TuiOverlayPlacement, TuiOverlayUpdate,
-        TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext, TuiRepaintHandle,
-        TuiResetReason, TuiScrollRegion, TuiSessionMetrics, TuiSpot, TuiSpotEvent, TuiSpotHover,
-        TuiSpotKey, TuiTheme, Widget,
+        SharedToolArgs, StatefulWidget, ThemeBgToken, ThemeToken, ToolWidgetRenderer,
+        TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptEntryMeta,
+        TranscriptLayout, TranscriptMiddleware, TranscriptRunOutcome, TranscriptRunSummary,
+        TranscriptShellState, TranscriptToolState, TuiAppearance, TuiCopyFilter, TuiCopyRange,
+        TuiCursor, TuiEditorHint, TuiEffect, TuiFrozenRegistriesExt, TuiHost, TuiHoverBand,
+        TuiKeyCode, TuiKeyEvent, TuiKeyModifiers, TuiLayoutEnv, TuiLifecycleEvent, TuiMouseButton,
+        TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayLauncher, TuiOverlayPlacement,
+        TuiOverlayUpdate, TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext,
+        TuiRepaintHandle, TuiResetReason, TuiScrollRegion, TuiSessionMetrics, TuiSpot,
+        TuiSpotEvent, TuiSpotHover, TuiSpotKey, TuiTheme, Widget,
     };
     pub use ratatui_core::buffer::Buffer;
     pub use ratatui_core::layout::{Alignment, Constraint, Direction, Layout, Rect};

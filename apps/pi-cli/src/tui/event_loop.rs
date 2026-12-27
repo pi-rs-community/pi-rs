@@ -229,6 +229,9 @@ async fn run_loop(
     app.session.epoch = observation.version().epoch;
     app.transcript.async_edit_previews = true;
     app.transcript.tool_preview_provider = hooks.tool_preview_provider;
+    app.caches
+        .images
+        .set_repaint_notify(Arc::clone(&tui_repaint));
     let (effect_sender, mut effect_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (preview_sender, mut preview_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (paste_sender, mut paste_receiver) = tokio::sync::mpsc::unbounded_channel();

@@ -8,7 +8,7 @@ use ratatui::widgets::{List, ListItem, ListState};
 ///
 /// Tracks wrap-around cursor navigation and optional semantic rows without allocating
 /// placeholder `Line`s when callers only track index bounds via [`Self::reconcile_len`].
-pub(in crate::tui) struct SelectionList {
+pub struct SelectionList {
     len: usize,
     selected: usize,
     rows: Vec<Line<'static>>,
@@ -31,21 +31,21 @@ impl Default for SelectionList {
 }
 
 impl SelectionList {
-    pub(in crate::tui) fn set_highlight_marker(&mut self, marker: &'static str) {
+    pub fn set_highlight_marker(&mut self, marker: &'static str) {
         self.highlight_marker = marker;
     }
 
-    pub(in crate::tui) fn set_highlight_style(&mut self, style: Style) {
+    pub fn set_highlight_style(&mut self, style: Style) {
         self.highlight_style = style;
     }
 
-    pub(in crate::tui) fn set_rows(&mut self, rows: Vec<Line<'static>>) {
+    pub fn set_rows(&mut self, rows: Vec<Line<'static>>) {
         self.len = rows.len();
         self.rows = rows;
         self.clamp_selected();
     }
 
-    pub(in crate::tui) fn reconcile_len(&mut self, len: usize) {
+    pub fn reconcile_len(&mut self, len: usize) {
         self.len = len;
         if !self.rows.is_empty() && self.rows.len() != len {
             self.rows.clear();
@@ -61,18 +61,18 @@ impl SelectionList {
         }
     }
 
-    pub(in crate::tui) fn selected(&self) -> Option<usize> {
+    pub fn selected(&self) -> Option<usize> {
         if self.len == 0 {
             return None;
         }
         Some(self.selected.min(self.len - 1))
     }
 
-    pub(in crate::tui) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.select(0);
     }
 
-    pub(in crate::tui) fn select(&mut self, index: usize) {
+    pub fn select(&mut self, index: usize) {
         if self.len == 0 {
             self.selected = 0;
         } else {
@@ -80,7 +80,7 @@ impl SelectionList {
         }
     }
 
-    pub(in crate::tui) fn previous(&mut self) {
+    pub fn previous(&mut self) {
         if self.len == 0 {
             self.selected = 0;
             return;
@@ -91,7 +91,7 @@ impl SelectionList {
             .unwrap_or_else(|| self.len.saturating_sub(1));
     }
 
-    pub(in crate::tui) fn next(&mut self) {
+    pub fn next(&mut self) {
         if self.len == 0 {
             self.selected = 0;
             return;
@@ -99,7 +99,7 @@ impl SelectionList {
         self.selected = (self.selected + 1) % self.len;
     }
 
-    pub(in crate::tui) fn view(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    pub fn view(&mut self, frame: &mut Frame<'_>, area: Rect) {
         const SCROLL_PADDING: usize = 2;
 
         if area.is_empty() || self.rows.is_empty() {

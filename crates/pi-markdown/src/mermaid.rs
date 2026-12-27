@@ -7,28 +7,28 @@
 
 use std::collections::HashMap;
 
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui_core::style::{Modifier, Style};
+use ratatui_core::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MermaidStyle {
-    pub(crate) border: Style,
-    pub(crate) text: Style,
+pub struct MermaidStyle {
+    pub border: Style,
+    pub text: Style,
     pub(crate) edge: Style,
     pub(crate) title: Style,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct MermaidArt {
-    pub(crate) lines: Vec<Line<'static>>,
+pub struct MermaidArt {
+    pub lines: Vec<Line<'static>>,
     pub(crate) width: usize,
     pub(crate) warnings: Vec<String>,
 }
 
 /// Render Mermaid source into themed Unicode box-drawing lines.
 /// Returns `None` if the source does not start with a recognized Mermaid diagram header.
-pub(crate) fn render_mermaid(source: &str, style: MermaidStyle) -> Option<MermaidArt> {
+pub fn render_mermaid(source: &str, style: MermaidStyle) -> Option<MermaidArt> {
     let lines: Vec<&str> = source
         .lines()
         .map(str::trim)
@@ -723,7 +723,7 @@ fn render_er(body: &[&str], style: MermaidStyle) -> MermaidArt {
 }
 
 /// Build a [`MermaidStyle`] from theme foreground tokens (`borderMuted`, `text`, `accent`).
-pub(crate) fn mermaid_style(border: Style, text: Style, accent: Style) -> MermaidStyle {
+pub fn mermaid_style(border: Style, text: Style, accent: Style) -> MermaidStyle {
     MermaidStyle {
         border,
         text,

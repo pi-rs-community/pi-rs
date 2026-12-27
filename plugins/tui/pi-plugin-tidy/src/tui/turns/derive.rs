@@ -181,7 +181,7 @@ pub(crate) fn derive_turns(
             id, render_result, ..
         } = &entry.kind
         {
-            for nested_id in nested_call_ids(render_result.as_ref()) {
+            for nested_id in nested_call_ids(render_result.as_deref()) {
                 result.parent_of.insert(nested_id, id.as_str().to_string());
             }
         }

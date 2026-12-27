@@ -2166,7 +2166,7 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
     let area = app.viewport.last_transcript_area.get();
     let content_width = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.host.ui_settings.fullscreen_scrollbar,
+        super::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,
@@ -3257,7 +3257,7 @@ fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
     let area = app.viewport.last_transcript_area.get();
     let content_width = super::components::scrollbar::transcript_content_width(
         area.width,
-        app.host.ui_settings.fullscreen_scrollbar,
+        super::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
     );
     let layout = super::layout_cache::cached_transcript_layout(
         &app,

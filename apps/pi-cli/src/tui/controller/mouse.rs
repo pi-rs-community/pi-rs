@@ -397,8 +397,10 @@ fn update_pointer_hover(app: &mut App, column: u16, row: u16) -> bool {
         return clear_tui_hover(app);
     }
 
-    let content_width =
-        scrollbar::transcript_content_width(area.width, app.host.ui_settings.fullscreen_scrollbar);
+    let content_width = scrollbar::transcript_content_width(
+        area.width,
+        crate::tui::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
+    );
     let gutter = horizontal_gutter(area.width);
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
@@ -466,7 +468,7 @@ fn current_scrollbar_geometry(
     if area.is_empty() {
         return None;
     }
-    let mode = app.host.ui_settings.fullscreen_scrollbar;
+    let mode = crate::tui::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar);
     let content_width = scrollbar::transcript_content_width(area.width, mode);
     let gutter = horizontal_gutter(area.width);
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
@@ -688,8 +690,10 @@ fn dispatch_transcript_scroll_region(
     {
         return false;
     }
-    let content_width =
-        scrollbar::transcript_content_width(area.width, app.host.ui_settings.fullscreen_scrollbar);
+    let content_width = scrollbar::transcript_content_width(
+        area.width,
+        crate::tui::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
+    );
     let gutter = horizontal_gutter(area.width);
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
@@ -793,8 +797,10 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
     {
         return;
     }
-    let content_width =
-        scrollbar::transcript_content_width(area.width, app.host.ui_settings.fullscreen_scrollbar);
+    let content_width = scrollbar::transcript_content_width(
+        area.width,
+        crate::tui::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
+    );
     let gutter = horizontal_gutter(area.width);
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);

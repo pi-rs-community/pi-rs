@@ -8,6 +8,8 @@ members = [
     "crates/pi-contract",
     "crates/pi-provider-core",
     "crates/pi-tui-sdk",
+    "crates/pi-markdown",
+    "crates/pi-tui-kit",
     "crates/pi-media",
     "crates/pi-agent",
     "crates/pi-session-core",
@@ -44,7 +46,6 @@ members = [
     "plugins/features/pi-plugin-prompts",
     "plugins/features/pi-plugin-skills",
     "plugins/features/pi-plugin-subagents",
-    "plugins/tui/pi-tui-support",
     "plugins/tui/pi-plugin-tidy",
     "plugins/tui/pi-plugin-starline",
     "plugins/providers/pi-wire-openai",
@@ -117,6 +118,8 @@ pi-macros = { path = "crates/pi-macros" }
 pi-contract = { path = "crates/pi-contract" }
 pi-provider-core = { path = "crates/pi-provider-core" }
 pi-tui-sdk = { path = "crates/pi-tui-sdk" }
+pi-markdown = { path = "crates/pi-markdown" }
+pi-tui-kit = { path = "crates/pi-tui-kit" }
 pi-channel-sdk = { path = "domains/daemon/channel-sdk" }
 pi-channel-kit = { path = "domains/daemon/channel-kit" }
 pi-media = { path = "crates/pi-media" }
@@ -149,7 +152,6 @@ pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }
 pi-plugin-prompts = { path = "plugins/features/pi-plugin-prompts" }
 pi-plugin-skills = { path = "plugins/features/pi-plugin-skills" }
 pi-plugin-subagents = { path = "plugins/features/pi-plugin-subagents" }
-pi-tui-support = { path = "plugins/tui/pi-tui-support" }
 pi-plugin-tidy = { path = "plugins/tui/pi-plugin-tidy" }
 pi-plugin-starline = { path = "plugins/tui/pi-plugin-starline" }
 pi-wire-openai = { path = "plugins/providers/pi-wire-openai" }

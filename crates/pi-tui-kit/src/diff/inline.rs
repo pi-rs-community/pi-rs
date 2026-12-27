@@ -1,11 +1,11 @@
 //! Inline unified/numbered diff rendering with word-level intra-line change highlights.
 
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui_core::style::{Modifier, Style};
+use ratatui_core::text::{Line, Span};
 use similar::ChangeTag;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::theme::{FgToken, Theme};
+use crate::theme::{FgToken, Theme};
 
 const MAX_PAIRED_HUNK_LINES: usize = 4;
 const MIN_PAIR_SIMILARITY_PERCENT: usize = 45;
@@ -43,7 +43,7 @@ fn parse_diff_line(line: &str) -> Option<ParsedDiffLine<'_>> {
     })
 }
 
-pub(crate) fn replace_tabs(text: &str) -> String {
+pub fn replace_tabs(text: &str) -> String {
     text.replace('\t', "   ")
 }
 
@@ -311,18 +311,13 @@ fn wrap_diff_row(
 }
 
 /// Render a Pi diff string into styled Ratatui lines (`pad_prefix` prepended to every line).
-#[cfg(test)]
-pub(crate) fn render_diff_lines(
-    diff_text: &str,
-    theme: &Theme,
-    pad_prefix: &str,
-) -> Vec<Line<'static>> {
+pub fn render_diff_lines(diff_text: &str, theme: &Theme, pad_prefix: &str) -> Vec<Line<'static>> {
     render_diff_lines_with_width(diff_text, theme, pad_prefix, None)
 }
 
 /// Render a Pi diff string into styled Ratatui lines, optionally soft-wrapping long lines with
 /// hanging gutter indentation so `+`/`-` prefixes and line numbers stay aligned.
-pub(crate) fn render_diff_lines_with_width(
+pub fn render_diff_lines_with_width(
     diff_text: &str,
     theme: &Theme,
     pad_prefix: &str,

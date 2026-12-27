@@ -559,7 +559,8 @@ pub(in crate::tui) fn draw_transcript(
         palette.with_effective_appearance(effective_appearance, app.host.theme_override.is_some());
     let active_theme = app.active_theme(effective_appearance);
     let scrollbar_mode = app.host.ui_settings.fullscreen_scrollbar;
-    let content_width = scrollbar::transcript_content_width(area.width, scrollbar_mode);
+    let kit_scrollbar_mode = crate::tui::scrollbar_mode(scrollbar_mode);
+    let content_width = scrollbar::transcript_content_width(area.width, kit_scrollbar_mode);
     let layout = cached_transcript_layout(app, content_width, gutter, effective_appearance);
     let startup_height = layout.startup_height;
     let line_count = layout.line_count;
@@ -822,7 +823,7 @@ pub(in crate::tui) fn draw_transcript(
         area,
         line_count,
         scroll,
-        scrollbar_mode,
+        kit_scrollbar_mode,
         &app.viewport.scrollbar_interaction,
         false,
         Instant::now(),

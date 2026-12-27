@@ -12,11 +12,11 @@ use unicode_width::UnicodeWidthChar;
 /// Default Pi-compatible paste collapse character threshold for single-line pastes.
 const PASTE_COLLAPSE_CHAR_THRESHOLD: usize = 1000;
 /// Top-border hint displayed while re-pasting the same text will expand a collapsed placeholder.
-pub(in crate::tui) const PASTE_EXPAND_HINT: &str = "paste again to expand";
+pub const PASTE_EXPAND_HINT: &str = "paste again to expand";
 
 #[derive(Debug)]
-pub(crate) struct ComposerInput {
-    pub(in crate::tui) editor: TextArea<'static>,
+pub struct ComposerInput {
+    pub editor: TextArea<'static>,
     revision: u64,
     cached_text: RefCell<Option<Arc<str>>>,
     cached_rows: Cell<Option<(u16, usize)>>,
@@ -48,7 +48,7 @@ impl Default for ComposerInput {
 }
 
 impl ComposerInput {
-    pub(crate) fn from_text(text: &str) -> Self {
+    pub fn from_text(text: &str) -> Self {
         let lines = text.split('\n').map(str::to_owned).collect::<Vec<_>>();
         let mut editor = TextArea::new(lines);
         editor.set_cursor_line_style(Style::default());
@@ -76,13 +76,13 @@ impl ComposerInput {
     }
 
     #[inline]
-    pub(in crate::tui) fn revision(&self) -> u64 {
+    pub fn revision(&self) -> u64 {
         self.revision
     }
 
     /// Cheap shared view of the joined composer text, cached per edit revision so repeated
     /// queries across layout, completion, and rendering avoid redundant `join("\n")` allocations.
-    pub(in crate::tui) fn text_arc(&self) -> Arc<str> {
+    pub fn text_arc(&self) -> Arc<str> {
         if let Some(cached) = self.cached_text.borrow().as_ref() {
             return Arc::clone(cached);
         }
@@ -105,13 +105,13 @@ impl ComposerInput {
         joined
     }
 
-    pub(crate) fn text(&self) -> String {
+    pub fn text(&self) -> String {
         self.text_arc().to_string()
     }
 
     /// Returns the draft text with any active `[paste #N ...]` placeholders expanded back to
     /// their original pasted contents in a single pass.
-    pub(crate) fn expand_text(&self) -> String {
+    pub fn expand_text(&self) -> String {
         if self.pastes.is_empty() {
             return self.text();
         }
@@ -121,7 +121,7 @@ impl ComposerInput {
 
     /// Hint shown on the top composer border when re-pasting the same text will expand the most
     /// recently collapsed paste placeholder in place.
-    pub(in crate::tui) fn paste_expand_hint(&self) -> Option<&'static str> {
+    pub fn paste_expand_hint(&self) -> Option<&'static str> {
         let (id, _) = self.armed_paste.as_ref()?;
         self.pastes.contains_key(id).then_some(PASTE_EXPAND_HINT)
     }
@@ -131,7 +131,7 @@ impl ComposerInput {
     ///
     /// Re-pasting the exact same text immediately after collapsing expands the armed placeholder
     /// in place.
-    pub(crate) fn paste_text(&mut self, text: &str, collapse_lines: u8) {
+    pub fn paste_text(&mut self, text: &str, collapse_lines: u8) {
         let cleaned = clean_pasted_text(text);
         if cleaned.is_empty() {
             return;
@@ -206,7 +206,7 @@ impl ComposerInput {
     }
 
     /// First non-whitespace character in the draft without joining lines.
-    pub(in crate::tui) fn first_non_whitespace_char(&self) -> Option<char> {
+    pub fn first_non_whitespace_char(&self) -> Option<char> {
         for line in self.editor.lines() {
             if let Some(ch) = line.chars().find(|ch| !ch.is_whitespace()) {
                 return Some(ch);
@@ -217,7 +217,7 @@ impl ComposerInput {
 
     /// Returns true if the leading-whitespace-trimmed draft starts with `prefix` (single-line
     /// prefixes like `"/resume "` or `"/"`), without joining lines.
-    pub(in crate::tui) fn starts_with_trimmed(&self, prefix: &str) -> bool {
+    pub fn starts_with_trimmed(&self, prefix: &str) -> bool {
         for line in self.editor.lines() {
             let trimmed = line.trim_start();
             if !trimmed.is_empty() {
@@ -229,7 +229,7 @@ impl ComposerInput {
 
     /// Quick check used to decide whether the draft can possibly trigger `@file` completion
     /// without joining the whole buffer.
-    pub(in crate::tui) fn last_line_may_have_at_query(&self) -> bool {
+    pub fn last_line_may_have_at_query(&self) -> bool {
         let Some(last) = self.editor.lines().last() else {
             return false;
         };
@@ -237,7 +237,7 @@ impl ComposerInput {
     }
 
     /// Returns whether any character in the draft is non-ASCII (cached per edit revision).
-    pub(in crate::tui) fn has_non_ascii(&self) -> bool {
+    pub fn has_non_ascii(&self) -> bool {
         if let Some(cached) = self.cached_has_non_ascii.get() {
             return cached;
         }
@@ -248,7 +248,7 @@ impl ComposerInput {
 
     /// Visual row count (0-based max row index, matching `view::input_cursor_position`) cached per
     /// `(revision, width)` and computed directly over `editor.lines()` without joining.
-    pub(crate) fn visual_max_row(&self, width: u16) -> usize {
+    pub fn visual_max_row(&self, width: u16) -> usize {
         if let Some((cached_width, cached_row)) = self.cached_rows.get()
             && cached_width == width
         {
@@ -286,43 +286,43 @@ impl ComposerInput {
         row
     }
 
-    pub(crate) fn set_text(&mut self, text: impl AsRef<str>) {
+    pub fn set_text(&mut self, text: impl AsRef<str>) {
         let next_rev = self.revision.wrapping_add(1);
         *self = Self::from_text(text.as_ref());
         self.revision = next_rev;
     }
 
-    pub(in crate::tui) fn take_expanded_text(&mut self) -> String {
+    pub fn take_expanded_text(&mut self) -> String {
         let text = self.expand_text();
         self.clear();
         text
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.editor.is_empty()
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         let next_rev = self.revision.wrapping_add(1);
         *self = Self::default();
         self.revision = next_rev;
     }
 
-    pub(crate) fn insert_newline(&mut self) {
+    pub fn insert_newline(&mut self) {
         self.armed_paste = None;
         self.editor.insert_newline();
         self.mark_dirty();
     }
 
-    pub(crate) fn cursor_row(&self) -> usize {
+    pub fn cursor_row(&self) -> usize {
         self.editor.cursor().0
     }
 
-    pub(crate) fn is_cursor_on_last_line(&self) -> bool {
+    pub fn is_cursor_on_last_line(&self) -> bool {
         self.editor.cursor().0 + 1 >= self.editor.lines().len()
     }
 
-    pub(in crate::tui) fn ends_line_with_backslash_before_cursor(&self) -> bool {
+    pub fn ends_line_with_backslash_before_cursor(&self) -> bool {
         let cursor = self.editor.cursor();
         let (row, col) = (cursor.0, cursor.1);
         col > 0
@@ -334,7 +334,7 @@ impl ComposerInput {
                 == Some('\\')
     }
 
-    pub(in crate::tui) fn delete_char_before_cursor(&mut self) -> bool {
+    pub fn delete_char_before_cursor(&mut self) -> bool {
         self.armed_paste = None;
         let changed = self.editor.delete_char();
         if changed {
@@ -344,7 +344,7 @@ impl ComposerInput {
         changed
     }
 
-    pub(in crate::tui) fn delete_to_line_end(&mut self) -> bool {
+    pub fn delete_to_line_end(&mut self) -> bool {
         self.armed_paste = None;
         let changed = self.editor.delete_line_by_end();
         if changed {
@@ -354,7 +354,7 @@ impl ComposerInput {
         changed
     }
 
-    pub(crate) fn insert_str(&mut self, text: impl AsRef<str>) {
+    pub fn insert_str(&mut self, text: impl AsRef<str>) {
         let s = text.as_ref();
         if s.is_empty() {
             return;
@@ -364,7 +364,7 @@ impl ComposerInput {
         self.mark_dirty();
     }
 
-    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> bool {
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
         self.armed_paste = None;
         let modified = match (key.code, key.modifiers) {
             (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.editor.delete_line_by_head(),
@@ -384,11 +384,11 @@ impl ComposerInput {
         modified
     }
 
-    pub(crate) fn widget(&self) -> &TextArea<'static> {
+    pub fn widget(&self) -> &TextArea<'static> {
         &self.editor
     }
 
-    pub(crate) fn rendered_cursor_position(
+    pub fn rendered_cursor_position(
         &self,
         area: ratatui::layout::Rect,
         buffer: &ratatui::buffer::Buffer,

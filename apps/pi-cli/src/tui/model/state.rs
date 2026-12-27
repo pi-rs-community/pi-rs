@@ -867,7 +867,10 @@ pub(in crate::tui) struct RenderCaches {
     pub(in crate::tui) startup_header: RefCell<StartupHeaderCache>,
     pub(in crate::tui) workspace_files: RefCell<Option<WorkspaceFilesCache>>,
     pub(in crate::tui) suggestions: RefCell<Option<SuggestionsCacheEntry>>,
-    pub(in crate::tui) images: RefCell<HashMap<String, Option<(String, String)>>>,
+    pub(in crate::tui) images: super::image_cache::InlineImageCache,
+    /// Version-keyed cache of pre-parsed [`pi_tui_sdk::SharedToolArgs`] so rendering never
+    /// re-runs `serde_json::from_str` per frame on settled tool arguments.
+    pub(in crate::tui) parsed_tool_args: RefCell<HashMap<u64, Option<pi_tui_sdk::SharedToolArgs>>>,
 }
 
 pub(in crate::tui) struct App {
@@ -1361,17 +1364,10 @@ impl App {
     }
 
     /// Resolve a `data:image/...;base64,...` URI or local image path (relative to `self.session.cwd`)
-    /// into `(mime_type, base64_data)` for inline terminal graphics, caching the result per URL.
+    /// into `(mime_type, base64_data)` for inline terminal graphics using the non-blocking 32 MiB
+    /// background LRU cache (zero UI-thread `std::fs::read`).
     pub(in crate::tui) fn resolve_inline_image(&self, url: &str) -> Option<(String, String)> {
-        if let Some(cached) = self.caches.images.borrow().get(url) {
-            return cached.clone();
-        }
-        let resolved = load_inline_image(url, &self.session.cwd);
-        self.caches
-            .images
-            .borrow_mut()
-            .insert(url.to_string(), resolved.clone());
-        resolved
+        self.caches.images.resolve(url, &self.session.cwd)
     }
 
     pub(in crate::tui) fn active_flash(&self, now: Instant) -> Option<&str> {
@@ -3386,53 +3382,4 @@ pub(in crate::tui) fn app_for_session_with_initial_settings(
     app.session.provider_is_subscription =
         auth::is_oauth_authenticated(Some(agent_dir), &app.session.provider);
     app
-}
-
-fn load_inline_image(url: &str, cwd: &str) -> Option<(String, String)> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    let trimmed = url.trim();
-    if let Some(rest) = trimmed.strip_prefix("data:") {
-        let (meta, b64) = rest.split_once(',')?;
-        let mime = meta.strip_suffix(";base64")?;
-        if !mime.starts_with("image/") || b64.is_empty() {
-            return None;
-        }
-        return Some((mime.to_string(), b64.to_string()));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return None;
-    }
-    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        PathBuf::from(home).join(rest)
-    } else {
-        let path = PathBuf::from(trimmed);
-        if path.is_absolute() {
-            path
-        } else {
-            PathBuf::from(cwd).join(path)
-        }
-    };
-    let mime = match expanded
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()?
-    {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "bmp" => "image/bmp",
-        _ => return None,
-    };
-    const MAX_INLINE_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
-    let meta = std::fs::metadata(&expanded).ok()?;
-    if !meta.is_file() || meta.len() > MAX_INLINE_IMAGE_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(&expanded).ok()?;
-    Some((mime.to_string(), STANDARD.encode(&bytes)))
 }

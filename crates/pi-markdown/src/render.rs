@@ -1,4 +1,4 @@
-//! [`BlockTree`](crate::markdown::parser::BlockTree) to Ratatui text, aligned with
+//! [`BlockTree`](crate::parser::BlockTree) to Ratatui text, aligned with
 //! `legacy/pi/packages/tui/src/components/markdown.ts` and `theme.ts`.
 //!
 //! Uses the active `tui::theme::Theme` semantic tokens (`mdHeading`, `mdLink`, `mdLinkUrl`,
@@ -6,17 +6,23 @@
 //! `mdListBullet`, `syntax*`, `toolDiffAdded`/`Removed`) and width-aware wrapping for
 //! paragraphs, blockquotes, lists, tables, and padded transcript cards.
 
-use pi_settings::MermaidModeSetting as MermaidRenderingMode;
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+/// Mermaid diagram rendering mode inside Markdown code blocks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MermaidRenderingMode {
+    Off,
+    Final,
+    #[default]
+    Streaming,
+}
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::highlight::{self, TokenClass};
 use super::latex;
 use super::mermaid;
 use super::parser::{self, AlertKind, Block, InlineRun, InlineStyle, ListItem, TableAlign};
-use crate::tui::TerminalAppearance;
-use crate::tui::theme::{FgToken, Theme};
+use pi_tui_sdk::{DefaultTuiTheme, ThemeToken as FgToken, TuiAppearance, TuiTheme};
 
 /// Terminal color scheme used for standalone Markdown construction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,41 +72,56 @@ pub struct MarkdownTheme {
 
 impl MarkdownTheme {
     pub fn new(appearance: Appearance) -> Self {
-        let theme = match appearance {
-            Appearance::Light => Theme::builtin_light(),
-            Appearance::Dark => Theme::builtin_dark(),
-            Appearance::Ansi => Theme::system_ansi(TerminalAppearance::Dark),
+        let tui_app = match appearance {
+            Appearance::Light => TuiAppearance::Light,
+            Appearance::Dark => TuiAppearance::Dark,
+            Appearance::Ansi => TuiAppearance::Ansi,
         };
-        Self::from_theme_with_appearance(&theme, appearance)
+        let theme = DefaultTuiTheme {
+            appearance: tui_app,
+            quantize_256: false,
+            ascii_only: false,
+        };
+        Self::from_tui_theme_with_surfaces(&theme, appearance, None, None)
     }
 
-    pub(crate) fn from_theme(theme: &Theme) -> Self {
+    pub fn from_tui_theme(
+        theme: &dyn TuiTheme,
+        inline_code_bg: Option<Color>,
+        code_block_bg: Option<Color>,
+    ) -> Self {
         let appearance = if theme.fg_color(FgToken::Text).is_none()
             && theme.fg_color(FgToken::Muted).is_none()
         {
             Appearance::Ansi
         } else {
-            match theme.appearance {
-                TerminalAppearance::Light => Appearance::Light,
-                TerminalAppearance::Dark => Appearance::Dark,
+            match theme.appearance() {
+                TuiAppearance::Light => Appearance::Light,
+                TuiAppearance::Dark => Appearance::Dark,
+                TuiAppearance::Ansi => Appearance::Ansi,
             }
         };
-        Self::from_theme_with_appearance(theme, appearance)
+        Self::from_tui_theme_with_surfaces(theme, appearance, inline_code_bg, code_block_bg)
     }
 
-    fn from_theme_with_appearance(theme: &Theme, appearance: Appearance) -> Self {
+    fn from_tui_theme_with_surfaces(
+        theme: &dyn TuiTheme,
+        appearance: Appearance,
+        inline_code_bg: Option<Color>,
+        code_block_bg: Option<Color>,
+    ) -> Self {
         Self {
             appearance,
             body: theme.fg(FgToken::Text),
             heading: theme.fg(FgToken::MdHeading),
             link: theme.fg(FgToken::MdLink),
             link_url: theme.fg(FgToken::MdLinkUrl),
-            code: match theme.inline_code_bg() {
+            code: match inline_code_bg {
                 Some(bg) => theme.fg(FgToken::MdCode).bg(bg),
                 None => theme.fg(FgToken::MdCode),
             },
             code_block: theme.fg(FgToken::MdCodeBlock),
-            code_block_bg: theme.code_block_bg(),
+            code_block_bg,
             code_block_border: theme.fg(FgToken::MdCodeBlockBorder),
             quote: theme.fg(FgToken::MdQuote),
             quote_border: theme.fg(FgToken::MdQuoteBorder),
@@ -1570,10 +1591,7 @@ fn table_border_line(
 }
 
 /// Wrap styled spans into display-width-bounded visual rows, preferring whitespace boundaries.
-pub(crate) fn wrap_styled_spans(
-    spans: &[Span<'static>],
-    max_width: usize,
-) -> Vec<Vec<Span<'static>>> {
+pub fn wrap_styled_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Vec<Span<'static>>> {
     let annotated = spans
         .iter()
         .cloned()
@@ -1587,7 +1605,7 @@ pub(crate) fn wrap_styled_spans(
 
 /// Wrap pre-built `Line`s to `width - 2*padding_x` and prepend `" ".repeat(padding_x)` on every
 /// visual line so card padding is preserved across wrapped continuations.
-pub(crate) fn wrap_lines_with_padding(
+pub fn wrap_lines_with_padding(
     lines: Vec<Line<'static>>,
     width: usize,
     padding_x: usize,
@@ -1751,8 +1769,8 @@ mod tests {
 
     #[test]
     fn headings_match_legacy_pi_h1_underline_h2_bold_h3_hashes_and_md_heading_color() {
-        let theme = Theme::builtin_dark();
-        let md_theme = MarkdownTheme::from_theme(&theme);
+        let theme = DefaultTuiTheme::default();
+        let md_theme = MarkdownTheme::from_tui_theme(&theme, None, None);
         let rendered = render("# One\n\n## Two\n\n### Three", false, md_theme);
         let h1 = &rendered.lines[0];
         let h2 = &rendered.lines[2];
@@ -1784,8 +1802,8 @@ mod tests {
     #[test]
     fn code_blocks_render_fences_transparent_bg_and_theme_syntax_tokens() {
         // System theme stays transparent (`None`), while named themes apply subtle code surfaces.
-        let system = Theme::system(TerminalAppearance::Dark);
-        let sys_md = MarkdownTheme::from_theme(&system);
+        let system = DefaultTuiTheme::default();
+        let sys_md = MarkdownTheme::from_tui_theme(&system, None, None);
         let sys_rendered = render("Use `pi`:\n\n```rust\nfn main() {}\n```", false, sys_md);
         assert!(
             sys_rendered.lines[0]
@@ -1800,21 +1818,23 @@ mod tests {
                 .all(|s| s.style.bg.is_none())
         );
 
-        let theme = Theme::builtin_dark();
-        let md_theme = MarkdownTheme::from_theme(&theme);
+        let theme = DefaultTuiTheme::default();
+        let inline_bg = Some(Color::Rgb(40, 36, 56));
+        let block_bg = Some(Color::Rgb(30, 28, 42));
+        let md_theme = MarkdownTheme::from_tui_theme(&theme, inline_bg, block_bg);
         let rendered = render("```rust\nfn main() {}\n```", false, md_theme);
         assert_eq!(rendered.lines[0].to_string(), "```rust");
         assert_eq!(
             rendered.lines[0].spans[0].style.fg,
             theme.fg_color(FgToken::MdCodeBlockBorder)
         );
-        assert_eq!(rendered.lines[0].spans[0].style.bg, theme.code_block_bg());
+        assert_eq!(rendered.lines[0].spans[0].style.bg, block_bg);
         assert_eq!(rendered.lines[1].to_string(), "  fn main() {}");
         assert!(
             rendered.lines[1]
                 .spans
                 .iter()
-                .all(|s| s.style.bg == theme.code_block_bg())
+                .all(|s| s.style.bg == block_bg)
         );
         assert!(
             rendered.lines[1]
@@ -1828,7 +1848,7 @@ mod tests {
         assert!(inline.lines[0].spans.iter().any(|s| {
             s.content == "cargo test"
                 && s.style.fg == theme.fg_color(FgToken::MdCode)
-                && s.style.bg == theme.inline_code_bg()
+                && s.style.bg == inline_bg
         }));
     }
 

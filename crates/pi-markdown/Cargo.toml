@@ -1,0 +1,14 @@
+[package]
+name = "pi-markdown"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+pi-tui-sdk.workspace = true
+pulldown-cmark = "0.13"
+ratatui-core.workspace = true
+regex.workspace = true
+unicode-width = "0.2"

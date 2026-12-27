@@ -5,42 +5,49 @@
 
 use std::time::{Duration, Instant};
 
-use pi_settings::FullscreenScrollbarSetting;
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
-use ratatui::style::Style;
+/// Scrollbar visibility policy (decoupled from `pi-settings`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollbarMode {
+    Hidden,
+    Always,
+    #[default]
+    Auto,
+}
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::Style;
 
-pub(in crate::tui) const SCROLLBAR_AUTO_HIDE_DELAY: Duration = Duration::from_millis(1000);
+pub const SCROLLBAR_AUTO_HIDE_DELAY: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::tui) struct ScrollbarGeometry {
-    pub(in crate::tui) column: u16,
-    pub(in crate::tui) track_top: u16,
-    pub(in crate::tui) track_height: u16,
-    pub(in crate::tui) thumb_top: u16,
-    pub(in crate::tui) thumb_height: u16,
-    pub(in crate::tui) max_scroll_top: usize,
+pub struct ScrollbarGeometry {
+    pub column: u16,
+    pub track_top: u16,
+    pub track_height: u16,
+    pub thumb_top: u16,
+    pub thumb_height: u16,
+    pub max_scroll_top: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::tui) struct ScrollbarInteraction {
-    pub(in crate::tui) hovered: bool,
-    pub(in crate::tui) drag_grab_offset: Option<u16>,
-    pub(in crate::tui) transient_visible_until: Option<Instant>,
+pub struct ScrollbarInteraction {
+    pub hovered: bool,
+    pub drag_grab_offset: Option<u16>,
+    pub transient_visible_until: Option<Instant>,
 }
 
 impl ScrollbarInteraction {
-    pub(in crate::tui) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.hovered || self.drag_grab_offset.is_some()
     }
 
-    pub(in crate::tui) fn mark_activity(&mut self, now: Instant) {
+    pub fn mark_activity(&mut self, now: Instant) {
         self.transient_visible_until = Some(now + SCROLLBAR_AUTO_HIDE_DELAY);
     }
 
-    pub(in crate::tui) fn is_visible(
+    pub fn is_visible(
         &self,
-        mode: FullscreenScrollbarSetting,
+        mode: ScrollbarMode,
         content_height: usize,
         viewport_height: usize,
         now: Instant,
@@ -49,9 +56,9 @@ impl ScrollbarInteraction {
             return false;
         }
         match mode {
-            FullscreenScrollbarSetting::Hidden => false,
-            FullscreenScrollbarSetting::Always => true,
-            FullscreenScrollbarSetting::Auto => {
+            ScrollbarMode::Hidden => false,
+            ScrollbarMode::Always => true,
+            ScrollbarMode::Auto => {
                 content_height > viewport_height
                     && (self.is_active()
                         || self
@@ -61,7 +68,7 @@ impl ScrollbarInteraction {
         }
     }
 
-    pub(in crate::tui) fn expire(&mut self, now: Instant) -> bool {
+    pub fn expire(&mut self, now: Instant) -> bool {
         if !self.is_active()
             && self
                 .transient_visible_until
@@ -77,11 +84,8 @@ impl ScrollbarInteraction {
 /// Content width available to transcript lines after reserving 1 column whenever the fullscreen
 /// scrollbar is enabled (`auto` or `always`), keeping right-edge card borders intact beside the
 /// right-aligned scrollbar column.
-pub(in crate::tui) fn transcript_content_width(
-    area_width: u16,
-    mode: FullscreenScrollbarSetting,
-) -> u16 {
-    if mode != FullscreenScrollbarSetting::Hidden && area_width > 1 {
+pub fn transcript_content_width(area_width: u16, mode: ScrollbarMode) -> u16 {
+    if mode != ScrollbarMode::Hidden && area_width > 1 {
         area_width - 1
     } else {
         area_width
@@ -89,11 +93,11 @@ pub(in crate::tui) fn transcript_content_width(
 }
 
 /// Computes scrollbar track/thumb geometry matching `legacy/pi/packages/tui/src/layout.ts`.
-pub(in crate::tui) fn scrollbar_geometry(
+pub fn scrollbar_geometry(
     area: Rect,
     content_height: usize,
     scroll_top: usize,
-    mode: FullscreenScrollbarSetting,
+    mode: ScrollbarMode,
     interaction: &ScrollbarInteraction,
     include_hidden_auto: bool,
     now: Instant,
@@ -102,9 +106,8 @@ pub(in crate::tui) fn scrollbar_geometry(
         return None;
     }
     let track_height = usize::from(area.height);
-    let can_reveal_hidden_auto = include_hidden_auto
-        && mode == FullscreenScrollbarSetting::Auto
-        && content_height > track_height;
+    let can_reveal_hidden_auto =
+        include_hidden_auto && mode == ScrollbarMode::Auto && content_height > track_height;
     if !interaction.is_visible(mode, content_height, track_height, now) && !can_reveal_hidden_auto {
         return None;
     }
@@ -137,7 +140,7 @@ pub(in crate::tui) fn scrollbar_geometry(
 }
 
 /// Converts a vertical mouse row into a target `scroll_top` given the drag grab offset.
-pub(in crate::tui) fn scroll_top_for_pointer(
+pub fn scroll_top_for_pointer(
     geometry: ScrollbarGeometry,
     pointer_y: u16,
     grab_offset: u16,
@@ -160,7 +163,7 @@ pub(in crate::tui) fn scroll_top_for_pointer(
 /// When `draw_track` is `false` (`auto` mode), only thumb rows are painted so the reserved column
 /// stays visually clean outside the thumb.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::tui) fn paint_scrollbar(
+pub fn paint_scrollbar(
     buffer: &mut Buffer,
     geometry: ScrollbarGeometry,
     active: bool,
@@ -193,7 +196,7 @@ pub(in crate::tui) fn paint_scrollbar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::style::Color;
+    use ratatui_core::style::Color;
 
     #[test]
     fn scrollbar_geometry_and_pointer_scrub_match_legacy_pi() {
@@ -201,29 +204,13 @@ mod tests {
         let area = Rect::new(0, 0, 40, 10);
         let mut interaction = ScrollbarInteraction::default();
         assert!(
-            scrollbar_geometry(
-                area,
-                50,
-                40,
-                FullscreenScrollbarSetting::Auto,
-                &interaction,
-                false,
-                now
-            )
-            .is_none()
+            scrollbar_geometry(area, 50, 40, ScrollbarMode::Auto, &interaction, false, now)
+                .is_none()
         );
 
         interaction.mark_activity(now);
-        let geom = scrollbar_geometry(
-            area,
-            50,
-            40,
-            FullscreenScrollbarSetting::Auto,
-            &interaction,
-            false,
-            now,
-        )
-        .expect("visible after activity");
+        let geom = scrollbar_geometry(area, 50, 40, ScrollbarMode::Auto, &interaction, false, now)
+            .expect("visible after activity");
         assert_eq!(geom.column, 39);
         assert_eq!(geom.thumb_height, 2);
         assert_eq!(geom.thumb_top, 8);
@@ -283,17 +270,8 @@ mod tests {
         );
         assert_eq!(auto_buf[(39, 0)].symbol(), " ");
         assert_eq!(auto_buf[(39, 8)].symbol(), "▐");
-        assert_eq!(
-            transcript_content_width(40, FullscreenScrollbarSetting::Auto),
-            39
-        );
-        assert_eq!(
-            transcript_content_width(40, FullscreenScrollbarSetting::Always),
-            39
-        );
-        assert_eq!(
-            transcript_content_width(40, FullscreenScrollbarSetting::Hidden),
-            40
-        );
+        assert_eq!(transcript_content_width(40, ScrollbarMode::Auto), 39);
+        assert_eq!(transcript_content_width(40, ScrollbarMode::Always), 39);
+        assert_eq!(transcript_content_width(40, ScrollbarMode::Hidden), 40);
     }
 }

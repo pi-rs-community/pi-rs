@@ -268,8 +268,10 @@ fn jump_prompt_boundary(app: &mut App, direction: i8) {
     if area.is_empty() {
         return;
     }
-    let content_width =
-        scrollbar::transcript_content_width(area.width, app.host.ui_settings.fullscreen_scrollbar);
+    let content_width = scrollbar::transcript_content_width(
+        area.width,
+        crate::tui::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
+    );
     let gutter = horizontal_gutter(area.width);
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
@@ -311,8 +313,10 @@ fn jump_prompt_boundary(app: &mut App, direction: i8) {
 pub(in crate::tui) fn reindex_transcript_search(app: &mut App) {
     let area = app.viewport.last_transcript_area.get();
     let width = if area.width > 0 { area.width } else { 80 };
-    let content_width =
-        scrollbar::transcript_content_width(width, app.host.ui_settings.fullscreen_scrollbar);
+    let content_width = scrollbar::transcript_content_width(
+        width,
+        crate::tui::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
+    );
     let gutter = horizontal_gutter(width);
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     app.viewport
@@ -325,8 +329,10 @@ pub(super) fn scroll_transcript_to_row(app: &mut App, row: usize) {
     if area.is_empty() {
         return;
     }
-    let content_width =
-        scrollbar::transcript_content_width(area.width, app.host.ui_settings.fullscreen_scrollbar);
+    let content_width = scrollbar::transcript_content_width(
+        area.width,
+        crate::tui::scrollbar_mode(app.host.ui_settings.fullscreen_scrollbar),
+    );
     let gutter = horizontal_gutter(area.width);
     let layout = cached_transcript_layout(app, content_width, gutter, app.effective_appearance());
     let viewport = usize::from(area.height);
