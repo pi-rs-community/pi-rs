@@ -44,6 +44,7 @@ members = [
     "plugins/features/pi-plugin-budget",
     "plugins/features/pi-plugin-mcp",
     "plugins/features/pi-plugin-memory",
+    "plugins/features/pi-plugin-session-search",
     "plugins/features/pi-plugin-tool-search",
     "bindings/pi-napi",
     "plugins/features/pi-plugin-prompts",
@@ -155,6 +156,7 @@ pi-plugin-feishu = { path = "domains/daemon/plugins/channels/pi-plugin-feishu" }
 pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }
 pi-plugin-memory = { path = "plugins/features/pi-plugin-memory" }
+pi-plugin-session-search = { path = "plugins/features/pi-plugin-session-search" }
 pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }
 pi-plugin-prompts = { path = "plugins/features/pi-plugin-prompts" }
 pi-plugin-skills = { path = "plugins/features/pi-plugin-skills" }

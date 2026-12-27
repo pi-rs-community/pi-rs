@@ -7,34 +7,26 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-contract.workspace = true
 async-trait.workspace = true
 base64 = "0.23.1"
 chrono = "0.4.45"
 fs2 = "0.4.3"
+pi-contract.workspace = true
 pi-core.workspace = true
+pi-plugin-memory.workspace = true
 pi-plugin-skills.workspace = true
+pi-provider-core.workspace = true
 pi-session.workspace = true
-pi-coding-tools.workspace = true
-pi-workspace = { workspace = true, features = ["plugin"] }
-regex = "1.13.1"
-reqwest.workspace = true
-rustls.workspace = true
-rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
+same-file = "1.0.6"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.3"
-same-file = "1.0.6"
 tempfile = "3.21.0"
 thiserror.workspace = true
 tokio.workspace = true
-unicode-normalization = "0.1.25"
 uuid = { version = "1.24.1", features = ["v4"] }
-walkdir = "3.1.1"
 
 [dev-dependencies]
-pi-coding-tools.workspace = true
-pi-provider-core.workspace = true
+futures.workspace = true
 pi-agent.workspace = true
-pi-session-jsonl.workspace = true
 pi-test-support.workspace = true

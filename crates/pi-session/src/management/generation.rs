@@ -211,6 +211,11 @@ impl PreparedSessionGeneration {
         self
     }
 
+    /// Returns the prepared runtime for inspection prior to activation.
+    pub fn runtime(&self) -> &PiRuntime {
+        &self.runtime
+    }
+
     pub fn with_activation(
         mut self,
         activation: impl SessionGenerationActivation + 'static,

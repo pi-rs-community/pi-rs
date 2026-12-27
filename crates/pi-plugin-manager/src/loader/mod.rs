@@ -99,7 +99,7 @@ pub struct NativePluginDescriptor {
     pub artifact: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativePluginLoaderOptions {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
@@ -239,7 +239,7 @@ impl NativePluginLoader {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct NativePlugins {
     plugins: Vec<NativePluginFactory>,
     provider: Vec<NativeProviderPluginFactory>,

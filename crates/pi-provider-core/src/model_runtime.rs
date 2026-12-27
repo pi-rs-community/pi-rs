@@ -29,11 +29,28 @@ pub struct ModelCatalogBuilder {
         HashMap<(crate::ModelType, ProviderId, ModelId), (PluginId, Arc<crate::AnyModelSpec>)>,
     pub(crate) typed_model_order: Vec<(crate::ModelType, ProviderId, ModelId)>,
     pub(crate) typed_catalog_replacements: HashSet<(crate::ModelType, ProviderId)>,
+    pub(crate) prebuilt: Option<Arc<ModelRuntime>>,
 }
 
 impl ModelCatalogBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Installs an already-frozen immutable [`ModelRuntime`] directly into this builder,
+    /// avoiding redundant provider and model re-registration across cached generations.
+    pub fn install_prebuilt(&mut self, runtime: Arc<ModelRuntime>) -> Result<()> {
+        if !self.providers.is_empty()
+            || !self.models.is_empty()
+            || !self.typed_models.is_empty()
+            || self.prebuilt.is_some()
+        {
+            return Err(CoreError::DuplicateProvider(
+                "prebuilt-model-runtime".to_string(),
+            ));
+        }
+        self.prebuilt = Some(runtime);
+        Ok(())
     }
 
     pub fn register_provider(
@@ -190,10 +207,19 @@ impl ModelCatalogBuilder {
     }
 
     pub fn install_into(self, registries: &mut RegistriesBuilder) {
+        let runtime = if self.providers.is_empty()
+            && self.models.is_empty()
+            && self.typed_models.is_empty()
+            && let Some(prebuilt) = self.prebuilt
+        {
+            prebuilt
+        } else {
+            Arc::new(self.freeze())
+        };
         registries.register_extension(
             PluginId::new("pi-provider-core"),
             MODEL_RUNTIME_SLOT,
-            Arc::new(self.freeze()),
+            runtime,
         );
     }
 }

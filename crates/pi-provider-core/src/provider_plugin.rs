@@ -217,6 +217,14 @@ impl<'a> ProviderRegisterContext<'a> {
             .register_provider(self.owner.clone(), provider)
     }
 
+    /// Installs a prebuilt immutable [`crate::ModelRuntime`] directly into the generation catalog.
+    pub fn install_prebuilt_model_runtime(
+        &mut self,
+        runtime: Arc<crate::ModelRuntime>,
+    ) -> Result<()> {
+        self.registries.install_prebuilt(runtime)
+    }
+
     /// Returns a provider registered by an earlier provider plugin. A later
     /// plugin can use it as the fallback for a configuration overlay.
     pub fn base_provider(&self, id: &ProviderId) -> Option<Arc<dyn Provider>> {

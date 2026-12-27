@@ -916,8 +916,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let metadata = load_workspace_metadata();
     let member_count = metadata.workspace_members.len();
     assert!(
-        member_count <= 61,
-        "Tranche 4 Task 2 workspace crate count ceiling exceeded: found {member_count} members (expected <= 61)"
+        member_count <= 62,
+        "Tranche 4 Task 3 workspace crate count ceiling exceeded: found {member_count} members (expected <= 62)"
     );
 
     let core_and_plugin_ids = metadata

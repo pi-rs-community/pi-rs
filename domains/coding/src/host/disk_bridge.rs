@@ -40,6 +40,20 @@ pub(crate) fn load_provider_catalog_config(
     settings: &SettingsValues,
     shared_transport: Option<Arc<dyn pi::provider::HttpTransport>>,
 ) -> ProviderCatalogConfig {
+    load_provider_catalog_config_with_codex(
+        config,
+        settings,
+        shared_transport,
+        CodexCredentials::discover(),
+    )
+}
+
+pub(crate) fn load_provider_catalog_config_with_codex(
+    config: &Config,
+    settings: &SettingsValues,
+    shared_transport: Option<Arc<dyn pi::provider::HttpTransport>>,
+    codex_credentials: CodexCredentials,
+) -> ProviderCatalogConfig {
     let env_lookup = process_env_lookup();
     let transport_config = provider_transport_config(settings).with_env_overrides(&env_lookup);
     let mut catalog = ProviderCatalogConfig::new(FileCredentialRepository::new(&config.agent_dir))
@@ -47,7 +61,7 @@ pub(crate) fn load_provider_catalog_config(
         .with_primary_provider(config.provider.clone())
         .with_primary_base_url(config.base_url.clone())
         .with_primary_api_key(config.api_key.clone())
-        .with_codex_credentials(CodexCredentials::discover())
+        .with_codex_credentials(codex_credentials)
         .with_transport_config(transport_config)
         .with_codex_transport_options(codex_transport_options(settings))
         .with_http_proxy(settings.http_proxy.clone())

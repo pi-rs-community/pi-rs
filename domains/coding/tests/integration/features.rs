@@ -13,14 +13,8 @@ use serde_json::json;
 mod command;
 
 const CORE_TOOLS: &[&str] = &["read", "write", "edit", "bash"];
-const MEMORY_TOOLS: &[&str] = &[
-    "memory",
-    "memory_search",
-    "session_search",
-    "skill_view",
-    "skills_list",
-    "skill_manage",
-];
+const MEMORY_TOOLS: &[&str] = &["memory", "session_search"];
+const SKILL_TOOLS: &[&str] = &["skill_view", "skills_list", "skill_manage"];
 const SUBAGENT_TOOLS: &[&str] = &[
     "spawn_agent",
     "send_message",
@@ -158,6 +152,18 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
             assert_eq!(active.contains(*name), enabled, "active tool {name}");
         }
     }
+    for name in SKILL_TOOLS {
+        assert_eq!(
+            tools.contains(*name),
+            features.skills,
+            "registered skill tool {name}"
+        );
+        assert_eq!(
+            active.contains(*name),
+            features.skills && features.memory,
+            "active skill tool {name}"
+        );
+    }
     for name in [
         "grep",
         "find",
@@ -172,15 +178,10 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
     for (names, enabled) in [
         (
             &[
+                "memory",
                 "memory-consolidate",
-                "memory-index-sessions",
                 "memory-insights",
-                "memory-interview",
-                "learn-memory-tool",
                 "memory-preview-context",
-                "refine",
-                "memory-skills",
-                "memory-sync-markdown",
             ][..],
             features.memory,
         ),
@@ -462,13 +463,37 @@ async fn memory_profile_reload_keeps_tools_skills_and_frozen_context_together() 
     fs::write(&profile_path, r#"{"enabled":false}"#).unwrap();
     session.reload().await.unwrap();
     assert!(original.is_closed());
-    assert_feature_registrations(
-        &session,
-        &Features {
-            memory: false,
-            ..enabled_features
-        },
+    let disabled_tools = session
+        .catalog()
+        .tool_specs()
+        .into_iter()
+        .map(|t| t.name)
+        .collect::<BTreeSet<_>>();
+    assert!(
+        !disabled_tools.contains("memory"),
+        "Hermes memory tool must unload when memory.json has enabled=false"
     );
+    assert!(
+        disabled_tools.contains("session_search"),
+        "orthogonal session_search must remain available when memory.json has enabled=false"
+    );
+    let disabled_commands = session
+        .catalog()
+        .command_specs()
+        .into_iter()
+        .map(|c| c.name)
+        .collect::<BTreeSet<_>>();
+    for cmd in [
+        "memory",
+        "memory-consolidate",
+        "memory-insights",
+        "memory-preview-context",
+    ] {
+        assert!(
+            !disabled_commands.contains(cmd),
+            "Hermes command {cmd} must unload"
+        );
+    }
     let disabled_prompt = projected_prompt(&session).await;
     assert!(!disabled_prompt.contains("Prefers concise responses."));
     assert!(!disabled_prompt.contains("Prefers source-backed responses."));
@@ -772,11 +797,7 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
             "interrupt_agent",
             "list_agents",
             "memory",
-            "memory_search",
             "session_search",
-            "skill_view",
-            "skills_list",
-            "skill_manage",
         ]
     );
 

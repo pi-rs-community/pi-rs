@@ -33,6 +33,8 @@ pub(crate) struct BuildSystemPromptOptions {
     pub context_files: Vec<ContextFile>,
     pub skills: Vec<pi::skills::SkillPromptEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_catalog_revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub readme_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docs_path: Option<PathBuf>,
@@ -58,6 +60,7 @@ impl Default for BuildSystemPromptOptions {
             cwd: PathBuf::new(),
             context_files: Vec::new(),
             skills: Vec::new(),
+            skill_catalog_revision: None,
             readme_path: None,
             docs_path: None,
             examples_path: None,
@@ -65,21 +68,36 @@ impl Default for BuildSystemPromptOptions {
     }
 }
 
+pub(crate) fn join_sections(sections: &[(String, String)]) -> String {
+    sections
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[cfg(test)]
 pub(crate) fn build_system_prompt(options: &BuildSystemPromptOptions) -> Result<String, String> {
     if let Some(forced) = &options.force_system_prompt {
         return Ok(forced.clone());
     }
-    Ok(build_system_prompt_sections(options)?
-        .into_iter()
-        .map(|(_, text)| text)
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n"))
+    let (sections, _) = build_system_prompt_sections_with_contributions(options)?;
+    Ok(join_sections(&sections))
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_system_prompt_sections(
     options: &BuildSystemPromptOptions,
 ) -> Result<Vec<(String, String)>, String> {
+    Ok(build_system_prompt_sections_with_contributions(options)?.0)
+}
+
+pub(crate) type BuiltPromptSections = (Vec<(String, String)>, Vec<pi_core::PromptContribution>);
+
+pub(crate) fn build_system_prompt_sections_with_contributions(
+    options: &BuildSystemPromptOptions,
+) -> Result<BuiltPromptSections, String> {
     for (name, _) in &options.sections {
         let mut bytes = name.bytes();
         if name == "preamble"
@@ -145,6 +163,7 @@ pub(crate) fn build_system_prompt_sections(
         &options.selected_tools,
         &options.hidden_tools,
     );
+    let skill_contributions = skills.contributions;
     if !skills.text.is_empty() {
         sections.push(("skills".into(), skills.text));
     }
@@ -159,7 +178,7 @@ pub(crate) fn build_system_prompt_sections(
             sections.push((name.clone(), content.clone()));
         }
     }
-    Ok(sections
+    let formatted = sections
         .into_iter()
         .map(|(name, content)| {
             let content = if name == "preamble" {
@@ -169,7 +188,8 @@ pub(crate) fn build_system_prompt_sections(
             };
             (name, content)
         })
-        .collect())
+        .collect();
+    Ok((formatted, skill_contributions))
 }
 
 fn build_rules(options: &BuildSystemPromptOptions, selected: &[&str]) -> String {

@@ -21,7 +21,7 @@ pub(crate) async fn flush_if_due(
     }
     let prompt = format!(
         "The conversation is about to lose context. Preserve its durable learning now.\n\n{}",
-        transport::review_prompt(true, true)
+        transport::review_prompt(true)
     );
     let errors = match transport::run_review(
         &context.session,

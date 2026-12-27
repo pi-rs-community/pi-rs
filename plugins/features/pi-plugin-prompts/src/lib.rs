@@ -95,7 +95,7 @@ impl PromptPathEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptTemplateLoaderOptions {
     pub cwd: PathBuf,
@@ -330,6 +330,7 @@ pub fn load_sourced_prompt_templates<T: Clone>(
 }
 
 /// Generation-local prompt-template catalog and slash-command owner.
+#[derive(Clone)]
 pub struct PromptTemplatesPlugin {
     templates: Vec<PromptTemplate>,
     diagnostics: Vec<PromptTemplateDiagnostic>,

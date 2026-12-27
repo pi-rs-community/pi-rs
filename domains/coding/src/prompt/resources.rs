@@ -18,7 +18,7 @@ const CONTEXT_CANDIDATES: &[&str] = &[
     "CLAUDE.MD",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResourceLoaderOptions {
     pub cwd: PathBuf,

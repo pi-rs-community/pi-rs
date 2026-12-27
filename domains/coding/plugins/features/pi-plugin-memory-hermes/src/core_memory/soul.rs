@@ -10,7 +10,11 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{HermesMemoryConfig, SOUL_FILE, char_len};
 use crate::model::{StoreError, canonical_storage_path};
-use crate::security::sanitize_prompt_text;
+use pi_plugin_memory::MemorySecurityScanner;
+
+fn sanitize_prompt_text(label: &str, content: &str) -> String {
+    MemorySecurityScanner::global().sanitize_prompt_text(label, content)
+}
 
 use super::file_io::absolutize;
 

@@ -1,14 +1,11 @@
-//! Internal hook-only plugin: construct a fresh instance for every review.
+//! Internal hook-only plugin bound to a single background review execution.
+
 use std::sync::{Arc, Mutex};
 
-use pi_contract::{
-    AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallPatch, ToolResultEvent,
-    ToolResultPatch,
-};
+use pi_contract::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallPatch};
 use pi_core::PluginId;
 
 use super::execution::{HermesRunKind, HermesRunLease, HermesRunState, HermesRuns};
-use crate::parse_json;
 
 pub(crate) struct HermesReviewPlugin {
     runs: Arc<HermesRuns>,
@@ -17,37 +14,16 @@ pub(crate) struct HermesReviewPlugin {
 }
 
 impl HermesReviewPlugin {
-    pub(crate) fn for_curator(
-        runs: Arc<HermesRuns>,
-        target: crate::skills::curator::scope::Target,
-        dry_run: bool,
-    ) -> Self {
-        let mut state = HermesRunState::with_kind(HermesRunKind::Curator { dry_run });
-        state.curator_target = Some(target);
-        Self {
-            runs,
-            state: Arc::new(state),
-            binding: Mutex::new(None),
-        }
-    }
-
     pub(crate) fn new(runs: Arc<HermesRuns>) -> Self {
-        Self::with_kind(runs, HermesRunKind::Review)
-    }
-
-    pub(crate) fn with_kind(runs: Arc<HermesRuns>, kind: HermesRunKind) -> Self {
         Self {
             runs,
-            state: Arc::new(HermesRunState::with_kind(kind)),
+            state: Arc::new(HermesRunState::with_kind(HermesRunKind::Review)),
             binding: Mutex::new(None),
         }
     }
 
     fn bind(&self, context: &AgentPluginContext) -> Result<(), PluginError> {
-        let mut binding = self
-            .binding
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut binding = self.binding.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lease) = &*binding {
             if &lease.run_id != context.run_id() {
                 return Err(crate::hook_error(
@@ -56,13 +32,13 @@ impl HermesReviewPlugin {
                     "A Hermes review plugin cannot be reused across executions",
                 ));
             }
-        } else {
-            *binding = Some(
-                self.runs
-                    .attach(context.run_id().clone(), Arc::clone(&self.state))
-                    .map_err(|error| crate::hook_error(self, "tool_call", error))?,
-            );
+            return Ok(());
         }
+        *binding = Some(
+            self.runs
+                .attach(context.run_id().clone(), Arc::clone(&self.state))
+                .map_err(|e| crate::hook_error(self, "tool_call", e))?,
+        );
         Ok(())
     }
 }
@@ -80,57 +56,5 @@ impl Plugin for HermesReviewPlugin {
     ) -> Result<ToolCallPatch, PluginError> {
         self.bind(&context)?;
         Ok(ToolCallPatch::default())
-    }
-
-    async fn tool_result(
-        &self,
-        context: AgentPluginContext,
-        event: ToolResultEvent,
-    ) -> Result<ToolResultPatch, PluginError> {
-        // A failed/blocked read must never authorize a later skill mutation.
-        if !event.result.is_error {
-            self.bind(&context)?;
-            self.state
-                .review
-                .as_ref()
-                .expect("private review state")
-                .observe_read(
-                    &event.tool_call.name,
-                    parse_json(&event.validated_args)
-                        .map_err(|error| PluginError::Failure(error.to_string()))?,
-                );
-        }
-        Ok(ToolResultPatch::default())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use pi_contract::{AgentHook, AgentHookInterests};
-    use pi_core::{AbortHandle, RunId};
-
-    #[test]
-    fn review_plugin_only_intercepts_tools_and_cannot_be_reused_for_another_run() {
-        let runs = Arc::new(HermesRuns::default());
-        let plugin = HermesReviewPlugin::new(runs.clone());
-        assert_eq!(
-            plugin.hook_interests(),
-            AgentHookInterests::from_hooks(&[AgentHook::ToolCall, AgentHook::ToolResult,])
-        );
-        let context = |run_id| {
-            AgentPluginContext::unavailable_for_testing(plugin.id(), run_id, AbortHandle::new().1)
-        };
-        let first = context(RunId::next());
-        plugin.bind(&first).unwrap();
-        plugin.bind(&first).unwrap();
-        let second = context(RunId::next());
-        assert!(plugin.bind(&second).is_err());
-        assert!(runs.get(Some(second.run_id())).is_none());
-        assert_eq!(runs.len(), 1);
-        let weak = Arc::downgrade(&plugin.state);
-        drop(plugin);
-        assert_eq!(runs.len(), 0);
-        assert!(weak.upgrade().is_none());
     }
 }

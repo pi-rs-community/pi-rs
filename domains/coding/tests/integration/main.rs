@@ -29,6 +29,7 @@ mod mcp_recovery;
 mod mcp_reload;
 mod mcp_resources;
 mod mcp_test_support;
+mod memory_skills_cache;
 mod plugin_history_reload;
 mod reload_state;
 mod responses_history;

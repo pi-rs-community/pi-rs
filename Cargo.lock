@@ -1938,7 +1938,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "same-file",
- "walkdir 2.5.1",
+ "walkdir",
  "winapi-util",
 ]
 
@@ -2635,7 +2635,7 @@ dependencies = [
  "notify-types",
  "objc2-core-foundation",
  "objc2-core-services",
- "walkdir 2.5.1",
+ "walkdir",
  "windows-sys 0.61.2",
 ]
 
@@ -3302,6 +3302,7 @@ dependencies = [
  "pi-plugin-memory",
  "pi-plugin-memory-hermes",
  "pi-plugin-schedule",
+ "pi-plugin-session-search",
  "pi-plugin-session-transfer",
  "pi-plugin-starline",
  "pi-plugin-tidy",
@@ -3817,6 +3818,7 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-session",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
@@ -3825,6 +3827,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
  "uuid",
 ]
 
@@ -3836,20 +3839,15 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "fs2",
+ "futures",
  "pi-agent",
- "pi-coding-tools",
  "pi-contract",
  "pi-core",
+ "pi-plugin-memory",
  "pi-plugin-skills",
  "pi-provider-core",
  "pi-session",
- "pi-session-jsonl",
  "pi-test-support",
- "pi-workspace",
- "regex",
- "reqwest",
- "rusqlite",
- "rustls",
  "same-file",
  "serde",
  "serde_json",
@@ -3857,9 +3855,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "unicode-normalization",
  "uuid",
- "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -3898,6 +3894,24 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "pi-plugin-session-search"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "pi-contract",
+ "pi-core",
+ "pi-session-core",
+ "pi-session-sqlite",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -6324,18 +6338,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "walkdir"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
-dependencies = [
- "cc",
- "libc",
- "same-file",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

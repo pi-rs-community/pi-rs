@@ -34,11 +34,12 @@ use pi_plugin_codemode::{CodemodeMode, CodemodeOptions, ConfiguredCodemodePlugin
 use pi_plugin_manager::loader::NativePluginDescriptor;
 use pi_plugin_manager::loader::NativePlugins;
 use pi_plugin_memory::{
-    HERMES_MEMORY_PROVIDER_ID, WIKI_MEMORY_PROVIDER_ID, WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin,
-    WikiMemoryStore, load_memory_profile,
+    HERMES_MEMORY_PROVIDER_ID, MemorySecurityScanner, WIKI_MEMORY_PROVIDER_ID,
+    WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin, WikiMemoryStore, load_memory_profile,
 };
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
+use pi_plugin_session_search::SessionSearchPlugin;
 use pi_plugin_session_transfer::SessionTransferPlugin;
 use pi_plugin_tool_search::ToolSearchPlugin;
 use pi_plugin_workspace::WorkspacePlugin;
@@ -46,6 +47,7 @@ use pi_provider_catalog::models::ModelsPlugin;
 use pi_workspace::{CodingHostContext, WorkspaceSpec, coding_environment, coding_prepare_context};
 
 use super::activation::ScopedBaseToolLease;
+use crate::cache::WorkspaceGenerationCache;
 use crate::host::FeaturesPlugin;
 use crate::host::settings::{
     GenerationSettings, initial_model_request, settings_cache_retention, settings_queue_mode,
@@ -68,6 +70,8 @@ enum FeatureToolActivation {
     Hashline,
     Subagents,
     HermesMemory,
+    SessionSearch,
+    Skills,
     WikiMemory,
     Schedule,
 }
@@ -84,13 +88,15 @@ impl FeatureToolActivation {
             Self::Hashline => features.hashline,
             Self::Subagents => features.subagents,
             Self::HermesMemory => memory.hermes,
+            Self::SessionSearch => features.memory,
+            Self::Skills => features.skills && features.memory,
             Self::WikiMemory => memory.wiki_note_save,
             Self::Schedule => features.schedule,
         }
     }
 }
 
-const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 17] = [
+const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 16] = [
     ("hashline_edit", FeatureToolActivation::Hashline),
     ("spawn_agent", FeatureToolActivation::Subagents),
     ("send_message", FeatureToolActivation::Subagents),
@@ -101,11 +107,10 @@ const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 17] = [
     ("interrupt_agent", FeatureToolActivation::Subagents),
     ("list_agents", FeatureToolActivation::Subagents),
     ("memory", FeatureToolActivation::HermesMemory),
-    ("memory_search", FeatureToolActivation::HermesMemory),
-    ("session_search", FeatureToolActivation::HermesMemory),
-    ("skill_view", FeatureToolActivation::HermesMemory),
-    ("skills_list", FeatureToolActivation::HermesMemory),
-    ("skill_manage", FeatureToolActivation::HermesMemory),
+    ("session_search", FeatureToolActivation::SessionSearch),
+    ("skill_view", FeatureToolActivation::Skills),
+    ("skills_list", FeatureToolActivation::Skills),
+    ("skill_manage", FeatureToolActivation::Skills),
     (WIKI_NOTE_SAVE_TOOL_NAME, FeatureToolActivation::WikiMemory),
     ("schedule", FeatureToolActivation::Schedule),
 ];
@@ -173,18 +178,21 @@ pub(super) struct GenerationComponents<'a> {
     pub budget_origin_override: Option<&'a str>,
     pub permission_controller:
         Option<&'a Arc<pi_agent::permissions::InteractivePermissionController>>,
+    pub workspace_cache: Option<&'a Arc<WorkspaceGenerationCache>>,
     pub is_subagent: bool,
 }
 
 pub(super) struct RuntimeBuildInput<'a> {
     pub config: &'a Config,
     pub settings: &'a GenerationSettings,
-    pub catalog_config: &'a ProviderCatalogConfig,
+    pub catalog_config: Option<&'a ProviderCatalogConfig>,
+    pub runtime_scope: Option<u64>,
     pub project_trusted: bool,
     pub context: Arc<dyn PluginContext>,
     pub overlay: &'a SessionGenerationOverlay,
     pub dynamic_providers: Option<&'a DynamicProviderCandidate>,
     pub builtin_providers: BuiltinProviderSet,
+    pub cached_model_runtime: Option<Arc<pi_provider_core::ModelRuntime>>,
     pub telemetry: pi_telemetry::TelemetryContext,
     pub base_tool_lease: Option<ScopedBaseToolLease>,
     #[cfg(feature = "ratatui")]
@@ -230,11 +238,13 @@ impl GenerationComponents<'_> {
             config,
             settings,
             catalog_config,
+            runtime_scope,
             project_trusted,
             context,
             overlay,
             dynamic_providers,
             builtin_providers,
+            cached_model_runtime,
             telemetry,
             base_tool_lease,
             #[cfg(feature = "ratatui")]
@@ -262,23 +272,26 @@ impl GenerationComponents<'_> {
         let mut subagent_options = SubagentLoaderOptions::new(&config.cwd, &config.agent_dir);
         subagent_options.project_trusted = project_trusted;
 
-        let model_options = models_snapshot.is_none().then(|| {
-            let mut model_options = builtin_providers.model_options(catalog_config);
-            if let Some(dynamic_providers) = dynamic_providers {
-                for (provider, provider_config) in dynamic_providers.provider_configs() {
-                    model_options =
-                        model_options.extension_provider_config(provider, provider_config);
+        let model_options =
+            (cached_model_runtime.is_none() && models_snapshot.is_none()).then(|| {
+                let catalog_config = catalog_config
+                    .expect("catalog_config required when cached_model_runtime is absent");
+                let mut model_options = builtin_providers.model_options(catalog_config);
+                if let Some(dynamic_providers) = dynamic_providers {
+                    for (provider, provider_config) in dynamic_providers.provider_configs() {
+                        model_options =
+                            model_options.extension_provider_config(provider, provider_config);
+                    }
+                    for (provider, (source, available)) in dynamic_providers.oauth_sources() {
+                        model_options = model_options.credential_source(
+                            provider.clone(),
+                            Arc::clone(source),
+                            *available,
+                        );
+                    }
                 }
-                for (provider, (source, available)) in dynamic_providers.oauth_sources() {
-                    model_options = model_options.credential_source(
-                        provider.clone(),
-                        Arc::clone(source),
-                        *available,
-                    );
-                }
-            }
-            model_options
-        });
+                model_options
+            });
         let mut bash_options = BashToolOptions::new(
             settings.values.shell_path.as_deref().map(expand_tilde_path),
             settings.values.shell_command_prefix.clone(),
@@ -294,9 +307,17 @@ impl GenerationComponents<'_> {
             ProviderId::new(config.provider.clone()),
             ModelId::new(config.model.as_deref().unwrap_or(&config.fallback_model)),
         );
-        let builder = GenerationBuilder::new(initial_selection)
-            .plugin_factory(|| ToolSearchPlugin)
-            .plugin_factory({
+        let overlay_allows_any = |names: &[&str]| {
+            overlay
+                .allowed_tools()
+                .is_none_or(|allowed| names.iter().any(|name| allowed.iter().any(|a| a == name)))
+        };
+        let mut builder = GenerationBuilder::new(initial_selection);
+        if !self.is_subagent || overlay_allows_any(&["tool_search"]) {
+            builder = builder.plugin_factory(|| ToolSearchPlugin);
+        }
+        if !self.is_subagent || overlay_allows_any(&["codemode"]) {
+            builder = builder.plugin_factory({
                 let mut options = CodemodeOptions {
                     mode: match settings.values.codemode.mode {
                         pi_settings::CodemodeModeSetting::On => CodemodeMode::On,
@@ -312,7 +333,9 @@ impl GenerationComponents<'_> {
                     options = options.with_background_tasks(true, Arc::clone(bg_registry));
                 }
                 move || ConfiguredCodemodePlugin::new(options.clone())
-            })
+            });
+        }
+        let builder = builder
             .plugin(self.features.clone())
             .supplemental_diagnostics(settings.diagnostics.clone())
             .completion_retry_policy(CompletionRetryPolicy {
@@ -321,30 +344,45 @@ impl GenerationComponents<'_> {
                 base_delay_ms: settings.values.retry.base_delay_ms,
             })
             .plugin_context(context);
-        let builder = builtin_providers.register_providers(builder, catalog_config);
         let skill_prompt_projector = features
             .subagents
             .then(|| Arc::new(SubagentSkillPromptProjector::new(self.subagents.clone())));
-        let mut builder = if let Some(snapshot) = models_snapshot {
-            builder.provider_factory(move || snapshot.clone())
+        let mut builder = if let Some(cached_runtime) = cached_model_runtime {
+            let plugin = crate::cache::PrebuiltModelRuntimePlugin(cached_runtime);
+            builder.provider_factory(move || plugin.clone())
         } else {
-            let model_options = model_options.expect("model options prepared when snapshot absent");
-            builder.try_provider({
-                let transport = Arc::clone(&transport);
-                move || {
-                    ModelsPlugin::load_with_transport(model_options.clone(), Arc::clone(&transport))
-                }
-            })
+            let catalog_config = catalog_config
+                .expect("catalog_config required when cached_model_runtime is absent");
+            let builder = builtin_providers.register_providers(builder, catalog_config);
+            if let Some(snapshot) = models_snapshot {
+                builder.provider_factory(move || snapshot.clone())
+            } else {
+                let model_options =
+                    model_options.expect("model options prepared when snapshot absent");
+                builder.try_provider({
+                    let transport = Arc::clone(&transport);
+                    move || {
+                        ModelsPlugin::load_with_transport(
+                            model_options.clone(),
+                            Arc::clone(&transport),
+                        )
+                    }
+                })
+            }
         };
         let captured_prompts: Arc<
             Mutex<(Vec<StartupResourceEntry>, Vec<StartupResourceDiagnostic>)>,
         > = Arc::new(Mutex::new((Vec::new(), Vec::new())));
-        if features.prompt_templates {
+        if features.prompt_templates && !self.is_subagent {
             builder = builder.plugin_factory({
                 let prompt_template_options = prompt_template_options.clone();
                 let captured_prompts = Arc::clone(&captured_prompts);
+                let workspace_cache = self.workspace_cache.cloned();
                 move || {
-                    let plugin = PromptTemplatesPlugin::load(prompt_template_options.clone());
+                    let plugin = match &workspace_cache {
+                        Some(cache) => cache.load_prompts(&prompt_template_options),
+                        None => PromptTemplatesPlugin::load(prompt_template_options.clone()),
+                    };
                     let entries = plugin
                         .templates()
                         .iter()
@@ -421,6 +459,13 @@ impl GenerationComponents<'_> {
                 let skill_activity_observer = skill_activity_observer.clone();
                 let captured_skills = Arc::clone(&captured_skills);
                 let prepared_skills = Arc::clone(&prepared_skills);
+                let workspace_cache = self.workspace_cache.cloned();
+                let user_skills_root = config.agent_dir.join("skills");
+                let project_skills_root =
+                    project_trusted.then(|| config.cwd.join(".pi").join("skills"));
+                let enable_commands = !self.is_subagent && skill_options.enable_commands;
+                let enable_tools = !self.is_subagent
+                    || overlay_allows_any(&["skills_list", "skill_view", "skill_manage"]);
                 move || {
                     let reused_catalog = prepared_skills
                         .lock()
@@ -428,20 +473,28 @@ impl GenerationComponents<'_> {
                         .and_then(|mut guard| guard.take())
                         .and_then(|(prepared_cwd, catalog)| {
                             (prepared_cwd == skill_options.cwd).then_some(catalog)
+                        })
+                        .or_else(|| {
+                            workspace_cache
+                                .as_ref()
+                                .map(|cache| cache.load_skills(&skill_options))
                         });
                     let plugin = match (reused_catalog, &skill_prompt_projector) {
                         (Some(catalog), Some(projector)) => {
-                            SkillsPlugin::from_catalog(catalog, skill_options.enable_commands)
+                            SkillsPlugin::from_catalog(catalog, enable_commands)
                                 .with_prompt_projector(projector.clone())
                         }
                         (Some(catalog), None) => {
-                            SkillsPlugin::from_catalog(catalog, skill_options.enable_commands)
+                            SkillsPlugin::from_catalog(catalog, enable_commands)
                         }
                         (None, Some(projector)) => SkillsPlugin::load_with_prompt_projector(
                             skill_options.clone(),
                             projector.clone(),
-                        ),
-                        (None, None) => SkillsPlugin::load(skill_options.clone()),
+                        )
+                        .with_commands(enable_commands),
+                        (None, None) => {
+                            SkillsPlugin::load(skill_options.clone()).with_commands(enable_commands)
+                        }
                     };
                     let entries = plugin
                         .skills()
@@ -477,29 +530,54 @@ impl GenerationComponents<'_> {
                     if let Ok(mut guard) = captured_skills.lock() {
                         *guard = (entries, diagnostics);
                     }
-                    plugin.with_activity_observer(skill_activity_observer.clone())
+                    let plugin = plugin.with_activity_observer(skill_activity_observer.clone());
+                    if enable_tools {
+                        plugin
+                            .with_tools(user_skills_root.clone(), project_skills_root.clone())
+                            .with_content_validator(Arc::new(|text| {
+                                MemorySecurityScanner::global().scan_content(text)
+                            }))
+                    } else {
+                        plugin
+                    }
                 }
             });
         }
-        let builder = match self.memory {
+        let mut builder = match self.memory {
             Some(memory) => {
                 let plugin: Arc<dyn Plugin> = memory.as_plugin_arc();
                 builder.try_plugin_arc(move || Ok::<_, String>(Arc::clone(&plugin)))
             }
             None => builder,
         };
-        let mut builder = builder;
-        if features.subagents {
+        if features.memory && (!self.is_subagent || overlay_allows_any(&["session_search"])) {
+            let agent_dir = config.agent_dir.clone();
+            builder =
+                builder.plugin_factory(move || SessionSearchPlugin::from_agent_dir(&agent_dir));
+        }
+        if features.subagents
+            && (!self.is_subagent
+                || overlay_allows_any(&[
+                    "spawn_agent",
+                    "send_message",
+                    "followup_task",
+                    "wait_agent",
+                    "pause_agent",
+                    "resume_agent",
+                    "interrupt_agent",
+                    "list_agents",
+                ]))
+        {
             builder = builder.try_plugin({
                 let subagents = self.subagents.clone();
                 let subagent_options = subagent_options.clone();
                 move || SubagentsPlugin::load(subagents.clone(), subagent_options.clone())
             });
         }
-        if features.session_transfer {
+        if features.session_transfer && !self.is_subagent {
             builder = builder.plugin_factory(SessionTransferPlugin::default);
         }
-        if features.schedule {
+        if features.schedule && (!self.is_subagent || overlay_allows_any(&["schedule"])) {
             builder = builder.plugin_factory({
                 let options = ScheduleOptions::new(&config.cwd, &config.agent_dir, project_trusted)
                     .with_daemon_socket_probe(config.agent_dir.join("daemon").join("daemon.sock"));
@@ -640,7 +718,9 @@ impl GenerationComponents<'_> {
         if let Some(lease) = base_tool_lease {
             env = env.with_extension(lease);
         }
-        if let Some(scope) = catalog_config.runtime_scope() {
+        if let Some(scope) =
+            runtime_scope.or_else(|| catalog_config.and_then(|c| c.runtime_scope()))
+        {
             env = env.with_extension(pi_provider_catalog::AnthropicRuntimeScope(scope));
         }
         builder = builder
@@ -662,13 +742,18 @@ impl GenerationComponents<'_> {
         resources.discover_prompt_files = config.discover_prompt_resources;
 
         let background_tasks_enabled = self.background_tasks.is_some();
-        let active_tools = initial_configured_tools(
+        let mut active_tools = initial_configured_tools(
             config,
             settings,
             features,
             memory_flags,
             background_tasks_enabled,
         );
+        if self.is_subagent
+            && let Some(allowed) = overlay.allowed_tools()
+        {
+            active_tools.retain(|name| allowed.iter().any(|a| a == name));
+        }
 
         let captured_context_files: crate::prompt::ContextFilesCapture = Arc::new(Mutex::new(None));
 
@@ -693,6 +778,7 @@ impl GenerationComponents<'_> {
                     .skill_options(features.skills.then(|| skill_options.clone()))
                     .skill_handoff(features.skills.then(|| Arc::clone(&prepared_skills)))
                     .captured_context_files(Arc::clone(&captured_context_files))
+                    .workspace_cache(self.workspace_cache.cloned())
                     .into(),
             )
             .build()?;
@@ -833,6 +919,7 @@ fn is_known_registered_first_party_tool(
     background_tasks_enabled: bool,
 ) -> bool {
     is_ordinary_builtin_tool(name, background_tasks_enabled)
+        || (features.skills && matches!(name, "skill_view" | "skills_list" | "skill_manage"))
         || FEATURE_DEFAULT_TOOLS
             .iter()
             .any(|(tool, activation)| *tool == name && activation.is_active(features, memory))
@@ -960,6 +1047,7 @@ pub(super) fn prepare_memory(
     project_trusted: bool,
     project_trust: Option<&crate::ProjectTrustService>,
     auto_dream_enabled: bool,
+    workspace_cache: Option<&Arc<WorkspaceGenerationCache>>,
 ) -> Result<Option<ActiveMemoryPlugin>, String> {
     if !config.effective_features(&settings.values).memory {
         return Ok(None);
@@ -988,7 +1076,10 @@ pub(super) fn prepare_memory(
             let wiki_cfg = profile.wiki.ok_or_else(|| {
                 "memory.json selects provider wiki without a resolved WikiMemoryConfig".to_owned()
             })?;
-            let store = Arc::new(WikiMemoryStore::open(wiki_cfg).map_err(|err| err.to_string())?);
+            let store = match workspace_cache {
+                Some(cache) => cache.open_wiki_store(&config.agent_dir, wiki_cfg)?,
+                None => Arc::new(WikiMemoryStore::open(wiki_cfg).map_err(|err| err.to_string())?),
+            };
             let dream_service = crate::build_coding_dream_service(
                 config.clone(),
                 project_trust.cloned(),

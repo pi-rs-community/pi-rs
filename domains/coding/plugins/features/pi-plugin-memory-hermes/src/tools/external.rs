@@ -68,30 +68,25 @@ impl Tool for ExternalMemoryTool {
         match outcome {
             Ok(value) => {
                 let text = match &value {
-                    Value::String(text) => text.clone(),
+                    Value::String(s) => s.clone(),
                     other => {
                         serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string())
                     }
                 };
                 Ok(tool_json(
                     text,
-                    json!({
-                        "success": true,
-                        "tool": self.spec.name,
-                        "result": value,
-                    }),
+                    json!({ "success": true, "tool": self.spec.name, "result": value }),
                     false,
                 ))
             }
-            Err(error) => Ok(tool_json(
-                error.to_string(),
-                json!({
-                    "success": false,
-                    "tool": self.spec.name,
-                    "error": error.to_string(),
-                }),
-                true,
-            )),
+            Err(error) => {
+                let msg = error.to_string();
+                Ok(tool_json(
+                    msg.clone(),
+                    json!({ "success": false, "tool": self.spec.name, "error": msg }),
+                    true,
+                ))
+            }
         }
     }
 }

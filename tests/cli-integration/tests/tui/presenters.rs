@@ -718,7 +718,6 @@ fn feature_plugin_presenters_cover_codemode_schedule_memory_and_tool_search() {
         "codemode",
         "schedule",
         "memory",
-        "memory_search",
         "session_search",
         "skill_view",
         "skills_list",
@@ -841,7 +840,7 @@ fn feature_plugin_presenters_cover_codemode_schedule_memory_and_tool_search() {
     );
     assert!(join_lines(&schedule_ascii.lines).contains("T "));
 
-    // 3. memory / memory_search / session_search / skill_view / skills_list / skill_manage
+    // 3. memory / session_search / skill_view / skills_list / skill_manage
     let memory_card = render_builtin_tool(
         &presenters,
         "memory",
@@ -868,11 +867,6 @@ fn feature_plugin_presenters_cover_codemode_schedule_memory_and_tool_search() {
     assert_eq!(mem_accent.style.fg, Some(Color::Rgb(0x00, 0xdd, 0xff)));
 
     for (tool, args, out) in [
-        (
-            "memory_search",
-            json!({ "query": "cargo" }),
-            "{\"matches\":[{\"target\":\"memory\",\"snippet\":\"Prefer cargo check\"}]}",
-        ),
         (
             "session_search",
             json!({ "query": "presentation" }),

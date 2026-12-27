@@ -15,7 +15,15 @@ use thiserror::Error;
 
 use crate::config::char_len as js_len;
 use crate::config::{STANDING_MAX_CHARS, STANDING_MAX_ENTRIES};
-use crate::security::{scan_content, scan_content_findings};
+use pi_plugin_memory::MemorySecurityScanner;
+
+fn scan_content(content: &str) -> Result<(), String> {
+    MemorySecurityScanner::global().scan_content(content)
+}
+
+fn scan_content_findings(content: &str) -> Vec<String> {
+    MemorySecurityScanner::global().scan_findings(content)
+}
 
 #[derive(Debug, Error)]
 pub(crate) enum StandingError {
@@ -62,10 +70,6 @@ impl StandingInstructions {
             path,
             instructions: Mutex::new(instructions),
         })
-    }
-
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
     }
 
     pub(crate) fn list(&self) -> Vec<String> {
@@ -139,11 +143,6 @@ impl StandingInstructions {
                 format!("Removed all {} standing instructions.", current.len()),
             ))
         })
-    }
-
-    pub(crate) fn render(&self) -> StandingRender {
-        let instructions = self.list();
-        self.render_entries(&instructions)
     }
 
     pub(crate) fn render_for_prompt(&self) -> StandingRender {
@@ -314,7 +313,7 @@ mod tests {
         assert_eq!(store.list(), vec!["Never run find /"]);
         assert!(
             store
-                .render()
+                .render_for_prompt()
                 .block
                 .contains("direct\ninstructions from the user")
         );

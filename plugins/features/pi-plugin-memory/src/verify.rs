@@ -126,8 +126,10 @@ pub fn verify_staging_workspace(
             check_markdown_links(rel_path, text, &known_files, &mut issues);
         }
 
-        // 4. Secret / credential scan (never echoing the matched secret)
+        // 4. Secret / credential & prompt-injection scan (never echoing matched values)
+        let mut reported_lines = BTreeSet::new();
         for (line_no, pattern) in scan_secrets_in_text(text, &normalized_extra) {
+            reported_lines.insert((line_no, pattern.to_owned()));
             issues.push(VerificationIssue {
                 kind: VerificationIssueKind::SecretDetected,
                 rel_path: rel_path.clone(),
@@ -136,6 +138,22 @@ pub fn verify_staging_workspace(
                     "potential plaintext credential detected ({pattern}) at {rel_path}:{line_no}; secrets must not be persisted into long-term Wiki memory"
                 ),
             });
+        }
+        let scanner = crate::security::MemorySecurityScanner::global();
+        for (idx, line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            for finding in scanner.scan_findings(line) {
+                if reported_lines.insert((line_no, finding.clone())) {
+                    issues.push(VerificationIssue {
+                        kind: VerificationIssueKind::SecretDetected,
+                        rel_path: rel_path.clone(),
+                        line: Some(line_no),
+                        detail: format!(
+                            "blocked security finding ({finding}) at {rel_path}:{line_no}; secrets and prompt-injection payloads must not be persisted into long-term Wiki memory"
+                        ),
+                    });
+                }
+            }
         }
     }
 

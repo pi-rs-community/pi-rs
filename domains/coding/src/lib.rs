@@ -4,6 +4,7 @@
 //! Coding product composition for the shared Pi runtime and session framework.
 
 mod auth;
+mod cache;
 pub mod doctor;
 pub mod dreaming;
 mod generation;
@@ -124,6 +125,14 @@ pub fn builtin_tool_presenters() -> pi::plugin::PresentationRegistry {
         (
             PluginId::new("memory-hermes"),
             Arc::new(pi_plugin_memory_hermes::HermesMemoryPresenter),
+        ),
+        (
+            PluginId::new("session-search"),
+            Arc::new(pi_plugin_session_search::SessionSearchPresenter),
+        ),
+        (
+            PluginId::new("skills"),
+            Arc::new(pi::skills::SkillsToolPresenter),
         ),
         (
             PluginId::new("tool-search"),

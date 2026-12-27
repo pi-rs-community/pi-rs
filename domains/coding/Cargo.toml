@@ -38,6 +38,7 @@ pi-mcp.workspace = true
 pi-plugin-mcp.workspace = true
 pi-plugin-memory-hermes.workspace = true
 pi-plugin-memory.workspace = true
+pi-plugin-session-search.workspace = true
 pi-wire-openai.workspace = true
 pi-plugin-schedule.workspace = true
 pi-plugin-session-transfer.workspace = true

@@ -77,11 +77,13 @@ fn build_runtime_with_codex_credentials(
         budget_origin_override: None,
         is_subagent: false,
         permission_controller: None,
+        workspace_cache: None,
     }
     .build_runtime(RuntimeBuildInput {
         config,
         settings,
-        catalog_config: &catalog_config,
+        catalog_config: Some(&catalog_config),
+        runtime_scope: catalog_config.runtime_scope(),
         project_trusted,
         context: Arc::new(pi_contract::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
@@ -91,6 +93,7 @@ fn build_runtime_with_codex_credentials(
             codex_credentials,
             None,
         )?,
+        cached_model_runtime: None,
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
         #[cfg(feature = "ratatui")]
@@ -104,7 +107,7 @@ async fn build_runtime_with_first_party_memory(
     settings: &GenerationSettings,
 ) -> Result<PiRuntime, RuntimeError> {
     let memory =
-        prepare_memory(config, settings, false, None, false).map_err(RuntimeError::Build)?;
+        prepare_memory(config, settings, false, None, false, None).map_err(RuntimeError::Build)?;
     let catalog_config = load_provider_catalog_config(config, &settings.values, None);
     GenerationComponents {
         features: FeaturesPlugin::new(
@@ -125,11 +128,13 @@ async fn build_runtime_with_first_party_memory(
         budget_origin_override: None,
         is_subagent: false,
         permission_controller: None,
+        workspace_cache: None,
     }
     .build_runtime(RuntimeBuildInput {
         config,
         settings,
-        catalog_config: &catalog_config,
+        catalog_config: Some(&catalog_config),
+        runtime_scope: catalog_config.runtime_scope(),
         project_trusted: false,
         context: Arc::new(pi_contract::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
@@ -139,6 +144,7 @@ async fn build_runtime_with_first_party_memory(
             Some(pi_wire_openai::CodexCredentials::default()),
             None,
         )?,
+        cached_model_runtime: None,
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
         #[cfg(feature = "ratatui")]
@@ -159,7 +165,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
         let mut settings = GenerationSettings::default();
         settings.values.features.memory = true;
         let (runtime, session_plugins, provider) = {
-            let memory = prepare_memory(&config, &settings, false, None, false)
+            let memory = prepare_memory(&config, &settings, false, None, false, None)
                 .unwrap()
                 .unwrap();
             let memory_arc = memory.as_plugin_arc();
@@ -184,13 +190,15 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                 budget_origin_override: None,
                 is_subagent: false,
                 permission_controller: None,
+                workspace_cache: None,
             };
             let catalog_config = load_provider_catalog_config(&config, &settings.values, None);
             let runtime = components
                 .build_runtime(RuntimeBuildInput {
                     config: &config,
                     settings: &settings,
-                    catalog_config: &catalog_config,
+                    catalog_config: Some(&catalog_config),
+                    runtime_scope: catalog_config.runtime_scope(),
                     project_trusted: false,
                     context: Arc::new(pi_contract::UnavailablePluginContext),
                     overlay: &SessionGenerationOverlay::default(),
@@ -201,6 +209,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                         None,
                     )
                     .unwrap(),
+                    cached_model_runtime: None,
                     telemetry: pi_telemetry::TelemetryContext::noop(),
                     base_tool_lease: None,
                     #[cfg(feature = "ratatui")]
@@ -469,14 +478,10 @@ async fn product_runtime_registers_hermes_memory_tools_commands_and_skills() {
             .any(|command| command.name == "skill:deploy-demo")
     );
     for command in [
+        "memory",
         "memory-consolidate",
-        "memory-index-sessions",
         "memory-insights",
-        "memory-interview",
-        "learn-memory-tool",
         "memory-preview-context",
-        "memory-skills",
-        "memory-sync-markdown",
     ] {
         assert!(
             runtime
@@ -1219,6 +1224,10 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "resume_agent",
             "interrupt_agent",
             "list_agents",
+            "session_search",
+            "skill_view",
+            "skills_list",
+            "skill_manage",
             "wiki_note_save",
             "schedule",
         ]
@@ -1261,7 +1270,6 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "interrupt_agent",
             "list_agents",
             "memory",
-            "memory_search",
             "session_search",
             "skill_view",
             "skills_list",
@@ -1357,11 +1365,13 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             budget_origin_override: None,
             is_subagent: false,
             permission_controller: None,
+            workspace_cache: None,
         }
         .build_runtime(RuntimeBuildInput {
             config,
             settings,
-            catalog_config: &catalog_config,
+            catalog_config: Some(&catalog_config),
+            runtime_scope: catalog_config.runtime_scope(),
             project_trusted: false,
             context: Arc::new(pi_contract::UnavailablePluginContext),
             overlay: &overlay,
@@ -1372,6 +1382,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
                 None,
             )
             .unwrap(),
+            cached_model_runtime: None,
             telemetry: pi_telemetry::TelemetryContext::noop(),
             base_tool_lease: None,
             #[cfg(feature = "ratatui")]
@@ -1505,12 +1516,20 @@ async fn test_coding_provider_wiki_mounts_wiki_plugin_and_excludes_hermes_tools_
         "wiki_note_save should be active; got {active:?}"
     );
     let registered: Vec<String> = runtime.tool_specs().into_iter().map(|s| s.name).collect();
-    for forbidden in ["memory", "memory_search", "skill_manage", "session_search"] {
+    for forbidden in ["memory", "memory_search"] {
         assert!(
             !registered.iter().any(|t| t == forbidden),
-            "Hermes tool `{forbidden}` must not register under provider=wiki"
+            "Hermes-only tool `{forbidden}` must not register under provider=wiki"
         );
     }
+    assert!(
+        registered.iter().any(|t| t == "session_search"),
+        "orthogonal session_search must register under provider=wiki"
+    );
+    assert!(
+        registered.iter().any(|t| t == "skill_manage"),
+        "skills-owned skill_manage must register under provider=wiki"
+    );
     assert!(
         !runtime
             .command_specs()
@@ -1552,8 +1571,9 @@ async fn test_coding_memory_defaults_to_wiki_and_supports_explicit_hermes_or_dis
         .map(|s| s.name)
         .collect();
     assert!(default_tools.iter().any(|t| t == "wiki_note_save"));
+    assert!(default_tools.iter().any(|t| t == "session_search"));
+    assert!(default_tools.iter().any(|t| t == "skill_manage"));
     assert!(!default_tools.iter().any(|t| t == "memory"));
-    assert!(!default_tools.iter().any(|t| t == "skill_manage"));
     let default_commands: Vec<String> = default_rt
         .command_specs()
         .into_iter()
@@ -1897,11 +1917,13 @@ fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
             budget_origin_override: None,
             is_subagent: false,
             permission_controller: None,
+            workspace_cache: None,
         }
         .build_runtime(RuntimeBuildInput {
             config,
             settings,
-            catalog_config: &catalog_config,
+            catalog_config: Some(&catalog_config),
+            runtime_scope: catalog_config.runtime_scope(),
             project_trusted: false,
             context: Arc::new(pi_contract::UnavailablePluginContext),
             overlay: &SessionGenerationOverlay::default(),
@@ -1912,6 +1934,7 @@ fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
                 None,
             )
             .unwrap(),
+            cached_model_runtime: None,
             telemetry: pi_telemetry::TelemetryContext::noop(),
             base_tool_lease: None,
             #[cfg(feature = "ratatui")]

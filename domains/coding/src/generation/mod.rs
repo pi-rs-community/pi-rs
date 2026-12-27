@@ -31,7 +31,7 @@ use pi_js_package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsResourceDiscoverReason,
 };
-use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
+use pi_plugin_manager::loader::NativePluginLoaderOptions;
 use pi_plugin_mcp::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
 use pi_session_jsonl::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
 use pi_session_sqlite::SqliteSessionRepo;
@@ -39,9 +39,10 @@ use pi_settings::{SettingsContext, SettingsManager};
 use pi_workspace::SessionHeaderWorkspaceExt;
 
 use crate::auth::{CodingProviderAuthAccess, JsOAuthCredentialSource};
+use crate::cache::{BuiltinProvidersCacheKey, WorkspaceGenerationCache};
 use crate::host::disk_bridge::{
     CodingMcpInput, empty_prepared_mcp, load_coding_workspace_for_generation,
-    load_provider_catalog_config, persist_refreshed_catalog_caches, prepare_coding_mcp,
+    load_provider_catalog_config_with_codex, persist_refreshed_catalog_caches, prepare_coding_mcp,
 };
 use crate::host::settings::{
     CodingSessionSettings, GenerationSettings, initial_model_request, session_options,
@@ -61,46 +62,6 @@ type CachedHostTransport = (
     pi::provider::ReqwestTransportConfig,
     Arc<dyn pi::provider::HttpTransport>,
 );
-type CachedBuiltinProviders = (
-    BuiltinCatalogCacheKey,
-    BuiltinProviderSet,
-    Vec<pi::runtime::ResourceDiagnostic>,
-);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct BuiltinCatalogCacheKey {
-    agent_dir: PathBuf,
-    offline: bool,
-    models_stamp: Option<(u64, u128)>,
-    auth_stamp: Option<(u64, u128)>,
-    openrouter_stamp: Option<(u64, u128)>,
-    radius_stamp: Option<(u64, u128)>,
-}
-
-fn file_mtime_stamp(path: &Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    Some((meta.len(), mtime))
-}
-
-impl BuiltinCatalogCacheKey {
-    fn from_config(agent_dir: &Path, offline: bool) -> Self {
-        Self {
-            agent_dir: agent_dir.to_path_buf(),
-            offline,
-            models_stamp: file_mtime_stamp(&agent_dir.join("models.json")),
-            auth_stamp: file_mtime_stamp(&agent_dir.join("auth.json")),
-            openrouter_stamp: file_mtime_stamp(
-                &agent_dir.join("cache").join("openrouter-models.json"),
-            ),
-            radius_stamp: file_mtime_stamp(&agent_dir.join("cache").join("radius-models.json")),
-        }
-    }
-}
 
 fn subagent_overlay_excludes_mcp(
     overlay: &SessionGenerationOverlay,
@@ -122,7 +83,6 @@ fn subagent_overlay_excludes_mcp(
         "interrupt_agent",
         "list_agents",
         "memory",
-        "memory_search",
         "session_search",
         "skill_view",
         "skills_list",
@@ -160,7 +120,7 @@ pub struct ProductSessionFactory {
     daemon_native_only: bool,
     js_fallback_warned: Arc<AtomicBool>,
     shared_transport: Arc<Mutex<Option<CachedHostTransport>>>,
-    cached_builtin_providers: Arc<Mutex<Option<CachedBuiltinProviders>>>,
+    workspace_cache: Arc<WorkspaceGenerationCache>,
     sqlite_repo: Arc<Mutex<Option<Arc<SqliteSessionRepo>>>>,
     #[cfg(feature = "ratatui")]
     tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher,
@@ -199,7 +159,7 @@ impl ProductSessionFactory {
             daemon_native_only: false,
             js_fallback_warned: Arc::new(AtomicBool::new(false)),
             shared_transport: Arc::new(Mutex::new(None)),
-            cached_builtin_providers: Arc::new(Mutex::new(None)),
+            workspace_cache: Arc::new(WorkspaceGenerationCache::new()),
             sqlite_repo: Arc::new(Mutex::new(None)),
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
@@ -527,8 +487,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
         config.cwd = resolved_cwd.clone();
         config.workspace = Some(resolved_workspace.spec.clone().into());
         let settings_context = resolved_workspace.settings_context(project_trusted);
-        let mut settings =
-            GenerationSettings::load_with_context(&self.settings, &config, &settings_context);
+        let settings_snapshot = self.workspace_cache.load_settings(
+            &self.settings,
+            &config.agent_dir,
+            &settings_context,
+        );
+        let mut settings = GenerationSettings::from_snapshot(&config, &settings_snapshot);
         settings
             .diagnostics
             .extend(resolved_workspace.diagnostics.clone());
@@ -609,6 +573,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             project_trusted,
             Some(&self.project_trust),
             auto_dream_enabled,
+            Some(&self.workspace_cache),
         )
         .map_err(SessionError::Runtime)?;
         let native_plugins = if config.discover_native_plugins || !config.native_plugins.is_empty()
@@ -616,10 +581,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
             let mut native_options = NativePluginLoaderOptions::new(&config.cwd, &config.agent_dir);
             native_options.project_trusted = project_trusted && config.discover_native_plugins;
             native_options.explicit_paths = config.native_plugins.clone();
-            let discovery = NativePluginLoader::new(native_options).discover_with_diagnostics();
+            let (plugins, diagnostics) = self
+                .workspace_cache
+                .discover_native_plugins(&native_options);
             let explicit_paths: HashSet<&Path> =
                 config.native_plugins.iter().map(PathBuf::as_path).collect();
-            for diag in discovery.diagnostics {
+            for diag in diagnostics {
                 if explicit_paths.contains(diag.path.as_path()) {
                     return Err(SessionError::Runtime(diag.message));
                 }
@@ -630,7 +597,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                     source: Some("native_plugin".to_string()),
                 });
             }
-            discovery.plugins
+            plugins
         } else {
             pi_plugin_manager::NativePlugins::default()
         };
@@ -659,74 +626,110 @@ impl SessionGenerationFactory for ProductSessionFactory {
             budget_service: Some(&self.budget_service),
             budget_origin_override: self.budget_origin_override.as_deref(),
             permission_controller: self.permission_controller.as_ref(),
+            workspace_cache: Some(&self.workspace_cache),
             is_subagent,
         };
         let (telemetry_override, telemetry_gate, telemetry_context) = prepare_telemetry(&config);
 
         let dynamic_provider_candidate = js_phase.dynamic_provider_candidate;
-        let cached_transport = self.reuse_or_build_transport(&settings.values);
-        let catalog_config =
-            load_provider_catalog_config(&config, &settings.values, cached_transport)
-                .with_runtime_scope(runtime_scope);
         let base_tool_lease = self.base_tool_scopes.lease(runtime_scope);
-        let provider_cache_key = (dynamic_provider_candidate.is_none() && !reloading)
-            .then(|| BuiltinCatalogCacheKey::from_config(&config.agent_dir, config.offline));
-        let prepared_providers = if is_subagent
-            && let Some(ref key) = provider_cache_key
-            && let Some(cached) = self
-                .cached_builtin_providers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .filter(|(cached_key, _, _)| cached_key == key)
-                .map(|(_, set, diags)| (set.clone(), diags.clone()))
-        {
-            Ok(cached)
-        } else {
-            let res = BuiltinProviderSet::prepare_with_catalog(
-                &catalog_config,
-                dynamic_provider_candidate.as_ref(),
-            )
-            .await;
-            if let Ok((ref builtin_providers, ref catalog_diagnostics)) = res
-                && let Some(key) = provider_cache_key
-            {
-                *self
-                    .cached_builtin_providers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((key, builtin_providers.clone(), catalog_diagnostics.clone()));
+        let provider_cache_key = (dynamic_provider_candidate.is_none() && !reloading).then(|| {
+            BuiltinProvidersCacheKey {
+                agent_dir: config.agent_dir.clone(),
+                offline: config.offline,
+                primary_provider: config.provider.clone(),
+                primary_base_url: config.base_url.clone(),
+                primary_api_key: config.api_key.clone(),
             }
-            res
+        });
+        let can_cache_model_runtime = provider_cache_key.is_some()
+            && dynamic_provider_candidate.is_none()
+            && native_plugins.is_empty()
+            && js_phase.generation.is_none();
+        let cached_hit = provider_cache_key
+            .as_ref()
+            .and_then(|key| self.workspace_cache.get_builtin_providers(key));
+        let (catalog_config, prepared_providers) = match (can_cache_model_runtime, cached_hit) {
+            (true, Some((set, diags, Some(model_runtime)))) => {
+                (None, Ok((set, diags, Some(model_runtime))))
+            }
+            (_, cached_hit) => {
+                let cached_transport = self.reuse_or_build_transport(&settings.values);
+                let codex_credentials = self.workspace_cache.load_codex_credentials();
+                let catalog_config = load_provider_catalog_config_with_codex(
+                    &config,
+                    &settings.values,
+                    cached_transport,
+                    codex_credentials,
+                )
+                .with_runtime_scope(runtime_scope);
+                let prepared = if let Some((set, diags, model_runtime)) = cached_hit {
+                    Ok((set, diags, model_runtime))
+                } else {
+                    let res = BuiltinProviderSet::prepare_with_catalog(
+                        &catalog_config,
+                        dynamic_provider_candidate.as_ref(),
+                    )
+                    .await;
+                    if let Ok((ref builtin_providers, ref catalog_diagnostics)) = res
+                        && let Some(key) = provider_cache_key.clone()
+                    {
+                        self.workspace_cache.put_builtin_providers(
+                            key,
+                            builtin_providers.clone(),
+                            catalog_diagnostics.clone(),
+                        );
+                    }
+                    res.map(|(set, diags)| (set, diags, None))
+                };
+                (Some(catalog_config), prepared)
+            }
         };
         let built_runtime = match prepared_providers
-            .and_then(|(builtin_providers, catalog_diagnostics)| {
-                persist_refreshed_catalog_caches(&config.agent_dir, &builtin_providers);
-                settings.diagnostics.extend(catalog_diagnostics);
-                components.build_runtime(RuntimeBuildInput {
-                    config: &config,
-                    settings: &settings,
-                    catalog_config: &catalog_config,
-                    project_trusted,
-                    context: context_access,
-                    overlay: &generation_overlay,
-                    dynamic_providers: dynamic_provider_candidate.as_ref(),
-                    builtin_providers,
-                    telemetry: telemetry_context,
-                    base_tool_lease: Some(base_tool_lease),
-                    #[cfg(feature = "ratatui")]
-                    tui_overlay_launcher: match execution_origin {
-                        pi_contract::SessionExecutionOrigin::User => {
-                            self.tui_overlay_launcher.clone()
-                        }
-                        pi_contract::SessionExecutionOrigin::Subagent => {
-                            pi_tui_sdk::TuiOverlayLauncher::unavailable()
-                        }
-                    },
-                })
-            })
+            .and_then(
+                |(builtin_providers, catalog_diagnostics, cached_model_runtime)| {
+                    persist_refreshed_catalog_caches(&config.agent_dir, &builtin_providers);
+                    settings.diagnostics.extend(catalog_diagnostics);
+                    components.build_runtime(RuntimeBuildInput {
+                        config: &config,
+                        settings: &settings,
+                        catalog_config: catalog_config.as_ref(),
+                        runtime_scope: Some(runtime_scope.as_u64()),
+                        project_trusted,
+                        context: context_access,
+                        overlay: &generation_overlay,
+                        dynamic_providers: dynamic_provider_candidate.as_ref(),
+                        builtin_providers,
+                        cached_model_runtime: can_cache_model_runtime
+                            .then_some(cached_model_runtime)
+                            .flatten(),
+                        telemetry: telemetry_context,
+                        base_tool_lease: Some(base_tool_lease),
+                        #[cfg(feature = "ratatui")]
+                        tui_overlay_launcher: match execution_origin {
+                            pi_contract::SessionExecutionOrigin::User => {
+                                self.tui_overlay_launcher.clone()
+                            }
+                            pi_contract::SessionExecutionOrigin::Subagent => {
+                                pi_tui_sdk::TuiOverlayLauncher::unavailable()
+                            }
+                        },
+                    })
+                },
+            )
             .map_err(SessionError::from)
             .and_then(|built| {
+                if can_cache_model_runtime
+                    && let Some(ref key) = provider_cache_key
+                    && let Some(mr) = built
+                        .runtime
+                        .registries()
+                        .extension_for_slot::<pi_provider_core::ModelRuntime>(
+                            pi_provider_core::MODEL_RUNTIME_SLOT,
+                        )
+                {
+                    self.workspace_cache.put_model_runtime(key, mr);
+                }
                 if let Some(initial_state) = &initial_state {
                     validate_initial_model_scope(
                         &initial_state.model,
