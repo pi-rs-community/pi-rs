@@ -293,9 +293,8 @@ impl ResolvedSessionTarget {
             } => {
                 if matches!(persistence, SessionPersistenceConfig::Repository) {
                     let Some(repo) = factory.session_repository() else {
-                        return Err(SessionError::Storage(
-                            "no session repository configured for persistent session creation"
-                                .to_string(),
+                        return Err(SessionError::storage(
+                            "no session repository configured for persistent session creation",
                         ));
                     };
                     if let Some(id) = &session_id {
@@ -833,8 +832,8 @@ impl SessionSlot {
         header.parent_session_id = Some(source.id);
 
         if current.store().is_persistent() && !current.store().is_materialized() {
-            return Err(SessionError::Storage(
-                "session has not been saved yet; wait for the first assistant response".to_string(),
+            return Err(SessionError::storage(
+                "session has not been saved yet; wait for the first assistant response",
             ));
         }
 

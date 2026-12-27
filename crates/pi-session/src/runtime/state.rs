@@ -70,7 +70,7 @@ impl SessionLifecycle {
 /// recovery marker is scoped to one user/assistant attempt and the retry
 /// attempt counter to the active retry loop; both keep their own reset points.
 #[derive(Default)]
-pub(super) struct RunFlags {
+pub(crate) struct RunFlags {
     aborted: AtomicBool,
     stopped: AtomicBool,
     continuation: AtomicBool,
@@ -79,53 +79,53 @@ pub(super) struct RunFlags {
 }
 
 impl RunFlags {
-    pub(super) fn reset_for_new_run(&self) {
+    pub(crate) fn reset_for_new_run(&self) {
         self.aborted.store(false, Ordering::Release);
         self.stopped.store(false, Ordering::Release);
         self.continuation.store(false, Ordering::Release);
     }
 
-    pub(super) fn set_aborted(&self) {
+    pub(crate) fn set_aborted(&self) {
         self.aborted.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_aborted(&self) -> bool {
+    pub(crate) fn is_aborted(&self) -> bool {
         self.aborted.load(Ordering::Acquire)
     }
 
-    pub(super) fn set_stopped(&self) {
+    pub(crate) fn set_stopped(&self) {
         self.stopped.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
 
-    pub(super) fn request_continuation(&self, requested: bool) {
+    pub(crate) fn request_continuation(&self, requested: bool) {
         self.continuation.store(requested, Ordering::Release);
     }
 
-    pub(super) fn take_continuation(&self) -> bool {
+    pub(crate) fn take_continuation(&self) -> bool {
         self.continuation.swap(false, Ordering::AcqRel)
     }
 
     /// Returns whether this call claimed the single recovery for the attempt.
-    pub(super) fn start_overflow_recovery(&self) -> bool {
+    pub(crate) fn start_overflow_recovery(&self) -> bool {
         !self
             .overflow_recovery_attempted
             .swap(true, Ordering::AcqRel)
     }
 
-    pub(super) fn set_overflow_recovery_attempted(&self, attempted: bool) {
+    pub(crate) fn set_overflow_recovery_attempted(&self, attempted: bool) {
         self.overflow_recovery_attempted
             .store(attempted, Ordering::Release);
     }
 
-    pub(super) fn retry_attempt(&self) -> u32 {
+    pub(crate) fn retry_attempt(&self) -> u32 {
         self.retry_attempt.load(Ordering::Acquire)
     }
 
-    pub(super) fn set_retry_attempt(&self, attempt: u32) {
+    pub(crate) fn set_retry_attempt(&self, attempt: u32) {
         self.retry_attempt.store(attempt, Ordering::Release);
     }
 }

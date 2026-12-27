@@ -1856,9 +1856,9 @@ fn user_entry_text(record: &SessionRecord) -> Option<String> {
 
 fn fork_error(error: SessionManagerError) -> String {
     match error {
-        SessionManagerError::Session(pi_session::SessionError::InvalidForkTarget(_)) => {
-            "Invalid entry ID for forking".to_string()
-        }
+        SessionManagerError::Session(pi_session::SessionError::History(
+            pi_session::HistoryError::InvalidForkTarget(_),
+        )) => "Invalid entry ID for forking".to_string(),
         error => error.to_string(),
     }
 }

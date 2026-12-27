@@ -10,13 +10,13 @@ use std::sync::{Arc, RwLock};
 use pi_agent::PiRuntime;
 use pi_contract::SessionDispatchContext;
 
-use super::activity::{RecoveredQueue, SessionActivity};
 use super::configuration::clamp_thinking_for_model;
 use super::context::{ContextUpdates, restore_runtime_context_with_request};
 use super::options::SessionPersistenceConfig;
-use super::recovery::{PendingSessionRecovery, SessionRecoveryPlan, prepare_phase_one_recovery};
+use super::recovery::{SessionRecoveryPlan, prepare_phase_one_recovery};
 use super::selection_intent::ToolSelection;
 use super::{Generation, bridge};
+use crate::actor::{RecoveredQueue, SessionActorHandle};
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     ActiveToolsEntry, GenericCompactionPolicy, ModelChangeEntry, SessionEntry, SessionError,
@@ -180,9 +180,8 @@ impl Generation {
                 SessionStore::deferred(header, journal, executor)?
             }
             SessionPersistenceConfig::Repository => {
-                return Err(SessionError::Storage(
-                    "SessionPersistenceConfig::Repository requires a session repository to allocate a journal"
-                        .to_string(),
+                return Err(SessionError::storage(
+                    "SessionPersistenceConfig::Repository requires a session repository to allocate a journal",
                 ));
             }
         };
@@ -212,6 +211,7 @@ impl Generation {
             log,
             options,
             RecoveredQueue::default(),
+            None,
             None,
             tool_selection,
         )?;
@@ -259,7 +259,7 @@ impl Generation {
     ) -> Result<PreparedGeneration, SessionError> {
         let header = log.header();
         default_configure_session_message_conversion(&runtime)?;
-        let (recovered_queue, pending_recovery) =
+        let (recovered_queue, pending_recovery, initial_lane_state) =
             prepare_phase_one_recovery(&log, &runtime, recovery).await?;
         let has_pending_recovery = pending_recovery.is_some();
         let tool_selection = Arc::new(ToolSelection::new(&runtime, &options));
@@ -284,6 +284,7 @@ impl Generation {
             options,
             recovered_queue,
             pending_recovery,
+            initial_lane_state,
             tool_selection,
         )?;
         // Commit resolved configuration together after all initialization checks.
@@ -329,7 +330,8 @@ impl Generation {
         log: SessionStore,
         options: SessionOptions,
         recovered_queue: RecoveredQueue,
-        pending_recovery: Option<PendingSessionRecovery>,
+        pending_recovery: Option<crate::PendingRecoverySummary>,
+        initial_lane_state: Option<crate::LaneState>,
         tool_selection: Arc<ToolSelection>,
     ) -> Result<Arc<Self>, SessionError> {
         let queue_snapshot = recovered_queue.snapshot();
@@ -345,7 +347,7 @@ impl Generation {
             runtime.agent().state(),
             log.name(),
             queue_snapshot,
-            pending_recovery.as_ref().map(|p| p.summary.clone()),
+            pending_recovery,
             initial_suspended,
         );
         let diagnostic_events = Arc::downgrade(&events);
@@ -355,12 +357,13 @@ impl Generation {
                     events.publish_plugin_error(diagnostic.clone());
                 }
             }));
-        let activity = Arc::new(SessionActivity::new(
+        let activity = SessionActorHandle::spawn(
             log.clone(),
             Arc::clone(&events),
             recovered_queue,
+            initial_lane_state,
             Arc::clone(&tool_selection),
-        ));
+        );
         let plugin_driver = runtime.plugin_driver();
         let header = log.header();
         let session_dispatch_context = SessionDispatchContext {
@@ -415,14 +418,13 @@ impl Generation {
             lifecycle: SessionLifecycle::new(),
             usage_recording_open: Arc::new(AtomicBool::new(true)),
             events,
-            scope_activities: RwLock::new(None),
-            scope_context: RwLock::new(None),
+            scope_activities: arc_swap::ArcSwapOption::empty(),
+            scope_context: arc_swap::ArcSwapOption::empty(),
             activity,
-            initial_model_fallback_message: std::sync::Mutex::new(
-                options.initial_model_fallback_message,
+            initial_model_fallback_message: arc_swap::ArcSwapOption::new(
+                options.initial_model_fallback_message.map(Arc::new),
             ),
-            pending_recovery: std::sync::Mutex::new(pending_recovery),
-            cached_context_tokens: std::sync::Mutex::new(None),
+            cached_context_tokens: arc_swap::ArcSwapOption::empty(),
             cache_warmer: Arc::new(super::cache_warmer::CacheWarmer::new(options.cache_warming)),
         });
         Self::install_session_turn_control(&session)?;
@@ -472,16 +474,8 @@ impl Drop for GenerationShutdownGuard<'_> {
         self.0.events.close_observers();
         self.0.runtime.retire_plugin_context();
         self.0.runtime.agent().set_live_target_resolver(None);
-        *self
-            .0
-            .scope_context
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .0
-            .scope_activities
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.0.scope_context.store(None);
+        self.0.scope_activities.store(None);
     }
 }
 

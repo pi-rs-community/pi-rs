@@ -8,14 +8,14 @@ use pi_agent::PiRuntime;
 
 use crate::{SessionError, SessionOptions, ToolSelectionAvailability};
 
-pub(super) struct ToolSelection {
+pub(crate) struct ToolSelection {
     registered: HashSet<String>,
     withheld: HashSet<String>,
     denied: HashSet<String>,
 }
 
 impl ToolSelection {
-    pub(super) fn new(runtime: &PiRuntime, options: &SessionOptions) -> Self {
+    pub(crate) fn new(runtime: &PiRuntime, options: &SessionOptions) -> Self {
         use ToolSelectionAvailability::{Denied, TemporarilyUnavailable, UnresolvedUntilInventory};
         let registered: HashSet<_> = runtime
             .tool_specs()
@@ -53,7 +53,7 @@ impl ToolSelection {
     }
 
     /// Merely appearing in a classification never selects a name.
-    pub(super) fn reconcile(&self, desired: Vec<String>) -> Vec<String> {
+    pub(crate) fn reconcile(&self, desired: Vec<String>) -> Vec<String> {
         let mut seen = HashSet::new();
         desired
             .into_iter()
@@ -67,7 +67,7 @@ impl ToolSelection {
 
     /// Plugin compatibility ignores unrelated unknown names, but explicit
     /// policy denial must still reach the strict setter and fail.
-    pub(super) fn plugin_request(&self, requested: Vec<String>) -> Vec<String> {
+    pub(crate) fn plugin_request(&self, requested: Vec<String>) -> Vec<String> {
         requested
             .into_iter()
             .filter(|name| {
@@ -79,7 +79,7 @@ impl ToolSelection {
     }
 
     /// Projection used for restoration, including in-generation branch checkout.
-    pub(super) fn effective(&self, desired: Vec<String>) -> Vec<String> {
+    pub(crate) fn effective(&self, desired: Vec<String>) -> Vec<String> {
         self.reconcile(desired)
             .into_iter()
             .filter(|name| !self.withheld.contains(name))
@@ -88,14 +88,14 @@ impl ToolSelection {
 
     /// Other unknowns still reach ordinary runtime validation, preserving the
     /// strict setter and failure-repair errors when no policy is supplied.
-    pub(super) fn without_unavailable(&self, desired: Vec<String>) -> Vec<String> {
+    pub(crate) fn without_unavailable(&self, desired: Vec<String>) -> Vec<String> {
         desired
             .into_iter()
             .filter(|name| !self.withheld.contains(name) && !self.denied.contains(name))
             .collect()
     }
 
-    pub(super) fn explicit_effective(
+    pub(crate) fn explicit_effective(
         &self,
         desired: &[String],
     ) -> Result<Vec<String>, SessionError> {
@@ -107,7 +107,7 @@ impl ToolSelection {
         Ok(self.without_unavailable(desired.to_vec()))
     }
 
-    pub(super) fn capture(&self, previous: Option<&[String]>, effective: &[String]) -> Vec<String> {
+    pub(crate) fn capture(&self, previous: Option<&[String]>, effective: &[String]) -> Vec<String> {
         let mut desired = self.without_unavailable(effective.to_vec());
         for (index, name) in previous.unwrap_or_default().iter().enumerate() {
             if self.withheld.contains(name) && !desired.contains(name) {

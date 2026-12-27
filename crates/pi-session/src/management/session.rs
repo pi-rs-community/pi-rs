@@ -72,6 +72,7 @@ impl Session {
         Self {
             registration_id: Arc::from(uuid::Uuid::now_v7().to_string()),
             slot,
+            tree_gate: Arc::new(tokio::sync::RwLock::new(())),
             manager: None,
         }
     }
@@ -227,9 +228,14 @@ impl Session {
             .set_cache_warming_delay_override_for_test(delay_ms);
     }
 
-    /// Returns the authoritative frontend state at its current revision.
+    /// Returns the authoritative frontend state at its current revision (`O(1)` lock-free load).
     pub fn snapshot(&self) -> AgentSessionSnapshot {
         self.current().snapshot()
+    }
+
+    /// Returns a shared `Arc` to the authoritative frontend state without cloning.
+    pub fn snapshot_arc(&self) -> Arc<AgentSessionSnapshot> {
+        self.current().snapshot_arc()
     }
 
     /// Returns the durable `run_id` of the currently running operation, if any.
@@ -964,7 +970,8 @@ impl Session {
         manager.request_close_session_tree(self);
         let session = self.clone();
         super::complete_on_drop(async move {
-            let _operation = manager.operation_gate.write().await;
+            let _shutdown = manager.shutdown_gate.read().await;
+            let _tree = session.tree_gate.write().await;
             if manager.ensure_open().is_err() {
                 return session.slot.shutdown().await;
             }
@@ -1052,7 +1059,6 @@ impl WeakSession {
                 .upgrade()?
                 .sessions
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(self.registration_id.as_ref())
                 .cloned(),
             WeakSessionInner::Standalone(slot) => {
@@ -1063,6 +1069,7 @@ impl WeakSession {
                 Some(Session {
                     registration_id: Arc::clone(&self.registration_id),
                     slot,
+                    tree_gate: Arc::new(tokio::sync::RwLock::new(())),
                     manager: None,
                 })
             }

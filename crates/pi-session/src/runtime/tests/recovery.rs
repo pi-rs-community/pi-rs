@@ -43,13 +43,19 @@ async fn open_reconciles_interrupted_run_from_reducer_without_replaying_side_eff
     log.materialize().await.unwrap();
     drop(log);
 
-    let reopened = Generation::open_store(
-        scripted_runtime([]),
-        open_repo_store(&repo, "interrupted-session").await,
-        Default::default(),
-    )
-    .await
-    .unwrap();
+    let raw_store = open_repo_store(&repo, "interrupted-session").await;
+    let plan = crate::runtime::SessionRecoveryPlan::prepare(&raw_store).unwrap();
+    assert_eq!(
+        plan.reduction_passes, 1,
+        "interrupted open must reduce lane state in a single pass"
+    );
+    let reopened = Generation::open_store(scripted_runtime([]), raw_store, Default::default())
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&reopened.snapshot_arc(), &reopened.snapshot_arc()),
+        "ArcSwap snapshot_arc must share the immutable snapshot allocation lock-free"
+    );
     assert!(
         reopened.snapshot().queue.follow_up.is_empty(),
         "Phase 1 open must not dismantle the interrupted operation queue yet"

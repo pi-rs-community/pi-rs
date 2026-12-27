@@ -29,8 +29,10 @@ pub use replacement::SessionReplacement;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use crate::SessionHeader;
@@ -54,9 +56,15 @@ pub struct SessionManager {
 
 struct SessionManagerInner {
     factory: Arc<dyn SessionGenerationFactory>,
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: parking_lot::Mutex<HashMap<String, Session>>,
+    /// Sharded per-`StorageKey` async reservation locks. The `parking_lot::Mutex`
+    /// is held only for `O(1)` map lookup/insertion and never across `.await`.
+    key_reservations: parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     isolated_sessions: IsolatedSessionRegistry,
-    operation_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Shared read lock for all session lifecycle operations; exclusive write lock
+    /// is acquired ONLY during `SessionManager::shutdown()` so independent sessions
+    /// never stall each other across async I/O or plugin hooks.
+    shutdown_gate: Arc<tokio::sync::RwLock<()>>,
     closed: AtomicBool,
     shutdown: AbortHandle,
     shutdown_signal: AbortSignal,
@@ -70,6 +78,9 @@ struct SessionManagerInner {
 pub struct Session {
     registration_id: Arc<str>,
     slot: SessionSlot,
+    /// Per-session-tree lifecycle gate shared by this root session and its isolated
+    /// descendants, isolating replacements and tree-closes from unrelated sessions.
+    tree_gate: Arc<tokio::sync::RwLock<()>>,
     manager: Option<Weak<SessionManagerInner>>,
 }
 
@@ -210,7 +221,8 @@ impl SessionReplacementRequest {
 struct ManagedSessionReplacement {
     owner: Session,
     manager: Arc<SessionManagerInner>,
-    _operation: tokio::sync::OwnedRwLockWriteGuard<()>,
+    _shutdown_read: tokio::sync::OwnedRwLockReadGuard<()>,
+    _tree_write: tokio::sync::OwnedRwLockWriteGuard<()>,
     cancellation: ReplacementCancellation,
 }
 
@@ -234,6 +246,7 @@ struct SessionAcquisition {
     generation_overlay: SessionGenerationOverlay,
     initial_state: Option<SessionInitialState>,
     initial_context: Option<crate::history::IsolatedContextSeed>,
+    tree_gate: Arc<tokio::sync::RwLock<()>>,
     unclaimed: UnclaimedSessionPolicy,
 }
 
@@ -271,7 +284,8 @@ impl<G: Send + 'static> Drop for AcquiredSession<G> {
         drop(self.operation.take());
         let manager = Arc::clone(&self.manager);
         drop(self.runtime.spawn(async move {
-            let _operation = Arc::clone(&manager.operation_gate).write_owned().await;
+            let _shutdown = Arc::clone(&manager.shutdown_gate).read_owned().await;
+            let _tree = Arc::clone(&session.tree_gate).write_owned().await;
             if manager.ensure_managed(&session).is_ok() {
                 let _ = manager.close_session_tree_locked(&session).await;
             }
@@ -334,9 +348,10 @@ impl SessionManager {
         Self {
             inner: Arc::new(SessionManagerInner {
                 factory: Arc::new(factory),
-                sessions: Mutex::new(HashMap::new()),
+                sessions: parking_lot::Mutex::new(HashMap::new()),
+                key_reservations: parking_lot::Mutex::new(HashMap::new()),
                 isolated_sessions: IsolatedSessionRegistry::default(),
-                operation_gate: Arc::new(tokio::sync::RwLock::new(())),
+                shutdown_gate: Arc::new(tokio::sync::RwLock::new(())),
                 closed: AtomicBool::new(false),
                 shutdown,
                 shutdown_signal,
@@ -384,26 +399,18 @@ impl SessionManager {
 
     /// Returns the currently managed handles. Ordering is unspecified.
     pub fn sessions(&self) -> Vec<Session> {
-        self.inner
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect()
+        self.inner.sessions.lock().values().cloned().collect()
     }
 
     pub async fn close_session(&self, session: &Session) -> Result<(), SessionManagerError> {
         self.inner.ensure_open()?;
         self.inner.ensure_managed(session)?;
-        // A descendant may be inside replacement while holding the manager-wide lifecycle gate.
-        // Mark and cancel the whole currently-owned tree before waiting for that gate, otherwise
-        // owner close and the descendant replacement can wait on each other indefinitely.
         self.inner.request_close_session_tree(session);
         let manager = Arc::clone(&self.inner);
         let session = session.clone();
         complete_on_drop(async move {
-            let _operation = manager.operation_gate.write().await;
+            let _shutdown = manager.shutdown_gate.read().await;
+            let _tree = session.tree_gate.write().await;
             manager.ensure_open()?;
             manager.close_session_tree_locked(&session).await
         })
@@ -411,23 +418,18 @@ impl SessionManager {
     }
 
     pub async fn shutdown(&self) -> Result<(), SessionManagerError> {
-        // Signal before waiting for the lifecycle gate. A replacement may be inside a new
-        // generation's session_start callback while holding that gate; cancellation drops the
-        // unpublished candidate and lets shutdown acquire the gate instead of deadlocking.
         self.inner.closed.store(true, Ordering::Release);
         self.inner.shutdown.abort();
-        let _operation = self.inner.operation_gate.write().await;
-        // Drain on repeated calls too: a previously cancelled shutdown future
-        // must leave the registry's task ownership available for the next caller.
+        let _operation = self.inner.shutdown_gate.write().await;
         self.inner.isolated_sessions.drain_all().await;
         let sessions = self
             .inner
             .sessions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
             .map(|(_, session)| session)
             .collect::<Vec<_>>();
+        self.inner.key_reservations.lock().clear();
         let mut first_error = None;
         for session in sessions {
             if let Err(error) = session.slot.shutdown().await
@@ -446,31 +448,52 @@ impl SessionManager {
         generation_overlay: SessionGenerationOverlay,
     ) -> Result<Session, SessionManagerError> {
         let manager = Arc::clone(&self.inner);
-        let operation = Arc::clone(&manager.operation_gate).write_owned().await;
+        let shutdown_read = Arc::clone(&manager.shutdown_gate).read_owned().await;
         manager.ensure_open()?;
+        let tree_gate = Arc::new(tokio::sync::RwLock::new(()));
+        let tree_write = Arc::clone(&tree_gate).write_owned().await;
+        let key_guard = match target.storage_key() {
+            Some(key) => Some(manager.lock_storage_key(key).await),
+            None => None,
+        };
         let acquired = manager
             .acquire_with_guard(
-                operation,
+                (shutdown_read, tree_write, key_guard),
                 SessionAcquisition {
                     target,
                     existing,
                     generation_overlay,
                     initial_state: None,
                     initial_context: None,
+                    tree_gate,
                     unclaimed: UnclaimedSessionPolicy::Retain,
                 },
             )
             .await?;
-        let (session, _operation) = acquired.claim();
+        let (session, _guards) = acquired.claim();
         Ok(session)
     }
 }
 
 impl SessionManagerInner {
+    pub(crate) async fn lock_storage_key(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut table = self.key_reservations.lock();
+            table.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = table.get(key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                table.insert(key.to_owned(), Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
+    }
+
     /// Once the lifecycle guard has been acquired, construction, activation,
     /// and registration finish together even if the requesting future is
-    /// dropped. The returned guard lets isolated-session callers retain their
-    /// shared exclusion through isolated-registry registration.
+    /// dropped.
     async fn acquire_with_guard<G>(
         self: Arc<Self>,
         operation: G,
@@ -486,6 +509,7 @@ impl SessionManagerInner {
                 generation_overlay,
                 initial_state,
                 initial_context,
+                tree_gate,
                 unclaimed,
             } = acquisition;
             let manager = Arc::clone(&self);
@@ -496,6 +520,7 @@ impl SessionManagerInner {
                     generation_overlay,
                     initial_state,
                     initial_context,
+                    tree_gate,
                 )
                 .await?;
             Ok(AcquiredSession {
@@ -516,6 +541,7 @@ impl SessionManagerInner {
         generation_overlay: SessionGenerationOverlay,
         initial_state: Option<SessionInitialState>,
         initial_context: Option<crate::history::IsolatedContextSeed>,
+        tree_gate: Arc<tokio::sync::RwLock<()>>,
     ) -> Result<Session, SessionManagerError> {
         if let Some(target_key) = target.storage_key()
             && let Some(active) = self.session_by_storage_key(target_key)
@@ -541,11 +567,11 @@ impl SessionManagerInner {
         let session = Session {
             registration_id: Arc::clone(&registration_id),
             slot: runtime,
+            tree_gate,
             manager: Some(Arc::downgrade(self)),
         };
         self.sessions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(registration_id.to_string(), session.clone());
         owner_latch_guard.publish(session.downgrade());
         self.factory.session_registered(&session);
@@ -568,12 +594,7 @@ impl SessionManagerInner {
     }
 
     async fn close_session_tree_locked(&self, root: &Session) -> Result<(), SessionManagerError> {
-        if !self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(root.registration_id())
-        {
+        if !self.sessions.lock().contains_key(root.registration_id()) {
             return Err(SessionManagerError::UnknownSession);
         }
         let mut pending = vec![root.clone()];
@@ -589,13 +610,15 @@ impl SessionManagerInner {
         for session in &sessions {
             self.isolated_sessions
                 .remove_session(session.registration_id());
-            self.sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(session.registration_id());
+            self.sessions.lock().remove(session.registration_id());
         }
         let mut first_error = None;
         for session in sessions.into_iter().rev() {
+            let _descendant_gate = if !Arc::ptr_eq(&session.tree_gate, &root.tree_gate) {
+                Some(session.tree_gate.write().await)
+            } else {
+                None
+            };
             if let Err(error) = session.slot.shutdown().await
                 && first_error.is_none()
             {
@@ -609,20 +632,20 @@ impl SessionManagerInner {
 impl ManagedSessionReplacement {
     async fn begin(owner: Session) -> Result<Self, SessionManagerError> {
         let manager = owner.manager()?;
-        let operation = Arc::clone(&manager.operation_gate).write_owned().await;
+        let shutdown_read = Arc::clone(&manager.shutdown_gate).read_owned().await;
+        let tree_write = Arc::clone(&owner.tree_gate).write_owned().await;
         manager.ensure_open()?;
         manager.ensure_managed(&owner)?;
         let cancellation = owner.slot.begin_managed_replacement()?;
         Ok(Self {
             owner,
             manager,
-            _operation: operation,
+            _shutdown_read: shutdown_read,
+            _tree_write: tree_write,
             cancellation,
         })
     }
 
-    /// Dropping the caller's future detaches the unfinished transaction with
-    /// its owned path guard through the last lifecycle await and publication.
     async fn run(
         self,
         request: SessionReplacementRequest,
@@ -635,6 +658,25 @@ impl ManagedSessionReplacement {
         request: SessionReplacementRequest,
     ) -> Result<SessionReplacement, SessionManagerError> {
         let transition = request.resolve(&self.owner, &self.manager).await?;
+        let current_key = self.owner.location().storage_key().map(str::to_owned);
+        let next_key = match &transition {
+            ResolvedSessionTransition::New { target } => target.storage_key().map(str::to_owned),
+            ResolvedSessionTransition::Resume { storage_key, .. } => {
+                (!storage_key.is_empty()).then(|| storage_key.clone())
+            }
+            ResolvedSessionTransition::Fork { .. }
+            | ResolvedSessionTransition::Reload
+            | ResolvedSessionTransition::Refresh => None,
+        };
+        let _new_key_guard = match next_key {
+            Some(ref key) if current_key.as_deref() != Some(key.as_str()) => {
+                let guard = self.manager.lock_storage_key(key).await;
+                self.manager
+                    .ensure_storage_key_available(&self.owner, key)?;
+                Some(guard)
+            }
+            _ => None,
+        };
         let replacement = tokio::select! {
             result = self.owner.slot.transition(transition) => result?,
             () = self.manager.shutdown_signal.wait() => {
@@ -663,7 +705,6 @@ impl SessionManagerInner {
     fn session_by_storage_key(&self, key: &str) -> Option<Session> {
         self.sessions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .find(|session| session.location().storage_key() == Some(key))
             .cloned()
@@ -680,8 +721,8 @@ impl SessionManagerInner {
             return Ok((persistence, session_id, None));
         }
         let Some(repo) = self.factory.session_repository() else {
-            return Err(SessionError::Storage(
-                "no session repository configured for persistent session creation".to_string(),
+            return Err(SessionError::storage(
+                "no session repository configured for persistent session creation",
             )
             .into());
         };
@@ -762,7 +803,6 @@ impl SessionManagerInner {
     fn ensure_managed(&self, session: &Session) -> Result<(), SessionManagerError> {
         self.sessions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(session.registration_id())
             .then_some(())
             .ok_or(SessionManagerError::UnknownSession)
@@ -773,15 +813,10 @@ impl SessionManagerInner {
         owner: &Session,
         key: &str,
     ) -> Result<(), SessionManagerError> {
-        let occupied = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .any(|session| {
-                session.registration_id != owner.registration_id
-                    && session.location().storage_key() == Some(key)
-            });
+        let occupied = self.sessions.lock().values().any(|session| {
+            session.registration_id != owner.registration_id
+                && session.location().storage_key() == Some(key)
+        });
         if occupied {
             Err(SessionManagerError::SessionAlreadyActive(key.to_string()))
         } else {

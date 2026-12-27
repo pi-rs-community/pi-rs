@@ -7,18 +7,21 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-contract.workspace = true
-pi-provider-core.workspace = true
+arc-swap.workspace = true
 async-trait.workspace = true
 globset = "0.4.20"
+parking_lot.workspace = true
 pi-agent.workspace = true
+pi-contract.workspace = true
 pi-core.workspace = true
+pi-provider-core.workspace = true
 pi-session-core.workspace = true
 pi-shell.workspace = true
 pi-telemetry.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde_stacker.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }

@@ -368,11 +368,17 @@ impl<'a> IsolatedSessions<'a> {
         // Isolated paths are UUID-derived, so child preparations may run in
         // parallel while session replacement, close, and shutdown remain
         // excluded by the write side of this gate.
-        let operation = tokio::select! {
+        let shutdown_read = tokio::select! {
             biased;
             () = wait_for_stop(&stops) => return Err(SessionError::Cancelled("isolated session launch").into()),
-            operation = Arc::clone(&manager.operation_gate).read_owned() => operation,
+            guard = Arc::clone(&manager.shutdown_gate).read_owned() => guard,
         };
+        let tree_read = tokio::select! {
+            biased;
+            () = wait_for_stop(&stops) => return Err(SessionError::Cancelled("isolated session launch").into()),
+            guard = Arc::clone(&self.session.tree_gate).read_owned() => guard,
+        };
+        let operation = (shutdown_read, tree_read);
         manager.ensure_open()?;
         if stops.iter().any(AbortSignal::is_aborted) {
             return Err(SessionError::Cancelled("isolated session launch").into());
@@ -380,7 +386,6 @@ impl<'a> IsolatedSessions<'a> {
         if !manager
             .sessions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(self.session.registration_id())
         {
             return Err(SessionManagerError::UnknownSession);
@@ -457,6 +462,7 @@ impl<'a> IsolatedSessions<'a> {
                     .with_allowed_tools(allowed_tools),
                 initial_state: Some(initial_state),
                 initial_context,
+                tree_gate: Arc::clone(&self.session.tree_gate),
                 unclaimed: UnclaimedSessionPolicy::Close,
             },
         );
@@ -525,7 +531,8 @@ impl<'a> IsolatedSessions<'a> {
     ) -> Result<IsolatedSessionId, SessionManagerError> {
         let locator = locator.into_session_locator();
         let manager = self.session.manager()?;
-        let operation = Arc::clone(&manager.operation_gate).read_owned().await;
+        let shutdown_read = Arc::clone(&manager.shutdown_gate).read_owned().await;
+        let tree_read = Arc::clone(&self.session.tree_gate).read_owned().await;
         manager.ensure_open()?;
         manager.ensure_managed(self.session)?;
         let parent_generation = self.session.current();
@@ -605,9 +612,10 @@ impl<'a> IsolatedSessions<'a> {
             .unwrap_or_default();
         let allowed_tools = isolated_tool_scope(&self.session.current(), initial_tools);
         drop(document);
+        let key_guard = manager.lock_storage_key(&storage_key).await;
         let acquired = Arc::clone(&manager)
             .acquire_with_guard(
-                operation,
+                (shutdown_read, tree_read, key_guard),
                 SessionAcquisition {
                     target: SessionTarget::Reuse { log },
                     existing: ExistingSessionPolicy::Reject,
@@ -616,6 +624,7 @@ impl<'a> IsolatedSessions<'a> {
                         .with_allowed_tools(allowed_tools),
                     initial_state: None,
                     initial_context: None,
+                    tree_gate: Arc::clone(&self.session.tree_gate),
                     unclaimed: UnclaimedSessionPolicy::Close,
                 },
             )

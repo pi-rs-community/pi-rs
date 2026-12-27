@@ -434,12 +434,12 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
             .config()
             .set_model(ProviderId::new("scripted"), ModelId::new("plain"))
             .await,
-        Err(SessionError::Io(_))
+        Err(SessionError::History(pi_session::HistoryError::Io(_)))
     ));
     before.assert_unchanged(&session);
     assert!(matches!(
         session.config().set_active_tools(["delay"]).await,
-        Err(SessionError::Io(_))
+        Err(SessionError::History(pi_session::HistoryError::Io(_)))
     ));
     before.assert_unchanged(&session);
     assert!(matches!(
@@ -447,7 +447,7 @@ async fn journal_open_failure_rolls_back_every_configuration_setter_and_releases
             .config()
             .set_thinking_level(ThinkingLevel::Low)
             .await,
-        Err(SessionError::Io(_))
+        Err(SessionError::History(pi_session::HistoryError::Io(_)))
     ));
     before.assert_unchanged(&session);
     assert!(events.try_recv().is_err());

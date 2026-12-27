@@ -508,6 +508,20 @@ impl CacheWarmer {
         #[cfg(test)]
         let delay_ms = guard.delay_override_ms.unwrap_or(delay_ms);
 
+        // Pre-evaluate expected savings before cloning `ProviderRequest` or spawning any timer task.
+        let prompt_tokens = last_prompt_tokens(generation);
+        if prompt_tokens > 0 {
+            let decision =
+                evaluate_cache_warming(&model_spec, prompt_tokens, CacheWarmingPhase::Streaming);
+            if decision.economics_available && decision.action == CacheWarmingAction::Stop {
+                guard.inactive = CacheWarmingStatus::inactive(
+                    "expected savings below threshold",
+                    Some(decision),
+                );
+                return;
+            }
+        }
+
         let seq = guard.next_seq;
         guard.next_seq = guard.next_seq.wrapping_add(1);
         let started_at_ms = crate::now_ms();
@@ -532,7 +546,7 @@ impl CacheWarmer {
         schedule_locked(&mut guard, Arc::downgrade(generation), &generation.executor);
     }
 
-    pub(crate) fn on_agent_settled(&self, leaf_id: Option<String>) {
+    pub(crate) fn on_agent_settled(&self, generation: &Generation, leaf_id: Option<String>) {
         let mut guard = self
             .inner
             .lock()
@@ -547,6 +561,19 @@ impl CacheWarmer {
         }
         run.phase = CacheWarmingPhase::Idle;
         run.settled_leaf_id = Some(leaf_id);
+        let prompt_tokens = last_prompt_tokens(generation);
+        if prompt_tokens > 0 {
+            let decision =
+                evaluate_cache_warming(&run.model_spec, prompt_tokens, CacheWarmingPhase::Idle);
+            if decision.economics_available && decision.action == CacheWarmingAction::Stop {
+                stop_locked(
+                    &mut guard,
+                    "expected savings below threshold",
+                    Some(decision),
+                );
+                return;
+            }
+        }
         let deadline = run
             .started_at_ms
             .saturating_add(CACHE_WARMING_MAX_IDLE_AGE_MS as i64);
@@ -1123,6 +1150,100 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uneconomical_prompt_skips_timer_and_request_clone_before_scheduling() {
+        struct TinyPromptProvider;
+        #[async_trait]
+        impl Provider for TinyPromptProvider {
+            fn id(&self) -> ProviderId {
+                ProviderId::new("anthropic")
+            }
+            fn availability(&self) -> ProviderAvailability {
+                ProviderAvailability::Available
+            }
+            async fn stream(
+                &self,
+                request: ProviderRequest,
+                _context: ProviderCallContext,
+                _signal: AbortSignal,
+            ) -> Result<ProviderStream, ProviderError> {
+                let usage = Usage {
+                    input: 500,
+                    output: 10,
+                    cache_read: 0,
+                    cache_write: 0,
+                    total_tokens: 510,
+                    cost: UsageCost::default(),
+                    ..Usage::default()
+                };
+                let events = vec![
+                    Ok(StreamEvent::start(ResponseMetadata::new(
+                        ProviderId::new("anthropic"),
+                        request.model,
+                        "anthropic-messages",
+                        1,
+                    ))),
+                    Ok(StreamEvent::TextStart { content_index: 0 }),
+                    Ok(StreamEvent::TextDelta {
+                        content_index: 0,
+                        delta: "short".to_string(),
+                    }),
+                    Ok(StreamEvent::TextEnd {
+                        content_index: 0,
+                        text_signature: None,
+                    }),
+                    Ok(StreamEvent::done(StopReason::Stop, usage)),
+                ];
+                Ok(provider_stream_from_iter(events))
+            }
+        }
+
+        struct TinyPromptPlugin;
+        #[pi_provider_core::provider_plugin]
+        impl ProviderPlugin for TinyPromptPlugin {
+            fn id(&self) -> PluginId {
+                PluginId::new("tiny-prompt-provider")
+            }
+            fn register(&self, ctx: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+                ctx.register_provider(Arc::new(TinyPromptProvider))?;
+                ctx.register_model(claude_spec(true))?;
+                Ok(())
+            }
+        }
+
+        let runtime = PiRuntime::builder()
+            .provider(TinyPromptPlugin)
+            .agent_options(pi_agent::AgentOptions {
+                provider_id: ProviderId::new("anthropic"),
+                model_id: ModelId::new("claude-opus-4-6"),
+                ..pi_agent::AgentOptions::default()
+            })
+            .build()
+            .unwrap();
+        let session = Session::ephemeral(
+            runtime,
+            SessionOptions::default().cache_warming(CacheWarmingMode::Idle),
+        )
+        .await
+        .unwrap();
+        // Turn 1 records 500 prompt tokens; Turn 2 triggers CacheWarmer::start with 500 tokens
+        // (well below the $0.05 minimum expected savings threshold).
+        session.prompt("turn 1").await.unwrap();
+        session.prompt("turn 2").await.unwrap();
+
+        let status = session.cache_warming_status();
+        assert_eq!(
+            status.state,
+            CacheWarmingState::Inactive,
+            "CacheWarmer::start must pre-evaluate expected savings and skip timer/request clone when uneconomical, got {status:?}"
+        );
+        assert_eq!(
+            status.decision.as_ref().map(|d| d.action),
+            Some(CacheWarmingAction::Stop)
+        );
         session.close().await.unwrap();
     }
 }

@@ -1954,10 +1954,7 @@ mod tests {
         let re_encoded = state.encode_jsonl(&hdr).unwrap();
         let re_encoded_val: serde_json::Value =
             serde_json::from_str(re_encoded.lines().nth(1).unwrap()).unwrap();
-        let mut expected_standard = standard.clone();
-        expected_standard["message"]["content"] =
-            serde_json::json!([{"type": "text", "text": "hello"}]);
-        assert_eq!(re_encoded_val, expected_standard);
+        assert_eq!(re_encoded_val, standard);
 
         // Unknown top-level entry field falls back to slow path, retains `raw`, and survives re-encoding.
         let extended = serde_json::json!({
@@ -1985,10 +1982,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let mut expected_extended = extended.clone();
-        expected_extended["message"]["content"] =
-            serde_json::json!([{"type": "text", "text": "hello"}]);
-        assert_eq!(ext_roundtrip, expected_extended);
+        assert_eq!(ext_roundtrip, extended);
 
         // Explicit `"lane": null` must still be rejected just like strict_optional.
         let null_lane = serde_json::json!({

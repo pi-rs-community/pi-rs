@@ -98,8 +98,8 @@ impl Generation {
                 preprocess,
             } => {
                 if running && queue.is_none() {
-                    return Err(SessionError::InvalidPayload(
-                        "Agent is already processing. Specify deliverAs ('steer' or 'followUp') to queue the message.".into(),
+                    return Err(SessionError::invalid_payload(
+                        "Agent is already processing. Specify deliverAs ('steer' or 'followUp') to queue the message.",
                     ));
                 }
                 let (text, blocks) = user_content(content);

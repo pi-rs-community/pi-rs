@@ -37,8 +37,8 @@ impl Generation {
         }
         let command = command.into();
         if command.trim().is_empty() {
-            return Err(SessionError::InvalidPayload(
-                "shell command cannot be empty".to_string(),
+            return Err(SessionError::invalid_payload(
+                "shell command cannot be empty",
             ));
         }
         let request_id = options.id.clone();
@@ -104,9 +104,7 @@ impl Generation {
                 .map_err(|error| SessionError::Runtime(error.to_string()));
             }
             let executor = self.config.shell_executor.as_ref().ok_or_else(|| {
-                SessionError::InvalidPayload(
-                    "shell execution is not configured for this session".to_string(),
-                )
+                SessionError::invalid_payload("shell execution is not configured for this session")
             })?;
             executor
                 .execute(request)
@@ -135,7 +133,7 @@ impl Generation {
                 "timestamp": now_ms(),
                 "excludeFromContext": options.exclude_from_context,
             }))
-            .map_err(SessionError::InvalidPayload)?,
+            .map_err(SessionError::invalid_payload)?,
         )?;
         let entry = SessionEntry::message(message);
         if let Err(error) = self

@@ -424,7 +424,7 @@ impl SessionContextAccess for PiPluginContext {
                 .await
         };
         match result {
-            Err(crate::SessionError::InvalidPayload(message)) => {
+            Err(crate::SessionError::History(crate::HistoryError::InvalidPayload(message))) => {
                 generation.notify_plugin(message, NoticeLevel::Error);
                 Ok(())
             }
@@ -912,7 +912,9 @@ fn delivery_queue(delivery: MessageDelivery) -> QueueKind {
 
 fn delivery_failed(error: crate::SessionError) -> PluginContextError {
     match error {
-        crate::SessionError::InvalidPayload(message) => PluginContextError::Invalid(message),
+        crate::SessionError::History(crate::HistoryError::InvalidPayload(message)) => {
+            PluginContextError::Invalid(message)
+        }
         error => context_failed(error),
     }
 }

@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use pi_core::{AssistantMessage, DeferredHandle, Message, StopReason, ToolCall};
+use pi_core::{AssistantMessage, DeferredHandle, Message, RunId, StopReason, ToolCall, ToolReplay};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 use crate::{
-    CompactionReason, LaneRecord, LaneRecordEntry, OperationIntent, OperationKind,
-    ProvisionedEntry, QueueKind, SessionEntry, SessionEntryType, SessionModel, SessionRecord,
-    SharedLaneRecord, SharedSessionRecord, StepKind, UsageAttribution,
+    CompactionReason, LaneRecord, LaneRecordEntry, OperationError, OperationIntent, OperationKind,
+    OperationOutcome, ProvisionedEntry, QueueKind, SessionEntry, SessionEntryType, SessionModel,
+    SessionMutation, SessionRecord, SharedLaneRecord, SharedSessionRecord, StepKind,
+    UsageAttribution,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1139,6 +1141,634 @@ pub fn reduce_lane_operation(
     ))
 }
 
+#[derive(Debug, Clone)]
+pub struct LaneToolIntent {
+    pub record_id: String,
+    pub tool_index: usize,
+    pub tool_call: ToolCall,
+    pub effective_args: Arc<serde_json::value::RawValue>,
+    pub result_entry_id: String,
+    pub replay: ToolReplay,
+}
+
+impl PartialEq for LaneToolIntent {
+    fn eq(&self, other: &Self) -> bool {
+        self.record_id == other.record_id
+            && self.tool_index == other.tool_index
+            && self.tool_call == other.tool_call
+            && self.effective_args.get() == other.effective_args.get()
+            && self.result_entry_id == other.result_entry_id
+            && self.replay == other.replay
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LaneAction {
+    BeginOperation {
+        run_id: String,
+        source_leaf_id: Option<String>,
+        intent: OperationIntent,
+    },
+    StepAttempt {
+        record_id: String,
+        run_id: String,
+        step: StepKind,
+        attempt: u32,
+        result_entry_id: String,
+        compaction_reason: Option<CompactionReason>,
+    },
+    ToolBatchStarted {
+        run_id: String,
+        assistant_entry_id: String,
+        tools: Vec<LaneToolIntent>,
+    },
+    DeferWrite {
+        record_id: String,
+        run_id: String,
+        target: ProvisionedEntry,
+    },
+    Enqueue {
+        record_id: String,
+        queue: QueueKind,
+        run_id: Option<String>,
+        target: ProvisionedEntry,
+    },
+    CancelQueued {
+        record_id: String,
+        run_id: Option<String>,
+        entry_id: String,
+    },
+    RecordRecoveryAttempt {
+        record_id: String,
+        run_id: String,
+        anchor_seq: u64,
+        attempt: u32,
+    },
+    CommitEntry {
+        target: ProvisionedEntry,
+    },
+    CommitPendingWrites,
+    FinishOperation {
+        record_id: String,
+        run_id: String,
+        outcome: OperationOutcome,
+        error: Option<OperationError>,
+        suspend_reason: Option<pi_core::SuspendReason>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneEffect {
+    UpdateQueueSnapshot,
+    FlushDurable,
+    ClearPendingRecovery,
+    PublishOperationSettled {
+        run_id: String,
+        outcome: OperationOutcome,
+    },
+}
+
+pub type LaneStepOutcome = (
+    LaneState,
+    SmallVec<[SessionMutation; 2]>,
+    SmallVec<[LaneEffect; 2]>,
+);
+
+impl LaneState {
+    pub fn new_idle(lane: impl Into<String>, leaf_id: Option<String>) -> Self {
+        Self {
+            lane: lane.into(),
+            leaf_id,
+            operation: None,
+            pending_next_run: Vec::new(),
+        }
+    }
+
+    /// Pure algebraic transition `(LaneState, LaneAction) -> LaneStepOutcome`
+    /// driving both live turns and interrupted-session recovery without duplicate state engines.
+    pub fn step(self, action: LaneAction) -> Result<LaneStepOutcome, RecordLogCorruption> {
+        self.step_at_seq(0, pi_core::time::unix_timestamp_ms(), action)
+    }
+
+    pub fn step_at_seq(
+        mut self,
+        base_seq: u64,
+        timestamp_ms: i64,
+        action: LaneAction,
+    ) -> Result<LaneStepOutcome, RecordLogCorruption> {
+        let mut next_seq = base_seq;
+        let mut alloc_seq = || {
+            next_seq = next_seq.saturating_add(1);
+            next_seq
+        };
+        let lane = self.lane.clone();
+        let make_record = |seq: u64, id: String, record: LaneRecordEntry| SessionMutation::Record {
+            record: Arc::new(LaneRecord {
+                id,
+                seq,
+                lane: lane.clone(),
+                timestamp_ms,
+                record: Arc::new(record),
+            }),
+        };
+
+        let mut mutations = SmallVec::<[SessionMutation; 2]>::new();
+        let mut effects = SmallVec::<[LaneEffect; 2]>::new();
+
+        match action {
+            LaneAction::BeginOperation {
+                run_id,
+                source_leaf_id,
+                intent,
+            } => {
+                if self.operation.is_some() {
+                    return Err(corruption(
+                        RecordLogCorruptionReason::MultipleOpenOperations,
+                        format!("cannot start operation {run_id} while another operation is open"),
+                    ));
+                }
+                let missing_initial_messages = match &intent {
+                    OperationIntent::Run {
+                        initial_messages, ..
+                    } => {
+                        let ids: HashSet<&str> =
+                            initial_messages.iter().map(|t| t.id.as_str()).collect();
+                        self.pending_next_run
+                            .retain(|item| !ids.contains(item.id.as_str()));
+                        initial_messages.clone()
+                    }
+                    OperationIntent::Compaction { .. } | OperationIntent::Navigation { .. } => {
+                        Vec::new()
+                    }
+                };
+                let targets = match &intent {
+                    OperationIntent::Compaction { .. } => OperationTargetState {
+                        result: Some(false),
+                        summary: None,
+                    },
+                    OperationIntent::Navigation {
+                        summary_entry_id: Some(_),
+                        ..
+                    } => OperationTargetState {
+                        result: None,
+                        summary: Some(false),
+                    },
+                    _ => OperationTargetState::default(),
+                };
+                mutations.push(make_record(
+                    alloc_seq(),
+                    run_id.clone(),
+                    LaneRecordEntry::OperationStarted {
+                        source_leaf_id,
+                        intent: intent.clone(),
+                    },
+                ));
+                self.operation = Some(LaneOperationState {
+                    id: run_id,
+                    kind: intent.kind(),
+                    intent,
+                    aborting: false,
+                    step: None,
+                    tool_batch: None,
+                    missing_initial_messages,
+                    pending_steer: Vec::new(),
+                    pending_follow_up: Vec::new(),
+                    pending_writes: Vec::new(),
+                    deferred: None,
+                    overflow_recovery_used: false,
+                    newest_own: None,
+                    targets,
+                });
+            }
+            LaneAction::StepAttempt {
+                record_id,
+                run_id,
+                step,
+                attempt,
+                result_entry_id,
+                compaction_reason,
+            } => {
+                let op = self.operation.as_mut().ok_or_else(|| {
+                    corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!("step attempt for unknown open operation {run_id}"),
+                    )
+                })?;
+                if op.id != run_id {
+                    return Err(corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!(
+                            "step attempt run_id {run_id} does not match open operation {}",
+                            op.id
+                        ),
+                    ));
+                }
+                if step == StepKind::Compaction
+                    && compaction_reason == Some(CompactionReason::Overflow)
+                {
+                    op.overflow_recovery_used = true;
+                }
+                op.step = Some(LaneStepState {
+                    kind: step,
+                    attempts: attempt,
+                    result_entry_id: result_entry_id.clone(),
+                    compaction_reason: (step == StepKind::Compaction)
+                        .then_some(compaction_reason)
+                        .flatten(),
+                });
+                mutations.push(make_record(
+                    alloc_seq(),
+                    record_id,
+                    LaneRecordEntry::StepAttempt {
+                        run_id,
+                        step,
+                        attempt,
+                        result_entry_id,
+                        compaction_reason,
+                    },
+                ));
+            }
+            LaneAction::ToolBatchStarted {
+                run_id,
+                assistant_entry_id,
+                tools,
+            } => {
+                let op = self.operation.as_mut().ok_or_else(|| {
+                    corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!("tool batch start for unknown open operation {run_id}"),
+                    )
+                })?;
+                if op.id != run_id {
+                    return Err(corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!(
+                            "tool batch run_id {run_id} does not match open operation {}",
+                            op.id
+                        ),
+                    ));
+                }
+                let mut needs_durable = false;
+                let mut calls = op
+                    .tool_batch
+                    .take()
+                    .filter(|b| b.assistant_entry_id == assistant_entry_id)
+                    .map(|b| b.calls)
+                    .unwrap_or_default();
+                for tool in tools {
+                    if tool.replay != ToolReplay::Safe {
+                        needs_durable = true;
+                    }
+                    let seq = alloc_seq();
+                    let record = Arc::new(LaneRecord {
+                        id: tool.record_id,
+                        seq,
+                        lane: lane.clone(),
+                        timestamp_ms,
+                        record: Arc::new(LaneRecordEntry::ToolStarted {
+                            run_id: run_id.clone(),
+                            assistant_entry_id: assistant_entry_id.clone(),
+                            tool_index: tool.tool_index,
+                            tool_call_id: tool.tool_call.id.as_str().to_owned(),
+                            tool_name: tool.tool_call.name.clone(),
+                            effective_args: tool.effective_args,
+                            result_entry_id: tool.result_entry_id,
+                            replay: tool.replay,
+                        }),
+                    });
+                    mutations.push(SessionMutation::Record {
+                        record: Arc::clone(&record),
+                    });
+                    if let Some(existing) =
+                        calls.iter_mut().find(|c| c.tool_index == tool.tool_index)
+                    {
+                        existing.started = Some(record);
+                    } else {
+                        calls.push(ToolBatchCallState {
+                            tool_index: tool.tool_index,
+                            tool_call: tool.tool_call,
+                            started: Some(record),
+                            result_exists: false,
+                            terminate: None,
+                        });
+                    }
+                }
+                calls.sort_by_key(|c| c.tool_index);
+                let unresolved = calls.iter().any(|c| !c.result_exists);
+                op.tool_batch = Some(ToolBatchState {
+                    assistant_entry_id,
+                    calls,
+                    truncated: false,
+                    unresolved,
+                });
+                if needs_durable {
+                    effects.push(LaneEffect::FlushDurable);
+                }
+            }
+            LaneAction::DeferWrite {
+                record_id,
+                run_id,
+                target,
+            } => {
+                let op = self.operation.as_mut().ok_or_else(|| {
+                    corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!("deferred write for unknown open operation {run_id}"),
+                    )
+                })?;
+                if op.id != run_id {
+                    return Err(corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!(
+                            "deferred write run_id {run_id} does not match open operation {}",
+                            op.id
+                        ),
+                    ));
+                }
+                if let Some(existing) = op.pending_writes.iter_mut().find(|p| p.id == target.id) {
+                    *existing = target.clone();
+                } else {
+                    op.pending_writes.push(target.clone());
+                }
+                mutations.push(make_record(
+                    alloc_seq(),
+                    record_id,
+                    LaneRecordEntry::WriteDeferred { run_id, target },
+                ));
+            }
+            LaneAction::Enqueue {
+                record_id,
+                queue,
+                run_id,
+                target,
+            } => {
+                match (&mut self.operation, &run_id, queue) {
+                    (_, None, QueueKind::NextRun) => {
+                        self.pending_next_run.push(target.clone());
+                    }
+                    (Some(op), Some(rid), QueueKind::Steer) if &op.id == rid => {
+                        if op.aborting {
+                            return Err(corruption(
+                                RecordLogCorruptionReason::QueueAfterAbort,
+                                "cannot enqueue steer after abort",
+                            ));
+                        }
+                        op.pending_steer.push(target.clone());
+                    }
+                    (Some(op), Some(rid), QueueKind::FollowUp) if &op.id == rid => {
+                        if op.aborting {
+                            return Err(corruption(
+                                RecordLogCorruptionReason::QueueAfterAbort,
+                                "cannot enqueue follow-up after abort",
+                            ));
+                        }
+                        op.pending_follow_up.push(target.clone());
+                    }
+                    (None, None, _) => {
+                        self.pending_next_run.push(target.clone());
+                    }
+                    _ => {
+                        return Err(corruption(
+                            RecordLogCorruptionReason::UnknownOperation,
+                            "queue enqueue run_id does not match active operation",
+                        ));
+                    }
+                }
+                mutations.push(make_record(
+                    alloc_seq(),
+                    record_id,
+                    LaneRecordEntry::QueueEnqueued {
+                        queue,
+                        run_id,
+                        target,
+                    },
+                ));
+                effects.push(LaneEffect::UpdateQueueSnapshot);
+            }
+            LaneAction::CancelQueued {
+                record_id,
+                run_id,
+                entry_id,
+            } => {
+                if run_id.is_none() {
+                    self.pending_next_run.retain(|item| item.id != entry_id);
+                } else if let Some(op) = self.operation.as_mut()
+                    && run_id.as_deref() == Some(op.id.as_str())
+                {
+                    op.pending_steer.retain(|item| item.id != entry_id);
+                    op.pending_follow_up.retain(|item| item.id != entry_id);
+                }
+                mutations.push(make_record(
+                    alloc_seq(),
+                    record_id,
+                    LaneRecordEntry::QueueCancelled { run_id, entry_id },
+                ));
+                effects.push(LaneEffect::UpdateQueueSnapshot);
+            }
+            LaneAction::RecordRecoveryAttempt {
+                record_id,
+                run_id,
+                anchor_seq,
+                attempt,
+            } => {
+                let op = self.operation.as_ref().ok_or_else(|| {
+                    corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!("recovery attempt for unknown open operation {run_id}"),
+                    )
+                })?;
+                if op.id != run_id {
+                    return Err(corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!(
+                            "recovery attempt run_id {run_id} does not match open operation {}",
+                            op.id
+                        ),
+                    ));
+                }
+                mutations.push(make_record(
+                    alloc_seq(),
+                    record_id,
+                    LaneRecordEntry::RecoveryAttempt {
+                        run_id: RunId::new(run_id),
+                        anchor_seq: Some(anchor_seq),
+                        attempt,
+                    },
+                ));
+                effects.push(LaneEffect::FlushDurable);
+                effects.push(LaneEffect::ClearPendingRecovery);
+            }
+            LaneAction::CommitEntry { target } => {
+                let record = self.apply_committed_entry_in_place(alloc_seq(), timestamp_ms, target);
+                mutations.push(SessionMutation::Entry {
+                    lane: Some(lane),
+                    record,
+                });
+            }
+            LaneAction::CommitPendingWrites => {
+                let pending = self
+                    .operation
+                    .as_mut()
+                    .map(|op| std::mem::take(&mut op.pending_writes))
+                    .unwrap_or_default();
+                for target in pending {
+                    let record =
+                        self.apply_committed_entry_in_place(alloc_seq(), timestamp_ms, target);
+                    mutations.push(SessionMutation::Entry {
+                        lane: Some(lane.clone()),
+                        record,
+                    });
+                }
+                if !mutations.is_empty() {
+                    effects.push(LaneEffect::FlushDurable);
+                }
+            }
+            LaneAction::FinishOperation {
+                record_id,
+                run_id,
+                outcome,
+                error,
+                suspend_reason,
+            } => {
+                let op = self.operation.take().ok_or_else(|| {
+                    corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!("cannot finish unknown open operation {run_id}"),
+                    )
+                })?;
+                if op.id != run_id {
+                    return Err(corruption(
+                        RecordLogCorruptionReason::UnknownOperation,
+                        format!(
+                            "finish run_id {run_id} does not match open operation {}",
+                            op.id
+                        ),
+                    ));
+                }
+                mutations.push(make_record(
+                    alloc_seq(),
+                    record_id,
+                    LaneRecordEntry::OperationFinished {
+                        run_id: run_id.clone(),
+                        outcome,
+                        error,
+                        suspend_reason,
+                    },
+                ));
+                effects.extend([
+                    LaneEffect::FlushDurable,
+                    LaneEffect::ClearPendingRecovery,
+                    LaneEffect::PublishOperationSettled { run_id, outcome },
+                ]);
+            }
+        }
+
+        Ok((self, mutations, effects))
+    }
+
+    fn apply_committed_entry_in_place(
+        &mut self,
+        seq: u64,
+        timestamp_ms: i64,
+        target: ProvisionedEntry,
+    ) -> SharedSessionRecord {
+        let parent_id = self.leaf_id.replace(target.id.clone());
+        let record = Arc::new(SessionRecord {
+            id: target.id.clone(),
+            seq,
+            parent_id,
+            timestamp_ms,
+            entry: Arc::clone(&target.entry),
+            raw: None,
+        });
+        self.pending_next_run.retain(|item| item.id != target.id);
+        if let Some(op) = self.operation.as_mut() {
+            op.pending_writes.retain(|item| item.id != target.id);
+            op.missing_initial_messages
+                .retain(|item| item.id != target.id);
+            op.pending_steer.retain(|item| item.id != target.id);
+            op.pending_follow_up.retain(|item| item.id != target.id);
+            if op
+                .step
+                .as_ref()
+                .is_some_and(|step| step.result_entry_id == target.id)
+            {
+                op.step = None;
+            }
+            match &op.intent {
+                OperationIntent::Compaction {
+                    result_entry_id, ..
+                } if result_entry_id == &target.id => {
+                    op.targets.result = Some(true);
+                }
+                OperationIntent::Navigation {
+                    summary_entry_id: Some(summary_id),
+                    ..
+                } if summary_id == &target.id => {
+                    op.targets.summary = Some(true);
+                }
+                _ => {}
+            }
+            op.newest_own = derive_newest_own(Some(&record));
+            op.deferred = match target.entry.as_ref() {
+                SessionEntry::Message(msg) => match msg.message.as_standard() {
+                    Some(Message::Assistant(assistant))
+                        if assistant.stop_reason == StopReason::Deferred =>
+                    {
+                        assistant.deferred.as_deref().cloned()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let SessionEntry::Message(msg) = target.entry.as_ref() {
+                match msg.message.as_standard() {
+                    Some(Message::User(_)) => {
+                        op.overflow_recovery_used = false;
+                    }
+                    Some(Message::Assistant(assistant)) => {
+                        let tool_calls = assistant.tool_calls();
+                        if !tool_calls.is_empty() {
+                            let truncated = assistant.stop_reason == StopReason::Length;
+                            op.tool_batch = Some(ToolBatchState {
+                                assistant_entry_id: target.id.clone(),
+                                calls: tool_calls
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(tool_index, call)| ToolBatchCallState {
+                                        tool_index,
+                                        tool_call: call.clone(),
+                                        started: None,
+                                        result_exists: false,
+                                        terminate: None,
+                                    })
+                                    .collect(),
+                                truncated,
+                                unresolved: !truncated,
+                            });
+                        } else {
+                            op.tool_batch = None;
+                        }
+                    }
+                    Some(Message::ToolResult(result)) => {
+                        if let Some(batch) = op.tool_batch.as_mut() {
+                            for call in &mut batch.calls {
+                                if call.tool_call.id == result.tool_call_id {
+                                    call.result_exists = true;
+                                }
+                            }
+                            batch.unresolved =
+                                !batch.truncated && batch.calls.iter().any(|c| !c.result_exists);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        record
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pi_core::{
@@ -2033,5 +2663,99 @@ mod tests {
             0,
             "advancing anchor_seq must reset consecutive recovery attempts to zero"
         );
+    }
+
+    #[test]
+    fn lane_state_step_drives_live_turn_and_single_pass_pending_writes_recovery() {
+        let initial = user_target("u-1", "solve it");
+        let state = LaneState::new_idle("main", None);
+        let (state, muts, _) = state
+            .step_at_seq(
+                0,
+                10,
+                LaneAction::BeginOperation {
+                    run_id: "run-1".into(),
+                    source_leaf_id: None,
+                    intent: OperationIntent::Run {
+                        original_prompt: Vec::new(),
+                        initial_messages: vec![initial.clone()],
+                        system_prompt_override: None,
+                        resume_data: None,
+                    },
+                },
+            )
+            .unwrap();
+        assert_eq!(muts.len(), 1);
+        assert_eq!(
+            state
+                .operation
+                .as_ref()
+                .unwrap()
+                .missing_initial_messages
+                .len(),
+            1
+        );
+
+        let deferred_assistant = assistant_target(
+            "a-1",
+            vec![ContentBlock::tool_call(ToolCall::new(
+                "call-1",
+                "read",
+                crate::raw_json::document(&json!({"path": "Cargo.toml"})).unwrap(),
+            ))],
+            StopReason::ToolUse,
+        );
+        let (state, _, _) = state
+            .step_at_seq(
+                1,
+                11,
+                LaneAction::DeferWrite {
+                    record_id: "dw-1".into(),
+                    run_id: "run-1".into(),
+                    target: initial,
+                },
+            )
+            .unwrap();
+        let (state, _, _) = state
+            .step_at_seq(
+                2,
+                12,
+                LaneAction::DeferWrite {
+                    record_id: "dw-2".into(),
+                    run_id: "run-1".into(),
+                    target: deferred_assistant,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.operation.as_ref().unwrap().pending_writes.len(), 2);
+
+        // Single-pass CommitPendingWrites updates LaneState in-place without re-running reduce_lane_operation:
+        let (state, commit_muts, effects) = state
+            .step_at_seq(3, 13, LaneAction::CommitPendingWrites)
+            .unwrap();
+        assert_eq!(commit_muts.len(), 2);
+        assert!(effects.contains(&LaneEffect::FlushDurable));
+        let op = state.operation.as_ref().unwrap();
+        assert!(op.pending_writes.is_empty());
+        assert!(op.missing_initial_messages.is_empty());
+        assert_eq!(state.leaf_id.as_deref(), Some("a-1"));
+        assert!(op.tool_batch.as_ref().unwrap().unresolved);
+
+        let (state, finish_muts, finish_effects) = state
+            .step_at_seq(
+                5,
+                14,
+                LaneAction::FinishOperation {
+                    record_id: "fin-1".into(),
+                    run_id: "run-1".into(),
+                    outcome: OperationOutcome::Completed,
+                    error: None,
+                    suspend_reason: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(finish_muts.len(), 1);
+        assert!(state.operation.is_none());
+        assert!(finish_effects.contains(&LaneEffect::ClearPendingRecovery));
     }
 }

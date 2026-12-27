@@ -127,6 +127,16 @@ impl Message {
         map: &mut M,
         raw_content: Option<&RawValue>,
     ) -> Result<(), M::Error> {
+        self.serialize_fields_with_wire_flags(map, raw_content, false, false)
+    }
+
+    pub(crate) fn serialize_fields_with_wire_flags<M: serde::ser::SerializeMap>(
+        &self,
+        map: &mut M,
+        raw_content: Option<&RawValue>,
+        user_string_content: bool,
+        js_integer_zero_cost: bool,
+    ) -> Result<(), M::Error> {
         struct SystemContent<'a>(&'a [ContentBlock]);
         impl Serialize for SystemContent<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -145,6 +155,73 @@ impl Message {
         #[serde(rename_all = "camelCase")]
         struct PiRsDisplay<'a> {
             display_text: &'a str,
+        }
+
+        struct JsNumber(f64);
+        impl Serialize for JsNumber {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if self.0 == 0.0 {
+                    serializer.serialize_u64(0)
+                } else {
+                    serializer.serialize_f64(self.0)
+                }
+            }
+        }
+
+        struct JsCompatibleUsage<'a>(&'a Usage, bool);
+        impl Serialize for JsCompatibleUsage<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if !self.1 {
+                    return self.0.serialize(serializer);
+                }
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct JsUsageCost {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    total_from_provider: Option<bool>,
+                    input: JsNumber,
+                    output: JsNumber,
+                    cache_read: JsNumber,
+                    cache_write: JsNumber,
+                    total: JsNumber,
+                }
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct JsUsage<'u> {
+                    input: u64,
+                    output: u64,
+                    cache_read: u64,
+                    cache_write: u64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cache_write_1h: &'u Option<u64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    reasoning: &'u Option<u64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    image_output: &'u Option<u64>,
+                    total_tokens: u64,
+                    cost: JsUsageCost,
+                }
+                let u = self.0;
+                JsUsage {
+                    input: u.input,
+                    output: u.output,
+                    cache_read: u.cache_read,
+                    cache_write: u.cache_write,
+                    cache_write_1h: &u.cache_write_1h,
+                    reasoning: &u.reasoning,
+                    image_output: &u.image_output,
+                    total_tokens: u.total_tokens,
+                    cost: JsUsageCost {
+                        total_from_provider: u.cost.total_from_provider,
+                        input: JsNumber(u.cost.input),
+                        output: JsNumber(u.cost.output),
+                        cache_read: JsNumber(u.cost.cache_read),
+                        cache_write: JsNumber(u.cost.cache_write),
+                        total: JsNumber(u.cost.total),
+                    },
+                }
+                .serialize(serializer)
+            }
         }
 
         match self {
@@ -170,6 +247,12 @@ impl Message {
                 map.serialize_entry("role", "user")?;
                 if let Some(raw) = raw_content {
                     map.serialize_entry("content", raw)?;
+                } else if user_string_content
+                    && let [ContentBlock::Text(text)] = msg.content.as_slice()
+                    && text.text_signature.is_none()
+                    && text.phase.is_none()
+                {
+                    map.serialize_entry("content", &text.text)?;
                 } else {
                     map.serialize_entry("content", &msg.content)?;
                 }
@@ -206,7 +289,10 @@ impl Message {
                 if let Some(diagnostics) = &msg.diagnostics {
                     map.serialize_entry("diagnostics", diagnostics)?;
                 }
-                map.serialize_entry("usage", &msg.usage)?;
+                map.serialize_entry(
+                    "usage",
+                    &JsCompatibleUsage(&msg.usage, js_integer_zero_cost),
+                )?;
                 map.serialize_entry("stopReason", &msg.stop_reason)?;
                 if let Some(error_message) = &msg.error_message {
                     map.serialize_entry("errorMessage", error_message)?;

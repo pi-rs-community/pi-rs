@@ -360,7 +360,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 })
                 .await
                 .map_err(|error| {
-                    SessionError::Storage(format!("session allocation task failed: {error}"))
+                    SessionError::storage(format!("session allocation task failed: {error}"))
                 })??;
                 (
                     SessionPersistenceConfig::Journal(Box::new(journal)),
@@ -820,7 +820,7 @@ impl ProductSessionFactory {
             })
             .await
             .map_err(|error| {
-                SessionError::Storage(format!("session allocation task failed: {error}"))
+                SessionError::storage(format!("session allocation task failed: {error}"))
             })??;
             allocated.persistence = SessionPersistenceConfig::Journal(Box::new(journal));
             allocated.session_id = Some(session_id);

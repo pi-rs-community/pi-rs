@@ -12,5 +12,6 @@ pi-core.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde_stacker.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }

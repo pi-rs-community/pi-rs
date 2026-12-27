@@ -1,5 +1,4 @@
 //! One generation of a running session. Activity admission and context commits have one owner.
-mod activity;
 mod boundary;
 mod bridge;
 mod cache_warmer;
@@ -20,9 +19,9 @@ mod observers;
 mod options;
 mod recovery;
 mod run;
-mod selection_intent;
+pub(crate) mod selection_intent;
 mod shell;
-mod state;
+pub(crate) mod state;
 mod views;
 pub use cache_warmer::{
     CACHE_WARMING_IDLE_CONTINUATION_PROBABILITY, CACHE_WARMING_MAX_AGE_MS,
@@ -38,14 +37,15 @@ pub use options::*;
 pub use shell::SessionShellExecutor;
 pub use views::{SessionCatalog, SessionHistory};
 
-pub(crate) use activity::ActivityPhase;
-use activity::SessionActivity;
+pub(crate) use crate::actor as activity;
+pub(crate) use crate::actor::ActivityPhase;
+use crate::actor::SessionActorHandle;
 use context::ContextUpdates;
 pub(crate) use lifecycle::PreparedGeneration;
+pub(crate) use recovery::SessionRecoveryPlan;
 pub use recovery::{
     PendingRecoveryPhase, PendingRecoverySummary, PendingToolSummary, ReplayOptions, ResumeOutcome,
 };
-pub(crate) use recovery::{PendingSessionRecovery, SessionRecoveryPlan};
 use state::{SessionConfigState, SessionLifecycle};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -171,6 +171,8 @@ pub(crate) trait ScopeActivityMirror: Send + Sync {
     fn snapshot(&self) -> Vec<pi_contract::ActivitySnapshot>;
 }
 
+pub(crate) struct ScopeActivityMirrorSlot(pub(crate) Arc<dyn ScopeActivityMirror>);
+
 pub(crate) struct Generation {
     runtime: PiRuntime,
     log: SessionStore,
@@ -185,13 +187,12 @@ pub(crate) struct Generation {
     lifecycle: SessionLifecycle,
     usage_recording_open: Arc<AtomicBool>,
     events: Arc<AgentSessionEventHub>,
-    scope_activities: std::sync::RwLock<Option<Arc<dyn ScopeActivityMirror>>>,
-    scope_context: std::sync::RwLock<Option<pi_contract::ScopeContext>>,
-    activity: Arc<SessionActivity>,
-    initial_model_fallback_message: std::sync::Mutex<Option<String>>,
-    pending_recovery: std::sync::Mutex<Option<PendingSessionRecovery>>,
-    /// Memoized `(store_sequence, context_tokens)` for `Generation::context_usage()`.
-    cached_context_tokens: std::sync::Mutex<Option<(u64, Option<u64>)>>,
+    scope_activities: arc_swap::ArcSwapOption<ScopeActivityMirrorSlot>,
+    scope_context: arc_swap::ArcSwapOption<pi_contract::ScopeContext>,
+    activity: Arc<SessionActorHandle>,
+    initial_model_fallback_message: arc_swap::ArcSwapOption<String>,
+    /// Lock-free memoized `(store_sequence, context_tokens)` for `Generation::context_usage()`.
+    cached_context_tokens: arc_swap::ArcSwapOption<(u64, Option<u64>)>,
     cache_warmer: Arc<cache_warmer::CacheWarmer>,
 }
 
@@ -347,9 +348,14 @@ impl Generation {
         &self.log
     }
 
-    /// Returns the authoritative frontend state at its current revision.
+    /// Returns the authoritative frontend state at its current revision (`O(1)` lock-free load).
     pub fn snapshot(&self) -> crate::AgentSessionSnapshot {
         self.events.snapshot()
+    }
+
+    /// Returns a shared `Arc` to the authoritative frontend state without cloning.
+    pub fn snapshot_arc(&self) -> Arc<crate::AgentSessionSnapshot> {
+        self.events.snapshot_arc()
     }
 
     pub(crate) fn attach_runtime_scope(
@@ -359,46 +365,28 @@ impl Generation {
         live_target_resolver: Arc<dyn pi_agent::LiveTargetResolver>,
     ) {
         self.events.seed_activities(activities.snapshot());
-        *self
-            .scope_activities
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(activities);
-        *self
-            .scope_context
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope_context);
+        self.scope_activities
+            .store(Some(Arc::new(ScopeActivityMirrorSlot(activities))));
+        self.scope_context.store(Some(Arc::new(scope_context)));
         self.runtime
             .agent()
             .set_live_target_resolver(Some(live_target_resolver));
     }
 
     pub(crate) fn scope_context(&self) -> Option<pi_contract::ScopeContext> {
-        self.scope_context
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.scope_context.load().as_deref().cloned()
     }
 
     pub(crate) fn publish_activity(&self, activity: pi_contract::ActivitySnapshot) {
-        if let Some(mirror) = self
-            .scope_activities
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            mirror.publish(activity.clone());
+        if let Some(mirror) = self.scope_activities.load().as_deref() {
+            mirror.0.publish(activity.clone());
         }
         self.events.publish_activity(activity);
     }
 
     pub(crate) fn clear_activity(&self, id: pi_contract::ActivityId) {
-        if let Some(mirror) = self
-            .scope_activities
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            mirror.clear(&id);
+        if let Some(mirror) = self.scope_activities.load().as_deref() {
+            mirror.0.clear(&id);
         }
         self.events.clear_activity(id);
     }
@@ -458,14 +446,9 @@ impl Generation {
     }
 
     fn publish_initial_fallback_notice(&self) {
-        let message = self
-            .initial_model_fallback_message
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(message) = message {
+        if let Some(message) = self.initial_model_fallback_message.swap(None) {
             self.events
-                .publish_extension_notice(message, crate::NoticeLevel::Warning);
+                .publish_extension_notice((*message).clone(), crate::NoticeLevel::Warning);
         }
     }
 

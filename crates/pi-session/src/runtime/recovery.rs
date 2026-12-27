@@ -78,18 +78,75 @@ pub enum ResumeOutcome {
     CircuitBroken { run_id: String, attempts: u32 },
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct PendingSessionRecovery {
-    pub(crate) summary: PendingRecoverySummary,
+/// Phase 1 (`open_session`): commits accepted `pending_writes` in a single `LaneState::step`
+/// batch (at most 1 `reduce_lane_operation` pass total) with zero provider or tool I/O.
+pub(super) async fn prepare_phase_one_recovery(
+    log: &SessionStore,
+    runtime: &PiRuntime,
+    mut plan: SessionRecoveryPlan,
+) -> Result<
+    (
+        RecoveredQueue,
+        Option<PendingRecoverySummary>,
+        Option<crate::LaneState>,
+    ),
+    SessionError,
+> {
+    if !plan.pending_writes.is_empty() {
+        if let Some(lane_state) = plan.lane_state.take() {
+            let timestamp_ms = now_ms();
+            let (stepped_lane, _) = log
+                .commit_with(move |session_state| {
+                    let (next_lane, mutations, _) = lane_state
+                        .step_at_seq(
+                            session_state.sequence(),
+                            timestamp_ms,
+                            crate::LaneAction::CommitPendingWrites,
+                        )
+                        .map_err(|err| crate::HistoryError::InvalidPayload(err.to_string()))?;
+                    let batch = session_state.validate(mutations.into_vec())?;
+                    Ok((next_lane, batch))
+                })
+                .await?;
+            plan.operation = stepped_lane.operation.clone();
+            plan.lane_state = Some(stepped_lane);
+            plan.pending_writes.clear();
+        } else {
+            for target in std::mem::take(&mut plan.pending_writes) {
+                log.append_entry(target, MAIN_LANE).await?;
+            }
+        }
+    }
+
+    let records = log.find_records(&RecordQuery {
+        order: EntryOrder::OldestFirst,
+        ..RecordQuery::default()
+    })?;
+
+    let Some(operation) = plan.operation else {
+        let recovered = RecoveredQueue::recover(log, &records, Vec::new()).await?;
+        return Ok((recovered, None, plan.lane_state));
+    };
+
+    let started_seq = plan.started_seq.unwrap_or(0);
+    let anchor_seq = compute_recovery_anchor_seq(log, started_seq)?;
+    let consecutive_restarts =
+        log.consecutive_recovery_attempts(MAIN_LANE, &operation.id, anchor_seq)?;
+    let recovered = RecoveredQueue::recover_idle_next_run(log, &records, &operation)?;
+    let summary = summarize_operation(&operation, consecutive_restarts, &runtime.registries());
+    Ok((recovered, Some(summary), plan.lane_state))
 }
 
 /// Read-only recovery preparation shared by generation configuration and journal repair.
 /// Only interrupted sessions require the reducer's complete document view.
 #[derive(Default)]
 pub(crate) struct SessionRecoveryPlan {
+    pub(crate) lane_state: Option<crate::LaneState>,
     pub(crate) pending_writes: Vec<ProvisionedEntry>,
     pub(crate) operation: Option<LaneOperationState>,
     pub(crate) started_seq: Option<u64>,
+    #[cfg(test)]
+    pub(crate) reduction_passes: usize,
 }
 
 impl SessionRecoveryPlan {
@@ -98,10 +155,8 @@ impl SessionRecoveryPlan {
         let Some(started) = open_operations.first() else {
             return Ok(Self::default());
         };
-        // Reducer recovery is intentionally the slow path. It needs the full
-        // tree and record log to reconstruct accepted writes from an
-        // interrupted operation, while settled sessions never materialize a
-        // SessionDocument during startup.
+        // Reducer recovery runs at most once per interrupted session open; settled
+        // sessions never materialize a SessionDocument during startup.
         let document = log.shared_document()?;
         let branch = document.branch()?;
         let (state, _) = crate::history::reduce_lane_operation(
@@ -128,15 +183,19 @@ impl SessionRecoveryPlan {
                 .collect::<Vec<_>>(),
         )
         .map_err(|error| {
-            SessionError::InvalidPayload(format!("invalid interrupted operation log: {error}"))
+            SessionError::invalid_payload(format!("invalid interrupted operation log: {error}"))
         })?;
-        Ok(state
-            .operation
-            .map_or_else(Self::default, |operation| Self {
+        Ok(match state.operation.clone() {
+            Some(operation) => Self {
+                lane_state: Some(state),
                 pending_writes: operation.pending_writes.clone(),
                 operation: Some(operation),
                 started_seq: Some(started.seq),
-            }))
+                #[cfg(test)]
+                reduction_passes: 1,
+            },
+            None => Self::default(),
+        })
     }
 
     pub(crate) fn configuration(
@@ -270,43 +329,6 @@ fn summarize_operation(
     }
 }
 
-/// Phase 1 (`open_session`): commits accepted `pending_writes` with zero provider
-/// or tool I/O. If an open operation exists, preserves it on disk and returns its
-/// read-only [`PendingSessionRecovery`] summary instead of writing `OperationFinished`.
-pub(super) async fn prepare_phase_one_recovery(
-    log: &SessionStore,
-    runtime: &PiRuntime,
-    plan: SessionRecoveryPlan,
-) -> Result<(RecoveredQueue, Option<PendingSessionRecovery>), SessionError> {
-    for target in plan.pending_writes {
-        log.append_entry(target, MAIN_LANE).await?;
-    }
-
-    let records = log.find_records(&RecordQuery {
-        order: EntryOrder::OldestFirst,
-        ..RecordQuery::default()
-    })?;
-
-    if plan.operation.is_none() {
-        let recovered = RecoveredQueue::recover(log, &records, Vec::new()).await?;
-        return Ok((recovered, None));
-    }
-
-    // Re-reduce after pending_writes so PendingRecoverySummary reflects the repaired branch.
-    let refreshed = SessionRecoveryPlan::prepare(log)?;
-    let Some(operation) = refreshed.operation else {
-        let recovered = RecoveredQueue::recover(log, &records, Vec::new()).await?;
-        return Ok((recovered, None));
-    };
-    let started_seq = refreshed.started_seq.unwrap_or(0);
-    let anchor_seq = compute_recovery_anchor_seq(log, started_seq)?;
-    let consecutive_restarts =
-        log.consecutive_recovery_attempts(MAIN_LANE, &operation.id, anchor_seq)?;
-    let recovered = RecoveredQueue::recover_idle_next_run(log, &records, &operation)?;
-    let summary = summarize_operation(&operation, consecutive_restarts, &runtime.registries());
-    Ok((recovered, Some(PendingSessionRecovery { summary })))
-}
-
 fn interrupted_tool_result_entry(
     tool_call_id: ToolCallId,
     tool_name: String,
@@ -331,21 +353,11 @@ impl Generation {
     /// Returns the read-only summary of an interrupted operation awaiting explicit
     /// [`Self::resume_interrupted`] or [`Self::abandon_interrupted`], if any.
     pub(crate) fn pending_recovery(&self) -> Option<PendingRecoverySummary> {
-        self.pending_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|pending| pending.summary.clone())
+        self.events.snapshot_arc().pending_recovery.clone()
     }
 
     pub(super) fn clear_pending_recovery(&self) {
-        let had = self
-            .pending_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .is_some();
-        if had {
+        if self.events.snapshot_arc().pending_recovery.is_some() {
             self.events.set_pending_recovery(None);
         }
     }
@@ -360,11 +372,7 @@ impl Generation {
     }
 
     pub(crate) async fn abandon_interrupted_locked(&self) -> Result<bool, SessionError> {
-        let has_pending = self
-            .pending_recovery
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some();
+        let has_pending = self.pending_recovery().is_some();
         if !has_pending
             && self
                 .log
@@ -487,16 +495,38 @@ impl Generation {
     ) -> Result<ResumeOutcome, SessionError> {
         self.ensure_open()?;
 
-        let plan = SessionRecoveryPlan::prepare(&self.log)?;
-        for target in plan.pending_writes {
-            self.log.append_entry(target, MAIN_LANE).await?;
+        let mut plan = SessionRecoveryPlan::prepare(&self.log)?;
+        if !plan.pending_writes.is_empty() {
+            if let Some(lane_state) = plan.lane_state.take() {
+                let timestamp_ms = now_ms();
+                let (stepped_lane, _) = self
+                    .log
+                    .commit_with(move |session_state| {
+                        let (next_lane, mutations, _) = lane_state
+                            .step_at_seq(
+                                session_state.sequence(),
+                                timestamp_ms,
+                                crate::LaneAction::CommitPendingWrites,
+                            )
+                            .map_err(|err| crate::HistoryError::InvalidPayload(err.to_string()))?;
+                        let batch = session_state.validate(mutations.into_vec())?;
+                        Ok((next_lane, batch))
+                    })
+                    .await?;
+                plan.operation = stepped_lane.operation.clone();
+                plan.lane_state = Some(stepped_lane);
+                plan.pending_writes.clear();
+            } else {
+                for target in std::mem::take(&mut plan.pending_writes) {
+                    self.log.append_entry(target, MAIN_LANE).await?;
+                }
+            }
         }
-        let refreshed = SessionRecoveryPlan::prepare(&self.log)?;
-        let Some(op) = refreshed.operation else {
+        let Some(op) = plan.operation else {
             self.clear_pending_recovery();
             return Ok(ResumeOutcome::NothingToResume);
         };
-        let started_seq = refreshed.started_seq.unwrap_or(0);
+        let started_seq = plan.started_seq.unwrap_or(0);
         let anchor_seq = compute_recovery_anchor_seq(&self.log, started_seq)?;
         let consecutive = self
             .log
@@ -855,19 +885,19 @@ impl Generation {
             .log
             .get_entry(&tool_batch.assistant_entry_id)
             .ok_or_else(|| {
-                SessionError::InvalidEntry(format!(
+                SessionError::invalid_entry(format!(
                     "missing assistant entry {} for interrupted tool batch",
                     tool_batch.assistant_entry_id
                 ))
             })?;
         let SessionEntry::Message(msg_entry) = assistant_record.entry.as_ref() else {
-            return Err(SessionError::InvalidEntry(
-                "interrupted tool batch does not point to a message entry".to_string(),
+            return Err(SessionError::invalid_entry(
+                "interrupted tool batch does not point to a message entry",
             ));
         };
         let Some(Message::Assistant(assistant_arc)) = msg_entry.message.as_standard() else {
-            return Err(SessionError::InvalidEntry(
-                "interrupted tool batch does not point to an assistant message".to_string(),
+            return Err(SessionError::invalid_entry(
+                "interrupted tool batch does not point to an assistant message",
             ));
         };
         let assistant = assistant_arc.as_ref().clone();
@@ -905,19 +935,19 @@ impl Generation {
                             .cloned()
                     })
                     .ok_or_else(|| {
-                        SessionError::InvalidEntry(format!(
+                        SessionError::invalid_entry(format!(
                             "missing settled tool result for {} in run {run_id}",
                             call.tool_call.id
                         ))
                     })?;
                 let SessionEntry::Message(m) = result_record.entry.as_ref() else {
-                    return Err(SessionError::InvalidEntry(
-                        "settled tool result is not a message entry".to_string(),
+                    return Err(SessionError::invalid_entry(
+                        "settled tool result is not a message entry",
                     ));
                 };
                 let Some(Message::ToolResult(tr)) = m.message.as_standard() else {
-                    return Err(SessionError::InvalidEntry(
-                        "settled tool result is not a ToolResult message".to_string(),
+                    return Err(SessionError::invalid_entry(
+                        "settled tool result is not a ToolResult message",
                     ));
                 };
                 plans.push(ToolCallRecoveryPlan::AlreadySettled {
@@ -938,8 +968,8 @@ impl Generation {
                     ..
                 } = started_record.record.as_ref()
                 else {
-                    return Err(SessionError::InvalidPayload(
-                        "tool batch started slot does not hold ToolStarted".to_string(),
+                    return Err(SessionError::invalid_payload(
+                        "tool batch started slot does not hold ToolStarted",
                     ));
                 };
                 let is_dual_safe = *replay == ToolReplay::Safe

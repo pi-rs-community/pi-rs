@@ -60,6 +60,8 @@ enum AgentMessageKind {
     Standard {
         message: Message,
         unknown_fields: Option<Box<UnknownWireFields>>,
+        user_string_content: bool,
+        js_integer_zero_cost: bool,
     },
     Custom {
         role: Box<str>,
@@ -209,11 +211,11 @@ fn content_blocks_have_unknown_keys(raw: &RawValue) -> bool {
 fn extract_unknown_standard_fields(
     role: &str,
     raw: &RawValue,
-) -> Result<Option<Box<UnknownWireFields>>, SessionWireError> {
+) -> Result<(Option<Box<UnknownWireFields>>, bool, bool), SessionWireError> {
     struct UnknownFieldsVisitor<'a>(&'a str);
 
     impl<'de> serde::de::Visitor<'de> for UnknownFieldsVisitor<'_> {
-        type Value = Option<Box<UnknownWireFields>>;
+        type Value = (Option<Box<UnknownWireFields>>, bool, bool);
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("a message JSON object")
@@ -224,19 +226,27 @@ fn extract_unknown_standard_fields(
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
             let mut extra: Option<Box<UnknownWireFields>> = None;
+            let mut user_string_content = false;
+            let mut js_integer_zero_cost = false;
             while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                 let value: &'de RawValue = map.next_value()?;
-                if key.as_ref() == "content" && content_blocks_have_unknown_keys(value) {
-                    extra
-                        .get_or_insert_with(|| Box::new(BTreeMap::new()))
-                        .insert(RAW_CONTENT_EXTENSION_SENTINEL.into(), value.to_owned());
+                if key.as_ref() == "content" {
+                    if self.0 == "user" && value.get().trim_start().starts_with('"') {
+                        user_string_content = true;
+                    } else if content_blocks_have_unknown_keys(value) {
+                        extra
+                            .get_or_insert_with(|| Box::new(BTreeMap::new()))
+                            .insert(RAW_CONTENT_EXTENSION_SENTINEL.into(), value.to_owned());
+                    }
+                } else if key.as_ref() == "usage" && !value.get().contains("0.0") {
+                    js_integer_zero_cost = true;
                 } else if !is_known_standard_message_key(self.0, key.as_ref(), value) {
                     extra
                         .get_or_insert_with(|| Box::new(BTreeMap::new()))
                         .insert(key.into_owned().into_boxed_str(), value.to_owned());
                 }
             }
-            Ok(extra)
+            Ok((extra, user_string_content, js_integer_zero_cost))
         }
     }
 
@@ -255,6 +265,8 @@ impl AgentMessage {
             message => Ok(Self(Arc::new(AgentMessageKind::Standard {
                 message,
                 unknown_fields: None,
+                user_string_content: false,
+                js_integer_zero_cost: false,
             }))),
         }
     }
@@ -287,6 +299,8 @@ impl AgentMessage {
             message => Ok(Self(Arc::new(AgentMessageKind::Standard {
                 message,
                 unknown_fields,
+                user_string_content: false,
+                js_integer_zero_cost: false,
             }))),
         }
     }
@@ -294,10 +308,13 @@ impl AgentMessage {
     fn from_standard_raw(role: &str, raw: &RawValue) -> Result<Self, SessionWireError> {
         let message =
             Message::deserialize_raw_with_role(role, raw).map_err(invalid_json_payload)?;
-        let unknown_fields = extract_unknown_standard_fields(role, raw)?;
+        let (unknown_fields, user_string_content, js_integer_zero_cost) =
+            extract_unknown_standard_fields(role, raw)?;
         Ok(Self(Arc::new(AgentMessageKind::Standard {
             message,
             unknown_fields,
+            user_string_content,
+            js_integer_zero_cost,
         })))
     }
 
@@ -407,6 +424,8 @@ impl AgentMessage {
         Ok(Self(Arc::new(AgentMessageKind::Standard {
             message: Message::user(updated),
             unknown_fields: None,
+            user_string_content: false,
+            js_integer_zero_cost: false,
         })))
     }
 
@@ -425,10 +444,12 @@ impl PartialEq for AgentMessage {
                 AgentMessageKind::Standard {
                     message: left_msg,
                     unknown_fields: left_extra,
+                    ..
                 },
                 AgentMessageKind::Standard {
                     message: right_msg,
                     unknown_fields: right_extra,
+                    ..
                 },
             ) => left_msg == right_msg && unknown_fields_eq(left_extra, right_extra),
             (
@@ -462,17 +483,30 @@ impl Serialize for AgentMessage {
             AgentMessageKind::Standard {
                 message,
                 unknown_fields: None,
+                user_string_content: false,
+                js_integer_zero_cost: false,
             } => message.serialize(serializer),
             AgentMessageKind::Standard {
                 message,
-                unknown_fields: Some(extra),
+                unknown_fields,
+                user_string_content,
+                js_integer_zero_cost,
             } => {
                 let mut map = serializer.serialize_map(None)?;
-                let content_override = extra.get(RAW_CONTENT_EXTENSION_SENTINEL).map(Box::as_ref);
-                message.serialize_fields_with_content_override(&mut map, content_override)?;
-                for (key, value) in extra.iter() {
-                    if key.as_ref() != RAW_CONTENT_EXTENSION_SENTINEL {
-                        map.serialize_entry(key.as_ref(), value.as_ref())?;
+                let content_override = unknown_fields
+                    .as_ref()
+                    .and_then(|extra| extra.get(RAW_CONTENT_EXTENSION_SENTINEL).map(Box::as_ref));
+                message.serialize_fields_with_wire_flags(
+                    &mut map,
+                    content_override,
+                    *user_string_content,
+                    *js_integer_zero_cost,
+                )?;
+                if let Some(extra) = unknown_fields {
+                    for (key, value) in extra.iter() {
+                        if key.as_ref() != RAW_CONTENT_EXTENSION_SENTINEL {
+                            map.serialize_entry(key.as_ref(), value.as_ref())?;
+                        }
                     }
                 }
                 map.end()
@@ -582,6 +616,7 @@ impl SystemMessageSnapshot {
         let AgentMessageKind::Standard {
             message: Message::System(system),
             unknown_fields,
+            ..
         } = self.0.0.as_ref()
         else {
             return Err(SessionWireError::InvalidPayload(
@@ -735,7 +770,11 @@ impl ContextEditEntry {
             AgentMessageKind::Standard {
                 message: std_msg,
                 unknown_fields,
+                js_integer_zero_cost,
+                ..
             } => {
+                let replacement_is_text =
+                    matches!(replacement.content, CustomMessageContent::Text(_));
                 let blocks = replacement.content.to_blocks();
                 let updated = match std_msg {
                     Message::System(msg) => {
@@ -768,7 +807,19 @@ impl ContextEditEntry {
                 if let Some(extra) = &mut cleaned_extra {
                     extra.remove(RAW_CONTENT_EXTENSION_SENTINEL);
                 }
-                AgentMessage::from_message_with_unknown_fields(updated, cleaned_extra).map(Some)
+                let cleaned_extra = cleaned_extra.filter(|fields| !fields.is_empty());
+                if matches!(updated, Message::Custom(_)) {
+                    AgentMessage::from_message_with_unknown_fields(updated, cleaned_extra).map(Some)
+                } else {
+                    let next_user_string_content =
+                        matches!(updated, Message::User(_)) && replacement_is_text;
+                    Ok(Some(AgentMessage(Arc::new(AgentMessageKind::Standard {
+                        message: updated,
+                        unknown_fields: cleaned_extra,
+                        user_string_content: next_user_string_content,
+                        js_integer_zero_cost: *js_integer_zero_cost,
+                    }))))
+                }
             }
             AgentMessageKind::Custom { raw, .. } => {
                 let members = collect_raw_object_members(raw)?;

@@ -3951,8 +3951,10 @@ dependencies = [
 name = "pi-session"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "globset",
+ "parking_lot",
  "pi-agent",
  "pi-contract",
  "pi-core",
@@ -3966,6 +3968,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_stacker",
+ "smallvec",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3981,6 +3984,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_stacker",
+ "smallvec",
  "thiserror 2.0.21",
  "uuid",
 ]

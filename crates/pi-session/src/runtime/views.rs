@@ -24,8 +24,9 @@ impl super::Generation {
         let seq = self.log.sequence();
         let cached = self
             .cached_context_tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load()
+            .as_deref()
+            .copied()
             .filter(|(cached_seq, _)| *cached_seq == seq)
             .map(|(_, tokens)| tokens);
         let tokens = match cached {
@@ -36,10 +37,8 @@ impl super::Generation {
                 let computed = current_session_context_tokens(&branch, &context.messages)?
                     .map(|usage| usage.tokens);
                 if self.log.sequence() == seq {
-                    *self
-                        .cached_context_tokens
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((seq, computed));
+                    self.cached_context_tokens
+                        .store(Some(Arc::new((seq, computed))));
                 }
                 computed
             }

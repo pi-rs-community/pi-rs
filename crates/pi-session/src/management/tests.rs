@@ -1814,3 +1814,135 @@ async fn transition_rejects_a_path_owned_by_another_handle() {
     assert_eq!(first.location().storage_key(), Some(first_key.as_str()));
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn slow_reload_hook_on_session_a_does_not_block_session_b_lifecycle() {
+    #[derive(Clone)]
+    struct TargetedSlowStartPlugin {
+        pause_on_reload: Arc<AtomicBool>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[pi_contract::plugin]
+    impl Plugin for TargetedSlowStartPlugin {
+        fn id(&self) -> pi_core::PluginId {
+            pi_core::PluginId::new("targeted-slow-start")
+        }
+
+        async fn session_start(
+            &self,
+            _context: &SessionPluginContext,
+            event: &SessionStartEvent,
+        ) -> Result<(), PluginError> {
+            if event.reason == crate::SessionStartReason::Reload
+                && self.pause_on_reload.swap(false, Ordering::AcqRel)
+            {
+                self.entered.notify_one();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.release.notified(),
+                )
+                .await;
+            }
+            Ok(())
+        }
+    }
+
+    let repo = InMemorySessionRepository::new();
+    let pause_on_reload = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let plugin = TargetedSlowStartPlugin {
+        pause_on_reload: Arc::clone(&pause_on_reload),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    };
+
+    let factory = RepositorySessionFactory::new(repo.clone(), {
+        let plugin = plugin.clone();
+        move |request: SessionGenerationRequest| {
+            let plugin = plugin.clone();
+            async move {
+                let runtime = request
+                    .generation_overlay
+                    .apply_to(PiRuntime::builder())
+                    .plugin(plugin)
+                    .provider(ScriptedProviderPlugin::scripted([]))
+                    .agent_options(AgentOptions {
+                        provider_id: ProviderId::new("scripted"),
+                        model_id: ModelId::new("test"),
+                        ..AgentOptions::default()
+                    })
+                    .build()?;
+                Ok(PreparedSessionGeneration::new(
+                    runtime,
+                    SessionOptions::default(),
+                ))
+            }
+        }
+    });
+    let manager = SessionManager::new(factory);
+
+    let session_a = manager
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("session-a"))
+                .await
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let existing_header = crate::SessionHeader::new("session-c");
+    let mut existing_journal = repo.create(&existing_header).await.unwrap();
+    existing_journal
+        .materialize(&existing_header, &[])
+        .await
+        .unwrap();
+    drop(existing_journal);
+    let key_c = InMemorySessionRepository::storage_key_for("session-c");
+
+    // Arm the 5-second barrier exclusively for Session A's reload `session_start`.
+    pause_on_reload.store(true, Ordering::Release);
+    let session_a_for_reload = session_a.clone();
+    let reload_handle = tokio::spawn(async move { session_a_for_reload.reload().await });
+    entered.notified().await;
+
+    // While Session A is stalled inside `session_start`, creating Session B and opening
+    // Session C must complete in < 50ms without waiting on a global manager write lock.
+    let key_b = InMemorySessionRepository::storage_key_for("session-b");
+    let opts_b = CreateSessionOptions::journal(
+        repo.create(&crate::SessionHeader::new("session-b"))
+            .await
+            .unwrap(),
+    );
+    let started = std::time::Instant::now();
+    let b_res = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        manager.create_session(opts_b),
+    )
+    .await;
+    let c_res = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        manager.open_session(&key_c, OpenSessionOptions::default()),
+    )
+    .await;
+    let elapsed = started.elapsed();
+
+    release.notify_waiters();
+    reload_handle.await.unwrap().unwrap();
+
+    let session_b = b_res
+        .expect("create_session on Session B must not be blocked by Session A reload")
+        .unwrap();
+    let session_c = c_res
+        .expect("open_session on Session C must not be blocked by Session A reload")
+        .unwrap();
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "Session B/C lifecycle took {elapsed:?}, expected < 50ms",
+    );
+    assert_eq!(session_b.location().storage_key(), Some(key_b.as_str()));
+    assert_eq!(session_c.id(), "session-c");
+
+    manager.shutdown().await.unwrap();
+}

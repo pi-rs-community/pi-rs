@@ -403,7 +403,7 @@ impl Generation {
         }
         self.emit_agent_settled(run_id, effective_suspended.clone())
             .await;
-        self.cache_warmer.on_agent_settled(self.log.leaf_id());
+        self.cache_warmer.on_agent_settled(self, self.log.leaf_id());
         let (telemetry_outcome, telemetry_error) = match (&result, &finish_result) {
             (Ok(outcome), Ok(())) if outcome.stop == AgentLoopStop::Aborted => {
                 (TelemetryRunOutcome::Aborted, None)
@@ -762,7 +762,7 @@ impl Generation {
             QueueKind::Steer => InputStreamingBehavior::Steer,
             QueueKind::FollowUp => InputStreamingBehavior::FollowUp,
             QueueKind::NextRun => {
-                return Err(SessionError::InvalidEntry(
+                return Err(SessionError::invalid_entry(
                     "next-run queue cannot target an active run".to_string(),
                 ));
             }

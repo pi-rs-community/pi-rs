@@ -267,8 +267,8 @@ impl ContextUpdates {
             if self.runtime.agent().state().messages.iter().any(|message| {
                 matches!(message, Message::Assistant(value) if value.as_ref() == assistant)
             }) {
-                return Err(SessionError::InvalidEntry(
-                    "Cannot persist recovery omission because a projected message has no source entry".into(),
+                return Err(SessionError::invalid_entry(
+                    "Cannot persist recovery omission because a projected message has no source entry",
                 ));
             }
             return Ok(());
@@ -377,7 +377,7 @@ pub(super) fn restore_runtime_context_with_request(
     let thinking_level = context
         .thinking_level
         .parse()
-        .map_err(SessionError::InvalidPayload)?;
+        .map_err(SessionError::invalid_payload)?;
     let thinking_level = clamp_thinking_for_model(runtime, &provider, &model_id, thinking_level);
     let active_tools = tool_selection.effective(
         context
@@ -479,7 +479,7 @@ impl Generation {
                 SessionEntry::Custom(CustomEntry {
                     custom_type: crate::history::ISOLATED_CONTEXT_TYPE.to_string(),
                     data: Some(
-                        crate::raw_json::document(&seed).map_err(SessionError::InvalidPayload)?,
+                        crate::raw_json::document(&seed).map_err(SessionError::invalid_payload)?,
                     ),
                 }),
                 ContextActivation::KeepConfiguration,

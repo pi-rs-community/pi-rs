@@ -1,5 +1,6 @@
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use pi_agent::AgentStateSnapshot;
 use pi_contract::NoticeLevel;
 use pi_core::{AgentEvent, Message, ThinkingLevel, Usage};
@@ -241,7 +242,8 @@ pub struct AgentSessionSubscription {
 }
 
 pub(crate) struct AgentSessionEventHub {
-    snapshot: RwLock<AgentSessionSnapshot>,
+    snapshot: ArcSwap<AgentSessionSnapshot>,
+    publish_lock: parking_lot::Mutex<()>,
     sender: broadcast::Sender<RevisionedAgentSessionEvent>,
     observers: Arc<EventObservers>,
 }
@@ -256,7 +258,7 @@ impl AgentSessionEventHub {
     ) -> Arc<Self> {
         let (sender, _) = broadcast::channel(DEFAULT_EVENT_CAPACITY);
         Arc::new(Self {
-            snapshot: RwLock::new(AgentSessionSnapshot {
+            snapshot: ArcSwap::from_pointee(AgentSessionSnapshot {
                 revision: 0,
                 agent,
                 queue,
@@ -269,20 +271,21 @@ impl AgentSessionEventHub {
                 is_suspending: false,
                 suspended,
             }),
+            publish_lock: parking_lot::Mutex::new(()),
             sender,
             observers: Arc::default(),
         })
     }
 
     pub(crate) fn clear_suspended(&self) {
-        let mut snapshot = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if snapshot.is_suspending || snapshot.suspended.is_some() {
-            snapshot.is_suspending = false;
-            snapshot.suspended = None;
-            snapshot.revision = snapshot.revision.saturating_add(1);
+        let _guard = self.publish_lock.lock();
+        let current = self.snapshot.load_full();
+        if current.is_suspending || current.suspended.is_some() {
+            let mut next = current.as_ref().clone();
+            next.is_suspending = false;
+            next.suspended = None;
+            next.revision = next.revision.saturating_add(1);
+            self.snapshot.store(Arc::new(next));
         }
     }
 
@@ -290,31 +293,31 @@ impl AgentSessionEventHub {
         &self,
         pending_recovery: Option<crate::PendingRecoverySummary>,
     ) {
-        let mut snapshot = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot.pending_recovery = pending_recovery;
-        snapshot.revision = snapshot.revision.saturating_add(1);
+        let _guard = self.publish_lock.lock();
+        let mut next = self.snapshot.load().as_ref().clone();
+        next.pending_recovery = pending_recovery;
+        next.revision = next.revision.saturating_add(1);
+        self.snapshot.store(Arc::new(next));
+    }
+
+    /// Wait-free `O(1)` atomic load of the shared session snapshot.
+    pub(crate) fn snapshot_arc(&self) -> Arc<AgentSessionSnapshot> {
+        self.snapshot.load_full()
     }
 
     pub(crate) fn snapshot(&self) -> AgentSessionSnapshot {
-        self.snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.snapshot.load().as_ref().clone()
     }
 
     /// Navigation has a direct result and lifecycle hook, rather than a wire
     /// event. Advance the snapshot cursor so previously queued events cannot
     /// restore a context from before that navigation.
     pub(crate) fn refresh_agent(&self, agent: AgentStateSnapshot) {
-        let mut snapshot = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        snapshot.agent = agent;
-        snapshot.revision = snapshot.revision.saturating_add(1);
+        let _guard = self.publish_lock.lock();
+        let mut next = self.snapshot.load().as_ref().clone();
+        next.agent = agent;
+        next.revision = next.revision.saturating_add(1);
+        self.snapshot.store(Arc::new(next));
     }
 
     pub(crate) fn subscribe(&self) -> AgentSessionSubscription {
@@ -335,11 +338,9 @@ impl AgentSessionEventHub {
         &self,
         observer: Arc<dyn SessionEventObserver>,
     ) -> SessionEventObserverGuard {
-        let snapshot = self
-            .snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.observers.register(observer, snapshot.revision)
+        let _guard = self.publish_lock.lock();
+        let revision = self.snapshot.load().revision;
+        self.observers.register(observer, revision)
     }
 
     pub(crate) async fn flush_observers(&self, signal: pi_core::AbortSignal) -> Result<(), String> {
@@ -362,21 +363,20 @@ impl AgentSessionEventHub {
         if activities.is_empty() {
             return;
         }
-        let mut snapshot = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self.publish_lock.lock();
+        let mut next = self.snapshot.load().as_ref().clone();
         for activity in activities {
-            if let Some(existing) = snapshot
+            if let Some(existing) = next
                 .activities
                 .iter_mut()
                 .find(|entry| entry.id == activity.id)
             {
                 *existing = activity;
             } else {
-                snapshot.activities.push(activity);
+                next.activities.push(activity);
             }
         }
+        self.snapshot.store(Arc::new(next));
     }
 
     pub(crate) fn publish_activity(&self, activity: pi_contract::ActivitySnapshot) {
@@ -438,13 +438,7 @@ impl AgentSessionEventHub {
     ) -> bool {
         let same_stream = match &event {
             AgentEvent::MessageUpdate { stream, .. } => {
-                self.snapshot
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .agent
-                    .streaming_message
-                    .as_ref()
-                    == Some(stream)
+                self.snapshot.load().agent.streaming_message.as_ref() == Some(stream)
             }
             _ => false,
         };
@@ -819,23 +813,22 @@ impl AgentSessionEventHub {
         run_id: Option<String>,
         update: impl FnOnce(&mut AgentSessionSnapshot),
     ) -> u64 {
-        let mut snapshot = self
-            .snapshot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        update(&mut snapshot);
-        snapshot.revision = snapshot.revision.saturating_add(1);
-        // Revision assignment and publication have the same order, including
-        // concurrent queue, shell and plugin producers.
-        let revision = snapshot.revision;
-        let event = RevisionedAgentSessionEvent {
-            revision,
-            run_id: run_id.map(Arc::from),
-            event,
+        let (revision, dispatch) = {
+            let _guard = self.publish_lock.lock();
+            let mut next = self.snapshot.load().as_ref().clone();
+            update(&mut next);
+            next.revision = next.revision.saturating_add(1);
+            let revision = next.revision;
+            self.snapshot.store(Arc::new(next));
+            let event = RevisionedAgentSessionEvent {
+                revision,
+                run_id: run_id.map(Arc::from),
+                event,
+            };
+            let dispatch = self.observers.enqueue(&event);
+            let _ = self.sender.send(event);
+            (revision, dispatch)
         };
-        let dispatch = self.observers.enqueue(&event);
-        let _ = self.sender.send(event);
-        drop(snapshot);
         if dispatch {
             self.observers.dispatch();
         }

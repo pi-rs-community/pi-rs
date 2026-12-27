@@ -1650,11 +1650,7 @@ mod tests {
         assert!(matches!(decoded.as_standard(), Some(Message::User(_))));
         assert!(!decoded.has_raw_backing());
         let reencoded = serde_json::to_value(decoded).unwrap();
-        assert_eq!(reencoded["futureField"], json!({"preserved": true}));
-        assert_eq!(
-            reencoded["content"],
-            json!([{"type": "text", "text": "keep the compact string form"}])
-        );
+        assert_eq!(reencoded, future_standard);
     }
 
     #[test]

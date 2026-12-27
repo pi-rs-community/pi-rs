@@ -12,6 +12,7 @@ extern crate self as pi_session;
 #[doc(hidden)]
 pub use async_trait::async_trait as __plugin_async_trait;
 
+pub(crate) mod actor;
 mod error;
 mod history;
 mod management;

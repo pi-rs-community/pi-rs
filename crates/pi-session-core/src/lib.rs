@@ -56,11 +56,11 @@ pub use provenance::{
     is_seed as is_inherited_context_entry, retain_recent_turns,
 };
 pub use reducer::{
-    EffectiveLaneConfiguration, LaneOperationState, LaneReductionInput, LaneReductionResult,
-    LaneState, LaneStepState, NewestOwnEntryState, OperationTargetState, RecordLogCorruption,
-    RecordLogCorruptionReason, RecordLogSlice, TerminalFailureSource, TerminalFailureState,
-    ToolBatchCallState, ToolBatchState, reduce_lane_operation, reduce_lane_state,
-    validate_record_log,
+    EffectiveLaneConfiguration, LaneAction, LaneEffect, LaneOperationState, LaneReductionInput,
+    LaneReductionResult, LaneState, LaneStepOutcome, LaneStepState, LaneToolIntent,
+    NewestOwnEntryState, OperationTargetState, RecordLogCorruption, RecordLogCorruptionReason,
+    RecordLogSlice, TerminalFailureSource, TerminalFailureState, ToolBatchCallState,
+    ToolBatchState, reduce_lane_operation, reduce_lane_state, validate_record_log,
 };
 pub use repository::{InMemorySessionRepository, SessionRepository};
 pub use runs::{RunOutcome, RunSummary, summarize_main_lane_runs, summarize_runs};

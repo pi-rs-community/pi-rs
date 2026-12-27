@@ -75,9 +75,7 @@ impl Generation {
             let timestamp_ms = now_ms();
             let entry = match draft.view() {
                 SessionBoundaryDraftView::Invalid(_) => {
-                    return Err(SessionError::InvalidEntry(
-                        "invalid boundary draft shape".into(),
-                    ));
+                    return Err(SessionError::invalid_entry("invalid boundary draft shape"));
                 }
                 SessionBoundaryDraftView::Custom(value) => SessionEntry::Custom(value.clone()),
                 SessionBoundaryDraftView::CustomMessage(value) => {
@@ -95,7 +93,7 @@ impl Generation {
                         let start = path
                             .iter()
                             .position(|entry| &entry.id == id)
-                            .ok_or_else(|| SessionError::NotFound(id.clone()))?;
+                            .ok_or_else(|| SessionError::not_found(id.clone()))?;
                         let retained = path[start..]
                             .iter()
                             .map(|entry| entry.id.as_str())
