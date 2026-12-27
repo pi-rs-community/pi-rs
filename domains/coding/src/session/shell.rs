@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(streamed, "red\n");
 
         let (updates, _) = ToolUpdateSink::channel();
-        let tool_result = pi_plugin_bash::BashTool
+        let tool_result = pi_coding_tools::bash::BashTool
             .execute(
                 standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("raw-shell-tool"),

@@ -533,6 +533,91 @@ fn pi_contract_is_zero_bloat_and_pi_plugin_is_deleted() {
 }
 
 #[test]
+fn pi_coding_tools_and_pi_workspace_are_consolidated_and_decoupled_from_session() {
+    let metadata = load_workspace_metadata();
+    let workspace_names = metadata
+        .packages
+        .iter()
+        .filter(|package| metadata.workspace_members.contains(&package.id))
+        .map(|package| package.name.as_str())
+        .collect::<HashSet<_>>();
+
+    assert!(
+        workspace_names.contains("pi-coding-tools"),
+        "expected consolidated `pi-coding-tools` crate in workspace"
+    );
+    for retired in [
+        "pi-tool-support",
+        "pi-plugin-read",
+        "pi-plugin-write",
+        "pi-plugin-edit",
+        "pi-plugin-hashline-edit",
+        "pi-plugin-grep",
+        "pi-plugin-find",
+        "pi-plugin-ls",
+        "pi-plugin-bash",
+        "pi-plugin-powershell",
+        "pi-plugin-tool-images",
+    ] {
+        assert!(
+            !workspace_names.contains(retired),
+            "retired tool micro-crate `{retired}` must be deleted"
+        );
+    }
+
+    let decoupled_roots = named_workspace_packages(&metadata, &["pi-coding-tools", "pi-workspace"])
+        .expect("locate pi-coding-tools and pi-workspace");
+    let session_violations =
+        trace_dependency_violations(&metadata, &decoupled_roots, true, |package| {
+            matches!(
+                package.name.as_str(),
+                "pi-session" | "pi-runtime" | "pi-agent"
+            )
+        })
+        .expect("trace session/runtime/agent dependencies from pi-coding-tools and pi-workspace");
+    assert!(
+        session_violations.is_empty(),
+        "pi-coding-tools and pi-workspace must have zero transitive dependencies on pi-session, pi-runtime, or pi-agent:\n{}",
+        session_violations.join("\n")
+    );
+
+    let tools_roots =
+        named_workspace_packages(&metadata, &["pi-coding-tools"]).expect("locate pi-coding-tools");
+    let icu_violations = trace_dependency_violations(&metadata, &tools_roots, false, |package| {
+        matches!(package.name.as_str(), "icu_collator" | "icu_locale")
+    })
+    .expect("trace icu_collator in pi-coding-tools");
+    assert!(
+        icu_violations.is_empty(),
+        "pi-coding-tools must not pull icu_collator or icu_locale:\n{}",
+        icu_violations.join("\n")
+    );
+
+    let cli_roots = named_workspace_packages(&metadata, &["pi-cli"]).expect("locate pi-cli");
+    let resolve = metadata
+        .resolve
+        .as_ref()
+        .expect("cargo metadata must include resolved graph");
+    let packages_by_id = metadata
+        .packages
+        .iter()
+        .map(|package| (package.id.as_str(), package))
+        .collect::<HashMap<_, _>>();
+    if let Some(node) = resolve.nodes.iter().find(|node| node.id == cli_roots[0].id) {
+        for dep in &node.deps {
+            if dep.uses(false).next().is_some()
+                && let Some(target) = packages_by_id.get(dep.pkg.as_str())
+            {
+                assert_ne!(
+                    target.name, "pi-coding-tools",
+                    "pi-cli normal dependencies must access tools through pi-coding / FrozenRegistries, not directly via pi-coding-tools"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn headless_products_exclude_tui_plugins() {
     let workspace = workspace_root();
     let forbidden = ["pi-plugin-tidy", "pi-plugin-starline"];

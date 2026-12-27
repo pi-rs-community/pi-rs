@@ -23,7 +23,42 @@ use tokio::sync::mpsc;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub const MAX_OUTPUT_LINES: usize = 2_000;
+pub const MAX_PERSISTED_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+pub const UNIX_TERMINATE_GRACE_PERIOD: Duration = Duration::from_millis(300);
 const CAPTURE_TAIL_BYTES: usize = 2 * MAX_OUTPUT_BYTES;
+
+static PERSISTED_TEMP_LOGS: LazyLock<Mutex<Vec<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Removes temporary full-output log files created by `pi-shell` during this process lifetime.
+pub fn cleanup_persisted_temp_logs() -> usize {
+    cleanup_persisted_temp_logs_matching(|_| true)
+}
+
+fn cleanup_persisted_temp_logs_matching(mut predicate: impl FnMut(&Path) -> bool) -> usize {
+    let to_remove = {
+        let mut guard = PERSISTED_TEMP_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut matched = Vec::new();
+        guard.retain(|path| {
+            if predicate(path) {
+                matched.push(path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        matched
+    };
+    let mut removed = 0usize;
+    for path in to_remove {
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellStream {
@@ -264,6 +299,7 @@ impl DetachedShell {
         let mut status = None;
         let mut shell_exit_after = None;
         let mut idle_deadline = None;
+        let mut kill_deadline: Option<tokio::time::Instant> = None;
         let mut flush_deadline: Option<tokio::time::Instant> = None;
         let mut last_flush = std::time::Instant::now();
         let mut dirty = false;
@@ -276,11 +312,22 @@ impl DetachedShell {
                 biased;
                 () = cancel.wait(), if !cancelled && !timed_out => {
                     cancelled = true;
-                    self.process_tree.terminate();
-                    let _ = self.child.start_kill();
+                    if self.process_tree.request_terminate() {
+                        kill_deadline = Some(tokio::time::Instant::now() + UNIX_TERMINATE_GRACE_PERIOD);
+                    } else {
+                        let _ = self.child.start_kill();
+                    }
                 }
                 () = wait_deadline(self.deadline), if self.deadline.is_some() && !cancelled && !timed_out => {
                     timed_out = true;
+                    if self.process_tree.request_terminate() {
+                        kill_deadline = Some(tokio::time::Instant::now() + UNIX_TERMINATE_GRACE_PERIOD);
+                    } else {
+                        let _ = self.child.start_kill();
+                    }
+                }
+                () = wait_deadline(kill_deadline), if kill_deadline.is_some() && status.is_none() => {
+                    kill_deadline = None;
                     self.process_tree.terminate();
                     let _ = self.child.start_kill();
                 }
@@ -570,6 +617,7 @@ async fn execute_launch_outcome(
     let mut status = None;
     let mut shell_exit_after = None;
     let mut idle_deadline = None;
+    let mut kill_deadline: Option<tokio::time::Instant> = None;
     loop {
         if status.is_some() && !chunks_open {
             break;
@@ -578,11 +626,22 @@ async fn execute_launch_outcome(
             biased;
             () = request.abort_signal.wait(), if !cancelled && !timed_out => {
                 cancelled = true;
-                process_tree.terminate();
-                let _ = child.start_kill();
+                if process_tree.request_terminate() {
+                    kill_deadline = Some(tokio::time::Instant::now() + UNIX_TERMINATE_GRACE_PERIOD);
+                } else {
+                    let _ = child.start_kill();
+                }
             }
             () = wait_deadline(deadline), if deadline.is_some() && !cancelled && !timed_out => {
                 timed_out = true;
+                if process_tree.request_terminate() {
+                    kill_deadline = Some(tokio::time::Instant::now() + UNIX_TERMINATE_GRACE_PERIOD);
+                } else {
+                    let _ = child.start_kill();
+                }
+            }
+            () = wait_deadline(kill_deadline), if kill_deadline.is_some() && status.is_none() => {
+                kill_deadline = None;
                 process_tree.terminate();
                 let _ = child.start_kill();
             }
@@ -848,61 +907,130 @@ fn shell_path_exists(path: &Path) -> bool {
 }
 
 fn executable_on_path(name: &str) -> Option<PathBuf> {
-    type PathCacheKey = (Option<OsString>, String);
+    type PathCacheKey = (Option<OsString>, Option<OsString>, String);
     type PathCacheMap = HashMap<PathCacheKey, Option<PathBuf>>;
     static PATH_CACHE: LazyLock<Mutex<PathCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     let path_env = std::env::var_os("PATH");
-    let cache_key = (path_env, name.to_owned());
+    let pathext_env = if cfg!(windows) {
+        std::env::var_os("PATHEXT")
+    } else {
+        None
+    };
+    let cache_key = (path_env.clone(), pathext_env.clone(), name.to_owned());
     if let Ok(cache) = PATH_CACHE.lock()
         && let Some(cached) = cache.get(&cache_key)
     {
         return cached.clone();
     }
-    let resolved = resolve_executable_on_path_uncached(name);
+    let platform = if cfg!(windows) {
+        ShellPlatform::Windows
+    } else {
+        ShellPlatform::Unix
+    };
+    let resolved =
+        resolve_executable_in_paths(name, path_env.as_deref(), pathext_env.as_deref(), platform);
     if let Ok(mut cache) = PATH_CACHE.lock() {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
         cache.insert(cache_key, resolved.clone());
     }
     resolved
 }
 
-fn resolve_executable_on_path_uncached(name: &str) -> Option<PathBuf> {
-    if cfg!(windows) {
-        let where_executable = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .map(|root| root.join("System32").join("where.exe"))
-            .filter(|path| shell_path_exists(path))
-            .unwrap_or_else(|| PathBuf::from("where"));
-        let output = std::process::Command::new(where_executable)
-            .arg(name)
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
+fn is_executable_candidate(path: &Path, platform: ShellPlatform) -> bool {
+    match platform {
+        ShellPlatform::Windows => match std::fs::symlink_metadata(path) {
+            Ok(meta) => !meta.is_dir(),
+            Err(_) => false,
+        },
+        ShellPlatform::Unix => {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            if !meta.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
         }
-        let decoded = String::from_utf8_lossy(&output.stdout);
-        let first = decoded
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())?;
-        let candidate = PathBuf::from(first);
-        return shell_path_exists(&candidate).then_some(candidate);
     }
+}
 
-    let output = std::process::Command::new("which")
-        .arg(name)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+fn resolve_executable_in_paths(
+    name: &str,
+    path_env: Option<&OsStr>,
+    pathext_env: Option<&OsStr>,
+    platform: ShellPlatform,
+) -> Option<PathBuf> {
+    if name.is_empty() {
         return None;
     }
-    let decoded = String::from_utf8_lossy(&output.stdout);
-    decoded
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(PathBuf::from)
+    let name_path = Path::new(name);
+    if name_path.components().count() > 1 {
+        return is_executable_candidate(name_path, platform).then(|| name_path.to_path_buf());
+    }
+    let path_env = path_env?;
+    let pathexts: Vec<String> = if platform == ShellPlatform::Windows {
+        let raw = pathext_env
+            .and_then(|val| val.to_str())
+            .unwrap_or(".COM;.EXE;.BAT;.CMD");
+        raw.split(';')
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| {
+                if ext.starts_with('.') {
+                    ext.to_string()
+                } else {
+                    format!(".{ext}")
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let has_extension = name_path.extension().is_some();
+
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if platform == ShellPlatform::Unix || has_extension {
+            let direct = dir.join(name);
+            if is_executable_candidate(&direct, platform) {
+                return Some(direct);
+            }
+        }
+        if platform == ShellPlatform::Windows {
+            for ext in &pathexts {
+                let candidate = dir.join(format!("{name}{ext}"));
+                if is_executable_candidate(&candidate, platform) {
+                    return Some(candidate);
+                }
+                let lower = ext.to_ascii_lowercase();
+                if lower != *ext {
+                    let lower_candidate = dir.join(format!("{name}{lower}"));
+                    if is_executable_candidate(&lower_candidate, platform) {
+                        return Some(lower_candidate);
+                    }
+                }
+            }
+            if !has_extension {
+                let direct = dir.join(name);
+                if is_executable_candidate(&direct, platform) {
+                    return Some(direct);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn format_io_error(error: &std::io::Error) -> String {
@@ -1087,12 +1215,13 @@ impl Utf8ChunkDecoder {
     }
 }
 
-#[derive(Default)]
 struct OutputCapture {
     tail: TailCapture,
     buffered: Vec<u8>,
     full_output: Option<BufWriter<tokio::fs::File>>,
     full_output_path: Option<PathBuf>,
+    persisted_bytes: usize,
+    persist_cap_bytes: usize,
     received_bytes: usize,
     total_bytes: usize,
     newline_count: usize,
@@ -1101,13 +1230,41 @@ struct OutputCapture {
     output_file_prefix: String,
 }
 
+impl Default for OutputCapture {
+    fn default() -> Self {
+        Self {
+            tail: TailCapture::default(),
+            buffered: Vec::new(),
+            full_output: None,
+            full_output_path: None,
+            persisted_bytes: 0,
+            persist_cap_bytes: MAX_PERSISTED_OUTPUT_BYTES,
+            received_bytes: 0,
+            total_bytes: 0,
+            newline_count: 0,
+            last_byte: None,
+            last_line_bytes: 0,
+            output_file_prefix: String::new(),
+        }
+    }
+}
+
 impl OutputCapture {
     fn new(policy: CapturePolicy, output_file_prefix: String) -> Self {
+        Self::new_with_persist_cap(policy, output_file_prefix, MAX_PERSISTED_OUTPUT_BYTES)
+    }
+
+    fn new_with_persist_cap(
+        policy: CapturePolicy,
+        output_file_prefix: String,
+        persist_cap_bytes: usize,
+    ) -> Self {
         Self {
             tail: TailCapture {
                 policy,
                 ..Default::default()
             },
+            persist_cap_bytes,
             output_file_prefix,
             ..Default::default()
         }
@@ -1130,10 +1287,15 @@ impl OutputCapture {
         }
 
         if let Some(output) = self.full_output.as_mut() {
-            output
-                .write_all(bytes)
-                .await
-                .map_err(|error| ShellError::Process(error.to_string()))?;
+            let remaining = self.persist_cap_bytes.saturating_sub(self.persisted_bytes);
+            if remaining > 0 {
+                let slice = &bytes[..bytes.len().min(remaining)];
+                output
+                    .write_all(slice)
+                    .await
+                    .map_err(|error| ShellError::Process(error.to_string()))?;
+                self.persisted_bytes += slice.len();
+            }
         } else {
             self.buffered.extend_from_slice(bytes);
             if self.should_persist() {
@@ -1189,11 +1351,19 @@ impl OutputCapture {
         let (output, path) = temporary
             .keep()
             .map_err(|error| ShellError::Process(error.error.to_string()))?;
+        PERSISTED_TEMP_LOGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(path.clone());
         let mut output = BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(output));
-        output
-            .write_all(&self.buffered)
-            .await
-            .map_err(|error| ShellError::Process(error.to_string()))?;
+        let initial_len = self.buffered.len().min(self.persist_cap_bytes);
+        if initial_len > 0 {
+            output
+                .write_all(&self.buffered[..initial_len])
+                .await
+                .map_err(|error| ShellError::Process(error.to_string()))?;
+            self.persisted_bytes = initial_len;
+        }
         self.buffered.clear();
         self.full_output = Some(output);
         self.full_output_path = Some(path);
@@ -2501,5 +2671,162 @@ setInterval(() => {}, 60000);
             saw_in_callback,
             "quiet burst must be delivered to on_update callback before exit"
         );
+    }
+
+    #[test]
+    fn pure_rust_path_lookup_resolves_executables_and_pathext_without_subprocesses() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_a = dir.path().join("bin-a");
+        let bin_b = dir.path().join("bin-b");
+        std::fs::create_dir_all(&bin_a).unwrap();
+        std::fs::create_dir_all(&bin_b).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = bin_a.join("mytool");
+            std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let real_exec = bin_b.join("mytool");
+            std::fs::write(&real_exec, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&real_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let joined = std::env::join_paths([&bin_a, &bin_b]).unwrap();
+            let found =
+                resolve_executable_in_paths("mytool", Some(&joined), None, ShellPlatform::Unix);
+            assert_eq!(found, Some(real_exec));
+        }
+
+        let win_cmd = bin_b.join("demo.CMD");
+        std::fs::write(&win_cmd, "@echo off\r\n").unwrap();
+        let joined = std::env::join_paths([&bin_a, &bin_b]).unwrap();
+        let found_win = resolve_executable_in_paths(
+            "demo",
+            Some(&joined),
+            Some(OsStr::new(".EXE;.CMD")),
+            ShellPlatform::Windows,
+        );
+        assert_eq!(found_win, Some(win_cmd));
+    }
+
+    #[tokio::test]
+    async fn persisted_temp_log_caps_at_limit_and_cleans_up_tracked_logs() {
+        let mut capture = OutputCapture::new_with_persist_cap(
+            CapturePolicy::Raw,
+            "pi-cap-test-".into(),
+            128 * 1024,
+        );
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..4 {
+            capture.push(&chunk).await.unwrap();
+        }
+        capture.finish().await.unwrap();
+        let log_path = capture
+            .full_output_path
+            .clone()
+            .expect("persisted log path");
+        let on_disk_len = std::fs::metadata(&log_path).unwrap().len();
+        assert_eq!(
+            on_disk_len,
+            128 * 1024,
+            "temp log must cap at configured byte limit"
+        );
+        assert_eq!(
+            capture.total_bytes,
+            256 * 1024,
+            "logical total_bytes remains exact"
+        );
+
+        let removed = cleanup_persisted_temp_logs_matching(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("pi-cap-test-"))
+        });
+        assert_eq!(removed, 1);
+        assert!(
+            !log_path.exists(),
+            "cleanup_persisted_temp_logs must unlink persisted logs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_cancellation_grants_sigterm_grace_before_sigkill() {
+        let dir = tempfile::tempdir().unwrap();
+        let ready_file = dir.path().join("ready");
+        let cleaned_file = dir.path().join("cleaned");
+        let (abort, signal) = AbortHandle::new();
+        let cmd = format!(
+            "trap 'printf ok > \"{}\"; exit 0' TERM; printf 1 > \"{}\"; while :; do sleep 0.02; done",
+            cleaned_file.display(),
+            ready_file.display()
+        );
+        let task = tokio::spawn(execute(ShellRequest {
+            command: cmd,
+            cwd: dir.path().to_path_buf(),
+            timeout: None,
+            shell_path: Some("/bin/sh".into()),
+            abort_signal: signal,
+            on_chunk: None,
+        }));
+        for _ in 0..100 {
+            if ready_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready_file.exists(), "child shell should arm trap");
+        abort.abort();
+        let res = task.await.unwrap().unwrap();
+        assert!(res.cancelled);
+        assert_eq!(
+            std::fs::read_to_string(&cleaned_file).ok().as_deref(),
+            Some("ok"),
+            "child process must receive SIGTERM grace period before SIGKILL"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn abort_does_not_advance_to_next_command_or_emit_shell_signal_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let next_file = dir.path().join("ran_next");
+        for iter in 0..15 {
+            let ready_file = dir.path().join(format!("ready_{iter}"));
+            let (abort, signal) = AbortHandle::new();
+            let cmd = format!(
+                "printf '1\\n'; printf 1 > \"{}\"; sleep 30; printf 'RAN_NEXT' > \"{}\"",
+                ready_file.display(),
+                next_file.display()
+            );
+            let task = tokio::spawn(execute(ShellRequest {
+                command: cmd,
+                cwd: dir.path().to_path_buf(),
+                timeout: None,
+                shell_path: None,
+                abort_signal: signal,
+                on_chunk: None,
+            }));
+            for _ in 0..200 {
+                if ready_file.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            assert!(ready_file.exists(), "iteration {iter} did not reach sleep");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            abort.abort();
+            let res = task.await.unwrap().unwrap();
+            assert!(res.cancelled, "iteration {iter} must report cancelled");
+            assert!(
+                !next_file.exists(),
+                "iteration {iter} advanced past aborted foreground command!"
+            );
+            assert_eq!(
+                res.output, "1\n",
+                "iteration {iter} leaked post-signal shell diagnostic noise into output"
+            );
+        }
     }
 }

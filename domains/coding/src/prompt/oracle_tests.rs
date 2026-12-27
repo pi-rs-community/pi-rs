@@ -52,14 +52,14 @@ fn tool_declarations_match_current_pi_oracle() {
     .unwrap();
     let codemode = builder.freeze().tool("codemode").unwrap();
     let specs = [
-        pi_plugin_read::ReadTool.spec(),
-        pi_plugin_bash::BashTool.spec(),
-        pi_plugin_powershell::PowerShellTool.spec(),
-        pi_plugin_edit::EditTool.spec(),
-        pi_plugin_write::WriteTool.spec(),
-        pi_plugin_grep::GrepTool.spec(),
-        pi_plugin_find::FindTool.spec(),
-        pi_plugin_ls::LsTool.spec(),
+        pi_coding_tools::read::ReadTool.spec(),
+        pi_coding_tools::bash::BashTool.spec(),
+        pi_coding_tools::powershell::PowerShellTool.spec(),
+        pi_coding_tools::edit::EditTool.spec(),
+        pi_coding_tools::write::WriteTool.spec(),
+        pi_coding_tools::grep::GrepTool.spec(),
+        pi_coding_tools::find::FindTool.spec(),
+        pi_coding_tools::ls::LsTool.spec(),
         codemode.spec(),
         pi_plugin_tool_search::tool_search_tool().spec(),
     ];

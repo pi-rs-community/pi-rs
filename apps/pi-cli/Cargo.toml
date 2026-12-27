@@ -54,10 +54,7 @@ pi-rpc.workspace = true
 pi-permissions.workspace = true
 pi-core.workspace = true
 pi-media.workspace = true
-pi-tool-support.workspace = true
-pi-plugin-edit.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
-pi-plugin-hashline-edit.workspace = true
 pi-plugin-manager = { workspace = true, features = ["authoring"] }
 pi-mcp.workspace = true
 pi-plugin-mcp.workspace = true
@@ -101,7 +98,7 @@ rustix = { version = "1", features = ["fs", "termios", "process"] }
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
 pi-bench = { path = "../../crates/pi-bench" }
-pi-plugin-bash.workspace = true
+pi-coding-tools.workspace = true
 pi-plugin-codemode.workspace = true
 pi-plugin-skills.workspace = true
 pi-plugin-subagents.workspace = true

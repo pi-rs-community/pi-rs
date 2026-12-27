@@ -18,7 +18,7 @@ members = [
     "crates/pi-shell",
     "domains/coding/settings",
     "domains/coding/workspace",
-    "domains/coding/tool-support",
+    "domains/coding/tools",
     "domains/coding",
     "domains/coding/eval",
     "domains/daemon",
@@ -39,7 +39,6 @@ members = [
     "plugins/features/pi-plugin-budget",
     "plugins/features/pi-plugin-mcp",
     "plugins/features/pi-plugin-memory",
-    "plugins/features/pi-plugin-tool-images",
     "plugins/features/pi-plugin-tool-search",
     "bindings/pi-napi",
     "plugins/features/pi-plugin-prompts",
@@ -60,16 +59,7 @@ members = [
     "plugins/providers/pi-plugin-openrouter",
     "plugins/providers/pi-plugin-copilot",
     "plugins/providers/pi-plugin-bedrock",
-    "domains/coding/plugins/core/pi-plugin-read",
-    "domains/coding/plugins/core/pi-plugin-write",
-    "domains/coding/plugins/core/pi-plugin-edit",
-    "domains/coding/plugins/core/pi-plugin-bash",
-    "domains/coding/plugins/core/pi-plugin-powershell",
-    "domains/coding/plugins/core/pi-plugin-grep",
-    "domains/coding/plugins/core/pi-plugin-find",
-    "domains/coding/plugins/core/pi-plugin-ls",
     "domains/coding/plugins/features/pi-plugin-workspace",
-    "domains/coding/plugins/features/pi-plugin-hashline-edit",
     "domains/coding/plugins/features/pi-plugin-codemode",
     "domains/coding/plugins/features/pi-plugin-session-transfer",
     "domains/coding/plugins/features/pi-plugin-memory-hermes",
@@ -159,7 +149,6 @@ pi-plugin-feishu = { path = "domains/daemon/plugins/channels/pi-plugin-feishu" }
 pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }
 pi-plugin-memory = { path = "plugins/features/pi-plugin-memory" }
-pi-plugin-tool-images = { path = "plugins/features/pi-plugin-tool-images" }
 pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }
 pi-plugin-prompts = { path = "plugins/features/pi-plugin-prompts" }
 pi-plugin-skills = { path = "plugins/features/pi-plugin-skills" }
@@ -179,17 +168,8 @@ pi-plugin-azure-openai = { path = "plugins/providers/pi-plugin-azure-openai" }
 pi-plugin-openrouter = { path = "plugins/providers/pi-plugin-openrouter" }
 pi-plugin-copilot = { path = "plugins/providers/pi-plugin-copilot" }
 pi-plugin-bedrock = { path = "plugins/providers/pi-plugin-bedrock" }
-pi-tool-support = { path = "domains/coding/tool-support" }
-pi-plugin-read = { path = "domains/coding/plugins/core/pi-plugin-read" }
-pi-plugin-write = { path = "domains/coding/plugins/core/pi-plugin-write" }
-pi-plugin-edit = { path = "domains/coding/plugins/core/pi-plugin-edit" }
-pi-plugin-bash = { path = "domains/coding/plugins/core/pi-plugin-bash" }
-pi-plugin-powershell = { path = "domains/coding/plugins/core/pi-plugin-powershell" }
-pi-plugin-grep = { path = "domains/coding/plugins/core/pi-plugin-grep" }
-pi-plugin-find = { path = "domains/coding/plugins/core/pi-plugin-find" }
-pi-plugin-ls = { path = "domains/coding/plugins/core/pi-plugin-ls" }
+pi-coding-tools = { path = "domains/coding/tools" }
 pi-plugin-workspace = { path = "domains/coding/plugins/features/pi-plugin-workspace" }
-pi-plugin-hashline-edit = { path = "domains/coding/plugins/features/pi-plugin-hashline-edit" }
 pi-plugin-codemode = { path = "domains/coding/plugins/features/pi-plugin-codemode" }
 pi-plugin-session-transfer = { path = "domains/coding/plugins/features/pi-plugin-session-transfer" }
 pi-plugin-memory-hermes = { path = "domains/coding/plugins/features/pi-plugin-memory-hermes" }
@@ -248,10 +228,7 @@ opt-level = 3
 [profile.release.package.ignore]
 opt-level = 3
 
-[profile.release.package.pi-plugin-grep]
-opt-level = 3
-
-[profile.release.package.pi-plugin-find]
+[profile.release.package.pi-coding-tools]
 opt-level = 3
 
 [profile.release.package.djs-core]

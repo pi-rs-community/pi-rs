@@ -574,6 +574,10 @@ impl Tool for ScopedTool {
         self.inner.security_profile(args)
     }
 
+    fn supports_preview_diff(&self) -> bool {
+        self.allowed && self.inner.supports_preview_diff()
+    }
+
     fn preview_diff(
         &self,
         cwd: &std::path::Path,
@@ -674,6 +678,11 @@ pub trait Tool: Send + Sync {
     /// Returns declarative side-effect and target-path/command metadata for permission policy.
     fn security_profile(&self, _args: &RawValue) -> ToolSecurityProfile {
         ToolSecurityProfile::default()
+    }
+
+    /// Whether this tool produces inline unified diff previews prior to completion.
+    fn supports_preview_diff(&self) -> bool {
+        false
     }
 
     /// Computes an optional streaming or pre-execution unified diff preview without mutating disk.

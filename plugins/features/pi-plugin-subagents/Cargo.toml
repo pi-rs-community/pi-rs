@@ -22,13 +22,10 @@ uuid = { version = "1.18.1", features = ["v7"] }
 pi-provider-core.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 pi-agent.workspace = true
-pi-plugin-find.workspace = true
-pi-plugin-grep.workspace = true
-pi-plugin-ls.workspace = true
-pi-plugin-read.workspace = true
+pi-coding-tools.workspace = true
 pi-plugin-skills.workspace = true
 pi-runtime.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true
-pi-workspace = { workspace = true, features = ["plugin", "session"] }
+pi-workspace = { workspace = true, features = ["plugin"] }
 tempfile = "3.21.0"

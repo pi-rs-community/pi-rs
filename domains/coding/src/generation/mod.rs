@@ -111,17 +111,7 @@ fn subagent_overlay_excludes_mcp(
     let Some(allowed) = overlay.allowed_tools() else {
         return false;
     };
-    const NON_MCP_FIRST_PARTY_TOOLS: &[&str] = &[
-        "read",
-        "write",
-        "edit",
-        "bash",
-        "powershell",
-        "bg_task",
-        "grep",
-        "find",
-        "ls",
-        "hashline_edit",
+    const NON_MCP_FEATURE_TOOLS: &[&str] = &[
         "spawn_agent",
         "send_message",
         "followup_task",
@@ -139,9 +129,10 @@ fn subagent_overlay_excludes_mcp(
         "wiki_note_save",
         "schedule",
     ];
-    allowed
-        .iter()
-        .all(|name| NON_MCP_FIRST_PARTY_TOOLS.contains(&name.as_str()))
+    allowed.iter().all(|name| {
+        pi_coding_tools::is_first_party_coding_tool(name.as_str())
+            || NON_MCP_FEATURE_TOOLS.contains(&name.as_str())
+    })
 }
 
 #[derive(Clone)]
@@ -161,7 +152,7 @@ pub struct ProductSessionFactory {
     dynamic_mcp: DynamicMcpRegistry,
     base_tool_scopes: BaseToolSelectionScopes,
     subagents: SubagentRuntime,
-    background_tasks: Arc<pi_tool_support::background::BackgroundTaskRegistry>,
+    background_tasks: Arc<pi_coding_tools::support::background::BackgroundTaskRegistry>,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     budget_origin_override: Option<String>,
     permission_controller: Option<Arc<pi_permissions::InteractivePermissionController>>,
@@ -197,7 +188,9 @@ impl ProductSessionFactory {
             dynamic_mcp: DynamicMcpRegistry::default(),
             base_tool_scopes: BaseToolSelectionScopes::default(),
             subagents: SubagentRuntime::default(),
-            background_tasks: Arc::new(pi_tool_support::background::BackgroundTaskRegistry::new()),
+            background_tasks: Arc::new(
+                pi_coding_tools::support::background::BackgroundTaskRegistry::new(),
+            ),
             budget_service,
             budget_origin_override: None,
             permission_controller: None,

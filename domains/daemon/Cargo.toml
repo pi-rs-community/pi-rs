@@ -21,26 +21,18 @@ pi-media.workspace = true
 pi-permissions.workspace = true
 pi-channel-sdk.workspace = true
 pi-contract.workspace = true
-pi-plugin-bash.workspace = true
+pi-coding-tools.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
-pi-plugin-edit.workspace = true
-pi-plugin-find.workspace = true
-pi-plugin-grep.workspace = true
-pi-plugin-hashline-edit.workspace = true
-pi-plugin-ls.workspace = true
 pi-mcp.workspace = true
 pi-plugin-memory.workspace = true
-pi-plugin-powershell.workspace = true
-pi-plugin-read.workspace = true
 pi-plugin-schedule.workspace = true
 pi-plugin-session-transfer.workspace = true
 pi-plugin-workspace.workspace = true
-pi-plugin-write.workspace = true
 pi-rpc.workspace = true
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-settings.workspace = true
-pi-workspace = { workspace = true, features = ["plugin", "session"] }
+pi-workspace = { workspace = true, features = ["plugin"] }
 regex.workspace = true
 ring = "0.17.14"
 rustls.workspace = true
@@ -54,6 +46,7 @@ unicode-normalization = "0.1.25"
 uuid = { workspace = true, features = ["v4", "v7"] }
 
 [dev-dependencies]
+pi-plugin-manager = { workspace = true, default-features = false, features = ["abi"] }
 pi-provider-core.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true

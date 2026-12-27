@@ -10,14 +10,7 @@ publish = false
 async-trait.workspace = true
 pi-core.workspace = true
 pi-contract.workspace = true
-pi-plugin-bash.workspace = true
-pi-plugin-edit.workspace = true
-pi-plugin-find.workspace = true
-pi-plugin-grep.workspace = true
-pi-plugin-ls.workspace = true
-pi-plugin-read.workspace = true
-pi-plugin-write.workspace = true
-pi-tool-support.workspace = true
+pi-coding-tools.workspace = true
 pi-workspace = { workspace = true, features = ["plugin"] }
 serde.workspace = true
 serde_json.workspace = true

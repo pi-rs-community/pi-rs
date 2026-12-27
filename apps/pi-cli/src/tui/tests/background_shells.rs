@@ -248,11 +248,11 @@ fn background_task_queued_steer_panel_shows_ctrl_b_hint_while_running() {
 async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
     use pi_agent::AgentOptions;
     use pi_coding::CreateSessionOptionsWorkspaceExt;
-    use pi_contract::{ActivityStatus, PluginContext, PresentationMode};
-    use pi_core::ToolCall;
-    use pi_plugin_bash::{
+    use pi_coding_tools::bash::{
         BackgroundTaskRegistry, BackgroundTasksPlugin, BashToolOptions, ConfiguredBashPlugin,
     };
+    use pi_contract::{ActivityStatus, PluginContext, PresentationMode};
+    use pi_core::ToolCall;
     use pi_session::{
         PiPluginContext, PluginContextBinding, SessionError, SessionGenerationFactory,
     };
@@ -635,12 +635,12 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
 async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
     use pi_agent::AgentOptions;
     use pi_coding::CreateSessionOptionsWorkspaceExt;
+    use pi_coding_tools::bash::{BackgroundTaskRegistry, BackgroundTasksPlugin};
     use pi_contract::{
         ActivityStatus, PluginContext, PresentationMode, Tool, ToolContext, ToolError,
         ToolUpdateSink,
     };
     use pi_core::{ToolCall, ToolExecutionMode, ToolResult, ToolSpec};
-    use pi_plugin_bash::{BackgroundTaskRegistry, BackgroundTasksPlugin};
     use pi_plugin_codemode::{CodemodeOptions, ConfiguredCodemodePlugin};
     use pi_session::{
         PiPluginContext, PluginContextBinding, SessionError, SessionGenerationFactory,

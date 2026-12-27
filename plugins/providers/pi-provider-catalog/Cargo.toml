@@ -31,5 +31,5 @@ tokio.workspace = true
 
 [dev-dependencies]
 axum = "0.8"
-pi-plugin-tool-images.workspace = true
+pi-media = { workspace = true, features = ["plugin"] }
 tempfile = "3.21.0"

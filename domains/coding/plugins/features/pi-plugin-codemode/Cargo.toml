@@ -17,7 +17,7 @@ djs-prelude = { git = "https://github.com/earendil-works/djs", rev = "21eda41a02
 pi-core.workspace = true
 pi-contract.workspace = true
 pi-plugin-tool-search.workspace = true
-pi-tool-support.workspace = true
+pi-coding-tools.workspace = true
 serde_json.workspace = true
 serde_stacker.workspace = true
 serde.workspace = true

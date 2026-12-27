@@ -117,7 +117,7 @@ impl Tool for SkillTool {
                 "Hermes invocation state is unavailable. Start this execution with the matching Hermes plugin; recreate a review after reloading its generation.".into(),
             ));
         }
-        let cwd = pi_tool_support::require_tool_cwd(&context)?;
+        let cwd = pi_coding_tools::support::require_tool_cwd(&context)?;
         self.skills.bind_project(&cwd);
         let mapped = match self.operation {
             SkillOperation::View => json!({

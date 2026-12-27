@@ -137,7 +137,7 @@ mod tests {
 
     #[tokio::test]
     async fn host_creates_independent_unsaved_sessions() {
-        use pi_workspace::CreateSessionOptionsWorkspaceExt;
+        use crate::CreateSessionOptionsWorkspaceExt;
         let directory = tempfile::tempdir().unwrap();
         let agent_dir = directory.path().join("agent");
         let host = Pi::builder(config(directory.path(), &agent_dir))
@@ -177,7 +177,7 @@ mod tests {
 
     #[tokio::test]
     async fn host_exposes_project_trust_before_loading_project_skills() {
-        use pi_workspace::CreateSessionOptionsWorkspaceExt;
+        use crate::CreateSessionOptionsWorkspaceExt;
         let directory = tempfile::tempdir().unwrap();
         let skill = directory.path().join(".pi/skills/desktop-probe");
         std::fs::create_dir_all(&skill).unwrap();

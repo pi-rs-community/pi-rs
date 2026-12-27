@@ -1,0 +1,35 @@
+[package]
+name = "pi-coding-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+globset = "0.4.16"
+grep-regex = "0.1.14"
+grep-searcher = "0.1.17"
+ignore = "0.4.23"
+memchr.workspace = true
+pi-contract.workspace = true
+pi-core.workspace = true
+pi-media = { workspace = true, features = ["plugin"] }
+pi-shell.workspace = true
+pi-workspace = { workspace = true, features = ["plugin"] }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"] }
+unicode-normalization = "0.1.24"
+url.workspace = true
+xxhash-rust = { version = "0.8.15", features = ["xxh32"] }
+
+[dev-dependencies]
+base64.workspace = true
+image = { version = "0.25.8", default-features = false, features = ["png"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

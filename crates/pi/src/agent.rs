@@ -307,8 +307,7 @@ impl AgentBuilder {
         }
         #[cfg(feature = "tool-images")]
         if self.normalize_tool_images {
-            builder =
-                builder.plugin_factory(pi_plugin_tool_images::ToolResultImageNormalizer::default);
+            builder = builder.plugin_factory(pi_media::plugin::ToolResultImageNormalizer::default);
         }
         for transform in self.harness_transforms {
             builder = transform(builder);

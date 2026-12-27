@@ -6,6 +6,8 @@ use std::sync::Arc;
 use pi_channel_sdk::{
     ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
 };
+use pi_coding_tools::CodingToolset;
+use pi_coding_tools::bash::BashToolOptions;
 use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
@@ -18,16 +20,7 @@ use pi_daemon_kernel::{
     SignalOutputTarget, SignalReplyPolicy, read_private_file_bounded,
 };
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
-use pi_plugin_bash::{BashToolOptions, ConfiguredBashPlugin};
-use pi_plugin_edit::EditPlugin;
-use pi_plugin_find::FindPlugin;
-use pi_plugin_grep::ConfiguredGrepPlugin;
-use pi_plugin_hashline_edit::HashlineEditPlugin;
-use pi_plugin_ls::LsPlugin;
-use pi_plugin_powershell::PowerShellPlugin;
-use pi_plugin_read::ConfiguredReadPlugin;
 use pi_plugin_workspace::NamedWorkspacePreset;
-use pi_plugin_write::WritePlugin;
 
 use super::tool_fence::{
     DaemonBoundTool, DaemonDynamicScheduleTool, DaemonDynamicThreadContextTool, PathArgMode,
@@ -208,21 +201,13 @@ impl Plugin for DaemonSessionPlugin {
         // 4. Override builtin filesystem & shell tools with `DaemonBoundTool` wrappers so mid-turn
         //    `workspace_enter` promotions immediately rebind `cwd` / `WorkspaceSnapshot`, enforce
         //    symlink-safe `confine_to_roots`, and propagate `RunOutboxContext` + `chain_depth`.
-        let mut builtin_plugins: Vec<Arc<dyn Plugin>> = vec![
-            Arc::new(
-                ConfiguredReadPlugin::new(self.auto_resize_images).with_hashline(self.has_hashline),
-            ),
-            Arc::new(ConfiguredGrepPlugin::new(self.has_hashline)),
-            Arc::new(FindPlugin),
-            Arc::new(LsPlugin),
-            Arc::new(WritePlugin),
-            Arc::new(EditPlugin),
-            Arc::new(ConfiguredBashPlugin::new(self.bash_options.clone())),
-            Arc::new(PowerShellPlugin),
-        ];
-        if self.has_hashline {
-            builtin_plugins.push(Arc::new(HashlineEditPlugin));
-        }
+        let builtin_plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(
+            CodingToolset::new()
+                .with_auto_resize_images(self.auto_resize_images)
+                .with_hashline(self.has_hashline)
+                .with_powershell(true)
+                .with_bash_options(self.bash_options.clone()),
+        )];
         let (_driver, builtin_registries) =
             RegistriesBuilder::new().register_plugins(builtin_plugins)?;
 

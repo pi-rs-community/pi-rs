@@ -27,6 +27,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
+use pi_coding_tools::support::background::{
+    BackgroundTaskHandle, BackgroundTaskOutcome, BackgroundTaskRegistry, BackgroundTaskSpec,
+    INITIAL_TAIL_MAX_BYTES, INITIAL_TAIL_MAX_LINES, PREVIEW_TAIL_MAX_BYTES, PREVIEW_TAIL_MAX_LINES,
+    SETTLED_TAIL_MAX_BYTES, SETTLED_TAIL_MAX_LINES, bound_tail, truncate_single_line, unix_now_ms,
+};
 use pi_contract::{
     ActivityStatus, AgentPluginContext, AgentSettledEvent, DetachedNestedGuard, ModelsContext,
     NestedToolExecutor, NestedToolResult, NoticeLevel, Plugin, PluginError, RegisterContext,
@@ -38,11 +43,6 @@ use pi_core::{
     AbortHandle, AbortSignal, ConstrainedSampling, ContentBlock, DetachHandle, DetachSignal,
     GrammarFormat, PluginId, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec,
     ToolUpdate, Usage,
-};
-use pi_tool_support::background::{
-    BackgroundTaskHandle, BackgroundTaskOutcome, BackgroundTaskRegistry, BackgroundTaskSpec,
-    INITIAL_TAIL_MAX_BYTES, INITIAL_TAIL_MAX_LINES, PREVIEW_TAIL_MAX_BYTES, PREVIEW_TAIL_MAX_LINES,
-    SETTLED_TAIL_MAX_BYTES, SETTLED_TAIL_MAX_LINES, bound_tail, truncate_single_line, unix_now_ms,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;

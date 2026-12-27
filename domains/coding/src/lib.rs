@@ -11,6 +11,7 @@ pub mod plugins;
 mod prompt;
 mod raw_json;
 mod session;
+mod session_workspace;
 pub mod skills;
 
 #[cfg(test)]
@@ -35,6 +36,7 @@ pub use host::{
 };
 pub use pi::provider::{StoredCredential, pkce_s256_challenge};
 pub use pi::providers::catalog::{AuthCheckOptions, AuthCheckResult, AuthCheckStatus};
+pub use pi_coding_tools::support::resolve_read_path;
 pub use pi_plugin_gateways::{gateway_definitions, kimi_oauth, meta_oauth, radius};
 pub use pi_plugin_memory_hermes::curator;
 pub use pi_plugin_workspace::{
@@ -46,13 +48,14 @@ pub use pi_session_jsonl::{
     NewSessionTarget, SyncPolicy, stage_session_import,
 };
 pub use pi_workspace::{
-    AGENT_DIR_ENV_KEY, CodingContextExt, CodingHostContext, CreateSessionOptionsWorkspaceExt,
-    MissingWorkspaceError, PROJECT_TRUSTED_ENV_KEY, SessionHeaderWorkspaceExt,
-    WORKSPACE_METADATA_KEY, WORKSPACE_WIRE_CWD_KEY, WorkspaceError, WorkspaceRoot, WorkspaceRootId,
-    WorkspaceRootOwnership, WorkspaceSnapshot, WorkspaceSpec, attach_coding_environment,
-    coding_environment, coding_prepare_context, workspace_environment,
+    AGENT_DIR_ENV_KEY, CodingContextExt, CodingHostContext, MissingWorkspaceError,
+    PROJECT_TRUSTED_ENV_KEY, SessionHeaderWorkspaceExt, WORKSPACE_METADATA_KEY,
+    WORKSPACE_WIRE_CWD_KEY, WorkspaceError, WorkspaceRoot, WorkspaceRootId, WorkspaceRootOwnership,
+    WorkspaceSnapshot, WorkspaceSpec, attach_coding_environment, coding_environment,
+    coding_prepare_context, workspace_environment,
 };
 pub use session::{CodingCompactionPolicy, CodingShellExecutor};
+pub use session_workspace::CreateSessionOptionsWorkspaceExt;
 
 /// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`
 /// using [`SyncPolicy::Strict`].
@@ -86,46 +89,11 @@ pub fn builtin_tool_presenters() -> pi::plugin::PresentationRegistry {
 
     use pi::plugin::{PluginId, PresentationRegistry, ToolPresenter};
 
-    let presenters: Vec<(PluginId, Arc<dyn ToolPresenter>)> = vec![
-        (
-            PluginId::new("read"),
-            Arc::new(pi_plugin_read::ReadPresenter),
-        ),
-        (
-            PluginId::new("write-tool"),
-            Arc::new(pi_plugin_write::WritePresenter),
-        ),
-        (
-            PluginId::new("edit-tool"),
-            Arc::new(pi_plugin_edit::EditPresenter),
-        ),
-        (
-            PluginId::new("hashline-edit-tool"),
-            Arc::new(pi_plugin_hashline_edit::HashlineEditPresenter),
-        ),
-        (
-            PluginId::new("bash-tool"),
-            Arc::new(pi_plugin_bash::BashPresenter),
-        ),
-        (
-            PluginId::new("powershell-tool"),
-            Arc::new(pi_plugin_powershell::PowerShellPresenter),
-        ),
-        (
-            PluginId::new("grep-tool"),
-            Arc::new(pi_plugin_grep::GrepPresenter),
-        ),
-        (
-            PluginId::new("find-tool"),
-            Arc::new(pi_plugin_find::FindPresenter),
-        ),
-        (
-            PluginId::new("ls-tool"),
-            Arc::new(pi_plugin_ls::LsPresenter),
-        ),
+    let mut presenters = pi_coding_tools::coding_tool_presenters();
+    presenters.extend([
         (
             PluginId::new("codemode"),
-            Arc::new(pi_plugin_codemode::CodemodePresenter),
+            Arc::new(pi_plugin_codemode::CodemodePresenter) as Arc<dyn ToolPresenter>,
         ),
         (
             PluginId::new("schedule"),
@@ -139,6 +107,18 @@ pub fn builtin_tool_presenters() -> pi::plugin::PresentationRegistry {
             PluginId::new("tool-search"),
             Arc::new(pi_plugin_tool_search::ToolSearchPresenter),
         ),
-    ];
+    ]);
     PresentationRegistry::from_registered(presenters, Vec::new())
+}
+
+/// Returns a frozen registry catalog populated with the built-in [`pi_coding_tools::CodingToolset`]
+/// (including `hashline_edit` and `powershell`) for standalone preview/inspection callers.
+pub fn builtin_tool_registries() -> std::sync::Arc<pi_contract::FrozenRegistries> {
+    let toolset = pi_coding_tools::CodingToolset::new()
+        .with_hashline(true)
+        .with_powershell(true);
+    let (_driver, registries) = pi_contract::RegistriesBuilder::new()
+        .register_plugins(vec![std::sync::Arc::new(toolset)])
+        .expect("builtin CodingToolset registers without conflicts");
+    std::sync::Arc::new(registries)
 }

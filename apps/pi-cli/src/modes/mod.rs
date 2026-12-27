@@ -192,11 +192,47 @@ pub(crate) async fn run_mode_with_shutdown(
     }
 }
 
-pub(crate) struct CodingToolPreviewProvider;
+enum PreviewRegistrySource {
+    LiveSession(Session),
+    #[cfg(test)]
+    Fixed(std::sync::Arc<pi_contract::FrozenRegistries>),
+}
+
+pub(crate) struct CodingToolPreviewProvider {
+    source: PreviewRegistrySource,
+}
+
+impl CodingToolPreviewProvider {
+    pub(crate) fn for_session(session: Session) -> Self {
+        Self {
+            source: PreviewRegistrySource::LiveSession(session),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_registries(
+        registries: std::sync::Arc<pi_contract::FrozenRegistries>,
+    ) -> Self {
+        Self {
+            source: PreviewRegistrySource::Fixed(registries),
+        }
+    }
+
+    fn lookup_tool(&self, tool_name: &str) -> Option<std::sync::Arc<dyn pi_contract::Tool>> {
+        match &self.source {
+            PreviewRegistrySource::LiveSession(session) => {
+                session.catalog().registries().tool(tool_name)
+            }
+            #[cfg(test)]
+            PreviewRegistrySource::Fixed(registries) => registries.tool(tool_name),
+        }
+    }
+}
 
 impl tui::ToolPreviewProvider for CodingToolPreviewProvider {
     fn supports_tool(&self, tool_name: &str) -> bool {
-        matches!(tool_name, "edit" | "hashline_edit")
+        self.lookup_tool(tool_name)
+            .is_some_and(|tool| tool.supports_preview_diff())
     }
 
     fn compute_preview(
@@ -205,13 +241,19 @@ impl tui::ToolPreviewProvider for CodingToolPreviewProvider {
         cwd: &std::path::Path,
         args: &serde_json::Value,
     ) -> Option<Result<String, String>> {
-        match tool_name {
-            "edit" => {
-                pi_plugin_edit::compute_edit_preview(cwd, args).map(|res| res.map(|p| p.diff))
-            }
-            "hashline_edit" => pi_plugin_hashline_edit::compute_hashline_edit_preview(cwd, args)
-                .map(|res| res.map(|p| p.diff)),
-            _ => None,
+        let tool = self.lookup_tool(tool_name)?;
+        if !tool.supports_preview_diff() {
+            return None;
+        }
+        let raw_args = serde_json::value::to_raw_value(args).ok()?;
+        match tool.preview_diff(cwd, &raw_args) {
+            Ok(Some(diff)) => Some(Ok(diff)),
+            Ok(None) => None,
+            Err(
+                pi_contract::ToolError::Execution(msg)
+                | pi_contract::ToolError::InvalidArguments(msg),
+            ) => Some(Err(msg)),
+            Err(other) => Some(Err(other.to_string())),
         }
     }
 }
@@ -242,7 +284,9 @@ async fn run_mode(
             resume_run,
         } => {
             let hooks = tui::TuiHostHooks {
-                tool_preview_provider: Some(std::sync::Arc::new(CodingToolPreviewProvider)),
+                tool_preview_provider: Some(std::sync::Arc::new(
+                    CodingToolPreviewProvider::for_session(session.clone()),
+                )),
             };
             tui::run(
                 session,

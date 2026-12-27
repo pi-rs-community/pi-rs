@@ -33,7 +33,7 @@ pub(super) fn balanced(messages: &[Message], model: Option<&ModelSpec>) -> Vec<M
                         && assistant.model == model.id
                 });
                 for call in assistant.tool_calls() {
-                    let id = normalize_id(&call.id.to_string(), model, assistant, same);
+                    let id = normalize_id(call.id.as_ref(), model, assistant, same);
                     ids.insert(call.id.to_string(), id.clone());
                     pending.push((id, call.name, assistant.timestamp_ms));
                 }

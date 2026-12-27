@@ -3,20 +3,20 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use pi_coding_tools::bash::{BashPresenter, BashTool};
+use pi_coding_tools::edit::{EditPresenter, EditTool};
+use pi_coding_tools::find::{FindPresenter, FindTool};
+use pi_coding_tools::grep::{GrepPresenter, GrepTool};
+use pi_coding_tools::ls::{LsPresenter, LsTool};
+use pi_coding_tools::read::{ReadPresenter, ReadTool};
+use pi_coding_tools::support::resolve_to_cwd;
+use pi_coding_tools::write::{WritePresenter, WriteTool};
 use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError, Plugin,
     PluginError, PluginId, RegisterContext, SessionCompactEvent, SessionPluginContext,
     ToolCallEvent, ToolCallPatch, ToolResultEvent, ToolResultPatch,
 };
 use pi_core::{ContentBlock, TextContent};
-use pi_plugin_bash::{BashPresenter, BashTool};
-use pi_plugin_edit::{EditPresenter, EditTool};
-use pi_plugin_find::{FindPresenter, FindTool};
-use pi_plugin_grep::{GrepPresenter, GrepTool};
-use pi_plugin_ls::{LsPresenter, LsTool};
-use pi_plugin_read::{ReadPresenter, ReadTool};
-use pi_plugin_write::{WritePresenter, WriteTool};
-use pi_tool_support::resolve_to_cwd;
 use pi_workspace::{CodingContextExt, WorkspaceSnapshot, WorkspaceSpec};
 
 use crate::command::WorkspaceCommand;

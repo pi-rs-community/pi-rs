@@ -6,8 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+plugin = ["dep:pi-contract", "dep:tokio"]
+
 [dependencies]
-base64 = "0.23.1"
+base64.workspace = true
 image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+pi-contract = { workspace = true, optional = true }
 pi-core.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt"] }

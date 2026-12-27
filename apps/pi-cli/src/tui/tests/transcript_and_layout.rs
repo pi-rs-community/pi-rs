@@ -1870,7 +1870,11 @@ fn edit_and_hashline_edit_render_live_preview_and_completed_word_diff() {
     std::fs::write(&target, "fn main() {\n    let count = 1;\n}\n").unwrap();
 
     let mut app = demo_app();
-    app.transcript.tool_preview_provider = Some(Arc::new(crate::modes::CodingToolPreviewProvider));
+    app.transcript.tool_preview_provider = Some(Arc::new(
+        crate::modes::CodingToolPreviewProvider::from_registries(
+            pi_coding::builtin_tool_registries(),
+        ),
+    ));
     app.session.cwd = dir.path().to_string_lossy().into_owned();
     app.transcript.items.clear();
     app.composer.input.clear();
@@ -1922,7 +1926,7 @@ fn edit_and_hashline_edit_render_live_preview_and_completed_word_diff() {
 
     let lib_target = dir.path().join("lib.rs");
     std::fs::write(&lib_target, "pub fn old_api() {}\n").unwrap();
-    let hl_anchor = pi_tool_support::hashline_tag(0, "pub fn old_api() {}", false);
+    let hl_anchor = pi_coding_tools::support::hashline_tag(0, "pub fn old_api() {}", false);
 
     let hl_id = ToolCallId::new("call-hashline");
     app.apply_session_event(AgentSessionEvent::Agent(Box::new(
@@ -1993,7 +1997,11 @@ async fn async_edit_previews_compute_off_thread_and_reject_stale_epochs_or_args(
     std::fs::write(&target, "pub fn port() -> u16 {\n    8080\n}\n").unwrap();
 
     let mut app = demo_app();
-    app.transcript.tool_preview_provider = Some(Arc::new(crate::modes::CodingToolPreviewProvider));
+    app.transcript.tool_preview_provider = Some(Arc::new(
+        crate::modes::CodingToolPreviewProvider::from_registries(
+            pi_coding::builtin_tool_registries(),
+        ),
+    ));
     app.session.epoch = 7;
     app.transcript.async_edit_previews = true;
     app.session.cwd = dir.path().to_string_lossy().into_owned();
@@ -3591,7 +3599,11 @@ fn running_tool_spinner_ticks_reuse_synced_mw_entry_and_evict_edit_previews_on_e
     std::fs::write(&target, "pub fn old_name() {}\n").unwrap();
 
     let mut app = demo_app();
-    app.transcript.tool_preview_provider = Some(Arc::new(crate::modes::CodingToolPreviewProvider));
+    app.transcript.tool_preview_provider = Some(Arc::new(
+        crate::modes::CodingToolPreviewProvider::from_registries(
+            pi_coding::builtin_tool_registries(),
+        ),
+    ));
     app.transcript.async_edit_previews = false;
     app.session.cwd = dir.path().to_string_lossy().into_owned();
     app.transcript.items.clear();

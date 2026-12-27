@@ -48,8 +48,7 @@ pub(crate) fn prepare_input(
         if file.is_empty() {
             return Err("@file requires a path".to_string());
         }
-        let path =
-            pi_tool_support::resolve_read_path(cwd, file).map_err(|error| error.to_string())?;
+        let path = pi_coding::resolve_read_path(cwd, file).map_err(|error| error.to_string())?;
         let metadata =
             std::fs::metadata(&path).map_err(|_| format!("File not found: {}", path.display()))?;
         if metadata.len() == 0 && metadata.is_file() {

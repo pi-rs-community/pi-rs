@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::CreateSessionOptionsWorkspaceExt;
 use async_trait::async_trait;
 use pi::SessionManager;
 use pi::session::{CreateSessionOptions, PluginContextBinding, Session, SessionGenerationOverlay};
@@ -18,7 +19,6 @@ use pi_plugin_memory::{
     WikiDreamRunOutput, WikiMemoryError, WikiMemoryStore, load_wiki_memory_config,
 };
 use pi_settings::SettingsManager;
-use pi_workspace::CreateSessionOptionsWorkspaceExt;
 use serde_json::Value;
 
 use crate::{Config, ProductSessionFactory, ProjectTrustService, load_offline_model_catalog};

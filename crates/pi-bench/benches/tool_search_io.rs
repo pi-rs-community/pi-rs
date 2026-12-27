@@ -4,10 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
+use pi_coding_tools::find::FindTool;
+use pi_coding_tools::grep::GrepTool;
 use pi_contract::{Tool, ToolUpdateSink};
 use pi_core::{AbortHandle, ContentBlock, ToolCallId, ToolResult};
-use pi_plugin_find::FindTool;
-use pi_plugin_grep::GrepTool;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 

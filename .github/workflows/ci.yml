@@ -231,10 +231,7 @@ jobs:
       - name: Test real filesystem and shell behavior
         run: >-
           cargo test --locked
-          -p pi-plugin-read -p pi-plugin-write -p pi-plugin-edit
-          -p pi-plugin-hashline-edit -p pi-plugin-bash -p pi-plugin-powershell
-          -p pi-plugin-grep -p pi-plugin-find -p pi-plugin-ls
-          -p pi-tool-support -p pi-shell -p pi-media
+          -p pi-coding-tools -p pi-shell -p pi-media
 
       - name: Test embedded DJS Codemode
         run: cargo test --locked -p pi-plugin-codemode

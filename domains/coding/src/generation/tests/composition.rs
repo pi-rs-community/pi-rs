@@ -1,3 +1,4 @@
+#[cfg(feature = "ratatui")]
 use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::sync::Arc;
 
@@ -1874,7 +1875,7 @@ fn headless_runtime_omits_builtin_tidy_and_starline() {
 #[test]
 fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
     let directory = tempfile::tempdir().unwrap();
-    let registry = Arc::new(pi_tool_support::background::BackgroundTaskRegistry::new());
+    let registry = Arc::new(pi_coding_tools::support::background::BackgroundTaskRegistry::new());
     let build = |config: &Config, settings: &GenerationSettings| {
         let catalog_config = load_provider_catalog_config(config, &settings.values, None);
         GenerationComponents {

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
+use pi_coding_tools::support::background::BackgroundTaskRegistry;
 use pi_contract::{ToolExposure, ToolInfo};
-use pi_tool_support::background::BackgroundTaskRegistry;
 
 use crate::CODEMODE_TOOL_NAME;
 use crate::declarations::{character_count, describe_script_call, identifier, sample};

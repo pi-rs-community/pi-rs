@@ -17,7 +17,29 @@ use pi_session::{
     SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
-use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
+use pi_workspace::{WorkspaceSpec, workspace_environment};
+
+trait TestCreateSessionOptionsWorkspaceExt: Sized {
+    fn with_cwd(self, cwd: impl Into<std::path::PathBuf>)
+    -> Result<Self, pi_session::HistoryError>;
+}
+
+impl TestCreateSessionOptionsWorkspaceExt for pi_session::CreateSessionOptions {
+    fn with_cwd(
+        mut self,
+        cwd: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, pi_session::HistoryError> {
+        let cwd = cwd.into();
+        let encoded_cwd = pi_workspace::encode_wire_cwd(&cwd)
+            .map_err(|e| pi_session::HistoryError::InvalidPayload(e.to_string()))?;
+        self.wire_fields.insert(
+            pi_workspace::WORKSPACE_WIRE_CWD_KEY.to_string(),
+            encoded_cwd,
+        );
+        Ok(self)
+    }
+}
+
 use serde_json::{Value, json};
 
 #[derive(Clone)]

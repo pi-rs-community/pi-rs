@@ -228,8 +228,8 @@ async fn session_with_setup(
         ))
         .execution_origin(origin)
         .plugin_arc(plugin.clone())
-        .plugin(pi_plugin_read::ReadPlugin)
-        .plugin(pi_plugin_write::WritePlugin)
+        .plugin(pi_coding_tools::read::ReadPlugin)
+        .plugin(pi_coding_tools::write::WritePlugin)
         .provider(scripted)
         .plugin_context(access.clone())
         .agent_options(pi_agent::AgentOptions {
@@ -262,15 +262,16 @@ async fn session_with_setup(
         }
     });
     let session = manager
-        .create_session(
-            pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
-                pi_session::CreateSessionOptions::journal(Box::new(
-                    pi_session_jsonl::JsonlJournal::deferred(root.join("session.jsonl")).unwrap(),
-                )),
-                root,
-            )
-            .unwrap(),
-        )
+        .create_session({
+            let mut opts = pi_session::CreateSessionOptions::journal(Box::new(
+                pi_session_jsonl::JsonlJournal::deferred(root.join("session.jsonl")).unwrap(),
+            ));
+            opts.wire_fields.insert(
+                pi_workspace::WORKSPACE_WIRE_CWD_KEY.to_string(),
+                pi_workspace::encode_wire_cwd(root).unwrap(),
+            );
+            opts
+        })
         .await
         .unwrap();
     (manager, session, provider)
@@ -1167,7 +1168,7 @@ fn fork_runtime(
             pi_workspace::WorkspaceSpec::from_cwd(root),
         ))
         .plugin_arc(plugin)
-        .plugin(pi_plugin_read::ReadPlugin)
+        .plugin(pi_coding_tools::read::ReadPlugin)
         .provider(scripted)
         .agent_options(pi_agent::AgentOptions {
             active_tools: [

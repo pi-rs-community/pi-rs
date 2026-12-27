@@ -2,9 +2,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_coding_tools::support::{execution, json_value, resolve_to_cwd};
 use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolResult, ToolSpec};
-use pi_tool_support::{execution, json_value, resolve_to_cwd};
 use pi_workspace::{CodingContextExt, WorkspaceSnapshot, attach_coding_environment};
 use serde_json::{Value, value::RawValue};
 

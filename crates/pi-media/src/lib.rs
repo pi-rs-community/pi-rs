@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 pub mod image;
+#[cfg(feature = "plugin")]
+pub mod plugin;
 
 /// Media failures retain their meaning independently of tools or frontends.
 #[derive(Debug, thiserror::Error)]

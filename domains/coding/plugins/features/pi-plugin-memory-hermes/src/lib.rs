@@ -394,7 +394,7 @@ impl Plugin for HermesMemoryPlugin {
             if let Some(path) = validated_args
                 .get("path")
                 .and_then(serde_json::Value::as_str)
-                && let Ok(path) = pi_tool_support::resolve_read_path(&cwd, path)
+                && let Ok(path) = pi_coding_tools::support::resolve_read_path(&cwd, path)
             {
                 for target in self.skills.curator_targets(&cwd) {
                     curator::observe_read(&target.root, &path);

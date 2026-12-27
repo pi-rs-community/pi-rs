@@ -21,14 +21,15 @@ use pi::subagents::{
 };
 use pi::tool_images::ToolResultImageNormalizer;
 use pi::{GenerationBuilder, ModelSelection};
+use pi_coding_tools::bash::BashToolOptions;
+use pi_coding_tools::powershell::PowerShellToolOptions;
+use pi_coding_tools::support::background::{BackgroundTaskRegistry, BackgroundTasksPlugin};
+use pi_coding_tools::{
+    CodingToolset, default_base_coding_tool_names, descriptor_for_coding_tool,
+    is_background_capable_coding_tool,
+};
 use pi_js_plugin::JsPluginGeneration;
-use pi_plugin_bash::{BashToolOptions, ConfiguredBashPlugin};
 use pi_plugin_codemode::{CodemodeMode, CodemodeOptions, ConfiguredCodemodePlugin};
-use pi_plugin_edit::EditPlugin;
-use pi_plugin_find::FindPlugin;
-use pi_plugin_grep::ConfiguredGrepPlugin;
-use pi_plugin_hashline_edit::HashlineEditPlugin;
-use pi_plugin_ls::LsPlugin;
 #[cfg(feature = "ratatui")]
 use pi_plugin_manager::loader::NativePluginDescriptor;
 use pi_plugin_manager::loader::NativePlugins;
@@ -38,14 +39,10 @@ use pi_plugin_memory::{
 };
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_models::ModelsPlugin;
-use pi_plugin_powershell::{ConfiguredPowerShellPlugin, PowerShellToolOptions};
-use pi_plugin_read::ConfiguredReadPlugin;
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_session_transfer::SessionTransferPlugin;
 use pi_plugin_tool_search::ToolSearchPlugin;
 use pi_plugin_workspace::WorkspacePlugin;
-use pi_plugin_write::WritePlugin;
-use pi_tool_support::background::{BackgroundTaskRegistry, BackgroundTasksPlugin};
 use pi_workspace::{CodingHostContext, WorkspaceSpec, coding_environment, coding_prepare_context};
 
 use super::activation::ScopedBaseToolLease;
@@ -59,19 +56,12 @@ use crate::{Config, Features, expand_tilde_path};
 
 const CODING_IMAGE_NORMALIZER_ID: &str = "coding-tool-result-image-normalizer";
 
-const DEFAULT_BASE_TOOLS: [&str; 4] = ["read", "bash", "edit", "write"];
-
-const OPTIONAL_BASE_TOOLS: [&str; 6] = [
-    "powershell",
-    "codemode",
-    "tool_search",
-    "grep",
-    "find",
-    "ls",
-];
-
+const EXTRA_OPTIONAL_BASE_TOOLS: [&str; 2] = ["codemode", "tool_search"];
 const BACKGROUND_TASK_TOOL_NAME: &str = "bg_task";
-const BACKGROUND_CAPABLE_TOOLS: [&str; 3] = ["bash", "powershell", "codemode"];
+
+fn is_background_capable_tool(name: &str) -> bool {
+    is_background_capable_coding_tool(name) || name == "codemode"
+}
 
 #[derive(Clone, Copy)]
 enum FeatureToolActivation {
@@ -121,8 +111,8 @@ const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 17] = [
 ];
 
 fn is_ordinary_builtin_tool(name: &str, background_tasks_enabled: bool) -> bool {
-    DEFAULT_BASE_TOOLS.contains(&name)
-        || OPTIONAL_BASE_TOOLS.contains(&name)
+    descriptor_for_coding_tool(name).is_some_and(|desc| desc.default_base || desc.optional_base)
+        || EXTRA_OPTIONAL_BASE_TOOLS.contains(&name)
         || (background_tasks_enabled && name == BACKGROUND_TASK_TOOL_NAME)
 }
 
@@ -515,28 +505,16 @@ impl GenerationComponents<'_> {
                 move || SchedulePlugin::new(options.clone())
             });
         }
-        let builder = builder
-            .plugin_factory({
-                let auto_resize_images = settings.values.images.auto_resize;
-                move || {
-                    ConfiguredReadPlugin::new(auto_resize_images).with_hashline(features.hashline)
-                }
-            })
-            .plugin_factory(move || ConfiguredGrepPlugin::new(features.hashline))
-            .plugin_factory(|| FindPlugin)
-            .plugin_factory(|| LsPlugin)
-            .plugin_factory(|| WritePlugin)
-            .plugin_factory(|| EditPlugin)
-            .plugin_factory(move || ConfiguredBashPlugin::new(bash_options.clone()))
-            .plugin_factory(move || ConfiguredPowerShellPlugin::new(powershell_options.clone()));
+        let coding_toolset = CodingToolset::new()
+            .with_auto_resize_images(settings.values.images.auto_resize)
+            .with_hashline(features.hashline)
+            .with_powershell(true)
+            .with_bash_options(bash_options)
+            .with_powershell_options(powershell_options);
+        let builder = builder.plugin_factory(move || coding_toolset.clone());
         let builder = if let Some(bg_registry) = self.background_tasks {
             let bg_registry = Arc::clone(bg_registry);
             builder.plugin_factory(move || BackgroundTasksPlugin::new(Arc::clone(&bg_registry)))
-        } else {
-            builder
-        };
-        let builder = if features.hashline {
-            builder.plugin_factory(|| HashlineEditPlugin)
         } else {
             builder
         };
@@ -794,16 +772,16 @@ fn resolve_base_tool_selection(
     registered_tools: Option<&HashSet<String>>,
 ) -> Vec<String> {
     let mut seen = HashSet::new();
-    let candidates: Box<dyn Iterator<Item = &str>> = match &settings.values.default_tools {
-        Some(configured) => Box::new(
-            configured
-                .iter()
-                .map(String::as_str)
-                .filter(|name| !is_feature_tool_name(name)),
-        ),
-        None => Box::new(DEFAULT_BASE_TOOLS.into_iter()),
+    let candidates: Vec<&str> = match &settings.values.default_tools {
+        Some(configured) => configured
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !is_feature_tool_name(name))
+            .collect(),
+        None => default_base_coding_tool_names().collect(),
     };
     let mut base: Vec<String> = candidates
+        .into_iter()
         .filter(|name| {
             registered_tools.is_none_or(|registered| registered.contains(*name))
                 && seen.insert((*name).to_string())
@@ -815,7 +793,7 @@ fn resolve_base_tool_selection(
     if background_tasks_enabled
         && base
             .iter()
-            .any(|name| BACKGROUND_CAPABLE_TOOLS.contains(&name.as_str()))
+            .any(|name| is_background_capable_tool(name.as_str()))
         && registered_tools.is_none_or(|registered| registered.contains(BACKGROUND_TASK_TOOL_NAME))
         && seen.insert(BACKGROUND_TASK_TOOL_NAME.to_string())
     {

@@ -2377,6 +2377,9 @@ mod background_detach_tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use pi_coding_tools::support::background::{
+        BACKGROUND_TASK_SETTLED_CUSTOM_TYPE, BackgroundTaskRegistry,
+    };
     use pi_contract::{
         ActivityId, ActivitySnapshot, ActivityStatus, ContextParts, DetachedNestedGuard,
         ModelsContextAccess, NestedToolExecutor, NestedToolResult, NoticeLevel, PluginContextEpoch,
@@ -2389,9 +2392,6 @@ mod background_detach_tests {
         AbortHandle, AbortSignal, AnyModelSpec, ClassifierModelSpec, CustomMessageInput,
         DetachHandle, ModelCost, ModelId, ModelInput, ModelType, ProviderId, RunId, ToolCallId,
         ToolExecutionMode, ToolReplay, ToolResult, ToolSpec, Usage,
-    };
-    use pi_tool_support::background::{
-        BACKGROUND_TASK_SETTLED_CUSTOM_TYPE, BackgroundTaskRegistry,
     };
     use serde_json::{Value, json};
     use tokio::sync::{Notify, watch};

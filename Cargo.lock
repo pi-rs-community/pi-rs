@@ -2974,6 +2974,7 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-macros",
+ "pi-media",
  "pi-plugin-anthropic",
  "pi-plugin-google",
  "pi-plugin-openai",
@@ -2981,7 +2982,6 @@ dependencies = [
  "pi-plugin-prompts",
  "pi-plugin-skills",
  "pi-plugin-subagents",
- "pi-plugin-tool-images",
  "pi-provider-catalog",
  "pi-provider-core",
  "pi-runtime",
@@ -3041,11 +3041,10 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi-agent",
+ "pi-coding-tools",
  "pi-contract",
  "pi-core",
  "pi-js-plugin",
- "pi-plugin-find",
- "pi-plugin-grep",
  "pi-plugin-skills",
  "pi-rpc",
  "pi-runtime",
@@ -3093,6 +3092,7 @@ dependencies = [
  "pi-bench",
  "pi-channel-sdk",
  "pi-coding",
+ "pi-coding-tools",
  "pi-contract",
  "pi-core",
  "pi-daemon",
@@ -3102,13 +3102,10 @@ dependencies = [
  "pi-media",
  "pi-permissions",
  "pi-plugin-anthropic",
- "pi-plugin-bash",
  "pi-plugin-budget",
  "pi-plugin-codemode",
  "pi-plugin-copilot",
- "pi-plugin-edit",
  "pi-plugin-feishu",
- "pi-plugin-hashline-edit",
  "pi-plugin-manager",
  "pi-plugin-mcp",
  "pi-plugin-memory",
@@ -3129,7 +3126,6 @@ dependencies = [
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
- "pi-tool-support",
  "pi-tui-sdk",
  "pulldown-cmark",
  "ratatui",
@@ -3163,6 +3159,7 @@ dependencies = [
  "pi",
  "pi-agent",
  "pi-bench",
+ "pi-coding-tools",
  "pi-contract",
  "pi-core",
  "pi-js-package-manager",
@@ -3170,31 +3167,22 @@ dependencies = [
  "pi-mcp",
  "pi-media",
  "pi-permissions",
- "pi-plugin-bash",
  "pi-plugin-budget",
  "pi-plugin-codemode",
  "pi-plugin-copilot",
- "pi-plugin-edit",
- "pi-plugin-find",
  "pi-plugin-gateways",
- "pi-plugin-grep",
- "pi-plugin-hashline-edit",
- "pi-plugin-ls",
  "pi-plugin-manager",
  "pi-plugin-mcp",
  "pi-plugin-memory",
  "pi-plugin-memory-hermes",
  "pi-plugin-models",
  "pi-plugin-openai",
- "pi-plugin-powershell",
- "pi-plugin-read",
  "pi-plugin-schedule",
  "pi-plugin-session-transfer",
  "pi-plugin-starline",
  "pi-plugin-tidy",
  "pi-plugin-tool-search",
  "pi-plugin-workspace",
- "pi-plugin-write",
  "pi-provider-core",
  "pi-runtime",
  "pi-session",
@@ -3203,7 +3191,6 @@ dependencies = [
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
- "pi-tool-support",
  "pi-tui-sdk",
  "pi-workspace",
  "serde",
@@ -3227,6 +3214,34 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "pi-coding-tools"
+version = "1.0.6"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "globset",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "image",
+ "memchr",
+ "pi-contract",
+ "pi-core",
+ "pi-media",
+ "pi-shell",
+ "pi-workspace",
+ "regex",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "tokio",
+ "unicode-normalization",
+ "url",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -3270,6 +3285,7 @@ dependencies = [
  "pi",
  "pi-channel-sdk",
  "pi-coding",
+ "pi-coding-tools",
  "pi-contract",
  "pi-core",
  "pi-daemon-kernel",
@@ -3277,20 +3293,12 @@ dependencies = [
  "pi-mcp",
  "pi-media",
  "pi-permissions",
- "pi-plugin-bash",
  "pi-plugin-budget",
- "pi-plugin-edit",
- "pi-plugin-find",
- "pi-plugin-grep",
- "pi-plugin-hashline-edit",
- "pi-plugin-ls",
+ "pi-plugin-manager",
  "pi-plugin-memory",
- "pi-plugin-powershell",
- "pi-plugin-read",
  "pi-plugin-schedule",
  "pi-plugin-session-transfer",
  "pi-plugin-workspace",
- "pi-plugin-write",
  "pi-provider-core",
  "pi-rpc",
  "pi-session",
@@ -3469,8 +3477,10 @@ version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
  "image",
+ "pi-contract",
  "pi-core",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -3556,20 +3566,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-bash"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-contract",
- "pi-core",
- "pi-shell",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "pi-plugin-bedrock"
 version = "0.1.0"
 dependencies = [
@@ -3628,10 +3624,10 @@ dependencies = [
  "futures",
  "icu_collator",
  "icu_locale",
+ "pi-coding-tools",
  "pi-contract",
  "pi-core",
  "pi-plugin-tool-search",
- "pi-tool-support",
  "ryu-js",
  "serde",
  "serde_json",
@@ -3659,23 +3655,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-edit"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-contract",
- "pi-core",
- "pi-plugin-write",
- "pi-tool-support",
- "serde",
- "serde_json",
- "similar",
- "tempfile",
- "tokio",
- "unicode-normalization",
-]
-
-[[package]]
 name = "pi-plugin-feishu"
 version = "0.1.0"
 dependencies = [
@@ -3700,21 +3679,6 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "pi-plugin-find"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "globset",
- "ignore",
- "pi-contract",
- "pi-core",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -3748,52 +3712,6 @@ dependencies = [
  "pi-provider-core",
  "serde",
  "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-grep"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "grep-regex",
- "grep-searcher",
- "ignore",
- "pi-contract",
- "pi-core",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-hashline-edit"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-contract",
- "pi-core",
- "pi-tool-support",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-ls"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "icu_collator",
- "icu_locale",
- "pi-contract",
- "pi-core",
- "pi-tool-support",
- "serde_json",
- "tempfile",
  "tokio",
 ]
 
@@ -3887,16 +3805,15 @@ dependencies = [
  "chrono",
  "fs2",
  "pi-agent",
+ "pi-coding-tools",
  "pi-contract",
  "pi-core",
- "pi-plugin-read",
  "pi-plugin-skills",
- "pi-plugin-write",
+ "pi-provider-core",
  "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
- "pi-tool-support",
  "pi-workspace",
  "regex",
  "reqwest",
@@ -4006,21 +3923,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-powershell"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-contract",
- "pi-core",
- "pi-plugin-bash",
- "pi-shell",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "pi-plugin-prompts"
 version = "0.1.0"
 dependencies = [
@@ -4030,23 +3932,6 @@ dependencies = [
  "pi-runtime",
  "pi-test-support",
  "serde",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-read"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "image",
- "memchr",
- "pi-contract",
- "pi-core",
- "pi-media",
- "pi-tool-support",
- "serde_json",
  "tempfile",
  "tokio",
 ]
@@ -4140,12 +4025,9 @@ dependencies = [
  "async-trait",
  "futures",
  "pi-agent",
+ "pi-coding-tools",
  "pi-contract",
  "pi-core",
- "pi-plugin-find",
- "pi-plugin-grep",
- "pi-plugin-ls",
- "pi-plugin-read",
  "pi-plugin-skills",
  "pi-provider-core",
  "pi-runtime",
@@ -4179,16 +4061,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-tool-images"
-version = "1.0.6"
-dependencies = [
- "pi-contract",
- "pi-core",
- "pi-media",
- "tokio",
-]
-
-[[package]]
 name = "pi-plugin-tool-search"
 version = "1.0.6"
 dependencies = [
@@ -4208,36 +4080,16 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi",
+ "pi-coding-tools",
  "pi-contract",
  "pi-core",
- "pi-plugin-bash",
- "pi-plugin-edit",
- "pi-plugin-find",
- "pi-plugin-grep",
- "pi-plugin-ls",
- "pi-plugin-read",
- "pi-plugin-write",
  "pi-provider-core",
  "pi-test-support",
- "pi-tool-support",
  "pi-workspace",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-write"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-contract",
- "pi-core",
- "pi-tool-support",
- "serde_json",
- "tempfile",
  "tokio",
 ]
 
@@ -4267,6 +4119,7 @@ dependencies = [
  "pi-agent",
  "pi-contract",
  "pi-core",
+ "pi-media",
  "pi-plugin-anthropic",
  "pi-plugin-azure-openai",
  "pi-plugin-bedrock",
@@ -4277,7 +4130,6 @@ dependencies = [
  "pi-plugin-models",
  "pi-plugin-openai",
  "pi-plugin-openrouter",
- "pi-plugin-tool-images",
  "pi-plugin-xai",
  "pi-provider-core",
  "pi-runtime",
@@ -4460,23 +4312,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-tool-support"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-contract",
- "pi-core",
- "pi-workspace",
- "serde_json",
- "similar",
- "tempfile",
- "tokio",
- "unicode-normalization",
- "url",
- "xxhash-rust",
-]
-
-[[package]]
 name = "pi-tui-sdk"
 version = "0.1.0"
 dependencies = [
@@ -4508,7 +4343,7 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-provider-core",
- "pi-session",
+ "pi-session-core",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

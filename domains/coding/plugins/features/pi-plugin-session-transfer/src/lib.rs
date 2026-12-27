@@ -359,6 +359,30 @@ fn viewer_url(base: &str, gist_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    trait TestCreateSessionOptionsWorkspaceExt: Sized {
+        fn with_cwd(
+            self,
+            cwd: impl Into<std::path::PathBuf>,
+        ) -> Result<Self, pi_session::HistoryError>;
+    }
+
+    impl TestCreateSessionOptionsWorkspaceExt for pi_session::CreateSessionOptions {
+        fn with_cwd(
+            mut self,
+            cwd: impl Into<std::path::PathBuf>,
+        ) -> Result<Self, pi_session::HistoryError> {
+            let cwd = cwd.into();
+            let encoded_cwd = pi_workspace::encode_wire_cwd(&cwd)
+                .map_err(|e| pi_session::HistoryError::InvalidPayload(e.to_string()))?;
+            self.wire_fields.insert(
+                pi_workspace::WORKSPACE_WIRE_CWD_KEY.to_string(),
+                encoded_cwd,
+            );
+            Ok(self)
+        }
+    }
+
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -800,7 +824,7 @@ mod tests {
             });
             let handle = sessions
                 .create_session(
-                    pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                    TestCreateSessionOptionsWorkspaceExt::with_cwd(
                         pi_session::CreateSessionOptions::journal(Box::new(
                             pi_session_jsonl::JsonlJournal::deferred(
                                 session_directory.join("current.jsonl"),
@@ -867,7 +891,7 @@ mod tests {
         });
         let handle = sessions
             .create_session(
-                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
                         pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
@@ -974,7 +998,7 @@ mod tests {
         });
         let handle = sessions
             .create_session(
-                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
                         pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
@@ -1063,7 +1087,7 @@ mod tests {
         });
         let handle = sessions
             .create_session(
-                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
                         pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
@@ -1120,7 +1144,7 @@ mod tests {
         });
         let handle = sessions
             .create_session(
-                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
                         pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
@@ -1209,7 +1233,7 @@ mod tests {
         });
         let handle = sessions
             .create_session(
-                pi_workspace::CreateSessionOptionsWorkspaceExt::with_cwd(
+                TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
                         pi_session_jsonl::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),

@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_coding_tools::find::FindPlugin;
+use pi_coding_tools::grep::GrepPlugin;
+use pi_coding_tools::ls::LsPlugin;
+use pi_coding_tools::read::ReadPlugin;
 use pi_contract::{PluginContext, PresentationMode};
 use pi_core::{ContentBlock, ModelId, ModelSpec, PluginId, ProviderId, ToolCallId, ToolResult};
-use pi_plugin_find::FindPlugin;
-use pi_plugin_grep::GrepPlugin;
-use pi_plugin_ls::LsPlugin;
-use pi_plugin_read::ReadPlugin;
 use pi_plugin_subagents::{SubagentLoaderOptions, SubagentRuntime, SubagentsPlugin};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_runtime::PiRuntime;
@@ -19,7 +19,29 @@ use pi_session::{
     SessionGenerationRequest, SessionManager, SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
-use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
+use pi_workspace::{WorkspaceSpec, workspace_environment};
+
+trait TestCreateSessionOptionsWorkspaceExt: Sized {
+    fn with_cwd(self, cwd: impl Into<std::path::PathBuf>)
+    -> Result<Self, pi_session::HistoryError>;
+}
+
+impl TestCreateSessionOptionsWorkspaceExt for pi_session::CreateSessionOptions {
+    fn with_cwd(
+        mut self,
+        cwd: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, pi_session::HistoryError> {
+        let cwd = cwd.into();
+        let encoded_cwd = pi_workspace::encode_wire_cwd(&cwd)
+            .map_err(|e| pi_session::HistoryError::InvalidPayload(e.to_string()))?;
+        self.wire_fields.insert(
+            pi_workspace::WORKSPACE_WIRE_CWD_KEY.to_string(),
+            encoded_cwd,
+        );
+        Ok(self)
+    }
+}
+
 use serde_json::{Value, json};
 
 type RecordedRuntimes = Arc<Mutex<std::collections::HashMap<String, PiRuntime>>>;

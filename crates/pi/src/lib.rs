@@ -95,7 +95,7 @@ pub mod subagents {
 
 #[cfg(feature = "tool-images")]
 pub mod tool_images {
-    pub use pi_plugin_tool_images::*;
+    pub use pi_media::plugin::*;
 }
 
 #[cfg(feature = "skills")]

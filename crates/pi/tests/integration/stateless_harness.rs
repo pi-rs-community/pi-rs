@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use pi::{AgentHarness, CreateSessionOptions};
 use pi_core::{ContentBlock, Message, ModelSelection};
-use pi_plugin_tool_images::ToolResultImageNormalizer;
+use pi_media::plugin::ToolResultImageNormalizer;
 use pi_provider_catalog::{
     AuthCheckDefaults, AuthCheckOptions, AuthCheckStatus, BuiltinProviderSet, CredentialStore,
     ProviderCatalogConfig, check_provider_auth,

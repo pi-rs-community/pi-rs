@@ -292,7 +292,7 @@ impl Tool for MemoryTool {
                 "Hermes invocation state is unavailable. Start this execution with the matching Hermes plugin; recreate a review after reloading its generation.".into(),
             ));
         }
-        let _cwd = pi_tool_support::require_tool_cwd(&context)?;
+        let _cwd = pi_coding_tools::support::require_tool_cwd(&context)?;
         let tool = Self {
             core_memory: Arc::clone(&self.core_memory),
             index: Arc::clone(&self.index),

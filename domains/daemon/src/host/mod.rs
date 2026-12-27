@@ -29,10 +29,12 @@ use pi::session::{
 use pi_channel_sdk::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
 };
+use pi_coding::CreateSessionOptionsWorkspaceExt;
 use pi_coding::{
     Config, Features, ProductSessionFactory, ProjectTrustService, expand_tilde_path,
     jsonl_session_options,
 };
+use pi_coding_tools::bash::BashToolOptions;
 use pi_contract::PresentationMode;
 use pi_contract::SessionExecutionOrigin;
 use pi_daemon_kernel::{
@@ -45,7 +47,6 @@ use pi_daemon_kernel::{
     SignalRuleStore, UnattendedPolicy, is_dream_thread,
 };
 use pi_js_plugin::JsPluginHost;
-use pi_plugin_bash::BashToolOptions;
 use pi_plugin_memory::{DreamService, WikiMemoryConfig, WikiMemoryStore, load_wiki_memory_config};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
@@ -53,7 +54,7 @@ use pi_plugin_workspace::{
 };
 use pi_session_jsonl::JsonlSessionRepo;
 use pi_settings::SettingsManager;
-use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec};
+use pi_workspace::WorkspaceSpec;
 use serde::{Deserialize, Serialize};
 
 pub use dreaming_runner::{

@@ -472,6 +472,7 @@ async fn run(
         signals.begin_shutdown();
     }
     let shutdown = sessions.shutdown().await.map_err(|error| error.to_string());
+    let _ = pi_shell::cleanup_persisted_temp_logs();
     let flushed = match rpc_ui {
         Some(_) if rpc_signals.is_some_and(|signals| signals.exit_code() == 143) => Ok(()),
         Some(ui) => ui.flush().await,

@@ -1,5 +1,6 @@
 //! Image normalization shared by CLI attachments and the read tool.
 use std::io::Cursor;
+use std::sync::{LazyLock, Mutex};
 
 use base64::Engine as _;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
@@ -9,13 +10,72 @@ use crate::MediaError;
 
 /// Pi inline-image defaults. The encoded limit is exclusive and includes base64
 /// expansion. Disabling resize preserves supported bytes; BMP still becomes PNG.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImagePolicy {
     pub auto_resize: bool,
     pub max_width: u32,
     pub max_height: u32,
     pub max_encoded_bytes: usize,
     pub jpeg_quality: u8,
+}
+
+const PRE_NORMALIZED_RING_LEN: usize = 16;
+
+struct PreNormalizedRing {
+    slots: [Option<(u64, ImagePolicy)>; PRE_NORMALIZED_RING_LEN],
+    cursor: usize,
+}
+
+static PRE_NORMALIZED_CACHE: LazyLock<Mutex<PreNormalizedRing>> = LazyLock::new(|| {
+    Mutex::new(PreNormalizedRing {
+        slots: [None; PRE_NORMALIZED_RING_LEN],
+        cursor: 0,
+    })
+});
+
+fn fingerprint_image_content(image: &ImageContent) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in image.mime_type.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let data = image.data.as_bytes();
+    hash ^= data.len() as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        hash ^= u64::from_le_bytes(*chunk);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &byte in remainder {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn record_pre_normalized_image(image: &ImageContent, policy: &ImagePolicy) {
+    let fp = fingerprint_image_content(image);
+    if let Ok(mut ring) = PRE_NORMALIZED_CACHE.lock() {
+        let idx = ring.cursor;
+        ring.slots[idx] = Some((fp, *policy));
+        ring.cursor = (idx + 1) % PRE_NORMALIZED_RING_LEN;
+    }
+}
+
+/// Returns `true` when `image` was already produced by [`process_image`] under `policy`,
+/// allowing [`crate::plugin::ToolResultImageNormalizer`] to short-circuit without spawning
+/// a blocking worker or re-decoding base64.
+pub fn is_image_pre_normalized(image: &ImageContent, policy: &ImagePolicy) -> bool {
+    let fp = fingerprint_image_content(image);
+    PRE_NORMALIZED_CACHE.lock().ok().is_some_and(|ring| {
+        ring.slots
+            .iter()
+            .flatten()
+            .any(|(cached_fp, cached_policy)| *cached_fp == fp && cached_policy == policy)
+    })
 }
 
 impl Default for ImagePolicy {
@@ -134,6 +194,12 @@ fn is_passthrough_within_policy(bytes: &[u8], mime: &str, policy: &ImagePolicy) 
 /// Identify, normalize and encode one image. This performs CPU work synchronously;
 /// async callers should run it on a blocking worker.
 pub fn process_image(bytes: &[u8], policy: &ImagePolicy) -> Result<ProcessedImage, MediaError> {
+    let out = process_image_inner(bytes, policy)?;
+    record_pre_normalized_image(&out.content, policy);
+    Ok(out)
+}
+
+fn process_image_inner(bytes: &[u8], policy: &ImagePolicy) -> Result<ProcessedImage, MediaError> {
     let source_mime = detect_mime_type(bytes).ok_or(MediaError::InvalidImage)?;
     let is_bmp = source_mime == "image/bmp";
     let hints = |output_mime: &str| {

@@ -3,7 +3,6 @@
 
 mod codec;
 mod context;
-#[cfg(feature = "session")]
 mod session;
 mod spec;
 
@@ -20,8 +19,7 @@ pub use context::{
     coding_prepare_context, standalone_command_context, standalone_tool_context,
     standalone_tool_context_in,
 };
-#[cfg(feature = "session")]
-pub use session::{CreateSessionOptionsWorkspaceExt, SessionHeaderWorkspaceExt};
+pub use session::SessionHeaderWorkspaceExt;
 pub use spec::{
     WorkspaceError, WorkspaceRoot, WorkspaceRootId, WorkspaceRootOwnership, WorkspaceSnapshot,
     WorkspaceSpec,

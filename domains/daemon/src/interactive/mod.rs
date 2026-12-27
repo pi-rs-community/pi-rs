@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use pi::SessionManager;
 use pi::session::{OpenSessionOptions, PluginContextBinding, Session};
+use pi_coding::CreateSessionOptionsWorkspaceExt;
 use pi_coding::{
     Config, ProjectTrustService, jsonl_session_options, load_coding_workspace,
     resolve_configured_session_dir,
@@ -29,7 +30,7 @@ use pi_permissions::{InteractivePermissionController, PermissionRuleSet};
 use pi_rpc::ui::{RpcChannelReceiver, RpcChannelSender, RpcConnection, RpcUiBridge};
 use pi_session_jsonl::{JsonlSessionRepo, jsonl_metadata};
 use pi_settings::SettingsManager;
-use pi_workspace::{CodingContextExt as _, CreateSessionOptionsWorkspaceExt};
+use pi_workspace::CodingContextExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, oneshot, watch};
