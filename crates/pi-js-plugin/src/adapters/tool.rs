@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::{Tool, ToolContext, ToolError, ToolResultPatch, ToolUpdateSink};
 use pi_core::{ContentBlock, ToolCallId, ToolResult, ToolSpec, Usage};
-use pi_plugin::{Tool, ToolContext, ToolError, ToolResultPatch, ToolUpdateSink};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use crate::manifest::{JsInvocationKind, JsToolManifest};
 use crate::raw_from_value;
 
 pub(crate) struct JsTool {
-    pub(super) namespace: Option<pi_plugin::ToolNamespace>,
+    pub(super) namespace: Option<pi_contract::ToolNamespace>,
     callback_id: String,
     prepare_callback_id: Option<String>,
     spec: ToolSpec,

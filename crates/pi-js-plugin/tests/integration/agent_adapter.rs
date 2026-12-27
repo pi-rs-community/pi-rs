@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{RegistriesBuilder, ToolContext, ToolUpdateSink};
 use pi_core::{
     AbortHandle, ContentBlock, ModelId, ProviderId, ToolCallId, ToolExecutionMode, ToolUpdate,
 };
@@ -10,7 +11,7 @@ use pi_js_plugin::{
     JsGenerationRequest, JsHookManifest, JsInvocation, JsInvocationKind, JsPluginGeneration,
     JsPluginHost, JsProviderPluginManifest, JsToolManifest,
 };
-use pi_plugin::{ProviderPluginDriver, RegistriesBuilder, ToolContext, ToolUpdateSink};
+use pi_provider_core::ProviderPluginDriver;
 use serde_json::{Value, json};
 
 use crate::support::{raw_json, raw_option_text};
@@ -127,7 +128,7 @@ async fn manifest_tool_registers_and_dispatches_through_the_public_tool_interfac
                     }),
                     prompt_snippet: Some("Greet a person".to_string()),
                     prompt_guidelines: vec!["Use the greet tool when asked.".to_string()],
-                    namespace: Some(pi_plugin::ToolNamespace {
+                    namespace: Some(pi_contract::ToolNamespace {
                         name: "greetings".into(),
                         aliases: vec!["hello-world".into()],
                         description: None,
@@ -323,7 +324,7 @@ async fn provider_wire_hooks_chain_mutations_and_isolate_javascript_failures() {
 struct BuiltinMemoryTool;
 
 #[async_trait]
-impl pi_plugin::Tool for BuiltinMemoryTool {
+impl pi_contract::Tool for BuiltinMemoryTool {
     fn spec(&self) -> pi_core::ToolSpec {
         pi_core::ToolSpec {
             name: "memory".to_string(),
@@ -344,7 +345,7 @@ impl pi_plugin::Tool for BuiltinMemoryTool {
         _tool_call_id: ToolCallId,
         _input: Arc<serde_json::value::RawValue>,
         _updates: ToolUpdateSink,
-    ) -> Result<pi_core::ToolResult, pi_plugin::ToolError> {
+    ) -> Result<pi_core::ToolResult, pi_contract::ToolError> {
         Ok(pi_core::ToolResult::text("from builtin"))
     }
 }
@@ -390,7 +391,7 @@ async fn js_extension_tool_overrides_previously_registered_builtin_tool() {
         .register_tool("builtin.memory".into(), Arc::new(BuiltinMemoryTool))
         .expect("register builtin memory");
 
-    let driver = pi_plugin::PluginDriver::new(generation.plugins()).unwrap();
+    let driver = pi_contract::PluginDriver::new(generation.plugins()).unwrap();
     driver
         .register_all(&mut registries)
         .expect("JS extension overriding built-in tool must succeed");

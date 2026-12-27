@@ -1,18 +1,21 @@
+use pi_provider_core::ProviderFrozenRegistriesExt;
+#[cfg(test)]
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
+use pi_contract::{
+    BeforeAgentStartEvent, FrozenRegistries, PluginDriver, RunSystemPrompt, SystemPromptResolver,
+};
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortHandle, AssistantMessage, AssistantStream, DetachHandle, Message, ModelId, ProviderId,
     RunId, SuspendHandle, SuspendReason, ThinkingBudgets, ThinkingLevel, ToolCallId,
     ToolExecutionMode, UserMessage,
 };
-use pi_plugin::{
-    BeforeAgentStartEvent, FrozenRegistries, PluginDriver, ProviderPluginDriver, RunSystemPrompt,
-    SystemPromptResolver,
-};
+use pi_provider_core::ProviderPluginDriver;
 use pi_telemetry::TelemetryContext;
-use pi_core::time::unix_timestamp_ms as now_ms;
 use tokio::sync::watch;
 
 mod model_configuration;
@@ -119,7 +122,7 @@ pub struct AgentOptions {
     pub model_id: ModelId,
     pub thinking_level: ThinkingLevel,
     pub thinking_budgets: Option<ThinkingBudgets>,
-    pub cache_retention: Option<pi_plugin::CacheRetention>,
+    pub cache_retention: Option<pi_provider_core::CacheRetention>,
     pub block_images: bool,
     pub active_tools: Vec<String>,
     pub messages: Vec<Message>,
@@ -371,13 +374,15 @@ impl AgentRuntime {
     #[must_use]
     pub fn with_terminal_permission_gate(
         mut self,
-        gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
+        gate: Option<Arc<dyn pi_contract::TerminalPermissionGate>>,
     ) -> Self {
         self.registries = Arc::new(self.registries.with_terminal_permission_gate(gate));
         self
     }
 
-    pub fn terminal_permission_gate(&self) -> Option<&Arc<dyn pi_plugin::TerminalPermissionGate>> {
+    pub fn terminal_permission_gate(
+        &self,
+    ) -> Option<&Arc<dyn pi_contract::TerminalPermissionGate>> {
         self.registries.terminal_permission_gate()
     }
 
@@ -485,7 +490,7 @@ impl Agent {
         self.inner.config.thinking_budgets
     }
 
-    pub fn cache_retention(&self) -> Option<pi_plugin::CacheRetention> {
+    pub fn cache_retention(&self) -> Option<pi_provider_core::CacheRetention> {
         self.inner.config.cache_retention
     }
 
@@ -970,7 +975,7 @@ impl Agent {
             .prepare_tool_loadout(&active_tools)
             .map(|loadout| loadout.tools)
             .unwrap_or_default();
-        let request = pi_plugin::ProviderRequest {
+        let request = pi_provider_core::ProviderRequest {
             model: model_id,
             model_spec: None,
             system_prompt,
@@ -1567,7 +1572,7 @@ impl Agent {
                 }
             }
         } else {
-            pi_plugin::BeforeAgentStartPatch {
+            pi_contract::BeforeAgentStartPatch {
                 prompt_contributions: Vec::new(),
                 system_prompt: prompt_state
                     .as_ref()
@@ -1843,7 +1848,7 @@ mod queue_edit_tests {
     fn test_agent() -> Agent {
         Agent::new(
             AgentOptions::default(),
-            Arc::new(pi_plugin::RegistriesBuilder::default().freeze()),
+            Arc::new(pi_contract::RegistriesBuilder::default().freeze()),
             Arc::new(PluginDriver::new(Vec::new()).unwrap()),
         )
     }
@@ -1987,8 +1992,9 @@ mod queue_edit_tests {
     ) -> (Agent, Arc<pi_test_support::ScriptedProvider>) {
         let provider_plugin = Arc::new(pi_test_support::ScriptedProviderPlugin::scripted(turns));
         let provider = provider_plugin.provider();
-        let provider_plugins: Vec<Arc<dyn pi_plugin::ProviderPlugin>> = vec![provider_plugin];
-        let (plugins, provider_plugins, registries) = pi_plugin::RegistriesBuilder::new()
+        let provider_plugins: Vec<Arc<dyn pi_provider_core::ProviderPlugin>> =
+            vec![provider_plugin];
+        let (plugins, provider_plugins, registries) = pi_contract::RegistriesBuilder::new()
             .register_plugin_sets(Vec::new(), provider_plugins)
             .unwrap();
         let options = AgentOptions::default();

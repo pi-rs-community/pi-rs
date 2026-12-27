@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pi_plugin::AbortSignal;
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelDeliveryError, ChannelLogLevel, ChannelLogSink, LiveProgressTarget, OutboundAttachment,
     OutboundAttachmentKind, OutboundDelivery, OutboundLevel, OutboundReceipt, RunProgressStage,
     RunProgressView, ThreadKey,
 };
+use pi_contract::AbortSignal;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -1394,13 +1394,13 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::{patch, post, put};
     use axum::{Json, Router};
-    use pi_plugin::AbortHandle;
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelDeliveryError, ControlPanel, ControlPanelButton, ControlPanelRow,
         ControlSelectOption, LiveProgressTarget, OutboundAttachment, OutboundAttachmentKind,
         OutboundButtonStyle, OutboundDelivery, OutboundLevel, RunProgressStage, RunProgressView,
         ThreadKey,
     };
+    use pi_contract::AbortHandle;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;
@@ -3274,7 +3274,7 @@ mod tests {
 
     #[tokio::test]
     async fn outbound_logs_fallbacks_rate_limits_and_permanent_errors_with_redaction() {
-        use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
+        use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
 
         #[derive(Clone, Default)]
         struct CaptureOutboundLogs {

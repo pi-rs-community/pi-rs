@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use pi_plugin::{
+use pi_contract::{
     FrameStyle, Presentation, PresentationIconSet, SemanticColor, ToolPresentationContext,
     ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };

@@ -1,4 +1,4 @@
-use pi_plugin::channel::{OutboundLevel, ReplyPolicy, ThreadKey};
+use pi_channel_sdk::{OutboundLevel, ReplyPolicy, ThreadKey};
 use serde::{Deserialize, Serialize};
 
 use crate::OwnerPermissionMode;

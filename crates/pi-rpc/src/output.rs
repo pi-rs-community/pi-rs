@@ -121,8 +121,7 @@ impl Destination {
                     }
                 } else {
                     let frame = bytes.strip_suffix(b"\n").unwrap_or(&bytes).to_vec();
-                    tx.send(frame)
-                        .map_err(|_| "RPC output closed".to_string())
+                    tx.send(frame).map_err(|_| "RPC output closed".to_string())
                 }
             }
         }
@@ -205,7 +204,9 @@ impl RpcOutput {
         let worker = tokio::spawn(async move {
             while let Some(first) = receiver.recv().await {
                 if !coalesce {
-                    let result = destination.write(first.bytes, first.completion.is_some()).await;
+                    let result = destination
+                        .write(first.bytes, first.completion.is_some())
+                        .await;
                     let failed = result.is_err();
                     if let Some(completion) = first.completion {
                         let _ = completion.send(result);

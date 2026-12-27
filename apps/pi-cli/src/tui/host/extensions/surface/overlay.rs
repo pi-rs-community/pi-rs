@@ -1,5 +1,5 @@
 //! Overlay placement is resolved against the final Rust viewport and measured content.
-use pi_plugin::{UiNode, UiOverlayAnchor, UiOverlayOptions, UiOverlayPosition};
+use pi_contract::{UiNode, UiOverlayAnchor, UiOverlayOptions, UiOverlayPosition};
 use ratatui::layout::Rect;
 
 use super::runtime;
@@ -78,7 +78,7 @@ fn position(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::{UiNodeKind, UiOverlayMargin};
+    use pi_contract::{UiNodeKind, UiOverlayMargin};
 
     fn content() -> UiNode {
         UiNode::new(

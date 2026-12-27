@@ -1,10 +1,10 @@
 //! Priority-ordered pill fitting and buffer painting for [`super::StarlineFooterRegion`].
 
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::chrome::truncate_width;
-use pi_plugin::ratatui::layout::Rect;
-use pi_plugin::ratatui::style::{Color, Modifier, Style};
-use pi_plugin::ratatui::{ThemeToken, TuiTheme};
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::chrome::truncate_width;
+use pi_tui_sdk::layout::Rect;
+use pi_tui_sdk::style::{Color, Modifier, Style};
+use pi_tui_sdk::{ThemeToken, TuiTheme};
 use unicode_width::UnicodeWidthStr;
 
 use super::super::state::PillHitBox;

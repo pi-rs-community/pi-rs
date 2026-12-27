@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
-use pi_plugin::{ToolExposure, ToolInfo};
+use pi_contract::{ToolExposure, ToolInfo};
 use pi_tool_support::background::BackgroundTaskRegistry;
 
 use crate::CODEMODE_TOOL_NAME;
@@ -247,8 +247,8 @@ pub(crate) fn prepare_descriptions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_contract::{ToolDiscovery, ToolNamespace};
     use pi_core::{ToolExecutionMode, ToolSpec};
-    use pi_plugin::{ToolDiscovery, ToolNamespace};
     use serde_json::json;
 
     fn tool(name: &str, namespace: Option<&str>) -> ToolInfo {

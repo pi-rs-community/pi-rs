@@ -10,10 +10,10 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::PresentationIconSet;
-use pi_plugin::ratatui::style::{Modifier, Style};
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_contract::PresentationIconSet;
+use pi_tui_sdk::style::{Modifier, Style};
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     AttachmentTransform, DiffRenderRequest, MarkdownOpts, NextToolWidget, RenderedView, ThemeToken,
     ToolWidgetRenderer, TranscriptEntry, TranscriptEntryKind, TranscriptToolState, TuiHost,
     TuiHoverBand, TuiLayoutEnv, TuiSpot, TuiTheme,

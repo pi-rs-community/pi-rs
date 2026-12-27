@@ -3,12 +3,12 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use pi_channel_sdk::ThreadKey;
 use pi_coding::{Config, Features};
 use pi_daemon::{
     DaemonSessionRunner, DaemonStore, DreamOutcomeStatus, DreamRunRequest, PairingService,
     PrivateDaemonDir,
 };
-use pi_plugin::channel::ThreadKey;
 use pi_plugin_memory::{
     CursorTable, SessionCursorStatus, StagingRunStatus, find_pending_review_report, save_inbox_note,
 };
@@ -1117,8 +1117,8 @@ async fn test_three_gates_automatic_trigger_respects_min_sessions_pending_review
 
 #[test]
 fn test_abi_and_sqlite_schema_versions_unchanged() {
-    assert_eq!(pi_plugin::native::NATIVE_PLUGIN_ABI_VERSION, 52);
-    assert_eq!(pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
+    assert_eq!(pi_plugin_manager::native::NATIVE_PLUGIN_ABI_VERSION, 52);
+    assert_eq!(pi_plugin_manager::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
     assert_eq!(pi_daemon::SCHEMA_VERSION, 6);
 }
 
@@ -1424,13 +1424,13 @@ async fn test_review_mode_e2e_apply_and_discard_and_force_focus_reanalysis() {
         .find_map(|rec| rec.control_panel.as_ref())
         .expect("review mode must enqueue an interactive approval ControlPanel card");
     let has_apply_btn = review_card.rows.iter().any(|row| match row {
-        pi_plugin::channel::ControlPanelRow::Buttons { buttons, .. } => buttons
+        pi_channel_sdk::ControlPanelRow::Buttons { buttons, .. } => buttons
             .iter()
             .any(|b| b.action_id == "panel:dream_apply" && b.value.as_deref() == Some(&run1_id)),
         _ => false,
     });
     let has_discard_btn = review_card.rows.iter().any(|row| match row {
-        pi_plugin::channel::ControlPanelRow::Buttons { buttons, .. } => buttons
+        pi_channel_sdk::ControlPanelRow::Buttons { buttons, .. } => buttons
             .iter()
             .any(|b| b.action_id == "panel:dream_discard" && b.value.as_deref() == Some(&run1_id)),
         _ => false,

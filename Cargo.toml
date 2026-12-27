@@ -5,12 +5,13 @@ members = [
     "crates/pi",
     "crates/pi-core",
     "crates/pi-macros",
-    "crates/pi-plugin",
+    "crates/pi-contract",
+    "crates/pi-provider-core",
+    "crates/pi-tui-sdk",
     "crates/pi-permissions",
     "crates/pi-media",
     "crates/pi-agent",
     "crates/pi-runtime",
-    "crates/pi-provider",
     "crates/pi-session-core",
     "crates/pi-session-jsonl",
     "crates/pi-session",
@@ -21,6 +22,7 @@ members = [
     "domains/coding",
     "domains/coding/eval",
     "domains/daemon",
+    "domains/daemon/channel-sdk",
     "domains/daemon/kernel",
     "domains/daemon/plugins/channels/pi-plugin-feishu",
     "examples/order-agent",
@@ -126,12 +128,14 @@ uuid = "1.18.1"
 pi = { path = "crates/pi" }
 pi-core = { path = "crates/pi-core" }
 pi-macros = { path = "crates/pi-macros" }
-pi-plugin = { path = "crates/pi-plugin" }
+pi-contract = { path = "crates/pi-contract" }
+pi-provider-core = { path = "crates/pi-provider-core" }
+pi-tui-sdk = { path = "crates/pi-tui-sdk" }
+pi-channel-sdk = { path = "domains/daemon/channel-sdk" }
 pi-permissions = { path = "crates/pi-permissions" }
 pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
 pi-runtime = { path = "crates/pi-runtime" }
-pi-provider = { path = "crates/pi-provider" }
 pi-session-core = { path = "crates/pi-session-core" }
 pi-session-jsonl = { path = "crates/pi-session-jsonl" }
 pi-session = { path = "crates/pi-session" }
@@ -194,7 +198,7 @@ pi-plugin-schedule = { path = "domains/coding/plugins/features/pi-plugin-schedul
 [profile.release]
 # Optimize release artifacts for binary size (`opt-level = "s"` + thin LTO, which
 # preserves per-crate `opt-level = 3` hot-crate codegen better than fat LTO here)
-# while keeping default `panic = "unwind"` because plugin isolation (`pi-plugin`,
+# while keeping default `panic = "unwind"` because plugin isolation (`pi-contract`,
 # `pi-macros`), session observers, MCP/subagent supervisors, and NAPI rely on
 # `catch_unwind`.
 opt-level = "s"

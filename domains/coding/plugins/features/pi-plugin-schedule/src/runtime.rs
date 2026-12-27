@@ -1,11 +1,11 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use pi_core::{ContentBlock, CustomMessageContent, Message, StopReason};
-use pi_plugin::{
+use pi_contract::{
     IsolatedSessionOutcome, IsolatedSessionRequest, NoticeLevel, PluginContextError,
     SessionExecutionOrigin,
 };
+use pi_core::{ContentBlock, CustomMessageContent, Message, StopReason};
 use pi_session::{PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent};
 use pi_workspace::CodingContextExt;
 

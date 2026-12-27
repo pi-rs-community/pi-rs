@@ -15,12 +15,13 @@ use messages::{
     AnthropicMode, AnthropicSessionAffinityFormat, AnthropicStreamOptions, build_request_with_env,
     compatibility_with_base_url, stream_with_options,
 };
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, Environment, ModelSpec, PluginId, ProviderId, ThinkingLevel};
-use pi_plugin::{
-    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
-    ProviderPlugin, ProviderRegisterContext, ProviderRequest, ProviderStream,
+use pi_provider_core::{
+    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
+    ProviderRegisterContext, ProviderRequest, ProviderStream,
 };
-use pi_provider::{
+use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header,
     insert_openrouter_attribution_headers, is_openrouter_endpoint, post_json_with_provider_hooks,
     read_error_response, resolve_cache_retention,
@@ -109,21 +110,21 @@ pub struct AnthropicPlugin {
 impl AnthropicPlugin {
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |value| {
                 let credential = value.map(|value| match value.kind {
-                    pi_provider::CredentialKind::OAuth => {
+                    pi_provider_core::CredentialKind::OAuth => {
                         AnthropicCredential::ClaudeCodeOAuth(value.secret.clone())
                     }
-                    pi_provider::CredentialKind::Bearer => {
+                    pi_provider_core::CredentialKind::Bearer => {
                         AnthropicCredential::Bearer(value.secret.clone())
                     }
-                    pi_provider::CredentialKind::ApiKey => {
+                    pi_provider_core::CredentialKind::ApiKey => {
                         AnthropicCredential::ApiKey(value.secret.clone())
                     }
                 });
@@ -199,13 +200,13 @@ impl AnthropicPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for AnthropicPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("anthropic-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(anthropic_shared_models())?;
         Ok(())
@@ -549,9 +550,10 @@ async fn stream_messages(
     mode: AnthropicMode,
 ) -> Result<ProviderStream, ProviderError> {
     let mut request = request;
-    let mut disabled = pi_provider::has_exceeded_strict_tool_limits(request.session_id.as_deref());
+    let mut disabled =
+        pi_provider_core::has_exceeded_strict_tool_limits(request.session_id.as_deref());
     if disabled {
-        pi_provider::disable_preferred_strict_tools(&mut request.tools);
+        pi_provider_core::disable_preferred_strict_tools(&mut request.tools);
     }
     let compat = compatibility_with_base_url(&request, Some(base_url));
     let cache_retention = resolve_cache_retention(request.cache_retention, Some(context.env()));
@@ -587,7 +589,7 @@ async fn stream_messages(
         let has_preferred = request
             .tools
             .iter()
-            .filter(|tool| pi_provider::prefers_json_schema_sampling(tool))
+            .filter(|tool| pi_provider_core::prefers_json_schema_sampling(tool))
             .any(|tool| {
                 let name = messages::outbound_tool_name(&tool.name, mode);
                 built.body["tools"].as_array().is_some_and(|tools| {
@@ -714,13 +716,15 @@ async fn stream_messages(
                         || signal.is_aborted()
                         || retry_status != 400
                         || !invalid_request
-                        || !pi_provider::is_strict_tool_limit_error(&retry_message)
+                        || !pi_provider_core::is_strict_tool_limit_error(&retry_message)
                     {
                         return Err(ProviderError::Failure(retry_message));
                     }
                     disabled = true;
-                    pi_provider::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
-                    pi_provider::disable_preferred_strict_tools(&mut request.tools);
+                    pi_provider_core::mark_strict_tool_limits_exceeded(
+                        request.session_id.as_deref(),
+                    );
+                    pi_provider_core::disable_preferred_strict_tools(&mut request.tools);
                     diagnostics.push(make_diagnostic(serde_json::json!({
                         "type": "anthropic_strict_tools_fallback",
                         "timestamp": pi_core::time::unix_timestamp_ms(),
@@ -739,13 +743,13 @@ async fn stream_messages(
                     || signal.is_aborted()
                     || status != 400
                     || !invalid_request
-                    || !pi_provider::is_strict_tool_limit_error(&message)
+                    || !pi_provider_core::is_strict_tool_limit_error(&message)
                 {
                     return Err(ProviderError::Failure(message));
                 }
                 disabled = true;
-                pi_provider::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
-                pi_provider::disable_preferred_strict_tools(&mut request.tools);
+                pi_provider_core::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
+                pi_provider_core::disable_preferred_strict_tools(&mut request.tools);
                 diagnostics.push(make_diagnostic(serde_json::json!({
                     "type": "anthropic_strict_tools_fallback",
                     "timestamp": pi_core::time::unix_timestamp_ms(),
@@ -786,13 +790,13 @@ async fn stream_messages(
             || signal.is_aborted()
             || status != 400
             || !invalid_request
-            || !pi_provider::is_strict_tool_limit_error(&message)
+            || !pi_provider_core::is_strict_tool_limit_error(&message)
         {
             return Err(ProviderError::Failure(message));
         }
         disabled = true;
-        pi_provider::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
-        pi_provider::disable_preferred_strict_tools(&mut request.tools);
+        pi_provider_core::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
+        pi_provider_core::disable_preferred_strict_tools(&mut request.tools);
         diagnostics.push(make_diagnostic(serde_json::json!({
             "type": "anthropic_strict_tools_fallback",
             "timestamp": pi_core::time::unix_timestamp_ms(),
@@ -830,7 +834,7 @@ async fn stream_messages(
         },
     );
     for diagnostic in diagnostics {
-        stream = pi_provider::with_provider_diagnostic(stream, Some(diagnostic));
+        stream = pi_provider_core::with_provider_diagnostic(stream, Some(diagnostic));
     }
     Ok(stream)
 }
@@ -971,7 +975,7 @@ mod tests {
 
     use super::*;
     use pi_core::{AbortHandle, ModelId, ThinkingLevel};
-    use pi_provider::{HttpResponse, TransportError};
+    use pi_provider_core::{HttpResponse, TransportError};
     use serde_json::Value;
 
     fn raw(value: &impl serde::Serialize) -> Arc<serde_json::value::RawValue> {
@@ -1053,7 +1057,9 @@ mod tests {
                     }
                     .into(),
                 ),
-                body: Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(body))])),
+                body: Box::pin(futures::stream::iter([Ok(pi_provider_core::Bytes::from(
+                    body,
+                ))])),
             })
         }
     }
@@ -1080,7 +1086,7 @@ mod tests {
         use futures::StreamExt;
         use pi_core::ToolSchemaStrict::{Prefer, Require};
         let session = "anthropic-preferred-strict-fallback-test";
-        pi_provider::clear_strict_tool_limits(Some(session));
+        pi_provider_core::clear_strict_tool_limits(Some(session));
         let transport = Arc::new(StrictLimitTransport {
             requests: Mutex::new(vec![]),
             error_type: "invalid_request_error",
@@ -1116,7 +1122,7 @@ mod tests {
             );
             assert_eq!(body["tools"][1]["strict"], true);
         }
-        pi_provider::clear_strict_tool_limits(Some(session));
+        pi_provider_core::clear_strict_tool_limits(Some(session));
     }
 
     #[tokio::test]
@@ -1435,7 +1441,9 @@ mod tests {
                 status,
                 content_type: Some(content_type),
                 headers: Vec::new(),
-                body: Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(bytes))])),
+                body: Box::pin(futures::stream::iter([Ok(pi_provider_core::Bytes::from(
+                    bytes,
+                ))])),
             })
         }
     }

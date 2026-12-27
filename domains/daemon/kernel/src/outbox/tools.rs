@@ -4,11 +4,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelPluginDriver, OutboundAttachment, OutboundAttachmentKind, OutboundLevel, ThreadKey,
 };
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 

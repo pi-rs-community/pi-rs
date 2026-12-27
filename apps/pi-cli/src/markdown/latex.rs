@@ -1161,8 +1161,8 @@ pub(crate) fn render_display_math(
     Some(lines)
 }
 
-/// Display-math LaTeX environments shared from `pi_plugin::ratatui::chrome`.
-pub(crate) use pi_plugin::ratatui::chrome::DISPLAY_MATH_ENVIRONMENTS;
+/// Display-math LaTeX environments shared from `pi_tui_sdk::chrome`.
+pub(crate) use pi_tui_sdk::chrome::DISPLAY_MATH_ENVIRONMENTS;
 
 #[derive(Debug, Clone)]
 struct MathSpan {

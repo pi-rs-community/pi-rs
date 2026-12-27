@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel,
     RegisterContext, UiMultiSelectAction, UiMultiSelectOption, UiMultiSelectRequest,
 };
@@ -15,7 +15,7 @@ use crate::skills::{SkillDocument, SkillLibraryStore, SkillScope};
 pub(super) fn register(
     context: &mut RegisterContext<'_>,
     skills: Arc<SkillLibraryStore>,
-) -> pi_plugin::Result<()> {
+) -> pi_contract::Result<()> {
     context.register_command(Arc::new(SkillsCommand { skills }))
 }
 

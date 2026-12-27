@@ -12,6 +12,7 @@
 //!    - The exact same `native-ratatui` `cdylib` loads cleanly via `pi_plugin_create_v52` and
 //!      executes `/demo-overlay` in headless mode.
 
+use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -40,7 +41,8 @@ fn build_pi_plugin_example(example: &str, features: &str, cache_dir: &Path) -> P
         .args([
             "build",
             "-p",
-            "pi-plugin",
+            "pi-plugin-manager",
+            "--no-default-features",
             "--example",
             example,
             "--features",
@@ -76,16 +78,16 @@ fn build_pi_plugin_example(example: &str, features: &str, cache_dir: &Path) -> P
 async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overlay() {
     use std::sync::{Arc, Mutex};
 
+    use pi_contract::{
+        CommandContext, CommandOutcome, PluginContextResult, PresentationDensity,
+        PresentationIconSet,
+    };
     use pi_core::AbortHandle;
-    use pi_plugin::ratatui::prelude::{Buffer, Rect};
-    use pi_plugin::ratatui::{
+    use pi_tui_sdk::prelude::{Buffer, Rect};
+    use pi_tui_sdk::{
         DefaultTuiTheme, DiffRenderRequest, ErasedOverlayUpdate, ErasedTuiOverlay, MarkdownOpts,
         RenderedBlock, RenderedView, TranscriptLayout, TuiHost, TuiKeyCode, TuiKeyEvent,
         TuiLayoutEnv, TuiOverlayHost, TuiOverlayLauncher, TuiRegionPlacement, TuiTheme,
-    };
-    use pi_plugin::{
-        CommandContext, CommandOutcome, PluginContextResult, PresentationDensity,
-        PresentationIconSet,
     };
 
     struct DummyHost(DefaultTuiTheme);
@@ -111,14 +113,14 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
         fn render_diff(
             &self,
             _req: DiffRenderRequest<'_>,
-        ) -> Option<Vec<pi_plugin::ratatui::text::Line<'static>>> {
+        ) -> Option<Vec<pi_tui_sdk::text::Line<'static>>> {
             None
         }
         fn highlight_code(
             &self,
             _lang: &str,
             _source: &str,
-        ) -> Vec<pi_plugin::ratatui::text::Line<'static>> {
+        ) -> Vec<pi_tui_sdk::text::Line<'static>> {
             Vec::new()
         }
         fn render_latex(
@@ -126,20 +128,23 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
             _source: &str,
             _render_math: bool,
             _width: usize,
-        ) -> Vec<pi_plugin::ratatui::text::Line<'static>> {
+        ) -> Vec<pi_tui_sdk::text::Line<'static>> {
             Vec::new()
         }
     }
 
     struct EmptyActivities;
-    impl pi_plugin::ActivityLookup for EmptyActivities {
-        fn get(&self, _id: &pi_plugin::ActivityId) -> Option<&pi_plugin::ActivitySnapshot> {
+    impl pi_contract::ActivityLookup for EmptyActivities {
+        fn get(&self, _id: &pi_contract::ActivityId) -> Option<&pi_contract::ActivitySnapshot> {
             None
         }
-        fn by_tool_call(&self, _id: &pi_core::ToolCallId) -> Option<&pi_plugin::ActivitySnapshot> {
+        fn by_tool_call(
+            &self,
+            _id: &pi_core::ToolCallId,
+        ) -> Option<&pi_contract::ActivitySnapshot> {
             None
         }
-        fn all(&self) -> Vec<&pi_plugin::ActivitySnapshot> {
+        fn all(&self) -> Vec<&pi_contract::ActivitySnapshot> {
             Vec::new()
         }
     }
@@ -168,12 +173,12 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
     // in separate target directories so feature unification cannot leak between them.
     let plain_artifact = build_pi_plugin_example(
         "native-ui",
-        "native",
+        "abi",
         &fixture_target_dir("native-plain-example-cache"),
     );
     let ratatui_artifact = build_pi_plugin_example(
         "native-ratatui",
-        "native,ratatui",
+        "ratatui-abi",
         &fixture_target_dir("native-ratatui-example-cache"),
     );
 
@@ -237,6 +242,7 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
         hyperlinks: false,
         show_images: false,
         expanded_tool_max_lines: None,
+        metrics: Default::default(),
         env: &env_store,
     };
     let mut header_buf = Buffer::empty(Rect::new(0, 0, 40, 1));
@@ -299,12 +305,12 @@ async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overla
 #[cfg(not(feature = "ratatui"))]
 #[tokio::test]
 async fn headless_host_loads_ratatui_native_cdylib_and_runs_core_command() {
+    use pi_contract::{CommandContext, CommandOutcome};
     use pi_core::AbortHandle;
-    use pi_plugin::{CommandContext, CommandOutcome};
 
     let ratatui_artifact = build_pi_plugin_example(
         "native-ratatui",
-        "native,ratatui",
+        "ratatui-abi",
         &fixture_target_dir("native-ratatui-example-cache"),
     );
 

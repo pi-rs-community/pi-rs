@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use pi_channel_sdk::{
+    ChannelPrincipal, ControlAction, ControlPanelRow, ControlToastLevel, InboundEnvelope,
+    InboundKind, ReplyPolicy, ThreadKey,
+};
 use pi_coding::{Config, Features};
 use pi_daemon::{
     DaemonControlContext, DaemonSessionHost, DaemonSessionRunner, DaemonStore, DurableInbox,
     MidRunPromptMode, PairingService, PrivateDaemonDir,
-};
-use pi_plugin::channel::{
-    ChannelPrincipal, ControlAction, ControlPanelRow, ControlToastLevel, InboundEnvelope,
-    InboundKind, ReplyPolicy, ThreadKey,
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};

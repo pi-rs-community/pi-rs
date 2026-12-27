@@ -2,7 +2,7 @@
 
 use crate::{PiRuntime, RuntimeCompletionRequest};
 use pi_core::{ContentBlock, Message, ModelSelection, StopReason};
-use pi_plugin::CacheRetention;
+use pi_provider_core::CacheRetention;
 
 impl PiRuntime {
     /// Prepare one tool-free summary before retrying it. Explicit model, routing and
@@ -160,17 +160,17 @@ fn json_text(document: &serde_json::value::RawValue) -> &str {
 mod tests {
     use super::*;
     use pi_core::{AbortHandle, Message, ModelSpec, ThinkingLevel, UserMessage};
-    use pi_plugin::{CacheRetention, ProviderPlugin, ProviderRegisterContext};
+    use pi_provider_core::{CacheRetention, ProviderPlugin, ProviderRegisterContext};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     struct Catalog(ModelSpec);
 
-    #[pi_plugin::provider_plugin]
+    #[pi_provider_core::provider_plugin]
     impl ProviderPlugin for Catalog {
         fn id(&self) -> pi_core::PluginId {
             "summary-catalog".into()
         }
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_model(self.0.clone())
         }
     }

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelPluginDriver, ControlPanel, InboundEnvelope, InboundKind, OutboundActionButton,
     OutboundAttachment, OutboundDelivery, OutboundLevel, ReplyPolicy, ThreadKey,
 };

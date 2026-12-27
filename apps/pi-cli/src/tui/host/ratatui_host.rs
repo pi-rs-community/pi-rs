@@ -1,4 +1,4 @@
-//! Host adapter bridging `apps/pi-cli` terminal services onto `pi_plugin::ratatui`.
+//! Host adapter bridging `apps/pi-cli` terminal services onto `pi_tui_sdk`.
 //!
 //! Keeps `apps/pi-cli` a thin, plugin-agnostic terminal shell while giving both in-process
 //! (`pi-plugin-tidy`, etc.) and external native `cdylib` Ratatui plugins full access to the
@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use pi_contract::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
 use pi_core::AbortSignal;
-use pi_plugin::ratatui::{
+use pi_session::{Session, SessionEntry, SharedSessionRecord};
+use pi_tui_sdk::{
     AttachmentTransform, DiffRenderRequest, ErasedTuiOverlay, MarkdownOpts, RenderedBlock,
     RenderedView, ThemeBgToken, ThemeToken, TranscriptAssistantSegment, TranscriptEntry,
     TranscriptEntryKind, TranscriptEntryMeta, TranscriptShellState, TranscriptToolState,
@@ -18,8 +20,6 @@ use pi_plugin::ratatui::{
     TuiLayoutEnv, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlayHost,
     TuiOverlayLauncher, TuiRegionPlacement, TuiTheme, parse_hex_rgb,
 };
-use pi_plugin::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
-use pi_session::{Session, SessionEntry, SharedSessionRecord};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -788,7 +788,7 @@ pub(in crate::tui) fn build_transcript_entries(app: &App) -> Vec<TranscriptEntry
         .collect()
 }
 
-/// Renders one tool transcript entry through registered [`pi_plugin::ratatui::ToolWidgetRenderer`]s,
+/// Renders one tool transcript entry through registered [`pi_tui_sdk::ToolWidgetRenderer`]s,
 /// falling back to the host's stock presentation/card renderer.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::tui) fn render_tool_via_registry(
@@ -860,7 +860,7 @@ pub(in crate::tui) fn render_tool_via_registry(
 }
 
 /// Renders one custom message transcript entry through registered
-/// [`pi_plugin::ratatui::MessageWidgetRenderer`]s, falling back to the host's stock renderer.
+/// [`pi_tui_sdk::MessageWidgetRenderer`]s, falling back to the host's stock renderer.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::tui) fn render_message_via_registry(
     app: &App,
@@ -956,35 +956,39 @@ pub(in crate::tui) fn build_layout_env<'a>(
         show_images: app.host.ui_settings.show_images
             && crate::tui::extensions::ExtensionSurface::image_protocol_supported(),
         expanded_tool_max_lines: app.effective_expanded_tool_max_lines(),
+        metrics: pi_tui_sdk::TuiSessionMetrics {
+            usage: app.session.session_usage.clone(),
+            cache_hit_rate: app.session.latest_cache_hit_rate,
+            context_tokens: app.session.context_tokens,
+            context_window: crate::tui::view::context_window(app),
+            git_branch: app.session.git_branch.clone(),
+            session_name: app.session.session_name.clone(),
+            thinking_level: app.session.thinking.parse().ok(),
+            queued_count: app.session.queue.steering.len() + app.session.queue.follow_up.len(),
+        },
         env: &app.session.runtime_env,
     }
 }
 
 /// Summarizes durable conversation runs (`OperationKind::Run`) on the main lane
-/// into domain-neutral [`pi_plugin::ratatui::TranscriptRunSummary`] views.
+/// into domain-neutral [`pi_tui_sdk::TranscriptRunSummary`] views.
 pub(in crate::tui) fn summarize_transcript_runs(
     document: &pi_session::SessionDocument,
-) -> Vec<pi_plugin::ratatui::TranscriptRunSummary> {
+) -> Vec<pi_tui_sdk::TranscriptRunSummary> {
     pi_session::summarize_main_lane_runs(document)
         .into_iter()
         .filter(|run| run.kind == pi_session::OperationKind::Run)
         .map(|run| {
             let outcome = match run.outcome {
-                pi_session::RunOutcome::Running => {
-                    pi_plugin::ratatui::TranscriptRunOutcome::Running
-                }
+                pi_session::RunOutcome::Running => pi_tui_sdk::TranscriptRunOutcome::Running,
                 pi_session::RunOutcome::Completed | pi_session::RunOutcome::Suspended => {
-                    pi_plugin::ratatui::TranscriptRunOutcome::Completed
+                    pi_tui_sdk::TranscriptRunOutcome::Completed
                 }
-                pi_session::RunOutcome::Aborted => {
-                    pi_plugin::ratatui::TranscriptRunOutcome::Aborted
-                }
-                pi_session::RunOutcome::Failed => pi_plugin::ratatui::TranscriptRunOutcome::Failed,
-                pi_session::RunOutcome::Declined => {
-                    pi_plugin::ratatui::TranscriptRunOutcome::Declined
-                }
+                pi_session::RunOutcome::Aborted => pi_tui_sdk::TranscriptRunOutcome::Aborted,
+                pi_session::RunOutcome::Failed => pi_tui_sdk::TranscriptRunOutcome::Failed,
+                pi_session::RunOutcome::Declined => pi_tui_sdk::TranscriptRunOutcome::Declined,
             };
-            pi_plugin::ratatui::TranscriptRunSummary {
+            pi_tui_sdk::TranscriptRunSummary {
                 run_id: run.run_id,
                 started_at_ms: run.started_at,
                 finished_at_ms: run.finished_at,
@@ -996,7 +1000,7 @@ pub(in crate::tui) fn summarize_transcript_runs(
         .collect()
 }
 
-/// Converts a `SharedSessionRecord` into a [`SessionEntryView`] for [`pi_plugin::ratatui::TuiLifecycleEvent`].
+/// Converts a `SharedSessionRecord` into a [`SessionEntryView`] for [`pi_tui_sdk::TuiLifecycleEvent`].
 pub(in crate::tui) fn session_record_to_entry_view(
     record: &SharedSessionRecord,
 ) -> Option<SessionEntryView> {
@@ -1161,7 +1165,7 @@ fn with_host_env<R>(
     f(&env, &host)
 }
 
-/// Computes total vertical height requested by registered [`pi_plugin::ratatui::TuiRegionWidget`]s
+/// Computes total vertical height requested by registered [`pi_tui_sdk::TuiRegionWidget`]s
 /// for one [`TuiRegionPlacement`].
 pub(in crate::tui) fn tui_regions_height(
     app: &App,
@@ -1176,19 +1180,15 @@ pub(in crate::tui) fn tui_regions_height(
     with_host_env(app, usize::from(width), |env, host| {
         let mut total = 0u16;
         for region in regions {
-            let h = pi_plugin::ratatui::TuiRegistry::region_desired_height(
-                region.as_ref(),
-                width,
-                env,
-                host,
-            );
+            let h =
+                pi_tui_sdk::TuiRegistry::region_desired_height(region.as_ref(), width, env, host);
             total = total.saturating_add(h).min(max_height);
         }
         total
     })
 }
 
-/// Renders all registered [`pi_plugin::ratatui::TuiRegionWidget`]s for `placement` stacked inside `area`.
+/// Renders all registered [`pi_tui_sdk::TuiRegionWidget`]s for `placement` stacked inside `area`.
 pub(in crate::tui) fn draw_tui_regions(
     app: &App,
     placement: TuiRegionPlacement,
@@ -1209,7 +1209,7 @@ pub(in crate::tui) fn draw_tui_regions(
             if remaining == 0 {
                 break;
             }
-            let h = pi_plugin::ratatui::TuiRegistry::region_desired_height(
+            let h = pi_tui_sdk::TuiRegistry::region_desired_height(
                 region.as_ref(),
                 area.width,
                 env,
@@ -1220,7 +1220,7 @@ pub(in crate::tui) fn draw_tui_regions(
                 continue;
             }
             let sub = Rect::new(area.x, cursor_y, area.width, h);
-            pi_plugin::ratatui::TuiRegistry::region_render(region.as_ref(), sub, buf, env, host);
+            pi_tui_sdk::TuiRegistry::region_render(region.as_ref(), sub, buf, env, host);
             app.host.extension_surface.occlude_graphics(sub);
             app.host.last_tui_region_areas.borrow_mut().push((
                 placement,
@@ -1232,7 +1232,7 @@ pub(in crate::tui) fn draw_tui_regions(
     });
 }
 
-/// Queries the hover cursor shape for any painted [`pi_plugin::ratatui::TuiRegionWidget`] at `(col, row)`.
+/// Queries the hover cursor shape for any painted [`pi_tui_sdk::TuiRegionWidget`] at `(col, row)`.
 pub(in crate::tui) fn tui_region_hover_cursor(app: &App, col: u16, row: u16) -> Option<TuiCursor> {
     let hit = app
         .host
@@ -1258,7 +1258,7 @@ pub(in crate::tui) fn tui_region_hover_cursor(app: &App, col: u16, row: u16) -> 
     let local_x = col.saturating_sub(rect.x);
     let local_y = row.saturating_sub(rect.y);
     Some(with_host_env(app, usize::from(rect.width), |env, host| {
-        pi_plugin::ratatui::TuiRegistry::region_hover_cursor(
+        pi_tui_sdk::TuiRegistry::region_hover_cursor(
             region.as_ref(),
             local_x,
             local_y,
@@ -1269,7 +1269,7 @@ pub(in crate::tui) fn tui_region_hover_cursor(app: &App, col: u16, row: u16) -> 
     }))
 }
 
-/// Dispatches a mouse event to the painted [`pi_plugin::ratatui::TuiRegionWidget`] under `(mouse.column, mouse.row)`.
+/// Dispatches a mouse event to the painted [`pi_tui_sdk::TuiRegionWidget`] under `(mouse.column, mouse.row)`.
 /// Returns `Some(effect)` when a region handled the event with a non-`None` [`TuiEffect`].
 pub(in crate::tui) fn dispatch_tui_region_mouse(app: &App, mouse: MouseEvent) -> Option<TuiEffect> {
     let hit = app
@@ -1295,18 +1295,12 @@ pub(in crate::tui) fn dispatch_tui_region_mouse(app: &App, mouse: MouseEvent) ->
         .find(|r| r.id() == id)?;
     let tui_mouse = to_tui_mouse_event(mouse, rect)?;
     let effect = with_host_env(app, usize::from(rect.width), |env, host| {
-        pi_plugin::ratatui::TuiRegistry::region_handle_mouse(
-            region.as_ref(),
-            tui_mouse,
-            rect,
-            env,
-            host,
-        )
+        pi_tui_sdk::TuiRegistry::region_handle_mouse(region.as_ref(), tui_mouse, rect, env, host)
     });
     (!effect.is_none()).then_some(effect)
 }
 
-/// Collects non-empty top-border hint strings from registered [`pi_plugin::ratatui::TuiEditorHint`] providers.
+/// Collects non-empty top-border hint strings from registered [`pi_tui_sdk::TuiEditorHint`] providers.
 pub(in crate::tui) fn collect_tui_editor_hints(app: &App, width: u16) -> Vec<String> {
     if !app.host.tui_registry.has_editor_hints() || width == 0 {
         return Vec::new();
@@ -1322,7 +1316,7 @@ pub(in crate::tui) fn collect_tui_editor_hints(app: &App, width: u16) -> Vec<Str
     })
 }
 
-/// Computes a clamped screen [`Rect`] for a [`pi_plugin::ratatui::TuiOverlayPlacement::Popover`]
+/// Computes a clamped screen [`Rect`] for a [`pi_tui_sdk::TuiOverlayPlacement::Popover`]
 /// anchored near `(anchor_x, anchor_y)`.
 pub(in crate::tui) fn compute_popover_rect(
     root: Rect,

@@ -1546,7 +1546,7 @@ fn dismissed_completion_hides_dropdown_while_keeping_footer_visible() {
 
 #[test]
 fn extension_statuses_render_in_footer_row_three_without_replacing_rows_one_and_two() {
-    use pi_plugin::{UiNode, UiRegion, UiRegionPlacement};
+    use pi_contract::{UiNode, UiRegion, UiRegionPlacement};
     let mut app = demo_app();
     app.session.queue = QueueSnapshot::default();
     app.host.extension_surface.push_region(UiRegion {
@@ -1601,10 +1601,10 @@ fn interactive_shell_card_uses_dynamic_borders_without_background_and_read_docs_
     let presenters = pi_coding::builtin_tool_presenters();
     let call_id = ToolCallId::new("call-docs");
     let args = serde_json::json!({ "path": "docs/architecture.md" });
-    let empty_activities = pi_plugin::EmptyActivityLookup;
-    let preferences = pi_plugin::PresentationPreferences::default();
+    let empty_activities = pi_contract::EmptyActivityLookup;
+    let preferences = pi_contract::PresentationPreferences::default();
     let doc = presenters
-        .present_tool(&pi_plugin::ToolPresentationContext {
+        .present_tool(&pi_contract::ToolPresentationContext {
             tool_call_id: &call_id,
             tool_name: "read",
             args: &args,
@@ -1651,7 +1651,7 @@ fn interactive_shell_card_uses_dynamic_borders_without_background_and_read_docs_
 
 #[test]
 fn extension_widgets_preserve_composer_completion_and_transcript_layout() {
-    use pi_plugin::{UiNode, UiRegion, UiRegionPlacement};
+    use pi_contract::{UiNode, UiRegion, UiRegionPlacement};
     let mut app = demo_app();
     for placement in [
         UiRegionPlacement::AboveEditor,
@@ -2342,8 +2342,8 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
     assert!(top.contains("row-0000-payload"), "{top}");
 
     // 2. Unwrapped long lines via middleware (slow wrapped_row_starts binary-search path).
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         NextTranscriptLayout, RenderedBlock, RenderedView, TranscriptEntry, TranscriptLayout,
         TranscriptMiddleware, TuiHost, TuiLayoutEnv, TuiPlugin, TuiRegisterContext,
         TuiRegistryBuilder,
@@ -2378,7 +2378,7 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
     }
     struct LongUnwrappedPlugin;
     impl TuiPlugin for LongUnwrappedPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(Arc::new(LongUnwrappedMiddleware));
             Ok(())
         }
@@ -2389,7 +2389,7 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
         .register_plugin(
             PluginId::new("test.long-unwrapped"),
             &LongUnwrappedPlugin,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
     app.host.tui_registry = Arc::new(builder.freeze());
@@ -2419,8 +2419,8 @@ fn long_single_block_scroll_renders_exact_visible_rows_for_prewrapped_and_unwrap
 fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old_history() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         NextTranscriptLayout, RenderedBlock, RenderedView, TranscriptEntry, TranscriptEntryKind,
         TranscriptLayout, TranscriptMiddleware, TuiCursor, TuiEffect, TuiHost, TuiHoverBand,
         TuiLayoutEnv, TuiPlugin, TuiRegisterContext, TuiRegistryBuilder, TuiSpot, TuiSpotEvent,
@@ -2477,7 +2477,7 @@ fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old
                         action_id: "nested_fold_row".to_string(),
                         payload: format!("{idx}\noutput"),
                         cursor: TuiCursor::Pointer,
-                        hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::FullLine),
+                        hover: pi_tui_sdk::TuiSpotHover::band(TuiHoverBand::FullLine),
                     };
                     *block = RenderedBlock::from_view(
                         Some(idx),
@@ -2510,7 +2510,7 @@ fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old
 
     struct FoldPlugin(Arc<FoldSectionMiddleware>);
     impl TuiPlugin for FoldPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(Arc::clone(&self.0) as Arc<dyn TranscriptMiddleware>);
             Ok(())
         }
@@ -2561,7 +2561,7 @@ fn collapsing_long_folded_section_after_scrolling_keeps_codemode_in_view_not_old
         .register_plugin(
             owner.clone(),
             &FoldPlugin(Arc::clone(&middleware)),
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
 
@@ -3245,7 +3245,7 @@ fn expanded_tool_scroll_resets_offset_on_collapse_ctrl_o_and_reset_effect() {
         state: ToolState::Succeeded,
     }]);
     app.toggle_item_expansion(0);
-    let region = pi_plugin::ratatui::TuiScrollRegion {
+    let region = pi_tui_sdk::TuiScrollRegion {
         key: 0,
         line_start: 2,
         line_end: 10,
@@ -3273,7 +3273,7 @@ fn expanded_tool_scroll_resets_offset_on_collapse_ctrl_o_and_reset_effect() {
     assert!(app.scroll_tool_region(&region, 10));
     assert_eq!(app.tool_scroll_offset(0), 10);
     let _ = super::ratatui_host::execute_tui_effect_without_session(
-        pi_plugin::ratatui::TuiEffect::ResetScroll { key: 0 },
+        pi_tui_sdk::TuiEffect::ResetScroll { key: 0 },
         &mut app,
         None,
     );
@@ -3297,7 +3297,7 @@ fn expanded_tool_scroll_hit_testing_maps_wrapped_row_starts_accurately() {
         links: Arc::new(Vec::new()),
         images: Arc::new(Vec::new()),
         tui_spots: Arc::new(Vec::new()),
-        scroll_regions: Arc::new(vec![pi_plugin::ratatui::TuiScrollRegion {
+        scroll_regions: Arc::new(vec![pi_tui_sdk::TuiScrollRegion {
             key: 0,
             line_start: 1,
             line_end: 4,
@@ -3373,7 +3373,7 @@ fn expanded_tool_scroll_non_fullscreen_mode_does_not_shrink_across_redraws() {
 
 #[test]
 fn expanded_tool_scroll_preserves_bordered_presentation_frame_and_bottom_indicator() {
-    use pi_plugin::{
+    use pi_contract::{
         FrameStyle, Presentation, PresentationDensity, PresentationIconSet,
         PresentationPreferences, SemanticColor, StyleColor, ViewBlock, ViewLine, ViewSpan,
     };
@@ -3612,7 +3612,7 @@ fn running_tool_spinner_ticks_reuse_synced_mw_entry_and_evict_edit_previews_on_e
 
     let entry_snapshot = |app: &App| {
         super::layout_cache::with_synced_mw_entries(app, |entries| match &entries[0].kind {
-            pi_plugin::ratatui::TranscriptEntryKind::Tool {
+            pi_tui_sdk::TranscriptEntryKind::Tool {
                 detail,
                 started_elapsed_ms,
                 ..

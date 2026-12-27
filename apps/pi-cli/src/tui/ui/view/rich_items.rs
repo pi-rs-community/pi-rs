@@ -31,8 +31,8 @@ pub(in crate::tui) struct RenderedTranscriptItem {
     pub(in crate::tui) background: Option<Color>,
     pub(in crate::tui) links: Vec<crate::markdown::RenderedLink>,
     pub(in crate::tui) images: Vec<crate::markdown::RenderedImage>,
-    pub(in crate::tui) tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
-    pub(in crate::tui) scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion>,
+    pub(in crate::tui) tui_spots: Vec<pi_tui_sdk::TuiSpot>,
+    pub(in crate::tui) scroll_regions: Vec<pi_tui_sdk::TuiScrollRegion>,
 }
 
 impl RenderedTranscriptItem {
@@ -114,9 +114,7 @@ pub(in crate::tui) fn render_rich_transcript_item(
                     ascii_only: app.host.ui_settings.presentation_icon_set
                         == pi_settings::PresentationIconSetSetting::Ascii,
                     tui_registry: has_md_mw.then_some(app.host.tui_registry.as_ref()),
-                    tui_host: tui_host
-                        .as_ref()
-                        .map(|h| h as &dyn pi_plugin::ratatui::TuiHost),
+                    tui_host: tui_host.as_ref().map(|h| h as &dyn pi_tui_sdk::TuiHost),
                     chip_prefix: &chip_prefix,
                     ..Default::default()
                 },
@@ -354,7 +352,7 @@ pub(in crate::tui) fn render_stock_tool_item(
                 Err(err) => serde_json::json!({ "error": err }),
             });
         let preferences = app.host.ui_settings.presentation_preferences();
-        let pres_ctx = pi_plugin::ToolPresentationContext {
+        let pres_ctx = pi_contract::ToolPresentationContext {
             tool_call_id: id,
             tool_name: name,
             args: &parsed_args,
@@ -376,7 +374,7 @@ pub(in crate::tui) fn render_stock_tool_item(
         };
         if let Some(mut doc) = app.host.presenters.present_tool(&pres_ctx) {
             if unframed {
-                doc.frame = pi_plugin::FrameStyle::Plain;
+                doc.frame = pi_contract::FrameStyle::Plain;
                 doc.icon = None;
             }
             let scroll_spec = if expanded && !unframed {
@@ -517,7 +515,7 @@ pub(in crate::tui) fn render_stock_custom_message_item(
         .unwrap_or("custom");
     if app.host.presenters.has_message_presenter(custom_type) {
         let preferences = app.host.ui_settings.presentation_preferences();
-        let pres_ctx = pi_plugin::MessagePresentationContext {
+        let pres_ctx = pi_contract::MessagePresentationContext {
             custom_type,
             entry,
             fallback,
@@ -643,7 +641,7 @@ fn render_assistant_with_thinking_impl(
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut links: Vec<crate::markdown::RenderedLink> = Vec::new();
     let mut images: Vec<crate::markdown::RenderedImage> = Vec::new();
-    let mut tui_spots: Vec<pi_plugin::ratatui::TuiSpot> = Vec::new();
+    let mut tui_spots: Vec<pi_tui_sdk::TuiSpot> = Vec::new();
 
     for (seg_idx, segment) in ordered.iter().enumerate() {
         match segment {
@@ -748,9 +746,7 @@ fn render_assistant_with_thinking_impl(
                             == pi_settings::PresentationIconSetSetting::Ascii
                     }),
                     tui_registry,
-                    tui_host: tui_host
-                        .as_ref()
-                        .map(|h| h as &dyn pi_plugin::ratatui::TuiHost),
+                    tui_host: tui_host.as_ref().map(|h| h as &dyn pi_tui_sdk::TuiHost),
                     chip_prefix: &chip_prefix,
                     ..Default::default()
                 };

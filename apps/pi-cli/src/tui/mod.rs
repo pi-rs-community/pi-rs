@@ -88,12 +88,12 @@ pub(crate) fn most_recent_session_path(
 
 #[cfg(feature = "daemon")]
 pub(crate) fn render_standalone_tool_presentation(
-    doc: &pi_plugin::Presentation,
+    doc: &pi_contract::Presentation,
     width: usize,
     expand_hint: &str,
     theme: &theme::Theme,
 ) -> Vec<ratatui::text::Line<'static>> {
-    let preferences = pi_plugin::PresentationPreferences::default();
+    let preferences = pi_contract::PresentationPreferences::default();
     presentation::render_presentation(
         doc,
         &presentation::PresentationRenderCtx {

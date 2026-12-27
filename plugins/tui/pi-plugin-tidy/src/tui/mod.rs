@@ -13,7 +13,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use pi_plugin::ratatui::{TuiCopyFilter, TuiCopyRange, TuiPlugin, TuiRegisterContext};
+use pi_tui_sdk::{TuiCopyFilter, TuiCopyRange, TuiPlugin, TuiRegisterContext};
 
 use crate::TidyPlugin;
 use crate::clean_copy::clean_selected_rows;
@@ -50,7 +50,7 @@ impl TuiCopyFilter for TidyCopyFilter {
 }
 
 impl TuiPlugin for TidyPlugin {
-    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
         let launcher = ctx.overlay_launcher();
         if launcher.is_available() {
             self.ui_state.mark_tui_active();

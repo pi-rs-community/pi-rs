@@ -190,11 +190,11 @@ pub(crate) mod bench_support {
             self.reset_streaming_tail()
         }
 
-        /// Installs a Ratatui [`pi_plugin::ratatui::TuiRegistry`] (e.g. `TidyPlugin`) and warms
+        /// Installs a Ratatui [`pi_tui_sdk::TuiRegistry`] (e.g. `TidyPlugin`) and warms
         /// the transcript layout cache.
         pub fn with_tui_registry(
             mut self,
-            registry: std::sync::Arc<pi_plugin::ratatui::TuiRegistry>,
+            registry: std::sync::Arc<pi_tui_sdk::TuiRegistry>,
         ) -> Result<Self, String> {
             self.app.host.tui_registry = registry;
             self.warm_cache()?;

@@ -4,14 +4,14 @@ use std::time::Instant;
 use pi_core::time::unix_timestamp_ms as now_ms;
 
 use futures::stream::{FuturesUnordered, StreamExt};
+use pi_contract::{
+    ContextParts, FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent,
+    ToolContext, ToolResultEvent, ToolUpdateSink,
+};
 use pi_core::{
     AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachHandle, DetachSignal,
     Environment, Message, RunId, SuspendReason, ToolCall, ToolCallId, ToolExecutionMode,
     ToolReplay, ToolResult, ToolResultMessage,
-};
-use pi_plugin::{
-    ContextParts, FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent,
-    ToolContext, ToolResultEvent, ToolUpdateSink,
 };
 
 use crate::AgentEventSink;
@@ -213,7 +213,7 @@ pub struct ToolScheduler {
     intent_sink: Option<Arc<dyn ToolIntentSink>>,
     active_detach: Option<Arc<Mutex<Option<DetachHandle>>>>,
     live_target_resolver: Option<Arc<dyn LiveTargetResolver>>,
-    terminal_permission_gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
+    terminal_permission_gate: Option<Arc<dyn pi_contract::TerminalPermissionGate>>,
     context_parts_override: Option<ContextParts>,
     env_override: Option<Environment>,
 }
@@ -263,7 +263,7 @@ impl ToolScheduler {
     #[must_use]
     pub fn with_terminal_permission_gate(
         mut self,
-        gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
+        gate: Option<Arc<dyn pi_contract::TerminalPermissionGate>>,
     ) -> Self {
         self.terminal_permission_gate = gate;
         self
@@ -271,7 +271,7 @@ impl ToolScheduler {
 
     fn active_terminal_permission_gate(
         &self,
-    ) -> Option<&Arc<dyn pi_plugin::TerminalPermissionGate>> {
+    ) -> Option<&Arc<dyn pi_contract::TerminalPermissionGate>> {
         self.terminal_permission_gate
             .as_ref()
             .or_else(|| self.registries.terminal_permission_gate())
@@ -1305,11 +1305,11 @@ impl ToolScheduler {
         let raw_args = call.arguments.clone();
         let prepared = tokio::select! {
             biased;
-            () = signal.wait() => Err(pi_plugin::ToolError::Aborted),
-            outcome = pi_plugin::catch_async_unwind(|| tool.prepare_arguments(&tool_context, raw_args)) => {
+            () = signal.wait() => Err(pi_contract::ToolError::Aborted),
+            outcome = pi_contract::catch_async_unwind(|| tool.prepare_arguments(&tool_context, raw_args)) => {
                 match outcome {
                     Ok(args) => args,
-                    Err(panic_msg) => Err(pi_plugin::ToolError::Execution(format!(
+                    Err(panic_msg) => Err(pi_contract::ToolError::Execution(format!(
                         "Tool {} panicked during argument preparation: {panic_msg}",
                         call.name
                     ))),
@@ -1327,9 +1327,9 @@ impl ToolScheduler {
                 };
             }
         };
-        let validation = pi_plugin::catch_sync_unwind(|| tool.validate_arguments(&args))
+        let validation = pi_contract::catch_sync_unwind(|| tool.validate_arguments(&args))
             .map_err(|panic_msg| {
-                pi_plugin::ToolError::Execution(format!(
+                pi_contract::ToolError::Execution(format!(
                     "Tool {} panicked during argument validation: {panic_msg}",
                     call.name
                 ))
@@ -1392,11 +1392,11 @@ impl ToolScheduler {
                     }
                 } else {
                     if args_mutated {
-                        let revalidation = pi_plugin::catch_sync_unwind(|| {
+                        let revalidation = pi_contract::catch_sync_unwind(|| {
                             tool.validate_arguments(&final_args)
                         })
                         .map_err(|panic_msg| {
-                            pi_plugin::ToolError::Execution(format!(
+                            pi_contract::ToolError::Execution(format!(
                                 "Tool {} panicked during post-hook argument validation: {panic_msg}",
                                 call.name
                             ))
@@ -1427,11 +1427,11 @@ impl ToolScheduler {
                         match gate_outcome {
                             Ok(Some(gate_patch)) => {
                                 if let Some(updated_args) = gate_patch.arguments {
-                                    let revalidation = pi_plugin::catch_sync_unwind(|| {
+                                    let revalidation = pi_contract::catch_sync_unwind(|| {
                                         tool.validate_arguments(&updated_args)
                                     })
                                     .map_err(|panic_msg| {
-                                        pi_plugin::ToolError::Execution(format!(
+                                        pi_contract::ToolError::Execution(format!(
                                             "Tool {} panicked during permission-gate argument validation: {panic_msg}",
                                             call.name
                                         ))
@@ -1688,7 +1688,7 @@ impl ToolScheduler {
                     let call_id = call.id.clone();
                     let exec_args = args.clone();
                     let tool_ref = &tool;
-                    let mut execution = Box::pin(pi_plugin::catch_async_unwind(move || {
+                    let mut execution = Box::pin(pi_contract::catch_async_unwind(move || {
                         tool_ref.execute(context, call_id, exec_args, updates)
                     }));
                     let mut updates_open = true;
@@ -1863,11 +1863,11 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use pi_core::{AbortHandle, ModelId, PluginId, ProviderId, StopReason, ToolSpec, Usage};
-    use pi_plugin::{
+    use pi_contract::{
         AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, ToolCallEvent,
         ToolError, ToolResultEvent, ToolResultPatch,
     };
+    use pi_core::{AbortHandle, ModelId, PluginId, ProviderId, StopReason, ToolSpec, Usage};
     use pi_test_support::{RawValueExt, raw_json};
     use serde_json::value::RawValue;
 
@@ -1968,13 +1968,13 @@ mod tests {
         }
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for RecordingPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("recording")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             for tool in &self.tools {
                 context.register_tool(Arc::clone(tool))?;
             }
@@ -1985,7 +1985,7 @@ mod tests {
             &self,
             _context: AgentPluginContext,
             event: ToolCallEvent,
-        ) -> Result<pi_plugin::ToolCallPatch, PluginError> {
+        ) -> Result<pi_contract::ToolCallPatch, PluginError> {
             if let Some(observed) = &self.observed_contexts {
                 observed.lock().unwrap().push(Arc::clone(&event.context));
             }
@@ -1993,7 +1993,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("prepare:{}", event.tool_call.id));
-            Ok(pi_plugin::ToolCallPatch::default())
+            Ok(pi_contract::ToolCallPatch::default())
         }
 
         async fn tool_result(
@@ -2110,7 +2110,7 @@ mod tests {
     #[tokio::test]
     async fn only_executed_tools_have_a_duration_in_result_messages() {
         struct Blocker;
-        #[pi_plugin::plugin]
+        #[pi_contract::plugin]
         impl Plugin for Blocker {
             fn id(&self) -> PluginId {
                 PluginId::new("duration-blocker")
@@ -2119,10 +2119,10 @@ mod tests {
                 &self,
                 _: AgentPluginContext,
                 event: ToolCallEvent,
-            ) -> Result<pi_plugin::ToolCallPatch, PluginError> {
-                Ok(pi_plugin::ToolCallPatch {
+            ) -> Result<pi_contract::ToolCallPatch, PluginError> {
+                Ok(pi_contract::ToolCallPatch {
                     block: (event.tool_call.id.as_str() == "blocked").then(|| {
-                        pi_plugin::ToolCallBlock {
+                        pi_contract::ToolCallBlock {
                             reason: "blocked by fixture".into(),
                             terminate: false,
                         }
@@ -2515,13 +2515,13 @@ mod tests {
         seen: Arc<Mutex<Vec<(String, bool)>>>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for InterruptProbe {
         fn id(&self) -> PluginId {
             PluginId::new("interrupt-probe")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_tool(Arc::clone(&self.tool))
         }
 
@@ -2706,7 +2706,7 @@ mod tests {
             }
         }
 
-        let mut builder = pi_plugin::RegistriesBuilder::default();
+        let mut builder = pi_contract::RegistriesBuilder::default();
         let owner = pi_core::PluginId::new("test");
         for (name, stage) in [
             ("panic-prepare", "prepare"),

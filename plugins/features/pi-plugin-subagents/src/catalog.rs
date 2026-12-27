@@ -352,7 +352,7 @@ struct AgentFrontmatter {
     model: Option<String>,
     thinking: Option<ThinkingSetting>,
     #[serde(default)]
-    default_context: pi_plugin::IsolatedContextMode,
+    default_context: pi_contract::IsolatedContextMode,
     #[serde(default)]
     inherit_skills: bool,
     #[serde(default)]

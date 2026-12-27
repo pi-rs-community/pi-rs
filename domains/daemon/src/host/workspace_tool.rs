@@ -7,12 +7,12 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
+use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_daemon_kernel::{
     AccessProfile, DaemonHomeMemory, OwnerPermissionMode, PermissionConfig, RunOutboxContext,
     SignalExecutionPolicy, SignalWorkspaceAccess, intersect_permission_mode,
 };
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_memory::{WikiMemoryConfig, WikiMemoryStore};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspaceContextFile, WorkspacesDocument,

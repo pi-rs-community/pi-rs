@@ -9,7 +9,7 @@ struct DetachProbeTool {
 }
 
 #[async_trait::async_trait]
-impl pi_plugin::Tool for DetachProbeTool {
+impl pi_contract::Tool for DetachProbeTool {
     fn spec(&self) -> pi_core::ToolSpec {
         pi_core::ToolSpec {
             name: "detach_probe".to_string(),
@@ -29,11 +29,11 @@ impl pi_plugin::Tool for DetachProbeTool {
 
     async fn execute(
         &self,
-        context: pi_plugin::ToolContext,
+        context: pi_contract::ToolContext,
         _tool_call_id: ToolCallId,
         _args: Arc<serde_json::value::RawValue>,
-        _updates: pi_plugin::ToolUpdateSink,
-    ) -> Result<pi_core::ToolResult, pi_plugin::ToolError> {
+        _updates: pi_contract::ToolUpdateSink,
+    ) -> Result<pi_core::ToolResult, pi_contract::ToolError> {
         self.started.notify_one();
         tokio::select! {
             _ = context.detach_signal().wait() => {
@@ -43,7 +43,7 @@ impl pi_plugin::Tool for DetachProbeTool {
             }
             _ = context.signal().wait() => {
                 self.aborted.store(true, Ordering::SeqCst);
-                Err(pi_plugin::ToolError::Aborted)
+                Err(pi_contract::ToolError::Aborted)
             }
         }
     }
@@ -55,13 +55,13 @@ struct DetachProbePlugin {
     aborted: Arc<AtomicBool>,
 }
 
-#[pi_plugin::plugin]
-impl pi_plugin::Plugin for DetachProbePlugin {
+#[pi_contract::plugin]
+impl pi_contract::Plugin for DetachProbePlugin {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("detach-probe-test")
     }
 
-    fn register(&self, ctx: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, ctx: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
         ctx.register_tool(Arc::new(DetachProbeTool {
             started: Arc::clone(&self.started),
             detached: Arc::clone(&self.detached),
@@ -248,8 +248,8 @@ fn background_task_queued_steer_panel_shows_ctrl_b_hint_while_running() {
 async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
     use pi_agent::AgentOptions;
     use pi_coding::CreateSessionOptionsWorkspaceExt;
+    use pi_contract::{ActivityStatus, PluginContext, PresentationMode};
     use pi_core::ToolCall;
-    use pi_plugin::{ActivityStatus, PluginContext, PresentationMode};
     use pi_plugin_bash::{
         BackgroundTaskRegistry, BackgroundTasksPlugin, BashToolOptions, ConfiguredBashPlugin,
     };
@@ -260,16 +260,16 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
 
     struct TestModelCatalogPlugin;
 
-    #[pi_plugin::provider_plugin]
-    impl pi_plugin::ProviderPlugin for TestModelCatalogPlugin {
+    #[pi_provider_core::provider_plugin]
+    impl pi_provider_core::ProviderPlugin for TestModelCatalogPlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("bg-e2e-model-catalog")
         }
 
         fn register(
             &self,
-            context: &mut pi_plugin::ProviderRegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+            context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             context.register_model(ModelSpec::new("scripted", "test", "Test", "scripted"))
         }
     }
@@ -635,11 +635,11 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
 async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
     use pi_agent::AgentOptions;
     use pi_coding::CreateSessionOptionsWorkspaceExt;
-    use pi_core::{ToolCall, ToolExecutionMode, ToolResult, ToolSpec};
-    use pi_plugin::{
+    use pi_contract::{
         ActivityStatus, PluginContext, PresentationMode, Tool, ToolContext, ToolError,
         ToolUpdateSink,
     };
+    use pi_core::{ToolCall, ToolExecutionMode, ToolResult, ToolSpec};
     use pi_plugin_bash::{BackgroundTaskRegistry, BackgroundTasksPlugin};
     use pi_plugin_codemode::{CodemodeOptions, ConfiguredCodemodePlugin};
     use pi_session::{
@@ -651,16 +651,16 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
 
     struct TestModelCatalogPlugin;
 
-    #[pi_plugin::provider_plugin]
-    impl pi_plugin::ProviderPlugin for TestModelCatalogPlugin {
+    #[pi_provider_core::provider_plugin]
+    impl pi_provider_core::ProviderPlugin for TestModelCatalogPlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("cm-bg-e2e-catalog")
         }
 
         fn register(
             &self,
-            context: &mut pi_plugin::ProviderRegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+            context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             context.register_model(ModelSpec::new("scripted", "test", "Test", "scripted"))
         }
     }
@@ -739,13 +739,16 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
         release: Arc<Notify>,
     }
 
-    #[pi_plugin::plugin]
-    impl pi_plugin::Plugin for TestToolsPlugin {
+    #[pi_contract::plugin]
+    impl pi_contract::Plugin for TestToolsPlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("cm-e2e-tools")
         }
 
-        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(
+            &self,
+            context: &mut pi_contract::RegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             context.register_tool(Arc::new(GateStepTool {
                 entered: Arc::clone(&self.entered),
                 release: Arc::clone(&self.release),

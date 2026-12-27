@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
+use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
 
 use crate::DaemonError;
 use crate::storage::PrivateDaemonDir;
@@ -1003,7 +1003,7 @@ pub(crate) const fn o_nofollow_flag() -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
+    use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
 
     use super::*;
     use crate::{DaemonError, PrivateDaemonDir};

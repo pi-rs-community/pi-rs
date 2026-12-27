@@ -1383,9 +1383,9 @@ mod policy_tests {
                 crate::SignalExecutionPolicy {
                     rule_id: "ci-signal".to_owned(),
                     source_label: Some("CI Group".to_owned()),
-                    source_thread: pi_plugin::channel::ThreadKey::new("feishu", "oc_group"),
+                    source_thread: pi_channel_sdk::ThreadKey::new("feishu", "oc_group"),
                     dispatch: crate::SignalDispatch::Wake,
-                    forward_level: pi_plugin::channel::OutboundLevel::Digest,
+                    forward_level: pi_channel_sdk::OutboundLevel::Digest,
                     permission_mode: mode,
                     workspace_access: ws_access,
                     allowed_workspace: Some("repo".to_owned()),
@@ -1677,9 +1677,9 @@ mod policy_tests {
         let signal_policy = crate::SignalExecutionPolicy {
             rule_id: "ci-signal".to_owned(),
             source_label: Some("CI Group".to_owned()),
-            source_thread: pi_plugin::channel::ThreadKey::new("feishu", "oc_group"),
+            source_thread: pi_channel_sdk::ThreadKey::new("feishu", "oc_group"),
             dispatch: crate::SignalDispatch::Wake,
-            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            forward_level: pi_channel_sdk::OutboundLevel::Digest,
             permission_mode: OwnerPermissionMode::Auto,
             workspace_access: crate::SignalWorkspaceAccess::IsolatedWorktree,
             allowed_workspace: Some("repo".to_owned()),
@@ -1770,15 +1770,15 @@ mod approval_gate_tests {
 
     use async_trait::async_trait;
     use pi_agent::AgentOptions;
+    use pi_channel_sdk::{ApprovalAction, OutboundLevel, ThreadKey};
+    use pi_contract::{
+        AbortSignal, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
+    };
     use pi_core::{
         Environment, Message, ModelId, PluginId, ProviderId, ToolCall, ToolCallId,
         ToolExecutionMode, ToolResult, ToolSpec,
     };
-    use pi_plugin::channel::{ApprovalAction, OutboundLevel, ThreadKey};
-    use pi_plugin::{
-        AbortSignal, Plugin, ProviderPlugin, ProviderRegisterContext, RegisterContext, Tool,
-        ToolContext, ToolError, ToolUpdateSink,
-    };
+    use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
     use pi_runtime::PiRuntime;
     use pi_session::{
         CreateSessionOptions, OpenSessionOptions, PreparedSessionGeneration, SessionError,
@@ -1800,13 +1800,13 @@ mod approval_gate_tests {
         provider: Arc<ScriptedProvider>,
     }
 
-    #[pi_plugin::provider_plugin]
+    #[pi_provider_core::provider_plugin]
     impl ProviderPlugin for SharedScriptedProviderPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("scripted-provider")
         }
 
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_provider(self.provider.clone())
         }
     }
@@ -1860,13 +1860,13 @@ mod approval_gate_tests {
         tools: Vec<Arc<dyn Tool>>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for MockToolsPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("mock-daemon-tools")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             for tool in &self.tools {
                 context.register_tool(Arc::clone(tool))?;
             }
@@ -3644,7 +3644,7 @@ mod approval_gate_tests {
             AsyncRiskClassifier, AutoClassifierConfig, DeterministicPolicyOutcome,
             RiskClassificationRequest,
         };
-        use pi_plugin::AgentPluginContext;
+        use pi_contract::AgentPluginContext;
 
         // 1. Deterministic fast-path vs NeedsAutoClassifier checks.
         let policy = UnattendedPolicy::new().with_permission_config(
@@ -3892,9 +3892,9 @@ mod approval_gate_tests {
         let sig_policy = crate::SignalExecutionPolicy {
             rule_id: "sig-1".to_owned(),
             source_label: None,
-            source_thread: pi_plugin::channel::ThreadKey::new("feishu", "oc_group"),
+            source_thread: pi_channel_sdk::ThreadKey::new("feishu", "oc_group"),
             dispatch: crate::SignalDispatch::Wake,
-            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            forward_level: pi_channel_sdk::OutboundLevel::Digest,
             permission_mode: OwnerPermissionMode::Auto,
             workspace_access: crate::SignalWorkspaceAccess::ReadOnly,
             allowed_workspace: None,
@@ -3932,9 +3932,9 @@ mod approval_gate_tests {
         let make_policy = |mode| crate::SignalExecutionPolicy {
             rule_id: "mention-me".to_owned(),
             source_label: Some("Team Group".to_owned()),
-            source_thread: pi_plugin::channel::ThreadKey::thread("feishu", "oc_group", "om_1"),
+            source_thread: pi_channel_sdk::ThreadKey::thread("feishu", "oc_group", "om_1"),
             dispatch: crate::SignalDispatch::Wake,
-            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            forward_level: pi_channel_sdk::OutboundLevel::Digest,
             permission_mode: mode,
             workspace_access: crate::SignalWorkspaceAccess::ReadOnly,
             allowed_workspace: Some("repo-a".to_owned()),
@@ -4117,9 +4117,9 @@ mod approval_gate_tests {
             |mode, extra_deny: Vec<String>, extra_ask: Vec<String>| crate::SignalExecutionPolicy {
                 rule_id: "mention-me".to_owned(),
                 source_label: None,
-                source_thread: pi_plugin::channel::ThreadKey::thread("feishu", "oc_group", "om_1"),
+                source_thread: pi_channel_sdk::ThreadKey::thread("feishu", "oc_group", "om_1"),
                 dispatch: crate::SignalDispatch::Wake,
-                forward_level: pi_plugin::channel::OutboundLevel::Digest,
+                forward_level: pi_channel_sdk::OutboundLevel::Digest,
                 permission_mode: mode,
                 workspace_access: crate::SignalWorkspaceAccess::None,
                 allowed_workspace: None,

@@ -17,12 +17,14 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelRuntimeContext,
     LiveProgressTarget, OutboundDelivery, OutboundReceipt, RunProgressView, ThreadContextMessage,
     ThreadKey,
 };
-use pi_plugin::{AbortSignal, PluginError, PluginId, PrepareContext, PrepareError, PrepareResult};
+use pi_contract::{
+    AbortSignal, PluginError, PluginId, PrepareContext, PrepareError, PrepareResult,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -594,7 +596,7 @@ impl FeishuChannelPlugin {
     }
 }
 
-#[pi_plugin::channel_plugin]
+#[pi_channel_sdk::channel_plugin]
 impl ChannelPlugin for FeishuChannelPlugin {
     type Options = FeishuOptions;
 
@@ -789,11 +791,11 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelCapabilities, ChannelPlugin, ChannelRuntimeContext, InboundEnvelope, InboundKind,
         InboxAdmitError, InboxReceipt, InboxSink,
     };
-    use pi_plugin::{AbortHandle, PrepareContext};
+    use pi_contract::{AbortHandle, PrepareContext};
     use serde_json::json;
     use tokio::net::TcpListener;
     use tokio::sync::{Mutex, Notify};
@@ -1048,15 +1050,10 @@ mod tests {
         let inbox = Arc::new(TestInbox::default());
         let log_entries = Arc::new(std::sync::Mutex::new(Vec::new()));
         struct PluginLogSink(
-            Arc<std::sync::Mutex<Vec<(pi_plugin::channel::ChannelLogLevel, String, String)>>>,
+            Arc<std::sync::Mutex<Vec<(pi_channel_sdk::ChannelLogLevel, String, String)>>>,
         );
-        impl pi_plugin::channel::ChannelLogSink for PluginLogSink {
-            fn log(
-                &self,
-                level: pi_plugin::channel::ChannelLogLevel,
-                component: &str,
-                message: &str,
-            ) {
+        impl pi_channel_sdk::ChannelLogSink for PluginLogSink {
+            fn log(&self, level: pi_channel_sdk::ChannelLogLevel, component: &str, message: &str) {
                 self.0
                     .lock()
                     .unwrap()
@@ -1107,7 +1104,7 @@ mod tests {
                 OutboundDelivery::new(
                     "del-wire-log",
                     ThreadKey::new("feishu", "oc_p2p_boot"),
-                    pi_plugin::channel::OutboundLevel::Urgent,
+                    pi_channel_sdk::OutboundLevel::Urgent,
                     "log sink check",
                 ),
                 deliver_sig,

@@ -1,13 +1,14 @@
+#[cfg(test)]
+use pi_provider_core::ProviderFrozenRegistriesExt;
+#[cfg(test)]
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, ModelCost, ModelId, ProviderId, StreamEvent};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderRequest,
-    ProviderStream,
-};
 use pi_plugin_anthropic::{
     ANTHROPIC_MESSAGES_API, AnthropicCompatibleConfig, AnthropicCompatibleProvider,
 };
@@ -28,9 +29,12 @@ use pi_plugin_openai::{
     OpenAiResponsesCompatibleProvider,
 };
 #[cfg(test)]
-use pi_provider::ReqwestTransport;
-use pi_provider::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};
-use pi_provider::{HttpTransport, insert_header};
+use pi_provider_core::ReqwestTransport;
+use pi_provider_core::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};
+use pi_provider_core::{HttpTransport, insert_header};
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderRequest, ProviderStream,
+};
 
 use crate::config::{PreparedModel, PreparedOverride, PreparedProvider};
 use crate::resolver::{ConfigValueResolver, ResolveError};
@@ -184,7 +188,7 @@ impl ModelsJsonProvider {
             && model.is_some_and(|model| model.spec.api == "openai-decisions")
             && credential_for_key
                 .as_ref()
-                .is_some_and(|value| value.kind == pi_provider::CredentialKind::OAuth)
+                .is_some_and(|value| value.kind == pi_provider_core::CredentialKind::OAuth)
         {
             return Err(ProviderError::Failure(
                 "OpenAI Decisions requires an API key; OAuth is not supported".into(),
@@ -337,7 +341,7 @@ impl ModelsJsonProvider {
         ) {
             model
                 .map(|model| {
-                    pi_provider::resolve_sampling_params(
+                    pi_provider_core::resolve_sampling_params(
                         Some(&model.spec),
                         request.thinking_level,
                         &BTreeMap::new(),
@@ -361,7 +365,7 @@ impl Provider for ModelsJsonProvider {
         self.configured.id.clone()
     }
 
-    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+    fn classify_error(&self, error: &str) -> pi_provider_core::ProviderErrorClass {
         // Overlays keep the built-in provider's vendor rules; standalone custom
         // providers get Pi's provider-id keyed rules.
         self.fallback.as_ref().map_or_else(
@@ -496,7 +500,7 @@ impl Provider for ModelsJsonProvider {
                     if value.is_none_or(|value| value.is_empty()) { return false; }
                 }
             }
-            let oauth = credential.as_ref().is_some_and(|value| value.kind == pi_provider::CredentialKind::OAuth);
+            let oauth = credential.as_ref().is_some_and(|value| value.kind == pi_provider_core::CredentialKind::OAuth);
             // OpenAI's Decisions endpoint rejects ChatGPT subscription tokens even when
             // the chat provider is available. Other providers (such as GitHub Copilot)
             // serve decision models over their OAuth bearer tokens.
@@ -597,7 +601,7 @@ impl Provider for ModelsJsonProvider {
                         | AZURE_OPENAI_RESPONSES_API
                         | OPENAI_CODEX_RESPONSES_API
                 ) {
-                    let mut sampling_params = pi_provider::resolve_sampling_params(
+                    let mut sampling_params = pi_provider_core::resolve_sampling_params(
                         Some(spec),
                         request.thinking_level,
                         &BTreeMap::new(),
@@ -1088,7 +1092,7 @@ mod tests {
 
     use futures::{StreamExt, stream};
     use pi_core::{AbortHandle, ModelSpec, StopReason, ThinkingLevel, Usage};
-    use pi_provider::{HttpResponse, TransportError};
+    use pi_provider_core::{HttpResponse, TransportError};
     use serde_json::json;
 
     use super::*;
@@ -1198,14 +1202,14 @@ mod tests {
     struct FixtureCredential;
 
     #[async_trait]
-    impl pi_provider::CredentialSource for FixtureCredential {
+    impl pi_provider_core::CredentialSource for FixtureCredential {
         async fn resolve(
             &self,
             _: &AbortSignal,
-        ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
-            Ok(Some(pi_provider::ProviderCredential {
+        ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
+            Ok(Some(pi_provider_core::ProviderCredential {
                 secret: "chatgpt-access-token".into(),
-                kind: pi_provider::CredentialKind::OAuth,
+                kind: pi_provider_core::CredentialKind::OAuth,
                 metadata: BTreeMap::new(),
             }))
         }
@@ -1236,7 +1240,7 @@ mod tests {
                 transport.clone(),
             )
             .unwrap();
-            let (_, _, registries) = pi_plugin::RegistriesBuilder::new()
+            let (_, _, registries) = pi_contract::RegistriesBuilder::new()
                 .register_plugin_sets(Vec::new(), vec![Arc::new(builtin), Arc::new(models)])
                 .unwrap();
             let provider = registries.provider(&ProviderId::new("openai")).unwrap();
@@ -1997,25 +2001,25 @@ mod tests {
 
         struct RotatingCredentialSource(AtomicUsize);
         #[async_trait]
-        impl pi_provider::CredentialSource for RotatingCredentialSource {
+        impl pi_provider_core::CredentialSource for RotatingCredentialSource {
             async fn check(
                 &self,
                 _signal: &AbortSignal,
-            ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
-                Ok(Some(pi_provider::ProviderCredential {
+            ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
+                Ok(Some(pi_provider_core::ProviderCredential {
                     secret: "check-only".to_string(),
-                    kind: pi_provider::CredentialKind::OAuth,
+                    kind: pi_provider_core::CredentialKind::OAuth,
                     metadata: BTreeMap::new(),
                 }))
             }
             async fn resolve(
                 &self,
                 _signal: &AbortSignal,
-            ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+            ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
                 let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-                Ok(Some(pi_provider::ProviderCredential {
+                Ok(Some(pi_provider_core::ProviderCredential {
                     secret: format!("fresh-oauth-token-{n}"),
-                    kind: pi_provider::CredentialKind::OAuth,
+                    kind: pi_provider_core::CredentialKind::OAuth,
                     metadata: BTreeMap::new(),
                 }))
             }
@@ -2124,11 +2128,11 @@ mod tests {
             fn id(&self) -> ProviderId {
                 ProviderId::new("vendor")
             }
-            fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+            fn classify_error(&self, error: &str) -> pi_provider_core::ProviderErrorClass {
                 if error == "vendor-custom-overflow" {
-                    pi_plugin::ProviderErrorClass::ContextOverflow
+                    pi_provider_core::ProviderErrorClass::ContextOverflow
                 } else {
-                    pi_plugin::classify_provider_error_message(error)
+                    pi_provider_core::classify_provider_error_message(error)
                 }
             }
         }
@@ -2157,7 +2161,7 @@ mod tests {
         );
         assert_eq!(
             overlay.classify_error("vendor-custom-overflow"),
-            pi_plugin::ProviderErrorClass::ContextOverflow
+            pi_provider_core::ProviderErrorClass::ContextOverflow
         );
 
         let standalone_cerebras = ModelsJsonProvider::new(
@@ -2168,11 +2172,11 @@ mod tests {
         );
         assert_eq!(
             standalone_cerebras.classify_error("400 status code (no body)"),
-            pi_plugin::ProviderErrorClass::ContextOverflow
+            pi_provider_core::ProviderErrorClass::ContextOverflow
         );
         assert_eq!(
             standalone_cerebras.classify_error("413(no body)"),
-            pi_plugin::ProviderErrorClass::ContextOverflow
+            pi_provider_core::ProviderErrorClass::ContextOverflow
         );
 
         let standalone_other = ModelsJsonProvider::new(
@@ -2183,7 +2187,7 @@ mod tests {
         );
         assert_eq!(
             standalone_other.classify_error("400 status code (no body)"),
-            pi_plugin::ProviderErrorClass::Other
+            pi_provider_core::ProviderErrorClass::Other
         );
     }
 }

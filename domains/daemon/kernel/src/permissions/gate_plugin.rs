@@ -1,12 +1,12 @@
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use pi_core::SuspendReason;
-use pi_plugin::channel::ThreadKey;
-use pi_plugin::{
+use pi_channel_sdk::ThreadKey;
+use pi_contract::{
     AbortSignal, AgentPluginContext, Plugin, PluginError, PluginId, SessionPluginContext,
     SessionStartEvent, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolCallSuspend,
 };
+use pi_core::SuspendReason;
 use serde_json::Value;
 
 use super::approval_types::{
@@ -347,7 +347,7 @@ impl ApprovalGatePlugin {
                 let discovered: Vec<String> = infos
                     .into_iter()
                     .filter_map(|info| {
-                        (info.discovery.origin == pi_plugin::ToolOrigin::Mcp
+                        (info.discovery.origin == pi_contract::ToolOrigin::Mcp
                             && info.spec.execution_mode == pi_core::ToolExecutionMode::Parallel)
                             .then_some(info.spec.name)
                     })
@@ -436,7 +436,7 @@ impl ApprovalGatePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ApprovalGatePlugin {
     fn id(&self) -> PluginId {
         PluginId::new(APPROVAL_GATE_PLUGIN_ID)

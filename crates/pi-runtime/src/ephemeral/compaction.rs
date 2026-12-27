@@ -3,14 +3,15 @@
 //! The caller supplies retention policy. Only the existing generation-pinned
 //! provider completion and the normal Agent loop are used to execute it.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::sync::{Arc, Mutex};
 
 use pi_agent::{AgentRuntime, AgentTurnContext};
+use pi_contract::EphemeralCompactionOptions;
 use pi_core::{
     AbortSignal, AgentContext, ContentBlock, CustomMessageContent, Message, ModelSelection,
     StopReason, ThinkingLevel, Usage, UserMessage,
 };
-use pi_plugin::EphemeralCompactionOptions;
 
 use crate::{PiRuntime, RuntimeCompletionRequest};
 

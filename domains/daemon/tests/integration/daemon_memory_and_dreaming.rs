@@ -5,14 +5,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use pi_channel_sdk::{
+    ChannelPluginDriver, ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
+};
 use pi_coding::{Config, Features};
 use pi_daemon::{
     DREAM_SESSION_FILENAME, DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost,
     DaemonSessionRunner, DaemonStore, DreamOutcomeStatus, DreamingConfig, DurableInbox,
     OwnerPermissionMode, PairingService, PrivateDaemonDir, TaskCheckpoint,
-};
-use pi_plugin::channel::{
-    ChannelPluginDriver, ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -878,7 +878,7 @@ async fn ipc_trigger_dream_and_channels_json_dreaming_config_hot_reload() {
 
     let channels_path_for_reload = channels_path.clone();
     let dreaming_for_reload = Arc::clone(&shared_dreaming);
-    let reload_fn = Arc::new(move |_ctx: &pi_plugin::PrepareContext| {
+    let reload_fn = Arc::new(move |_ctx: &pi_contract::PrepareContext| {
         let raw = fs::read_to_string(&channels_path_for_reload).map_err(|e| e.to_string())?;
         let parsed: TestChannelsFile = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         *dreaming_for_reload.write().unwrap() = parsed.daemon.dreaming;

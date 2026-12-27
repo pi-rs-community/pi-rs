@@ -1,12 +1,12 @@
 use futures::StreamExt;
+use pi_contract::ProviderError;
 use pi_core::{AbortHandle, AssistantMessage, ContentBlock, ModelId, ProviderId, StopReason};
-use pi_plugin::ProviderError;
 use pi_plugin_openai::responses;
-use pi_provider::HttpBodyStream;
+use pi_provider_core::HttpBodyStream;
 use serde_json::{Value, json};
 
 async fn replay(events: Vec<Value>) -> Result<AssistantMessage, ProviderError> {
-    let bytes = pi_provider::Bytes::from(
+    let bytes = pi_provider_core::Bytes::from(
         events
             .iter()
             .map(|event| format!("data: {event}\n\n"))

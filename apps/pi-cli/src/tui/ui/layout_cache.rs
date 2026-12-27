@@ -25,8 +25,8 @@ pub(in crate::tui) struct CachedTranscriptBlock {
     pub(in crate::tui) lines: Arc<Vec<Line<'static>>>,
     pub(in crate::tui) links: Arc<Vec<crate::markdown::RenderedLink>>,
     pub(in crate::tui) images: Arc<Vec<crate::markdown::RenderedImage>>,
-    pub(in crate::tui) tui_spots: Arc<Vec<pi_plugin::ratatui::TuiSpot>>,
-    pub(in crate::tui) scroll_regions: Arc<Vec<pi_plugin::ratatui::TuiScrollRegion>>,
+    pub(in crate::tui) tui_spots: Arc<Vec<pi_tui_sdk::TuiSpot>>,
+    pub(in crate::tui) scroll_regions: Arc<Vec<pi_tui_sdk::TuiScrollRegion>>,
     pub(in crate::tui) is_prompt_boundary: bool,
     pub(in crate::tui) working: bool,
     pub(in crate::tui) start: usize,
@@ -102,8 +102,8 @@ fn item_dynamic_stamp(
     app: &App,
     index: usize,
     item: &TranscriptItem,
-    mw_entries: Option<&[pi_plugin::ratatui::TranscriptEntry]>,
-    mw_env: Option<&pi_plugin::ratatui::TuiLayoutEnv<'_>>,
+    mw_entries: Option<&[pi_tui_sdk::TranscriptEntry]>,
+    mw_env: Option<&pi_tui_sdk::TuiLayoutEnv<'_>>,
 ) -> u64 {
     let mut meta_hasher = DefaultHasher::new();
     let mut has_stamp = false;
@@ -143,7 +143,7 @@ fn item_dynamic_stamp(
         {
             let item_running = matches!(state, ToolState::Pending | ToolState::Running);
             let uses_activities = app.host.presenters.tool_presenter_uses_activities(name)
-                || pi_plugin::ActivityLookup::by_tool_call(&app.session.activities, id).is_some();
+                || pi_contract::ActivityLookup::by_tool_call(&app.session.activities, id).is_some();
             if !item_running && !uses_activities {
                 return if has_stamp {
                     meta_hasher.finish().max(1)
@@ -293,7 +293,7 @@ pub(in crate::tui) struct TranscriptLayoutEntry {
 #[derive(Debug, Default)]
 pub(in crate::tui) struct TranscriptLayoutCache {
     pub(in crate::tui) entries: Vec<TranscriptLayoutEntry>,
-    mw_entries: Vec<pi_plugin::ratatui::TranscriptEntry>,
+    mw_entries: Vec<pi_tui_sdk::TranscriptEntry>,
     mw_versions: Vec<(u64, u64)>,
     mw_overrides_revision: u64,
     mw_tools_expanded: bool,
@@ -330,11 +330,10 @@ fn sync_mw_entries(cache: &mut TranscriptLayoutCache, app: &App) {
                 }
             }
         } else if let Some(entry) = cache.mw_entries.get_mut(index)
-            && let pi_plugin::ratatui::TranscriptEntryKind::Tool {
+            && let pi_tui_sdk::TranscriptEntryKind::Tool {
                 id,
                 state:
-                    pi_plugin::ratatui::TranscriptToolState::Pending
-                    | pi_plugin::ratatui::TranscriptToolState::Running,
+                    pi_tui_sdk::TranscriptToolState::Pending | pi_tui_sdk::TranscriptToolState::Running,
                 started_elapsed_ms,
                 ..
             } = &mut entry.kind
@@ -351,11 +350,11 @@ fn sync_mw_entries(cache: &mut TranscriptLayoutCache, app: &App) {
     cache.mw_extension_revision = ext_rev;
 }
 
-/// Incrementally synchronizes the shared [`pi_plugin::ratatui::TranscriptEntry`] projection
+/// Incrementally synchronizes the shared [`pi_tui_sdk::TranscriptEntry`] projection
 /// and invokes `f` on it without cloning settled historical entries.
 pub(in crate::tui) fn with_synced_mw_entries<R>(
     app: &App,
-    f: impl FnOnce(&[pi_plugin::ratatui::TranscriptEntry]) -> R,
+    f: impl FnOnce(&[pi_tui_sdk::TranscriptEntry]) -> R,
 ) -> R {
     {
         let mut cache = app.caches.transcript_layout.borrow_mut();
@@ -536,7 +535,7 @@ fn assemble_transcript_layout(
     startup_height: usize,
     items: &[CachedTranscriptItemRender],
     working_block: Option<&CachedTranscriptBlock>,
-    mw_entries: Option<&[pi_plugin::ratatui::TranscriptEntry]>,
+    mw_entries: Option<&[pi_tui_sdk::TranscriptEntry]>,
     wrap_cache: &mut WrapMeasurementCache,
 ) -> Arc<CachedTranscriptLayout> {
     if app.host.tui_registry.has_transcript_middleware() {
@@ -584,12 +583,12 @@ fn assemble_transcript_layout(
     })
 }
 
-fn cached_to_rendered_block(block: &CachedTranscriptBlock) -> pi_plugin::ratatui::RenderedBlock {
+fn cached_to_rendered_block(block: &CachedTranscriptBlock) -> pi_tui_sdk::RenderedBlock {
     let attachments = crate::tui::ratatui_host::HostBlockAttachments {
         links: Arc::clone(&block.links),
         images: Arc::clone(&block.images),
     };
-    pi_plugin::ratatui::RenderedBlock {
+    pi_tui_sdk::RenderedBlock {
         transcript_index: block.transcript_index,
         extension_index: block.extension_index,
         group_key: block.tool_group_key.clone(),
@@ -612,14 +611,14 @@ fn assemble_transcript_layout_with_middleware(
     startup_height: usize,
     items: &[CachedTranscriptItemRender],
     working_block: Option<&CachedTranscriptBlock>,
-    precomputed_entries: Option<&[pi_plugin::ratatui::TranscriptEntry]>,
+    precomputed_entries: Option<&[pi_tui_sdk::TranscriptEntry]>,
     wrap_cache: &mut WrapMeasurementCache,
 ) -> Arc<CachedTranscriptLayout> {
     let theme = app.active_theme(appearance);
     let md_appearance = app.effective_markdown_appearance(appearance);
     let working_secs = app.working_elapsed_seconds();
     let owned_entries;
-    let entries: &[pi_plugin::ratatui::TranscriptEntry] = match precomputed_entries {
+    let entries: &[pi_tui_sdk::TranscriptEntry] = match precomputed_entries {
         Some(slice) => slice,
         None => {
             owned_entries = crate::tui::ratatui_host::build_transcript_entries(app);
@@ -633,46 +632,45 @@ fn assemble_transcript_layout_with_middleware(
         usize::from(app.host.ui_settings.output_pad),
         &expand_hint,
     );
-    let entry_renderer =
-        |index: usize, req_width: usize| -> Option<pi_plugin::ratatui::RenderedBlock> {
-            let cached = items.get(index)?;
-            let source = app.transcript.items.get(index)?;
-            let req_u16 = u16::try_from(req_width.max(1)).unwrap_or(u16::MAX);
-            if req_u16 == width {
-                if let Some(opt_block) = cached.block.borrow().as_ref() {
-                    return opt_block.as_ref().map(cached_to_rendered_block);
-                }
-                let rendered = render_transcript_block(
-                    app,
-                    index,
-                    source,
-                    width,
-                    appearance,
-                    md_appearance,
-                    working_secs,
-                );
-                let out = rendered.as_ref().map(cached_to_rendered_block);
-                *cached.block.borrow_mut() = Some(rendered);
-                return out;
-            }
-            if let Some((cached_w, opt_block)) = cached.narrow_block.borrow().as_ref()
-                && *cached_w == req_u16
-            {
+    let entry_renderer = |index: usize, req_width: usize| -> Option<pi_tui_sdk::RenderedBlock> {
+        let cached = items.get(index)?;
+        let source = app.transcript.items.get(index)?;
+        let req_u16 = u16::try_from(req_width.max(1)).unwrap_or(u16::MAX);
+        if req_u16 == width {
+            if let Some(opt_block) = cached.block.borrow().as_ref() {
                 return opt_block.as_ref().map(cached_to_rendered_block);
             }
             let rendered = render_transcript_block(
                 app,
                 index,
                 source,
-                req_u16,
+                width,
                 appearance,
                 md_appearance,
                 working_secs,
             );
             let out = rendered.as_ref().map(cached_to_rendered_block);
-            *cached.narrow_block.borrow_mut() = Some((req_u16, rendered));
-            out
-        };
+            *cached.block.borrow_mut() = Some(rendered);
+            return out;
+        }
+        if let Some((cached_w, opt_block)) = cached.narrow_block.borrow().as_ref()
+            && *cached_w == req_u16
+        {
+            return opt_block.as_ref().map(cached_to_rendered_block);
+        }
+        let rendered = render_transcript_block(
+            app,
+            index,
+            source,
+            req_u16,
+            appearance,
+            md_appearance,
+            working_secs,
+        );
+        let out = rendered.as_ref().map(cached_to_rendered_block);
+        *cached.narrow_block.borrow_mut() = Some((req_u16, rendered));
+        out
+    };
     let host = crate::tui::ratatui_host::CliTuiHost::new(
         app,
         &theme,
@@ -680,13 +678,13 @@ fn assemble_transcript_layout_with_middleware(
         md_appearance,
         Some(&entry_renderer),
     );
-    let stock_next = |_entries: &[pi_plugin::ratatui::TranscriptEntry],
-                      _env: &pi_plugin::ratatui::TuiLayoutEnv<'_>,
-                      host: &dyn pi_plugin::ratatui::TuiHost| {
+    let stock_next = |_entries: &[pi_tui_sdk::TranscriptEntry],
+                      _env: &pi_tui_sdk::TuiLayoutEnv<'_>,
+                      host: &dyn pi_tui_sdk::TuiHost| {
         let blocks = (0..items.len())
             .filter_map(|index| host.render_entry_default(index, usize::from(width)))
             .collect();
-        pi_plugin::ratatui::TranscriptLayout {
+        pi_tui_sdk::TranscriptLayout {
             blocks,
             next_repaint_in_ms: None,
         }

@@ -1,10 +1,11 @@
 //! Immutable generation blueprint, assembly, and prompt rendering helpers.
 
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentRuntime;
+use pi_contract::{PluginContext, PluginContextEpoch, PrepareContext, RegistriesBuilder};
 use pi_core::Environment;
-use pi_plugin::{PluginContext, PluginContextEpoch, PrepareContext, RegistriesBuilder};
 
 use crate::builder::{PluginSource, PreparedPluginEntry, ProviderPluginSource, ToolSelection};
 use crate::{
@@ -20,11 +21,11 @@ pub(crate) struct RuntimeBlueprint {
     pub(crate) supplemental_diagnostics: Vec<ResourceDiagnostic>,
     pub(crate) completion_retry_policy: Option<CompletionRetryPolicy>,
     pub(crate) plugin_context: Arc<dyn PluginContext>,
-    pub(crate) execution_origin: pi_plugin::SessionExecutionOrigin,
+    pub(crate) execution_origin: pi_contract::SessionExecutionOrigin,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) env: Environment,
     #[cfg(feature = "ratatui")]
-    pub(crate) tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
+    pub(crate) tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher,
 }
 
 pub(crate) struct RuntimeGeneration {
@@ -63,8 +64,7 @@ pub(crate) fn build_generation(
     let prepare_context = PrepareContext::new(blueprint.env.clone());
     let mut plugins = Vec::with_capacity(blueprint.plugin_sources.len());
     #[cfg(feature = "ratatui")]
-    let mut tui_plugins: Vec<(pi_core::PluginId, Arc<dyn pi_plugin::ratatui::TuiPlugin>)> =
-        Vec::new();
+    let mut tui_plugins: Vec<(pi_core::PluginId, Arc<dyn pi_tui_sdk::TuiPlugin>)> = Vec::new();
     for (index, source) in blueprint.plugin_sources.iter().enumerate() {
         if let Some(entry) = source.prepare(&prepare_context).map_err(|message| {
             RuntimeError::Build(format!("plugin source {index} failed: {message}"))
@@ -93,7 +93,7 @@ pub(crate) fn build_generation(
     let mut registries_builder = RegistriesBuilder::new();
     #[cfg(feature = "ratatui")]
     {
-        let mut tui_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+        let mut tui_builder = pi_tui_sdk::TuiRegistryBuilder::new();
         for (owner, tui_plugin) in tui_plugins {
             tui_builder
                 .register_plugin(
@@ -194,7 +194,7 @@ pub(crate) fn assemble_prompt(
     prompt: &PreparedSystemPrompt,
     active_tools: &[String],
     env: &Environment,
-    registries: &pi_plugin::FrozenRegistries,
+    registries: &pi_contract::FrozenRegistries,
 ) -> Result<PromptOutput, RuntimeError> {
     let loadout = registries
         .prepare_tool_loadout(active_tools)

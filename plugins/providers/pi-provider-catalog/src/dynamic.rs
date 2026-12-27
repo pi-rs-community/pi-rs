@@ -57,7 +57,7 @@ struct PendingMutation {
 pub struct DynamicProviderCandidate {
     revision: u64,
     providers: BTreeMap<String, Value>,
-    oauth_sources: BTreeMap<ProviderId, (Arc<dyn pi_provider::CredentialSource>, bool)>,
+    oauth_sources: BTreeMap<ProviderId, (Arc<dyn pi_provider_core::CredentialSource>, bool)>,
 }
 
 pub struct DynamicProviderPreparation {
@@ -167,7 +167,7 @@ impl DynamicProviderCandidate {
     pub fn set_oauth_source(
         &mut self,
         provider: ProviderId,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         available: bool,
     ) {
         self.oauth_sources.insert(provider, (source, available));
@@ -175,7 +175,12 @@ impl DynamicProviderCandidate {
 
     pub fn oauth_sources(
         &self,
-    ) -> impl Iterator<Item = (&ProviderId, &(Arc<dyn pi_provider::CredentialSource>, bool))> {
+    ) -> impl Iterator<
+        Item = (
+            &ProviderId,
+            &(Arc<dyn pi_provider_core::CredentialSource>, bool),
+        ),
+    > {
         self.oauth_sources.iter()
     }
 }

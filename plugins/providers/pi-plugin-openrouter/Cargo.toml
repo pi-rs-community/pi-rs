@@ -7,14 +7,14 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-trait.workspace = true
 base64 = "0.23.1"
 flate2.workspace = true
 pi-core.workspace = true
 pi-plugin-openai.workspace = true
 pi-plugin-anthropic.workspace = true
-pi-provider.workspace = true
+pi-provider-core.workspace = true
 rand = "0.10.5"
 reqwest.workspace = true
 serde.workspace = true

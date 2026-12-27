@@ -3,8 +3,9 @@
 use std::sync::{Arc, RwLock};
 
 use pi_agent::{Agent, AgentOptions};
+use pi_contract::{Plugin, PluginContext, PrepareContext};
 use pi_core::Environment;
-use pi_plugin::{Plugin, PluginContext, PrepareContext, ProviderPlugin};
+use pi_provider_core::ProviderPlugin;
 
 use crate::generation::{RuntimeBlueprint, build_generation};
 use crate::{CompletionRetryPolicy, PiRuntime, ResourceDiagnostic, RuntimeError, SystemPrompt};
@@ -18,7 +19,7 @@ pub(crate) type PluginPreparation =
 pub(crate) type ProviderPluginPreparation =
     Arc<dyn Fn(&PrepareContext) -> Result<Option<Arc<dyn ProviderPlugin>>, String> + Send + Sync>;
 #[cfg(feature = "ratatui")]
-pub(crate) type TuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::TuiPlugin>);
+pub(crate) type TuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_tui_sdk::TuiPlugin>);
 #[cfg(feature = "ratatui")]
 pub(crate) type TuiPluginFactory = Arc<dyn Fn() -> Result<TuiPluginPair, String> + Send + Sync>;
 #[cfg(feature = "ratatui")]
@@ -28,7 +29,7 @@ pub(crate) type TuiPluginPreparation =
 pub(crate) enum PreparedPluginEntry {
     Standard(Arc<dyn Plugin>),
     #[cfg(feature = "ratatui")]
-    Tui(Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::TuiPlugin>),
+    Tui(Arc<dyn Plugin>, Arc<dyn pi_tui_sdk::TuiPlugin>),
 }
 
 pub(crate) enum PluginSource {
@@ -36,7 +37,7 @@ pub(crate) enum PluginSource {
     Factory(PluginFactory),
     Prepared(PluginPreparation),
     #[cfg(feature = "ratatui")]
-    PinnedTui(Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::TuiPlugin>),
+    PinnedTui(Arc<dyn Plugin>, Arc<dyn pi_tui_sdk::TuiPlugin>),
     #[cfg(feature = "ratatui")]
     FactoryTui(TuiPluginFactory),
     #[cfg(feature = "ratatui")]
@@ -110,10 +111,10 @@ pub struct PiRuntimeBuilder {
     supplemental_diagnostics: Vec<ResourceDiagnostic>,
     completion_retry_policy: Option<CompletionRetryPolicy>,
     plugin_context: Arc<dyn PluginContext>,
-    execution_origin: pi_plugin::SessionExecutionOrigin,
+    execution_origin: pi_contract::SessionExecutionOrigin,
     allowed_tools: Option<Vec<String>>,
     #[cfg(feature = "ratatui")]
-    tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
+    tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher,
 }
 
 impl Default for PiRuntimeBuilder {
@@ -133,16 +134,16 @@ impl PiRuntimeBuilder {
             system_prompt: None,
             supplemental_diagnostics: Vec::new(),
             completion_retry_policy: None,
-            plugin_context: Arc::new(pi_plugin::UnavailablePluginContext),
-            execution_origin: pi_plugin::SessionExecutionOrigin::User,
+            plugin_context: Arc::new(pi_contract::UnavailablePluginContext),
+            execution_origin: pi_contract::SessionExecutionOrigin::User,
             allowed_tools: None,
             #[cfg(feature = "ratatui")]
-            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         }
     }
 
     /// Transient host provenance. Plugins decide which policies apply to it.
-    pub fn execution_origin(mut self, origin: pi_plugin::SessionExecutionOrigin) -> Self {
+    pub fn execution_origin(mut self, origin: pi_contract::SessionExecutionOrigin) -> Self {
         self.execution_origin = origin;
         self
     }
@@ -241,15 +242,15 @@ impl PiRuntimeBuilder {
         self
     }
 
-    /// Registers a pinned plugin that implements both [`Plugin`] and [`pi_plugin::ratatui::TuiPlugin`].
+    /// Registers a pinned plugin that implements both [`Plugin`] and [`pi_tui_sdk::TuiPlugin`].
     #[cfg(feature = "ratatui")]
     pub fn tui_plugin<P>(mut self, plugin: P) -> Self
     where
-        P: Plugin + pi_plugin::ratatui::TuiPlugin + 'static,
+        P: Plugin + pi_tui_sdk::TuiPlugin + 'static,
     {
         let shared = Arc::new(plugin);
         let core: Arc<dyn Plugin> = shared.clone();
-        let tui: Arc<dyn pi_plugin::ratatui::TuiPlugin> = shared;
+        let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = shared;
         self.plugin_sources.push(PluginSource::PinnedTui(core, tui));
         self
     }
@@ -259,35 +260,35 @@ impl PiRuntimeBuilder {
     pub fn tui_plugin_pair(
         mut self,
         plugin: Arc<dyn Plugin>,
-        tui: Arc<dyn pi_plugin::ratatui::TuiPlugin>,
+        tui: Arc<dyn pi_tui_sdk::TuiPlugin>,
     ) -> Self {
         self.plugin_sources
             .push(PluginSource::PinnedTui(plugin, tui));
         self
     }
 
-    /// Registers a reusable factory producing a [`Plugin`] + [`pi_plugin::ratatui::TuiPlugin`] per generation.
+    /// Registers a reusable factory producing a [`Plugin`] + [`pi_tui_sdk::TuiPlugin`] per generation.
     #[cfg(feature = "ratatui")]
     pub fn tui_plugin_factory<F, P>(mut self, factory: F) -> Self
     where
         F: Fn() -> P + Send + Sync + 'static,
-        P: Plugin + pi_plugin::ratatui::TuiPlugin + 'static,
+        P: Plugin + pi_tui_sdk::TuiPlugin + 'static,
     {
         self.plugin_sources
             .push(PluginSource::FactoryTui(Arc::new(move || {
                 let shared = Arc::new(factory());
                 let core: Arc<dyn Plugin> = shared.clone();
-                let tui: Arc<dyn pi_plugin::ratatui::TuiPlugin> = shared;
+                let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = shared;
                 Ok((core, tui))
             })));
         self
     }
 
-    /// Prepares a [`Plugin`] + [`pi_plugin::ratatui::TuiPlugin`] per generation using [`PrepareContext`].
+    /// Prepares a [`Plugin`] + [`pi_tui_sdk::TuiPlugin`] per generation using [`PrepareContext`].
     #[cfg(feature = "ratatui")]
     pub fn prepare_tui_plugin<P>(mut self, options: P::Options) -> Self
     where
-        P: Plugin + pi_plugin::ratatui::TuiPlugin + 'static,
+        P: Plugin + pi_tui_sdk::TuiPlugin + 'static,
         P::Options: Clone,
     {
         self.plugin_sources
@@ -297,7 +298,7 @@ impl PiRuntimeBuilder {
                         opt.map(|plugin| {
                             let shared = Arc::new(plugin);
                             let core: Arc<dyn Plugin> = shared.clone();
-                            let tui: Arc<dyn pi_plugin::ratatui::TuiPlugin> = shared;
+                            let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = shared;
                             (core, tui)
                         })
                     })
@@ -320,13 +321,10 @@ impl PiRuntimeBuilder {
         self
     }
 
-    /// Attaches the interactive [`pi_plugin::ratatui::TuiOverlayLauncher`] passed into every
-    /// [`pi_plugin::ratatui::TuiPlugin::register_tui`] call across initial load and `/reload`.
+    /// Attaches the interactive [`pi_tui_sdk::TuiOverlayLauncher`] passed into every
+    /// [`pi_tui_sdk::TuiPlugin::register_tui`] call across initial load and `/reload`.
     #[cfg(feature = "ratatui")]
-    pub fn with_tui_overlay_launcher(
-        mut self,
-        launcher: pi_plugin::ratatui::TuiOverlayLauncher,
-    ) -> Self {
+    pub fn with_tui_overlay_launcher(mut self, launcher: pi_tui_sdk::TuiOverlayLauncher) -> Self {
         self.tui_overlay_launcher = launcher;
         self
     }

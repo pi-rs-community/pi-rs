@@ -58,12 +58,12 @@ pub(crate) fn plugin_impl(args: TokenStream, item: TokenStream) -> TokenStream {
             .into();
     }
     let mut implementation = parse_macro_input!(item as ItemImpl);
-    match inject_agent_hook_interests(&mut implementation, quote!(::pi_plugin)) {
+    match inject_agent_hook_interests(&mut implementation, quote!(::pi_contract)) {
         Ok(()) => {
             inject_default_options(&mut implementation);
             ensure_async_trait(
                 &mut implementation,
-                quote!(::pi_plugin::__plugin_async_trait),
+                quote!(::pi_contract::__plugin_async_trait),
             );
             quote!(#implementation).into()
         }
@@ -76,7 +76,7 @@ pub(crate) fn provider_plugin_impl(args: TokenStream, item: TokenStream) -> Toke
         args,
         item,
         PluginKind::Provider,
-        quote!(::pi_plugin::__plugin_async_trait),
+        quote!(::pi_provider_core::__plugin_async_trait),
     )
 }
 
@@ -89,7 +89,7 @@ pub(crate) fn channel_plugin_impl(args: TokenStream, item: TokenStream) -> Token
         args,
         item,
         PluginKind::Channel,
-        quote!(::pi_plugin::__plugin_async_trait),
+        quote!(::pi_channel_sdk::__plugin_async_trait),
     )
 }
 
@@ -193,11 +193,11 @@ fn expand_export(
     if args.ratatui && !matches!(kind, PluginKind::Plugin) {
         return Err(syn::Error::new_spanned(
             trait_path,
-            "the `ratatui` option is only supported on `#[pi_plugin::native_plugin]`",
+            "the `ratatui` option is only supported on `#[native_plugin]`",
         ));
     }
     if matches!(kind, PluginKind::Plugin) {
-        inject_agent_hook_interests(implementation, quote!(::pi_plugin))?;
+        inject_agent_hook_interests(implementation, quote!(::pi_contract))?;
     }
     if implementation
         .items
@@ -214,8 +214,8 @@ fn expand_export(
         .id
         .map_or_else(|| quote!(env!("CARGO_PKG_NAME")), |id| quote!(#id));
     implementation.items.push(ImplItem::Fn(parse_quote! {
-        fn id(&self) -> ::pi_plugin::PluginId {
-            ::pi_plugin::PluginId::new(__PI_PLUGIN_ID)
+        fn id(&self) -> ::pi_contract::PluginId {
+            ::pi_contract::PluginId::new(__PI_PLUGIN_ID)
         }
     }));
     if matches!(kind, PluginKind::Channel)
@@ -253,88 +253,93 @@ fn expand_export(
         }
         implementation.items.push(ImplItem::Fn(parse_quote! {
             fn prepare(
-                _context: &::pi_plugin::PrepareContext,
+                _context: &::pi_contract::PrepareContext,
                 _options: Self::Options,
-            ) -> ::pi_plugin::PrepareResult<Option<Self>> {
+            ) -> ::pi_contract::PrepareResult<Option<Self>> {
                 Ok(Some(<Self as ::core::default::Default>::default()))
             }
         }));
     }
     inject_default_options(implementation);
-    ensure_async_trait(implementation, quote!(::pi_plugin::__plugin_async_trait));
+    let async_trait_path = match kind {
+        PluginKind::Plugin => quote!(::pi_contract::__plugin_async_trait),
+        PluginKind::Provider => quote!(::pi_provider_core::__plugin_async_trait),
+        PluginKind::Channel => quote!(::pi_channel_sdk::__plugin_async_trait),
+    };
+    ensure_async_trait(implementation, async_trait_path);
 
     let self_type = &implementation.self_ty;
     let (kind_value, trait_type, constructor_name, constructor_alias, channel_abi_version) =
         match kind {
             PluginKind::Plugin => (
-                quote!(::pi_plugin::native::NativePluginKind::Plugin as u32),
-                quote!(::pi_plugin::Plugin),
+                quote!(::pi_plugin_manager::native::NativePluginKind::Plugin as u32),
+                quote!(::pi_contract::Plugin),
                 Ident::new("pi_plugin_create_v52", proc_macro2::Span::call_site()),
-                quote!(::pi_plugin::native::PluginCreateV52),
+                quote!(::pi_plugin_manager::native::PluginCreateV52),
                 quote!(0),
             ),
             PluginKind::Provider => (
-                quote!(::pi_plugin::native::NativePluginKind::Provider as u32),
-                quote!(::pi_plugin::ProviderPlugin),
+                quote!(::pi_plugin_manager::native::NativePluginKind::Provider as u32),
+                quote!(::pi_provider_core::ProviderPlugin),
                 Ident::new(
                     "pi_provider_plugin_create_v52",
                     proc_macro2::Span::call_site(),
                 ),
-                quote!(::pi_plugin::native::ProviderPluginCreateV52),
+                quote!(::pi_plugin_manager::native::ProviderPluginCreateV52),
                 quote!(0),
             ),
             PluginKind::Channel => (
-                quote!(::pi_plugin::native::NativePluginKind::Channel as u32),
-                quote!(::pi_plugin::channel::ChannelPlugin),
+                quote!(::pi_plugin_manager::native::NativePluginKind::Channel as u32),
+                quote!(::pi_channel_sdk::ChannelPlugin),
                 Ident::new(
                     "pi_channel_plugin_create_v52",
                     proc_macro2::Span::call_site(),
                 ),
-                quote!(::pi_plugin::native::ChannelPluginCreateV52),
-                quote!(::pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION),
+                quote!(::pi_plugin_manager::native::ChannelPluginCreateV52),
+                quote!(::pi_plugin_manager::native::CHANNEL_PLUGIN_ABI_VERSION),
             ),
         };
 
     let construct = if args.factory {
         quote! {
-            let options = ::pi_plugin::native::decode_plugin_options::<<#self_type as #trait_type>::Options>(options)?;
+            let options = ::pi_plugin_manager::native::decode_plugin_options::<<#self_type as #trait_type>::Options>(options)?;
             <#self_type as #trait_type>::prepare(context, options)
         }
     } else {
         quote! {
-            ::pi_plugin::native::ensure_empty_plugin_options(options)?;
+            ::pi_plugin_manager::native::ensure_empty_plugin_options(options)?;
             <#self_type as #trait_type>::prepare(context, ())
         }
     };
     let schema = if args.factory {
         quote! {
-            ::pi_plugin::native::plugin_options_schema::<<#self_type as #trait_type>::Options>()
+            ::pi_plugin_manager::native::plugin_options_schema::<<#self_type as #trait_type>::Options>()
         }
     } else {
         quote! {
-            ::pi_plugin::native::empty_plugin_options_schema()
+            ::pi_plugin_manager::native::empty_plugin_options_schema()
         }
     };
     let (ratatui_abi_version, ratatui_fingerprint, ratatui_layout_hash, tui_constructor) = if args
         .ratatui
     {
         (
-            quote!(::pi_plugin::native::RATATUI_PLUGIN_ABI_VERSION),
-            quote!(::pi_plugin::native::NativeBytes::from_static(
-                ::pi_plugin::native::RATATUI_BUILD_FINGERPRINT.as_bytes()
+            quote!(::pi_plugin_manager::native::RATATUI_PLUGIN_ABI_VERSION),
+            quote!(::pi_plugin_manager::native::NativeBytes::from_static(
+                ::pi_plugin_manager::native::RATATUI_BUILD_FINGERPRINT.as_bytes()
             )),
-            quote!(::pi_plugin::native::RATATUI_LAYOUT_HASH),
+            quote!(::pi_plugin_manager::native::RATATUI_LAYOUT_HASH),
             quote! {
                 #[unsafe(no_mangle)]
                 pub fn pi_plugin_create_tui_v52(
-                    context: &::pi_plugin::PrepareContext,
-                    options: &::pi_plugin::native::PluginOptionsValue,
+                    context: &::pi_contract::PrepareContext,
+                    options: &::pi_plugin_manager::native::PluginOptionsValue,
                 ) -> ::core::result::Result<
                     Option<(
-                        ::std::sync::Arc<dyn ::pi_plugin::Plugin>,
-                        ::std::sync::Arc<dyn ::pi_plugin::ratatui::TuiPlugin>,
+                        ::std::sync::Arc<dyn ::pi_contract::Plugin>,
+                        ::std::sync::Arc<dyn ::pi_tui_sdk::TuiPlugin>,
                     )>,
-                    ::pi_plugin::PrepareError,
+                    ::pi_contract::PrepareError,
                 > {
                     let construct = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                         #construct
@@ -343,26 +348,26 @@ fn expand_export(
                         Ok(result) => result.map(|plugin| {
                             plugin.map(|plugin| {
                                 let shared = ::std::sync::Arc::new(plugin);
-                                let core: ::std::sync::Arc<dyn ::pi_plugin::Plugin> =
+                                let core: ::std::sync::Arc<dyn ::pi_contract::Plugin> =
                                     shared.clone();
-                                let tui: ::std::sync::Arc<dyn ::pi_plugin::ratatui::TuiPlugin> =
+                                let tui: ::std::sync::Arc<dyn ::pi_tui_sdk::TuiPlugin> =
                                     shared;
                                 (core, tui)
                             })
                         }),
-                        Err(_) => Err(::pi_plugin::PrepareError::Initialization(
+                        Err(_) => Err(::pi_contract::PrepareError::Initialization(
                             "plugin constructor panicked".to_string(),
                         )),
                     }
                 }
 
-                const _: ::pi_plugin::native::PluginCreateTuiV52 = pi_plugin_create_tui_v52;
+                const _: ::pi_plugin_manager::native::PluginCreateTuiV52 = pi_plugin_create_tui_v52;
             },
         )
     } else {
         (
             quote!(0),
-            quote!(::pi_plugin::native::NativeBytes::from_static(b"")),
+            quote!(::pi_plugin_manager::native::NativeBytes::from_static(b"")),
             quote!(0),
             quote! {},
         )
@@ -373,13 +378,13 @@ fn expand_export(
 
         #implementation
 
-        static __PI_PLUGIN_DESCRIPTOR_V1: ::pi_plugin::native::NativePluginDescriptorV1 =
-            ::pi_plugin::native::NativePluginDescriptorV1 {
-                abi_version: ::pi_plugin::native::NATIVE_PLUGIN_ABI_VERSION,
+        static __PI_PLUGIN_DESCRIPTOR_V1: ::pi_plugin_manager::native::NativePluginDescriptorV1 =
+            ::pi_plugin_manager::native::NativePluginDescriptorV1 {
+                abi_version: ::pi_plugin_manager::native::NATIVE_PLUGIN_ABI_VERSION,
                 kind: #kind_value,
-                id: ::pi_plugin::native::NativeBytes::from_static(__PI_PLUGIN_ID.as_bytes()),
-                version: ::pi_plugin::native::NativeBytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
-                build_fingerprint: ::pi_plugin::native::NativeBytes::from_static(::pi_plugin::native::BUILD_FINGERPRINT.as_bytes()),
+                id: ::pi_plugin_manager::native::NativeBytes::from_static(__PI_PLUGIN_ID.as_bytes()),
+                version: ::pi_plugin_manager::native::NativeBytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
+                build_fingerprint: ::pi_plugin_manager::native::NativeBytes::from_static(::pi_plugin_manager::native::BUILD_FINGERPRINT.as_bytes()),
                 ratatui_abi_version: #ratatui_abi_version,
                 ratatui_fingerprint: #ratatui_fingerprint,
                 ratatui_layout_hash: #ratatui_layout_hash,
@@ -387,21 +392,21 @@ fn expand_export(
             };
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn pi_plugin_descriptor_v1() -> *const ::pi_plugin::native::NativePluginDescriptorV1 {
+        pub extern "C" fn pi_plugin_descriptor_v1() -> *const ::pi_plugin_manager::native::NativePluginDescriptorV1 {
             &__PI_PLUGIN_DESCRIPTOR_V1
         }
 
         #[unsafe(no_mangle)]
         pub fn #constructor_name(
-            context: &::pi_plugin::PrepareContext,
-            options: &::pi_plugin::native::PluginOptionsValue,
-        ) -> ::core::result::Result<Option<::std::sync::Arc<dyn #trait_type>>, ::pi_plugin::PrepareError> {
+            context: &::pi_contract::PrepareContext,
+            options: &::pi_plugin_manager::native::PluginOptionsValue,
+        ) -> ::core::result::Result<Option<::std::sync::Arc<dyn #trait_type>>, ::pi_contract::PrepareError> {
             let construct = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                 #construct
             }));
             match construct {
                 Ok(result) => result.map(|plugin| plugin.map(|plugin| ::std::sync::Arc::new(plugin) as ::std::sync::Arc<dyn #trait_type>)),
-                Err(_) => Err(::pi_plugin::PrepareError::Initialization(
+                Err(_) => Err(::pi_contract::PrepareError::Initialization(
                     "plugin constructor panicked".to_string(),
                 )),
             }

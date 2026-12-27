@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::future::BoxFuture;
+use pi_contract::ProviderError;
 use pi_core::{ClassifierAnswer, ClassifierContext, ClassifierModelSpec, ClassifierQuestion};
-use pi_plugin::ProviderError;
 use serde::Serialize;
 use serde_json::{Value, json};
 

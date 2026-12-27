@@ -191,8 +191,8 @@ impl PreparedSystemPrompt {
     pub(crate) fn resolver(
         &self,
         env: Environment,
-        registries: Arc<pi_plugin::FrozenRegistries>,
-    ) -> Arc<dyn pi_plugin::SystemPromptResolver> {
+        registries: Arc<pi_contract::FrozenRegistries>,
+    ) -> Arc<dyn pi_contract::SystemPromptResolver> {
         Arc::new(GenerationPromptResolver {
             prompt: self.clone(),
             env,
@@ -204,7 +204,7 @@ impl PreparedSystemPrompt {
 struct GenerationPromptResolver {
     prompt: PreparedSystemPrompt,
     env: Environment,
-    registries: Arc<pi_plugin::FrozenRegistries>,
+    registries: Arc<pi_contract::FrozenRegistries>,
 }
 
 impl GenerationPromptResolver {
@@ -213,7 +213,7 @@ impl GenerationPromptResolver {
         active: &[String],
         options: Option<&Arc<RawValue>>,
         replace_selection: bool,
-    ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
+    ) -> Result<pi_contract::RenderedSystemPrompt, String> {
         let available = self.registries.all_tool_specs();
         let mut selection = active.to_vec();
         let mut options = options.cloned();
@@ -260,7 +260,7 @@ impl GenerationPromptResolver {
             let transcript_sections = output
                 .transcript_sections
                 .or_else(|| output.sections.clone());
-            return Ok(pi_plugin::RenderedSystemPrompt {
+            return Ok(pi_contract::RenderedSystemPrompt {
                 text: output.system_prompt,
                 options: output.options.unwrap_or_else(|| {
                     pi_core::json::parse_raw_value(b"null").expect("static JSON is valid")
@@ -277,19 +277,19 @@ impl GenerationPromptResolver {
     }
 }
 
-impl pi_plugin::SystemPromptResolver for GenerationPromptResolver {
+impl pi_contract::SystemPromptResolver for GenerationPromptResolver {
     fn render(
         &self,
         active_tools: &[String],
         options: Option<&Arc<RawValue>>,
-    ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
+    ) -> Result<pi_contract::RenderedSystemPrompt, String> {
         self.render_with(active_tools, options, false)
     }
     fn render_selection(
         &self,
         active_tools: &[String],
         options: &Arc<RawValue>,
-    ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
+    ) -> Result<pi_contract::RenderedSystemPrompt, String> {
         self.render_with(active_tools, Some(options), true)
     }
     fn force_options(&self, options: &Arc<RawValue>, text: &str) -> Option<Arc<RawValue>> {

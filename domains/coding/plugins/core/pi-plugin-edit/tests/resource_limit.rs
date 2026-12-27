@@ -6,8 +6,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use pi_contract::{Tool, ToolUpdateSink};
 use pi_core::{AbortHandle, ContentBlock, ToolCallId};
-use pi_plugin::{Tool, ToolUpdateSink};
 use pi_plugin_edit::EditTool;
 use pi_tool_support::{json_value, raw_json};
 use serde_json::json;

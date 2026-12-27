@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{
+use pi_contract::{
     Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink,
 };
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_tool_support::{
     ContextDiff, LineEditSpan, MAX_WRITE_BYTES, execution, generate_windowed_line_diff,
     hashline_tag, invalid, json_value, raw_json, require_str, require_tool_cwd, resolve_to_cwd,
@@ -69,12 +69,12 @@ struct Resolved {
     lines: Vec<String>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for HashlineEditPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("hashline-edit-tool")
     }
-    fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, c: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         c.register_tool(Arc::new(HashlineEditTool))?;
         c.register_tool_presenter(Arc::new(HashlineEditPresenter));
         Ok(())

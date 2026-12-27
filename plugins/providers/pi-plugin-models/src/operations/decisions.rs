@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use pi_contract::ProviderError;
 use pi_core::{ClassifierAnswer, ClassifierContext, ClassifierQuestion};
-use pi_plugin::ProviderError;
 use serde_json::{Value, json};
 
 pub(super) fn payload(model_id: &str, context: &ClassifierContext) -> Result<Value, ProviderError> {

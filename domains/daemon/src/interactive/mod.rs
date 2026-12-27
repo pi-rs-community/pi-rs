@@ -21,11 +21,11 @@ use pi_coding::{
     Config, ProjectTrustService, jsonl_session_options, load_coding_workspace,
     resolve_configured_session_dir,
 };
+use pi_contract::{PresentationMode, SessionExecutionOrigin};
 use pi_core::{ContentBlock, Message};
 use pi_daemon_kernel::{DaemonError, DaemonSessionHost, OwnerPermissionMode};
 use pi_js_plugin::JsPluginHost;
 use pi_permissions::{InteractivePermissionController, PermissionRuleSet};
-use pi_plugin::{PresentationMode, SessionExecutionOrigin};
 use pi_rpc::ui::{RpcChannelReceiver, RpcChannelSender, RpcConnection, RpcUiBridge};
 use pi_session_jsonl::{JsonlSessionRepo, jsonl_metadata};
 use pi_settings::SettingsManager;

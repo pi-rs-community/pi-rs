@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::Plugin;
 use pi_core::{Environment, ModelSelection};
-use pi_plugin::Plugin;
 use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use serde_json::{Map, Value, value::RawValue};
 
@@ -28,7 +28,7 @@ type OverlayPluginFactory = Arc<dyn Fn() -> Arc<dyn Plugin> + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct SessionGenerationOverlay {
     agent_plugins: Vec<OverlayPluginFactory>,
-    execution_origin: pi_plugin::SessionExecutionOrigin,
+    execution_origin: pi_contract::SessionExecutionOrigin,
     allowed_tools: Option<Vec<String>>,
 }
 
@@ -50,12 +50,12 @@ impl SessionGenerationOverlay {
 
     /// Provenance follows the live handle across replacement and reload, not
     /// the persisted parent-session pointer (a user fork is still user work).
-    pub fn with_execution_origin(mut self, origin: pi_plugin::SessionExecutionOrigin) -> Self {
+    pub fn with_execution_origin(mut self, origin: pi_contract::SessionExecutionOrigin) -> Self {
         self.execution_origin = origin;
         self
     }
 
-    pub fn execution_origin(&self) -> pi_plugin::SessionExecutionOrigin {
+    pub fn execution_origin(&self) -> pi_contract::SessionExecutionOrigin {
         self.execution_origin
     }
 

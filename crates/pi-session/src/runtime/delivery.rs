@@ -120,7 +120,7 @@ impl Generation {
                     DeliveryPlan::Submit(
                         SessionInput::new(text)
                             .with_images(images)
-                            .with_source(pi_plugin::InputSource::Extension),
+                            .with_source(pi_contract::InputSource::Extension),
                     )
                 } else {
                     DeliveryPlan::Run(message)

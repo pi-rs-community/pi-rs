@@ -38,7 +38,7 @@ fn draw_effective_footer(
     app: &App,
     palette: UiPalette,
 ) {
-    use pi_plugin::ratatui::TuiRegionPlacement as RP;
+    use pi_tui_sdk::TuiRegionPlacement as RP;
     if area.is_empty() {
         return;
     }
@@ -98,8 +98,8 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode(
 fn draw_stacked_region_slot(
     frame: &mut ratatui::Frame<'_>,
     app: &App,
-    ext_placement: pi_plugin::UiRegionPlacement,
-    tui_placement: pi_plugin::ratatui::TuiRegionPlacement,
+    ext_placement: pi_contract::UiRegionPlacement,
+    tui_placement: pi_tui_sdk::TuiRegionPlacement,
     area: Rect,
 ) {
     if area.is_empty() {
@@ -137,8 +137,8 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode_into_surface(
     show_hardware_cursor: bool,
     surface_out: Option<&mut ScreenTextSurface>,
 ) -> UiAreas {
-    use pi_plugin::UiRegionPlacement as P;
-    use pi_plugin::ratatui::TuiRegionPlacement as RP;
+    use pi_contract::UiRegionPlacement as P;
+    use pi_tui_sdk::TuiRegionPlacement as RP;
 
     let root = frame.area();
     app.host.last_tui_region_areas.borrow_mut().clear();
@@ -232,7 +232,7 @@ pub(in crate::tui) fn draw_with_areas_and_cursor_mode_into_surface(
     };
 
     if let Some(overlay) = &app.host.plugin_overlay
-        && let pi_plugin::ratatui::TuiOverlayPlacement::Popover {
+        && let pi_tui_sdk::TuiOverlayPlacement::Popover {
             anchor_x,
             anchor_y,
             max_width,
@@ -682,9 +682,7 @@ pub(in crate::tui) fn draw_transcript(
         if let Some((hovered_key, _)) = &app.host.hovered_tui_spot {
             let hover_bg = active_theme.bg_color(theme::BgToken::SelectedBg);
             for spot in block.tui_spots.iter() {
-                if spot.hover.band == pi_plugin::ratatui::TuiHoverBand::None
-                    || spot.key() != *hovered_key
-                {
+                if spot.hover.band == pi_tui_sdk::TuiHoverBand::None || spot.key() != *hovered_key {
                     continue;
                 }
                 if spot.line < content_scroll || spot.line >= content_visible_end {
@@ -697,10 +695,8 @@ pub(in crate::tui) fn draw_transcript(
                     continue;
                 }
                 let (x0, x1) = match spot.hover.band {
-                    pi_plugin::ratatui::TuiHoverBand::FullLine => {
-                        (content_area.x, content_area.right())
-                    }
-                    pi_plugin::ratatui::TuiHoverBand::SpanRange => (
+                    pi_tui_sdk::TuiHoverBand::FullLine => (content_area.x, content_area.right()),
+                    pi_tui_sdk::TuiHoverBand::SpanRange => (
                         content_area
                             .x
                             .saturating_add(u16::try_from(spot.col_start).unwrap_or(u16::MAX))
@@ -710,7 +706,7 @@ pub(in crate::tui) fn draw_transcript(
                             .saturating_add(u16::try_from(spot.col_end).unwrap_or(u16::MAX))
                             .min(content_area.right()),
                     ),
-                    pi_plugin::ratatui::TuiHoverBand::None => continue,
+                    pi_tui_sdk::TuiHoverBand::None => continue,
                 };
                 let hover_fg = spot.hover.fg.and_then(|token| active_theme.fg_color(token));
                 let skip_fg = spot
@@ -936,9 +932,7 @@ pub(in crate::tui) fn draw_context_panel(
         {
             let warn = active_theme.fg(theme::FgToken::Warning);
             queue_lines.push(pending_recovery_banner_line(recovery, warn, dim));
-        } else if show_suspended
-            && let Some(ref reason) = app.session.suspended
-        {
+        } else if show_suspended && let Some(ref reason) = app.session.suspended {
             let warn = active_theme.fg(theme::FgToken::Warning);
             queue_lines.push(suspended_banner_line(reason, warn, dim));
         }

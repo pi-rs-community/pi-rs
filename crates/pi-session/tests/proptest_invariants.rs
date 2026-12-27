@@ -295,16 +295,16 @@ proptest! {
 
 struct Catalog;
 
-#[pi_plugin::provider_plugin]
-impl pi_plugin::ProviderPlugin for Catalog {
+#[pi_provider_core::provider_plugin]
+impl pi_provider_core::ProviderPlugin for Catalog {
     fn id(&self) -> PluginId {
         PluginId::new("prop-catalog")
     }
 
     fn register(
         &self,
-        context: &mut pi_plugin::ProviderRegisterContext<'_>,
-    ) -> pi_plugin::Result<()> {
+        context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+    ) -> pi_contract::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.context_window = 100_000;
         model.max_tokens = 256;

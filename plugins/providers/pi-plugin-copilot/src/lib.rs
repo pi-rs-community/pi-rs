@@ -16,11 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, ContentBlock, Message, PluginId, ProviderId};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
-};
 use pi_plugin_anthropic::{
     ANTHROPIC_MESSAGES_API, AnthropicCompatibleConfig, AnthropicCompatibleProvider,
 };
@@ -28,7 +25,11 @@ use pi_plugin_openai::{
     OPENAI_RESPONSES_API, OpenAiCompatibleConfig, OpenAiCompatibleProvider,
     OpenAiResponsesCompatibleProvider,
 };
-use pi_provider::{HttpTransport, ReqwestTransport, insert_header};
+use pi_provider_core::{HttpTransport, ReqwestTransport, insert_header};
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
+    ProviderRequest, ProviderStream,
+};
 use reqwest::Url;
 
 pub const GITHUB_COPILOT_PROVIDER_ID: &str = "github-copilot";
@@ -95,16 +96,16 @@ pub struct GitHubCopilotPlugin {
 impl GitHubCopilotPlugin {
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |value| {
                 let metadata = value.map(|credential| {
                     GitHubCopilotStoredMetadata::from_extensions(
-                        credential.kind == pi_provider::CredentialKind::OAuth,
+                        credential.kind == pi_provider_core::CredentialKind::OAuth,
                         &credential.metadata,
                     )
                 });
@@ -207,13 +208,13 @@ impl GitHubCopilotPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for GitHubCopilotPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("github-copilot-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(catalog::github_copilot_shared_models())?;
         Ok(())
@@ -488,7 +489,7 @@ mod tests {
 
     use futures::{StreamExt, stream};
     use pi_core::{AbortHandle, ModelId, ThinkingLevel};
-    use pi_provider::{HttpResponse, TransportError};
+    use pi_provider_core::{HttpResponse, TransportError};
     use serde_json::Value;
 
     use super::*;
@@ -614,7 +615,7 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                body: Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
                     b"data: {\"id\":\"response-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                 ))])),
             })

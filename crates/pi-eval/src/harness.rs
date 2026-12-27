@@ -4,14 +4,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use pi_core::{ContentBlock, Message, PluginId, StopReason, Usage};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
 };
+use pi_core::time::unix_timestamp_ms as now_ms;
+use pi_core::{ContentBlock, Message, PluginId, StopReason, Usage};
 use pi_session::{
     PromptOutcome, Session, SessionGenerationOverlay, SessionManager, SessionManagerError,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
@@ -406,7 +406,7 @@ struct EvalPromptPlugin {
     capture: Arc<Mutex<PromptCapture>>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for EvalPromptPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-system-prompt")

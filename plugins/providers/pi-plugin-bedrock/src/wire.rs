@@ -3,24 +3,25 @@ use std::collections::HashMap;
 use async_stream::stream;
 use base64::Engine;
 use futures::StreamExt;
+use pi_contract::ProviderError;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, ContentMetadata, Environment, Message, ModelCost, ModelSpec,
     ProviderId, ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel,
     ToolCallId, Usage,
 };
-use pi_plugin::{CacheRetention, ProviderError, ProviderRequest, ProviderStream};
-use pi_provider::{
+use pi_provider_core::{CacheRetention, ProviderRequest, ProviderStream};
+use pi_provider_core::{
     TransformTarget, clamp_thinking_budget_to_answer_room, resolve_cache_retention,
     split_error_tool_result_images, thinking_budget_for_level, transform_messages,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
 use serde_json::{Map, Value, json};
 
 pub(crate) mod raw_payload_adapter {
     use std::sync::Arc;
 
+    use pi_contract::ProviderError;
     use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(crate) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -105,7 +106,7 @@ pub(crate) fn request_body_with_context(
             .and_then(|compat| compat["supportsStrictMode"].as_bool())
             .unwrap_or(false);
         let tools = request.tools.iter().map(|tool| {
-            let strict=pi_provider::resolve_json_schema_sampling(tool,supports).map_err(ProviderError::Protocol)?;
+            let strict=pi_provider_core::resolve_json_schema_sampling(tool,supports).map_err(ProviderError::Protocol)?;
             let parameters=raw_value(&tool.parameters)?;
             let mut spec=json!({"name":tool.name,"description":tool.description,"inputSchema":{"json":sanitize_document(strict.clone().unwrap_or(parameters))}});
             if strict.is_some(){spec["strict"]=json!(true);}
@@ -515,7 +516,7 @@ fn supports_prompt_caching(
     let has_claude_ref = candidates.iter().any(|s| s.contains("claude"));
     if !has_claude_ref {
         return force_cache
-            || pi_provider::lookup_provider_env(env, "AWS_BEDROCK_FORCE_CACHE").as_deref()
+            || pi_provider_core::lookup_provider_env(env, "AWS_BEDROCK_FORCE_CACHE").as_deref()
                 == Some("1");
     }
     candidates.iter().any(|candidate| {
@@ -565,7 +566,7 @@ pub fn stream_response(
     provider: ProviderId,
     model: pi_core::ModelId,
     cost: ModelCost,
-    mut body: pi_provider::HttpBodyStream,
+    mut body: pi_provider_core::HttpBodyStream,
     signal: AbortSignal,
 ) -> ProviderStream {
     Box::pin(stream! {
@@ -1011,7 +1012,7 @@ fn payload_error(kind: &str, value: &Value) -> String {
     format!("{prefix}: {message}{hint}")
 }
 
-fn map_transport_error(error: pi_provider::TransportError) -> ProviderError {
+fn map_transport_error(error: pi_provider_core::TransportError) -> ProviderError {
     error.into_provider_error()
 }
 
@@ -1076,14 +1077,14 @@ mod tests {
         request
             .messages
             .push(Message::user(pi_core::UserMessage::text("history", 1)));
-        request.cache_retention = Some(pi_plugin::CacheRetention::None);
+        request.cache_retention = Some(pi_provider_core::CacheRetention::None);
         assert!(
             !request_body(&request)
                 .unwrap()
                 .to_string()
                 .contains("cachePoint")
         );
-        request.cache_retention = Some(pi_plugin::CacheRetention::Long);
+        request.cache_retention = Some(pi_provider_core::CacheRetention::Long);
         let body = request_body(&request).unwrap();
         assert_eq!(body["system"][1]["cachePoint"]["ttl"], "1h");
         assert_eq!(body["messages"][0]["content"][1]["cachePoint"]["ttl"], "1h");

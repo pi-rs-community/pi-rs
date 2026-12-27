@@ -8,7 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use pi_channel_sdk::{
+    ChannelLogLevel, ChannelLogSink, ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory,
+    ThreadKey,
+};
 use pi_coding::{CodingHostContext, WorkspaceSpec, attach_coding_environment};
+use pi_contract::{AbortHandle, PrepareContext, PrepareError};
 use pi_core::Environment;
 use pi_daemon::{
     ChannelFactoryReloadFn, DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient,
@@ -22,11 +27,6 @@ use pi_daemon::{
     WorkerExit, exit_code_for_daemon_error, load_signals_config, redact_sensitive_text,
     run_supervisor_with_options,
 };
-use pi_plugin::channel::{
-    ChannelLogLevel, ChannelLogSink, ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory,
-    ThreadKey,
-};
-use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_memory::{DreamingConfigOverrides, WikiMemoryConfig, load_wiki_memory_config};
@@ -1660,7 +1660,7 @@ async fn run_single_daemon_worker(
     remote: RemoteStartOptions,
     js_host: Option<Arc<dyn pi_js_plugin::JsPluginHost>>,
     active_engine_stop: Arc<Mutex<Option<AbortHandle>>>,
-    supervisor_signal: pi_plugin::AbortSignal,
+    supervisor_signal: pi_contract::AbortSignal,
     shared_log_writer: Arc<Mutex<Option<Arc<DaemonLogWriter>>>>,
 ) -> Result<(), DaemonError> {
     let agent_dir = config.agent_dir.clone();

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::stream::{self, StreamExt};
-use pi_plugin::channel::{ChannelDeliveryError, InboundAttachment, OutboundAttachment};
+use pi_channel_sdk::{ChannelDeliveryError, InboundAttachment, OutboundAttachment};
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderMap};
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
@@ -1174,7 +1174,7 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelDeliveryError, ChannelRuntimeContext, InboundEnvelope, InboundKind, InboxAdmitError,
         InboxReceipt, InboxSink, OutboundAttachment, OutboundAttachmentKind,
     };

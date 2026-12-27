@@ -152,7 +152,7 @@ pub(crate) async fn resolve_project_trust_with_js_host(
 mod tests {
     use std::fs;
 
-    use pi_plugin::PresentationMode;
+    use pi_contract::PresentationMode;
     use pi_settings::SettingsManager;
 
     use super::{evaluate_noninteractive_project_trust, resolve_project_trust_with_js_host};

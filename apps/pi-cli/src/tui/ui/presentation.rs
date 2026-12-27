@@ -1,4 +1,4 @@
-//! Generic frontend renderer for [`pi_plugin::Presentation`] IR and [`pi_plugin::ActivitySnapshot`]s.
+//! Generic frontend renderer for [`pi_contract::Presentation`] IR and [`pi_contract::ActivitySnapshot`]s.
 //!
 //! Zero plugin-specific or subagent-specific hardcoding lives here: any feature plugin or
 //! third-party presenter middleware emits pure semantic [`Presentation`] values and background
@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pi_core::ToolCallId;
-use pi_plugin::{
+use pi_contract::{
     ActivityId, ActivityLookup, ActivitySnapshot, FrameStyle, Presentation, PresentationDensity,
     PresentationIconSet, PresentationPreferences, StatusIcon, TreeNode, ViewBlock, ViewLine,
 };
+use pi_core::ToolCallId;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -411,14 +411,14 @@ pub(in crate::tui) fn clip_stock_item_body(
         quantize_256: spec.quantize_256,
     };
     let clip_width = width.saturating_sub(pad);
-    let body_view = pi_plugin::ratatui::RenderedView {
+    let body_view = pi_tui_sdk::RenderedView {
         lines: body_lines,
         spots: body_spots,
         scroll_regions: Vec::new(),
         background_spans: Vec::new(),
         host_attachments,
     };
-    let clipped = pi_plugin::ratatui::chrome::clip_scrollable_view_with_offset(
+    let clipped = pi_tui_sdk::chrome::clip_scrollable_view_with_offset(
         spec.key,
         body_view,
         clip_width,
@@ -532,7 +532,7 @@ pub(in crate::tui) fn render_presentation_with_scroll(
 
 fn render_rail_presentation(
     doc: &Presentation,
-    rail_color: &pi_plugin::StyleColor,
+    rail_color: &pi_contract::StyleColor,
     ctx: &PresentationRenderCtx<'_>,
     scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
@@ -634,7 +634,7 @@ fn render_rail_presentation(
 
 fn render_boxed_presentation(
     doc: &Presentation,
-    bg: Option<&pi_plugin::StyleColor>,
+    bg: Option<&pi_contract::StyleColor>,
     ctx: &PresentationRenderCtx<'_>,
     scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
@@ -748,7 +748,7 @@ fn render_plain_presentation(
 fn render_bordered_presentation(
     doc: &Presentation,
     title: Option<&str>,
-    border_color: &pi_plugin::StyleColor,
+    border_color: &pi_contract::StyleColor,
     ctx: &PresentationRenderCtx<'_>,
     scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
@@ -843,14 +843,14 @@ fn render_bordered_presentation(
             ascii_only: ascii,
             quantize_256: spec.quantize_256,
         };
-        let body_view = pi_plugin::ratatui::RenderedView {
+        let body_view = pi_tui_sdk::RenderedView {
             lines: body_lines,
             spots: Vec::new(),
             scroll_regions: Vec::new(),
             background_spans: Vec::new(),
             host_attachments,
         };
-        let clipped = pi_plugin::ratatui::chrome::clip_scrollable_view_with_offset(
+        let clipped = pi_tui_sdk::chrome::clip_scrollable_view_with_offset(
             spec.key,
             body_view,
             inner_width,

@@ -1,10 +1,10 @@
 use super::*;
-use pi_core::{CustomMessage, CustomMessageContent, ToolResult};
-use pi_plugin::{
+use pi_contract::{
     ActivityId, ActivitySnapshot, ActivityStatus, FrameStyle, Presentation, SemanticColor,
     StatusIcon, StyleColor, ToolPresentationContext, ToolPresenter, TreeNode, ViewBlock, ViewLine,
     ViewSpan, ViewStyle,
 };
+use pi_core::{CustomMessage, CustomMessageContent, ToolResult};
 use pi_plugin_subagents::{SubagentRuntime, SubagentsPlugin};
 use pi_runtime::PiRuntime;
 use serde_json::json;
@@ -716,13 +716,16 @@ fn third_party_tool_presenter_middleware_wraps_and_transforms_subagent_ir_via_ne
 
     struct DecoratorPlugin;
 
-    #[pi_plugin::plugin]
-    impl pi_plugin::Plugin for DecoratorPlugin {
+    #[pi_contract::plugin]
+    impl pi_contract::Plugin for DecoratorPlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("decorator")
         }
 
-        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(
+            &self,
+            context: &mut pi_contract::RegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             context.register_tool_presenter(Arc::new(BorderDecoratorPresenter));
             Ok(())
         }
@@ -815,7 +818,7 @@ fn generic_presentation_renders_boxed_code_diff_and_recursive_trees() {
             mermaid_mode: pi_settings::MermaidModeSetting::Off,
             show_images: false,
             animation_frame: 0,
-            preferences: pi_plugin::PresentationPreferences::default(),
+            preferences: pi_contract::PresentationPreferences::default(),
             theme: &theme,
         },
     );
@@ -839,10 +842,10 @@ fn generic_presentation_renders_boxed_code_diff_and_recursive_trees() {
 async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_bridge() {
     use pi_agent::AgentOptions;
     use pi_coding::CreateSessionOptionsWorkspaceExt;
-    use pi_core::{ToolCall, ToolExecutionMode, ToolSpec};
-    use pi_plugin::{
+    use pi_contract::{
         PluginContext, PresentationMode, Tool, ToolContext, ToolError, ToolUpdateSink,
     };
+    use pi_core::{ToolCall, ToolExecutionMode, ToolSpec};
     use pi_plugin_subagents::SubagentProfile;
     use pi_session::{
         PiPluginContext, PluginContextBinding, SessionError, SessionGenerationFactory,
@@ -851,16 +854,16 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
 
     struct TestModelCatalogPlugin;
 
-    #[pi_plugin::provider_plugin]
-    impl pi_plugin::ProviderPlugin for TestModelCatalogPlugin {
+    #[pi_provider_core::provider_plugin]
+    impl pi_provider_core::ProviderPlugin for TestModelCatalogPlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("test-model-catalog")
         }
 
         fn register(
             &self,
-            context: &mut pi_plugin::ProviderRegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+            context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
             model.reasoning = true;
             context.register_model(model)
@@ -902,13 +905,16 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
 
     struct EchoToolPlugin;
 
-    #[pi_plugin::plugin]
-    impl pi_plugin::Plugin for EchoToolPlugin {
+    #[pi_contract::plugin]
+    impl pi_contract::Plugin for EchoToolPlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("test-echo")
         }
 
-        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(
+            &self,
+            context: &mut pi_contract::RegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             context.register_tool(Arc::new(EchoTool))
         }
     }

@@ -398,7 +398,7 @@ pub(super) fn restore_runtime_context_with_request(
 impl Generation {
     pub(crate) fn isolated_fork_point(
         &self,
-    ) -> Result<Option<pi_plugin::IsolatedForkPoint>, SessionError> {
+    ) -> Result<Option<pi_contract::IsolatedForkPoint>, SessionError> {
         if !self.log.is_materialized() {
             return Ok(None);
         }
@@ -415,7 +415,7 @@ impl Generation {
             })
             .flatten();
         let entries = crate::history::fork_entries(&entries, request);
-        Ok(entries.last().map(|entry| pi_plugin::IsolatedForkPoint {
+        Ok(entries.last().map(|entry| pi_contract::IsolatedForkPoint {
             parent_session_id: self.log.id().to_string(),
             parent_entry_id: entry.id.clone(),
         }))
@@ -435,7 +435,7 @@ impl Generation {
 
     pub(crate) fn isolated_context_seed_at(
         &self,
-        fork_point: &pi_plugin::IsolatedForkPoint,
+        fork_point: &pi_contract::IsolatedForkPoint,
         fork_turns: Option<usize>,
     ) -> Result<crate::history::IsolatedContextSeed, SessionError> {
         if fork_point.parent_session_id != self.log.id() {
@@ -530,7 +530,7 @@ impl Generation {
         custom_type: impl Into<String>,
         data: Option<Arc<serde_json::value::RawValue>>,
     ) -> Result<SharedSessionRecord, SessionError> {
-        self.append_custom_record_batch_from_plugin(vec![pi_plugin::CustomEntryInput {
+        self.append_custom_record_batch_from_plugin(vec![pi_contract::CustomEntryInput {
             custom_type: custom_type.into(),
             data,
         }])
@@ -540,7 +540,7 @@ impl Generation {
 
     pub(crate) async fn append_custom_records_from_plugin(
         &self,
-        entries: Vec<pi_plugin::CustomEntryInput>,
+        entries: Vec<pi_contract::CustomEntryInput>,
     ) -> Result<Vec<String>, SessionError> {
         self.append_custom_record_batch_from_plugin(entries)
             .await
@@ -554,7 +554,7 @@ impl Generation {
 
     async fn append_custom_record_batch_from_plugin(
         &self,
-        entries: Vec<pi_plugin::CustomEntryInput>,
+        entries: Vec<pi_contract::CustomEntryInput>,
     ) -> Result<Vec<SharedSessionRecord>, SessionError> {
         if entries.is_empty() {
             return Ok(Vec::new());

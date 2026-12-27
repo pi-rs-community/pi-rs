@@ -14,13 +14,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
-};
-use pi_provider::{
+use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header, read_error_response,
+};
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
+    ProviderRequest, ProviderStream,
 };
 use time::OffsetDateTime;
 use url::Url;
@@ -69,10 +70,10 @@ pub struct AmazonBedrockPlugin {
 impl AmazonBedrockPlugin {
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |credential| {
@@ -91,7 +92,7 @@ impl AmazonBedrockPlugin {
     /// availability query.
     pub fn with_ambient_credential_source(
         self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         self.with_credential_source(
@@ -138,13 +139,13 @@ impl AmazonBedrockPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for AmazonBedrockPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("amazon-bedrock-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(catalog::amazon_bedrock_shared_models())?;
         Ok(())
@@ -172,7 +173,7 @@ impl BedrockConfig {
     }
 
     fn from_credential(
-        credential: Option<&pi_provider::ProviderCredential>,
+        credential: Option<&pi_provider_core::ProviderCredential>,
     ) -> Result<Self, ProviderError> {
         let environment = credential_environment(credential);
         let prefer_profile = credential
@@ -275,15 +276,15 @@ impl BedrockConfig {
 }
 
 struct BedrockCredentialSource {
-    inner: Arc<dyn pi_provider::CredentialSource>,
+    inner: Arc<dyn pi_provider_core::CredentialSource>,
 }
 
 #[async_trait]
-impl pi_provider::CredentialSource for BedrockCredentialSource {
+impl pi_provider_core::CredentialSource for BedrockCredentialSource {
     async fn check(
         &self,
         signal: &AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+    ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
         let credential = self.inner.check(signal).await?;
         if signal.is_aborted() {
             return Err(ProviderError::Aborted);
@@ -294,7 +295,7 @@ impl pi_provider::CredentialSource for BedrockCredentialSource {
     async fn resolve(
         &self,
         signal: &AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+    ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
         let credential = self.inner.resolve(signal).await?;
         if signal.is_aborted() {
             return Err(ProviderError::Aborted);
@@ -304,8 +305,8 @@ impl pi_provider::CredentialSource for BedrockCredentialSource {
 }
 
 fn with_ambient_bedrock_credential(
-    credential: Option<pi_provider::ProviderCredential>,
-) -> Option<pi_provider::ProviderCredential> {
+    credential: Option<pi_provider_core::ProviderCredential>,
+) -> Option<pi_provider_core::ProviderCredential> {
     let ambient = ambient_aws_environment();
     if let Some(mut credential) = credential {
         let stored = credential_environment(Some(&credential));
@@ -328,9 +329,9 @@ fn with_ambient_bedrock_credential(
     let ready = settings.get("AWS_BEDROCK_SKIP_AUTH") == Some("1")
         || token.is_some()
         || settings.has_source();
-    ready.then(|| pi_provider::ProviderCredential {
+    ready.then(|| pi_provider_core::ProviderCredential {
         secret: token.unwrap_or_default(),
-        kind: pi_provider::CredentialKind::ApiKey,
+        kind: pi_provider_core::CredentialKind::ApiKey,
         metadata: BTreeMap::from([
             ("env".to_string(), raw_json(&ambient)),
             ("preferProfile".to_string(), raw_json(&false)),
@@ -340,7 +341,7 @@ fn with_ambient_bedrock_credential(
 }
 
 fn credential_environment(
-    credential: Option<&pi_provider::ProviderCredential>,
+    credential: Option<&pi_provider_core::ProviderCredential>,
 ) -> BTreeMap<String, String> {
     credential
         .and_then(|credential| credential.metadata.get("env"))
@@ -466,9 +467,9 @@ impl Provider for AmazonBedrockProvider {
         let (endpoint, region) = self.target(&request)?;
         let mut request = request;
         let mut disabled =
-            pi_provider::has_exceeded_strict_tool_limits(request.session_id.as_deref());
+            pi_provider_core::has_exceeded_strict_tool_limits(request.session_id.as_deref());
         if disabled {
-            pi_provider::disable_preferred_strict_tools(&mut request.tools);
+            pi_provider_core::disable_preferred_strict_tools(&mut request.tools);
         }
         let mut diagnostic = None;
         let response = loop {
@@ -477,8 +478,11 @@ impl Provider for AmazonBedrockProvider {
                 .credential_settings
                 .get("AWS_BEDROCK_FORCE_CACHE")
                 == Some("1")
-                || pi_provider::lookup_provider_env(Some(context.env()), "AWS_BEDROCK_FORCE_CACHE")
-                    .as_deref()
+                || pi_provider_core::lookup_provider_env(
+                    Some(context.env()),
+                    "AWS_BEDROCK_FORCE_CACHE",
+                )
+                .as_deref()
                     == Some("1");
             let body = request_body_with_context(
                 &request,
@@ -560,7 +564,7 @@ impl Provider for AmazonBedrockProvider {
             let has_preferred = request
                 .tools
                 .iter()
-                .filter(|tool| pi_provider::prefers_json_schema_sampling(tool))
+                .filter(|tool| pi_provider_core::prefers_json_schema_sampling(tool))
                 .any(|tool| {
                     body["toolConfig"]["tools"].as_array().is_some_and(|tools| {
                         tools.iter().any(|entry| {
@@ -574,13 +578,13 @@ impl Provider for AmazonBedrockProvider {
                 || signal.is_aborted()
                 || status != 400
                 || !validation
-                || !pi_provider::is_strict_tool_limit_error(&message)
+                || !pi_provider_core::is_strict_tool_limit_error(&message)
             {
                 return Err(ProviderError::Failure(message));
             }
             disabled = true;
-            pi_provider::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
-            pi_provider::disable_preferred_strict_tools(&mut request.tools);
+            pi_provider_core::mark_strict_tool_limits_exceeded(request.session_id.as_deref());
+            pi_provider_core::disable_preferred_strict_tools(&mut request.tools);
             let diagnostic_value = serde_json::json!({
                 "type": "bedrock_strict_tools_fallback",
                 "timestamp": pi_core::time::unix_timestamp_ms(),
@@ -604,7 +608,7 @@ impl Provider for AmazonBedrockProvider {
             .as_ref()
             .map(|model| model.cost.clone())
             .unwrap_or_default();
-        Ok(pi_provider::with_provider_diagnostic(
+        Ok(pi_provider_core::with_provider_diagnostic(
             stream_response(
                 self.config.provider_id.clone(),
                 request.model,
@@ -725,7 +729,7 @@ mod tests {
     use crc32fast::hash;
     use futures::{StreamExt, stream};
     use pi_core::{AbortHandle, AnyModelSpec, ModelId, ThinkingLevel};
-    use pi_provider::{CredentialKind, CredentialSource, HttpResponse, ProviderCredential};
+    use pi_provider_core::{CredentialKind, CredentialSource, HttpResponse, ProviderCredential};
     use serde_json::{Value, json};
 
     use super::*;
@@ -819,7 +823,7 @@ mod tests {
                 status: 200,
                 content_type: Some("application/vnd.amazon.eventstream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from(frames))])),
+                body: Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from(frames))])),
             })
         }
     }
@@ -855,7 +859,7 @@ mod tests {
                     }
                     .into(),
                 ),
-                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from(body))])),
+                body: Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from(body))])),
             })
         }
     }

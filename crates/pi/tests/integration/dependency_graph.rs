@@ -9,12 +9,23 @@ use serde::Deserialize;
 
 const GENERIC_PACKAGES: &[&str] = &[
     "pi-core",
-    "pi-plugin",
+    "pi-contract",
+    "pi-provider-core",
+    "pi-tui-sdk",
     "pi-agent",
     "pi-runtime",
     "pi-session-core",
     "pi-session",
     "pi-eval",
+];
+const FORBIDDEN_PI_CONTRACT_NORMAL_DEPS: &[&str] = &[
+    "regex",
+    "ratatui-core",
+    "ratatui-widgets",
+    "uuid",
+    "schemars",
+    "reqwest",
+    "rusqlite",
 ];
 const FORBIDDEN_SESSION_CORE_DISK_DEPS: &[&str] = &["same-file", "tempfile", "pi-session-jsonl"];
 const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] = &["same-file", "pi-session-jsonl"];
@@ -462,6 +473,62 @@ fn wiki_memory_plugin_has_no_domain_or_daemon_dependencies() {
     assert!(
         violations.is_empty(),
         "pi-plugin-memory must remain domain-neutral without coding/daemon/hermes/feishu deps: {violations:#?}"
+    );
+}
+
+#[test]
+fn pi_contract_is_zero_bloat_and_pi_plugin_is_deleted() {
+    let metadata = load_workspace_metadata();
+    let workspace_names = metadata
+        .packages
+        .iter()
+        .filter(|package| metadata.workspace_members.contains(&package.id))
+        .map(|package| package.name.as_str())
+        .collect::<HashSet<_>>();
+
+    assert!(
+        !workspace_names.contains("pi-plugin"),
+        "legacy monolith crate `pi-plugin` must be completely deleted"
+    );
+    assert!(
+        !workspace_names.contains("pi-provider"),
+        "legacy `pi-provider` must be renamed/merged into `pi-provider-core`"
+    );
+    for required in [
+        "pi-contract",
+        "pi-provider-core",
+        "pi-tui-sdk",
+        "pi-channel-sdk",
+    ] {
+        assert!(
+            workspace_names.contains(required),
+            "expected split contract crate `{required}` in workspace"
+        );
+    }
+
+    let contract_roots =
+        named_workspace_packages(&metadata, &["pi-contract"]).expect("locate pi-contract");
+    let violations = trace_dependency_violations(&metadata, &contract_roots, false, |package| {
+        FORBIDDEN_PI_CONTRACT_NORMAL_DEPS.contains(&package.name.as_str())
+    })
+    .expect("trace pi-contract transitive normal dependencies");
+    assert!(
+        violations.is_empty(),
+        "pi-contract must remain zero-bloat without heavy transitive normal deps:\n{}",
+        violations.join("\n")
+    );
+
+    let regex_free_roots = named_workspace_packages(&metadata, &["pi-provider-core", "pi-tui-sdk"])
+        .expect("locate pi-provider-core and pi-tui-sdk");
+    let regex_violations =
+        trace_dependency_violations(&metadata, &regex_free_roots, false, |package| {
+            package.name == "regex"
+        })
+        .expect("trace regex in contract crates");
+    assert!(
+        regex_violations.is_empty(),
+        "pi-provider-core and pi-tui-sdk must not depend on `regex`:\n{}",
+        regex_violations.join("\n")
     );
 }
 

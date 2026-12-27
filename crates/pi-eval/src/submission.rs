@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde_json::{Value, value::RawValue};
 
 use crate::{EvalGrade, EvalGrader, EvalObservation, EvalTranscriptEvent};
@@ -38,13 +38,13 @@ impl JsonSubmissionPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for JsonSubmissionPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(format!("pi-eval-submit-{}", self.tool.name))
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(self.tool.clone()))
     }
 }

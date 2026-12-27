@@ -197,7 +197,7 @@ pub(super) struct RuntimeBuildInput<'a> {
     pub telemetry: pi_telemetry::TelemetryContext,
     pub base_tool_lease: Option<ScopedBaseToolLease>,
     #[cfg(feature = "ratatui")]
-    pub tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
+    pub tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher,
 }
 
 pub(super) struct RuntimeBuildOutcome {
@@ -578,7 +578,7 @@ impl GenerationComponents<'_> {
                         }
                         let plugin = Arc::new(plugin);
                         let core: Arc<dyn Plugin> = plugin.clone();
-                        let tui: Arc<dyn pi::plugin::ratatui::TuiPlugin> = plugin;
+                        let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = plugin;
                         Ok::<_, String>(Some((core, tui)))
                     })
                 });
@@ -604,7 +604,7 @@ impl GenerationComponents<'_> {
                         }
                         let plugin = Arc::new(plugin);
                         let core: Arc<dyn Plugin> = plugin.clone();
-                        let tui: Arc<dyn pi::plugin::ratatui::TuiPlugin> = plugin;
+                        let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = plugin;
                         Ok::<_, String>(Some((core, tui)))
                     })
                 });
@@ -953,7 +953,7 @@ pub(super) fn additional_active_tools(
     reload_registered_tools: Option<&[String]>,
     reload_added_base_tools: &[String],
 ) -> Vec<String> {
-    if runtime.execution_origin() != pi_plugin::SessionExecutionOrigin::User {
+    if runtime.execution_origin() != pi_contract::SessionExecutionOrigin::User {
         return Vec::new();
     }
     runtime

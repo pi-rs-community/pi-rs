@@ -21,8 +21,8 @@ use modes::{
     rpc::RpcSignals, run_mode_with_shutdown,
 };
 use pi_coding::ProductSessionFactory;
+use pi_contract::PresentationMode;
 use pi_js_plugin::JsPluginHost;
-use pi_plugin::PresentationMode;
 use pi_session::{PluginContextBinding, SessionManager};
 use pi_settings::SettingsManager;
 
@@ -330,7 +330,8 @@ async fn run(
         factory = factory.with_generation_binding(move |generation| {
             // Managed child generations have their own observers; only the RPC
             // frontend's user session publishes directly on this connection.
-            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
+            if generation.catalog().execution_origin() == pi_contract::SessionExecutionOrigin::User
+            {
                 bridge.bind_generation(generation);
             }
         });
@@ -339,7 +340,8 @@ async fn run(
         factory = factory.with_generation_binding(move |generation| {
             // Managed child generations have their own observers; only the JSON
             // frontend's user session emits NDJSON on stdout.
-            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
+            if generation.catalog().execution_origin() == pi_contract::SessionExecutionOrigin::User
+            {
                 stream.bind_generation(generation);
             }
         });

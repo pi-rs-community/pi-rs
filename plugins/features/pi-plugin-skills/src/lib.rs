@@ -6,16 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use pi_contract::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, CommandContext,
+    CommandError, CommandOutcome, CommandSpec, Plugin, PluginError, RegisterContext,
+};
 use pi_core::{
     PluginId,
     frontmatter::{FrontmatterStatus, parse_frontmatter},
     glob_overrides::{GlobOverrideMatcher, normalize_lexical},
     path::absolute_from_current_dir as absolute,
     xml::escape_xml,
-};
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, CommandContext,
-    CommandError, CommandOutcome, CommandSpec, Plugin, PluginError, RegisterContext,
 };
 use serde::{Deserialize, Serialize};
 
@@ -93,7 +93,7 @@ pub struct SkillPathEntry {
     #[serde(default)]
     pub mode: SkillDiscoveryMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_info: Option<pi_plugin::CommandSourceInfo>,
+    pub source_info: Option<pi_contract::CommandSourceInfo>,
     #[serde(default)]
     pub report_missing: bool,
     #[serde(default)]
@@ -131,7 +131,7 @@ impl SkillPathEntry {
         self
     }
 
-    pub fn with_source_info(mut self, source_info: pi_plugin::CommandSourceInfo) -> Self {
+    pub fn with_source_info(mut self, source_info: pi_contract::CommandSourceInfo) -> Self {
         self.source_info = Some(source_info);
         self
     }
@@ -429,7 +429,7 @@ pub struct SourcedSkillCatalog<T> {
 pub struct SkillCatalog {
     skills: Arc<Vec<SkillInfo>>,
     diagnostics: Arc<Vec<SkillDiagnostic>>,
-    command_sources: Arc<HashMap<PathBuf, pi_plugin::CommandSourceInfo>>,
+    command_sources: Arc<HashMap<PathBuf, pi_contract::CommandSourceInfo>>,
 }
 
 /// Per-run projection requested from a [`SkillCatalog`].
@@ -501,7 +501,7 @@ impl SkillCatalog {
         &self.diagnostics
     }
 
-    pub fn source_info(&self, skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
+    pub fn source_info(&self, skill: &SkillInfo) -> pi_contract::CommandSourceInfo {
         skill
             .file_path()
             .and_then(|path| self.command_sources.get(path))
@@ -668,7 +668,7 @@ impl SkillsPlugin {
         self.catalog.diagnostics()
     }
 
-    pub fn source_info(&self, skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
+    pub fn source_info(&self, skill: &SkillInfo) -> pi_contract::CommandSourceInfo {
         self.catalog.source_info(skill)
     }
 
@@ -724,21 +724,21 @@ impl SkillCommand {
     }
 }
 
-fn skill_source_info(skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
+fn skill_source_info(skill: &SkillInfo) -> pi_contract::CommandSourceInfo {
     match &skill.origin {
-        SkillOrigin::Inline => pi_plugin::CommandSourceInfo {
+        SkillOrigin::Inline => pi_contract::CommandSourceInfo {
             path: String::new(),
             source: "inline".to_string(),
-            scope: pi_plugin::CommandSourceScope::Temporary,
-            origin: pi_plugin::CommandSourceOrigin::TopLevel,
+            scope: pi_contract::CommandSourceScope::Temporary,
+            origin: pi_contract::CommandSourceOrigin::TopLevel,
             base_dir: None,
             changelog_path: None,
         },
-        SkillOrigin::File { path } => pi_plugin::CommandSourceInfo {
+        SkillOrigin::File { path } => pi_contract::CommandSourceInfo {
             path: path.to_string_lossy().into_owned(),
             source: "local".to_string(),
-            scope: pi_plugin::CommandSourceScope::Temporary,
-            origin: pi_plugin::CommandSourceOrigin::TopLevel,
+            scope: pi_contract::CommandSourceScope::Temporary,
+            origin: pi_contract::CommandSourceOrigin::TopLevel,
             base_dir: path
                 .parent()
                 .map(|parent| parent.to_string_lossy().into_owned()),
@@ -749,9 +749,9 @@ fn skill_source_info(skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
 
 #[async_trait]
 impl Command for SkillCommand {
-    fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
-        Some(pi_plugin::CommandMetadata {
-            source: pi_plugin::CommandSource::Skill,
+    fn metadata(&self) -> Option<pi_contract::CommandMetadata> {
+        Some(pi_contract::CommandMetadata {
+            source: pi_contract::CommandSource::Skill,
             source_info: self.catalog.source_info(self.skill()),
         })
     }
@@ -810,13 +810,13 @@ fn render_skill_invocation(skill: &SkillInfo, arguments: &str) -> String {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for SkillsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("skills")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         if !self.enable_commands {
             return Ok(());
         }
@@ -985,11 +985,11 @@ fn resolve_skill_entries_with_home(
                 .with_mode(SkillDiscoveryMode::Pi)
                 .with_patterns(project_patterns.clone(), &project_base)
                 .overrides_only(true)
-                .with_source_info(pi_plugin::CommandSourceInfo {
+                .with_source_info(pi_contract::CommandSourceInfo {
                     path: String::new(),
                     source: "local".to_string(),
-                    scope: pi_plugin::CommandSourceScope::Project,
-                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    scope: pi_contract::CommandSourceScope::Project,
+                    origin: pi_contract::CommandSourceOrigin::TopLevel,
                     base_dir: Some(base_dir),
                     changelog_path: None,
                 }),
@@ -1005,11 +1005,11 @@ fn resolve_skill_entries_with_home(
                     .with_mode(SkillDiscoveryMode::Pi)
                     .with_patterns(project_patterns.clone(), &project_base)
                     .overrides_only(true)
-                    .with_source_info(pi_plugin::CommandSourceInfo {
+                    .with_source_info(pi_contract::CommandSourceInfo {
                         path: String::new(),
                         source: "local".to_string(),
-                        scope: pi_plugin::CommandSourceScope::Project,
-                        origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                        scope: pi_contract::CommandSourceScope::Project,
+                        origin: pi_contract::CommandSourceOrigin::TopLevel,
                         base_dir: Some(base_dir),
                         changelog_path: None,
                     }),
@@ -1026,11 +1026,11 @@ fn resolve_skill_entries_with_home(
                     .with_mode(SkillDiscoveryMode::Agents)
                     .with_patterns(project_patterns.clone(), &agents_base)
                     .overrides_only(true)
-                    .with_source_info(pi_plugin::CommandSourceInfo {
+                    .with_source_info(pi_contract::CommandSourceInfo {
                         path: String::new(),
                         source: "local".to_string(),
-                        scope: pi_plugin::CommandSourceScope::Project,
-                        origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                        scope: pi_contract::CommandSourceScope::Project,
+                        origin: pi_contract::CommandSourceOrigin::TopLevel,
                         base_dir: Some(base_dir),
                         changelog_path: None,
                     }),
@@ -1046,11 +1046,11 @@ fn resolve_skill_entries_with_home(
                 .with_mode(SkillDiscoveryMode::Pi)
                 .with_patterns(user_patterns.clone(), &user_base)
                 .overrides_only(true)
-                .with_source_info(pi_plugin::CommandSourceInfo {
+                .with_source_info(pi_contract::CommandSourceInfo {
                     path: String::new(),
                     source: "local".to_string(),
-                    scope: pi_plugin::CommandSourceScope::User,
-                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    scope: pi_contract::CommandSourceScope::User,
+                    origin: pi_contract::CommandSourceOrigin::TopLevel,
                     base_dir: Some(base_dir),
                     changelog_path: None,
                 }),
@@ -1065,11 +1065,11 @@ fn resolve_skill_entries_with_home(
                 .with_mode(SkillDiscoveryMode::Pi)
                 .with_patterns(user_patterns.clone(), &user_base)
                 .overrides_only(true)
-                .with_source_info(pi_plugin::CommandSourceInfo {
+                .with_source_info(pi_contract::CommandSourceInfo {
                     path: String::new(),
                     source: "local".to_string(),
-                    scope: pi_plugin::CommandSourceScope::User,
-                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    scope: pi_contract::CommandSourceScope::User,
+                    origin: pi_contract::CommandSourceOrigin::TopLevel,
                     base_dir: Some(base_dir),
                     changelog_path: None,
                 }),
@@ -1086,11 +1086,11 @@ fn resolve_skill_entries_with_home(
                 .with_mode(SkillDiscoveryMode::Agents)
                 .with_patterns(user_patterns.clone(), &agents_base)
                 .overrides_only(true)
-                .with_source_info(pi_plugin::CommandSourceInfo {
+                .with_source_info(pi_contract::CommandSourceInfo {
                     path: String::new(),
                     source: "local".to_string(),
-                    scope: pi_plugin::CommandSourceScope::User,
-                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    scope: pi_contract::CommandSourceScope::User,
+                    origin: pi_contract::CommandSourceOrigin::TopLevel,
                     base_dir: Some(base_dir),
                     changelog_path: None,
                 }),
@@ -1112,11 +1112,11 @@ fn resolve_skill_entries_with_home(
             SkillPathEntry::new(resolved)
                 .with_tier(SkillPrecedenceTier::Additional)
                 .with_mode(SkillDiscoveryMode::Pi)
-                .with_source_info(pi_plugin::CommandSourceInfo {
+                .with_source_info(pi_contract::CommandSourceInfo {
                     path: String::new(),
                     source: "local".to_string(),
-                    scope: pi_plugin::CommandSourceScope::Temporary,
-                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    scope: pi_contract::CommandSourceScope::Temporary,
+                    origin: pi_contract::CommandSourceOrigin::TopLevel,
                     base_dir: Some(base_dir),
                     changelog_path: None,
                 }),
@@ -1131,11 +1131,11 @@ fn resolve_skill_entries_with_home(
                 .with_mode(SkillDiscoveryMode::Pi)
                 .report_missing(true)
                 .report_non_markdown(true)
-                .with_source_info(pi_plugin::CommandSourceInfo {
+                .with_source_info(pi_contract::CommandSourceInfo {
                     path: String::new(),
                     source: "cli".to_string(),
-                    scope: pi_plugin::CommandSourceScope::Temporary,
-                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    scope: pi_contract::CommandSourceScope::Temporary,
+                    origin: pi_contract::CommandSourceOrigin::TopLevel,
                     base_dir: None,
                     changelog_path: None,
                 }),
@@ -1162,7 +1162,7 @@ fn load_skill_entries(
 ) -> (
     Vec<SkillInfo>,
     Vec<SkillDiagnostic>,
-    HashMap<PathBuf, pi_plugin::CommandSourceInfo>,
+    HashMap<PathBuf, pi_contract::CommandSourceInfo>,
 ) {
     let mut skills = Vec::new();
     let mut diagnostics = Vec::new();
@@ -1194,7 +1194,7 @@ fn collect_skill_entry(
     entry: &SkillPathEntry,
     skills: &mut Vec<SkillInfo>,
     diagnostics: &mut Vec<SkillDiagnostic>,
-    command_sources: &mut HashMap<PathBuf, pi_plugin::CommandSourceInfo>,
+    command_sources: &mut HashMap<PathBuf, pi_contract::CommandSourceInfo>,
     names: &mut HashMap<String, PathBuf>,
     real_paths: &mut HashSet<PathBuf>,
     disabled_auto_paths: &mut HashSet<PathBuf>,
@@ -3543,7 +3543,7 @@ mod tests {
                 .get(shared.file_path().unwrap())
                 .unwrap()
                 .scope,
-            pi_plugin::CommandSourceScope::User
+            pi_contract::CommandSourceScope::User
         );
 
         // Trusted project: both load with accurate Project and User scopes even from a nested cwd.
@@ -3561,7 +3561,7 @@ mod tests {
                 .get(release.file_path().unwrap())
                 .unwrap()
                 .scope,
-            pi_plugin::CommandSourceScope::Project
+            pi_contract::CommandSourceScope::Project
         );
     }
 

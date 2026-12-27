@@ -1,12 +1,12 @@
 //! Canonical `pi-decision` (`POST {base}/decision`) and `pi-image` (`POST {base}/image`)
 //! protocols, matching `legacy/pi/packages/ai/src/api/{pi-decision,pi-image,json-request}.ts`.
 
+use pi_contract::ProviderError;
 use pi_core::{
     ClassifierAnswer, ClassifierAnswers, ClassifierContext, ClassifierModelSpec, ClassifierOptions,
     ClassifierQuestion, ContentBlock, ImageContent, ImageModelSpec, ImagesContext, ImagesOptions,
     ModelCost, ModelInput, TextContent, Usage, UsageCost,
 };
-use pi_plugin::ProviderError;
 use serde_json::{Value, json};
 
 use super::invalid;

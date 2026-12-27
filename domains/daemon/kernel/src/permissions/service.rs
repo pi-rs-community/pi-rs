@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ApprovalAction, OutboundActionButton, OutboundButtonStyle, OutboundLevel, ThreadKey,
 };
 use rusqlite::{OptionalExtension, params};
@@ -336,7 +336,7 @@ impl ApprovalService {
     where
         F: FnOnce(&PendingApproval) -> ThreadKey,
     {
-        use pi_plugin::channel::{ChannelPrincipal, InboundEnvelope, InboundKind};
+        use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind};
 
         let approval_id = require_non_empty(approval_id, "approval_id")?;
         let actor_id = require_non_empty(actor_id, "actor_id")?;

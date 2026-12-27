@@ -159,11 +159,11 @@ pub(in crate::tui) fn key_hints_line(hints: &[(&str, &str)], theme: &Theme) -> L
     Line::from(spans)
 }
 
-pub(in crate::tui) use pi_plugin::ratatui::chrome::centered_window;
+pub(in crate::tui) use pi_tui_sdk::chrome::centered_window;
 
 #[cfg(test)]
 mod tests {
-    use pi_plugin::ratatui::chrome::selector_query_matches;
+    use pi_tui_sdk::chrome::selector_query_matches;
 
     #[test]
     fn selector_query_supports_fuzzy_quoted_phrases_and_regex() {

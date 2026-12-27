@@ -7,13 +7,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelPrincipal,
     ChannelRuntimeContext, InboundAttachment, InboundEnvelope, InboundKind, InboxAdmitError,
     InboxReceipt, LiveProgressTarget, OutboundDelivery, OutboundReceipt, ReplyPolicy,
     RunProgressView, ThreadContextMessage, ThreadKey,
 };
-use pi_plugin::{AbortSignal, PluginError, PrepareContext, PrepareError, PrepareResult};
+use pi_contract::{AbortSignal, PluginError, PrepareContext, PrepareError, PrepareResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -293,7 +293,7 @@ struct WebhookServerState {
     thread_history: Arc<Mutex<BTreeMap<ThreadKey, VecDeque<ThreadContextMessage>>>>,
 }
 
-#[pi_plugin::channel_plugin]
+#[pi_channel_sdk::channel_plugin]
 impl ChannelPlugin for LocalWebhookChannelPlugin {
     type Options = LocalWebhookOptions;
 

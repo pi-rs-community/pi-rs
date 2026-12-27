@@ -5,6 +5,7 @@
 //! results and lifecycle ordering are asserted directly. Rust's default stream
 //! is scoped to the runtime generation; typed tool patches express Pi's mutations.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
 #[path = "tests/fixtures.rs"]
 mod fixtures;
 
@@ -15,10 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_core::{ToolCall, ToolCallId, ToolSpec, UsageCost};
-use pi_plugin::{
+use pi_contract::{
     Tool, ToolCallBlock, ToolCallPatch, ToolContext, ToolError, ToolResultPatch, ToolUpdateSink,
 };
+use pi_core::{ToolCall, ToolCallId, ToolSpec, UsageCost};
 
 use super::*;
 use fixtures::*;
@@ -1038,7 +1039,7 @@ mod agent_loop_continue_with_agent_message {
     async fn provider_stream_aborted_error_settles_as_aborted_not_error() {
         let mut harness = TestLoop::new([], vec![], vec![]);
         harness.config.stream_fn = Some(StreamFn::new(|_request, _ctx, _signal| async {
-            let stream: pi_plugin::ProviderStream = Box::pin(futures::stream::iter(vec![
+            let stream: pi_provider_core::ProviderStream = Box::pin(futures::stream::iter(vec![
                 Ok(StreamEvent::Start {
                     metadata: Box::new(pi_core::ResponseMetadata {
                         provider_thinking_level: None,
@@ -1086,8 +1087,8 @@ mod agent_loop_continue_with_agent_message {
 
 mod cooperative_suspension {
     use super::*;
+    use pi_contract::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
     use pi_core::{PluginId, SuspendHandle, SuspendKind, SuspendReason};
-    use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
 
     struct QueuesFixture {
         steering: Mutex<Vec<Message>>,
@@ -1159,7 +1160,7 @@ mod cooperative_suspension {
         reason: SuspendReason,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for SuspendSpecificTool {
         fn id(&self) -> PluginId {
             PluginId::new("suspend-specific-tool")

@@ -1,11 +1,11 @@
 use std::sync::{Arc, Mutex};
 
-use pi_core::{Usage, UsageCost};
-use pi_plugin::{
+use pi_contract::{
     CommandContextParts, InputContext, InputEvent, InputPatch, Plugin, PluginContext,
     PluginContextScope, PluginError, PresentationMode, SessionEntryKind, UiDialogRequest,
     UiDialogResponse,
 };
+use pi_core::{Usage, UsageCost};
 use pi_runtime::PiRuntime;
 use pi_session::{
     PiPluginContext, PluginContextBinding, PluginUiBridge, PreparedSessionGeneration, Session,
@@ -39,33 +39,33 @@ struct RecordingUiBridge {
 
 #[async_trait::async_trait]
 impl PluginUiBridge for RecordingUiBridge {
-    fn ui_command(&self, _owner: String, _command: pi_plugin::UiCommand) -> Result<(), String> {
+    fn ui_command(&self, _owner: String, _command: pi_contract::UiCommand) -> Result<(), String> {
         Ok(())
     }
     async fn surface_exchange(
         &self,
-        frame: pi_plugin::UiSurfaceFrame,
-    ) -> Result<pi_plugin::UiSurfaceEvent, String> {
-        let pi_plugin::UiNodeKind::Panel { title, child } = &frame.regions[0].root.kind else {
+        frame: pi_contract::UiSurfaceFrame,
+    ) -> Result<pi_contract::UiSurfaceEvent, String> {
+        let pi_contract::UiNodeKind::Panel { title, child } = &frame.regions[0].root.kind else {
             panic!("expected dialog panel");
         };
-        let pi_plugin::UiNodeKind::Column { children, .. } = &child.kind else {
+        let pi_contract::UiNodeKind::Column { children, .. } = &child.kind else {
             panic!("expected dialog content");
         };
-        let pi_plugin::UiNodeKind::Text { text: message, .. } = &children[0].kind else {
+        let pi_contract::UiNodeKind::Text { text: message, .. } = &children[0].kind else {
             panic!("expected confirmation description");
         };
         self.confirmations
             .lock()
             .unwrap()
             .push((title.into(), message.into()));
-        Ok(pi_plugin::UiSurfaceEvent::Interaction {
+        Ok(pi_contract::UiSurfaceEvent::Interaction {
             region_id: "dialog".into(),
             node_id: "value".into(),
-            event: pi_plugin::UiInteraction::Submit {
+            event: pi_contract::UiInteraction::Submit {
                 value: raw_json(serde_json::json!(0)),
             },
-            snapshot: pi_plugin::UiSurfaceSnapshot::default(),
+            snapshot: pi_contract::UiSurfaceSnapshot::default(),
             revision: frame.revision,
         })
     }
@@ -73,25 +73,25 @@ impl PluginUiBridge for RecordingUiBridge {
 
 #[tokio::test]
 async fn ui_availability_requires_a_frontend_capability_for_its_mode() {
-    let without_bridge = pi_plugin::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
+    let without_bridge = pi_contract::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
         PresentationMode::Tui,
         PluginContextBinding::new(),
     )));
     assert!(!without_bridge.context().ui.is_available().unwrap());
 
-    let with_bridge = pi_plugin::PluginContextEpoch::new(Arc::new(
+    let with_bridge = pi_contract::PluginContextEpoch::new(Arc::new(
         PiPluginContext::new(PresentationMode::Tui, PluginContextBinding::new())
             .with_ui_bridge(Arc::new(RecordingUiBridge::default())),
     ));
     assert!(with_bridge.context().ui.is_available().unwrap());
 
-    let noninteractive = pi_plugin::PluginContextEpoch::new(Arc::new(
+    let noninteractive = pi_contract::PluginContextEpoch::new(Arc::new(
         PiPluginContext::new(PresentationMode::Print, PluginContextBinding::new())
             .with_ui_bridge(Arc::new(RecordingUiBridge::default())),
     ));
     assert!(!noninteractive.context().ui.is_available().unwrap());
 
-    let rpc_without_confirmation = pi_plugin::PluginContextEpoch::new(Arc::new(
+    let rpc_without_confirmation = pi_contract::PluginContextEpoch::new(Arc::new(
         PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
             .with_ui_bridge(Arc::new(RecordingUiBridge::default())),
     ));
@@ -130,7 +130,7 @@ async fn rpc_frontends_answer_semantic_confirmations_without_plugin_surfaces() {
             answer,
             asked: Mutex::new(Vec::new()),
         });
-        let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(
+        let epoch = pi_contract::PluginContextEpoch::new(Arc::new(
             PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
                 .with_ui_bridge(bridge.clone()),
         ));
@@ -151,7 +151,7 @@ async fn rpc_frontends_answer_semantic_confirmations_without_plugin_surfaces() {
     }
 
     // Without a bridge, an RPC confirmation can never be answered yes.
-    let unbridged = pi_plugin::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
+    let unbridged = pi_contract::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
         PresentationMode::Rpc,
         PluginContextBinding::new(),
     )));
@@ -164,7 +164,7 @@ async fn rpc_frontends_answer_semantic_confirmations_without_plugin_surfaces() {
 struct SemanticDialogBridge {
     answer: Mutex<UiDialogResponse>,
     asked: Mutex<Vec<(UiDialogRequest, Option<u64>)>>,
-    notices: Mutex<Vec<(pi_plugin::NoticeLevel, String)>>,
+    notices: Mutex<Vec<(pi_contract::NoticeLevel, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -182,7 +182,7 @@ impl PluginUiBridge for SemanticDialogBridge {
         true
     }
 
-    fn notify(&self, level: pi_plugin::NoticeLevel, message: String) -> Result<bool, String> {
+    fn notify(&self, level: pi_contract::NoticeLevel, message: String) -> Result<bool, String> {
         self.notices.lock().unwrap().push((level, message));
         Ok(true)
     }
@@ -195,7 +195,7 @@ async fn rpc_native_dialogs_preserve_results_and_notify_before_session_binding()
         asked: Mutex::default(),
         notices: Mutex::default(),
     });
-    let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(
+    let epoch = pi_contract::PluginContextEpoch::new(Arc::new(
         PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
             .with_ui_bridge(bridge.clone()),
     ));
@@ -261,11 +261,11 @@ async fn rpc_native_dialogs_preserve_results_and_notify_before_session_binding()
     *bridge.answer.lock().unwrap() = UiDialogResponse::Value("not offered".into());
     assert_eq!(ui.select("Pick", vec!["One".into()]).await.unwrap(), None);
 
-    ui.notify(pi_plugin::NoticeLevel::Warning, "startup notice")
+    ui.notify(pi_contract::NoticeLevel::Warning, "startup notice")
         .unwrap();
     assert_eq!(
         bridge.notices.lock().unwrap().as_slice(),
-        &[(pi_plugin::NoticeLevel::Warning, "startup notice".into())]
+        &[(pi_contract::NoticeLevel::Warning, "startup notice".into())]
     );
 }
 
@@ -306,7 +306,7 @@ async fn retiring_semantic_dialogs_keeps_the_next_generations_requests_alive() {
         active: active.clone(),
     });
     let make_epoch = || {
-        pi_plugin::PluginContextEpoch::new(Arc::new(
+        pi_contract::PluginContextEpoch::new(Arc::new(
             PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
                 .with_ui_bridge(bridge.clone()),
         ))
@@ -326,7 +326,7 @@ async fn retiring_semantic_dialogs_keeps_the_next_generations_requests_alive() {
             .await
             .unwrap()
             .unwrap(),
-        Err(pi_plugin::PluginContextError::Retired)
+        Err(pi_contract::PluginContextError::Retired)
     ));
     assert_eq!(active.load(Ordering::SeqCst), 1);
     assert!(old_response.is_closed());
@@ -343,7 +343,7 @@ async fn retiring_semantic_dialogs_keeps_the_next_generations_requests_alive() {
 
 #[tokio::test]
 async fn semantic_dialog_reply_rechecks_retirement_after_polling_the_bridge() {
-    struct RetiringBridge(Mutex<Option<pi_plugin::PluginContextEpoch>>);
+    struct RetiringBridge(Mutex<Option<pi_contract::PluginContextEpoch>>);
 
     #[async_trait::async_trait]
     impl PluginUiBridge for RetiringBridge {
@@ -361,18 +361,18 @@ async fn semantic_dialog_reply_rechecks_retirement_after_polling_the_bridge() {
     }
 
     let bridge = Arc::new(RetiringBridge(Mutex::default()));
-    let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(
+    let epoch = pi_contract::PluginContextEpoch::new(Arc::new(
         PiPluginContext::new(PresentationMode::Rpc, PluginContextBinding::new())
             .with_ui_bridge(bridge.clone()),
     ));
     *bridge.0.lock().unwrap() = Some(epoch.clone());
     assert!(matches!(
         epoch.context().ui.confirm("Continue?", "x").await,
-        Err(pi_plugin::PluginContextError::Retired)
+        Err(pi_contract::PluginContextError::Retired)
     ));
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for NativeContextProbe {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("native-context-probe")
@@ -450,7 +450,7 @@ async fn history_query_session(
 fn read_history_queries(
     session: &Session,
     context: &CommandContextParts,
-) -> (Option<pi_plugin::ContextUsage>, Vec<Value>) {
+) -> (Option<pi_contract::ContextUsage>, Vec<Value>) {
     let document = session.history().shared_document().unwrap();
     let revision = session.snapshot().revision;
     let usage = context.session.context_usage().unwrap();
@@ -481,7 +481,7 @@ async fn native_history_queries_preserve_usage_windows_and_compaction_checkpoint
             history_query_session(options, [metered_query_turn(120), metered_query_turn(240)])
                 .await;
         let expected = |tokens: Option<u64>| {
-            window.map(|context_window| pi_plugin::ContextUsage {
+            window.map(|context_window| pi_contract::ContextUsage {
                 tokens,
                 context_window,
                 percent: tokens.map(|tokens| {
@@ -549,11 +549,11 @@ async fn native_history_queries_preserve_usage_windows_and_compaction_checkpoint
         session.close().await.unwrap();
         assert!(matches!(
             context.session.context_usage(),
-            Err(pi_plugin::PluginContextError::Retired)
+            Err(pi_contract::PluginContextError::Retired)
         ));
         assert!(matches!(
             context.session.context_entries(),
-            Err(pi_plugin::PluginContextError::Retired)
+            Err(pi_contract::PluginContextError::Retired)
         ));
     }
 }
@@ -616,7 +616,7 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
     assert_eq!(calls.load(Ordering::SeqCst), calls_before_query);
     assert_eq!(
         usage,
-        Some(pi_plugin::ContextUsage {
+        Some(pi_contract::ContextUsage {
             tokens: Some(120),
             context_window: 1_000,
             percent: Some(12.0),
@@ -637,18 +637,18 @@ async fn native_history_queries_keep_default_projection_with_custom_runtime_proj
 
 #[tokio::test]
 async fn native_history_queries_preserve_unbound_errors() {
-    let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
+    let epoch = pi_contract::PluginContextEpoch::new(Arc::new(PiPluginContext::new(
         PresentationMode::Print,
         PluginContextBinding::new(),
     )));
     let context = epoch.context();
     assert!(matches!(
         context.session.context_usage(),
-        Err(pi_plugin::PluginContextError::Unbound)
+        Err(pi_contract::PluginContextError::Unbound)
     ));
     assert!(matches!(
         context.session.context_entries(),
-        Err(pi_plugin::PluginContextError::Unbound)
+        Err(pi_contract::PluginContextError::Unbound)
     ));
 }
 
@@ -857,17 +857,17 @@ async fn pi_plugin_context_binds_the_direct_native_plugin_view() {
     session.close().await.unwrap();
     assert!(matches!(
         retained.lock().unwrap().as_ref().unwrap().ui.mode(),
-        Err(pi_plugin::PluginContextError::Retired)
+        Err(pi_contract::PluginContextError::Retired)
     ));
     assert!(matches!(
         replacement_context.ui.mode(),
-        Err(pi_plugin::PluginContextError::Retired)
+        Err(pi_contract::PluginContextError::Retired)
     ));
 }
 
 #[tokio::test]
 async fn standard_native_dialogs_close_on_completion_or_generation_retirement() {
-    use pi_plugin::{
+    use pi_contract::{
         PluginContextEpoch, PluginContextError, UiCommand, UiSurfaceCommand, UiSurfaceEvent,
         UiSurfaceFrame,
     };
@@ -950,10 +950,10 @@ async fn standard_native_dialogs_close_on_completion_or_generation_retirement() 
                 .send(UiSurfaceEvent::Interaction {
                     region_id: "dialog".into(),
                     node_id: "value".into(),
-                    event: pi_plugin::UiInteraction::Submit {
+                    event: pi_contract::UiInteraction::Submit {
                         value: raw_json(serde_json::json!(0)),
                     },
-                    snapshot: pi_plugin::UiSurfaceSnapshot::default(),
+                    snapshot: pi_contract::UiSurfaceSnapshot::default(),
                     revision: frame.revision,
                 })
                 .unwrap();

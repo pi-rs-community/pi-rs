@@ -1,11 +1,11 @@
 //! Internal hook-only plugin: construct a fresh instance for every review.
 use std::sync::{Arc, Mutex};
 
-use pi_core::PluginId;
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallPatch, ToolResultEvent,
     ToolResultPatch,
 };
+use pi_core::PluginId;
 
 use super::execution::{HermesRunKind, HermesRunLease, HermesRunState, HermesRuns};
 use crate::parse_json;
@@ -67,7 +67,7 @@ impl HermesReviewPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for HermesReviewPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("memory-hermes-review")
@@ -107,8 +107,8 @@ impl Plugin for HermesReviewPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_contract::{AgentHook, AgentHookInterests};
     use pi_core::{AbortHandle, RunId};
-    use pi_plugin::{AgentHook, AgentHookInterests};
 
     #[test]
     fn review_plugin_only_intercepts_tools_and_cannot_be_reused_for_another_run() {

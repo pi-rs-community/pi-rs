@@ -1,12 +1,15 @@
 //! Verify actual request-body defaults through the public provider/HTTP transport seam.
+use pi_provider_core::ProviderFrozenRegistriesExt;
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::RegistriesBuilder;
 use pi_core::{AbortHandle, AbortSignal, ThinkingLevel};
-use pi_plugin::{ProviderCallContext, ProviderRequest, RegistriesBuilder};
 use pi_plugin_models::{ModelsPlugin, ModelsPluginOptions};
-use pi_provider::{HttpResponse, HttpTransport, TransportError};
+use pi_provider_core::{HttpResponse, HttpTransport, TransportError};
+use pi_provider_core::{ProviderCallContext, ProviderRequest};
 use serde_json::{Value, json};
 
 #[derive(Default)]

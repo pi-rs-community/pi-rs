@@ -3,13 +3,13 @@
 //! Build with:
 //! `cargo check -p pi-plugin-tidy --features native --example tidy-cdylib`
 
-use pi_plugin::prelude::*;
-use pi_plugin::ratatui::{TuiPlugin, TuiRegisterContext};
+use pi_contract::prelude::*;
 use pi_plugin_tidy::TidyPlugin;
+use pi_tui_sdk::{TuiPlugin, TuiRegisterContext};
 
 struct NativeTidyPlugin(TidyPlugin);
 
-#[pi_plugin::native_plugin(factory, ratatui, id = "tidy")]
+#[pi_plugin_manager::native_plugin(factory, ratatui, id = "tidy")]
 impl Plugin for NativeTidyPlugin {
     type Options = serde_json::Value;
 

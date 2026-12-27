@@ -2,16 +2,16 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use pi_channel_sdk::{
+    ChannelLogLevel, ControlAction, ControlPanel, ControlPanelButton, ControlPanelRow,
+    ControlReply, ControlSelectOption, ControlToast, ControlToastLevel, OutboundButtonStyle,
+    OutboundLevel, ThreadKey,
+};
 use pi_coding::{OfflineModelCatalogSnapshot, load_offline_model_catalog};
 use pi_daemon_kernel::{
     DaemonControlContext, DaemonDreamReport, DaemonError, DreamOutcomeStatus, MidRunPromptMode,
     OutboxEnqueueRequest, OwnerPermissionMode, SignalDispatch, SignalRuleStatusSnapshot,
     redact_sensitive_text,
-};
-use pi_plugin::channel::{
-    ChannelLogLevel, ControlAction, ControlPanel, ControlPanelButton, ControlPanelRow,
-    ControlReply, ControlSelectOption, ControlToast, ControlToastLevel, OutboundButtonStyle,
-    OutboundLevel, ThreadKey,
 };
 use pi_plugin_workspace::resolve_preset_spec;
 use pi_session_jsonl::read_jsonl;
@@ -310,7 +310,7 @@ fn render_dream_completion_summary(report: &DaemonDreamReport) -> String {
 
 fn render_dream_outcome_message(
     outcome: Result<DaemonDreamReport, DaemonError>,
-    log_sink: Option<&Arc<dyn pi_plugin::channel::ChannelLogSink>>,
+    log_sink: Option<&Arc<dyn pi_channel_sdk::ChannelLogSink>>,
 ) -> String {
     match outcome {
         Ok(report) => {
@@ -1873,8 +1873,8 @@ impl DaemonSessionRunner {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
     use pi_daemon_kernel::DaemonError;
-    use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
 
     use super::render_dream_outcome_message;
 

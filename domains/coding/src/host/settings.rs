@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pi::ReqwestTransportConfig;
-use pi::plugin::CacheRetention;
+use pi::provider::CacheRetention;
 use pi::runtime::{DiagnosticKind, QueueMode, ResourceDiagnostic};
 use pi::session::{
     AutoRetrySettings, CacheWarmingMode, CompactionSettings, CompactionSettingsResolver,

@@ -3,8 +3,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use pi_contract::{CommandSpec, ContextUsage, PluginDiagnostic};
 use pi_core::{Environment, ModelId, ModelSpec, PluginId, ProviderId, ToolSpec};
-use pi_plugin::{CommandSpec, ContextUsage, PluginDiagnostic, ProviderStatus};
+use pi_provider_core::ProviderStatus;
 use pi_runtime::{PiRuntime, ResourceDiagnostic};
 
 use crate::{
@@ -93,7 +94,7 @@ impl SessionCatalog {
         self.runtime.generation()
     }
 
-    pub fn execution_origin(&self) -> pi_plugin::SessionExecutionOrigin {
+    pub fn execution_origin(&self) -> pi_contract::SessionExecutionOrigin {
         self.runtime.execution_origin()
     }
 
@@ -101,11 +102,11 @@ impl SessionCatalog {
         self.runtime.models()
     }
 
-    pub fn presenters(&self) -> Arc<pi_plugin::PresentationRegistry> {
+    pub fn presenters(&self) -> Arc<pi_contract::PresentationRegistry> {
         self.runtime.presenters()
     }
 
-    pub fn registries(&self) -> Arc<pi_plugin::FrozenRegistries> {
+    pub fn registries(&self) -> Arc<pi_contract::FrozenRegistries> {
         self.runtime.registries()
     }
 
@@ -154,7 +155,7 @@ impl SessionCatalog {
         self.runtime.tool_specs()
     }
 
-    pub fn tool_infos(&self) -> Vec<pi_plugin::ToolInfo> {
+    pub fn tool_infos(&self) -> Vec<pi_contract::ToolInfo> {
         self.runtime.tool_infos()
     }
 
@@ -162,11 +163,11 @@ impl SessionCatalog {
         self.runtime.command_specs()
     }
 
-    pub fn command_completions(&self) -> Vec<pi_plugin::CommandCompletions> {
+    pub fn command_completions(&self) -> Vec<pi_contract::CommandCompletions> {
         self.runtime.command_completions()
     }
 
-    pub fn command_catalog(&self) -> Vec<pi_plugin::CommandCatalogEntry> {
+    pub fn command_catalog(&self) -> Vec<pi_contract::CommandCatalogEntry> {
         self.runtime.command_catalog()
     }
 

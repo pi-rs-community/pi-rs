@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ApprovalAction, ChannelLogLevel, ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy,
     ThreadKey,
 };

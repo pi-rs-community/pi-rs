@@ -6,8 +6,9 @@ use super::{
 };
 use crate::{MAIN_LANE, QueueKind, QueueSnapshot, SessionError};
 use pi_agent::{AgentLoopOutcome, AgentLoopStop};
+use pi_contract::{CommandOutcome, InputStreamingBehavior};
 use pi_core::{AbortHandle, AssistantMessage, Message, StopReason};
-use pi_plugin::{CommandOutcome, InputStreamingBehavior, ProviderErrorClass};
+use pi_provider_core::ProviderErrorClass;
 use pi_runtime::PreparedTextSubmission;
 use pi_telemetry::{
     OperationStartAttributes, RunEnd, RunOperationKind, RunOutcome as TelemetryRunOutcome, RunSpan,
@@ -478,7 +479,7 @@ impl Generation {
             .and_then(|text| text.split_whitespace().next())
             && self.runtime.command_catalog().iter().any(|entry| {
                 entry.spec.name == name
-                    && entry.metadata.source == pi_plugin::CommandSource::Extension
+                    && entry.metadata.source == pi_contract::CommandSource::Extension
             })
         {
             return Err(SessionError::Runtime(format!(
@@ -943,9 +944,9 @@ impl Generation {
                     .register_cancellation(CancellationStage::Boundary, abort);
                 let activity = match outcome.stop {
                     AgentLoopStop::ProviderError | AgentLoopStop::MaxToolIterations => {
-                        pi_plugin::AgentActivityOutcome::Error
+                        pi_contract::AgentActivityOutcome::Error
                     }
-                    _ => pi_plugin::AgentActivityOutcome::Completed,
+                    _ => pi_contract::AgentActivityOutcome::Completed,
                 };
                 let run_id = pi_core::RunId::new(
                     self.activity

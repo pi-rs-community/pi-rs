@@ -25,13 +25,16 @@ default = []
 daemon = [
     "dep:pi-daemon",
     "dep:pi-plugin-feishu",
+    "dep:pi-channel-sdk",
     "dep:fs2",
-    "pi-plugin/channel",
     "pi-plugin-manager/channel",
 ]
 
 [dependencies]
-pi-plugin = { workspace = true, features = ["native", "ratatui"] }
+pi-channel-sdk = { workspace = true, optional = true }
+pi-contract.workspace = true
+pi-provider-core.workspace = true
+pi-tui-sdk.workspace = true
 arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control", "image-data"] }
 async-trait.workspace = true
 base64.workspace = true

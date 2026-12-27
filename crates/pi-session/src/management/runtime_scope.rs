@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_agent::{LiveSchedulerTarget, LiveTargetError, LiveTargetResolver};
-use pi_core::{AbortHandle, AbortSignal};
-use pi_plugin::{
+use pi_contract::{
     ActivityId, ActivitySnapshot, ContextParts, DEFAULT_SCOPE_RELOAD_TIMEOUT, PluginContextError,
     PluginContextResult, ScopeContext, ScopeContextAccess,
 };
+use pi_core::{AbortHandle, AbortSignal};
 use tokio::sync::watch;
 
 use crate::runtime::{Generation, ScopeActivityMirror};

@@ -7,10 +7,12 @@ license.workspace = true
 
 [features]
 default = []
-ratatui = ["pi-plugin/ratatui"]
+ratatui = ["dep:pi-tui-sdk"]
 
 [dependencies]
-pi-plugin.workspace = true
+pi-contract.workspace = true
+pi-provider-core.workspace = true
+pi-tui-sdk = { workspace = true, optional = true }
 futures.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

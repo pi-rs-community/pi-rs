@@ -3,16 +3,16 @@
 use std::{future::Future, sync::Arc};
 
 use async_trait::async_trait;
+use pi_contract::{
+    Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
+    ViewStyle,
+};
 use pi_core::{
     AbortSignal, ContentBlock, ModelImageResizeOptions, ModelInput, PluginId, ToolCallId,
     ToolResult, ToolSpec,
 };
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
-use pi_plugin::{
-    Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
-    ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
-    ViewStyle,
-};
 use pi_tool_support::presentation::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, arg_str, blank_line_block, classify_compact_read,
     extract_error_text, extract_result_text, format_read_line_range,
@@ -253,25 +253,25 @@ const MAX_OUTPUT_LINES: usize = 2_000;
 const IMAGE_TYPE_SNIFF_BYTES: usize = 4_100;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ReadPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("read")
     }
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(ReadTool))?;
         context.register_tool_presenter(Arc::new(ReadPresenter));
         Ok(())
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ConfiguredReadPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("read")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(ConfiguredReadTool {
             resize_options: self.resize_options,
             auto_resize_images: self.auto_resize_images,

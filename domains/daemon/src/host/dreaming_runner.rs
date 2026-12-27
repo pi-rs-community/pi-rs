@@ -13,14 +13,14 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use pi::SessionManager;
+use pi_channel_sdk::{
+    ChannelLogLevel, ChannelLogSink, ControlPanel, ControlPanelButton, ControlPanelRow,
+    OutboundButtonStyle, OutboundLevel,
+};
 use pi_coding::{CodingDreamSessionHost, Config, DreamWarningSink};
 use pi_daemon_kernel::{
     DaemonDreamReport, DaemonError, DreamOutcomeStatus, DreamingConfig, DreamingScheduler,
     DreamingState, DurableInbox, DurableOutbox, OutboxEnqueueRequest, redact_sensitive_text,
-};
-use pi_plugin::channel::{
-    ChannelLogLevel, ChannelLogSink, ControlPanel, ControlPanelButton, ControlPanelRow,
-    OutboundButtonStyle, OutboundLevel,
 };
 use pi_plugin_budget::BudgetService;
 use pi_plugin_memory::{

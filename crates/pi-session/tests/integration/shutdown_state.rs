@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
+use pi_contract::Plugin;
+use pi_contract::{PluginContext, PresentationMode};
 use pi_core::{ModelId, PluginId, ProviderId, Usage};
-use pi_plugin::Plugin;
-use pi_plugin::{PluginContext, PresentationMode};
 use pi_runtime::PiRuntime;
 use pi_session::{
     InMemorySessionRepository, LaneRecordEntry, PiPluginContext, PluginContextBinding, PluginError,
@@ -26,7 +26,7 @@ struct CheckpointFactory {
 
 struct CheckpointPlugin(CheckpointFactory);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for CheckpointPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("checkpoint-fixture")
@@ -237,8 +237,8 @@ async fn cancelled_shutdown_retires_the_plugin_context_after_its_final_write() {
         .await
         .unwrap();
     binding.bind(session.clone());
-    let retained = pi_plugin::CommandContextParts::new(
-        session.plugin_context(pi_plugin::PluginContextScope::Command),
+    let retained = pi_contract::CommandContextParts::new(
+        session.plugin_context(pi_contract::PluginContextScope::Command),
     );
     let shutdown = tokio::spawn({
         let session = session.clone();

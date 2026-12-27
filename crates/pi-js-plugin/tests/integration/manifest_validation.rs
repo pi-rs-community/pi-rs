@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::AgentHook;
 use pi_js_plugin::{
     JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsGenerationManifest,
     JsHookManifest, JsInvocation, JsMcpServerRegistration, JsPluginGeneration,
     JsProviderPluginManifest, JsProviderRegistration,
 };
-use pi_plugin::AgentHook;
 use serde_json::Value;
 
 #[derive(Default)]

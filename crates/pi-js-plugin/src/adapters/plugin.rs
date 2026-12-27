@@ -5,12 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_core::session::CompactionEntry;
-use pi_core::{
-    AbortSignal, AssistantStreamId, ContentBlock, CustomMessage, CustomMessageContent,
-    ImageContent, Message, PluginId, RunId, StreamEvent, ToolResult, Usage,
-};
-use pi_plugin::{
+use pi_contract::{
     AgentEndEvent, AgentHook, AgentHookInterests, AgentPluginContext, AgentSettledEvent,
     AgentStartEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, ContextEvent,
     ContextHookBatch, ContextPatch, InputContext, InputEvent, InputPatch, InputSource,
@@ -25,7 +20,12 @@ use pi_plugin::{
     ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolResultEvent,
     ToolResultPatch, TurnEndEvent, TurnStartEvent,
 };
+use pi_core::session::CompactionEntry;
 use pi_core::time::unix_timestamp_ms as now_ms;
+use pi_core::{
+    AbortSignal, AssistantStreamId, ContentBlock, CustomMessage, CustomMessageContent,
+    ImageContent, Message, PluginId, RunId, StreamEvent, ToolResult, Usage,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -680,12 +680,12 @@ impl Plugin for JsPlugin {
         self.id.clone()
     }
 
-    fn session_hook_interests(&self) -> pi_plugin::SessionHookInterests {
+    fn session_hook_interests(&self) -> pi_contract::SessionHookInterests {
         let hooks: Vec<_> = if self.dynamic_hooks {
             SESSION_HOOKS
                 .iter()
                 .map(|name| {
-                    pi_plugin::SessionHook::from_name(name)
+                    pi_contract::SessionHook::from_name(name)
                         .expect("validated JavaScript session hook must have a core route")
                 })
                 .collect()
@@ -693,11 +693,11 @@ impl Plugin for JsPlugin {
             self.session_hooks
                 .iter()
                 .map(|hook| {
-                    pi_plugin::SessionHook::from_name(&hook.name).expect("validated session hook")
+                    pi_contract::SessionHook::from_name(&hook.name).expect("validated session hook")
                 })
                 .collect()
         };
-        pi_plugin::SessionHookInterests::from_hooks(&hooks)
+        pi_contract::SessionHookInterests::from_hooks(&hooks)
     }
 
     fn hook_interests(&self) -> AgentHookInterests {
@@ -724,11 +724,11 @@ impl Plugin for JsPlugin {
         AgentHookInterests::from_hooks(&hooks)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for tool in &self.tools {
             context.register_tool_with_discovery_override(
                 tool.clone(),
-                pi_plugin::ToolDiscovery {
+                pi_contract::ToolDiscovery {
                     namespace: tool.namespace.clone(),
                     ..Default::default()
                 },
@@ -1001,7 +1001,7 @@ impl Plugin for JsPlugin {
         &self,
         context: AgentPluginContext,
         event: TurnEndEvent,
-    ) -> Result<pi_plugin::BoundaryResult, PluginError> {
+    ) -> Result<pi_contract::BoundaryResult, PluginError> {
         // Standalone Agents have observer semantics and no session entry transaction.
         self.notify_hooks("turn_end", &context, || {
             json!({
@@ -1012,13 +1012,13 @@ impl Plugin for JsPlugin {
             })
         })
         .await?;
-        Ok(pi_plugin::BoundaryResult::default())
+        Ok(pi_contract::BoundaryResult::default())
     }
 
     async fn boundary_hook_count(
         &self,
         _context: AgentPluginContext,
-        hook: pi_plugin::AgentHook,
+        hook: pi_contract::AgentHook,
         dispatch_id: u64,
     ) -> Result<usize, PluginError> {
         let hooks = self.hook_snapshot(hook.as_str()).await?;
@@ -1033,13 +1033,13 @@ impl Plugin for JsPlugin {
     async fn boundary_hook(
         &self,
         context: AgentPluginContext,
-        event: pi_plugin::SessionBoundaryEvent,
+        event: pi_contract::SessionBoundaryEvent,
         dispatch_id: u64,
         index: usize,
-    ) -> Result<pi_plugin::BoundaryResult, PluginError> {
+    ) -> Result<pi_contract::BoundaryResult, PluginError> {
         let name = match &event {
-            pi_plugin::SessionBoundaryEvent::TurnEnd(_) => "turn_end",
-            pi_plugin::SessionBoundaryEvent::BeforeSettle(_) => "agent_before_settle",
+            pi_contract::SessionBoundaryEvent::TurnEnd(_) => "turn_end",
+            pi_contract::SessionBoundaryEvent::BeforeSettle(_) => "agent_before_settle",
         };
         let hook = self
             .boundary_snapshots
@@ -1049,10 +1049,10 @@ impl Plugin for JsPlugin {
             .and_then(|hooks| hooks.get(index))
             .cloned();
         let Some(hook) = hook else {
-            return Ok(pi_plugin::BoundaryResult::default());
+            return Ok(pi_contract::BoundaryResult::default());
         };
         let mut payload = match &event {
-            pi_plugin::SessionBoundaryEvent::TurnEnd(turn) => {
+            pi_contract::SessionBoundaryEvent::TurnEnd(turn) => {
                 serialize_json_value(&BoundaryTurnEventRef {
                     state: event.state(),
                     event_type: "turn_end",
@@ -1063,7 +1063,7 @@ impl Plugin for JsPlugin {
                     tool_result_entry_ids: &turn.tool_result_entry_ids,
                 })
             }
-            pi_plugin::SessionBoundaryEvent::BeforeSettle(_) => {
+            pi_contract::SessionBoundaryEvent::BeforeSettle(_) => {
                 serialize_json_value(&BoundaryBeforeSettleEventRef {
                     state: event.state(),
                     event_type: "agent_before_settle",
@@ -1109,7 +1109,7 @@ impl Plugin for JsPlugin {
             context.report_hook_error(name, error.to_string());
         }
         if result.is_null() {
-            return Ok(pi_plugin::BoundaryResult::default());
+            return Ok(pi_contract::BoundaryResult::default());
         }
         let encoded_result = serde_json::to_vec(&result)
             .map_err(|error| hook.failure(name, format!("invalid {name} result: {error}")))?;
@@ -1123,8 +1123,8 @@ impl Plugin for JsPlugin {
                 .as_object_mut()
                 .and_then(|result| result.remove("entries"))
                 .expect("checked boundary entries field");
-            return Ok(pi_plugin::BoundaryResult {
-                entries: Some(vec![pi_plugin::SessionBoundaryDraft::invalid(
+            return Ok(pi_contract::BoundaryResult {
+                entries: Some(vec![pi_contract::SessionBoundaryDraft::invalid(
                     raw_from_value(&entries).map_err(|error| hook.failure(name, error))?,
                 )]),
                 continue_run,
@@ -1331,7 +1331,7 @@ impl Plugin for JsPlugin {
             if result.get("block").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolCallPatch {
                     arguments: Some(arguments),
-                    block: Some(pi_plugin::ToolCallBlock {
+                    block: Some(pi_contract::ToolCallBlock {
                         reason: result
                             .get("reason")
                             .and_then(Value::as_str)
@@ -1458,7 +1458,7 @@ impl Plugin for JsPlugin {
     async fn model_select(
         &self,
         context: &SessionPluginContext,
-        event: &pi_plugin::ModelSelectEvent,
+        event: &pi_contract::ModelSelectEvent,
     ) -> Result<(), PluginError> {
         let mut wire = json!({"type":"model_select", "model":event.model, "source":event.source});
         if let Some(previous) = &event.previous_model {
@@ -1470,7 +1470,7 @@ impl Plugin for JsPlugin {
     async fn thinking_level_select(
         &self,
         context: &SessionPluginContext,
-        event: &pi_plugin::ThinkingLevelSelectEvent,
+        event: &pi_contract::ThinkingLevelSelectEvent,
     ) -> Result<(), PluginError> {
         self.session_notify("thinking_level_select", context, json!({
             "type":"thinking_level_select", "level":event.level, "previousLevel":event.previous_level,
@@ -1480,8 +1480,8 @@ impl Plugin for JsPlugin {
     async fn user_bash(
         &self,
         context: &SessionPluginContext,
-        event: &pi_plugin::UserBashEvent,
-    ) -> Result<Option<pi_plugin::UserBashOverride>, PluginError> {
+        event: &pi_contract::UserBashEvent,
+    ) -> Result<Option<pi_contract::UserBashOverride>, PluginError> {
         let hooks = self.session_hook_snapshot("user_bash").await?;
         let projected_workspace =
             (!hooks.is_empty()).then(|| crate::projection::env_workspace_projection(context.env()));
@@ -1517,11 +1517,11 @@ impl Plugin for JsPlugin {
             })?;
             return Ok(Some(match result {
                 JsUserBashOverride::Result { result } => {
-                    pi_plugin::UserBashOverride::Result(result)
+                    pi_contract::UserBashOverride::Result(result)
                 }
                 JsUserBashOverride::Operations {
                     operations_callback_id,
-                } => pi_plugin::UserBashOverride::Operations(Arc::new(JsUserBashOperations {
+                } => pi_contract::UserBashOverride::Operations(Arc::new(JsUserBashOperations {
                     callback_id: operations_callback_id,
                     lease: self.lease.clone(),
                     context: callback_context.plugin_context_handle(),
@@ -1809,7 +1809,7 @@ pub(crate) fn tool_result_value(result: &ToolResult) -> Value {
 #[serde(untagged, deny_unknown_fields)]
 enum JsUserBashOverride {
     Result {
-        result: pi_plugin::UserBashResult,
+        result: pi_contract::UserBashResult,
     },
     Operations {
         #[serde(rename = "operationsCallbackId")]
@@ -1838,10 +1838,10 @@ impl Drop for BashInvocationGuard {
 }
 
 #[async_trait]
-impl pi_plugin::UserBashOperations for JsUserBashOperations {
+impl pi_contract::UserBashOperations for JsUserBashOperations {
     async fn execute(
         &self,
-        request: pi_plugin::UserBashRequest,
+        request: pi_contract::UserBashRequest,
     ) -> Result<Option<i32>, PluginError> {
         let invocation_id = format!(
             "js-invocation-{}",

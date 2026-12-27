@@ -11,8 +11,8 @@ pub(crate) mod rpc;
 use std::path::PathBuf;
 
 use pi_coding::{ProjectTrustPromptRequest, ProjectTrustService};
+use pi_contract::PresentationMode;
 use pi_core::{ContentBlock, Message};
-use pi_plugin::PresentationMode;
 use pi_session::{PluginContextBinding, Session, SessionInput, SessionObservation, SessionUpdate};
 use tokio::sync::mpsc;
 
@@ -315,7 +315,7 @@ pub(crate) fn shell_command(input: &str) -> Option<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use pi_plugin::PresentationMode;
+    use pi_contract::PresentationMode;
 
     use super::{CliMode, finish_run};
     use crate::cli::Cli;

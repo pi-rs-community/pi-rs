@@ -1,4 +1,4 @@
-use pi_plugin::channel::ThreadKey;
+use pi_channel_sdk::ThreadKey;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

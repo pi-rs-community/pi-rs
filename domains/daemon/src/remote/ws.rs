@@ -12,10 +12,10 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
+use pi_channel_sdk::{ApprovalAction, ThreadKey};
 use pi_daemon_kernel::{
     AuthenticatedRemoteDevice, DaemonLiveEvent, DaemonSessionHost, RemoteScope,
 };
-use pi_plugin::channel::{ApprovalAction, ThreadKey};
 use pi_workspace::CodingContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1348,7 +1348,7 @@ mod tests {
         // `ApprovalGatePlugin`, then resolve it locally so `list_pending_approvals` omits it.
         let gate = pi_daemon_kernel::ApprovalGatePlugin::new(runner.approvals().clone())
             .with_session_id("secret-bg-1");
-        let (driver, _) = pi_plugin::RegistriesBuilder::new()
+        let (driver, _) = pi_contract::RegistriesBuilder::new()
             .register_plugins(vec![Arc::new(gate)])
             .unwrap();
         let (_abort, signal) = pi_core::AbortHandle::new();
@@ -1379,7 +1379,7 @@ mod tests {
             .tool_call(
                 &pi_core::RunId::new("run-secret"),
                 &signal,
-                pi_plugin::ToolCallEvent {
+                pi_contract::ToolCallEvent {
                     assistant_message: assistant_msg,
                     tool_call: pi_core::ToolCall::new("call-secret", "bash", Arc::clone(&raw_args)),
                     validated_args: raw_args,

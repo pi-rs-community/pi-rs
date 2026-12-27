@@ -1,14 +1,14 @@
 //! Shared, frontend-agnostic [`Presentation`] helpers for built-in coding tools.
 //!
-//! Pure data helpers built strictly on [`pi_plugin`] presentation IR—zero terminal, ANSI,
+//! Pure data helpers built strictly on [`pi_contract`] presentation IR—zero terminal, ANSI,
 //! or Ratatui dependencies—so every coding tool plugin (`read`, `write`, `edit`, `hashline_edit`,
-//! `bash`, `powershell`, `grep`, `find`, `ls`) owns its own [`pi_plugin::ToolPresenter`] while
+//! `bash`, `powershell`, `grep`, `find`, `ls`) owns its own [`pi_contract::ToolPresenter`] while
 //! sharing consistent path formatting, truncation warnings, preview budgets, and theme slots.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pi_plugin::{
+use pi_contract::{
     ActivitySnapshot, ActivityStatus, FrameStyle, Presentation, PresentationDensity, SemanticColor,
     StyleColor, ToolPresentationContext, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
@@ -867,12 +867,12 @@ pub fn present_shell_tool(ctx: &ToolPresentationContext<'_>, prompt: &str) -> Pr
 mod tests {
     use std::sync::Arc;
 
-    use pi_core::ToolCallId;
-    use pi_plugin::{
+    use pi_contract::{
         ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, EmptyActivityLookup,
         FrameStyle, PresentationPreferences, SemanticColor, StyleColor, ToolPresentationContext,
         ViewBlock,
     };
+    use pi_core::ToolCallId;
     use serde_json::{Value, json, value::RawValue};
 
     use super::present_shell_tool;

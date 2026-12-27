@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_core::{Environment, PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, InputContext, InputEvent, InputPatch, NoticeLevel, Plugin, PluginError,
     PrepareError, RegisterContext, SessionCompactEvent, SessionExecutionOrigin,
     SessionPluginContext, SessionShutdownEvent, SessionStartEvent, Tool, ToolCallBlock,
     ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
 };
+use pi_core::{Environment, PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::task::JoinHandle;
@@ -387,13 +387,13 @@ impl WikiMemoryPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for WikiMemoryPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(WIKI_MEMORY_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         if self.store.config().allow_online_inbox_notes {
             context.register_tool(Arc::new(WikiNoteSaveTool::new(Arc::clone(&self.store))))?;
         }
@@ -619,11 +619,11 @@ mod tests {
     use super::*;
     use crate::config::WikiMemoryConfig;
     use crate::inbox_notes::save_inbox_note;
+    use pi_contract::{
+        AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver,
+    };
     use pi_core::{
         AgentContext, AssistantMessage, Environment, ModelId, ProviderId, RunId, ToolCall,
-    };
-    use pi_plugin::{
-        AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver,
     };
     use serde_json::json;
 

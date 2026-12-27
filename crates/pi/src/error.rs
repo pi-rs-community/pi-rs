@@ -1,5 +1,5 @@
+use pi_contract::ProviderError;
 use pi_core::SuspendReason;
-use pi_plugin::ProviderError;
 use pi_runtime::RuntimeError;
 use pi_session::{SessionError, SessionManagerError};
 

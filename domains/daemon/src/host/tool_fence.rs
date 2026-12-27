@@ -2,15 +2,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_channel_sdk::{ChannelPluginDriver, ThreadKey};
+use pi_contract::{
+    CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
+    ToolUpdateSink,
+};
 use pi_core::{ToolCallId, ToolResult, ToolSpec};
 use pi_daemon_kernel::{
     ChannelThreadContextTool, DaemonHomeMemory, DaemonHomePathKind, RunOutboxContext,
     SIGNALS_CONFIG_FILE_NAME, apply_chain_depth_to_environment,
-};
-use pi_plugin::channel::{ChannelPluginDriver, ThreadKey};
-use pi_plugin::{
-    CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
-    ToolUpdateSink,
 };
 use pi_plugin_memory::{WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryStore, WikiNoteSaveTool};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
@@ -350,7 +350,7 @@ impl Tool for DaemonBoundTool {
         self.inner.spec()
     }
 
-    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+    fn spec_for(&self, capabilities: pi_contract::ToolCapabilities) -> ToolSpec {
         self.inner.spec_for(capabilities)
     }
 
@@ -446,7 +446,7 @@ impl Tool for DaemonDynamicScheduleTool {
         self.prototype.spec()
     }
 
-    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+    fn spec_for(&self, capabilities: pi_contract::ToolCapabilities) -> ToolSpec {
         self.prototype.spec_for(capabilities)
     }
 
@@ -506,7 +506,7 @@ impl Tool for DaemonDynamicThreadContextTool {
         self.prototype.spec()
     }
 
-    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+    fn spec_for(&self, capabilities: pi_contract::ToolCapabilities) -> ToolSpec {
         self.prototype.spec_for(capabilities)
     }
 
@@ -564,7 +564,7 @@ impl Tool for DaemonDynamicWikiNoteSaveTool {
         self.prototype.spec()
     }
 
-    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+    fn spec_for(&self, capabilities: pi_contract::ToolCapabilities) -> ToolSpec {
         self.prototype.spec_for(capabilities)
     }
 

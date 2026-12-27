@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, ContextParts, NoticeLevel,
     RegisterContext,
 };
@@ -18,7 +18,7 @@ pub(super) fn register(
     runs: Arc<HermesRuns>,
     config: HermesMemoryConfig,
     review: Arc<ReviewScheduler>,
-) -> pi_plugin::Result<()> {
+) -> pi_contract::Result<()> {
     context.register_command(Arc::new(RefineCommand {
         runs,
         config,
@@ -56,7 +56,7 @@ impl Command for RefineCommand {
         if !snapshot
             .branch()
             .iter()
-            .any(|entry| entry.kind() == &pi_plugin::SessionEntryKind::Message)
+            .any(|entry| entry.kind() == &pi_contract::SessionEntryKind::Message)
         {
             notify(
                 &context,

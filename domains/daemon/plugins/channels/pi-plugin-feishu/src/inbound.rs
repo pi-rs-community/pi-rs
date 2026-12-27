@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ApprovalAction, ChannelPrincipal, ChannelRuntimeContext, ControlAction, ControlReply,
     ControlToastLevel, InboundAttachment, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
 };
@@ -1912,7 +1912,7 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ApprovalAction, ChannelRuntimeContext, ControlAction, ControlPanel, ControlPanelButton,
         ControlPanelRow, ControlReply, ControlToast, ControlToastLevel, InboundEnvelope,
         InboundKind, InboxAdmitError, InboxReceipt, InboxSink, OutboundButtonStyle, ThreadKey,

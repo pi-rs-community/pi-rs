@@ -3,13 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi_contract::{PluginContextError, PluginContextScope, PluginError, PluginId};
 use pi_core::{
     AbortHandle, ClassifierAnswer, ClassifierModelSpec, ClassifierQuestion, ContentBlock,
     ImageContent, ImageModelSpec, ModelSpec, TextContent, Usage,
 };
-use pi_plugin::{
-    BeforeProviderRequestEvent, PluginContextError, PluginContextScope, PluginError, PluginId,
-    Provider, ProviderPlugin, ProviderPluginContext, ProviderRegisterContext,
+use pi_provider_core::{
+    BeforeProviderRequestEvent, Provider, ProviderPlugin, ProviderPluginContext,
+    ProviderRegisterContext,
 };
 use pi_test_support::raw_json_value;
 use serde_json::value::RawValue;
@@ -157,13 +158,13 @@ struct FixturePlugin {
     provider: Arc<FixtureProvider>,
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for FixturePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("typed-fixture")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_model(ModelSpec::new("typed", "same", "Chat", "chat"))?;
         let mut classifier = ClassifierModelSpec::new(

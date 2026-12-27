@@ -3,17 +3,17 @@
 //! Build with:
 //! `cargo build -p pi-plugin-feishu --features native --example feishu-cdylib`
 
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelRuntimeContext,
     LiveProgressTarget, OutboundDelivery, OutboundReceipt, RunProgressView, ThreadContextMessage,
     ThreadKey,
 };
-use pi_plugin::prelude::*;
+use pi_contract::prelude::*;
 use pi_plugin_feishu::{FeishuChannelPlugin, FeishuOptions};
 
 struct NativeFeishuChannelPlugin(FeishuChannelPlugin);
 
-#[pi_plugin::channel(factory, id = "pi-plugin-feishu")]
+#[pi_plugin_manager::channel(factory, id = "pi-plugin-feishu")]
 impl ChannelPlugin for NativeFeishuChannelPlugin {
     type Options = FeishuOptions;
 

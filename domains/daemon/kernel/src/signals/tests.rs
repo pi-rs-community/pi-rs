@@ -3,11 +3,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::TimeZone;
 use chrono_tz::Asia::Shanghai;
-use pi_plugin::AbortSignal;
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
     InboundKind, OutboundDelivery, OutboundLevel, OutboundReceipt, ThreadKey,
 };
+use pi_contract::AbortSignal;
 use serde_json::json;
 
 use super::*;

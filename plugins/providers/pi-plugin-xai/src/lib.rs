@@ -3,13 +3,14 @@ mod oauth;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, ModelSpec, PluginId, ProviderId};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
-};
 use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
-use pi_provider::{HttpTransport, ReqwestTransport};
+use pi_provider_core::{HttpTransport, ReqwestTransport};
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
+    ProviderRequest, ProviderStream,
+};
 
 pub use oauth::{
     DeviceAuthorization, OAuthCredential, poll_device_authorization, refresh,
@@ -27,10 +28,10 @@ pub struct XAiPlugin {
 impl XAiPlugin {
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |value| {
@@ -74,13 +75,13 @@ impl XAiPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for XAiPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("xai-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(xai_shared_models())?;
         Ok(())
@@ -171,7 +172,7 @@ mod tests {
     use std::sync::Mutex;
 
     use pi_core::{AbortHandle, Message, ModelId, ThinkingLevel, UserMessage};
-    use pi_provider::{HttpResponse, TransportError};
+    use pi_provider_core::{HttpResponse, TransportError};
     use serde_json::Value;
 
     use super::*;

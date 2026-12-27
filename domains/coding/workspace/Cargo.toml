@@ -8,12 +8,14 @@ publish = false
 
 [features]
 default = []
-plugin = ["dep:pi-plugin"]
+plugin = ["dep:pi-contract"]
+provider = ["plugin", "dep:pi-provider-core"]
 session = ["dep:pi-session"]
 
 [dependencies]
 pi-core.workspace = true
-pi-plugin = { workspace = true, optional = true }
+pi-contract = { workspace = true, optional = true }
+pi-provider-core = { workspace = true, optional = true }
 pi-session = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }

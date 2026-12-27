@@ -1,4 +1,4 @@
-use pi_plugin::prelude::*;
+use pi_contract::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
@@ -6,7 +6,7 @@ pub struct FixtureAgentPlugin {
     started: AtomicBool,
 }
 
-#[pi_plugin::native_plugin]
+#[pi_plugin_manager::native_plugin]
 impl Plugin for FixtureAgentPlugin {
     async fn session_start(
         &self,

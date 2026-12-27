@@ -5,7 +5,7 @@ use std::{
 };
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use pi_plugin::{
+use pi_contract::{
     UiFocusTarget, UiInteraction, UiRegion, UiRegionBounds, UiRegionPlacement, UiRegionSnapshot,
     UiSurfaceEvent, UiSurfaceFrame, UiSurfaceSnapshot,
 };

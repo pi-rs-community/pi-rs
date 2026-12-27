@@ -1,13 +1,13 @@
 use super::*;
 use pi_core::{AssistantMessage, ModelSpec};
-use pi_plugin::{ProviderErrorClass, ProviderPlugin, ProviderRegisterContext};
+use pi_provider_core::{ProviderErrorClass, ProviderPlugin, ProviderRegisterContext};
 
 const CUSTOM_OVERFLOW: &str = "vendor says the window is full";
 
 struct ClassifyingProvider;
 
 #[async_trait]
-impl pi_plugin::Provider for ClassifyingProvider {
+impl pi_provider_core::Provider for ClassifyingProvider {
     fn id(&self) -> ProviderId {
         ProviderId::new("classifying")
     }
@@ -16,20 +16,20 @@ impl pi_plugin::Provider for ClassifyingProvider {
         if error == CUSTOM_OVERFLOW {
             ProviderErrorClass::ContextOverflow
         } else {
-            pi_plugin::classify_provider_error_message(error)
+            pi_provider_core::classify_provider_error_message(error)
         }
     }
 }
 
 struct ClassifyingProviderPlugin;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for ClassifyingProviderPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("classifying-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(Arc::new(ClassifyingProvider))?;
         context.register_model(ModelSpec::new(
             "classifying",
@@ -82,7 +82,7 @@ async fn session_uses_registered_provider_error_classifier() {
         &format!("provider failed: {CUSTOM_OVERFLOW}"),
     );
     assert_eq!(
-        pi_plugin::classify_provider_error_message(CUSTOM_OVERFLOW),
+        pi_provider_core::classify_provider_error_message(CUSTOM_OVERFLOW),
         ProviderErrorClass::Other
     );
     assert_eq!(

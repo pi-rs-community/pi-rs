@@ -8,7 +8,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink, ThreadKey,
 };
 use rusqlite::{OptionalExtension, Transaction, params};

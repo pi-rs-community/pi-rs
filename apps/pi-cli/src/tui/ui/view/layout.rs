@@ -40,7 +40,7 @@ pub(in crate::tui) fn composer_embeds_working(app: &App) -> bool {
         && app
             .host
             .extension_surface
-            .height(pi_plugin::UiRegionPlacement::Editor, 100)
+            .height(pi_contract::UiRegionPlacement::Editor, 100)
             == 0
 }
 
@@ -49,8 +49,8 @@ pub(super) fn has_host_error_status(app: &App) -> bool {
 }
 
 pub(super) fn effective_footer_height(root: Rect, app: &App, has_footer_status: bool) -> u16 {
-    use pi_plugin::UiRegionPlacement as P;
-    use pi_plugin::ratatui::TuiRegionPlacement as RP;
+    use pi_contract::UiRegionPlacement as P;
+    use pi_tui_sdk::TuiRegionPlacement as RP;
     let max_region = root.height / 3;
     if app.host.extension_surface.has_custom_footer() {
         return app
@@ -72,8 +72,8 @@ pub(super) fn effective_footer_height(root: Rect, app: &App, has_footer_status: 
 }
 
 pub(in crate::tui) fn ui_areas(root: Rect, app: &App) -> UiAreas {
-    use pi_plugin::UiRegionPlacement as P;
-    use pi_plugin::ratatui::TuiRegionPlacement as RP;
+    use pi_contract::UiRegionPlacement as P;
+    use pi_tui_sdk::TuiRegionPlacement as RP;
 
     if root.is_empty() {
         return UiAreas::default();
@@ -378,8 +378,8 @@ pub(in crate::tui) fn input_cursor_position(input: &str, width: u16) -> (usize, 
 pub(in crate::tui) fn extension_surface_areas(
     root: Rect,
     app: &App,
-) -> Vec<pi_plugin::UiSurfaceArea> {
-    use pi_plugin::UiRegionPlacement as P;
+) -> Vec<pi_contract::UiSurfaceArea> {
+    use pi_contract::UiRegionPlacement as P;
     let areas = ui_areas(root, app);
     [
         (P::Header, areas.header),
@@ -389,7 +389,7 @@ pub(in crate::tui) fn extension_surface_areas(
         (P::Footer, areas.footer),
     ]
     .into_iter()
-    .map(|(placement, area)| pi_plugin::UiSurfaceArea {
+    .map(|(placement, area)| pi_contract::UiSurfaceArea {
         placement,
         row: area.y,
         column: area.x,

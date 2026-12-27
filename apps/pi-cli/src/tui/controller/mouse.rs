@@ -82,22 +82,20 @@ fn handle_mouse_inner(
                 .plugin_overlay
                 .as_ref()
                 .and_then(|overlay| match overlay.placement() {
-                    pi_plugin::ratatui::TuiOverlayPlacement::Popover { outside_click, .. } => {
+                    pi_tui_sdk::TuiOverlayPlacement::Popover { outside_click, .. } => {
                         Some(outside_click)
                     }
                     _ => None,
                 });
             match outside_policy {
-                Some(pi_plugin::ratatui::PopoverOutsideClick::DismissAndConsume) => {
+                Some(pi_tui_sdk::PopoverOutsideClick::DismissAndConsume) => {
                     app.close_plugin_popover(true);
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                         app.viewport.suppress_next_left_mouse_up = true;
                     }
                     return (None, true);
                 }
-                Some(pi_plugin::ratatui::PopoverOutsideClick::DismissAndPassthroughExcept(
-                    anchor_rect,
-                )) => {
+                Some(pi_tui_sdk::PopoverOutsideClick::DismissAndPassthroughExcept(anchor_rect)) => {
                     app.close_plugin_popover(true);
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                         app.viewport.suppress_next_left_mouse_up = true;
@@ -118,7 +116,7 @@ fn handle_mouse_inner(
                     }
                     return (None, true);
                 }
-                Some(pi_plugin::ratatui::PopoverOutsideClick::Ignore) | None => {}
+                Some(pi_tui_sdk::PopoverOutsideClick::Ignore) | None => {}
             }
         }
     }
@@ -382,8 +380,8 @@ fn update_pointer_hover(app: &mut App, column: u16, row: u16) -> bool {
     if let Some(cursor) = crate::tui::ratatui_host::tui_region_hover_cursor(app, column, row) {
         let dirty = app.host.hovered_tui_spot.take().is_some();
         app.host.hovered_pointer_shape = match cursor {
-            pi_plugin::ratatui::TuiCursor::Pointer => PointerShape::Pointer,
-            pi_plugin::ratatui::TuiCursor::Default => PointerShape::Default,
+            pi_tui_sdk::TuiCursor::Pointer => PointerShape::Pointer,
+            pi_tui_sdk::TuiCursor::Default => PointerShape::Default,
         };
         return dirty;
     }
@@ -426,8 +424,8 @@ fn update_pointer_hover(app: &mut App, column: u16, row: u16) -> bool {
             .min_by_key(|spot| spot.col_end.saturating_sub(spot.col_start))
         {
             let shape = match spot.cursor {
-                pi_plugin::ratatui::TuiCursor::Pointer => PointerShape::Pointer,
-                pi_plugin::ratatui::TuiCursor::Default => PointerShape::Default,
+                pi_tui_sdk::TuiCursor::Pointer => PointerShape::Pointer,
+                pi_tui_sdk::TuiCursor::Default => PointerShape::Default,
             };
             (Some((spot.key(), spot.cursor)), shape)
         } else if block.tool_group_key.is_none()
@@ -652,7 +650,7 @@ pub(in crate::tui) fn step_selection_auto_scroll(
 
 pub(in crate::tui) fn scroll_region_visual_rows(
     block: &crate::tui::layout_cache::CachedTranscriptBlock,
-    region: &pi_plugin::ratatui::TuiScrollRegion,
+    region: &pi_tui_sdk::TuiScrollRegion,
 ) -> (usize, usize) {
     if region.line_start >= region.line_end {
         return (0, 0);
@@ -832,16 +830,13 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
             let effect = crate::tui::layout_cache::with_synced_mw_entries(app, |entries| {
                 app.host.tui_registry.dispatch_spot_event(
                     &spot,
-                    pi_plugin::ratatui::TuiSpotEvent::Click,
+                    pi_tui_sdk::TuiSpotEvent::Click,
                     entries,
                     &env,
                 )
             });
             if !effect.is_none() {
-                if !matches!(
-                    effect,
-                    pi_plugin::ratatui::TuiEffect::CopyToClipboard { .. }
-                ) {
+                if !matches!(effect, pi_tui_sdk::TuiEffect::CopyToClipboard { .. }) {
                     app.note_transcript_click_anchor(scroll, target_line, viewport);
                 }
                 app.host.pending_tui_effects.push(effect);
@@ -915,7 +910,7 @@ pub(in crate::tui) fn handle_mouse_event(
         if needs_reload {
             app.host
                 .pending_tui_effects
-                .push(pi_plugin::ratatui::TuiEffect::RequestReload);
+                .push(pi_tui_sdk::TuiEffect::RequestReload);
         }
     }
     if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left))

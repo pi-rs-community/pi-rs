@@ -110,19 +110,21 @@ async fn prepared_configuration_pins_generation_and_prompt_until_commit() {
     assert_eq!(runtime.active_tools(), ["delay"]);
 }
 use pi_agent::{AgentEventListener, AgentOptions};
+use pi_contract::{
+    AgentEndEvent, AgentPluginContext, AgentStartEvent, BeforeAgentStartEvent,
+    BeforeAgentStartPatch, Command, CommandError, ContextEvent, ContextPatch, InputContext,
+    InputEvent, InputPatch, MessageEndEvent, MessageEndPatch, MessageStartEvent,
+    MessageUpdateEvent, Plugin, PluginError, ProviderError, RegisterContext, ToolCallBlock,
+    ToolCallEvent, ToolCallPatch, ToolExecutionEndEvent, ToolExecutionStartEvent,
+    ToolExecutionUpdateEvent, ToolResultEvent, ToolResultPatch, TurnEndEvent, TurnStartEvent,
+};
 use pi_core::{
     AgentEvent, ContentBlock, CustomMessage, CustomMessageContent, Message, PluginId,
     ResponseMetadata, StopReason, StreamEvent, TextContent, ToolCall, Usage, UserMessage,
 };
-use pi_plugin::{
-    AgentEndEvent, AgentPluginContext, AgentStartEvent, BeforeAgentStartEvent,
-    BeforeAgentStartPatch, BeforeProviderRequestEvent, Command, CommandError, ContextEvent,
-    ContextPatch, InputContext, InputEvent, InputPatch, MessageEndEvent, MessageEndPatch,
-    MessageStartEvent, MessageUpdateEvent, Plugin, PluginError, Provider, ProviderCallContext,
-    ProviderError, ProviderPlugin, ProviderPluginContext, ProviderRegisterContext, ProviderStream,
-    RegisterContext, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolExecutionEndEvent,
-    ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolResultEvent, ToolResultPatch,
-    TurnEndEvent, TurnStartEvent,
+use pi_provider_core::{
+    BeforeProviderRequestEvent, Provider, ProviderCallContext, ProviderPlugin,
+    ProviderPluginContext, ProviderRegisterContext, ProviderStream,
 };
 use pi_test_support::{
     RawValueExt, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json, raw_json_member,
@@ -201,7 +203,7 @@ fn option_wire_eq(left: Option<&Arc<RawValue>>, right: Option<&Arc<RawValue>>) -
 
 struct DuplicatePlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for DuplicatePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("duplicate")
@@ -210,7 +212,7 @@ impl Plugin for DuplicatePlugin {
 
 struct IdOnlyPlugin(&'static str);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for IdOnlyPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.0)
@@ -342,13 +344,13 @@ struct HookedProviderPlugin {
     provider: Arc<HookedProvider>,
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for HookedProviderPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("hook-fixture")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())
     }
 
@@ -364,13 +366,13 @@ impl ProviderPlugin for HookedProviderPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for GenerationCatalogPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("generation-models")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_model(ModelSpec::new(
             "scripted",
             "test",
@@ -448,13 +450,13 @@ struct GenerationPlugin {
     duplicate_command: bool,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for GenerationPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("generation")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command(Arc::new(GenerationCommand(self.value)))?;
         if self.duplicate_command {
             context.register_command(Arc::new(GenerationCommand(self.value)))?;
@@ -495,7 +497,7 @@ async fn generation_command(runtime: &PiRuntime) -> String {
 
 struct SuffixInputPlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for SuffixInputPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("suffix-input")
@@ -518,7 +520,7 @@ struct MultimodalInputPlugin {
     events: Arc<Mutex<Vec<InputEvent>>>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for MultimodalInputPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("multimodal-input")
@@ -789,7 +791,7 @@ struct GenerationLeasePlugin {
     release: Arc<Notify>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for GenerationLeasePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("generation-lease")
@@ -877,7 +879,7 @@ struct PromptHookPlugin {
     inject: Option<&'static str>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PromptHookPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.id)
@@ -910,7 +912,7 @@ impl Plugin for PromptHookPlugin {
 
 struct FailingPromptHook;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for FailingPromptHook {
     fn id(&self) -> PluginId {
         PluginId::new("failing-prompt")
@@ -957,7 +959,7 @@ struct ReplaceMessageEnd;
 
 struct WrongMessageEndRole;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for WrongMessageEndRole {
     fn id(&self) -> PluginId {
         PluginId::new("wrong-message-end-role")
@@ -982,7 +984,7 @@ impl Plugin for WrongMessageEndRole {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ReplaceMessageEnd {
     fn id(&self) -> PluginId {
         PluginId::new("replace-message-end")
@@ -1108,7 +1110,7 @@ impl LifecyclePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for LifecyclePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("lifecycle")
@@ -1138,9 +1140,9 @@ impl Plugin for LifecyclePlugin {
         &self,
         _: AgentPluginContext,
         _: TurnEndEvent,
-    ) -> Result<pi_plugin::BoundaryResult, PluginError> {
+    ) -> Result<pi_contract::BoundaryResult, PluginError> {
         self.push("turn_end");
-        Ok(pi_plugin::BoundaryResult::default())
+        Ok(pi_contract::BoundaryResult::default())
     }
     async fn message_start(
         &self,
@@ -1198,7 +1200,7 @@ struct TurnMetadataPlugin {
     ends: Arc<Mutex<Vec<TurnEndEvent>>>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for TurnMetadataPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("turn-metadata")
@@ -1217,9 +1219,9 @@ impl Plugin for TurnMetadataPlugin {
         &self,
         _context: AgentPluginContext,
         event: TurnEndEvent,
-    ) -> Result<pi_plugin::BoundaryResult, PluginError> {
+    ) -> Result<pi_contract::BoundaryResult, PluginError> {
         self.ends.lock().unwrap().push(event);
-        Ok(pi_plugin::BoundaryResult::default())
+        Ok(pi_contract::BoundaryResult::default())
     }
 }
 
@@ -1270,7 +1272,7 @@ async fn turn_hooks_receive_zero_based_indices_and_start_timestamps() {
 
 struct ContextToolHookPlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ContextToolHookPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("context-tool-hooks")
@@ -1720,7 +1722,7 @@ async fn agent_remains_running_until_agent_end_listener_settles() {
 
 struct BlockEchoPlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BlockEchoPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("block-echo")
@@ -1748,7 +1750,7 @@ impl Plugin for BlockEchoPlugin {
 
 struct PatchToolResultPlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PatchToolResultPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("patch-tool-result")
@@ -2298,7 +2300,7 @@ async fn standalone_completion_pins_its_generation_without_blocking_reload() {
     assert!(matches!(completion.await, Err(RuntimeError::Aborted)));
     assert!(matches!(
         old_context.access_for_adapter(),
-        Err(pi_plugin::PluginContextError::Retired)
+        Err(pi_contract::PluginContextError::Retired)
     ));
 }
 

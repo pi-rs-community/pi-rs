@@ -4,15 +4,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pi_channel_sdk::{
+    ChannelLogLevel, ChannelLogSink, ChannelPrincipal, ControlAction, ControlPanelRow,
+    ControlToastLevel, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
+};
 use pi_coding::{Config, Features};
 use pi_daemon::{
     DaemonControlContext, DaemonSessionHost, DaemonSessionRunner, DaemonStore, DreamOutcomeStatus,
     DurableInbox, OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet,
     PrivateDaemonDir, WorkspaceEnterMode,
-};
-use pi_plugin::channel::{
-    ChannelLogLevel, ChannelLogSink, ChannelPrincipal, ControlAction, ControlPanelRow,
-    ControlToastLevel, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
 };
 use pi_plugin_workspace::NamedWorkspacePreset;
 use pi_session_jsonl::read_jsonl;
@@ -1543,12 +1543,12 @@ async fn control_panel_rejects_model_and_workspace_switches_while_thread_turn_ga
 #[tokio::test]
 async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_mutating_signals_json()
 {
-    use pi_daemon::{DaemonEngine, DaemonEngineOptions, DurableOutbox, SignalConfig, SignalRouter};
-    use pi_plugin::AbortSignal;
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelRuntimeContext,
         OutboundDelivery, OutboundReceipt,
     };
+    use pi_contract::AbortSignal;
+    use pi_daemon::{DaemonEngine, DaemonEngineOptions, DurableOutbox, SignalConfig, SignalRouter};
 
     struct PanelSignalChannel {
         runtime: Mutex<Option<ChannelRuntimeContext>>,
@@ -1580,7 +1580,7 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
             &self,
             runtime: ChannelRuntimeContext,
             cancel: AbortSignal,
-        ) -> Result<(), pi_plugin::PluginError> {
+        ) -> Result<(), pi_contract::PluginError> {
             *self.runtime.lock().unwrap() = Some(runtime);
             self.started.notify_waiters();
             cancel.wait().await;
@@ -2069,12 +2069,12 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
 #[tokio::test]
 async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollback_with_owner_auth()
  {
-    use pi_core::AbortSignal;
-    use pi_daemon::{DaemonEngine, DaemonEngineOptions, PairingService};
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelRuntimeContext,
         OutboundDelivery, OutboundReceipt,
     };
+    use pi_core::AbortSignal;
+    use pi_daemon::{DaemonEngine, DaemonEngineOptions, PairingService};
     use pi_plugin_memory::{
         CursorTable, StagingReport, StagingRunStatus, acquire_publish_lock, save_staging_report,
     };
@@ -2110,7 +2110,7 @@ async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollb
             &self,
             runtime: ChannelRuntimeContext,
             cancel: AbortSignal,
-        ) -> Result<(), pi_plugin::PluginError> {
+        ) -> Result<(), pi_contract::PluginError> {
             *self.runtime.lock().unwrap() = Some(runtime);
             self.started_notify.notify_waiters();
             cancel.wait().await;

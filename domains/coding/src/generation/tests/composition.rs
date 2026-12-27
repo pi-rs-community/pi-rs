@@ -1,3 +1,4 @@
+use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::sync::Arc;
 
 use pi::SubagentRuntime;
@@ -81,7 +82,7 @@ fn build_runtime_with_codex_credentials(
         settings,
         catalog_config: &catalog_config,
         project_trusted,
-        context: Arc::new(pi_plugin::UnavailablePluginContext),
+        context: Arc::new(pi_contract::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
         dynamic_providers,
         builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -92,7 +93,7 @@ fn build_runtime_with_codex_credentials(
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
         #[cfg(feature = "ratatui")]
-        tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
     })
     .map(|built| built.runtime)
 }
@@ -129,7 +130,7 @@ async fn build_runtime_with_first_party_memory(
         settings,
         catalog_config: &catalog_config,
         project_trusted: false,
-        context: Arc::new(pi_plugin::UnavailablePluginContext),
+        context: Arc::new(pi_contract::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
         dynamic_providers: None,
         builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -140,7 +141,7 @@ async fn build_runtime_with_first_party_memory(
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
         #[cfg(feature = "ratatui")]
-        tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
     })
     .map(|built| built.runtime)
 }
@@ -190,7 +191,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     settings: &settings,
                     catalog_config: &catalog_config,
                     project_trusted: false,
-                    context: Arc::new(pi_plugin::UnavailablePluginContext),
+                    context: Arc::new(pi_contract::UnavailablePluginContext),
                     overlay: &SessionGenerationOverlay::default(),
                     dynamic_providers: None,
                     builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -202,7 +203,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     telemetry: pi_telemetry::TelemetryContext::noop(),
                     base_tool_lease: None,
                     #[cfg(feature = "ratatui")]
-                    tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+                    tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
                 })
                 .unwrap()
                 .runtime;
@@ -1287,17 +1288,17 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
 #[test]
 fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_enabled() {
     use async_trait::async_trait;
+    use pi_contract::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
     use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 
     struct OverlayToolPlugin;
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for OverlayToolPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("overlay-tool-plugin")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_tool(Arc::new(OverlayTool))
         }
     }
@@ -1361,7 +1362,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             settings,
             catalog_config: &catalog_config,
             project_trusted: false,
-            context: Arc::new(pi_plugin::UnavailablePluginContext),
+            context: Arc::new(pi_contract::UnavailablePluginContext),
             overlay: &overlay,
             dynamic_providers: None,
             builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -1373,7 +1374,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             telemetry: pi_telemetry::TelemetryContext::noop(),
             base_tool_lease: None,
             #[cfg(feature = "ratatui")]
-            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         })
         .unwrap()
     };
@@ -1687,7 +1688,7 @@ fn ratatui_builtin_tidy_and_starline_yield_to_js_commands_when_disabled() {
         async fn invoke(
             &self,
             _invocation: pi_js_plugin::JsInvocation,
-            _context: pi_plugin::PluginContextHandle,
+            _context: pi_contract::PluginContextHandle,
         ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
             Ok(serde_json::Value::Null)
         }
@@ -1836,7 +1837,7 @@ fn ratatui_builtin_tidy_and_starline_yield_to_external_native_descriptors() {
     let external = vec![NativePluginDescriptor {
         id: "tidy".to_string(),
         version: "0.2.0".to_string(),
-        kind: pi_plugin::native::NativePluginKind::Plugin,
+        kind: pi_plugin_manager::native::NativePluginKind::Plugin,
         artifact: std::path::PathBuf::from("/tmp/libtidy.dylib"),
     }];
     assert!(!super::super::composition::should_register_builtin_tui_plugin(&external, "tidy",));
@@ -1901,7 +1902,7 @@ fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
             settings,
             catalog_config: &catalog_config,
             project_trusted: false,
-            context: Arc::new(pi_plugin::UnavailablePluginContext),
+            context: Arc::new(pi_contract::UnavailablePluginContext),
             overlay: &SessionGenerationOverlay::default(),
             dynamic_providers: None,
             builtin_providers: pi::providers::catalog::BuiltinProviderSet::prepare_with_overrides(
@@ -1913,7 +1914,7 @@ fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
             telemetry: pi_telemetry::TelemetryContext::noop(),
             base_tool_lease: None,
             #[cfg(feature = "ratatui")]
-            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         })
         .unwrap()
     };

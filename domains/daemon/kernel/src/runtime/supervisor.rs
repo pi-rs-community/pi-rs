@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pi_plugin::{AbortHandle, AbortSignal};
+use pi_contract::{AbortHandle, AbortSignal};
 
 use crate::DaemonError;
 

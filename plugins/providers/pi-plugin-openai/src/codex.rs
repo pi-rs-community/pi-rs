@@ -8,12 +8,13 @@ use crate::responses::{
 };
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, ProviderId, StreamEvent};
-use pi_plugin::{
-    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
-    ProviderRequest, ProviderStream,
+use pi_provider_core::{
+    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderRequest,
+    ProviderStream,
 };
-use pi_provider::{
+use pi_provider_core::{
     HttpBodyStream, HttpTransport, ReqwestTransport, TransportError, clamp_prompt_cache_key,
     insert_header, post_json_with_provider_hooks, read_error_response, remove_header,
     resolve_cache_retention,
@@ -23,8 +24,8 @@ use serde_json::{Value, json};
 mod raw_payload_adapter {
     use std::sync::Arc;
 
+    use pi_contract::ProviderError;
     use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -500,7 +501,7 @@ async fn open_websocket_body(
                 }
             };
             let outcome = websocket_event_outcome(data.parsed.as_ref(), &full_payload);
-            let bytes = pi_provider::Bytes::from(format!("data: {}\n\n", data.text));
+            let bytes = pi_provider_core::Bytes::from(format!("data: {}\n\n", data.text));
             match outcome {
                 WebSocketEventOutcome::Continue => yield Ok(bytes),
                 WebSocketEventOutcome::Failed => {
@@ -920,7 +921,7 @@ mod tests {
     use pi_core::{
         AssistantMessage, ContentBlock, Message, StopReason, StreamEvent, TextContent, Usage,
     };
-    use pi_provider::HttpResponse;
+    use pi_provider_core::HttpResponse;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
     use tokio_tungstenite::{accept_async, accept_hdr_async};
 
@@ -1293,7 +1294,7 @@ mod tests {
                     content_type: Some("application/json".into()),
                     headers: vec![],
                     body: Box::pin(futures::stream::once(async {
-                        Ok(pi_provider::Bytes::from_static(b"token_expired"))
+                        Ok(pi_provider_core::Bytes::from_static(b"token_expired"))
                     })),
                 });
             }
@@ -1466,7 +1467,7 @@ mod tests {
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
                 body: Box::pin(futures::stream::once(async move {
-                    Ok(pi_provider::Bytes::from(body))
+                    Ok(pi_provider_core::Bytes::from(body))
                 })),
             })
         }
@@ -1526,7 +1527,7 @@ mod tests {
             ProviderCallContext::without_plugins(ProviderId::new(PROVIDER_ID), "gpt-5.5".into());
         for _ in 0..2 {
             let mut request = request_with_messages(vec![user_message("history")]);
-            request.cache_retention = Some(pi_plugin::CacheRetention::None);
+            request.cache_retention = Some(pi_provider_core::CacheRetention::None);
             collect_provider_events(&provider, request, context.clone()).await;
         }
         server.await.unwrap();

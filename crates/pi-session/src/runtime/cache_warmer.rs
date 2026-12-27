@@ -3,6 +3,7 @@
 //! Matches `legacy/pi/packages/ai/src/cache-warming.ts` and
 //! `legacy/pi/packages/coding-agent/src/core/cache-warmer.ts`.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -10,7 +11,9 @@ use std::time::Duration;
 use pi_core::{
     AbortHandle, Environment, Message, ModelSpec, ProviderId, StreamEvent, ThinkingLevel, Usage,
 };
-use pi_plugin::{CacheRetention, ProviderCallContext, ProviderRequest, next_provider_stream_event};
+use pi_provider_core::{
+    CacheRetention, ProviderCallContext, ProviderRequest, next_provider_stream_event,
+};
 use pi_session_core::CACHE_WARM_USAGE_KIND;
 use serde_json::json;
 
@@ -840,12 +843,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
+    use pi_contract::ProviderError;
     use pi_core::{
         AbortSignal, ModelCost, ModelId, ModelPromptCache, ModelSpec, PluginId, ProviderId,
         ResponseMetadata, StopReason, StreamEvent, ThinkingLevel, Usage, UsageCost,
     };
-    use pi_plugin::{
-        Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
+    use pi_provider_core::{
+        Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
         ProviderRegisterContext, ProviderRequest, ProviderStream, provider_stream_from_iter,
     };
     use pi_runtime::PiRuntime;
@@ -1020,13 +1024,13 @@ mod tests {
 
     struct WarmingTestProviderPlugin(Arc<WarmingTestProvider>);
 
-    #[pi_plugin::provider_plugin]
+    #[pi_provider_core::provider_plugin]
     impl ProviderPlugin for WarmingTestProviderPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("warming-test-provider")
         }
 
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_provider(Arc::clone(&self.0) as Arc<dyn Provider>)?;
             context.register_model(claude_spec(true))?;
             Ok(())

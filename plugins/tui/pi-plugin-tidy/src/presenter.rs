@@ -1,6 +1,6 @@
 //! Declarative `Presentation` IR middleware and box-border copy cleaner for `pi-plugin-tidy`.
 
-use pi_plugin::{
+use pi_contract::{
     FrameStyle, MessagePresentationContext, MessagePresenter, Presentation, PresentationIconSet,
     SemanticColor, StatusIcon, StyleColor, ToolPresentationContext, ToolPresenter, ViewBlock,
     ViewLine, ViewSpan, ViewStyle,
@@ -869,7 +869,7 @@ pub fn clean_copy_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::{EmptyActivityLookup, PresentationPreferences, StyleColor};
+    use pi_contract::{EmptyActivityLookup, PresentationPreferences, StyleColor};
     use serde_json::json;
 
     fn make_ctx<'a>(

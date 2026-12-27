@@ -15,13 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, ChannelPluginFactory,
     ChannelRuntimeContext, ControlAction, ControlReply, ControlToast, ControlToastLevel,
     InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink, OutboundLevel,
     ReplyPolicy, ThreadKey,
 };
-use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
+use pi_contract::{AbortHandle, AbortSignal, PrepareContext};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::net::UnixListener;

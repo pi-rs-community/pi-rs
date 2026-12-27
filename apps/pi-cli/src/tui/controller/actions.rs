@@ -77,9 +77,9 @@ pub(in crate::tui) fn set_tools_expanded(app: &mut App, expanded: bool) {
     app.transcript.overrides_revision = app.transcript.overrides_revision.wrapping_add(1);
     if app.host.tui_registry.has_tui_event_listeners() {
         let effects = app.host.tui_registry.dispatch_tui_event(
-            pi_plugin::ratatui::TuiLifecycleEvent::Reset(
-                pi_plugin::ratatui::TuiResetReason::ToolsExpandToggled(expanded),
-            ),
+            pi_tui_sdk::TuiLifecycleEvent::Reset(pi_tui_sdk::TuiResetReason::ToolsExpandToggled(
+                expanded,
+            )),
             chrono::Utc::now().timestamp_millis(),
         );
         app.host.pending_tui_effects.extend(effects);
@@ -193,14 +193,14 @@ pub(in crate::tui) async fn execute_app_action(
             true
         }
         A::ExternalEditor => {
-            app.host.pending_host_op = Some(pi_plugin::UiHostOperation::ExternalEditor {
+            app.host.pending_host_op = Some(pi_contract::UiHostOperation::ExternalEditor {
                 text: app.composer.input.expand_text(),
                 command: None,
             });
             true
         }
         A::Suspend => {
-            app.host.pending_host_op = Some(pi_plugin::UiHostOperation::Suspend);
+            app.host.pending_host_op = Some(pi_contract::UiHostOperation::Suspend);
             true
         }
         A::PauseRun => {
@@ -442,7 +442,7 @@ pub(super) fn selected_text_for_copy(
     {
         let rows = surface.plain_rows();
         let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-        let range = pi_plugin::ratatui::TuiCopyRange {
+        let range = pi_tui_sdk::TuiCopyRange {
             start_row,
             start_col,
             end_row,
@@ -507,7 +507,7 @@ pub(in crate::tui) enum PluginOverlaySlot {
 pub(in crate::tui) struct PluginOverlayOutcome {
     pub(in crate::tui) consumed: bool,
     pub(in crate::tui) dirty: bool,
-    pub(in crate::tui) effect: Option<pi_plugin::ratatui::TuiEffect>,
+    pub(in crate::tui) effect: Option<pi_tui_sdk::TuiEffect>,
 }
 
 pub(super) fn clear_plugin_overlay_slot(app: &mut App, slot: PluginOverlaySlot) {
@@ -528,14 +528,14 @@ pub(super) fn clear_plugin_overlay_slot(app: &mut App, slot: PluginOverlaySlot) 
     }
 }
 
-/// Single authoritative state transition for [`pi_plugin::ratatui::ErasedOverlayUpdate`] shared
+/// Single authoritative state transition for [`pi_tui_sdk::ErasedOverlayUpdate`] shared
 /// across Popover and BottomPane key, paste, and mouse handlers.
 pub(in crate::tui) fn apply_plugin_overlay_update(
     app: &mut App,
-    mut overlay: Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>,
-    update: pi_plugin::ratatui::ErasedOverlayUpdate,
+    mut overlay: Box<dyn pi_tui_sdk::ErasedTuiOverlay>,
+    update: pi_tui_sdk::ErasedOverlayUpdate,
     slot: PluginOverlaySlot,
-    hover_cursor: Option<pi_plugin::ratatui::TuiCursor>,
+    hover_cursor: Option<pi_tui_sdk::TuiCursor>,
     esc_cancels_ignored: bool,
 ) -> PluginOverlayOutcome {
     let apply_hover = |app: &mut App| -> bool {
@@ -543,8 +543,8 @@ pub(in crate::tui) fn apply_plugin_overlay_update(
             return false;
         };
         let next = match cursor {
-            pi_plugin::ratatui::TuiCursor::Pointer => crate::tui::terminal::PointerShape::Pointer,
-            pi_plugin::ratatui::TuiCursor::Default => crate::tui::terminal::PointerShape::Default,
+            pi_tui_sdk::TuiCursor::Pointer => crate::tui::terminal::PointerShape::Pointer,
+            pi_tui_sdk::TuiCursor::Default => crate::tui::terminal::PointerShape::Default,
         };
         if app.host.hovered_pointer_shape != next {
             app.host.hovered_pointer_shape = next;
@@ -554,7 +554,7 @@ pub(in crate::tui) fn apply_plugin_overlay_update(
         }
     };
     match update {
-        pi_plugin::ratatui::ErasedOverlayUpdate::Ignored => {
+        pi_tui_sdk::ErasedOverlayUpdate::Ignored => {
             if esc_cancels_ignored {
                 overlay.cancel();
                 drop(overlay);
@@ -575,7 +575,7 @@ pub(in crate::tui) fn apply_plugin_overlay_update(
                 }
             }
         }
-        pi_plugin::ratatui::ErasedOverlayUpdate::Handled => {
+        pi_tui_sdk::ErasedOverlayUpdate::Handled => {
             app.host.plugin_overlay = Some(overlay);
             apply_hover(app);
             app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);
@@ -585,7 +585,7 @@ pub(in crate::tui) fn apply_plugin_overlay_update(
                 effect: None,
             }
         }
-        pi_plugin::ratatui::ErasedOverlayUpdate::Effect(effect) => {
+        pi_tui_sdk::ErasedOverlayUpdate::Effect(effect) => {
             let aborted = app
                 .host
                 .plugin_overlay_signal
@@ -605,7 +605,7 @@ pub(in crate::tui) fn apply_plugin_overlay_update(
                 effect: (!effect.is_none()).then_some(effect),
             }
         }
-        pi_plugin::ratatui::ErasedOverlayUpdate::Closed { effect } => {
+        pi_tui_sdk::ErasedOverlayUpdate::Closed { effect } => {
             drop(overlay);
             clear_plugin_overlay_slot(app, slot);
             app.host.chrome_ui_revision = app.host.chrome_ui_revision.wrapping_add(1);

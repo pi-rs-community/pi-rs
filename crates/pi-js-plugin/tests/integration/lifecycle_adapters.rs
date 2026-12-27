@@ -1,6 +1,19 @@
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{
+    AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BoundaryState,
+    CommandContext, CommandOutcome, InputEvent, InputPatch, InputSource, InputStreamingBehavior,
+    MessageEndEvent, MessageUpdateEvent, ModelsContextAccess, PluginContext, PluginContextEpoch,
+    PluginContextError, PluginContextHandle, PresentationMode, RegistriesBuilder,
+    SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
+};
+use pi_contract::{
+    SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
+    SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
+    SessionStartReason, SessionSwitchReason, TreePreparation,
+};
 use pi_core::{
     AbortHandle, AssistantMessage, AssistantStream, AssistantStreamId, AssistantStreamView,
     ContentBlock, CustomMessageContent, ImageContent, Message, ModelId, PluginId, ProviderId,
@@ -18,19 +31,7 @@ use pi_js_plugin::{
     JsProviderPluginManifest, JsSessionPluginManifest, JsStreamHookBatchInvocation,
     PluginContextScope, execute_context_query,
 };
-use pi_plugin::{
-    AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent,
-    BeforeProviderRequestEvent, BoundaryState, CommandContext, CommandOutcome, InputEvent,
-    InputPatch, InputSource, InputStreamingBehavior, MessageEndEvent, MessageUpdateEvent,
-    ModelsContextAccess, PluginContext, PluginContextEpoch, PluginContextError,
-    PluginContextHandle, PresentationMode, ProviderPluginContext, RegistriesBuilder,
-    SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
-};
-use pi_plugin::{
-    SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
-    SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
-    SessionStartReason, SessionSwitchReason, TreePreparation,
-};
+use pi_provider_core::{BeforeProviderRequestEvent, ProviderPluginContext};
 use serde_json::{Value, json};
 
 use crate::support::{raw_json, raw_option_text};
@@ -403,8 +404,8 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -416,7 +417,7 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
             .agent_end(
                 &RunId::new(run),
                 &signal,
-                pi_plugin::AgentEndEvent {
+                pi_contract::AgentEndEvent {
                     messages: Vec::new(),
                 },
             )
@@ -533,7 +534,7 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
     assert!(
         generation.plugins()[0]
             .session_hook_interests()
-            .contains(pi_plugin::SessionHook::BeforeSwitch)
+            .contains(pi_contract::SessionHook::BeforeSwitch)
     );
     let (_, signal) = AbortHandle::new();
 
@@ -572,8 +573,8 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -694,8 +695,8 @@ async fn before_agent_start_exposes_pi_prompt_and_images_to_javascript() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -923,8 +924,8 @@ async fn turn_metadata_and_message_end_replacement_match_pi() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1006,8 +1007,8 @@ async fn agent_settled_is_active_and_isolates_callback_failures() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1090,8 +1091,8 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1245,21 +1246,21 @@ impl JsCallbackDispatcher for BoundaryDispatcher {
 #[test]
 fn boundary_draft_constructors_keep_javascript_wire_objects() {
     let drafts = vec![
-        pi_plugin::SessionBoundaryDraft::custom(CustomEntry {
+        pi_contract::SessionBoundaryDraft::custom(CustomEntry {
             custom_type: "fixture".into(),
             data: Some(raw_json(json!({"answer": 42}))),
         }),
-        pi_plugin::SessionBoundaryDraft::custom_message(CustomMessageEntry {
+        pi_contract::SessionBoundaryDraft::custom_message(CustomMessageEntry {
             custom_type: "notice".into(),
             content: CustomMessageContent::Text("hello".into()),
             display: true,
             details: None,
         }),
-        pi_plugin::SessionBoundaryDraft::context_edit(ContextEditEntry {
+        pi_contract::SessionBoundaryDraft::context_edit(ContextEditEntry {
             target_id: "entry-1".into(),
             replacement: None,
         }),
-        pi_plugin::SessionBoundaryDraft::compaction(pi_plugin::BoundaryCompaction {
+        pi_contract::SessionBoundaryDraft::compaction(pi_contract::BoundaryCompaction {
             summary: "summary".into(),
             first_kept_entry_id: None,
             details: None,
@@ -1392,8 +1393,8 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         boundary: Some(BoundaryState {
             entries: Vec::new(),
             continue_run: false,
-            context: pi_plugin::BoundaryContextPreview::default(),
-            outcome: pi_plugin::AgentActivityOutcome::Completed,
+            context: pi_contract::BoundaryContextPreview::default(),
+            outcome: pi_contract::AgentActivityOutcome::Completed,
         }),
         message_entry_id: Some("message-entry".to_string()),
         tool_result_entry_ids: vec!["tool-entry".to_string()],
@@ -1445,8 +1446,8 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1562,8 +1563,8 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1574,17 +1575,17 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
             &RunId::new("run"),
             &signal,
             None,
-            pi_plugin::AgentActivityOutcome::Completed,
+            pi_contract::AgentActivityOutcome::Completed,
             |entries| {
                 if entries.iter().any(|entry| {
                     matches!(
                         entry.view(),
-                        pi_plugin::SessionBoundaryDraftView::ContextEdit(_)
+                        pi_contract::SessionBoundaryDraftView::ContextEdit(_)
                     )
                 }) {
                     return Err("unknown target".into());
                 }
-                Ok(pi_plugin::BoundaryContextPreview {
+                Ok(pi_contract::BoundaryContextPreview {
                     can_continue: !entries.is_empty(),
                     ..Default::default()
                 })

@@ -1,4 +1,4 @@
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ApprovalAction, ChannelPrincipal, InboundEnvelope, InboundKind, InboxAdmitError, InboxSink,
     ReplyPolicy, ThreadKey,
 };
@@ -589,7 +589,7 @@ fn inbox_drops_unrouted_observed_signal_even_for_paired_owner() {
 
 #[test]
 fn claim_next_ready_coalesces_same_thread_prompt_backlog_without_crossing_control_or_approval() {
-    use pi_plugin::channel::{ApprovalAction, ControlAction};
+    use pi_channel_sdk::{ApprovalAction, ControlAction};
 
     let sandbox = tempfile::tempdir().expect("create tempdir");
     let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
@@ -756,7 +756,7 @@ fn claim_next_ready_coalesces_same_thread_prompt_backlog_without_crossing_contro
 
 #[test]
 fn prompt_debounce_coalesces_idle_burst_without_reordering_past_intervening_events() {
-    use pi_plugin::channel::ApprovalAction;
+    use pi_channel_sdk::ApprovalAction;
 
     let sandbox = tempfile::tempdir().expect("create tempdir");
     let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");

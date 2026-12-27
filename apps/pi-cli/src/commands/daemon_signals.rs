@@ -373,13 +373,13 @@ mod tests {
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
 
+    use pi_channel_sdk::ChannelPluginDriver;
+    use pi_contract::PrepareContext;
     use pi_daemon::{
         DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost, DaemonStore,
         DreamingConfig, DurableInbox, DurableOutbox, PairingService, PermissionConfig,
         PrivateDaemonDir, SignalRouter,
     };
-    use pi_plugin::PrepareContext;
-    use pi_plugin::channel::ChannelPluginDriver;
     use serde_json::json;
 
     use crate::cli::{Cli, CliCommand, DaemonCommand, DaemonSignalsCommand, split_extension_flags};
@@ -508,10 +508,7 @@ mod tests {
             fn active_in_memory_session_count(&self) -> usize {
                 0
             }
-            fn thread_for_session(
-                &self,
-                _session_id: &str,
-            ) -> Option<pi_plugin::channel::ThreadKey> {
+            fn thread_for_session(&self, _session_id: &str) -> Option<pi_channel_sdk::ThreadKey> {
                 None
             }
             async fn list_sessions(
@@ -531,7 +528,7 @@ mod tests {
                 &self,
                 target: &str,
                 _text: &str,
-            ) -> Result<(String, pi_plugin::channel::ThreadKey, bool), pi_daemon::DaemonError>
+            ) -> Result<(String, pi_channel_sdk::ThreadKey, bool), pi_daemon::DaemonError>
             {
                 Err(pi_daemon::DaemonError::InvalidInput(target.to_owned()))
             }
@@ -549,7 +546,7 @@ mod tests {
             }
             async fn handoff_session(
                 &self,
-                thread: &pi_plugin::channel::ThreadKey,
+                thread: &pi_channel_sdk::ThreadKey,
                 session_id_or_path: &str,
             ) -> Result<pi_daemon::DaemonHandoffReport, pi_daemon::DaemonError> {
                 Ok(pi_daemon::DaemonHandoffReport {
@@ -988,7 +985,7 @@ mod tests {
                 label: Some("Team".to_owned()),
             },
             dispatch: pi_daemon::SignalDispatch::Wake,
-            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            forward_level: pi_channel_sdk::OutboundLevel::Digest,
             ceiling: eval.result.ceiling.clone(),
             limits: pi_daemon::SignalLimits::default(),
             wakes_today: 0,
@@ -1120,7 +1117,7 @@ mod tests {
                 label: Some("Team".to_owned()),
             },
             dispatch: pi_daemon::SignalDispatch::Wake,
-            forward_level: pi_plugin::channel::OutboundLevel::Digest,
+            forward_level: pi_channel_sdk::OutboundLevel::Digest,
             ceiling: eval_with_flag.result.ceiling.clone(),
             limits: pi_daemon::SignalLimits::default(),
             wakes_today: 0,

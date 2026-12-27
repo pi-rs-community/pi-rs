@@ -7,16 +7,19 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream;
+use pi_contract::{
+    Plugin, ProviderError, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
+};
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentMetadata, DeferredHandle, ModelId, ModelSpec, PluginId, ProviderId,
     ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, ToolCall, ToolCallId,
     ToolExecutionMode, ToolResult, ToolSpec, Usage,
 };
-use pi_plugin::{
-    Plugin, Provider, ProviderCallContext, ProviderError, ProviderPlugin, ProviderRegisterContext,
-    ProviderRequest, ProviderStream, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
+use pi_provider_core::{
+    Provider, ProviderCallContext, ProviderPlugin, ProviderRegisterContext, ProviderRequest,
+    ProviderStream,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
@@ -348,13 +351,13 @@ impl ScriptedProviderPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for ScriptedProviderPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("scripted-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())
     }
 }
@@ -385,13 +388,13 @@ impl TestToolsPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for TestToolsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("test-tools")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(EchoTool))?;
         context.register_tool(Arc::new(DelayTool {
             completions: Arc::clone(&self.completions),

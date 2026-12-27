@@ -5,10 +5,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use pi_core::ModelSpec;
-use pi_plugin::{
+use pi_contract::{
     CommandCatalogEntry, CommandSource, CommandSourceInfo, CommandSourceScope, CommandSpec,
 };
+use pi_core::ModelSpec;
 
 use crate::tui::session_catalog::{SessionChoice, compact_path, format_session_age, unix_time_ms};
 use crate::tui::state::App;

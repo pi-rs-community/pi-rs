@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use pi_contract::PluginError;
 use pi_core::PluginId;
-use pi_plugin::{
+use pi_provider_core::{
     AfterProviderResponseEvent, BeforeProviderHeadersEvent, BeforeProviderRequestEvent,
-    PluginError, ProviderPlugin, ProviderPluginContext,
+    ProviderPlugin, ProviderPluginContext,
 };
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -57,7 +58,7 @@ impl JsProviderPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for JsProviderPlugin {
     fn id(&self) -> PluginId {
         self.id.clone()

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use pi_core::Message;
-use pi_plugin::{
+use pi_contract::{
     AgentActivityOutcome, AgentHook, BoundaryContextPreview, SessionBoundaryDraft,
     SessionBoundaryDraftView, TurnEndEvent,
 };
+use pi_core::Message;
 
 use super::Generation;
 use super::context::ContextActivation;

@@ -1,5 +1,5 @@
-use pi_plugin::native::NATIVE_PLUGIN_ABI_VERSION;
 use pi_plugin_manager::loader::{NativePluginError, NativePluginLoader, NativePluginLoaderOptions};
+use pi_plugin_manager::native::NATIVE_PLUGIN_ABI_VERSION;
 
 #[test]
 fn same_abi_stale_fingerprint_is_rejected_before_rust_constructor_lookup() {
@@ -53,7 +53,7 @@ pub extern "C" fn pi_plugin_descriptor_v1() -> *const Descriptor {{ &DESCRIPTOR 
     };
     assert!(
         matches!(error, NativePluginError::BuildMismatch { actual, expected, .. }
-        if actual == "before-raw-value-contracts" && expected == pi_plugin::native::BUILD_FINGERPRINT)
+        if actual == "before-raw-value-contracts" && expected == pi_plugin_manager::native::BUILD_FINGERPRINT)
     );
 }
 
@@ -81,7 +81,7 @@ static DESCRIPTOR: Descriptor = Descriptor {{
 #[unsafe(no_mangle)]
 pub extern "C" fn pi_plugin_descriptor_v1() -> *const Descriptor {{ &DESCRIPTOR }}
 "#,
-            fingerprint = pi_plugin::native::BUILD_FINGERPRINT,
+            fingerprint = pi_plugin_manager::native::BUILD_FINGERPRINT,
         ),
     )
     .unwrap();
@@ -148,8 +148,8 @@ static DESCRIPTOR: Descriptor = Descriptor {{
 #[unsafe(no_mangle)]
 pub extern "C" fn pi_plugin_descriptor_v1() -> *const Descriptor {{ &DESCRIPTOR }}
 "#,
-            fingerprint = pi_plugin::native::BUILD_FINGERPRINT,
-            ratatui_abi = pi_plugin::native::RATATUI_PLUGIN_ABI_VERSION,
+            fingerprint = pi_plugin_manager::native::BUILD_FINGERPRINT,
+            ratatui_abi = pi_plugin_manager::native::RATATUI_PLUGIN_ABI_VERSION,
         ),
     )
     .unwrap();
@@ -181,7 +181,7 @@ pub extern "C" fn pi_plugin_descriptor_v1() -> *const Descriptor {{ &DESCRIPTOR 
     assert!(matches!(
         error,
         NativePluginError::RatatuiBuildMismatch { actual, expected, .. }
-        if actual == "stale-ratatui-build" && expected == pi_plugin::native::RATATUI_BUILD_FINGERPRINT
+        if actual == "stale-ratatui-build" && expected == pi_plugin_manager::native::RATATUI_BUILD_FINGERPRINT
     ));
 }
 
@@ -215,7 +215,7 @@ static DESCRIPTOR: Descriptor = Descriptor {{
 #[unsafe(no_mangle)]
 pub extern "C" fn pi_plugin_descriptor_v1() -> *const Descriptor {{ &DESCRIPTOR }}
 "#,
-            fingerprint = pi_plugin::native::BUILD_FINGERPRINT,
+            fingerprint = pi_plugin_manager::native::BUILD_FINGERPRINT,
         ),
     )
     .unwrap();
@@ -248,12 +248,12 @@ pub extern "C" fn pi_plugin_descriptor_v1() -> *const Descriptor {{ &DESCRIPTOR 
 
 #[test]
 fn mismatched_channel_abi_is_rejected_before_constructor_lookup() {
-    let bad_channel_abi = pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION + 99;
+    let bad_channel_abi = pi_plugin_manager::native::CHANNEL_PLUGIN_ABI_VERSION + 99;
     let error = discover_mismatched_channel_abi("bad_channel_abi", "bad-channel", bad_channel_abi);
     assert!(matches!(
         error,
         NativePluginError::ChannelAbiMismatch {
-            expected: pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION,
+            expected: pi_plugin_manager::native::CHANNEL_PLUGIN_ABI_VERSION,
             actual,
             ..
         } if actual == bad_channel_abi
@@ -266,7 +266,7 @@ fn rejects_channel_abi_v3_before_constructor_lookup() {
     assert!(matches!(
         error,
         NativePluginError::ChannelAbiMismatch {
-            expected: pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION,
+            expected: pi_plugin_manager::native::CHANNEL_PLUGIN_ABI_VERSION,
             actual: 3,
             ..
         }
@@ -275,7 +275,7 @@ fn rejects_channel_abi_v3_before_constructor_lookup() {
 
 #[test]
 fn rejects_channel_abi_v4_before_constructor_lookup() {
-    assert_eq!(pi_plugin::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
+    assert_eq!(pi_plugin_manager::native::CHANNEL_PLUGIN_ABI_VERSION, 5);
     let error = discover_mismatched_channel_abi("v4_channel_abi", "legacy-v4-channel", 4);
     assert!(matches!(
         error,

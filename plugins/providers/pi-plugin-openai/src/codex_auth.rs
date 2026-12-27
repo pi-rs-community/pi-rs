@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use fs2::FileExt;
-use pi_plugin::ProviderError;
+use pi_contract::ProviderError;
 use serde_json::Value;
 
 use crate::oauth::{self, TokenResponse};

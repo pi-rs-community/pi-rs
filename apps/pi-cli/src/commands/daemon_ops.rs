@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pi_coding::load_offline_model_catalog;
+use pi_contract::{AbortHandle, AbortSignal};
 use pi_daemon::{
     DaemonError, DaemonIpcClient, DaemonStore, SCHEMA_VERSION, SIGNALS_CONFIG_FILE_NAME,
     load_signals_config, redact_sensitive_text,
 };
-use pi_plugin::{AbortHandle, AbortSignal};
 use pi_plugin_budget::{
     AgentDirSubscriptionClassifier, BudgetConfigStore, BudgetRule, BudgetService, BudgetStore,
     ConfigLoadState, FileBudgetConfigStore, InMemoryBudgetStore, ResolvedCycle, SqliteBudgetStore,
@@ -1855,9 +1855,9 @@ mod tests {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use chrono::Utc;
+    use pi_channel_sdk::{ChannelLogLevel, ThreadKey};
+    use pi_contract::AbortHandle;
     use pi_daemon::{DaemonLogOptions, DaemonLogWriter, DaemonStore, PrivateDaemonDir};
-    use pi_plugin::AbortHandle;
-    use pi_plugin::channel::{ChannelLogLevel, ThreadKey};
     use pi_plugin_budget::{BudgetStore, SpendEvent, SqliteBudgetStore};
     use serde_json::json;
     use tokio::net::TcpListener;

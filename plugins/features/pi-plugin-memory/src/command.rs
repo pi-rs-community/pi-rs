@@ -1,11 +1,11 @@
-//! Domain-neutral `/dream` slash command parser, completions, formatters, and [`pi_plugin::Command`].
+//! Domain-neutral `/dream` slash command parser, completions, formatters, and [`pi_contract::Command`].
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, UiCompletion,
 };
 use serde_json::Value;
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn test_dream_command_completions_filter() {
-        let completions = pi_plugin::CommandCompletions {
+        let completions = pi_contract::CommandCompletions {
             name: "dream".to_string(),
             items: dream_command_completions(),
         };

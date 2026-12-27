@@ -1,24 +1,25 @@
 //! Self-contained Ratatui parity test suite for `pi-plugin-tidy` against a mock [`TuiHost`]
 //! and [`Buffer`].
 
+use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use pi_contract::{
+    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, Environment, Plugin,
+    PrepareContext, PresentationDensity, PresentationIconSet, RegistriesBuilder,
+};
 use pi_core::{PluginId, TextPhase, ToolCallId};
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::layout::Rect;
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::layout::Rect;
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     DefaultTuiTheme, DiffRenderRequest, MarkdownContext, MarkdownOpts, RenderedBlock, RenderedView,
     ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
     TranscriptEntryMeta, TranscriptLayout, TranscriptRunOutcome, TranscriptRunSummary,
     TranscriptShellState, TranscriptToolState, TuiCopyRange, TuiEffect, TuiHost, TuiKeyCode,
     TuiKeyEvent, TuiLayoutEnv, TuiLifecycleEvent, TuiOverlay, TuiOverlayLauncher, TuiOverlayUpdate,
     TuiRegistry, TuiRegistryBuilder, TuiSpotEvent, TuiTheme,
-};
-use pi_plugin::{
-    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, Environment, Plugin,
-    PrepareContext, PresentationDensity, PresentationIconSet, RegistriesBuilder,
 };
 use serde_json::json;
 
@@ -103,6 +104,7 @@ impl MockHost {
             hyperlinks: false,
             show_images: false,
             expanded_tool_max_lines: self.expanded_tool_max_lines,
+            metrics: Default::default(),
             env: &self.env_ref,
         }
     }
@@ -344,7 +346,7 @@ impl TuiHost for MockHost {
     fn transform_attachments(
         &self,
         attachments: Option<Arc<dyn std::any::Any + Send + Sync>>,
-        transform: pi_plugin::ratatui::AttachmentTransform,
+        transform: pi_tui_sdk::AttachmentTransform,
     ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
         let any = attachments?;
         let mock = any.downcast_ref::<MockAttachments>()?;
@@ -948,7 +950,7 @@ fn tidy_turns_fold_persist_open_rail_and_frame_final_reply_with_transforms() {
             "interior frame row must keep unbroken `│ ... │` walls: {plain:?}"
         );
     }
-    let muted_border = host.theme().fg(pi_plugin::ratatui::ThemeToken::BorderMuted);
+    let muted_border = host.theme().fg(pi_tui_sdk::ThemeToken::BorderMuted);
     assert!(
         reply_block.lines.iter().any(|line| {
             line.spans
@@ -1608,7 +1610,7 @@ fn tidy_prepare_reads_tidy_settings_store_and_defaults_disabled() {
 
 #[test]
 fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() {
-    use pi_plugin::ratatui::TuiHoverBand;
+    use pi_tui_sdk::TuiHoverBand;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingHost<'a> {
@@ -1661,7 +1663,7 @@ fn tidy_block_cache_reuses_settled_blocks_and_copy_chips_use_span_range_hover() 
         fn transform_attachments(
             &self,
             attachments: Option<Arc<dyn std::any::Any + Send + Sync>>,
-            transform: pi_plugin::ratatui::AttachmentTransform,
+            transform: pi_tui_sdk::AttachmentTransform,
         ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
             self.inner.transform_attachments(attachments, transform)
         }
@@ -2132,24 +2134,24 @@ fn tidy_frames_rails_and_multi_segment_blocks_shift_host_attachments() {
 fn tidy_register_tui_only_marks_tui_active_when_overlay_launcher_is_available() {
     struct NoopOverlayHost;
 
-    impl pi_plugin::ratatui::TuiOverlayHost for NoopOverlayHost {
+    impl pi_tui_sdk::TuiOverlayHost for NoopOverlayHost {
         fn open_overlay(
             &self,
-            mut overlay: Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>,
-            _signal: pi_plugin::AbortSignal,
-        ) -> pi_plugin::PluginContextResult<()> {
+            mut overlay: Box<dyn pi_tui_sdk::ErasedTuiOverlay>,
+            _signal: pi_contract::AbortSignal,
+        ) -> pi_contract::PluginContextResult<()> {
             overlay.cancel();
             Ok(())
         }
     }
 
     let headless = TidyPlugin::new(TidyConfig::default());
-    let mut headless_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    let mut headless_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     headless_builder
         .register_plugin(
-            pi_plugin::PluginId::new("tidy"),
+            pi_contract::PluginId::new("tidy"),
             &headless,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
     assert!(
@@ -2158,12 +2160,12 @@ fn tidy_register_tui_only_marks_tui_active_when_overlay_launcher_is_available() 
     );
 
     let interactive = TidyPlugin::new(TidyConfig::default());
-    let mut interactive_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    let mut interactive_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     interactive_builder
         .register_plugin(
-            pi_plugin::PluginId::new("tidy"),
+            pi_contract::PluginId::new("tidy"),
             &interactive,
-            pi_plugin::ratatui::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
+            pi_tui_sdk::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
         )
         .unwrap();
     assert!(
@@ -2256,7 +2258,7 @@ fn tidy_standalone_expanded_tool_scroll_clips_in_rail_and_frame_with_aligned_nes
         let content_w = host.width - 2 - host.pad.min(1) * 2;
         assert_eq!(
             block.scroll_regions.as_ref(),
-            &vec![pi_plugin::ratatui::TuiScrollRegion {
+            &vec![pi_tui_sdk::TuiScrollRegion {
                 key: 0,
                 line_start: 1,
                 line_end: 13,
@@ -2848,9 +2850,7 @@ fn open_turn_pinned_tool_aligns_with_group_gutter_in_rail_and_frame_styles() {
             bot_plain.starts_with("│ ├─") && bot_plain.ends_with('╯'),
             "frame pinned edit bottom must join group rail at col 2: {bot_plain:?}\n{full_text}"
         );
-        let expected_edit_border = host
-            .theme()
-            .fg(pi_plugin::ratatui::ThemeToken::SyntaxVariable);
+        let expected_edit_border = host.theme().fg(pi_tui_sdk::ThemeToken::SyntaxVariable);
         let top_joint_style = edit_block.lines[0]
             .spans
             .iter()
@@ -3057,13 +3057,12 @@ fn default_tidy_border_colors_distinguish_user_and_assistant_messages() {
 
     assert_eq!(
         user_border,
-        host.theme()
-            .fg(pi_plugin::ratatui::ThemeToken::BorderAccent)
+        host.theme().fg(pi_tui_sdk::ThemeToken::BorderAccent)
     );
     assert_eq!(user_identity, user_border);
     assert_eq!(
         assistant_border,
-        host.theme().fg(pi_plugin::ratatui::ThemeToken::Border)
+        host.theme().fg(pi_tui_sdk::ThemeToken::Border)
     );
     assert_eq!(assistant_identity, assistant_border);
     assert_ne!(user_border, assistant_border);
@@ -3097,9 +3096,7 @@ fn default_tidy_border_colors_distinguish_user_and_assistant_messages() {
         .style;
     assert_eq!(
         custom_border,
-        custom_host
-            .theme()
-            .fg(pi_plugin::ratatui::ThemeToken::Success)
+        custom_host.theme().fg(pi_tui_sdk::ThemeToken::Success)
     );
     assert_eq!(custom_identity, custom_border);
 }

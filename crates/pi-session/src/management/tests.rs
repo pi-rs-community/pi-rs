@@ -1,8 +1,8 @@
 use crate::{InMemorySessionRepository, SessionRepository};
 use async_trait::async_trait;
+use pi_contract::Plugin;
+use pi_contract::{IsolatedSessionOptions, IsolatedSessionRequest};
 use pi_core::{CustomMessageInput, ModelSelection};
-use pi_plugin::Plugin;
-use pi_plugin::{IsolatedSessionOptions, IsolatedSessionRequest};
 use std::sync::atomic::AtomicUsize;
 
 use pi_agent::AgentOptions;
@@ -73,7 +73,7 @@ impl SessionGenerationActivation for GatedActivation {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for GatedLifecyclePlugin {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("replacement-gate")
@@ -254,7 +254,7 @@ async fn in_memory_session_stays_in_memory_after_response_reload_fork_and_new_se
     );
 
     session
-        .new_session(pi_plugin::NewSessionOptions::default())
+        .new_session(pi_contract::NewSessionOptions::default())
         .await
         .unwrap();
     assert!(!session.current().history().is_persistent());
@@ -319,7 +319,7 @@ async fn in_memory_session_does_not_read_or_write_its_existing_identity_path() {
     assert!(repo.list().await.unwrap().is_empty());
 
     session
-        .new_session(pi_plugin::NewSessionOptions::default())
+        .new_session(pi_contract::NewSessionOptions::default())
         .await
         .unwrap();
     assert!(!session.current().history().is_persistent());
@@ -464,7 +464,7 @@ async fn cancelling_launch_before_readiness_stops_the_unclaimed_child() {
         ))
         .await
         .unwrap();
-    let id = pi_plugin::IsolatedSessionId::new(child.registration_id().to_string());
+    let id = pi_contract::IsolatedSessionId::new(child.registration_id().to_string());
     let mut launch = Box::pin(manager.inner.isolated_sessions.launch(
         owner.registration_id().to_string(),
         child.clone(),
@@ -536,16 +536,16 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
     assert!(usage.context_tokens.is_some());
     assert_eq!(
         owner.current().runtime().execution_origin(),
-        pi_plugin::SessionExecutionOrigin::User
+        pi_contract::SessionExecutionOrigin::User
     );
     assert_eq!(
         child.current().runtime().execution_origin(),
-        pi_plugin::SessionExecutionOrigin::Subagent
+        pi_contract::SessionExecutionOrigin::Subagent
     );
     child.reload().await.unwrap();
     assert_eq!(
         child.current().runtime().execution_origin(),
-        pi_plugin::SessionExecutionOrigin::Subagent
+        pi_contract::SessionExecutionOrigin::Subagent
     );
     let grandchild_id = child
         .children()
@@ -562,11 +562,11 @@ async fn fresh_isolated_session_runs_without_replacing_its_owner() {
         .unwrap();
     assert_eq!(
         grandchild.current().runtime().execution_origin(),
-        pi_plugin::SessionExecutionOrigin::Subagent
+        pi_contract::SessionExecutionOrigin::Subagent
     );
     assert_eq!(
         owner.current().runtime().execution_origin(),
-        pi_plugin::SessionExecutionOrigin::User
+        pi_contract::SessionExecutionOrigin::User
     );
     let child_key = child.location().storage_key().unwrap().to_owned();
     assert!(child_key.starts_with(&format!("{owner_key}/isolated/")));
@@ -613,7 +613,7 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
         .unwrap();
     assert_eq!(
         message.accepted_as,
-        pi_plugin::IsolatedMessageDelivery::Mailbox
+        pi_contract::IsolatedMessageDelivery::Mailbox
     );
     let custom = owner
         .children()
@@ -632,7 +632,7 @@ async fn isolated_session_reuses_identity_across_turns_and_reports_usage_deltas(
         .unwrap();
     assert_eq!(
         custom.accepted_as,
-        pi_plugin::IsolatedMessageDelivery::Mailbox
+        pi_contract::IsolatedMessageDelivery::Mailbox
     );
     let follow_up = owner
         .children()
@@ -747,7 +747,7 @@ async fn fork_context_rejects_an_unsaved_parent_before_creating_a_child() {
         .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("child task".into())).options(
                 IsolatedSessionOptions {
-                    context: pi_plugin::IsolatedContextMode::Fork,
+                    context: pi_contract::IsolatedContextMode::Fork,
                     ..Default::default()
                 },
             ),
@@ -790,7 +790,7 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
         .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("child task".into())).options(
                 IsolatedSessionOptions {
-                    context: pi_plugin::IsolatedContextMode::Fork,
+                    context: pi_contract::IsolatedContextMode::Fork,
                     fork_turns: Some(2),
                     ..Default::default()
                 },
@@ -823,12 +823,12 @@ async fn fork_turn_limit_keeps_recent_complete_turns_and_rejects_invalid_combina
     let before_count = manager.sessions().len();
     for options in [
         IsolatedSessionOptions {
-            context: pi_plugin::IsolatedContextMode::Fresh,
+            context: pi_contract::IsolatedContextMode::Fresh,
             fork_turns: Some(1),
             ..Default::default()
         },
         IsolatedSessionOptions {
-            context: pi_plugin::IsolatedContextMode::Fork,
+            context: pi_contract::IsolatedContextMode::Fork,
             fork_turns: Some(0),
             ..Default::default()
         },
@@ -892,7 +892,7 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
         .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("child task".into())).options(
                 IsolatedSessionOptions {
-                    context: pi_plugin::IsolatedContextMode::Fork,
+                    context: pi_contract::IsolatedContextMode::Fork,
                     fork_point: Some(fork_point.clone()),
                     ..Default::default()
                 },
@@ -926,17 +926,17 @@ async fn fork_point_excludes_later_compaction_and_rejects_invalid_sources() {
     );
     let before_count = manager.sessions().len();
     for (mode, source) in [
-        (pi_plugin::IsolatedContextMode::Fresh, fork_point.clone()),
+        (pi_contract::IsolatedContextMode::Fresh, fork_point.clone()),
         (
-            pi_plugin::IsolatedContextMode::Fork,
-            pi_plugin::IsolatedForkPoint {
+            pi_contract::IsolatedContextMode::Fork,
+            pi_contract::IsolatedForkPoint {
                 parent_session_id: "foreign".into(),
                 ..fork_point.clone()
             },
         ),
         (
-            pi_plugin::IsolatedContextMode::Fork,
-            pi_plugin::IsolatedForkPoint {
+            pi_contract::IsolatedContextMode::Fork,
+            pi_contract::IsolatedForkPoint {
                 parent_entry_id: "missing".into(),
                 ..fork_point
             },
@@ -1003,7 +1003,7 @@ async fn forked_context_survives_reload_without_importing_configuration_or_usage
         .launch(
             IsolatedSessionRequest::new(CustomMessageContent::Text("child task".into())).options(
                 IsolatedSessionOptions {
-                    context: pi_plugin::IsolatedContextMode::Fork,
+                    context: pi_contract::IsolatedContextMode::Fork,
                     active_tools: Some(Vec::new()),
                     ..Default::default()
                 },
@@ -1338,7 +1338,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
             SessionSource::Store(replayed),
             OpenSessionOptions {
                 generation_overlay: SessionGenerationOverlay::new()
-                    .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
+                    .with_execution_origin(pi_contract::SessionExecutionOrigin::Subagent),
             },
         )
         .await
@@ -1348,7 +1348,7 @@ async fn opening_a_preloaded_log_preserves_the_replayed_snapshot() {
     assert_eq!(opened.location().storage_key(), Some(key.as_str()));
     assert_eq!(
         opened.current().catalog().execution_origin(),
-        pi_plugin::SessionExecutionOrigin::Subagent
+        pi_contract::SessionExecutionOrigin::Subagent
     );
     let document = opened.current().store().load().unwrap();
     assert!(document.entries.iter().any(|entry| entry.id == entry_id));

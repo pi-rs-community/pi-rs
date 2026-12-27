@@ -1,3 +1,5 @@
+use pi_provider_core::ProviderFrozenRegistriesExt;
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
@@ -5,10 +7,11 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
+use pi_contract::{ProviderError, RegistriesBuilder};
 use pi_core::{AbortHandle, AbortSignal, AnyModelSpec, ModelCallStopReason, ModelType};
-use pi_plugin::{ProviderCallContext, ProviderError, RegistriesBuilder};
 use pi_plugin_models::{ModelsPlugin, ModelsPluginOptions};
-use pi_provider::{
+use pi_provider_core::ProviderCallContext;
+use pi_provider_core::{
     CredentialKind, CredentialSource, HttpResponse, HttpTransport, ProviderCredential,
     TransportError,
 };
@@ -54,7 +57,7 @@ impl HttpTransport for Transport {
             headers.clone(),
             serde_json::from_slice(body.get().as_bytes()).unwrap(),
         ));
-        let response = pi_provider::Bytes::from(
+        let response = pi_provider_core::Bytes::from(
             json!({"success":true,"result":{"answers":{"q":{"type":"noul","noul":0.75}}}})
                 .to_string(),
         );

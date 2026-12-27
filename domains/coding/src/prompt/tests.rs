@@ -22,7 +22,7 @@ impl pi_js_plugin::JsCallbackDispatcher for OptionsDispatcher {
     async fn invoke(
         &self,
         invocation: pi_js_plugin::JsInvocation,
-        _: pi_plugin::PluginContextHandle,
+        _: pi_contract::PluginContextHandle,
     ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
         let mode = self.0.load(Ordering::SeqCst);
         let event = &invocation.payload["event"];
@@ -266,7 +266,7 @@ impl pi_js_plugin::JsCallbackDispatcher for ForcedSectionDeltaDispatcher {
     async fn invoke(
         &self,
         invocation: pi_js_plugin::JsInvocation,
-        _: pi_plugin::PluginContextHandle,
+        _: pi_contract::PluginContextHandle,
     ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
         let mut options = invocation.payload["event"]["systemPromptOptions"].clone();
         options["sections"]["forced_turn_delta"] = serde_json::json!("persisted behind force");
@@ -729,7 +729,7 @@ fn guidelines_are_ordered_and_deduplicated() {
 
 #[test]
 fn codemode_loadout_consumes_bottom_up_nested_bash_spec_in_on_and_only_modes() {
-    use pi_plugin::RegistriesBuilder;
+    use pi_contract::RegistriesBuilder;
     use pi_plugin_bash::{BackgroundTaskRegistry, BashToolOptions, ConfiguredBashPlugin};
     use pi_plugin_codemode::{CodemodeMode, CodemodeOptions, ConfiguredCodemodePlugin};
 

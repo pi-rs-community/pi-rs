@@ -6,7 +6,7 @@
 //!   `/tidy` command backed by an optional [`TidySettingsStore`], box-border copy cleaner,
 //!   bash highlighter, diff context trimmer, Nerd Font icons, and headless `Presentation` IR
 //!   presenters.
-//! - **TUI build (`features = ["ratatui"]`):** implements [`pi_plugin::ratatui::TuiPlugin`],
+//! - **TUI build (`features = ["ratatui"]`):** implements [`pi_tui_sdk::TuiPlugin`],
 //!   registering `TidyTranscriptMiddleware` (whole-turn folding driven by durable session run
 //!   projections, 3-level tool & thinking groups, error dedupe, anchored delegate notices,
 //!   final-reply/user/shell/summary/skill framing), `TidyToolWidgetRenderer`,
@@ -32,7 +32,7 @@ pub(crate) mod tui;
 
 use std::sync::Arc;
 
-use pi_plugin::{Plugin, PluginId, PrepareContext, PrepareResult, RegisterContext};
+use pi_contract::{Plugin, PluginId, PrepareContext, PrepareResult, RegisterContext};
 
 /// Canonical plugin identity for first-party and external native tidy plugins.
 pub const TIDY_PLUGIN_ID: &str = "tidy";
@@ -97,7 +97,7 @@ impl TidyPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for TidyPlugin {
     type Options = serde_json::Value;
 
@@ -113,7 +113,7 @@ impl Plugin for TidyPlugin {
         if let Some(store) = FileTidySettingsStore::from_env(context.env()) {
             let stored = store
                 .get_effective()
-                .map_err(pi_plugin::PrepareError::initialization)?;
+                .map_err(pi_contract::PrepareError::initialization)?;
             let merged = store::merge_settings_values(stored.as_ref(), options_overlay.as_ref());
             let mut config = TidyConfig::from_settings(merged.as_ref());
             let explicit_enabled = merged
@@ -130,7 +130,7 @@ impl Plugin for TidyPlugin {
         ))))
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         #[cfg(feature = "ratatui")]
         {
             context.register_tool_presenter(Arc::new(

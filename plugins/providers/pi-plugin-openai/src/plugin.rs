@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
+use pi_contract::ProviderError;
 use pi_core::{ModelSpec, PluginId};
-use pi_plugin::{Provider, ProviderError, ProviderPlugin, ProviderRegisterContext};
-use pi_provider::HttpTransport;
+use pi_provider_core::HttpTransport;
+use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
 
 use crate::codex::{CodexTransportOptions, OpenAiCodexProvider};
 use crate::config::{OpenAiCompatibleConfig, OpenAiConfig};
@@ -16,11 +17,11 @@ pub struct OpenAiCodexPlugin {
 impl OpenAiCodexPlugin {
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
         options: CodexTransportOptions,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |value| {
@@ -71,13 +72,13 @@ impl OpenAiCodexPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for OpenAiCodexPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("openai-codex-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(openai_codex_shared_models())?;
         Ok(())
@@ -87,13 +88,13 @@ impl ProviderPlugin for OpenAiCodexPlugin {
 /// Built-in metadata for the models exposed by OpenAI's Codex backend.
 pub struct OpenAiCodexCatalogPlugin;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for OpenAiCodexCatalogPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("openai-codex-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_shared_models(openai_codex_shared_models())?;
         Ok(())
     }
@@ -141,13 +142,13 @@ impl OpenAiCompatiblePlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for OpenAiCompatiblePlugin {
     fn id(&self) -> PluginId {
         PluginId::new(format!("{}-provider", self.provider.id()))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())
     }
 }
@@ -159,7 +160,7 @@ pub struct OpenAiPlugin {
 impl OpenAiPlugin {
     pub fn from_stored_with_transport(
         key: Option<String>,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<Self, ProviderError> {
         let make = |key: Option<String>| {
@@ -173,7 +174,7 @@ impl OpenAiPlugin {
         };
         let initial = Arc::new(make(key)?);
         Ok(Self {
-            provider: Arc::new(pi_provider::CredentialProvider::new(
+            provider: Arc::new(pi_provider_core::CredentialProvider::new(
                 initial,
                 source,
                 move |value| {
@@ -219,13 +220,13 @@ impl OpenAiPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for OpenAiPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("openai-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(openai_shared_models())?;
         Ok(())
@@ -273,7 +274,7 @@ mod tests {
         assert!(runtime.available_models().is_empty());
         assert_eq!(
             runtime.provider_statuses()[0].availability,
-            pi_plugin::ProviderAvailability::MissingCredentials
+            pi_provider_core::ProviderAvailability::MissingCredentials
         );
     }
 

@@ -8,7 +8,7 @@ use pi_core::{
     Environment, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata, StopReason,
     StreamEvent, ThinkingLevel, Usage,
 };
-use pi_plugin::{ProviderPlugin, ProviderRegisterContext};
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_runtime::{
     PiRuntime, PiRuntimeBuilder, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
 };
@@ -25,13 +25,13 @@ use serde_json::json;
 
 struct ConfigurationCatalog;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for ConfigurationCatalog {
     fn id(&self) -> PluginId {
         PluginId::new("configuration-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         let mut reasoning = ModelSpec::new("scripted", "reasoning", "Reasoning", "scripted");
         reasoning.reasoning = true;
         context.register_model(reasoning)?;

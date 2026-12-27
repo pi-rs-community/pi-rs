@@ -2,13 +2,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
-use pi_core::{AbortSignal, AgentEvent, Message, RunId, StopReason};
-use pi_plugin::{
+use pi_contract::{
     AgentEndEvent, AgentHook, AgentStartEvent, MessageEndEvent, MessageStartEvent,
     MessageUpdateEvent, PluginDriver, ToolExecutionEndEvent, ToolExecutionStartEvent,
     ToolExecutionUpdateEvent, TurnEndEvent, TurnStartEvent,
 };
 use pi_core::time::unix_timestamp_ms as now_ms;
+use pi_core::{AbortSignal, AgentEvent, Message, RunId, StopReason};
 
 use crate::agent::{AgentState, RegisteredListeners};
 
@@ -19,7 +19,7 @@ pub struct EventError(pub String);
 #[async_trait]
 pub trait AgentEventSink: Send + Sync {
     /// Observes the semantic request after context transforms and tool selection.
-    fn record_context_request(&self, _request: &pi_plugin::ProviderRequest) {}
+    fn record_context_request(&self, _request: &pi_provider_core::ProviderRequest) {}
 
     async fn emit(&self, event: AgentEvent, signal: AbortSignal) -> Result<AgentEvent, EventError>;
 }
@@ -47,7 +47,7 @@ pub(crate) struct AgentEventDispatcher {
     run_id: RunId,
     turn_index: AtomicU64,
     turn_control: Arc<dyn crate::AgentTurnControl>,
-    registries: Arc<pi_plugin::FrozenRegistries>,
+    registries: Arc<pi_contract::FrozenRegistries>,
 }
 
 impl AgentEventDispatcher {
@@ -57,7 +57,7 @@ impl AgentEventDispatcher {
         plugins: Arc<PluginDriver>,
         run_id: RunId,
         turn_control: Arc<dyn crate::AgentTurnControl>,
-        registries: Arc<pi_plugin::FrozenRegistries>,
+        registries: Arc<pi_contract::FrozenRegistries>,
     ) -> Self {
         Self {
             state,
@@ -297,7 +297,7 @@ impl AgentEventDispatcher {
 
 #[async_trait]
 impl AgentEventSink for AgentEventDispatcher {
-    fn record_context_request(&self, request: &pi_plugin::ProviderRequest) {
+    fn record_context_request(&self, request: &pi_provider_core::ProviderRequest) {
         let contributions = self
             .state
             .lock()

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     PluginId, PrepareContext, PrepareError, RegisterContext, SessionHook, SessionInfoChangedEvent,
     SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
@@ -48,7 +48,7 @@ impl UnifiedPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for UnifiedPlugin {
     type Options = Options;
 
@@ -90,7 +90,7 @@ impl Plugin for UnifiedPlugin {
         PluginId::new("unified-fixture")
     }
 
-    fn register(&self, _: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, _: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         self.record("register");
         Ok(())
     }

@@ -1,15 +1,16 @@
 //! Independently registered, catalog-backed gateway providers sharing standard wire protocols.
 use async_trait::async_trait;
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, ModelSpec, PluginId, ProviderId};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
-};
 use pi_plugin_anthropic::{AnthropicCompatibleConfig, AnthropicCompatibleProvider};
 use pi_plugin_openai::{
     OpenAiCompatibleConfig, OpenAiCompatibleProvider, OpenAiResponsesCompatibleProvider,
 };
-use pi_provider::{CredentialSource, HttpTransport};
+use pi_provider_core::{CredentialSource, HttpTransport};
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
+    ProviderRequest, ProviderStream,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -67,12 +68,12 @@ impl GatewayPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for GatewayPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(format!("{}-provider", self.provider.id))
     }
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(self.models)?;
         Ok(())
@@ -96,7 +97,7 @@ impl Provider for GatewayProvider {
     fn name(&self) -> String {
         self.name.to_owned()
     }
-    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+    fn classify_error(&self, error: &str) -> pi_provider_core::ProviderErrorClass {
         // The registered gateway id (for example `cerebras`) is the message provider;
         // Pi's vendor rules are keyed on it regardless of the per-model wire API.
         pi_plugin_openai::classify_openai_compatible_error(self.id.as_str(), error)
@@ -184,13 +185,13 @@ impl Provider for GatewayProvider {
                 base = base.replace(&placeholder, &encoded);
             }
             if self.id.as_str() == "cloudflare-ai-gateway" {
-                pi_provider::insert_header(
+                pi_provider_core::insert_header(
                     &mut request.headers,
                     "cf-aig-authorization",
                     format!("Bearer {}", key.take().unwrap()),
                 );
-                pi_provider::remove_header(&mut request.headers, "Authorization");
-                pi_provider::remove_header(&mut request.headers, "x-api-key");
+                pi_provider_core::remove_header(&mut request.headers, "Authorization");
+                pi_provider_core::remove_header(&mut request.headers, "x-api-key");
             }
         }
         model.base_url = Some(base.clone());
@@ -286,7 +287,7 @@ impl Provider for GatewayProvider {
 
 fn cloudflare_configuration_complete(
     provider: &str,
-    credential: &pi_provider::ProviderCredential,
+    credential: &pi_provider_core::ProviderCredential,
     ambient: impl Fn(&str) -> Option<String>,
 ) -> bool {
     let required = if provider == "cloudflare-ai-gateway" {
@@ -309,7 +310,7 @@ fn cloudflare_configuration_complete(
 mod tests {
     use super::*;
     use pi_core::{AbortHandle, AnyModelSpec, ModelId, ThinkingLevel};
-    use pi_provider::{CredentialKind, HttpResponse, ProviderCredential, TransportError};
+    use pi_provider_core::{CredentialKind, HttpResponse, ProviderCredential, TransportError};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{
         Mutex,
@@ -387,8 +388,11 @@ mod tests {
     fn cerebras_gateway_classifies_bodyless_400_as_overflow() {
         let transport = Arc::new(Capture::default());
         for (id, expected) in [
-            ("cerebras", pi_plugin::ProviderErrorClass::ContextOverflow),
-            ("groq", pi_plugin::ProviderErrorClass::Other),
+            (
+                "cerebras",
+                pi_provider_core::ProviderErrorClass::ContextOverflow,
+            ),
+            ("groq", pi_provider_core::ProviderErrorClass::Other),
         ] {
             let definition = gateway_definitions()
                 .iter()

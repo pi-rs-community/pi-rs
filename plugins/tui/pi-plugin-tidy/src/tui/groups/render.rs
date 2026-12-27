@@ -17,14 +17,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::ratatui::style::{Modifier, Style};
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_contract::{ActivityStatus, PresentationIconSet};
+use pi_tui_sdk::style::{Modifier, Style};
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     AttachmentTransform, MarkdownOpts, RenderedBlock, ThemeToken, TranscriptEntry,
     TranscriptEntryKind, TranscriptToolState, TuiHost, TuiHoverBand, TuiLayoutEnv, TuiSpot,
     TuiTheme,
 };
-use pi_plugin::{ActivityStatus, PresentationIconSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::bash_highlight::highlight_bash_spans;
@@ -849,7 +849,7 @@ pub(crate) fn render_tool_group_block(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut spots: Vec<TuiSpot> = Vec::new();
-    let mut scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion> = Vec::new();
+    let mut scroll_regions: Vec<pi_tui_sdk::TuiScrollRegion> = Vec::new();
     let mut attachment_parts: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
 
     let (header_line, header_spot) = format_group_header_line(

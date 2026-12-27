@@ -1,7 +1,7 @@
 //! Provider-specific failure classification for OpenAI-compatible endpoints.
 use std::sync::LazyLock;
 
-use pi_plugin::{ProviderErrorClass, classify_provider_error_message_with};
+use pi_provider_core::{ProviderErrorClass, classify_provider_error_message_with};
 
 // Pi `packages/ai/src/utils/overflow.ts` CEREBRAS_BODYLESS_OVERFLOW_PATTERN, verbatim.
 static CEREBRAS_BODYLESS_OVERFLOW: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -27,7 +27,7 @@ mod tests {
         OpenAiCompatibleConfig, OpenAiCompatibleProvider, OpenAiResponsesCompatibleProvider,
     };
     use pi_core::ProviderId;
-    use pi_plugin::Provider;
+    use pi_provider_core::Provider;
 
     fn provider(id: &str) -> OpenAiCompatibleProvider {
         let mut config = OpenAiCompatibleConfig::new("https://api.cerebras.ai/v1", "key");

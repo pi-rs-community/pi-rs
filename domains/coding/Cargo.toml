@@ -9,7 +9,7 @@ publish = false
 [features]
 default = []
 ratatui = [
-  "pi-plugin/ratatui",
+  "dep:pi-tui-sdk",
   "pi-plugin-manager/ratatui",
   "pi-runtime/ratatui",
   "dep:pi-plugin-tidy",
@@ -27,7 +27,9 @@ pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
 pi-media.workspace = true
 pi-permissions.workspace = true
-pi-plugin.workspace = true
+pi-contract.workspace = true
+pi-provider-core.workspace = true
+pi-tui-sdk = { workspace = true, optional = true }
 pi-plugin-bash.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
 pi-plugin-codemode.workspace = true

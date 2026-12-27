@@ -2,11 +2,12 @@ use std::fmt;
 use std::sync::Arc;
 
 use pi_agent::AgentLoopStop;
+use pi_contract::{Plugin, Tool};
 use pi_core::{
     ContentBlock, Environment, Message, ModelSelection, ProviderId, SuspendReason, ThinkingLevel,
     Usage,
 };
-use pi_plugin::{Plugin, ProviderPlugin, Tool};
+use pi_provider_core::ProviderPlugin;
 use pi_runtime::SystemPrompt;
 use pi_session::{
     CreateSessionOptions, PromptOutcome, Session, SessionInput, SessionJournal, SessionOptions,

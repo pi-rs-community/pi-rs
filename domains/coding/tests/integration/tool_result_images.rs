@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use crate::{optional_json_value, raw_json};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pi_coding::{Config, Features, Pi};
+use pi_contract::{AgentPluginContext, Plugin, PluginError, ToolResultEvent, ToolResultPatch};
 use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, PluginId, TextContent, ToolResult};
-use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolResultEvent, ToolResultPatch};
 use pi_session::{AgentSessionEvent, PromptOutcome, Session, SessionGenerationOverlay};
 use serde_json::{Value, json};
 
@@ -21,7 +21,7 @@ struct InjectImageResult {
     invocations: Arc<AtomicUsize>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for InjectImageResult {
     fn id(&self) -> PluginId {
         PluginId::new(INJECTOR_ID)

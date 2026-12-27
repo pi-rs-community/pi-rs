@@ -1,9 +1,9 @@
 use pi_agent::{AgentOptions, FnTurnControl};
-use pi_core::{CustomMessageContent, Message, ModelId, PluginId, ProviderId};
-use pi_plugin::{
+use pi_contract::{
     AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult, Plugin,
     PluginError, SessionBoundaryDraft, TurnEndEvent,
 };
+use pi_core::{CustomMessageContent, Message, ModelId, PluginId, ProviderId};
 use pi_runtime::{PiRuntime, SystemPrompt};
 use pi_session::{
     CompactionEntry, CompactionSettings, ContextEditEntry, ContextEditReplacement,
@@ -40,7 +40,7 @@ impl BoundaryPlugin {
         }
     }
 }
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BoundaryPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.id)
@@ -48,10 +48,10 @@ impl Plugin for BoundaryPlugin {
     async fn before_agent_start(
         &self,
         _: AgentPluginContext,
-        event: pi_plugin::BeforeAgentStartEvent,
-    ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+        event: pi_contract::BeforeAgentStartEvent,
+    ) -> Result<pi_contract::BeforeAgentStartPatch, PluginError> {
         let call = self.started.fetch_add(1, Ordering::SeqCst);
-        Ok(pi_plugin::BeforeAgentStartPatch {
+        Ok(pi_contract::BeforeAgentStartPatch {
             prompt_state: None,
             prompt_contributions: Vec::new(),
             system_prompt: Some(format!("{}|prepared-{call}", event.system_prompt)),
@@ -217,11 +217,11 @@ async fn custom_boundary_projectors_still_run_between_every_hook() {
 struct SideEffectBoundary {
     index: usize,
     seen: AtomicBool,
-    snapshots: Arc<std::sync::Mutex<Vec<pi_plugin::BoundaryContextPreview>>>,
+    snapshots: Arc<std::sync::Mutex<Vec<pi_contract::BoundaryContextPreview>>>,
     session: Arc<std::sync::Mutex<Option<WeakSession>>>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for SideEffectBoundary {
     fn id(&self) -> PluginId {
         PluginId::new(format!("side-effect-{}", self.index))
@@ -279,7 +279,7 @@ async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live
     let slot = Arc::new(std::sync::Mutex::new(None));
     let binding = pi_session::PluginContextBinding::new();
     let access = Arc::new(pi_session::PiPluginContext::new(
-        pi_plugin::PresentationMode::Print,
+        pi_contract::PresentationMode::Print,
         binding.clone(),
     ));
     let provider = ScriptedProviderPlugin::scripted([
@@ -342,7 +342,7 @@ async fn boundary_cache_refreshes_journal_changes_on_error_and_reads_queues_live
 #[tokio::test]
 async fn turn_boundary_commits_edits_before_the_next_request_and_chains_previews() {
     struct PersistedTurnPlugin(InMemorySessionRepository);
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for PersistedTurnPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("first")
@@ -435,7 +435,7 @@ async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
         started: Arc<AtomicUsize>,
         session: Arc<std::sync::Mutex<Option<WeakSession>>>,
     }
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for SettleEnqueuePlugin {
         fn id(&self) -> PluginId {
             PluginId::new("settle")
@@ -443,10 +443,10 @@ async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
         async fn before_agent_start(
             &self,
             _: AgentPluginContext,
-            event: pi_plugin::BeforeAgentStartEvent,
-        ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+            event: pi_contract::BeforeAgentStartEvent,
+        ) -> Result<pi_contract::BeforeAgentStartPatch, PluginError> {
             let call = self.started.fetch_add(1, Ordering::SeqCst);
-            Ok(pi_plugin::BeforeAgentStartPatch {
+            Ok(pi_contract::BeforeAgentStartPatch {
                 prompt_state: None,
                 prompt_contributions: Vec::new(),
                 system_prompt: Some(format!("{}|prepared-{call}", event.system_prompt)),
@@ -460,7 +460,7 @@ async fn before_settle_continues_once_and_settled_fires_after_the_last_run() {
         ) -> Result<BoundaryResult, PluginError> {
             assert_eq!(
                 event.boundary.outcome,
-                pi_plugin::AgentActivityOutcome::Completed
+                pi_contract::AgentActivityOutcome::Completed
             );
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 let session = self
@@ -773,7 +773,7 @@ async fn editing_retained_messages_after_repeated_compaction_keeps_provenance() 
 }
 
 struct BlockingBoundary(Arc<tokio::sync::Notify>);
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BlockingBoundary {
     fn id(&self) -> PluginId {
         PluginId::new("blocking-boundary")
@@ -829,7 +829,7 @@ async fn explicit_boundary_continuation_delivers_steering_before_deferred_follow
     struct QueueBoundaryPlugin {
         session: Arc<std::sync::Mutex<Option<WeakSession>>>,
     }
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for QueueBoundaryPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("queue")
@@ -941,7 +941,7 @@ async fn content_edits_preserve_wire_metadata_and_reject_cross_branch_batches() 
 #[tokio::test]
 async fn tool_results_are_durable_and_editable_before_the_next_provider_request() {
     struct EditToolPlugin(InMemorySessionRepository);
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for EditToolPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("edit-tool")
@@ -1017,7 +1017,7 @@ struct BoundaryCompactionProbe {
     edits: bool,
     calls: Arc<AtomicUsize>,
 }
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BoundaryCompactionProbe {
     fn id(&self) -> PluginId {
         PluginId::new("boundary-compaction")
@@ -1053,16 +1053,16 @@ impl Plugin for BoundaryCompactionProbe {
     }
     async fn session_before_compact(
         &self,
-        _: &pi_plugin::SessionPluginContext,
-        event: &pi_plugin::SessionBeforeCompactEvent,
-    ) -> Result<Option<pi_plugin::SessionBeforeCompactResult>, PluginError> {
+        _: &pi_contract::SessionPluginContext,
+        event: &pi_contract::SessionBeforeCompactEvent,
+    ) -> Result<Option<pi_contract::SessionBeforeCompactResult>, PluginError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert!(
             !serde_json::to_string(&event.preparation.messages_to_summarize)
                 .unwrap()
                 .contains("unsent boundary input")
         );
-        Ok(Some(pi_plugin::SessionBeforeCompactResult {
+        Ok(Some(pi_contract::SessionBeforeCompactResult {
             cancel: false,
             compaction: Some(CompactionEntry {
                 first_kept_entry_id: None,
@@ -1186,7 +1186,7 @@ async fn boundary_compaction_previews_and_commits_retained_edits_or_summary_only
                     target_id: user.clone(),
                     replacement: replacement("edited retained input"),
                 }),
-                SessionBoundaryDraft::compaction(pi_plugin::BoundaryCompaction {
+                SessionBoundaryDraft::compaction(pi_contract::BoundaryCompaction {
                     summary: "boundary checkpoint".into(),
                     first_kept_entry_id: retain.then_some(user),
                     details: None,

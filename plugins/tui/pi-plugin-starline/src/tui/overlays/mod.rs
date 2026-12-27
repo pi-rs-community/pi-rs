@@ -9,9 +9,9 @@ mod views;
 pub(crate) use popover::PillPopoverOverlay;
 pub(crate) use settings::StarlineSettingsOverlay;
 
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::chrome::{paint_line_with_bg, truncate_width};
-use pi_plugin::ratatui::text::Line;
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::chrome::{paint_line_with_bg, truncate_width};
+use pi_tui_sdk::text::Line;
 
 pub(super) fn one_line_preview(raw: &str, max_width: usize) -> String {
     let compact: String = raw

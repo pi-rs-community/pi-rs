@@ -8,12 +8,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::layout::Rect;
-use pi_plugin::ratatui::style::Modifier;
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::widgets::clear::Clear;
-use pi_plugin::ratatui::{
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::layout::Rect;
+use pi_tui_sdk::style::Modifier;
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::widgets::clear::Clear;
+use pi_tui_sdk::{
     ThemeToken, TuiHost, TuiKeyCode, TuiKeyEvent, TuiOverlay, TuiOverlayUpdate, Widget,
 };
 use unicode_width::UnicodeWidthStr;
@@ -508,7 +508,7 @@ pub(crate) fn build_diff_patch(initial: &TidyConfig, cur: &TidyConfig) -> TidySe
     }
 }
 
-use pi_plugin::ratatui::chrome::{centered_window, selector_query_matches, truncate_end};
+use pi_tui_sdk::chrome::{centered_window, selector_query_matches, truncate_end};
 
 /// Interactive `/tidy settings` Ratatui overlay mounted in the host's bottom pane.
 pub(crate) struct TidySettingsOverlay {

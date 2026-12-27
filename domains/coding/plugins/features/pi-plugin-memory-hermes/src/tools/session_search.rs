@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde_json::{Value, json, value::RawValue};
 
 use super::{cap_output, display_date, number, optional_string, store_error, tool_json, truncate};
@@ -565,8 +565,8 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
+    use pi_contract::{Tool, ToolContext, ToolUpdateSink};
     use pi_core::{AbortHandle, ToolCallId};
-    use pi_plugin::{Tool, ToolContext, ToolUpdateSink};
     use serde_json::{Value, json};
 
     use super::SessionSearchTool;

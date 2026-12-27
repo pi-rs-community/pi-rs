@@ -3,13 +3,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi_contract::{
+    ContextParts, DetachedNestedGuard, FrozenRegistries, LazyToolCatalog, NestedToolExecutor,
+    NestedToolResult, PluginDriver, ToolError,
+};
 use pi_core::{
     AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachSignal,
     Environment, RunId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, Usage,
-};
-use pi_plugin::{
-    ContextParts, DetachedNestedGuard, FrozenRegistries, LazyToolCatalog, NestedToolExecutor,
-    NestedToolResult, PluginDriver, ToolError,
 };
 use serde_json::value::RawValue;
 use tokio::sync::{oneshot, watch};
@@ -170,7 +170,7 @@ pub(super) struct InvocationNestedExecutor {
     max_parallel_tools: usize,
     nested_gate: Arc<tokio::sync::RwLock<()>>,
     sequential_nested: bool,
-    terminal_permission_gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
+    terminal_permission_gate: Option<Arc<dyn pi_contract::TerminalPermissionGate>>,
     pinned_env: Environment,
     run_id: RunId,
     assistant: Arc<AssistantMessage>,
@@ -248,7 +248,7 @@ impl InvocationNestedExecutor {
             Arc<FrozenRegistries>,
             Arc<PluginDriver>,
             Option<ContextParts>,
-            Arc<dyn pi_plugin::Tool>,
+            Arc<dyn pi_contract::Tool>,
         ),
         ToolError,
     > {

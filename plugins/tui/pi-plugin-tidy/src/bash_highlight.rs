@@ -1,10 +1,10 @@
 //! Custom bash/shell syntax highlighter matching `Andy8647/pi-tidy` (`tools/bash-highlight.ts`).
 //!
-//! Purely semantic — emits [`pi_plugin::ViewSpan`]s using theme tokens (`syntaxKeyword`,
+//! Purely semantic — emits [`pi_contract::ViewSpan`]s using theme tokens (`syntaxKeyword`,
 //! `syntaxFunction`, `syntaxType`, `syntaxString`, `syntaxVariable`, `syntaxOperator`,
 //! `syntaxComment`, `syntaxNumber`, `toolOutput`) without emitting ANSI escapes.
 
-use pi_plugin::{SemanticColor, ViewSpan, ViewStyle};
+use pi_contract::{SemanticColor, ViewSpan, ViewStyle};
 
 /// Matches Pi's `COLLAPSED_ARGS_CHARS` so collapsed bash headers match every other tool.
 pub const COLLAPSED_COMMAND_CHARS: usize = 100;
@@ -710,7 +710,7 @@ fn highlight_shell(command: &str, depth: usize, out: &mut Vec<ViewSpan>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::StyleColor;
+    use pi_contract::StyleColor;
 
     fn span_colors(cmd: &str) -> Vec<(&str, Option<SemanticColor>)> {
         // helper using owned output

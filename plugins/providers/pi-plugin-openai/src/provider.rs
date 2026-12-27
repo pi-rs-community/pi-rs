@@ -4,17 +4,17 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
+use pi_contract::ProviderError;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{AbortSignal, ProviderId, ResponseMetadata, StreamEvent};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderRequest,
-    ProviderStream,
-};
-use pi_provider::{
+use pi_provider_core::{
     HttpTransport, ReqwestTransport, SseDecoder, TransportError, insert_header,
     insert_openrouter_attribution_headers, is_openrouter_endpoint, post_json_with_provider_hooks,
     read_error_response,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderRequest, ProviderStream,
+};
 
 use crate::config::{OpenAiCompatibleConfig, OpenAiConfig, validate_config};
 use crate::request::{
@@ -81,7 +81,7 @@ impl Provider for OpenAiCompatibleProvider {
         self.config.provider_id.clone()
     }
 
-    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+    fn classify_error(&self, error: &str) -> pi_provider_core::ProviderErrorClass {
         crate::classify_openai_compatible_error(self.config.provider_id.as_str(), error)
     }
 
@@ -112,7 +112,7 @@ impl Provider for OpenAiCompatibleProvider {
             });
         let is_openrouter = is_openrouter_endpoint(effective_provider, Some(base_url));
         let headers = self.headers(&request, context.env(), is_openrouter);
-        let grammar_properties = pi_provider::grammar_tool_input_properties(
+        let grammar_properties = pi_provider_core::grammar_tool_input_properties(
             &request.tools,
             ResolvedOpenAiCompletionsCompat::for_request(&request).supports_open_ai_grammar_tools,
         )
@@ -290,7 +290,7 @@ impl Provider for OpenAiProvider {
         self.inner.availability()
     }
 
-    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+    fn classify_error(&self, error: &str) -> pi_provider_core::ProviderErrorClass {
         self.inner.classify_error(error)
     }
 
@@ -342,12 +342,13 @@ fn map_transport_error(error: TransportError) -> ProviderError {
 mod tests {
     use std::sync::Mutex;
 
+    use pi_contract::PluginError;
     use pi_core::PluginId;
-    use pi_plugin::{
+    use pi_provider_core::{
         AfterProviderResponseEvent, BeforeProviderHeadersEvent, BeforeProviderRequestEvent,
-        PluginError, ProviderPlugin, ProviderPluginContext, ProviderPluginDriver,
+        ProviderPlugin, ProviderPluginContext, ProviderPluginDriver,
     };
-    use pi_provider::{HttpResponse, TransportError};
+    use pi_provider_core::{HttpResponse, TransportError};
     use serde_json::value::RawValue;
     use serde_json::{Value, json};
 
@@ -380,7 +381,7 @@ mod tests {
                 content_type: Some("application/json".to_string()),
                 headers: vec![("x-request-id".to_string(), "req_auth".to_string())],
                 body: Box::pin(futures::stream::iter(vec![Ok(
-                    pi_provider::Bytes::copy_from_slice(body.as_bytes()),
+                    pi_provider_core::Bytes::copy_from_slice(body.as_bytes()),
                 )])),
             })
         }
@@ -417,7 +418,7 @@ mod tests {
         responses: Arc<Mutex<Vec<String>>>,
     }
 
-    #[pi_plugin::provider_plugin]
+    #[pi_provider_core::provider_plugin]
     impl ProviderPlugin for PayloadPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("payload-hook")

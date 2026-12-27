@@ -4,10 +4,10 @@ use crate::{
     config::{HermesMemoryConfig, MemoryNotificationMode, char_len, char_prefix},
     parse_json, raw_json,
 };
-use pi_core::{AbortSignal, Message, UserMessage};
-use pi_plugin::{
+use pi_contract::{
     EphemeralSessionOutcome, EphemeralSessionRequest, ModelsContext, SessionContext, UiContext,
 };
+use pi_core::{AbortSignal, Message, UserMessage};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{collections::HashMap, collections::HashSet};
@@ -187,7 +187,7 @@ pub(crate) async fn finish_review_as(
     let summary = action_summary_with_mode(&outcome.messages, config.memory_notifications);
     if !summary.is_empty()
         && let Err(error) = ui.notify(
-            pi_plugin::NoticeLevel::Info,
+            pi_contract::NoticeLevel::Info,
             format!(
                 "💾 {}: {summary}",
                 if task == "background_review" {
@@ -201,13 +201,13 @@ pub(crate) async fn finish_review_as(
         errors.push(format!("review notification failed: {error}"));
     }
     match &outcome.status {
-        pi_plugin::EphemeralSessionStatus::Failed(error) => errors.push(error.clone()),
-        pi_plugin::EphemeralSessionStatus::TimedOut => {
+        pi_contract::EphemeralSessionStatus::Failed(error) => errors.push(error.clone()),
+        pi_contract::EphemeralSessionStatus::TimedOut => {
             errors.push("Review timed out; completed writes are retained.".into());
         }
-        pi_plugin::EphemeralSessionStatus::Completed
-        | pi_plugin::EphemeralSessionStatus::Aborted
-        | pi_plugin::EphemeralSessionStatus::Suspended(_) => {}
+        pi_contract::EphemeralSessionStatus::Completed
+        | pi_contract::EphemeralSessionStatus::Aborted
+        | pi_contract::EphemeralSessionStatus::Suspended(_) => {}
     }
     errors
 }
@@ -233,7 +233,7 @@ const HERMES_SUMMARY_INSTRUCTIONS: &str = "Summarize historical conversation evi
 fn compaction_options(
     model: &pi_core::ModelSpec,
     tuning: &crate::config::CompactionConfig,
-) -> Option<pi_plugin::EphemeralCompactionOptions> {
+) -> Option<pi_contract::EphemeralCompactionOptions> {
     let window = model.context_window;
     if window < 2 {
         return None;
@@ -273,7 +273,7 @@ fn compaction_options(
         } else {
             model.max_tokens
         });
-    Some(pi_plugin::EphemeralCompactionOptions {
+    Some(pi_contract::EphemeralCompactionOptions {
         threshold_tokens: threshold.max(1),
         // The system prompt is separate from Pi's message vector. Hermes's
         // three-message protected prefix includes that system message.

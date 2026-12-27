@@ -6,10 +6,10 @@ mod pills;
 use std::sync::Arc;
 
 use pi_core::AbortHandle;
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::layout::Rect;
-use pi_plugin::ratatui::style::Color;
-use pi_plugin::ratatui::{
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::layout::Rect;
+use pi_tui_sdk::style::Color;
+use pi_tui_sdk::{
     TuiCursor, TuiEditorHint, TuiEffect, TuiHost, TuiLayoutEnv, TuiLifecycleEvent, TuiMouseButton,
     TuiMouseEvent, TuiMouseEventKind, TuiRegionPlacement, TuiRegionWidget,
 };

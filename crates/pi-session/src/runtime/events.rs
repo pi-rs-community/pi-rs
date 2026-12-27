@@ -1,8 +1,8 @@
 use std::sync::{Arc, RwLock};
 
 use pi_agent::AgentStateSnapshot;
+use pi_contract::NoticeLevel;
 use pi_core::{AgentEvent, Message, ThinkingLevel, Usage};
-use pi_plugin::NoticeLevel;
 use pi_shell::{ShellResult, ShellStream};
 use tokio::sync::broadcast;
 
@@ -134,13 +134,13 @@ pub enum AgentSessionEvent {
         level: NoticeLevel,
     },
     PluginError {
-        diagnostic: pi_plugin::PluginDiagnostic,
+        diagnostic: pi_contract::PluginDiagnostic,
     },
     ActivityUpdated {
-        activity: pi_plugin::ActivitySnapshot,
+        activity: pi_contract::ActivitySnapshot,
     },
     ActivityRemoved {
-        id: pi_plugin::ActivityId,
+        id: pi_contract::ActivityId,
     },
     ThinkingLevelChanged {
         level: ThinkingLevel,
@@ -216,7 +216,7 @@ pub struct AgentSessionSnapshot {
     pub auto_retry: Option<AutoRetrySnapshot>,
     pub bash: Option<BashExecutionSnapshot>,
     pub name: Option<String>,
-    pub activities: Vec<pi_plugin::ActivitySnapshot>,
+    pub activities: Vec<pi_contract::ActivitySnapshot>,
     pub pending_recovery: Option<crate::PendingRecoverySummary>,
     pub is_suspending: bool,
     pub suspended: Option<pi_core::SuspendReason>,
@@ -354,11 +354,11 @@ impl AgentSessionEventHub {
         self.observers.close();
     }
 
-    pub(crate) fn publish_plugin_error(&self, diagnostic: pi_plugin::PluginDiagnostic) {
+    pub(crate) fn publish_plugin_error(&self, diagnostic: pi_contract::PluginDiagnostic) {
         self.publish(AgentSessionEvent::PluginError { diagnostic }, |_| {});
     }
 
-    pub(crate) fn seed_activities(&self, activities: Vec<pi_plugin::ActivitySnapshot>) {
+    pub(crate) fn seed_activities(&self, activities: Vec<pi_contract::ActivitySnapshot>) {
         if activities.is_empty() {
             return;
         }
@@ -379,7 +379,7 @@ impl AgentSessionEventHub {
         }
     }
 
-    pub(crate) fn publish_activity(&self, activity: pi_plugin::ActivitySnapshot) {
+    pub(crate) fn publish_activity(&self, activity: pi_contract::ActivitySnapshot) {
         self.publish(
             AgentSessionEvent::ActivityUpdated {
                 activity: activity.clone(),
@@ -398,7 +398,7 @@ impl AgentSessionEventHub {
         );
     }
 
-    pub(crate) fn clear_activity(&self, id: pi_plugin::ActivityId) {
+    pub(crate) fn clear_activity(&self, id: pi_contract::ActivityId) {
         self.publish(
             AgentSessionEvent::ActivityRemoved { id: id.clone() },
             |snapshot| {

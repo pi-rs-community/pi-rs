@@ -1,10 +1,10 @@
 use super::*;
 use crate::core_memory::FailureOptions;
 use crate::model::MemoryTarget;
+use pi_contract::{EphemeralSessionStatus, ToolUpdateSink};
 use pi_core::{
     Message, ResponseMetadata, StopReason, StreamEvent, ToolCall, ToolCallId, Usage, UsageCost,
 };
-use pi_plugin::{EphemeralSessionStatus, ToolUpdateSink};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{Value, json, value::RawValue};
 
@@ -180,7 +180,7 @@ async fn session(
         root,
         plugin,
         turns,
-        pi_plugin::SessionExecutionOrigin::User,
+        pi_contract::SessionExecutionOrigin::User,
         None,
     )
     .await
@@ -188,15 +188,15 @@ async fn session(
 
 struct TestCatalog(pi_core::ModelSpec);
 
-#[pi_plugin::provider_plugin]
-impl pi_plugin::ProviderPlugin for TestCatalog {
+#[pi_provider_core::provider_plugin]
+impl pi_provider_core::ProviderPlugin for TestCatalog {
     fn id(&self) -> PluginId {
         PluginId::new("test-catalog")
     }
     fn register(
         &self,
-        context: &mut pi_plugin::ProviderRegisterContext<'_>,
-    ) -> pi_plugin::Result<()> {
+        context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+    ) -> pi_contract::Result<()> {
         context.register_model(self.0.clone())
     }
 }
@@ -205,7 +205,7 @@ async fn session_with_setup(
     root: &Path,
     plugin: Arc<HermesMemoryPlugin>,
     turns: Vec<ScriptedTurn>,
-    origin: pi_plugin::SessionExecutionOrigin,
+    origin: pi_contract::SessionExecutionOrigin,
     model: Option<pi_core::ModelSpec>,
 ) -> (
     pi_session::SessionManager,
@@ -219,7 +219,7 @@ async fn session_with_setup(
     let scripted = ScriptedProviderPlugin::scripted(turns);
     let provider = scripted.provider();
     let access = Arc::new(PiPluginContext::new(
-        pi_plugin::PresentationMode::Print,
+        pi_contract::PresentationMode::Print,
         PluginContextBinding::new(),
     ));
     let builder = pi_runtime::PiRuntime::builder()
@@ -321,7 +321,7 @@ async fn automatic_review_compacts_long_history_and_only_adds_parent_usage_accou
             ),
             ScriptedTurn::Text("Memory saved.".into()),
         ],
-        pi_plugin::SessionExecutionOrigin::User,
+        pi_contract::SessionExecutionOrigin::User,
         Some(pi_core::ModelSpec::new(
             "scripted", "test", "Test", "scripted",
         )),
@@ -519,7 +519,7 @@ async fn subagents_receive_read_only_memory_context_without_autonomous_reviews()
         root.path(),
         plugin.clone(),
         turns,
-        pi_plugin::SessionExecutionOrigin::Subagent,
+        pi_contract::SessionExecutionOrigin::Subagent,
         None,
     )
     .await;
@@ -647,12 +647,13 @@ async fn memory_failure_budget_is_shared_across_targets_but_not_between_invocati
         Duration::from_secs(5),
     )
     .unwrap();
-    let result =
-        pi_plugin::ContextParts::new(session.plugin_context(pi_plugin::PluginContextScope::Base))
-            .session
-            .run_ephemeral(request, AbortHandle::new().1)
-            .await
-            .unwrap();
+    let result = pi_contract::ContextParts::new(
+        session.plugin_context(pi_contract::PluginContextScope::Base),
+    )
+    .session
+    .run_ephemeral(request, AbortHandle::new().1)
+    .await
+    .unwrap();
     assert_eq!(result.status, EphemeralSessionStatus::Completed);
     let results = result
         .messages
@@ -1143,7 +1144,7 @@ async fn fork(
     root: &Path,
     plugin: Arc<HermesMemoryPlugin>,
     turns: Vec<ScriptedTurn>,
-) -> pi_plugin::EphemeralSessionOutcome {
+) -> pi_contract::EphemeralSessionOutcome {
     let (runtime, _) = fork_runtime(root, plugin.clone(), turns);
     runtime
         .run_ephemeral(fork_request(&runtime, &plugin), AbortHandle::new().1)
@@ -1188,7 +1189,7 @@ fn fork_runtime(
 fn fork_request(
     runtime: &pi_runtime::PiRuntime,
     plugin: &HermesMemoryPlugin,
-) -> pi_plugin::EphemeralSessionRequest {
+) -> pi_contract::EphemeralSessionRequest {
     transport::request(
         &plugin.config,
         Arc::clone(&plugin.runs),
@@ -1294,7 +1295,7 @@ async fn review_state_is_released_on_every_exit_path_and_does_not_authorize_the_
                 terminal,
             ],
         );
-        let old_context = runtime.plugin_context_handle(pi_plugin::PluginContextScope::Base);
+        let old_context = runtime.plugin_context_handle(pi_contract::PluginContextScope::Base);
         let mut request = fork_request(&runtime, &plugin);
         if mode == "timeout" {
             request.timeout = Duration::from_secs(1);
@@ -1339,7 +1340,7 @@ async fn review_state_is_released_on_every_exit_path_and_does_not_authorize_the_
         if mode == "reload" {
             assert!(matches!(
                 old_context.access_for_adapter(),
-                Err(pi_plugin::PluginContextError::Retired)
+                Err(pi_contract::PluginContextError::Retired)
             ));
         }
 

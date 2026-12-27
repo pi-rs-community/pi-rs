@@ -15,8 +15,8 @@ pub use pi_workspace::{
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use pi_contract::{ToolContext, ToolError};
 use pi_core::{ToolExecutionMode, ToolSpec};
-use pi_plugin::{ToolContext, ToolError};
 
 /// Returns the Coding workspace execution directory from `context`, or an actionable execution error
 /// if no Coding workspace is attached to the active [`pi_core::Environment`].

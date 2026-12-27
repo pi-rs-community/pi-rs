@@ -1,6 +1,6 @@
 use super::invalid;
+use pi_contract::ProviderError;
 use pi_core::{ClassifierContext, ClassifierModelSpec, ClassifierQuestion};
-use pi_plugin::ProviderError;
 use serde_json::{Value, json};
 
 pub(super) fn payload(

@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-trait.workspace = true
 icu_collator = "2.3.0"
 icu_locale = "2.3.0"

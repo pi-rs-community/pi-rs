@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel,
     RegisterContext,
 };
@@ -25,7 +25,7 @@ pub(super) fn register(
     index: Arc<SearchIndex>,
     coordinator: Arc<MemoryCoordinator>,
     runs: Arc<HermesRuns>,
-) -> pi_plugin::Result<()> {
+) -> pi_contract::Result<()> {
     let mut kinds = vec![
         Kind::Memory,
         Kind::Consolidate,

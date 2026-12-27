@@ -6,7 +6,7 @@ mod skills;
 
 use std::sync::Arc;
 
-use pi_plugin::{CommandContext, CommandError, NoticeLevel, RegisterContext};
+use pi_contract::{CommandContext, CommandError, NoticeLevel, RegisterContext};
 
 use crate::config::{HermesMemoryConfig, char_len, char_prefix};
 use crate::core_memory::CoreMemoryStore;
@@ -28,7 +28,7 @@ pub(crate) struct CommandServices {
 pub(crate) fn register(
     context: &mut RegisterContext<'_>,
     services: CommandServices,
-) -> pi_plugin::Result<()> {
+) -> pi_contract::Result<()> {
     memory::register(
         context,
         services.core_memory,

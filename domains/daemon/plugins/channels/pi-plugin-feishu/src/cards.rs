@@ -1,9 +1,9 @@
-use pi_plugin::Presentation;
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ApprovalAction, ControlPanel, ControlPanelButton, ControlPanelRow, LiveProgressTarget,
     OutboundActionButton, OutboundButtonStyle, OutboundDelivery, OutboundLevel, RunProgressStage,
     RunProgressView, ThreadKey,
 };
+use pi_contract::Presentation;
 use serde_json::{Map, Value, json};
 
 /// Safe per-card Markdown byte ceiling well below Feishu's 30KB card JSON payload limit.
@@ -1232,7 +1232,7 @@ mod tests {
     use std::pin::Pin;
     use std::sync::Arc;
 
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ApprovalAction, ChannelRuntimeContext, ControlPanel, ControlPanelButton, ControlPanelRow,
         ControlSelectOption, InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt,
         InboxSink, LiveProgressTarget, OutboundActionButton, OutboundButtonStyle, OutboundDelivery,

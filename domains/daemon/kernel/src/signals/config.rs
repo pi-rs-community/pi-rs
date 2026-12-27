@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
-use pi_plugin::channel::{InboundEnvelope, InboundKind, OutboundLevel, ThreadKey};
+use pi_channel_sdk::{InboundEnvelope, InboundKind, OutboundLevel, ThreadKey};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 

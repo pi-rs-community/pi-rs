@@ -13,11 +13,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pi_agent::AgentOptions;
 use pi_coding::{Config, Features, ProductSessionFactory, ProjectTrustService};
-use pi_core::{AbortHandle, ContentBlock, Message, ModelId, PluginId, ProviderId, TextContent};
-use pi_mcp::McpSupervisor;
-use pi_plugin::{
+use pi_contract::{
     ContextParts, EphemeralSessionRequest, Plugin, PluginContextScope, ToolContext, ToolUpdateSink,
 };
+use pi_core::{AbortHandle, ContentBlock, Message, ModelId, PluginId, ProviderId, TextContent};
+use pi_mcp::McpSupervisor;
 use pi_plugin_mcp::McpLibrary;
 use pi_runtime::PiRuntime;
 use pi_session::{
@@ -416,7 +416,7 @@ async fn invoke(session: &Session, expected_connection: &str) {
         .unwrap();
     assert_eq!(
         outcome.status,
-        pi_plugin::EphemeralSessionStatus::Completed,
+        pi_contract::EphemeralSessionStatus::Completed,
         "{outcome:?}"
     );
     let result = outcome
@@ -559,7 +559,7 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
 
 struct DuplicateCandidate(bool);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for DuplicateCandidate {
     fn id(&self) -> PluginId {
         PluginId::new(if self.0 { "mcp" } else { "lifecycle-overlay" })

@@ -4,16 +4,16 @@ use super::*;
 async fn new_session_preserves_a_custom_model_outside_the_catalog() {
     struct Catalog;
 
-    #[pi_plugin::provider_plugin]
-    impl pi_plugin::ProviderPlugin for Catalog {
+    #[pi_provider_core::provider_plugin]
+    impl pi_provider_core::ProviderPlugin for Catalog {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("catalog")
         }
 
         fn register(
             &self,
-            context: &mut pi_plugin::ProviderRegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+            context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             context.register_model(pi_core::ModelSpec::new(
                 "scripted",
                 "registered",
@@ -47,16 +47,16 @@ async fn new_session_preserves_a_custom_model_outside_the_catalog() {
 async fn active_context_window_tracks_catalog_model_switches() {
     struct Catalog;
 
-    #[pi_plugin::provider_plugin]
-    impl pi_plugin::ProviderPlugin for Catalog {
+    #[pi_provider_core::provider_plugin]
+    impl pi_provider_core::ProviderPlugin for Catalog {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("catalog")
         }
 
         fn register(
             &self,
-            context: &mut pi_plugin::ProviderRegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+            context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             let mut small = pi_core::ModelSpec::new("scripted", "small", "Small", "test");
             small.context_window = 100;
             context.register_model(small)?;
@@ -92,16 +92,16 @@ async fn active_context_window_tracks_catalog_model_switches() {
 async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
     struct Catalog;
 
-    #[pi_plugin::provider_plugin]
-    impl pi_plugin::ProviderPlugin for Catalog {
+    #[pi_provider_core::provider_plugin]
+    impl pi_provider_core::ProviderPlugin for Catalog {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("thinking-catalog")
         }
 
         fn register(
             &self,
-            context: &mut pi_plugin::ProviderRegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+            context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             let mut sparse = pi_core::ModelSpec::new("scripted", "sparse", "Sparse", "test");
             sparse.reasoning = true;
             sparse.thinking_level_map.insert("off".to_string(), None);

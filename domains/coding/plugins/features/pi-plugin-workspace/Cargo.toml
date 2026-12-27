@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 pi-core.workspace = true
-pi-plugin.workspace = true
+pi-contract.workspace = true
 pi-plugin-bash.workspace = true
 pi-plugin-edit.workspace = true
 pi-plugin-find.workspace = true
@@ -25,6 +25,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+pi-provider-core.workspace = true
 pi = { path = "../../../../../crates/pi", default-features = false }
 pi-test-support.workspace = true
 tempfile = "3.21.0"

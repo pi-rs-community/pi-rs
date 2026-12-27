@@ -1,6 +1,6 @@
 //! Frontend-agnostic [`Presentation`] IR presenter for Hermes memory and skill management tools.
 
-use pi_plugin::{
+use pi_contract::{
     FrameStyle, Presentation, PresentationDensity, PresentationIconSet, SemanticColor, StatusIcon,
     StyleColor, ToolPresentationContext, ToolPresenter, TreeNode, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,

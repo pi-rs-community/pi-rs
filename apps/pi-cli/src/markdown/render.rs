@@ -182,8 +182,8 @@ pub struct MarkdownRenderOptions<'a> {
     pub image_rows: u16,
     pub quantize_256: bool,
     pub ascii_only: bool,
-    pub tui_registry: Option<&'a pi_plugin::ratatui::TuiRegistry>,
-    pub tui_host: Option<&'a dyn pi_plugin::ratatui::TuiHost>,
+    pub tui_registry: Option<&'a pi_tui_sdk::TuiRegistry>,
+    pub tui_host: Option<&'a dyn pi_tui_sdk::TuiHost>,
     pub chip_prefix: &'a str,
 }
 
@@ -236,8 +236,8 @@ pub struct RenderedMarkdown {
     pub lines: Vec<Line<'static>>,
     pub links: Vec<RenderedLink>,
     pub images: Vec<RenderedImage>,
-    /// Generic interactive spots contributed by [`pi_plugin::ratatui::MarkdownMiddleware`].
-    pub tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
+    /// Generic interactive spots contributed by [`pi_tui_sdk::MarkdownMiddleware`].
+    pub tui_spots: Vec<pi_tui_sdk::TuiSpot>,
 }
 
 /// Render Markdown into Ratatui lines with default unpadded options.
@@ -302,10 +302,10 @@ impl StreamingRenderConfig {
     fn from_options(theme: MarkdownTheme, options: &MarkdownRenderOptions<'_>) -> Self {
         let has_tui_md_mw = options
             .tui_registry
-            .is_some_and(pi_plugin::ratatui::TuiRegistry::has_markdown_middleware);
+            .is_some_and(pi_tui_sdk::TuiRegistry::has_markdown_middleware);
         let tui_md_revision = options
             .tui_registry
-            .map_or(0, pi_plugin::ratatui::TuiRegistry::markdown_revision);
+            .map_or(0, pi_tui_sdk::TuiRegistry::markdown_revision);
         Self {
             width: options.width,
             padding_x: options.padding_x,
@@ -332,7 +332,7 @@ struct CachedTopBlockRender {
     lines: Vec<Line<'static>>,
     links: Vec<RenderedLink>,
     images: Vec<RenderedImage>,
-    tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
+    tui_spots: Vec<pi_tui_sdk::TuiSpot>,
     code_blocks_after: usize,
     quotes_after: usize,
 }
@@ -554,7 +554,7 @@ fn preprocess_markdown_if_needed(
     options: &MarkdownRenderOptions<'_>,
 ) -> Option<String> {
     let (reg, host) = (options.tui_registry?, options.tui_host?);
-    let ctx = pi_plugin::ratatui::MarkdownContext {
+    let ctx = pi_tui_sdk::MarkdownContext {
         width: options.width,
         code_block_indent: options.code_block_indent,
         chip_prefix: options.chip_prefix,
@@ -572,7 +572,7 @@ fn blockquote_sources_from_tree(
 ) -> Vec<String> {
     if !options
         .tui_registry
-        .is_some_and(pi_plugin::ratatui::TuiRegistry::has_markdown_middleware)
+        .is_some_and(pi_tui_sdk::TuiRegistry::has_markdown_middleware)
     {
         return Vec::new();
     }
@@ -596,7 +596,7 @@ fn finalize_rendered_markdown(
     for _ in 0..pad_y {
         lines.push(Line::default());
     }
-    let tui_spots: Vec<pi_plugin::ratatui::TuiSpot> = renderer
+    let tui_spots: Vec<pi_tui_sdk::TuiSpot> = renderer
         .tui_spots
         .into_iter()
         .map(|mut spot| {
@@ -658,8 +658,8 @@ struct Renderer<'a> {
     show_images: bool,
     image_rows: u16,
     ascii_only: bool,
-    tui_registry: Option<&'a pi_plugin::ratatui::TuiRegistry>,
-    tui_host: Option<&'a dyn pi_plugin::ratatui::TuiHost>,
+    tui_registry: Option<&'a pi_tui_sdk::TuiRegistry>,
+    tui_host: Option<&'a dyn pi_tui_sdk::TuiHost>,
     chip_prefix: &'a str,
     nested: bool,
     code_block_counter: usize,
@@ -668,7 +668,7 @@ struct Renderer<'a> {
     lines: Vec<Line<'static>>,
     links: Vec<RenderedLink>,
     images: Vec<RenderedImage>,
-    tui_spots: Vec<pi_plugin::ratatui::TuiSpot>,
+    tui_spots: Vec<pi_tui_sdk::TuiSpot>,
 }
 
 impl<'a> Renderer<'a> {
@@ -907,7 +907,7 @@ impl<'a> Renderer<'a> {
                     line
                 })
                 .collect();
-            let ctx = pi_plugin::ratatui::MarkdownContext {
+            let ctx = pi_tui_sdk::MarkdownContext {
                 width,
                 code_block_indent: self.code_block_indent,
                 chip_prefix: self.chip_prefix,
@@ -917,7 +917,7 @@ impl<'a> Renderer<'a> {
             };
             let decorated = reg.decorate_markdown_blockquote(
                 &raw_quote,
-                pi_plugin::ratatui::RenderedView::from_lines(prefixed_lines),
+                pi_tui_sdk::RenderedView::from_lines(prefixed_lines),
                 &ctx,
                 host,
             );
@@ -1075,7 +1075,7 @@ impl<'a> Renderer<'a> {
         let lang_word = lang_tag.split_whitespace().next().unwrap_or("");
         if let (Some(reg), Some(host)) = (self.tui_registry, self.tui_host) {
             let block_idx = self.code_block_counter;
-            let ctx = pi_plugin::ratatui::MarkdownContext {
+            let ctx = pi_tui_sdk::MarkdownContext {
                 width,
                 code_block_indent: self.code_block_indent,
                 chip_prefix: self.chip_prefix,
@@ -1388,7 +1388,7 @@ impl<'a> Renderer<'a> {
                     && !run.style.math
                     && run.style.link.is_none()
                 {
-                    let ctx = pi_plugin::ratatui::MarkdownContext {
+                    let ctx = pi_tui_sdk::MarkdownContext {
                         width: None,
                         code_block_indent: self.code_block_indent,
                         chip_prefix: self.chip_prefix,
@@ -1439,7 +1439,7 @@ impl<'a> Renderer<'a> {
                         && !run.style.math
                         && run.style.link.is_none()
                     {
-                        let ctx = pi_plugin::ratatui::MarkdownContext {
+                        let ctx = pi_tui_sdk::MarkdownContext {
                             width,
                             code_block_indent: self.code_block_indent,
                             chip_prefix: self.chip_prefix,

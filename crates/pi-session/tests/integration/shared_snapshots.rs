@@ -1,13 +1,13 @@
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
+use pi_contract::{
+    AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult, Plugin,
+    PluginError, SessionBoundaryDraft, TurnEndEvent,
+};
 use pi_core::{
     AbortSignal, AgentEvent, CustomMessage, CustomMessageContent, Message, ModelId, PluginId,
     ProviderId, ResponseMetadata, StopReason, StreamEvent, Usage, UserMessage,
-};
-use pi_plugin::{
-    AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult, Plugin,
-    PluginError, SessionBoundaryDraft, TurnEndEvent,
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
@@ -336,7 +336,7 @@ impl FinalContextEdit {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for FinalContextEdit {
     fn id(&self) -> PluginId {
         PluginId::new("final-context-edit")

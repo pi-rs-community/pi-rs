@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::TimeZone;
 use chrono_tz::Asia::Shanghai;
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
     InboundKind, OutboundDelivery, OutboundLevel, OutboundReceipt, ReplyPolicy,
     ThreadContextMessage, ThreadKey,
 };
-use pi_plugin::{
+use pi_contract::{
     AbortHandle, AbortSignal, Environment, Tool, ToolCallId, ToolContext, ToolUpdateSink,
 };
 use serde_json::json;
@@ -663,7 +663,7 @@ async fn concurrent_dispatch_due_never_double_delivers_slow_pending_item_and_res
 
 #[test]
 fn outbox_persists_and_roundtrips_outbound_attachments() {
-    use pi_plugin::channel::{OutboundAttachment, OutboundAttachmentKind};
+    use pi_channel_sdk::{OutboundAttachment, OutboundAttachmentKind};
 
     let sandbox = tempfile::tempdir().expect("create tempdir");
     let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
@@ -844,7 +844,7 @@ async fn outbox_send_and_channel_thread_context_tools_roundtrip_and_respect_thre
 
 #[tokio::test]
 async fn outbox_send_validates_outbound_attachment_fence_and_blocks_symlinks() {
-    use pi_plugin::channel::{OutboundAttachment, OutboundAttachmentKind};
+    use pi_channel_sdk::{OutboundAttachment, OutboundAttachmentKind};
     use std::io::Write;
 
     let sandbox = tempfile::tempdir().expect("create tempdir");
@@ -1192,7 +1192,7 @@ async fn outbox_send_validates_outbound_attachment_fence_and_blocks_symlinks() {
 
 #[tokio::test]
 async fn outbox_enqueue_and_dispatch_preserves_control_panel() {
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ControlPanel, ControlPanelButton, ControlPanelRow, ControlSelectOption, OutboundButtonStyle,
     };
 

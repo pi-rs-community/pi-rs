@@ -719,7 +719,7 @@ mod tests {
             .unwrap();
         assert_eq!(partial.unresolved_tool_selection, [alias]);
         assert!(partial.temporarily_unavailable_tools.is_empty());
-        let (_, old_registry) = pi_plugin::RegistriesBuilder::new()
+        let (_, old_registry) = pi_contract::RegistriesBuilder::new()
             .register_plugins(vec![partial.plugin.clone()])
             .unwrap();
         assert!(old_registry.tool(alias).is_none());
@@ -740,7 +740,7 @@ mod tests {
             .await
             .unwrap();
         assert!(next.unresolved_tool_selection.is_empty());
-        let (_, registry) = pi_plugin::RegistriesBuilder::new()
+        let (_, registry) = pi_contract::RegistriesBuilder::new()
             .register_plugins(vec![next.plugin.clone()])
             .unwrap();
         assert!(registry.tool(alias).is_some());

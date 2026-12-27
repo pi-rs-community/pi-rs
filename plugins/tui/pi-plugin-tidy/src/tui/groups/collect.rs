@@ -15,13 +15,13 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use pi_contract::{ActivityLookup, ActivitySnapshot, ActivityStatus};
 use pi_core::ToolCallId;
-use pi_plugin::ratatui::style::Style;
-use pi_plugin::ratatui::{
+use pi_tui_sdk::style::Style;
+use pi_tui_sdk::{
     ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
     TranscriptToolState, TuiLayoutEnv, TuiTheme,
 };
-use pi_plugin::{ActivityLookup, ActivitySnapshot, ActivityStatus};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::TidyConfig;

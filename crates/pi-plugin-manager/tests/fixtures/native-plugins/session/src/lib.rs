@@ -1,9 +1,9 @@
-use pi_plugin::native::PluginOptionsValue;
-use pi_plugin::prelude::*;
+use pi_plugin_manager::native::PluginOptionsValue;
+use pi_contract::prelude::*;
 
 pub struct FixtureSessionPlugin;
 
-#[pi_plugin::native_plugin(factory)]
+#[pi_plugin_manager::native_plugin(factory)]
 impl Plugin for FixtureSessionPlugin {
     type Options = std::collections::BTreeMap<String, String>;
 

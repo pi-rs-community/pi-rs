@@ -1,0 +1,22 @@
+[package]
+name = "pi-contract"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pi-core.workspace = true
+pi-macros.workspace = true
+async-trait.workspace = true
+futures-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Native plugins and hosts share tokio sync types across generation boundaries;
+# pinning parking_lot keeps sync layouts consistent while pulling zero runtime/net/fs features.
+tokio = { version = "1.54.2", default-features = false, features = ["sync", "parking_lot"] }
+
+[dev-dependencies]
+futures.workspace = true
+tokio.workspace = true

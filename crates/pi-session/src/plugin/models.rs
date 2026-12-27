@@ -1,7 +1,7 @@
 use super::context::{PiPluginContext, PluginProviderMutation, context_failed};
 use async_trait::async_trait;
+use pi_contract::{ModelsContextAccess, PluginContextError, PluginContextScope};
 use pi_core::{ModelId, ProviderId, ThinkingLevel};
-use pi_plugin::{ModelsContextAccess, PluginContextError, PluginContextScope};
 use serde_json::value::RawValue;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ impl ModelsContextAccess for PiPluginContext {
         Ok(session.runtime().model(&provider_id, &model_id))
     }
 
-    fn scoped_models(&self) -> Result<Vec<pi_plugin::ScopedModel>, PluginContextError> {
+    fn scoped_models(&self) -> Result<Vec<pi_contract::ScopedModel>, PluginContextError> {
         Ok(crate::resolve_model_scope(
             &self.model_scope_patterns,
             &self.session()?.runtime().available_models(),
@@ -129,7 +129,7 @@ impl ModelsContextAccess for PiPluginContext {
         &self,
         scope: PluginContextScope,
         _provider: Option<ProviderId>,
-    ) -> Result<Option<pi_plugin::PluginContextHandle>, PluginContextError> {
+    ) -> Result<Option<pi_contract::PluginContextHandle>, PluginContextError> {
         if scope != PluginContextScope::Command {
             return Ok(None);
         }

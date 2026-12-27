@@ -155,7 +155,7 @@ impl Generation {
         self.set_model_with_thinking(provider, model_id, None).await
     }
 
-    pub fn scoped_models(&self) -> Vec<pi_plugin::ScopedModel> {
+    pub fn scoped_models(&self) -> Vec<pi_contract::ScopedModel> {
         self.config.scoped_models.clone()
     }
 
@@ -177,7 +177,7 @@ impl Generation {
         } else {
             available
                 .into_iter()
-                .map(|model| pi_plugin::ScopedModel {
+                .map(|model| pi_contract::ScopedModel {
                     model,
                     thinking_level: None,
                 })

@@ -19,7 +19,8 @@ pi-daemon-kernel.workspace = true
 pi-js-plugin.workspace = true
 pi-media.workspace = true
 pi-permissions.workspace = true
-pi-plugin = { workspace = true, features = ["channel"] }
+pi-channel-sdk.workspace = true
+pi-contract.workspace = true
 pi-plugin-bash.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
 pi-plugin-edit.workspace = true
@@ -53,5 +54,6 @@ unicode-normalization = "0.1.25"
 uuid = { workspace = true, features = ["v4", "v7"] }
 
 [dev-dependencies]
+pi-provider-core.workspace = true
 reqwest.workspace = true
 tokio-tungstenite.workspace = true

@@ -3,19 +3,19 @@
 //! Build with:
 //! `cargo check -p pi-plugin-starline --features native --example starline-cdylib`
 
-use pi_plugin::prelude::*;
-use pi_plugin::ratatui::{TuiPlugin, TuiRegisterContext};
-use pi_plugin::{
+use pi_contract::prelude::*;
+use pi_contract::{
     AgentSettledEvent, AgentStartEvent, MessageEndEvent, MessageEndPatch, ModelSelectEvent,
     SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent,
     SessionCompactFailedEvent, SessionInfoChangedEvent, SessionPluginContext, SessionShutdownEvent,
     SessionStartEvent, SessionTreeEvent, ThinkingLevelSelectEvent, ToolExecutionEndEvent,
 };
 use pi_plugin_starline::StarlinePlugin;
+use pi_tui_sdk::{TuiPlugin, TuiRegisterContext};
 
 struct NativeStarlinePlugin(StarlinePlugin);
 
-#[pi_plugin::native_plugin(factory, ratatui, id = "starline")]
+#[pi_plugin_manager::native_plugin(factory, ratatui, id = "starline")]
 impl Plugin for NativeStarlinePlugin {
     type Options = serde_json::Value;
 

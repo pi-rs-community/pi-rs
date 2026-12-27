@@ -14,8 +14,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind, ThreadKey};
 use pi_core::{AbortSignal, Environment};
-use pi_plugin::channel::{ChannelPrincipal, InboundEnvelope, InboundKind, ThreadKey};
 
 use crate::{DaemonError, DurableInbox, InboxClaim};
 

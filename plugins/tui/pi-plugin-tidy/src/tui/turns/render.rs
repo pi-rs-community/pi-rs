@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::PresentationIconSet;
-use pi_plugin::ratatui::style::Style;
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_contract::PresentationIconSet;
+use pi_tui_sdk::style::Style;
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     AttachmentTransform, MarkdownOpts, RenderedBlock, ThemeToken, TranscriptAssistantSegment,
     TranscriptEntry, TranscriptEntryKind, TranscriptToolState, TuiHost, TuiHoverBand, TuiLayoutEnv,
     TuiSpot,
@@ -451,7 +451,7 @@ pub(super) fn apply_open_turn_rail(
             s
         })
         .collect();
-    let new_scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion> = block
+    let new_scroll_regions: Vec<pi_tui_sdk::TuiScrollRegion> = block
         .scroll_regions
         .iter()
         .map(|r| r.shifted(0, col_shift))

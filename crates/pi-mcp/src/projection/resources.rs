@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::future::join_all;
+use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};

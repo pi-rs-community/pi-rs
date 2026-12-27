@@ -5,7 +5,7 @@ use std::{
 };
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-use pi_plugin::{
+use pi_contract::{
     UiCompletion, UiInteraction, UiMultiSelectAction, UiMultiSelectOption, UiMultiSelectRequest,
     UiMultiSelectResponse, UiNode, UiNodeKind, UiTone,
 };

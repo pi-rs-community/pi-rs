@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
+#[cfg(feature = "ratatui")]
+use pi_tui_sdk::TuiFrozenRegistriesExt;
 mod builder;
 mod ephemeral;
 mod generation;
@@ -21,18 +24,20 @@ use pi_agent::{
     AgentStateSnapshot, PreparedAgentConfiguration, PreparedAgentModelConfiguration, PromptInput,
     StreamAssembler,
 };
+use pi_contract::{
+    AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec, ContextParts,
+    InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
+    PluginContextScope, PluginDiagnostic, ProviderError,
+};
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortHandle, AbortSignal, AssistantMessage, ContentBlock, Environment, ImageContent, Message,
     ModelId, ModelSelection, ModelSpec, PluginId, ProviderId, RunId, StreamEvent, TextContent,
     ThinkingBudgets, ThinkingLevel, UserMessage,
 };
-use pi_plugin::{
-    AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec, ContextParts,
-    InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
-    PluginContextScope, PluginDiagnostic, ProviderCallContext, ProviderError, ProviderErrorClass,
-    ProviderRequest, classify_provider_error_message,
+use pi_provider_core::{
+    ProviderCallContext, ProviderErrorClass, ProviderRequest, classify_provider_error_message,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
 
 use crate::builder::ToolSelection;
 use crate::generation::{RuntimeBlueprint, RuntimeGeneration, assemble_prompt, build_generation};
@@ -77,7 +82,7 @@ pub struct RuntimeCompletionRequest {
     pub thinking_budgets: Option<ThinkingBudgets>,
     pub max_output_tokens: Option<u64>,
     /// Request-local cache override; absent preserves provider defaults.
-    pub cache_retention: Option<pi_plugin::CacheRetention>,
+    pub cache_retention: Option<pi_provider_core::CacheRetention>,
     /// Explicit provider routing identity; absent preserves the parent session affinity.
     pub routing_session_id: Option<String>,
 }
@@ -312,7 +317,7 @@ fn parse_command(input: &str) -> Option<(&str, &str)> {
 
 fn completion_result_is_retryable(
     result: &Result<AssistantMessage, RuntimeError>,
-    provider: Option<&dyn pi_plugin::Provider>,
+    provider: Option<&dyn pi_provider_core::Provider>,
 ) -> bool {
     let transient = |text: &str| {
         let text = ProviderError::strip_display_prefix(text);
@@ -354,20 +359,20 @@ impl PiRuntime {
         &self.env
     }
 
-    pub fn execution_origin(&self) -> pi_plugin::SessionExecutionOrigin {
+    pub fn execution_origin(&self) -> pi_contract::SessionExecutionOrigin {
         self.blueprint.execution_origin
     }
 
     /// The immutable unified plugin set used by this generation's Agent and Session hooks.
-    pub fn plugin_driver(&self) -> Arc<pi_plugin::PluginDriver> {
+    pub fn plugin_driver(&self) -> Arc<pi_contract::PluginDriver> {
         Arc::clone(self.current_generation().agent.plugins())
     }
 
     /// Observe failures from both executable hook families in this generation.
     pub fn observe_plugin_diagnostics(
         &self,
-        observer: pi_plugin::PluginDiagnosticObserver,
-    ) -> Vec<pi_plugin::PluginDiagnosticSubscription> {
+        observer: pi_contract::PluginDiagnosticObserver,
+    ) -> Vec<pi_contract::PluginDiagnosticSubscription> {
         let generation = self.current_generation();
         vec![
             generation
@@ -409,16 +414,16 @@ impl PiRuntime {
         self.current_generation().agent.registries().model_specs()
     }
 
-    pub fn presenters(&self) -> Arc<pi_plugin::PresentationRegistry> {
+    pub fn presenters(&self) -> Arc<pi_contract::PresentationRegistry> {
         self.current_generation().agent.registries().presenters()
     }
 
-    pub fn registries(&self) -> Arc<pi_plugin::FrozenRegistries> {
+    pub fn registries(&self) -> Arc<pi_contract::FrozenRegistries> {
         Arc::clone(self.current_generation().agent.registries())
     }
 
     #[cfg(feature = "ratatui")]
-    pub fn tui_registry(&self) -> Arc<pi_plugin::ratatui::TuiRegistry> {
+    pub fn tui_registry(&self) -> Arc<pi_tui_sdk::TuiRegistry> {
         self.current_generation().agent.registries().tui_registry()
     }
 
@@ -430,7 +435,7 @@ impl PiRuntime {
             .available_models()
     }
 
-    pub fn provider_statuses(&self) -> Vec<pi_plugin::ProviderStatus> {
+    pub fn provider_statuses(&self) -> Vec<pi_provider_core::ProviderStatus> {
         self.current_generation()
             .agent
             .registries()
@@ -527,14 +532,14 @@ impl PiRuntime {
         self.current_generation().agent.registries().command_specs()
     }
 
-    pub fn command_completions(&self) -> Vec<pi_plugin::CommandCompletions> {
+    pub fn command_completions(&self) -> Vec<pi_contract::CommandCompletions> {
         self.current_generation()
             .agent
             .registries()
             .command_completions()
     }
 
-    pub fn command_catalog(&self) -> Vec<pi_plugin::CommandCatalogEntry> {
+    pub fn command_catalog(&self) -> Vec<pi_contract::CommandCatalogEntry> {
         self.current_generation()
             .agent
             .registries()
@@ -548,7 +553,7 @@ impl PiRuntime {
             .all_tool_specs()
     }
 
-    pub fn tool_infos(&self) -> Vec<pi_plugin::ToolInfo> {
+    pub fn tool_infos(&self) -> Vec<pi_contract::ToolInfo> {
         self.current_generation().agent.registries().tool_infos()
     }
 
@@ -654,7 +659,7 @@ impl PiRuntime {
         let context =
             CommandContext::with_plugin_context(signal, runtime.plugins().command_context_parts());
         let args = arguments.to_string();
-        pi_plugin::catch_async_unwind(|| command.execute(context, args))
+        pi_contract::catch_async_unwind(|| command.execute(context, args))
             .await
             .map_err(|panic_msg| RuntimeError::Command {
                 command: name.to_string(),
@@ -1254,7 +1259,7 @@ impl PiRuntime {
             )
             .await
             .map_err(|error| match error {
-                pi_plugin::ProviderError::Aborted => RuntimeError::Aborted,
+                pi_contract::ProviderError::Aborted => RuntimeError::Aborted,
                 other => RuntimeError::Provider(other.to_string()),
             })?;
         let mut assembler = StreamAssembler::new();
@@ -1317,7 +1322,7 @@ impl PiRuntime {
             )
             .await
             .map_err(|error| match error {
-                pi_plugin::ProviderError::Aborted => RuntimeError::Aborted,
+                pi_contract::ProviderError::Aborted => RuntimeError::Aborted,
                 other => RuntimeError::Provider(other.to_string()),
             })
     }

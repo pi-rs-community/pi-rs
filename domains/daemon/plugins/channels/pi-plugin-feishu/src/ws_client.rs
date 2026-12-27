@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
-use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
-use pi_plugin::{AbortSignal, PluginError};
+use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
+use pi_contract::{AbortSignal, PluginError};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
@@ -1110,8 +1110,8 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use pi_plugin::AbortHandle;
-    use pi_plugin::channel::{ChannelLogLevel, ChannelLogSink};
+    use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
+    use pi_contract::AbortHandle;
     use serde::Deserialize;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;

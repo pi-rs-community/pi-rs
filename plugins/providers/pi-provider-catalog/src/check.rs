@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use pi_core::{AbortHandle, ModelId, ProviderId};
 use pi_plugin_models::ModelsPlugin;
-use pi_provider::AuthCredentialSource;
+use pi_provider_core::AuthCredentialSource;
 use pi_runtime::PiRuntime;
 use pi_session::InitialModelRequest;
 use serde::Serialize;

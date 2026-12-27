@@ -3,6 +3,14 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use pi_channel_sdk::{
+    ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
+};
+use pi_contract::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+    RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
+    ToolCallBlock, ToolCallEvent, ToolCallPatch,
+};
 use pi_core::{ImageContent, PluginId};
 use pi_daemon_kernel::{
     ApprovalGatePlugin, CheckpointSaveTool, DaemonError, DurableOutbox, InboxClaim,
@@ -10,14 +18,6 @@ use pi_daemon_kernel::{
     SignalOutputTarget, SignalReplyPolicy, read_private_file_bounded,
 };
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
-use pi_plugin::channel::{
-    ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
-};
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
-    ToolCallBlock, ToolCallEvent, ToolCallPatch,
-};
 use pi_plugin_bash::{BashToolOptions, ConfiguredBashPlugin};
 use pi_plugin_edit::EditPlugin;
 use pi_plugin_find::FindPlugin;
@@ -145,13 +145,13 @@ pub(super) struct DaemonSessionPlugin {
     pub(super) bash_options: BashToolOptions,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for DaemonSessionPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(DAEMON_SESSION_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         let is_dream = pi_daemon_kernel::is_dream_thread(&self.bound_thread);
 
         if !is_dream {
@@ -508,7 +508,7 @@ impl DaemonLiveApprovalGatePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for DaemonLiveApprovalGatePlugin {
     fn id(&self) -> PluginId {
         self.inner.id()

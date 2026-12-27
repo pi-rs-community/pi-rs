@@ -17,12 +17,14 @@ required-features = ["native"]
 
 [features]
 default = []
-native = ["pi-plugin/native"]
+native = ["dep:pi-plugin-manager"]
 
 [dependencies]
 base64.workspace = true
 futures.workspace = true
-pi-plugin = { workspace = true, features = ["channel"] }
+pi-channel-sdk.workspace = true
+pi-contract.workspace = true
+pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["channel-abi"] }
 reqwest = { workspace = true, features = ["multipart"] }
 rustls.workspace = true
 schemars.workspace = true

@@ -2,9 +2,7 @@
 
 use std::path::PathBuf;
 
-use pi_daemon_kernel::{
-    RemoteDevicePlatform, RemoteDeviceRecord, RemoteDeviceRole, RemoteScope,
-};
+use pi_daemon_kernel::{RemoteDevicePlatform, RemoteDeviceRecord, RemoteDeviceRole, RemoteScope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

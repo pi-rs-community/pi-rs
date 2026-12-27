@@ -372,7 +372,7 @@ async fn denied_scoped_tool_preserves_spec_but_never_dispatches_or_recovers() {
     let fixture = Fixture::new(false).await;
     let (owner, _source, pool) = fixture.prepare().await;
     fixture.replies(&[Reply::Status(404)]);
-    let (_, registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![pool.plugin()])
         .unwrap();
     let original = &pool.inner.tools[0];

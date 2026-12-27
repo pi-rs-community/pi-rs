@@ -1,6 +1,6 @@
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use pi_plugin::{UiInteraction, UiMouseEvent, UiMouseEventKind, UiMouseResult, UiNode, UiRegion};
+use pi_contract::{UiInteraction, UiMouseEvent, UiMouseEventKind, UiMouseResult, UiNode, UiRegion};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
 
@@ -227,7 +227,7 @@ fn replacement_hiding_retirement_and_timeout_cancel_the_gesture_without_clicking
         let (id, _, _) = app.request();
         match action {
             "replace" => {
-                if let pi_plugin::UiNodeKind::Custom { instance_id, .. } =
+                if let pi_contract::UiNodeKind::Custom { instance_id, .. } =
                     &mut app.frame.regions[0].root.kind
                 {
                     *instance_id = "replacement".into();
@@ -236,7 +236,7 @@ fn replacement_hiding_retirement_and_timeout_cancel_the_gesture_without_clicking
                 app.exchange();
             }
             "hide" => {
-                app.frame.regions[0].overlay = Some(pi_plugin::UiOverlayOptions {
+                app.frame.regions[0].overlay = Some(pi_contract::UiOverlayOptions {
                     hidden: true,
                     ..Default::default()
                 });
@@ -373,7 +373,7 @@ fn pressing_a_setting_may_reflow_its_description_without_losing_release_and_clic
             ..Default::default()
         },
     );
-    if let pi_plugin::UiNodeKind::Custom { lines, .. } = &mut app.frame.regions[0].root.kind {
+    if let pi_contract::UiNodeKind::Custom { lines, .. } = &mut app.frame.regions[0].root.kind {
         lines.push("the selected setting has a longer description".into());
     }
     app.frame.revision += 1;
@@ -434,11 +434,11 @@ fn non_modal_capturing_overlay_captures_keys_and_inside_clicks_while_footer_clic
                     "instanceId": "bubble-1"
                 }))
                 .unwrap(),
-                overlay: Some(pi_plugin::UiOverlayOptions {
+                overlay: Some(pi_contract::UiOverlayOptions {
                     width: Some(20),
                     modal: false,
                     non_capturing: false,
-                    anchor: pi_plugin::UiOverlayAnchor::BottomLeft,
+                    anchor: pi_contract::UiOverlayAnchor::BottomLeft,
                     offset_x: 0,
                     offset_y: -1,
                     ..Default::default()
@@ -522,7 +522,7 @@ fn non_modal_capturing_overlay_captures_keys_and_inside_clicks_while_footer_clic
     surface.handle_request(
         SurfaceRequest::Command(
             "starline".into(),
-            pi_plugin::UiCommand::Surface(pi_plugin::UiSurfaceCommand::MouseResult {
+            pi_contract::UiCommand::Surface(pi_contract::UiSurfaceCommand::MouseResult {
                 id,
                 result: UiMouseResult {
                     handled: true,
@@ -555,7 +555,7 @@ fn non_modal_capturing_overlay_captures_keys_and_inside_clicks_while_footer_clic
     surface.handle_request(
         SurfaceRequest::Command(
             "starline".into(),
-            pi_plugin::UiCommand::Surface(pi_plugin::UiSurfaceCommand::MouseResult {
+            pi_contract::UiCommand::Surface(pi_contract::UiSurfaceCommand::MouseResult {
                 id,
                 result: UiMouseResult {
                     handled: true,
@@ -578,7 +578,7 @@ fn non_modal_capturing_overlay_captures_keys_and_inside_clicks_while_footer_clic
     surface.handle_request(
         SurfaceRequest::Command(
             "starline".into(),
-            pi_plugin::UiCommand::Surface(pi_plugin::UiSurfaceCommand::MouseResult {
+            pi_contract::UiCommand::Surface(pi_contract::UiSurfaceCommand::MouseResult {
                 id,
                 result: UiMouseResult {
                     handled: true,

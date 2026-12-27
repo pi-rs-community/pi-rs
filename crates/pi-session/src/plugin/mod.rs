@@ -1,5 +1,5 @@
 //! Session lifecycle values are defined by pi-plugin.
-pub use pi_plugin::{
+pub use pi_contract::{
     PluginError, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionBeforeForkEvent,
     SessionBeforeForkResult, SessionBeforeSwitchEvent, SessionBeforeSwitchResult,
     SessionBeforeTreeEvent, SessionBeforeTreeResult, SessionCompactEvent,

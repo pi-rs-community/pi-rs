@@ -2,7 +2,7 @@
 use crate::tui::state::App;
 use crate::tui::transcript::TranscriptItem;
 use crate::tui::{ShellState, ToolState};
-use pi_plugin::UiTranscriptItem;
+use pi_contract::UiTranscriptItem;
 use serde_json::json;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -47,7 +47,7 @@ pub(in crate::tui) fn snapshot(app: &App) -> Vec<UiTranscriptItem> {
                         && app.host.presenters.has_message_presenter(custom_type)
                     {
                         app.host.presenters
-                            .present_custom_message(&pi_plugin::MessagePresentationContext {
+                            .present_custom_message(&pi_contract::MessagePresentationContext {
                                 custom_type,
                                 entry,
                                 fallback,
@@ -105,7 +105,7 @@ pub(in crate::tui) fn snapshot(app: &App) -> Vec<UiTranscriptItem> {
                         });
                     let base_presentation = if app.host.presenters.has_tool_presenter(name) {
                         app.host.presenters
-                            .present_tool(&pi_plugin::ToolPresentationContext {
+                            .present_tool(&pi_contract::ToolPresentationContext {
                                 tool_call_id: id,
                                 tool_name: name,
                                 args: &args,
@@ -128,7 +128,7 @@ pub(in crate::tui) fn snapshot(app: &App) -> Vec<UiTranscriptItem> {
                     } else {
                         None
                     };
-                    let activity = pi_plugin::ActivityLookup::by_tool_call(&app.session.activities, id);
+                    let activity = pi_contract::ActivityLookup::by_tool_call(&app.session.activities, id);
                     json!({
                         "kind": "tool",
                         "toolCallId": id.as_str(),

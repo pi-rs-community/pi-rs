@@ -1,18 +1,19 @@
 //! Cancellation before a provider yields a stream, through the public Agent boundary.
 
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::{
     Agent, AgentLoopStop, AgentLoopTurnUpdate, AgentOptions, AgentRuntime, FnTurnControl, StreamFn,
 };
+use pi_contract::{
+    AgentPluginContext, Plugin, PluginError, RegistriesBuilder, ToolCallEvent, ToolCallPatch,
+};
 use pi_core::{
     AgentEvent, Message, ModelSpec, PluginId, StopReason, ThinkingLevel, ToolCall, Usage,
 };
-use pi_plugin::{
-    AgentPluginContext, Plugin, PluginError, ProviderPlugin, ProviderRegisterContext,
-    RegistriesBuilder, ToolCallEvent, ToolCallPatch,
-};
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_test_support::{
     RawValueExt, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json,
 };
@@ -20,13 +21,13 @@ use tokio::sync::Notify;
 
 struct Catalog;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for Catalog {
     fn id(&self) -> PluginId {
         PluginId::new("cancellation-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "openai-completions");
         model.reasoning = true;
         context.register_model(model)?;
@@ -39,7 +40,7 @@ impl ProviderPlugin for Catalog {
 #[tokio::test]
 async fn abort_during_tool_preparation_preserves_error_details_and_current_next_turn_metadata() {
     struct PendingToolCall(Arc<Notify>);
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for PendingToolCall {
         fn id(&self) -> PluginId {
             PluginId::new("pending-tool-call")

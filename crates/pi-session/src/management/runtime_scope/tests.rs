@@ -463,12 +463,12 @@ async fn scope_context_survives_delayed_reload_while_plain_handle_retires_and_ac
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    use pi_core::PluginId;
-    use pi_plugin::{
+    use pi_contract::{
         ActivityId, ActivitySnapshot, ActivityStatus, Plugin, PluginContextError, PluginError,
         PresentationMode, ScopeContext, SessionContext, SessionPluginContext, SessionShutdownEvent,
         SessionShutdownReason, SessionStartEvent, SessionStartReason,
     };
+    use pi_core::PluginId;
     use pi_session::{PiPluginContext, PluginContextBinding};
 
     #[derive(Default)]
@@ -478,7 +478,7 @@ async fn scope_context_survives_delayed_reload_while_plain_handle_retires_and_ac
         shutdown_entered: Notify,
         release_shutdown: Notify,
         g2_started: AtomicBool,
-        g1_registries_weak: Mutex<Option<std::sync::Weak<pi_plugin::FrozenRegistries>>>,
+        g1_registries_weak: Mutex<Option<std::sync::Weak<pi_contract::FrozenRegistries>>>,
     }
 
     struct ScopeProbePlugin {
@@ -486,7 +486,7 @@ async fn scope_context_survives_delayed_reload_while_plain_handle_retires_and_ac
         shared: Arc<Shared>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for ScopeProbePlugin {
         fn id(&self) -> PluginId {
             PluginId::new("scope-probe")
@@ -556,7 +556,7 @@ async fn scope_context_survives_delayed_reload_while_plain_handle_retires_and_ac
                 let runtime = request
                     .generation_overlay
                     .apply_to(PiRuntime::builder())
-                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
                     .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         "ok".into(),
                     )]))
@@ -674,11 +674,11 @@ async fn scope_context_survives_delayed_reload_while_plain_handle_retires_and_ac
 async fn failed_reload_keeps_scope_live_while_new_session_closes_scope_and_clears_activities() {
     use std::sync::atomic::AtomicBool;
 
-    use pi_core::PluginId;
-    use pi_plugin::{
+    use pi_contract::{
         ActivityId, ActivitySnapshot, ActivityStatus, Plugin, PluginContextError, PluginError,
         PresentationMode, ScopeContext, SessionPluginContext, SessionStartEvent,
     };
+    use pi_core::PluginId;
     use pi_session::{PiPluginContext, PluginContextBinding};
 
     #[derive(Default)]
@@ -691,7 +691,7 @@ async fn failed_reload_keeps_scope_live_while_new_session_closes_scope_and_clear
         state: Arc<ProbeState>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for CapturePlugin {
         fn id(&self) -> PluginId {
             PluginId::new("capture-scope")
@@ -749,7 +749,7 @@ async fn failed_reload_keeps_scope_live_while_new_session_closes_scope_and_clear
                 let runtime = request
                     .generation_overlay
                     .apply_to(PiRuntime::builder())
-                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
                     .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         "ok".into(),
                     )]))

@@ -1,15 +1,16 @@
 //! Scoped, in-memory sessions. Reuses Agent's tool loop, not a second engine.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::sync::Arc;
 
 use pi_agent::{
     Agent, AgentLoopStop, AgentLoopTurnUpdate, AgentOptions, AgentRuntime, AgentTurnContext,
     FnTurnControl,
 };
-use pi_core::{AbortSignal, Message, ModelSelection, Usage};
-use pi_plugin::{
+use pi_contract::{
     EphemeralSessionOutcome, EphemeralSessionRequest, EphemeralSessionStatus, PluginDriver,
 };
+use pi_core::{AbortSignal, Message, ModelSelection, Usage};
 
 use crate::{PiRuntime, RuntimeError};
 
@@ -65,8 +66,8 @@ impl PiRuntime {
         // registrations stay in the immutable parent generation.
         let plugins = PluginDriver::new_with_context(
             request.plugins,
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 self.env().clone(),
             ),
         )

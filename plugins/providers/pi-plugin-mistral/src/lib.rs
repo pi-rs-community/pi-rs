@@ -12,29 +12,30 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
+use pi_contract::ProviderError;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, Environment, Message, ModelInput, PluginId, ProviderId,
     ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel, ToolCallId,
     Usage,
 };
-use pi_plugin::{
-    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
-    ProviderPlugin, ProviderRegisterContext, ProviderRequest, ProviderStream,
+use pi_provider_core::{
+    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
+    ProviderRegisterContext, ProviderRequest, ProviderStream,
 };
-use pi_provider::{
+use pi_provider_core::{
     HttpTransport, ReqwestTransport, SseDecoder, TransformTarget, TransportError, insert_header,
     post_json_with_provider_hooks, read_error_response, resolve_cache_retention,
     transform_messages,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 mod raw_payload_adapter {
     use std::sync::Arc;
 
+    use pi_contract::ProviderError;
     use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -53,10 +54,10 @@ pub struct MistralPlugin {
 impl MistralPlugin {
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |credential| {
@@ -112,13 +113,13 @@ impl MistralPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for MistralPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("mistral-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(catalog::mistral_shared_models())?;
         Ok(())
@@ -387,7 +388,7 @@ pub(crate) fn request_body_with_env(
                 .tools
                 .iter()
                 .map(|tool| {
-                    let strict = pi_provider::resolve_json_schema_sampling(tool, supports)
+                    let strict = pi_provider_core::resolve_json_schema_sampling(tool, supports)
                         .map_err(ProviderError::Protocol)?;
                     let parameters: Value = serde_json::from_str(tool.parameters.get())
                         .map_err(|error| ProviderError::Protocol(error.to_string()))?;
@@ -622,7 +623,7 @@ fn mistral_endpoint(base: &str) -> String {
 fn mistral_stream(
     provider: ProviderId,
     model: pi_core::ModelId,
-    mut body: pi_provider::HttpBodyStream,
+    mut body: pi_provider_core::HttpBodyStream,
     signal: AbortSignal,
 ) -> ProviderStream {
     Box::pin(stream! {
@@ -1132,8 +1133,8 @@ mod tests {
 
     use futures::{StreamExt, stream};
     use pi_core::{AbortHandle, AnyModelSpec, ModelId, ModelSpec, ToolSpec};
-    use pi_plugin::ProviderCallContext;
-    use pi_provider::{
+    use pi_provider_core::ProviderCallContext;
+    use pi_provider_core::{
         CredentialKind, CredentialSource, HttpResponse, ProviderCredential, TransportError,
     };
 
@@ -1216,9 +1217,9 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::copy_from_slice(
-                    self.response.as_bytes(),
-                ))])),
+                body: Box::pin(stream::iter([Ok(
+                    pi_provider_core::Bytes::copy_from_slice(self.response.as_bytes()),
+                )])),
             })
         }
     }
@@ -1325,14 +1326,14 @@ mod tests {
     #[test]
     fn request_cache_override_disables_cache_key() {
         let mut req = request("magistral-medium-latest");
-        req.cache_retention = Some(pi_plugin::CacheRetention::None);
+        req.cache_retention = Some(pi_provider_core::CacheRetention::None);
         assert!(
             request_body(&req)
                 .unwrap()
                 .get("prompt_cache_key")
                 .is_none()
         );
-        req.cache_retention = Some(pi_plugin::CacheRetention::Short);
+        req.cache_retention = Some(pi_provider_core::CacheRetention::Short);
         assert_eq!(request_body(&req).unwrap()["prompt_cache_key"], "session-1");
     }
 

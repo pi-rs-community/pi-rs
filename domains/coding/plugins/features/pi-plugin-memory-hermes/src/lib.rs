@@ -22,12 +22,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pi_core::{AbortHandle, PluginId, RunId};
-use pi_plugin::{
+use pi_contract::{
     AgentEndEvent, AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, MessageEndEvent, MessageEndPatch, NoticeLevel, Plugin, PluginError,
     RegisterContext, ToolCallBlock, ToolCallEvent, ToolCallPatch, TurnEndEvent,
 };
+use pi_core::{AbortHandle, PluginId, RunId};
 use pi_session::{
     SessionBeforeCompactEvent, SessionPluginContext, SessionShutdownEvent, SessionShutdownReason,
     SessionStartEvent,
@@ -150,14 +150,14 @@ pub fn has_trust_requiring_project_skills(cwd: &Path) -> bool {
     skills::has_trust_requiring_project_skills(cwd)
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for HermesMemoryPlugin {
     type Options = HermesMemoryOptions;
 
     fn prepare(
-        context: &pi_plugin::PrepareContext,
+        context: &pi_contract::PrepareContext,
         options: Self::Options,
-    ) -> pi_plugin::PrepareResult<Option<Self>> {
+    ) -> pi_contract::PrepareResult<Option<Self>> {
         preparation::prepare(context, options)
     }
 
@@ -165,7 +165,7 @@ impl Plugin for HermesMemoryPlugin {
         PluginId::new(HERMES_MEMORY_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         curator::register(
             context,
             Arc::clone(&self.skills),
@@ -204,7 +204,7 @@ impl Plugin for HermesMemoryPlugin {
             .require_cwd()
             .map_err(|error| hook_error(self, "agent_start", error))?;
         let activity = if context.session.execution_origin().ok()
-            == Some(pi_plugin::SessionExecutionOrigin::User)
+            == Some(pi_contract::SessionExecutionOrigin::User)
         {
             self.skills
                 .curator_targets(&cwd)
@@ -281,7 +281,7 @@ impl Plugin for HermesMemoryPlugin {
         }
         self.skills.bind_project(&cwd);
         let is_subagent =
-            context.session.execution_origin()? == pi_plugin::SessionExecutionOrigin::Subagent;
+            context.session.execution_origin()? == pi_contract::SessionExecutionOrigin::Subagent;
         let mut prompt_contributions = self.core_memory.prompt_contributions();
         if let Some(external_session_block) = self.coordinator.cached_system_contribution() {
             prompt_contributions.push(external_session_block);
@@ -366,7 +366,7 @@ impl Plugin for HermesMemoryPlugin {
         event: ToolCallEvent,
     ) -> Result<ToolCallPatch, PluginError> {
         if event.tool_call.name == "memory"
-            && context.session.execution_origin()? == pi_plugin::SessionExecutionOrigin::Subagent
+            && context.session.execution_origin()? == pi_contract::SessionExecutionOrigin::Subagent
         {
             return Ok(ToolCallPatch {
                 arguments: None,
@@ -383,8 +383,8 @@ impl Plugin for HermesMemoryPlugin {
     async fn tool_result(
         &self,
         context: AgentPluginContext,
-        event: pi_plugin::ToolResultEvent,
-    ) -> Result<pi_plugin::ToolResultPatch, PluginError> {
+        event: pi_contract::ToolResultEvent,
+    ) -> Result<pi_contract::ToolResultPatch, PluginError> {
         if !event.result.is_error
             && matches!(event.tool_call.name.as_str(), "read" | "read_file")
             && let Some(cwd) = context.cwd()
@@ -401,7 +401,7 @@ impl Plugin for HermesMemoryPlugin {
                 }
             }
         }
-        Ok(pi_plugin::ToolResultPatch::default())
+        Ok(pi_contract::ToolResultPatch::default())
     }
 
     async fn message_end(
@@ -411,7 +411,7 @@ impl Plugin for HermesMemoryPlugin {
     ) -> Result<MessageEndPatch, PluginError> {
         let session_id = context.session.id()?;
         if matches!(event.message, pi_core::Message::User(_))
-            && context.session.execution_origin()? == pi_plugin::SessionExecutionOrigin::User
+            && context.session.execution_origin()? == pi_contract::SessionExecutionOrigin::User
         {
             let memory_active = context
                 .session
@@ -429,9 +429,9 @@ impl Plugin for HermesMemoryPlugin {
         &self,
         context: AgentPluginContext,
         event: TurnEndEvent,
-    ) -> Result<pi_plugin::BoundaryResult, PluginError> {
-        if context.session.execution_origin()? != pi_plugin::SessionExecutionOrigin::User {
-            return Ok(pi_plugin::BoundaryResult::default());
+    ) -> Result<pi_contract::BoundaryResult, PluginError> {
+        if context.session.execution_origin()? != pi_contract::SessionExecutionOrigin::User {
+            return Ok(pi_contract::BoundaryResult::default());
         }
         let used_skill_manage = event
             .message
@@ -454,7 +454,7 @@ impl Plugin for HermesMemoryPlugin {
             used_skill_manage,
             final_response,
         );
-        Ok(pi_plugin::BoundaryResult::default())
+        Ok(pi_contract::BoundaryResult::default())
     }
 
     async fn agent_settled(
@@ -462,7 +462,7 @@ impl Plugin for HermesMemoryPlugin {
         context: AgentPluginContext,
         event: AgentSettledEvent,
     ) -> Result<(), PluginError> {
-        if context.session.execution_origin()? != pi_plugin::SessionExecutionOrigin::User {
+        if context.session.execution_origin()? != pi_contract::SessionExecutionOrigin::User {
             return Ok(());
         }
         if !event.aborted && self.coordinator.has_external() {
@@ -542,14 +542,14 @@ impl Plugin for HermesMemoryPlugin {
                 cwd: cwd.clone(),
                 agent_dir: self.core_memory.agent_dir().to_path_buf(),
                 is_subagent: context.session.execution_origin()?
-                    == pi_plugin::SessionExecutionOrigin::Subagent,
+                    == pi_contract::SessionExecutionOrigin::Subagent,
             };
             if let Some(warning) = self.coordinator.on_session_start(&init).await {
                 let _ = context.ui.notify(NoticeLevel::Warning, warning);
             }
         }
         if self.config.curator.enabled
-            && context.session.execution_origin()? == pi_plugin::SessionExecutionOrigin::User
+            && context.session.execution_origin()? == pi_contract::SessionExecutionOrigin::User
         {
             let mut worker = self
                 .curator_worker
@@ -588,7 +588,7 @@ impl Plugin for HermesMemoryPlugin {
             user_turn_count,
             self.config.nudge_interval,
         );
-        if context.session.execution_origin()? == pi_plugin::SessionExecutionOrigin::User {
+        if context.session.execution_origin()? == pi_contract::SessionExecutionOrigin::User {
             self.schedule_backfill(context);
         }
         Ok(())
@@ -629,7 +629,7 @@ impl Plugin for HermesMemoryPlugin {
         }
         if self.config.flush_on_compact
             && context.session.execution_origin().map_err(session_error)?
-                == pi_plugin::SessionExecutionOrigin::User
+                == pi_contract::SessionExecutionOrigin::User
         {
             let user_turns = self.review.user_turns(&context.identity().id);
             if let Ok(snapshot) = context.session.snapshot() {
@@ -685,7 +685,7 @@ impl Plugin for HermesMemoryPlugin {
         if self.config.flush_on_shutdown
             && event.reason != SessionShutdownReason::Reload
             && context.session.execution_origin().map_err(session_error)?
-                == pi_plugin::SessionExecutionOrigin::User
+                == pi_contract::SessionExecutionOrigin::User
         {
             let user_turns = self.review.user_turns(&context.identity().id);
             if let Ok(snapshot) = context.session.snapshot() {
@@ -927,7 +927,7 @@ fn latest_user_prompt(messages: &[pi_core::Message]) -> Option<String> {
     })
 }
 
-fn latest_turn_pair(snapshot: &pi_plugin::SessionSnapshot) -> Option<(String, String)> {
+fn latest_turn_pair(snapshot: &pi_contract::SessionSnapshot) -> Option<(String, String)> {
     let mut assistant = None;
     let mut user = None;
     for entry in snapshot.branch().iter().rev() {
@@ -980,7 +980,7 @@ fn latest_turn_pair(snapshot: &pi_plugin::SessionSnapshot) -> Option<(String, St
     Some((user?, assistant?))
 }
 
-fn recent_messages_for_pre_compress(snapshot: &pi_plugin::SessionSnapshot) -> Vec<String> {
+fn recent_messages_for_pre_compress(snapshot: &pi_contract::SessionSnapshot) -> Vec<String> {
     let mut lines = Vec::new();
     for entry in snapshot.branch().iter().rev().take(20) {
         let Ok(raw) = parse_json::<serde_json::Value>(entry.raw()) else {

@@ -8,8 +8,8 @@ mod sqlite;
 
 use std::path::PathBuf;
 
+use pi_contract::SessionSnapshot;
 use pi_core::AbortSignal;
-use pi_plugin::SessionSnapshot;
 
 use crate::model::{MemoryIndexRecord, StoreError};
 use sqlite::SqliteEngine;

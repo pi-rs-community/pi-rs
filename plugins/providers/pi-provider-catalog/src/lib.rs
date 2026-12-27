@@ -32,7 +32,7 @@ pub use oauth::{
     BuiltinOAuthRefresher, builtin_credential_source, builtin_credential_source_with_precedence,
     provider_environment_variables, read_environment_credential,
 };
-pub use pi_provider::{
+pub use pi_provider_core::{
     AuthCredentialSource, CredentialPrecedence, CredentialRepository, CredentialStore, EnvLookup,
     OAuthRefreshFuture, OAuthRefresher, StoredCredential, map_env_lookup, pkce_s256_challenge,
     process_env_lookup,

@@ -11,16 +11,16 @@ use pi_bench::{
 use pi_cli::bench_support::{
     TranscriptBenchHarness, discover_session_choices_count, latest_context_usage_tokens,
 };
+use pi_contract::PluginId;
 use pi_core::{
     AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason, TextContent,
     ToolCallId, ToolResultMessage, Usage, UserMessage,
 };
-use pi_plugin::PluginId;
-use pi_plugin::ratatui::{TuiOverlayLauncher, TuiRegistryBuilder};
 use pi_plugin_tidy::TidyPlugin;
 use pi_session::{
     AgentMessage, MAIN_LANE, SessionEntry, SessionHeader, SessionMutation, SessionRecord,
 };
+use pi_tui_sdk::{TuiOverlayLauncher, TuiRegistryBuilder};
 use tempfile::TempDir;
 
 const TIMESTAMP_MS: i64 = 1_793_001_600_123;

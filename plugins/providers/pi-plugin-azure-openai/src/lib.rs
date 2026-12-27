@@ -10,22 +10,23 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
-};
 use pi_plugin_openai::responses;
-use pi_provider::{
+use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header, post_json_with_provider_hooks,
     read_error_response,
+};
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
+    ProviderRequest, ProviderStream,
 };
 
 mod raw_payload_adapter {
     use std::sync::Arc;
 
+    use pi_contract::ProviderError;
     use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -45,7 +46,7 @@ pub struct AzureOpenAiPlugin {
 impl AzureOpenAiPlugin {
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         self.provider = credential_provider(
@@ -67,8 +68,8 @@ impl AzureOpenAiPlugin {
     /// Rust provider id as a fallback for existing auth stores.
     pub fn with_credential_sources(
         self,
-        canonical: Arc<dyn pi_provider::CredentialSource>,
-        compatibility: Arc<dyn pi_provider::CredentialSource>,
+        canonical: Arc<dyn pi_provider_core::CredentialSource>,
+        compatibility: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         self.with_credential_source(
@@ -169,13 +170,13 @@ impl AzureOpenAiPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for AzureOpenAiPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("azure-openai-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_provider(self.canonical_provider.clone())?;
         context.register_shared_models(catalog::azure_canonical_and_compat_shared_models())?;
@@ -184,15 +185,15 @@ impl ProviderPlugin for AzureOpenAiPlugin {
 }
 
 struct FirstCredentialSource {
-    sources: [Arc<dyn pi_provider::CredentialSource>; 2],
+    sources: [Arc<dyn pi_provider_core::CredentialSource>; 2],
 }
 
 #[async_trait]
-impl pi_provider::CredentialSource for FirstCredentialSource {
+impl pi_provider_core::CredentialSource for FirstCredentialSource {
     async fn check(
         &self,
         signal: &AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+    ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
         for source in &self.sources {
             if let Some(credential) = source.check(signal).await? {
                 return Ok(Some(credential));
@@ -204,7 +205,7 @@ impl pi_provider::CredentialSource for FirstCredentialSource {
     async fn resolve(
         &self,
         signal: &AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+    ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
         for source in &self.sources {
             if let Some(credential) = source.resolve(signal).await? {
                 return Ok(Some(credential));
@@ -216,11 +217,11 @@ impl pi_provider::CredentialSource for FirstCredentialSource {
 
 fn credential_provider(
     initial: Arc<dyn Provider>,
-    source: Arc<dyn pi_provider::CredentialSource>,
+    source: Arc<dyn pi_provider_core::CredentialSource>,
     transport: Arc<dyn HttpTransport>,
     provider_id: &'static str,
 ) -> Arc<dyn Provider> {
-    Arc::new(pi_provider::CredentialProvider::new(
+    Arc::new(pi_provider_core::CredentialProvider::new(
         initial,
         source,
         move |credential| {
@@ -630,8 +631,8 @@ mod tests {
 
     use futures::{StreamExt, stream};
     use pi_core::{AbortHandle, AnyModelSpec, ModelId, ModelSpec, StreamEvent, ThinkingLevel};
-    use pi_plugin::ProviderCallContext;
-    use pi_provider::{
+    use pi_provider_core::ProviderCallContext;
+    use pi_provider_core::{
         CredentialKind, CredentialSource, HttpResponse, ProviderCredential, TransportError,
     };
     use serde_json::Value;
@@ -708,7 +709,7 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                body: Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
                     b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
                 ))])),
             })
@@ -933,7 +934,7 @@ mod tests {
             thinking_level: ThinkingLevel::Off,
             thinking_budgets: None,
             max_output_tokens: Some(100),
-            cache_retention: Some(pi_plugin::CacheRetention::Long),
+            cache_retention: Some(pi_provider_core::CacheRetention::Long),
             headers: BTreeMap::new(),
             sampling_params: BTreeMap::new(),
             session_id: Some("sess-1".into()),

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::AgentPluginContext;
 pub use pi_permissions::risk::{
     DeterministicPolicyOutcome, PolicyDecision, detect_builtin_high_risk, intersect_permission_mode,
 };
@@ -11,7 +12,6 @@ use pi_permissions::risk::{
     finalize_ask, is_core_readonly_builtin, is_owner_always_allowed_builtin,
     is_owner_readonly_first_party_builtin, summarize_snippet,
 };
-use pi_plugin::AgentPluginContext;
 use serde_json::Value;
 
 use super::home_guard::{

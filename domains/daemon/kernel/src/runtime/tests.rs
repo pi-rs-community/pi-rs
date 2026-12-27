@@ -3,7 +3,7 @@ mod supervisor_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use pi_plugin::AbortHandle;
+    use pi_contract::AbortHandle;
 
     use super::super::supervisor::*;
     use crate::DaemonError;
@@ -169,7 +169,7 @@ mod webhook_channel_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelPluginDriver, ChannelPrincipal, ChannelRuntimeContext, InboundKind, InboxReceipt,
         OutboundLevel, ThreadContextMessage, ThreadKey,
     };
@@ -433,7 +433,7 @@ mod webhook_channel_tests {
         let drop_receipt: InboxReceipt = serde_json::from_str(&drop_body).unwrap();
         assert!(drop_receipt.ignored);
 
-        let (_abort, signal) = pi_plugin::AbortHandle::new();
+        let (_abort, signal) = pi_contract::AbortHandle::new();
         let history_after_drop = driver
             .read_thread_context(&webhook_thread, 50, signal.clone())
             .await
@@ -478,7 +478,7 @@ mod webhook_channel_tests {
             });
         }
         plugin.seed_thread_context(webhook_thread.clone(), overflow);
-        let (_abort2, signal2) = pi_plugin::AbortHandle::new();
+        let (_abort2, signal2) = pi_contract::AbortHandle::new();
         let bounded = driver
             .read_thread_context(&webhook_thread, MAX_WEBHOOK_THREAD_HISTORY + 50, signal2)
             .await
@@ -493,7 +493,7 @@ mod webhook_channel_tests {
     async fn webhook_signals_endpoint_requires_bearer_emits_observed_signal_and_keeps_legacy_inbox_unchanged()
      {
         use async_trait::async_trait;
-        use pi_plugin::channel::{InboundEnvelope, InboxAdmitError, InboxSink};
+        use pi_channel_sdk::{InboundEnvelope, InboxAdmitError, InboxSink};
 
         struct RecordingInbox {
             inner: DurableInbox,
@@ -716,7 +716,7 @@ mod webhook_channel_tests {
         use std::collections::VecDeque;
 
         use async_trait::async_trait;
-        use pi_plugin::channel::{InboundEnvelope, InboxAdmitError, InboxSink};
+        use pi_channel_sdk::{InboundEnvelope, InboxAdmitError, InboxSink};
 
         struct ScriptedInbox {
             receipts: Mutex<VecDeque<InboxReceipt>>,
@@ -803,7 +803,7 @@ mod engine_tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelPrincipal, ControlAction, InboundEnvelope, InboundKind, InboxSink, ThreadKey,
     };
     use tokio::sync::Notify;
@@ -1009,12 +1009,12 @@ mod engine_tests {
 
     struct ControlSpyHost {
         control_calls: Mutex<Vec<(ThreadKey, ControlAction, DaemonControlContext, i64)>>,
-        reply_to_return: Mutex<pi_plugin::channel::ControlReply>,
+        reply_to_return: Mutex<pi_channel_sdk::ControlReply>,
         delay: Duration,
     }
 
     impl ControlSpyHost {
-        fn new(reply: pi_plugin::channel::ControlReply) -> Self {
+        fn new(reply: pi_channel_sdk::ControlReply) -> Self {
             Self {
                 control_calls: Mutex::new(Vec::new()),
                 reply_to_return: Mutex::new(reply),
@@ -1122,7 +1122,7 @@ mod engine_tests {
             action: ControlAction,
             ctx: &DaemonControlContext,
             now_ms: i64,
-        ) -> Result<pi_plugin::channel::ControlReply, DaemonError> {
+        ) -> Result<pi_channel_sdk::ControlReply, DaemonError> {
             self.control_calls
                 .lock()
                 .unwrap()
@@ -1138,8 +1138,8 @@ mod engine_tests {
         }
     }
 
-    fn sample_panel(badge: &str) -> pi_plugin::channel::ControlPanel {
-        use pi_plugin::channel::{
+    fn sample_panel(badge: &str) -> pi_channel_sdk::ControlPanel {
+        use pi_channel_sdk::{
             ControlPanel, ControlPanelButton, ControlPanelRow, OutboundButtonStyle,
         };
 
@@ -1162,7 +1162,7 @@ mod engine_tests {
 
     #[tokio::test]
     async fn non_owner_panel_action_and_command_are_ignored_with_zero_host_calls() {
-        use pi_plugin::channel::{ControlReply, ControlToast, ControlToastLevel};
+        use pi_channel_sdk::{ControlReply, ControlToast, ControlToastLevel};
 
         let sandbox = tempfile::tempdir().expect("tempdir");
         let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
@@ -1244,7 +1244,7 @@ mod engine_tests {
     #[tokio::test]
     async fn owner_panel_action_returns_sync_reply_without_enqueuing_inbox_and_deduplicates_within_60s()
      {
-        use pi_plugin::channel::{ControlReply, ControlToast, ControlToastLevel};
+        use pi_channel_sdk::{ControlReply, ControlToast, ControlToastLevel};
 
         let sandbox = tempfile::tempdir().expect("tempdir");
         let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
@@ -1323,7 +1323,7 @@ mod engine_tests {
 
     #[tokio::test]
     async fn owner_control_command_enqueues_outbox_panel_directly_without_inbox_claim() {
-        use pi_plugin::channel::ControlReply;
+        use pi_channel_sdk::ControlReply;
 
         let sandbox = tempfile::tempdir().expect("tempdir");
         let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
@@ -1394,7 +1394,7 @@ mod engine_tests {
 
     #[tokio::test]
     async fn slow_control_action_times_out_within_2_5s_returning_warning_toast() {
-        use pi_plugin::channel::{ControlReply, ControlToastLevel};
+        use pi_channel_sdk::{ControlReply, ControlToastLevel};
 
         let sandbox = tempfile::tempdir().expect("tempdir");
         let dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).expect("open daemon dir");
@@ -1446,12 +1446,12 @@ mod engine_tests {
 
     #[tokio::test]
     async fn daemon_engine_wires_log_writer_and_dispatches_control_command_end_to_end() {
-        use pi_plugin::channel::{ChannelLogLevel, ChannelPlugin, ControlReply, OutboundDelivery};
+        use pi_channel_sdk::{ChannelLogLevel, ChannelPlugin, ControlReply, OutboundDelivery};
 
         use crate::storage::{DaemonLogOptions, DaemonLogWriter};
 
         struct PanelTestChannel {
-            runtime_capture: Mutex<Option<pi_plugin::channel::ChannelRuntimeContext>>,
+            runtime_capture: Mutex<Option<pi_channel_sdk::ChannelRuntimeContext>>,
             started: Arc<Notify>,
             delivered: Mutex<Vec<OutboundDelivery>>,
             delivered_notify: Arc<Notify>,
@@ -1478,9 +1478,9 @@ mod engine_tests {
 
             async fn start(
                 &self,
-                runtime: pi_plugin::channel::ChannelRuntimeContext,
+                runtime: pi_channel_sdk::ChannelRuntimeContext,
                 cancel: AbortSignal,
-            ) -> Result<(), pi_plugin::PluginError> {
+            ) -> Result<(), pi_contract::PluginError> {
                 runtime.log(
                     ChannelLogLevel::Info,
                     "feishu.ws",
@@ -1496,13 +1496,11 @@ mod engine_tests {
                 &self,
                 item: OutboundDelivery,
                 _signal: AbortSignal,
-            ) -> Result<pi_plugin::channel::OutboundReceipt, pi_plugin::channel::ChannelDeliveryError>
+            ) -> Result<pi_channel_sdk::OutboundReceipt, pi_channel_sdk::ChannelDeliveryError>
             {
                 self.delivered.lock().unwrap().push(item);
                 self.delivered_notify.notify_waiters();
-                Ok(pi_plugin::channel::OutboundReceipt::with_message_id(
-                    "om_out_1",
-                ))
+                Ok(pi_channel_sdk::OutboundReceipt::with_message_id("om_out_1"))
             }
         }
 
@@ -1611,10 +1609,10 @@ mod engine_tests {
     async fn daemon_engine_routes_observed_signal_forward_at_zero_llm_calls_and_coalesces_burst() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use pi_plugin::channel::{ChannelPlugin, OutboundDelivery};
+        use pi_channel_sdk::{ChannelPlugin, OutboundDelivery};
 
         struct ForwardTestChannel {
-            runtime_capture: Mutex<Option<pi_plugin::channel::ChannelRuntimeContext>>,
+            runtime_capture: Mutex<Option<pi_channel_sdk::ChannelRuntimeContext>>,
             started: Arc<Notify>,
             delivered: Mutex<Vec<OutboundDelivery>>,
             delivered_notify: Arc<Notify>,
@@ -1641,9 +1639,9 @@ mod engine_tests {
 
             async fn start(
                 &self,
-                runtime: pi_plugin::channel::ChannelRuntimeContext,
+                runtime: pi_channel_sdk::ChannelRuntimeContext,
                 cancel: AbortSignal,
-            ) -> Result<(), pi_plugin::PluginError> {
+            ) -> Result<(), pi_contract::PluginError> {
                 *self.runtime_capture.lock().unwrap() = Some(runtime);
                 self.started.notify_waiters();
                 cancel.wait().await;
@@ -1654,11 +1652,11 @@ mod engine_tests {
                 &self,
                 item: OutboundDelivery,
                 _signal: AbortSignal,
-            ) -> Result<pi_plugin::channel::OutboundReceipt, pi_plugin::channel::ChannelDeliveryError>
+            ) -> Result<pi_channel_sdk::OutboundReceipt, pi_channel_sdk::ChannelDeliveryError>
             {
                 self.delivered.lock().unwrap().push(item);
                 self.delivered_notify.notify_waiters();
-                Ok(pi_plugin::channel::OutboundReceipt::with_message_id(
+                Ok(pi_channel_sdk::OutboundReceipt::with_message_id(
                     "om_forward_1",
                 ))
             }
@@ -2178,7 +2176,7 @@ mod engine_tests {
 
     #[tokio::test]
     async fn notifying_inbox_sink_routes_live_steer_and_falls_back_when_idle_with_dedupe() {
-        use pi_plugin::channel::ReplyPolicy;
+        use pi_channel_sdk::ReplyPolicy;
         use std::sync::atomic::AtomicBool;
 
         struct SteerSpyHost {

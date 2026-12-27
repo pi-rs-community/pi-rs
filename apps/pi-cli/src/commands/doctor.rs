@@ -3,9 +3,9 @@ use std::path::Path;
 
 use pi_coding::plugins::PluginLibrary;
 use pi_coding::{AuthCheckOptions, AuthCheckStatus, ProjectTrustService, check_auth};
-use pi_plugin::native::{BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION};
 use pi_plugin_manager::HOST_TARGET;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
+use pi_plugin_manager::native::{BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION};
 use pi_session::SessionRepository;
 use pi_session_jsonl::JsonlSessionRepo;
 use pi_settings::SettingsManager;

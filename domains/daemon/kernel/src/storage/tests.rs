@@ -876,7 +876,7 @@ fn inspect_readonly_works_alongside_live_daemon_lock_and_rejects_corruption_or_s
         .bind_owner(
             "feishu",
             "ou_owner_1",
-            &pi_plugin::channel::ThreadKey::new("feishu", "oc_chat_1"),
+            &pi_channel_sdk::ThreadKey::new("feishu", "oc_chat_1"),
             true,
             1_000,
         )

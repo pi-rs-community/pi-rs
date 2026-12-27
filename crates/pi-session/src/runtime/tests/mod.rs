@@ -29,14 +29,14 @@ pub(super) fn generic_system_prompt() -> SystemPrompt {
 
 use async_trait::async_trait;
 use pi_agent::{AgentLoopStop, AgentOptions};
-use pi_core::{
-    AgentEvent, ContentBlock, CustomMessage, CustomMessageContent, Message, PluginId,
-    ResponseMetadata, StreamEvent, TextContent, Usage, UserMessage,
-};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Command,
     CommandContext, CommandError, CommandOutcome, CommandSpec, MessageEndEvent, MessageEndPatch,
     Plugin, PluginError, RegisterContext,
+};
+use pi_core::{
+    AgentEvent, ContentBlock, CustomMessage, CustomMessageContent, Message, PluginId,
+    ResponseMetadata, StreamEvent, TextContent, Usage, UserMessage,
 };
 use pi_runtime::SystemPrompt;
 use pi_test_support::TestToolsPlugin;
@@ -117,7 +117,7 @@ pub(super) struct CountingAgentLifecyclePlugin {
     pub(super) settled: Arc<AtomicUsize>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for FailingAgentSettledPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("failing-agent-settled")
@@ -137,7 +137,7 @@ impl Plugin for FailingAgentSettledPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BlockingAgentSettledPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("blocking-agent-settled")
@@ -154,7 +154,7 @@ impl Plugin for BlockingAgentSettledPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for CountingAgentLifecyclePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("counting-agent-lifecycle")
@@ -163,7 +163,7 @@ impl Plugin for CountingAgentLifecyclePlugin {
     async fn agent_end(
         &self,
         _context: AgentPluginContext,
-        _event: pi_plugin::AgentEndEvent,
+        _event: pi_contract::AgentEndEvent,
     ) -> Result<(), PluginError> {
         self.ends.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -179,7 +179,7 @@ impl Plugin for CountingAgentLifecyclePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PersistMessageEndReplacement {
     fn id(&self) -> PluginId {
         PluginId::new("persist-message-end-replacement")
@@ -303,7 +303,7 @@ pub(super) fn scripted_runtime(turns: impl IntoIterator<Item = ScriptedTurn>) ->
 pub(super) struct ExpandingCommandPlugin;
 
 pub(super) struct BeforeStartInjectionPlugin;
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BeforeStartInjectionPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("before-start-injection")
@@ -331,13 +331,13 @@ impl Plugin for BeforeStartInjectionPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ExpandingCommandPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("expanding-command")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command(Arc::new(ExpandingCommand))
     }
 }
@@ -346,13 +346,13 @@ pub(super) struct ExpandingCommand;
 pub(super) struct ExplicitCommandPlugin(pub(super) Arc<AtomicUsize>);
 pub(super) struct ExplicitCommand(pub(super) Arc<AtomicUsize>);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ExplicitCommandPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("explicit-command")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command(Arc::new(ExplicitCommand(Arc::clone(&self.0))))
     }
 }
@@ -462,7 +462,7 @@ impl LifecyclePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for LifecyclePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("lifecycle")

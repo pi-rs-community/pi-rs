@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::raw_json;
 
+use pi_contract::Plugin;
 use pi_core::{Message, ModelSpec, PluginId, StopReason, StreamEvent, Usage};
-use pi_plugin::Plugin;
 use pi_runtime::PiRuntime;
 use pi_session::{
     AutoRetrySettings, CompactionEntry, CompactionReason, CompactionSettings,
@@ -16,15 +16,15 @@ use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 
 struct Catalog;
 
-#[pi_plugin::provider_plugin]
-impl pi_plugin::ProviderPlugin for Catalog {
+#[pi_provider_core::provider_plugin]
+impl pi_provider_core::ProviderPlugin for Catalog {
     fn id(&self) -> PluginId {
         PluginId::new("recovery-catalog")
     }
     fn register(
         &self,
-        context: &mut pi_plugin::ProviderRegisterContext<'_>,
-    ) -> pi_plugin::Result<()> {
+        context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+    ) -> pi_contract::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.context_window = 100_000;
         model.max_tokens = 100;
@@ -37,7 +37,7 @@ struct SummaryHook {
     cancel: bool,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for SummaryHook {
     fn id(&self) -> PluginId {
         PluginId::new("recovery-summary")
@@ -45,13 +45,13 @@ impl Plugin for SummaryHook {
 
     async fn input(
         &self,
-        _: pi_plugin::InputContext,
-        event: pi_plugin::InputEvent,
-    ) -> Result<pi_plugin::InputPatch, PluginError> {
+        _: pi_contract::InputContext,
+        event: pi_contract::InputEvent,
+    ) -> Result<pi_contract::InputPatch, PluginError> {
         Ok(if event.text == "handled input" {
-            pi_plugin::InputPatch::Handled
+            pi_contract::InputPatch::Handled
         } else {
-            pi_plugin::InputPatch::Continue
+            pi_contract::InputPatch::Continue
         })
     }
 
@@ -515,7 +515,7 @@ struct PausedSummary {
     cancel: bool,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PausedSummary {
     fn id(&self) -> PluginId {
         PluginId::new("paused-summary")

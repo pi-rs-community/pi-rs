@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use pi_core::{CustomMessageContent, CustomMessageInput, Message, PluginId, UserMessage};
-use pi_plugin::{
+use pi_contract::{
     AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult,
     CommandContextParts, InputContext, InputEvent, InputPatch, MessageDelivery, Plugin,
     PluginContext, PluginContextScope, PluginError, PresentationMode, SendMessageOptions,
     SendUserMessageOptions,
 };
+use pi_core::{CustomMessageContent, CustomMessageInput, Message, PluginId, UserMessage};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, InMemorySessionRepository, LaneRecordEntry, PiPluginContext,
@@ -59,7 +59,7 @@ struct BlockingSettlement {
     release: Arc<Notify>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BlockingSettlement {
     fn id(&self) -> PluginId {
         PluginId::new("blocking-settlement")
@@ -151,7 +151,7 @@ struct BoundaryDelivery {
     settled: Arc<AtomicUsize>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BoundaryDelivery {
     fn id(&self) -> PluginId {
         PluginId::new("boundary-delivery")
@@ -268,7 +268,7 @@ async fn custom_delivery_waits_for_activity_and_busy_user_delivery_is_rejected()
                 SendUserMessageOptions::default(),
             )
             .await,
-        Err(pi_plugin::PluginContextError::Invalid(_))
+        Err(pi_contract::PluginContextError::Invalid(_))
     ));
     let delivery = access.send_message_and_wait(
         PluginContextScope::Command,
@@ -369,7 +369,7 @@ async fn background_delivery_reports_failure_when_its_generation_closes() {
 
 struct ImageInputProbe(Arc<std::sync::Mutex<Vec<pi_core::ImageContent>>>);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ImageInputProbe {
     fn id(&self) -> PluginId {
         PluginId::new("image-input-probe")
@@ -423,7 +423,7 @@ async fn preprocessed_plugin_user_delivery_preserves_images_through_history_and_
 
 struct CountSettlement(Arc<AtomicUsize>);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for CountSettlement {
     fn id(&self) -> PluginId {
         PluginId::new("count-settlement")
@@ -510,7 +510,7 @@ async fn prompt_and_structured_messages_share_completion_and_release_failed_admi
 
 struct CancelBoundary(Arc<Notify>);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for CancelBoundary {
     fn id(&self) -> PluginId {
         PluginId::new("cancel-boundary")
@@ -582,7 +582,7 @@ struct BlockingInput {
     release: Arc<Notify>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BlockingInput {
     fn id(&self) -> PluginId {
         PluginId::new("blocking-input")
@@ -642,29 +642,29 @@ struct CrossSourceCommandPlugin {
 
 struct TestSourceCommand {
     name: &'static str,
-    source: pi_plugin::CommandSource,
-    outcome: pi_plugin::CommandOutcome,
+    source: pi_contract::CommandSource,
+    outcome: pi_contract::CommandOutcome,
     invocations: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
-impl pi_plugin::Command for TestSourceCommand {
-    fn spec(&self) -> pi_plugin::CommandSpec {
-        pi_plugin::CommandSpec {
+impl pi_contract::Command for TestSourceCommand {
+    fn spec(&self) -> pi_contract::CommandSpec {
+        pi_contract::CommandSpec {
             name: self.name.to_string(),
             description: format!("{:?} {}", self.source, self.name),
             argument_hint: None,
         }
     }
 
-    fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
-        Some(pi_plugin::CommandMetadata {
+    fn metadata(&self) -> Option<pi_contract::CommandMetadata> {
+        Some(pi_contract::CommandMetadata {
             source: self.source,
-            source_info: pi_plugin::CommandSourceInfo {
+            source_info: pi_contract::CommandSourceInfo {
                 path: format!("/{}", self.name),
                 source: "local".to_string(),
-                scope: pi_plugin::CommandSourceScope::User,
-                origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                scope: pi_contract::CommandSourceScope::User,
+                origin: pi_contract::CommandSourceOrigin::TopLevel,
                 base_dir: None,
                 changelog_path: None,
             },
@@ -673,43 +673,43 @@ impl pi_plugin::Command for TestSourceCommand {
 
     async fn execute(
         &self,
-        _context: pi_plugin::CommandContext,
+        _context: pi_contract::CommandContext,
         arguments: String,
-    ) -> Result<pi_plugin::CommandOutcome, pi_plugin::CommandError> {
+    ) -> Result<pi_contract::CommandOutcome, pi_contract::CommandError> {
         self.invocations.fetch_add(1, Ordering::SeqCst);
         Ok(match &self.outcome {
-            pi_plugin::CommandOutcome::Handled => pi_plugin::CommandOutcome::Handled,
-            pi_plugin::CommandOutcome::TransformInput(prefix) => {
-                pi_plugin::CommandOutcome::TransformInput(format!("{prefix}:{arguments}"))
+            pi_contract::CommandOutcome::Handled => pi_contract::CommandOutcome::Handled,
+            pi_contract::CommandOutcome::TransformInput(prefix) => {
+                pi_contract::CommandOutcome::TransformInput(format!("{prefix}:{arguments}"))
             }
         })
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for CrossSourceCommandPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("cross-source-commands")
     }
 
-    fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
         // Register Prompt BEFORE Extension under the same name to verify order independence.
         context.register_command(Arc::new(TestSourceCommand {
             name: "review",
-            source: pi_plugin::CommandSource::Prompt,
-            outcome: pi_plugin::CommandOutcome::TransformInput("prompt-review".into()),
+            source: pi_contract::CommandSource::Prompt,
+            outcome: pi_contract::CommandOutcome::TransformInput("prompt-review".into()),
             invocations: Arc::new(AtomicUsize::new(0)),
         }))?;
         context.register_command(Arc::new(TestSourceCommand {
             name: "review",
-            source: pi_plugin::CommandSource::Extension,
-            outcome: pi_plugin::CommandOutcome::Handled,
+            source: pi_contract::CommandSource::Extension,
+            outcome: pi_contract::CommandOutcome::Handled,
             invocations: Arc::clone(&self.ext_invocations),
         }))?;
         context.register_command(Arc::new(TestSourceCommand {
             name: "brief",
-            source: pi_plugin::CommandSource::Prompt,
-            outcome: pi_plugin::CommandOutcome::TransformInput("expanded-brief".into()),
+            source: pi_contract::CommandSource::Prompt,
+            outcome: pi_contract::CommandOutcome::TransformInput("expanded-brief".into()),
             invocations: Arc::new(AtomicUsize::new(0)),
         }))?;
         Ok(())
@@ -749,15 +749,13 @@ async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
 
     // 1. Both Extension and Prompt commands are present in catalog.
     let catalog = session.catalog().command_catalog();
-    assert!(catalog.iter().any(
-        |e| e.spec.name == "review" && e.metadata.source == pi_plugin::CommandSource::Extension
-    ));
     assert!(
-        catalog
-            .iter()
-            .any(|e| e.spec.name == "review"
-                && e.metadata.source == pi_plugin::CommandSource::Prompt)
+        catalog.iter().any(|e| e.spec.name == "review"
+            && e.metadata.source == pi_contract::CommandSource::Extension)
     );
+    assert!(catalog.iter().any(
+        |e| e.spec.name == "review" && e.metadata.source == pi_contract::CommandSource::Prompt
+    ));
 
     // 2. prompt("/review") hits Extension command and does not invoke provider or prompt template.
     assert!(matches!(
@@ -769,7 +767,7 @@ async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
 
     // 3. queue_user_input("/review") rejects queueing because an Extension command shares the name.
     let err = session
-        .queue_user_input("/review", pi_plugin::InputStreamingBehavior::Steer)
+        .queue_user_input("/review", pi_contract::InputStreamingBehavior::Steer)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("cannot be queued"));
@@ -797,7 +795,10 @@ async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
 
     // 5. Pure Prompt template can be queued via queue_user_input and expands before queueing.
     let queued = session
-        .queue_user_input("/brief queued", pi_plugin::InputStreamingBehavior::FollowUp)
+        .queue_user_input(
+            "/brief queued",
+            pi_contract::InputStreamingBehavior::FollowUp,
+        )
         .await
         .unwrap();
     assert!(matches!(queued, PromptOutcome::Queued { .. }));
@@ -811,7 +812,7 @@ struct BlockFirstSettlement {
     release: Arc<Notify>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BlockFirstSettlement {
     fn id(&self) -> PluginId {
         PluginId::new("block-first-settlement")

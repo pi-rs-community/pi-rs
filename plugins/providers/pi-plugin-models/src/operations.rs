@@ -7,13 +7,14 @@ mod system_one;
 
 use std::collections::BTreeMap;
 
+use pi_contract::ProviderError;
 use pi_core::{
     AbortSignal, ClassifierContext, ClassifierModelSpec, ClassifierOptions, ClassifierResult,
     ImageModelSpec, ImagesContext, ImagesOptions, ImagesResult, ModelCallStopReason, ModelCost,
     Usage,
 };
-use pi_plugin::{ProviderCallContext, ProviderError};
-use pi_provider::{
+use pi_provider_core::ProviderCallContext;
+use pi_provider_core::{
     HttpTransport, TransportRetryOverride, collect_body_limited, insert_header,
     post_json_with_provider_hooks_and_retry_override, read_error_response,
 };
@@ -22,8 +23,8 @@ use serde_json::Value;
 mod raw_payload_adapter {
     use std::sync::Arc;
 
+    use pi_contract::ProviderError;
     use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(super) fn admit(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {

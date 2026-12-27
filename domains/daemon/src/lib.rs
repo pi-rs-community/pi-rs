@@ -23,9 +23,9 @@ pub use interactive::{
     PromoteSessionResult, SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent, SessionKind,
     SessionProfile, SubscribePlan, SubscriberGuard, UnifiedSessionSummary,
 };
+pub use pi_daemon_kernel::*;
 pub use remote::{
     BonjourAdvertisement, REMOTE_PROTOCOL_VERSION, RemoteGateway, RemoteGatewayConfig,
     RemoteGatewayHandle, RemoteGatewayState, RemoteTlsConfig, ensure_self_signed_tls,
     generate_self_signed_p256_pem,
 };
-pub use pi_daemon_kernel::*;

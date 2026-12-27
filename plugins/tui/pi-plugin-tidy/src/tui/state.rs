@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use pi_plugin::ratatui::{TuiEffect, TuiOverlayLauncher};
+use pi_tui_sdk::{TuiEffect, TuiOverlayLauncher};
 
 use crate::config::TidyConfig;
 

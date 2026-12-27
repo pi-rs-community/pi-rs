@@ -7,26 +7,27 @@ use std::sync::Arc;
 
 use async_stream::stream;
 use futures::StreamExt;
+use pi_contract::ProviderError;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, ContentMetadata, Environment, ImageContent, Message, ModelSpec,
     ProviderId, ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, SystemMessage,
     ToolCallId, ToolDeclaration, ToolSpec, Usage,
 };
-use pi_plugin::{CacheRetention, ProviderError, ProviderRequest, ProviderStream};
-use pi_provider::{
+use pi_provider_core::{CacheRetention, ProviderRequest, ProviderStream};
+use pi_provider_core::{
     HttpBodyStream, SseDecoder, TransformTarget, TransportError, adjust_max_tokens_for_thinking,
     apply_openrouter_reported_cost, clamp_max_tokens_to_context, is_openrouter_endpoint,
     resolve_cache_retention, split_error_tool_result_images, transform_messages,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) mod raw_payload_adapter {
     use std::sync::Arc;
 
+    use pi_contract::ProviderError;
     use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(crate) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -640,7 +641,7 @@ fn tool_value(
     compat: &ResolvedAnthropicMessagesCompat,
     deferred: bool,
 ) -> Result<Value, ProviderError> {
-    let strict = pi_provider::resolve_json_schema_sampling_with(
+    let strict = pi_provider_core::resolve_json_schema_sampling_with(
         tool,
         compat.supports_strict_tools,
         anthropic_unsupported,

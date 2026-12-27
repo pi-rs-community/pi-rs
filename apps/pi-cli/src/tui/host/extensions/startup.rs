@@ -1,7 +1,7 @@
 //! Temporary frontend while session-start hooks are still activating the session.
 
 use crossterm::event::Event;
-use pi_plugin::{UiCommand, UiProductCommand, UiSurfaceSnapshot};
+use pi_contract::{UiCommand, UiProductCommand, UiSurfaceSnapshot};
 use ratatui::layout::Rect;
 
 use super::bridge::{SurfaceReceiver, SurfaceRequest};
@@ -291,7 +291,7 @@ pub(crate) async fn during_startup<T>(
 
 #[cfg(test)]
 mod tests {
-    use pi_plugin::UiNotification;
+    use pi_contract::UiNotification;
     use pi_session::PluginUiBridge as _;
 
     use super::super::bridge::PluginUiService;

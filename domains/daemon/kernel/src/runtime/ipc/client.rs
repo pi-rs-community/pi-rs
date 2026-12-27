@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use pi_plugin::channel::ThreadKey;
+use pi_channel_sdk::ThreadKey;
 #[cfg(unix)]
 use tokio::io::BufReader;
 #[cfg(unix)]

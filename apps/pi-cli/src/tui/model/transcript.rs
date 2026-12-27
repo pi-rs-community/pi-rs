@@ -476,7 +476,7 @@ pub(in crate::tui) struct RunReplayContext<'a> {
 }
 
 impl<'a> RunReplayContext<'a> {
-    pub(in crate::tui) fn from_runs(runs: &'a [pi_plugin::ratatui::TranscriptRunSummary]) -> Self {
+    pub(in crate::tui) fn from_runs(runs: &'a [pi_tui_sdk::TranscriptRunSummary]) -> Self {
         let mut entry_to_run = HashMap::new();
         let mut tool_start_times = HashMap::new();
         for run in runs {

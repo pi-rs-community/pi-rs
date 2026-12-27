@@ -36,15 +36,15 @@ async fn disconnected_status_keeps_frozen_catalog_and_shows_safe_stderr_tail() {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    let (_, registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![command.pool.plugin()])
         .unwrap();
-    let (updates, _) = pi_plugin::ToolUpdateSink::channel();
+    let (updates, _) = pi_contract::ToolUpdateSink::channel();
     let error = registry
         .tool("mcp__fixture__close")
         .unwrap()
         .execute(
-            pi_plugin::ToolContext::standalone(pi_core::AbortHandle::new().1),
+            pi_contract::ToolContext::standalone(pi_core::AbortHandle::new().1),
             "close".into(),
             Arc::from(
                 serde_json::value::to_raw_value(&json!({}))

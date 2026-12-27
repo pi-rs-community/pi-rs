@@ -1,5 +1,5 @@
-use pi_plugin::AbortSignal;
-use pi_plugin::channel::{ChannelDeliveryError, ChannelPrincipal, ThreadContextMessage, ThreadKey};
+use pi_channel_sdk::{ChannelDeliveryError, ChannelPrincipal, ThreadContextMessage, ThreadKey};
+use pi_contract::AbortSignal;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;
@@ -597,8 +597,8 @@ mod tests {
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use pi_plugin::AbortHandle;
-    use pi_plugin::channel::ThreadKey;
+    use pi_channel_sdk::ThreadKey;
+    use pi_contract::AbortHandle;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex;

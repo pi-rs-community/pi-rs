@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
-use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
-use pi_plugin::{
-    ModelSelectEvent, ModelSelectSource, Plugin, PluginError, ProviderPlugin,
-    ProviderRegisterContext, SessionPluginContext, ThinkingLevelSelectEvent, UserBashEvent,
-    UserBashOperations, UserBashOverride, UserBashRequest, UserBashResult,
+use pi_contract::{
+    ModelSelectEvent, ModelSelectSource, Plugin, PluginError, SessionPluginContext,
+    ThinkingLevelSelectEvent, UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest,
+    UserBashResult,
 };
+use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use pi_session::{
     AgentSessionEvent, InMemorySessionRepository, Session, SessionHeader, SessionOptions,
@@ -41,7 +42,7 @@ struct BashPlugin {
     calls: Arc<Mutex<Vec<(String, UserBashEvent)>>>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BashPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.name)
@@ -265,13 +266,13 @@ async fn user_bash_operations_stream_and_cancel_through_the_session() {
 
 struct ModelCatalog;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for ModelCatalog {
     fn id(&self) -> PluginId {
         PluginId::new("model-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         let mut reasoning = ModelSpec::new("scripted", "reasoning", "Reasoning", "scripted");
         reasoning.reasoning = true;
         context.register_model(reasoning)?;
@@ -284,7 +285,7 @@ struct ModelObserver {
     events: Arc<Mutex<Vec<ModelSelectEvent>>>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ModelObserver {
     fn id(&self) -> PluginId {
         PluginId::new("model-observer")
@@ -381,7 +382,7 @@ struct ThinkingObserver {
     release: Arc<tokio::sync::Notify>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ThinkingObserver {
     fn id(&self) -> PluginId {
         PluginId::new("thinking-observer")

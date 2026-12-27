@@ -14,15 +14,15 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use pi_channel_sdk::ThreadKey;
 use pi_coding::{SessionHeaderWorkspaceExt, WorkspaceSpec};
+use pi_contract::{
+    EmptyActivityLookup, PresentationPreferences, PresentationRegistry, ToolPresentationContext,
+};
 use pi_core::{ContentBlock, Message};
 use pi_daemon::{
     DaemonError, DaemonIpcClient, DaemonLiveEvent, DaemonSessionEventStream, DaemonSessionSnapshot,
     DaemonSessionSummary, PendingApproval,
-};
-use pi_plugin::channel::ThreadKey;
-use pi_plugin::{
-    EmptyActivityLookup, PresentationPreferences, PresentationRegistry, ToolPresentationContext,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -2216,6 +2216,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use pi_channel_sdk::ThreadKey;
     use pi_coding::{SessionHeaderWorkspaceExt, WorkspaceSpec};
     use pi_core::{
         AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason, TextContent,
@@ -2226,7 +2227,6 @@ mod tests {
         DaemonSessionSnapshot, DaemonSessionSummary, DaemonSteerReport, IpcRequest, IpcResponse,
         PendingApproval, SessionLeaseRelease,
     };
-    use pi_plugin::channel::ThreadKey;
     use pi_session::SessionHeader;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;

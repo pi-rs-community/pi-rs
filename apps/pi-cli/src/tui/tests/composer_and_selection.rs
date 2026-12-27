@@ -564,8 +564,8 @@ fn transcript_scrollbar_thumb_reaches_bottom_with_the_viewport() {
 
 #[test]
 fn auto_scrollbar_reserves_rightmost_column_with_trackless_hairline_thumb() {
-    use pi_plugin::ratatui::text::Line;
-    use pi_plugin::ratatui::{
+    use pi_tui_sdk::text::Line;
+    use pi_tui_sdk::{
         RenderedBlock, TranscriptEntry, TranscriptLayout, TranscriptMiddleware, TuiHost,
         TuiLayoutEnv, TuiPlugin, TuiRegisterContext,
     };
@@ -612,18 +612,18 @@ fn auto_scrollbar_reserves_rightmost_column_with_trackless_hairline_thumb() {
     struct FrameBorderPlugin;
 
     impl TuiPlugin for FrameBorderPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(std::sync::Arc::new(FrameBorderMiddleware));
             Ok(())
         }
     }
 
-    let mut builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    let mut builder = pi_tui_sdk::TuiRegistryBuilder::new();
     builder
         .register_plugin(
             pi_core::PluginId::new("test-frame-border"),
             &FrameBorderPlugin,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .expect("register frame border plugin");
 
@@ -1041,7 +1041,7 @@ fn composer_cjk_backspace_force_updates_trailing_half_and_supports_multiline_edi
 
 #[test]
 fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_update_flush() {
-    use pi_plugin::{
+    use pi_contract::{
         UiNode, UiNodeKind, UiRegion, UiRegionPlacement, UiSurfaceFrame, UiSurfaceSnapshot,
     };
 
@@ -1163,7 +1163,7 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
                     id: "model-line".into(),
                     kind: UiNodeKind::Text {
                         text: "Model: custom".into(),
-                        tone: pi_plugin::UiTone::Muted,
+                        tone: pi_contract::UiTone::Muted,
                     },
                 },
                 overlay: None,
@@ -1250,7 +1250,7 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
 
 #[test]
 fn deleting_wide_cjk_in_custom_editor_emits_unreversed_trailing_cell_for_xtermjs() {
-    use pi_plugin::{
+    use pi_contract::{
         UiNode, UiNodeKind, UiRegion, UiRegionPlacement, UiSurfaceFrame, UiSurfaceSnapshot,
     };
 

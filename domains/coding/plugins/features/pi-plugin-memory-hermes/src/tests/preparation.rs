@@ -1,5 +1,5 @@
 use super::*;
-use pi_plugin::{Plugin, PrepareContext};
+use pi_contract::{Plugin, PrepareContext};
 
 fn context(root: &Path) -> PrepareContext {
     pi_workspace::coding_prepare_context(

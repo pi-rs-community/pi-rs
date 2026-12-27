@@ -1,8 +1,11 @@
 use super::*;
 use async_trait::async_trait;
+use pi_contract::RegistriesBuilder;
 use pi_core::{AbortHandle, AnyModelSpec, ModelType};
-use pi_plugin::{ProviderAvailability, RegistriesBuilder};
-use pi_provider::{
+use pi_provider_core::ProviderAvailability;
+use pi_provider_core::ProviderFrozenRegistriesExt;
+use pi_provider_core::ProviderRegistriesBuilderExt;
+use pi_provider_core::{
     CredentialKind, CredentialSource, HttpResponse, ProviderCredential, TransportError,
 };
 use serde_json::json;
@@ -42,7 +45,7 @@ impl HttpTransport for Transport {
             headers.clone(),
             serde_json::from_slice(body.get().as_bytes()).unwrap(),
         ));
-        let body = pi_provider::Bytes::from(
+        let body = pi_provider_core::Bytes::from(
             json!({"answers":{},"usage":{"input_tokens":100,"output_tokens":20}}).to_string(),
         );
         Ok(HttpResponse {
@@ -192,7 +195,7 @@ impl HttpTransport for LlamaTransport {
             content_type: Some("application/json".into()),
             headers: vec![],
             body: Box::pin(futures::stream::once(async move {
-                Ok(pi_provider::Bytes::from(response.to_string()))
+                Ok(pi_provider_core::Bytes::from(response.to_string()))
             })),
         })
     }
@@ -280,7 +283,7 @@ impl HttpTransport for ProtocolCaptureTransport {
             url,
             headers,
             body,
-            pi_provider::TransportRetryOverride::default(),
+            pi_provider_core::TransportRetryOverride::default(),
             signal,
         )
         .await
@@ -291,7 +294,7 @@ impl HttpTransport for ProtocolCaptureTransport {
         url: &str,
         _headers: &BTreeMap<String, String>,
         body: &std::sync::Arc<serde_json::value::RawValue>,
-        retry_override: pi_provider::TransportRetryOverride<'_>,
+        retry_override: pi_provider_core::TransportRetryOverride<'_>,
         _signal: AbortSignal,
     ) -> Result<HttpResponse, TransportError> {
         let parsed: Value = serde_json::from_slice(body.get().as_bytes()).unwrap();
@@ -355,7 +358,7 @@ impl HttpTransport for ProtocolCaptureTransport {
             content_type: Some("application/json".into()),
             headers: vec![],
             body: Box::pin(futures::stream::once(async move {
-                Ok(pi_provider::Bytes::from(response.to_string()))
+                Ok(pi_provider_core::Bytes::from(response.to_string()))
             })),
         })
     }

@@ -54,7 +54,7 @@ impl Generation {
             return Ok(None);
         }
         let explicit = self.classify_assistant_error(message)
-            == pi_plugin::ProviderErrorClass::ContextOverflow;
+            == pi_provider_core::ProviderErrorClass::ContextOverflow;
         let implicit = message.stop_reason != StopReason::Error
             && is_implicit_context_overflow(message, self.active_context_window());
         let max_output = self

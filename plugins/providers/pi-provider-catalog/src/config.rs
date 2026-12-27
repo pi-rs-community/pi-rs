@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use pi_core::{AnyModelSpec, ModelSpec, ProviderId};
 use pi_plugin_openai::{CodexCredentials, CodexTransportOptions};
-use pi_provider::{
+use pi_provider_core::{
     CredentialRepository, CredentialStore, EnvLookup, HttpTransport, ReqwestTransportConfig,
     StoredCredential,
 };

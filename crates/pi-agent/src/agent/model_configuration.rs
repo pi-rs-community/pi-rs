@@ -1,6 +1,7 @@
 use super::*;
 use crate::{AgentLoopTurnUpdate, AgentTurnContext, AgentTurnControlError};
 use pi_core::{AbortSignal, ModelSelection};
+use pi_provider_core::ProviderFrozenRegistriesExt;
 
 /// Reserves only model selection while the caller persists the change.
 /// Message delivery and generation publication resume when this value is committed or dropped.
@@ -44,7 +45,7 @@ impl AgentTurnControl for LiveModelTurnControl {
     async fn dispatch_turn_end(
         &self,
         run_id: RunId,
-        event: pi_plugin::TurnEndEvent,
+        event: pi_contract::TurnEndEvent,
         signal: AbortSignal,
     ) -> Result<bool, AgentTurnControlError> {
         self.previous.dispatch_turn_end(run_id, event, signal).await
@@ -71,7 +72,7 @@ impl AgentTurnControl for LiveModelTurnControl {
     fn on_provider_request(
         &self,
         provider_id: &pi_core::ProviderId,
-        request: &pi_plugin::ProviderRequest,
+        request: &pi_provider_core::ProviderRequest,
     ) {
         self.previous.on_provider_request(provider_id, request);
     }

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use pi_contract::{Tool, ToolError, ToolUpdateSink};
 use pi_core::{AbortHandle, AbortSignal, ContentBlock, ToolCallId, ToolResult};
-use pi_plugin::{Tool, ToolError, ToolUpdateSink};
 use pi_plugin_edit::EditTool;
 use pi_plugin_write::WriteTool;
 use pi_tool_support::{json_value, raw_json, with_file_mutation_queue};

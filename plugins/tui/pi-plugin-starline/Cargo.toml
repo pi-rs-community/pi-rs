@@ -17,13 +17,15 @@ required-features = ["native"]
 
 [features]
 default = []
-ratatui = ["pi-plugin/ratatui"]
-native = ["pi-plugin/native", "ratatui"]
+ratatui = ["dep:pi-tui-sdk"]
+native = ["dep:pi-plugin-manager", "ratatui"]
 
 [dependencies]
 async-trait.workspace = true
 pi-core.workspace = true
-pi-plugin.workspace = true
+pi-contract.workspace = true
+pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["ratatui-abi"] }
+pi-tui-sdk = { workspace = true, optional = true }
 pi-tui-support.workspace = true
 serde.workspace = true
 serde_json.workspace = true

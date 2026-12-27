@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use pi_core::{ContextBudget, ModelSpec, ThinkingLevel, ToolSpec, Usage};
-use pi_plugin::{
+use pi_contract::{
     ContextUsage, ModelsContextAccess, PluginContextEpoch, PluginContextError, PluginContextResult,
     ScopedModel, SessionContextAccess, UiContextAccess,
 };
+use pi_core::{ContextBudget, ModelSpec, ThinkingLevel, ToolSpec, Usage};
 use serde_json::value::RawValue;
 
 use super::StarlineRuntimeState;

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use pi_plugin::{PrepareContext, PrepareError};
+use pi_contract::{PrepareContext, PrepareError};
 use pi_workspace::CodingContextExt;
 use serde::Deserialize;
 use serde_json::Value;

@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, IsolatedSessionOptions,
     NoticeLevel, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
+use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_workspace::CodingContextExt;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};

@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 ignore = "0.4.23"
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-trait.workspace = true
 pi-core.workspace = true
 serde.workspace = true

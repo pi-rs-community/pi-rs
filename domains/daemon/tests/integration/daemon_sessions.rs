@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use pi_channel_sdk::{
+    ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ReplyPolicy, ThreadKey,
+};
 use pi_coding::{Config, Features, ProductSessionFactory, ProjectTrustService};
 use pi_daemon::{
     DaemonSessionRunner, DaemonStore, DurableInbox, DurableOutbox, ManagedWorktreeService,
     PairingService, PrivateDaemonDir,
 };
 use pi_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
-use pi_plugin::channel::{
-    ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ReplyPolicy, ThreadKey,
-};
 use pi_session::SessionManager;
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use serde_json::{Value, json};
@@ -580,8 +580,8 @@ async fn daemon_session_skips_configured_js_extensions_with_warning_instead_of_f
 #[tokio::test]
 async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_owner_approval_decision()
  {
+    use pi_channel_sdk::ApprovalAction;
     use pi_daemon::GlobalTimerTicker;
-    use pi_plugin::channel::ApprovalAction;
     use std::time::Duration;
 
     let temp = tempfile::tempdir().unwrap();
@@ -786,8 +786,8 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
 
 #[tokio::test]
 async fn warm_cached_session_refreshes_approval_clock_and_workspace_across_wakes_and_promotion() {
+    use pi_channel_sdk::ApprovalAction;
     use pi_daemon::DEFAULT_PENDING_APPROVAL_TTL_MS;
-    use pi_plugin::channel::ApprovalAction;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -1715,7 +1715,7 @@ async fn warm_cached_thread_denies_background_cron_creation_then_reopens_as_user
 #[tokio::test]
 async fn inbound_image_attachments_reach_multimodal_provider_and_retain_owner_file_hints() {
     use base64::Engine as _;
-    use pi_plugin::channel::InboundAttachment;
+    use pi_channel_sdk::InboundAttachment;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -2141,7 +2141,7 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
 
 #[tokio::test]
 async fn settings_permissions_rules_and_remember_rule_button_persist_to_settings_json() {
-    use pi_plugin::channel::ApprovalAction;
+    use pi_channel_sdk::ApprovalAction;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -2673,7 +2673,7 @@ impl pi_js_plugin::JsCallbackDispatcher for ShutdownCountingJsHost {
     async fn invoke(
         &self,
         invocation: pi_js_plugin::JsInvocation,
-        _context: pi_plugin::PluginContextHandle,
+        _context: pi_contract::PluginContextHandle,
     ) -> Result<Value, pi_js_plugin::JsCallbackError> {
         if invocation.callback_id == "cb-session-shutdown" {
             self.shutdown_count
@@ -2816,11 +2816,11 @@ async fn interactive_gateway_session_supports_reload_fork_and_runs_shutdown_hook
 
 #[tokio::test]
 async fn displaced_signal_handoff_closes_session_in_owner_manager() {
-    use pi_daemon::{OutboxDispatcher, OutboxEnqueueRequest, OutboxTarget, SignalHandoffMetadata};
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundReceipt,
     };
-    use pi_plugin::{AbortSignal, Environment, PrepareContext};
+    use pi_contract::{AbortSignal, Environment, PrepareContext};
+    use pi_daemon::{OutboxDispatcher, OutboxEnqueueRequest, OutboxTarget, SignalHandoffMetadata};
 
     struct FixedReceiptChannel;
     #[async_trait::async_trait]
@@ -2831,9 +2831,9 @@ async fn displaced_signal_handoff_closes_session_in_owner_manager() {
         }
         async fn start(
             &self,
-            _ctx: pi_plugin::channel::ChannelRuntimeContext,
+            _ctx: pi_channel_sdk::ChannelRuntimeContext,
             _signal: AbortSignal,
-        ) -> Result<(), pi_plugin::PluginError> {
+        ) -> Result<(), pi_contract::PluginError> {
             Ok(())
         }
         async fn deliver(
@@ -2946,7 +2946,7 @@ async fn displaced_signal_handoff_closes_session_in_owner_manager() {
     let prep = PrepareContext::new(Environment::empty());
     let driver = ChannelPluginDriver::prepare(
         &prep,
-        vec![pi_plugin::channel::ChannelPluginFactory::pinned(Arc::new(
+        vec![pi_channel_sdk::ChannelPluginFactory::pinned(Arc::new(
             FixedReceiptChannel,
         ))],
     )

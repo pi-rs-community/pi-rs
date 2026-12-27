@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use pi_plugin::ProviderPlugin;
 use pi_plugin_anthropic::AnthropicPlugin;
 use pi_plugin_azure_openai::AzureOpenAiPlugin;
 use pi_plugin_bedrock::AmazonBedrockPlugin;
@@ -14,7 +13,8 @@ use pi_plugin_openai::{
 };
 use pi_plugin_openrouter::OpenRouterPlugin;
 use pi_plugin_xai::XAiPlugin;
-use pi_provider::{
+use pi_provider_core::ProviderPlugin;
+use pi_provider_core::{
     AuthCredentialSource, CredentialPrecedence, HttpTransport, ReqwestTransport, StoredCredential,
     raw_metadata,
 };
@@ -225,7 +225,7 @@ impl BuiltinProviderSet {
         &self,
         config: &ProviderCatalogConfig,
     ) -> pi_plugin_models::ModelsPluginOptions {
-        use pi_provider::CredentialKind;
+        use pi_provider_core::CredentialKind;
 
         let credentials = config.credentials.clone();
         let radius_gateways = self.radius_gateway_map();
@@ -467,9 +467,9 @@ fn register_selected_primary<S: ProviderPluginSink>(
     transport: &Arc<dyn HttpTransport>,
     codex_transport_options: &CodexTransportOptions,
     codex_credentials: &CodexCredentials,
-    codex_source: &Arc<dyn pi_provider::CredentialSource>,
+    codex_source: &Arc<dyn pi_provider_core::CredentialSource>,
     stored_credentials: &BTreeMap<String, StoredCredential>,
-    xai_source: &Arc<dyn pi_provider::CredentialSource>,
+    xai_source: &Arc<dyn pi_provider_core::CredentialSource>,
     provider_config: &OpenAiCompatibleConfig,
     radius_catalogs: &BTreeMap<String, (String, String, Vec<pi_core::ModelSpec>)>,
 ) -> S {
@@ -521,8 +521,8 @@ fn register_vendor_providers<S: ProviderPluginSink>(
     transport: &Arc<dyn HttpTransport>,
     codex_transport_options: CodexTransportOptions,
     codex_credentials: CodexCredentials,
-    codex_source: Arc<dyn pi_provider::CredentialSource>,
-    xai_source: Arc<dyn pi_provider::CredentialSource>,
+    codex_source: Arc<dyn pi_provider_core::CredentialSource>,
+    xai_source: Arc<dyn pi_provider_core::CredentialSource>,
     stored_credentials: &BTreeMap<String, StoredCredential>,
     stored_copilot: Option<(String, GitHubCopilotStoredMetadata)>,
     openrouter_catalog: Arc<[Arc<pi_core::ModelSpec>]>,
@@ -856,14 +856,14 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
         if definition.id.starts_with("cloudflare-") {
             available &= cloudflare_route_configured(&definition.id, stored, config);
         }
-        let source: Arc<dyn pi_provider::CredentialSource> = Arc::new(
+        let source: Arc<dyn pi_provider_core::CredentialSource> = Arc::new(
             AuthCredentialSource::new(config.credentials.clone(), &definition.id)
                 .with_explicit_key(explicit)
                 .with_environment(
                     definition
                         .environment
                         .iter()
-                        .map(|key| (key.clone(), pi_provider::CredentialKind::ApiKey))
+                        .map(|key| (key.clone(), pi_provider_core::CredentialKind::ApiKey))
                         .collect(),
                     config.env_lookup.clone(),
                 )
@@ -885,11 +885,14 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
             .selected_api_key(&id)
             .or_else(|| config.lookup_env("RADIUS_API_KEY"))
             .or_else(|| stored_secret(stored_credentials, &id));
-        let source: Arc<dyn pi_provider::CredentialSource> = Arc::new(
+        let source: Arc<dyn pi_provider_core::CredentialSource> = Arc::new(
             AuthCredentialSource::new(config.credentials.clone(), &id)
                 .with_explicit_key(config.selected_api_key(&id))
                 .with_environment(
-                    vec![("RADIUS_API_KEY".into(), pi_provider::CredentialKind::ApiKey)],
+                    vec![(
+                        "RADIUS_API_KEY".into(),
+                        pi_provider_core::CredentialKind::ApiKey,
+                    )],
                     config.env_lookup.clone(),
                 )
                 .with_refresher(refresher.clone()),
@@ -1089,7 +1092,7 @@ fn builtin_source(
     config: &ProviderCatalogConfig,
     radius_gateways: &BTreeMap<String, String>,
     provider: &str,
-) -> Arc<dyn pi_provider::CredentialSource> {
+) -> Arc<dyn pi_provider_core::CredentialSource> {
     builtin_credential_source(
         config.credentials.clone(),
         radius_gateways,

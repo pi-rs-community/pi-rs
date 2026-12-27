@@ -8,17 +8,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use pi_core::{
-    AbortHandle, AbortSignal, CustomMessageContent, CustomMessageInput, PluginId, ToolCallId,
-    ToolExecutionMode, ToolResult, ToolSpec,
-};
-use pi_plugin::{
+use pi_contract::{
     ActivityId, ActivitySnapshot, ActivityStatus, Command, CommandContext, CommandError,
     CommandOutcome, CommandSpec, FrameStyle, MessagePresentationContext, MessagePresenter,
     NoticeLevel, PluginError, Presentation, RegisterContext, ScopeContext, SemanticColor,
     SendMessageOptions, SessionContext, SessionPluginContext, SessionShutdownEvent,
     SessionShutdownReason, SessionStartEvent, StyleColor, Tool, ToolContext, ToolError,
     ToolUpdateSink, ViewBlock, ViewLine, ViewSpan, ViewStyle,
+};
+use pi_core::{
+    AbortHandle, AbortSignal, CustomMessageContent, CustomMessageInput, PluginId, ToolCallId,
+    ToolExecutionMode, ToolResult, ToolSpec,
 };
 use serde_json::{Value, json, value::RawValue};
 use tokio::task::JoinHandle;
@@ -1122,13 +1122,13 @@ impl BackgroundTasksPlugin {
     }
 }
 
-#[pi_plugin::plugin]
-impl pi_plugin::Plugin for BackgroundTasksPlugin {
+#[pi_contract::plugin]
+impl pi_contract::Plugin for BackgroundTasksPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("background-tasks")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(BackgroundTaskTool::new(Arc::clone(
             &self.registry,
         ))))?;

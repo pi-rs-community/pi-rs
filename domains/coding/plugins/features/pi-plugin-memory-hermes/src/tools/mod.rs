@@ -8,8 +8,8 @@ mod skill;
 
 use std::sync::Arc;
 
+use pi_contract::{RegisterContext, ToolError};
 use pi_core::ToolResult;
-use pi_plugin::{RegisterContext, ToolError};
 use serde_json::Value;
 
 use crate::config::{SessionSearchVariant, char_len, char_prefix};
@@ -29,7 +29,7 @@ pub(crate) fn register(
     coordinator: Arc<MemoryCoordinator>,
     runs: Arc<HermesRuns>,
     session_search_variant: SessionSearchVariant,
-) -> pi_plugin::Result<()> {
+) -> pi_contract::Result<()> {
     context.register_tool(Arc::new(memory::MemoryTool::new(
         Arc::clone(&core_memory),
         Arc::clone(&index),

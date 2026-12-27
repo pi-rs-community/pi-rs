@@ -3,12 +3,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_core::{Environment, ToolCallId};
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundLevel,
     OutboundReceipt, ThreadKey,
 };
-use pi_plugin::{AbortHandle, Tool, ToolContext, ToolUpdateSink};
+use pi_contract::{AbortHandle, Tool, ToolContext, ToolUpdateSink};
+use pi_core::{Environment, ToolCallId};
 use serde_json::json;
 
 use super::*;
@@ -48,7 +48,7 @@ impl ChannelPlugin for ScriptedChannel {
     async fn deliver(
         &self,
         item: OutboundDelivery,
-        _signal: pi_plugin::AbortSignal,
+        _signal: pi_contract::AbortSignal,
     ) -> Result<OutboundReceipt, ChannelDeliveryError> {
         if let Some(outcome) = self.outcomes.lock().unwrap().pop_front() {
             if outcome.is_ok() {
@@ -905,14 +905,14 @@ fn dreaming_scheduler_skips_with_zero_work_when_no_new_sessions_and_preserves_la
     );
 
     // Pending DurableInbox work also blocks automatic dreaming.
-    let env = pi_plugin::channel::InboundEnvelope::new(
+    let env = pi_channel_sdk::InboundEnvelope::new(
         ThreadKey::new("feishu", "dm-owner"),
-        pi_plugin::channel::ChannelPrincipal::new("owner").with_verified_owner(true),
-        pi_plugin::channel::InboundKind::Prompt {
+        pi_channel_sdk::ChannelPrincipal::new("owner").with_verified_owner(true),
+        pi_channel_sdk::InboundKind::Prompt {
             text: "Queued prompt".to_owned(),
             attachments: Vec::new(),
             workspace_hint: None,
-            reply_policy: pi_plugin::channel::ReplyPolicy::Conversational,
+            reply_policy: pi_channel_sdk::ReplyPolicy::Conversational,
         },
     );
     inbox

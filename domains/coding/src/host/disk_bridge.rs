@@ -2,6 +2,8 @@
 //! `auth.json`, `workspaces.json`, and `.pi/mcp.json` from disk and feeds
 //! pure values/traits into the SDK.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -796,13 +798,13 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         }
     };
 
-    struct OfflineProviderSink(Vec<Arc<dyn pi_plugin::ProviderPlugin>>);
+    struct OfflineProviderSink(Vec<Arc<dyn pi_provider_core::ProviderPlugin>>);
 
     impl pi::providers::catalog::ProviderPluginSink for OfflineProviderSink {
         fn register_provider<F, P>(mut self, factory: F) -> Self
         where
             F: Fn() -> P + Send + Sync + 'static,
-            P: pi_plugin::ProviderPlugin + 'static,
+            P: pi_provider_core::ProviderPlugin + 'static,
         {
             self.0.push(Arc::new(factory()));
             self
@@ -811,7 +813,7 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         fn try_register_provider<F, P, E>(mut self, factory: F) -> Self
         where
             F: Fn() -> Result<P, E> + Send + Sync + 'static,
-            P: pi_plugin::ProviderPlugin + 'static,
+            P: pi_provider_core::ProviderPlugin + 'static,
             E: std::fmt::Display,
         {
             if let Ok(plugin) = factory() {
@@ -826,19 +828,19 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         sink.0.push(Arc::new(models_plugin));
     }
 
-    let frozen = match pi_plugin::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0)
-    {
-        Ok((_, _, frozen)) => frozen,
-        Err(error) => {
-            diagnostics.push(error.to_string());
-            return OfflineModelCatalogSnapshot {
-                default_provider: settings.values.default_provider.clone(),
-                default_model: settings.values.default_model.clone(),
-                diagnostics,
-                ..OfflineModelCatalogSnapshot::default()
-            };
-        }
-    };
+    let frozen =
+        match pi_contract::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0) {
+            Ok((_, _, frozen)) => frozen,
+            Err(error) => {
+                diagnostics.push(error.to_string());
+                return OfflineModelCatalogSnapshot {
+                    default_provider: settings.values.default_provider.clone(),
+                    default_model: settings.values.default_model.clone(),
+                    diagnostics,
+                    ..OfflineModelCatalogSnapshot::default()
+                };
+            }
+        };
 
     let available = frozen.model_runtime().available_models();
     let entries: Vec<OfflineModelCatalogEntry> = available

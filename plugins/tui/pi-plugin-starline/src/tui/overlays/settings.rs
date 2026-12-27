@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::chrome::paint_line_with_bg;
-use pi_plugin::ratatui::layout::Rect;
-use pi_plugin::ratatui::style::{Color, Modifier, Style};
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::chrome::paint_line_with_bg;
+use pi_tui_sdk::layout::Rect;
+use pi_tui_sdk::style::{Color, Modifier, Style};
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     ThemeBgToken, ThemeToken, TuiCursor, TuiHost, TuiKeyCode, TuiKeyEvent, TuiMouseButton,
     TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayUpdate,
 };

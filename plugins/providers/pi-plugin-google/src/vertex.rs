@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gcp_auth::TokenProvider;
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, ModelSpec, PluginId, ProviderId};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
-};
-use pi_provider::{
+use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header, post_json_with_provider_hooks,
     read_error_response,
+};
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
+    ProviderRequest, ProviderStream,
 };
 use tokio::sync::OnceCell;
 
@@ -32,10 +33,10 @@ impl GoogleVertexPlugin {
     /// and tests without consulting process-global ADC state.
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |credential| {
@@ -55,7 +56,7 @@ impl GoogleVertexPlugin {
     /// and credential-file presence; it never loads or refreshes an ADC token.
     pub fn with_ambient_credential_source(
         self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
         self.with_credential_source(
@@ -140,13 +141,13 @@ impl GoogleVertexPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for GoogleVertexPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("google-vertex-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(google_vertex_shared_models())?;
         Ok(())
@@ -619,15 +620,15 @@ fn adc_file_exists(explicit: Option<&Path>) -> bool {
 }
 
 struct GoogleVertexCredentialSource {
-    inner: Arc<dyn pi_provider::CredentialSource>,
+    inner: Arc<dyn pi_provider_core::CredentialSource>,
 }
 
 #[async_trait]
-impl pi_provider::CredentialSource for GoogleVertexCredentialSource {
+impl pi_provider_core::CredentialSource for GoogleVertexCredentialSource {
     async fn check(
         &self,
         signal: &AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+    ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
         let credential = self.inner.check(signal).await?;
         if signal.is_aborted() {
             return Err(ProviderError::Aborted);
@@ -638,7 +639,7 @@ impl pi_provider::CredentialSource for GoogleVertexCredentialSource {
     async fn resolve(
         &self,
         signal: &AbortSignal,
-    ) -> Result<Option<pi_provider::ProviderCredential>, ProviderError> {
+    ) -> Result<Option<pi_provider_core::ProviderCredential>, ProviderError> {
         let credential = self.inner.resolve(signal).await?;
         if signal.is_aborted() {
             return Err(ProviderError::Aborted);
@@ -648,8 +649,8 @@ impl pi_provider::CredentialSource for GoogleVertexCredentialSource {
 }
 
 fn with_ambient_vertex_credential(
-    credential: Option<pi_provider::ProviderCredential>,
-) -> Option<pi_provider::ProviderCredential> {
+    credential: Option<pi_provider_core::ProviderCredential>,
+) -> Option<pi_provider_core::ProviderCredential> {
     let ambient = ambient_environment();
     if let Some(mut credential) = credential {
         let mut environment = ambient;
@@ -665,15 +666,15 @@ fn with_ambient_vertex_credential(
             && config.location.is_some()
             && (config.access_token.is_some()
                 || adc_file_exists(config.application_credentials.as_deref())));
-    ready.then(|| pi_provider::ProviderCredential {
+    ready.then(|| pi_provider_core::ProviderCredential {
         secret: config.api_key.unwrap_or_default(),
-        kind: pi_provider::CredentialKind::ApiKey,
+        kind: pi_provider_core::CredentialKind::ApiKey,
         metadata: BTreeMap::from([("env".to_string(), raw_json(&ambient))]),
     })
 }
 
 fn credential_parts(
-    credential: Option<&pi_provider::ProviderCredential>,
+    credential: Option<&pi_provider_core::ProviderCredential>,
 ) -> (Option<String>, BTreeMap<String, String>) {
     let api_key = credential
         .map(|credential| credential.secret.trim())
@@ -683,7 +684,7 @@ fn credential_parts(
 }
 
 fn credential_environment(
-    credential: Option<&pi_provider::ProviderCredential>,
+    credential: Option<&pi_provider_core::ProviderCredential>,
 ) -> BTreeMap<String, String> {
     credential
         .and_then(|credential| credential.metadata.get("env"))
@@ -754,8 +755,8 @@ mod tests {
 
     use futures::{StreamExt, stream};
     use pi_core::{AbortHandle, AnyModelSpec, ModelId, StreamEvent, ThinkingLevel};
-    use pi_plugin::ProviderCallContext;
-    use pi_provider::{
+    use pi_provider_core::ProviderCallContext;
+    use pi_provider_core::{
         CredentialKind, CredentialSource, HttpResponse, ProviderCredential, TransportError,
     };
     use serde_json::Value;
@@ -893,7 +894,7 @@ mod tests {
                 status: 200,
                 content_type: Some("text/event-stream".to_string()),
                 headers: Vec::new(),
-                body: Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+                body: Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
                     b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1,\"totalTokenCount\":2}}\n\n",
                 ))])),
             })

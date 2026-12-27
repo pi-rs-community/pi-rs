@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use pi_plugin::ratatui::chrome::truncate_width;
-use pi_plugin::ratatui::style::Color;
-use pi_plugin::ratatui::{ThemeToken, TuiHost, TuiLayoutEnv, TuiTheme};
+use pi_tui_sdk::chrome::truncate_width;
+use pi_tui_sdk::style::Color;
+use pi_tui_sdk::{ThemeToken, TuiHost, TuiLayoutEnv, TuiTheme};
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::{StarlineConfig, StarlineSegment};

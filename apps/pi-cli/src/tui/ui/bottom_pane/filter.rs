@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pi_plugin::ratatui::chrome::selector_query_matches;
+use pi_tui_sdk::chrome::selector_query_matches;
 
 use pi_settings::TreeFilterModeSetting;
 

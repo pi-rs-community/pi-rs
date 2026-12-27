@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::response::IntoResponse;
+use pi_contract::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{AbortHandle, ContentBlock, ToolExecutionMode, ToolResult};
 use pi_mcp::{McpServerConfig, McpToolSet};
-use pi_plugin::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_mcp::McpLibrary;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Notify;
@@ -556,7 +556,7 @@ async fn server_directory_uses_configured_exposure_without_active_entry_points_o
                 .before_agent_start(
                     &pi_core::RunId::next(),
                     &AbortHandle::new().1,
-                    pi_plugin::BeforeAgentStartEvent {
+                    pi_contract::BeforeAgentStartEvent {
                         system_prompt: "base".into(),
                         prompt_state: None,
                         input_messages: Vec::new(),
@@ -599,7 +599,8 @@ async fn host_supplied_tool_search_does_not_duplicate_the_standalone_helper() {
         .unwrap();
     assert!(mcp_only.tool("tool_search").is_none());
     for host_first in [false, true] {
-        let search: Arc<dyn pi_plugin::Plugin> = Arc::new(pi_plugin_tool_search::ToolSearchPlugin);
+        let search: Arc<dyn pi_contract::Plugin> =
+            Arc::new(pi_plugin_tool_search::ToolSearchPlugin);
         let plugins = if host_first {
             vec![search, plugin.clone()]
         } else {

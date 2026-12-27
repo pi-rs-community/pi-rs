@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use hmac::{Hmac, KeyInit, Mac};
-use pi_provider::{insert_header, remove_header};
+use pi_provider_core::{insert_header, remove_header};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use url::Url;

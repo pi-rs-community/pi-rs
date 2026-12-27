@@ -7,13 +7,13 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-trait.workspace = true
 flate2.workspace = true
 futures.workspace = true
 garde.workspace = true
 pi-core.workspace = true
-pi-provider.workspace = true
+pi-provider-core.workspace = true
 pi-plugin-anthropic.workspace = true
 pi-plugin-google.workspace = true
 pi-plugin-mistral.workspace = true

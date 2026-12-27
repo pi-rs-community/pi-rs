@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pi_mcp::{McpClientAuth, McpOAuthCredentialStore, McpProviderTokenResolver};
-use pi_provider::{CredentialPrecedence, CredentialRepository, EnvLookup};
 use pi_provider_catalog::builtin_credential_source_with_precedence;
+use pi_provider_core::{CredentialPrecedence, CredentialRepository, EnvLookup};
 
 pub type RadiusGatewayLookup = Arc<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
 
@@ -142,7 +142,7 @@ impl McpProviderTokenResolver for RepositoryProviderTokens {
 mod tests {
     use std::collections::BTreeMap;
 
-    use pi_provider::{CredentialStore, StoredCredential};
+    use pi_provider_core::{CredentialStore, StoredCredential};
 
     use super::*;
 

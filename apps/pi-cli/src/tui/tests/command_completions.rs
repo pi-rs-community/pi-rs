@@ -1,5 +1,5 @@
 use super::*;
-use pi_plugin::{CommandCompletions, UiCompletion};
+use pi_contract::{CommandCompletions, UiCompletion};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn items(version: usize) -> Vec<UiCompletion> {
@@ -77,19 +77,19 @@ fn registered_arguments_use_the_generic_selector_without_executing_a_command() {
 }
 
 struct Commands(usize);
-#[pi_plugin::plugin]
-impl pi_plugin::Plugin for Commands {
+#[pi_contract::plugin]
+impl pi_contract::Plugin for Commands {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("fixture-command-completions")
     }
 
-    fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command_with_completions(Arc::new(Inspect), items(self.0))
     }
 }
 struct Inspect;
 #[async_trait::async_trait]
-impl pi_plugin::Command for Inspect {
+impl pi_contract::Command for Inspect {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "inventory".into(),
@@ -99,9 +99,9 @@ impl pi_plugin::Command for Inspect {
     }
     async fn execute(
         &self,
-        _: pi_plugin::CommandContext,
+        _: pi_contract::CommandContext,
         _: String,
-    ) -> Result<pi_plugin::CommandOutcome, pi_plugin::CommandError> {
+    ) -> Result<pi_contract::CommandOutcome, pi_contract::CommandError> {
         panic!("completion must not execute the command")
     }
 }
@@ -220,7 +220,7 @@ async fn workspace_command_completions_and_rebind_update_tui_cwd_and_suggestions
     config.workspace_preset = Some("alpha".into());
 
     let host = pi_coding::Pi::builder(config)
-        .presentation_mode(pi_plugin::PresentationMode::Tui)
+        .presentation_mode(pi_contract::PresentationMode::Tui)
         .build()
         .unwrap();
     let session = host

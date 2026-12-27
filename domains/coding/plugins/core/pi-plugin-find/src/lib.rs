@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::{WalkBuilder, WalkState};
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{
+use pi_contract::{
     Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,
 };
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_tool_support::presentation::{
     DEFAULT_MAX_BYTES, FIND_COMPACT_PREVIEW_LINES, FIND_PREVIEW_LINES, arg_str, format_size,
     preview_limit, push_preview_or_error, push_result_images, shorten_home_path,
@@ -120,12 +120,12 @@ impl ToolPresenter for FindPresenter {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for FindPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("find-tool")
     }
-    fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, c: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         c.register_tool(Arc::new(FindTool))?;
         c.register_tool_presenter(Arc::new(FindPresenter));
         Ok(())

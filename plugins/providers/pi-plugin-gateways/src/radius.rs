@@ -6,13 +6,14 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use pi_contract::ProviderError;
 use pi_core::{
     AnyModelSpec, ClassifierModelSpec, ImageModelSpec, ModelCost, ModelInput, ModelSpec, PluginId,
     ProviderId,
 };
-use pi_plugin::{Provider, ProviderError, ProviderPlugin, ProviderRegisterContext};
-use pi_provider::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};
-use pi_provider::{CredentialProvider, CredentialSource, HttpTransport, ReqwestTransport};
+use pi_provider_core::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};
+use pi_provider_core::{CredentialProvider, CredentialSource, HttpTransport, ReqwestTransport};
+use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -456,7 +457,7 @@ pub async fn fetch_radius_catalog_all_models(
         return Ok((fallback, false));
     }
 
-    let client = pi_provider::shared_reqwest_client(proxy)?;
+    let client = pi_provider_core::shared_reqwest_client(proxy)?;
     let mut request = client
         .get(format!("{gateway}/v1/config"))
         .timeout(Duration::from_secs(15))
@@ -678,13 +679,13 @@ impl RadiusPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for RadiusPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(format!("{}-provider", self.id))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         for model in &self.models {
             context.register_model(model.clone())?;
@@ -743,7 +744,7 @@ pub mod oauth {
     }
 
     fn client() -> Client {
-        pi_provider::shared_reqwest_client(None).expect("TLS HTTP client")
+        pi_provider_core::shared_reqwest_client(None).expect("TLS HTTP client")
     }
 
     fn trusted_url(value: &str) -> Option<String> {

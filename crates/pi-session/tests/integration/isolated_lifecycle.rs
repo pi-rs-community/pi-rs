@@ -5,11 +5,11 @@ use std::task::Poll;
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
-use pi_core::{CustomMessageContent, ModelId, PluginId, ProviderId};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch,
     IsolatedSessionRequest, Plugin, PluginError,
 };
+use pi_core::{CustomMessageContent, ModelId, PluginId, ProviderId};
 use pi_runtime::PiRuntime;
 use pi_session::{
     InMemorySessionRepository, PreparedSessionGeneration, RepositorySessionFactory, Session,
@@ -50,31 +50,31 @@ struct PanickingProviderPlugin;
 struct PanickingProvider;
 
 #[async_trait::async_trait]
-impl pi_plugin::Provider for PanickingProvider {
+impl pi_provider_core::Provider for PanickingProvider {
     fn id(&self) -> ProviderId {
         ProviderId::new("scripted")
     }
 
     async fn stream(
         &self,
-        _request: pi_plugin::ProviderRequest,
-        _context: pi_plugin::ProviderCallContext,
+        _request: pi_provider_core::ProviderRequest,
+        _context: pi_provider_core::ProviderCallContext,
         _signal: pi_core::AbortSignal,
-    ) -> Result<pi_plugin::ProviderStream, pi_plugin::ProviderError> {
+    ) -> Result<pi_provider_core::ProviderStream, pi_contract::ProviderError> {
         panic!("isolated prompt panic fixture");
     }
 }
 
-#[pi_plugin::provider_plugin]
-impl pi_plugin::ProviderPlugin for PanickingProviderPlugin {
+#[pi_provider_core::provider_plugin]
+impl pi_provider_core::ProviderPlugin for PanickingProviderPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("panicking-provider")
     }
 
     fn register(
         &self,
-        context: &mut pi_plugin::ProviderRegisterContext<'_>,
-    ) -> pi_plugin::Result<()> {
+        context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+    ) -> pi_contract::Result<()> {
         context.register_provider(Arc::new(PanickingProvider))?;
         context.register_model(pi_core::ModelSpec::new(
             "scripted", "test", "Test", "scripted",
@@ -82,7 +82,7 @@ impl pi_plugin::ProviderPlugin for PanickingProviderPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for LifecycleProbe {
     fn id(&self) -> PluginId {
         PluginId::new("isolated-lifecycle-probe")
@@ -610,7 +610,7 @@ async fn isolated_follow_up_tracks_generation_refresh_before_turn_admission() {
 
 #[tokio::test]
 async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
-    use pi_plugin::{
+    use pi_contract::{
         ActivityId, ActivitySnapshot, ActivityStatus, PluginContext, PresentationMode,
     };
     use pi_session::{AgentSessionEvent, PiPluginContext, PluginContextBinding};
@@ -665,7 +665,7 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
         detail: None,
     };
     let plugin_session =
-        pi_plugin::ContextParts::new(owner.plugin_context(pi_plugin::PluginContextScope::Base))
+        pi_contract::ContextParts::new(owner.plugin_context(pi_contract::PluginContextScope::Base))
             .session;
     plugin_session.publish_activity(activity.clone()).unwrap();
     assert_eq!(owner.snapshot().activities, vec![activity.clone()]);
@@ -690,10 +690,10 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
 
 #[tokio::test]
 async fn isolated_session_suspends_at_tool_safepoint_and_resumes_in_place() {
-    use pi_core::{SuspendReason, ToolCall, ToolCallId, ToolResult, ToolSpec};
-    use pi_plugin::{
+    use pi_contract::{
         IsolatedSessionStop, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
     };
+    use pi_core::{SuspendReason, ToolCall, ToolCallId, ToolResult, ToolSpec};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
@@ -740,13 +740,13 @@ async fn isolated_session_suspends_at_tool_safepoint_and_resumes_in_place() {
 
     struct GatePlugin(Arc<GateTool>);
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for GatePlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("gate-tool-plugin")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_tool(self.0.clone())
         }
     }

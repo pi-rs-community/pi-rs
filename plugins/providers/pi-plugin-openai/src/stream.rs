@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
+use pi_contract::ProviderError;
 use pi_core::{
     ModelId, ModelSpec, ResponseMetadataPatch, StopReason, StreamEvent, ToolCallId, Usage,
 };
-use pi_plugin::ProviderError;
-use pi_provider::{
+use pi_provider_core::{
     apply_openrouter_reported_cost, combine_openrouter_raw_stop_reason,
     openrouter_empty_stop_error, read_openrouter_native_finish_reason,
 };
@@ -19,7 +19,7 @@ use crate::completions_reasoning::{
 struct TrackedToolCall {
     content_index: usize,
     name: String,
-    grammar: Option<(String, pi_provider::GrammarInputBuffer)>,
+    grammar: Option<(String, pi_provider_core::GrammarInputBuffer)>,
 }
 
 pub(crate) struct ChunkState {
@@ -425,8 +425,10 @@ impl ChunkState {
                                     "Received custom tool call for unconfigured grammar tool {effective_name}"
                                 ))
                             })?;
-                        tracked.grammar =
-                            Some((property.clone(), pi_provider::GrammarInputBuffer::default()));
+                        tracked.grammar = Some((
+                            property.clone(),
+                            pi_provider_core::GrammarInputBuffer::default(),
+                        ));
                     }
                     slot_idx
                 } else {
@@ -437,7 +439,10 @@ impl ChunkState {
                                     "Received custom tool call for unconfigured grammar tool {name}"
                                 ))
                             })?;
-                            Some((property.clone(), pi_provider::GrammarInputBuffer::default()))
+                            Some((
+                                property.clone(),
+                                pi_provider_core::GrammarInputBuffer::default(),
+                            ))
                         } else {
                             None
                         };

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use pi_core::{AbortHandle, ModelSelection, ProviderId, ThinkingLevel};
 use pi_plugin_openai::CodexCredentials;
-use pi_provider::{
+use pi_provider_core::{
     CredentialRepository, CredentialStore, HttpResponse, HttpTransport, OAuthRefreshFuture,
     StoredCredential, TransportError, map_env_lookup, pkce_s256_challenge, process_env_lookup,
 };

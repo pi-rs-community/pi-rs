@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::{future::Future, path::PathBuf};
 
 use async_trait::async_trait;
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{
+use pi_contract::{
     Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink,
 };
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_tool_support::with_prompt;
 use pi_tool_support::{
     execution, invalid, json_value, raw_json, require_str, require_tool_cwd, resolve_to_cwd, spec,
@@ -40,12 +40,12 @@ impl ToolPresenter for EditPresenter {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for EditPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("edit-tool")
     }
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(EditTool))?;
         context.register_tool_presenter(Arc::new(EditPresenter));
         Ok(())

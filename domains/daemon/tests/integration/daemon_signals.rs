@@ -5,17 +5,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi_channel_sdk::{
+    ApprovalAction, ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal,
+    ControlAction, InboundEnvelope, InboundKind, OutboundDelivery, OutboundLevel, OutboundReceipt,
+    ReplyPolicy, ThreadContextMessage, ThreadKey,
+};
 use pi_coding::{Config, Features};
+use pi_contract::AbortSignal;
 use pi_daemon::{
     DaemonSessionHost, DaemonSessionRunner, DaemonStore, DurableInbox, DurableOutbox,
     OutboxDispatcher, OutboxTarget, PairingService, PrivateDaemonDir, SignalRouter,
     load_signals_config,
-};
-use pi_plugin::AbortSignal;
-use pi_plugin::channel::{
-    ApprovalAction, ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal,
-    ControlAction, InboundEnvelope, InboundKind, OutboundDelivery, OutboundLevel, OutboundReceipt,
-    ReplyPolicy, ThreadContextMessage, ThreadKey,
 };
 use serde_json::{Value, json};
 

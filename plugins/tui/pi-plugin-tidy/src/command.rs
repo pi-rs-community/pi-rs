@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, UiCompletion,
 };
 
@@ -375,7 +375,7 @@ impl TidyCommand {
                 if self
                     .ui_state
                     .launcher()
-                    .is_some_and(pi_plugin::ratatui::TuiOverlayLauncher::is_available)
+                    .is_some_and(pi_tui_sdk::TuiOverlayLauncher::is_available)
                 {
                     return self.open_interactive_settings(context, None).await;
                 }

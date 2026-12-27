@@ -1,6 +1,6 @@
 use super::context::{PiPluginContext, context_failed};
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     NoticeLevel, PluginContextError, PresentationMode, UiContextAccess, UiDialogRequest,
     UiDialogResponse, UiNotification,
 };
@@ -18,13 +18,13 @@ impl UiContextAccess for PiPluginContext {
             {
                 let _ = bridge.ui_command(
                     owner,
-                    pi_plugin::UiCommand::Surface(pi_plugin::UiSurfaceCommand::Close),
+                    pi_contract::UiCommand::Surface(pi_contract::UiSurfaceCommand::Close),
                 );
             }
         }
     }
 
-    fn ui_surface_snapshot(&self) -> Result<pi_plugin::UiSurfaceSnapshot, PluginContextError> {
+    fn ui_surface_snapshot(&self) -> Result<pi_contract::UiSurfaceSnapshot, PluginContextError> {
         self.ui_bridge
             .as_ref()
             .ok_or_else(|| {
@@ -36,7 +36,7 @@ impl UiContextAccess for PiPluginContext {
     fn ui_command(
         &self,
         owner: String,
-        command: pi_plugin::UiCommand,
+        command: pi_contract::UiCommand,
     ) -> Result<(), PluginContextError> {
         self.ui_owners
             .lock()
@@ -44,7 +44,7 @@ impl UiContextAccess for PiPluginContext {
             .insert(owner.clone());
         let closes_surface = matches!(
             command,
-            pi_plugin::UiCommand::Surface(pi_plugin::UiSurfaceCommand::Close)
+            pi_contract::UiCommand::Surface(pi_contract::UiSurfaceCommand::Close)
         );
         self.ui_bridge
             .as_ref()
@@ -63,10 +63,10 @@ impl UiContextAccess for PiPluginContext {
     }
     async fn ui_surface_exchange(
         &self,
-        frame: pi_plugin::UiSurfaceFrame,
-    ) -> Result<pi_plugin::UiSurfaceEvent, PluginContextError> {
+        frame: pi_contract::UiSurfaceFrame,
+    ) -> Result<pi_contract::UiSurfaceEvent, PluginContextError> {
         if !matches!(self.mode, PresentationMode::Tui) {
-            return Ok(pi_plugin::UiSurfaceEvent::Closed);
+            return Ok(pi_contract::UiSurfaceEvent::Closed);
         }
         self.ui_owners
             .lock()

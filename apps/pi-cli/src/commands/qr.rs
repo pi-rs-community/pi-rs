@@ -47,12 +47,14 @@ const ALIGNMENT_CENTERS: &[&[usize]] = &[
 
 /// Encodes arbitrary bytes into a square `size x size` QR boolean matrix (`true` = dark).
 pub(crate) fn encode_qr_byte_l(data: &[u8]) -> Option<Vec<Vec<bool>>> {
-    let spec = VERSION_L_SPECS.iter().find(|&&(ver, _, _, g1b, g1d, g2b, g2d)| {
-        let total_data_bytes = g1b * g1d + g2b * g2d;
-        let char_count_bits = if ver <= 9 { 8 } else { 16 };
-        let needed_bits = 4 + char_count_bits + data.len() * 8;
-        needed_bits <= total_data_bytes * 8
-    })?;
+    let spec = VERSION_L_SPECS
+        .iter()
+        .find(|&&(ver, _, _, g1b, g1d, g2b, g2d)| {
+            let total_data_bytes = g1b * g1d + g2b * g2d;
+            let char_count_bits = if ver <= 9 { 8 } else { 16 };
+            let needed_bits = 4 + char_count_bits + data.len() * 8;
+            needed_bits <= total_data_bytes * 8
+        })?;
 
     let &(version, _total_cw, ec_per_block, g1_blocks, g1_data, g2_blocks, g2_data) = spec;
     let total_data_bytes = g1_blocks * g1_data + g2_blocks * g2_data;
@@ -200,17 +202,18 @@ fn rs_compute_remainder(data: &[u8], degree: usize) -> Vec<u8> {
     rem
 }
 
-fn set_function(modules: &mut [Vec<bool>], is_fn: &mut [Vec<bool>], x: usize, y: usize, dark: bool) {
+fn set_function(
+    modules: &mut [Vec<bool>],
+    is_fn: &mut [Vec<bool>],
+    x: usize,
+    y: usize,
+    dark: bool,
+) {
     modules[y][x] = dark;
     is_fn[y][x] = true;
 }
 
-fn draw_finder_pattern(
-    modules: &mut [Vec<bool>],
-    is_fn: &mut [Vec<bool>],
-    cx: isize,
-    cy: isize,
-) {
+fn draw_finder_pattern(modules: &mut [Vec<bool>], is_fn: &mut [Vec<bool>], cx: isize, cy: isize) {
     let size = modules.len() as isize;
     for dy in -4..=4 {
         for dx in -4..=4 {
@@ -479,7 +482,11 @@ fn render_half_blocks(modules: &[Vec<bool>], border: usize) -> String {
     while y < full {
         for x in 0..full {
             let top_light = is_light(x, y);
-            let bot_light = if y + 1 < full { is_light(x, y + 1) } else { true };
+            let bot_light = if y + 1 < full {
+                is_light(x, y + 1)
+            } else {
+                true
+            };
             let ch = match (top_light, bot_light) {
                 (true, true) => '█',
                 (true, false) => '▀',

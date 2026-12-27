@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use pi_core::PluginId;
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, Plugin, PluginError, ToolCallBlock, ToolCallEvent, ToolCallPatch,
     TurnStartEvent,
 };
+use pi_core::PluginId;
 
 pub(crate) fn max_turns_error_message(max_turns: u32) -> String {
     format!("eval max turns limit ({max_turns}) reached")
@@ -43,7 +43,7 @@ impl MaxTurnsPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for MaxTurnsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-max-turns")

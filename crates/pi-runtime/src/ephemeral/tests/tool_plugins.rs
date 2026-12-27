@@ -1,10 +1,10 @@
 use super::*;
-use pi_core::RunId;
-use pi_plugin::{
+use pi_contract::{
     AgentEndEvent, AgentSettledEvent, AgentStartEvent, ContextEvent, ContextPatch, InputContext,
     InputEvent, InputPatch, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolResultEvent,
     ToolResultPatch, TurnEndEvent, TurnStartEvent,
 };
+use pi_core::RunId;
 use pi_test_support::raw_json_member;
 
 fn value_member(input: &Arc<RawValue>) -> Result<Arc<RawValue>, ToolError> {
@@ -95,13 +95,13 @@ impl Tool for HookTool {
 
 struct ParentPlugin(Arc<Trace>);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ParentPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("parent-tool-hooks")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for name in ["allowed", "forbidden"] {
             context.register_tool(Arc::new(HookTool {
                 name,
@@ -138,13 +138,13 @@ impl Plugin for ParentPlugin {
 
 struct PrivatePlugin(Arc<Trace>);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PrivatePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("private-tool-hooks")
     }
 
-    fn register(&self, _: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, _: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         panic!("private hook attachments must not mutate generation registries")
     }
 
@@ -234,13 +234,13 @@ impl LifecyclePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for LifecyclePlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.name)
     }
 
-    fn register(&self, _: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, _: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         panic!("private hook attachments must not mutate generation registries")
     }
 
@@ -290,9 +290,9 @@ impl Plugin for LifecyclePlugin {
         &self,
         context: AgentPluginContext,
         _: TurnEndEvent,
-    ) -> Result<pi_plugin::BoundaryResult, PluginError> {
+    ) -> Result<pi_contract::BoundaryResult, PluginError> {
         self.record(&context, "turn_end");
-        Ok(pi_plugin::BoundaryResult::default())
+        Ok(pi_contract::BoundaryResult::default())
     }
 
     async fn agent_end(
@@ -526,7 +526,7 @@ struct LifetimePlugin {
     _lifetime: Arc<()>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for LifetimePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("private-lifetime")
@@ -550,7 +550,7 @@ async fn private_plugins_drop_on_all_exit_paths_and_do_not_pin_retired_generatio
         }]);
         let provider = scripted.provider();
         let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
-        let old_context = runtime.plugin_context_handle(pi_plugin::PluginContextScope::Base);
+        let old_context = runtime.plugin_context_handle(pi_contract::PluginContextScope::Base);
         let lifetime = Arc::new(());
         let weak = Arc::downgrade(&lifetime);
         let mut input = request(&[]);
@@ -602,7 +602,7 @@ async fn private_plugins_drop_on_all_exit_paths_and_do_not_pin_retired_generatio
         if mode == "reload" {
             assert!(matches!(
                 old_context.access_for_adapter(),
-                Err(pi_plugin::PluginContextError::Retired)
+                Err(pi_contract::PluginContextError::Retired)
             ));
         }
     }

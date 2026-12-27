@@ -5,8 +5,8 @@ use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
+use pi_contract::{SessionEntryKind, SessionSnapshot};
 use pi_core::{AbortSignal, ContentBlock, Message};
-use pi_plugin::{SessionEntryKind, SessionSnapshot};
 use rusqlite::{OptionalExtension, params};
 use walkdir::WalkDir;
 

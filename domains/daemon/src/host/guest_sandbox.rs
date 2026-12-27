@@ -2,19 +2,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use pi_channel_sdk::{
+    ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
+    InboundKind, OutboundLevel,
+};
+use pi_contract::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+    RegisterContext, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext, ToolError,
+    ToolUpdateSink,
+};
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_daemon_kernel::{
     AdmitOutcome, ChannelThreadContextTool, DurableOutbox, OutboxEnqueueRequest, RunOutboxContext,
     SignalExecutionPolicy, SignalRouter,
-};
-use pi_plugin::channel::{
-    ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
-    InboundKind, OutboundLevel,
-};
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    RegisterContext, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext, ToolError,
-    ToolUpdateSink,
 };
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
@@ -552,13 +552,13 @@ impl GuestSessionPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for GuestSessionPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(GUEST_SESSION_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         if let Some(ref driver) = self.channel_driver {
             context.register_tool(Arc::new(GuestThreadContextTool::new(
                 Arc::clone(driver),

@@ -1082,7 +1082,7 @@ pi plugin remove <plugin-id>
 
 Pass `-l` to plugin-management commands to operate on the trusted project's `.pi` configuration
 instead of the global agent directory. See
-[`crates/pi-plugin/docs/native.md`](../../crates/pi-plugin/docs/native.md) for the native author API and
+[`crates/pi-plugin-manager/docs/native.md`](../../crates/pi-plugin-manager/docs/native.md) for the native author API and
 [`crates/pi-plugin-manager/README.md`](../../crates/pi-plugin-manager/README.md) for package and
 registry formats.
 

@@ -373,7 +373,11 @@ pub(crate) enum DaemonCommand {
         #[arg(long, env = "PI_DAEMON_REMOTE_NO_BONJOUR")]
         remote_no_bonjour: bool,
         /// Advertised client route URLs embedded in remote pairing URIs (repeatable or comma-separated).
-        #[arg(long = "remote-route", env = "PI_DAEMON_REMOTE_ROUTES", value_delimiter = ',')]
+        #[arg(
+            long = "remote-route",
+            env = "PI_DAEMON_REMOTE_ROUTES",
+            value_delimiter = ','
+        )]
         remote_routes: Vec<String>,
         /// Optional workspace root directories allowed for remote clients (repeatable).
         #[arg(long = "remote-allow-root")]
@@ -421,7 +425,11 @@ pub(crate) enum DaemonCommand {
         #[arg(long, env = "PI_DAEMON_REMOTE_NO_BONJOUR")]
         remote_no_bonjour: bool,
         /// Advertised client route URLs embedded in remote pairing URIs (repeatable or comma-separated).
-        #[arg(long = "remote-route", env = "PI_DAEMON_REMOTE_ROUTES", value_delimiter = ',')]
+        #[arg(
+            long = "remote-route",
+            env = "PI_DAEMON_REMOTE_ROUTES",
+            value_delimiter = ','
+        )]
         remote_routes: Vec<String>,
         /// Optional workspace root directories allowed for remote clients (repeatable).
         #[arg(long = "remote-allow-root")]

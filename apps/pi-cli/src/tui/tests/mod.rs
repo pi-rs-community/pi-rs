@@ -24,10 +24,10 @@ use super::*;
 use crate::commands::auth::AuthProviderInfo;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pi_coding::ProjectTrustService;
+use pi_contract::CommandSpec;
 use pi_core::{
     AgentEvent, ContentBlock, Message, ModelId, ModelSpec, ProviderId, StopReason, ToolCallId,
 };
-use pi_plugin::CommandSpec;
 use pi_session::{
     AgentSessionEvent, CompactionEntry, PreparedSessionGeneration, QueueSnapshot, Session,
     SessionEntry, SessionGenerationRequest, SessionHeader, SessionInput, SessionManager,

@@ -92,7 +92,7 @@ pub async fn refresh_account_catalog(
     proxy: Option<&str>,
     catalog: Vec<ModelSpec>,
 ) -> Result<Vec<ModelSpec>, String> {
-    let client = pi_provider::shared_reqwest_client(proxy)?;
+    let client = pi_provider_core::shared_reqwest_client(proxy)?;
     let mut request = client
         .get(format!("{}/models/user", base_url.trim_end_matches('/')))
         .timeout(std::time::Duration::from_secs(15))

@@ -42,8 +42,7 @@ pub(crate) fn documentation_root() -> PathBuf {
         .map(PathBuf::from)
         .or(installed)
         .unwrap_or(source_root);
-    std::fs::canonicalize(&root)
-        .unwrap_or_else(|_| pi_core::path::absolute_from_current_dir(&root))
+    std::fs::canonicalize(&root).unwrap_or_else(|_| pi_core::path::absolute_from_current_dir(&root))
 }
 
 pub(crate) type SkillCatalogHandoff = Arc<Mutex<Option<(PathBuf, pi::skills::SkillCatalog)>>>;

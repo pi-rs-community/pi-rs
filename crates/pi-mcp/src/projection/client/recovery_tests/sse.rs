@@ -74,7 +74,7 @@ async fn prepare(fixture: &OAuthSseFixture) -> Runtime {
 struct Call {
     abort: pi_core::AbortHandle,
     task: tokio::task::JoinHandle<Result<ToolResult, ToolError>>,
-    updates: tokio::sync::mpsc::UnboundedReceiver<pi_plugin::ToolUpdate>,
+    updates: tokio::sync::mpsc::UnboundedReceiver<pi_contract::ToolUpdate>,
 }
 
 impl Drop for Call {

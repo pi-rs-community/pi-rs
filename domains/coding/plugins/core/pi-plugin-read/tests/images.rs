@@ -2,11 +2,11 @@ use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, Rgba, RgbaImage};
-use pi_core::{AbortHandle, ContentBlock, ModelInput, ModelSpec, ToolCallId, ToolResult};
-use pi_plugin::{
+use pi_contract::{
     ModelsContextAccess, PluginContextEpoch, PluginContextResult, RegistriesBuilder,
     SessionContextAccess, Tool, ToolContext, ToolUpdateSink, UiContextAccess,
 };
+use pi_core::{AbortHandle, ContentBlock, ModelInput, ModelSpec, ToolCallId, ToolResult};
 use pi_plugin_read::{ConfiguredReadPlugin, ReadTool};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};

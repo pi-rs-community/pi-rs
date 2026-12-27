@@ -12,13 +12,14 @@ use std::time::Duration;
 use crate::json_value;
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, ModelId, PluginId, ProviderId, ToolSpec};
 use pi_mcp::WeakMcpSupervisor;
-use pi_plugin::{
-    Provider, ProviderCallContext, ProviderError, ProviderPlugin, ProviderRegisterContext,
-    ProviderRequest, ProviderStream,
-};
 use pi_plugin_mcp::McpLibrary;
+use pi_provider_core::{
+    Provider, ProviderCallContext, ProviderPlugin, ProviderRegisterContext, ProviderRequest,
+    ProviderStream,
+};
 use pi_runtime::PiRuntime;
 use pi_session::{
     PreparedSessionGeneration, SessionError, SessionGenerationRequest, SessionManager,
@@ -273,12 +274,12 @@ impl Provider for GatedProvider {
 
 struct ProviderPluginFixture(Arc<GatedProvider>);
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for ProviderPluginFixture {
     fn id(&self) -> PluginId {
         PluginId::new("gated-notification-provider")
     }
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.0.clone())
     }
 }

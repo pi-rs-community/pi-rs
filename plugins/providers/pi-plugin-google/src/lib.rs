@@ -17,27 +17,28 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
+use pi_contract::ProviderError;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, Message, PluginId, ProviderId, ResponseMetadata,
     ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel, ToolCallId, Usage,
 };
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
-};
-use pi_provider::{
+use pi_provider_core::{
     HttpBodyStream, HttpTransport, ReqwestTransport, SseDecoder, TransformTarget, TransportError,
     insert_header, post_json_with_provider_hooks, read_error_response, transform_messages,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
+    ProviderRequest, ProviderStream,
+};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 mod raw_payload_adapter {
     use std::sync::Arc;
 
+    use pi_contract::ProviderError;
     use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -59,10 +60,10 @@ impl GooglePlugin {
     /// published provider catalog.
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |credential| {
@@ -120,13 +121,13 @@ impl GooglePlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for GooglePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("google-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(catalog::google_shared_models())?;
         Ok(())
@@ -294,7 +295,7 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
             .tools
             .iter()
             .map(|tool| {
-                let strict = pi_provider::resolve_json_schema_sampling(tool, supports)
+                let strict = pi_provider_core::resolve_json_schema_sampling(tool, supports)
                     .map_err(ProviderError::Protocol)?;
                 strict_used |= strict.is_some();
                 let mut parameters = strict.unwrap_or(
@@ -1398,7 +1399,7 @@ fn rewrite_schema_const(schema: &mut Value, name_map: bool) {
 mod tests {
     use futures::{StreamExt, stream};
     use pi_core::{AbortHandle, AnyModelSpec, ModelId, ModelSpec, UserMessage};
-    use pi_provider::{CredentialKind, CredentialSource, ProviderCredential};
+    use pi_provider_core::{CredentialKind, CredentialSource, ProviderCredential};
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -1447,7 +1448,7 @@ mod tests {
             _: &BTreeMap<String, String>,
             _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
-        ) -> Result<pi_provider::HttpResponse, TransportError> {
+        ) -> Result<pi_provider_core::HttpResponse, TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(TransportError::Request("unexpected request".into()))
         }
@@ -1671,8 +1672,8 @@ mod tests {
 
         // Trailing usage chunk AFTER finishReason is captured before Done!
         let chunks = vec![
-            Ok(pi_provider::Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\",\"thoughtSignature\":\"ab-_\"}]},\"finishReason\":\"STOP\"}]}\n\n")),
-            Ok(pi_provider::Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":4,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":2,\"totalTokenCount\":19}}\n\n")),
+            Ok(pi_provider_core::Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\",\"thoughtSignature\":\"ab-_\"}]},\"finishReason\":\"STOP\"}]}\n\n")),
+            Ok(pi_provider_core::Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"cachedContentTokenCount\":4,\"candidatesTokenCount\":5,\"thoughtsTokenCount\":2,\"totalTokenCount\":19}}\n\n")),
         ];
         let events = google_stream(
             ProviderId::new("google"),
@@ -1696,7 +1697,7 @@ mod tests {
         let safety = google_stream(
             ProviderId::new("google"),
             ModelId::new("gemini"),
-            Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+            Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
                 b"data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n",
             ))])),
             AbortHandle::new().1,
@@ -1713,7 +1714,7 @@ mod tests {
         let blocked = google_stream(
             ProviderId::new("google"),
             ModelId::new("gemini"),
-            Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+            Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
                 b"data: {\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",\"blockReasonMessage\":\"policy\"}}\n\n",
             ))])),
             AbortHandle::new().1,
@@ -1726,7 +1727,7 @@ mod tests {
         let cont = google_stream(
             ProviderId::new("google"),
             ModelId::new("gemini"),
-            Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+            Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
                 b"data: {\"candidates\":[{\"finishReason\":\"CONTINUATION\"}]}\n\n",
             ))])),
             AbortHandle::new().1,
@@ -1744,7 +1745,7 @@ mod tests {
 
     #[tokio::test]
     async fn adapts_google_sse_text_and_usage() {
-        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
             b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"cachedContentTokenCount\":2,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n",
         ))]));
         let (_, signal) = AbortHandle::new();

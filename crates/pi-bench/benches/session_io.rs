@@ -8,13 +8,13 @@ use pi_agent::AgentOptions;
 use pi_bench::{
     BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure_with_setup, parameter_map,
 };
+use pi_contract::{
+    AgentPluginContext, BoundaryResult, Plugin, PluginError, RegisterContext, Tool, ToolContext,
+    ToolError, ToolUpdateSink, TurnEndEvent,
+};
 use pi_core::{
     Message, ModelId, PluginId, ProviderId, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay,
     ToolResult, ToolSpec, UserMessage,
-};
-use pi_plugin::{
-    AgentPluginContext, BoundaryResult, Plugin, PluginError, RegisterContext, Tool, ToolContext,
-    ToolError, ToolUpdateSink, TurnEndEvent,
 };
 use pi_runtime::PiRuntime;
 use pi_session::{
@@ -509,7 +509,7 @@ fn runtime(_cwd: &Path) -> BenchResult<PiRuntime> {
 
 struct BoundaryHook(String);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BoundaryHook {
     fn id(&self) -> PluginId {
         PluginId::new(&self.0)
@@ -569,13 +569,13 @@ struct BenchToolsPlugin {
     replay: ToolReplay,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BenchToolsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("bench-tools")
     }
 
-    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         registry.register_tool(Arc::new(BenchParallelTool {
             replay: self.replay,
         }))?;

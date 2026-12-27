@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 pub mod background;
 
 use async_trait::async_trait;
+use pi_contract::{
+    Presentation, SessionExecutionOrigin, Tool, ToolCapabilities, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink,
+};
 use pi_core::{
     ContentBlock, DetachHandle, DetachSignal, TextContent, ToolCallId, ToolResult, ToolSpec,
     ToolUpdate,
-};
-use pi_plugin::{
-    Presentation, SessionExecutionOrigin, Tool, ToolCapabilities, ToolContext, ToolError,
-    ToolPresentationContext, ToolPresenter, ToolUpdateSink,
 };
 use pi_shell::{
     MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ShellChunk, ShellOutcome, ShellRequest, TruncatedBy,
@@ -124,25 +124,25 @@ struct ConfiguredBashTool {
     options: BashToolOptions,
 }
 
-#[pi_plugin::plugin]
-impl pi_plugin::Plugin for BashPlugin {
+#[pi_contract::plugin]
+impl pi_contract::Plugin for BashPlugin {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("bash-tool")
     }
-    fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(std::sync::Arc::new(BashTool))?;
         context.register_tool_presenter(std::sync::Arc::new(BashPresenter));
         Ok(())
     }
 }
 
-#[pi_plugin::plugin]
-impl pi_plugin::Plugin for ConfiguredBashPlugin {
+#[pi_contract::plugin]
+impl pi_contract::Plugin for ConfiguredBashPlugin {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("bash-tool")
     }
 
-    fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(std::sync::Arc::new(ConfiguredBashTool {
             options: self.options.clone(),
         }))?;
@@ -440,7 +440,7 @@ pub async fn execute_shell_tool(
                             combined_handle.detach();
                         }
                         Err(message) => {
-                            let _ = ui_ctx.notify(pi_plugin::NoticeLevel::Warning, message);
+                            let _ = ui_ctx.notify(pi_contract::NoticeLevel::Warning, message);
                         }
                     }
                 }
@@ -578,7 +578,8 @@ fn session_environment(
     let session_id = match context.session.id() {
         Ok(id) => id,
         Err(
-            pi_plugin::PluginContextError::Unbound | pi_plugin::PluginContextError::Unavailable(_),
+            pi_contract::PluginContextError::Unbound
+            | pi_contract::PluginContextError::Unavailable(_),
         ) => {
             return Ok(environment);
         }
@@ -736,11 +737,11 @@ fn format_size(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_core::{AbortHandle, ModelSelection, ThinkingLevel};
-    use pi_plugin::{
+    use pi_contract::{
         ModelsContextAccess, PluginContextEpoch, PluginContextResult, SessionContextAccess,
         UiContextAccess,
     };
+    use pi_core::{AbortHandle, ModelSelection, ThinkingLevel};
 
     fn decoded(value: &Arc<RawValue>) -> Value {
         json_value(value).unwrap()

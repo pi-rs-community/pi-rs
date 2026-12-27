@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use pi_plugin::ToolError;
+use pi_contract::ToolError;
 use pi_tool_support::execution;
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization as _;

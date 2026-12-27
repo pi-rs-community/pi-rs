@@ -1,7 +1,7 @@
 use std::sync::{Arc, RwLock};
 
 use chrono_tz::Tz;
-use pi_plugin::channel::{InboundEnvelope, InboundKind, OutboundLevel, ThreadKey};
+use pi_channel_sdk::{InboundEnvelope, InboundKind, OutboundLevel, ThreadKey};
 
 use super::config::{SignalConfig, SignalRule};
 use super::policy::{SignalDispatch, SignalOutputTarget};

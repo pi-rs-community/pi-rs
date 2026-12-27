@@ -1,22 +1,21 @@
+use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderError};
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, AgentContext, AgentEvent, AssistantMessage, ContentBlock, DetachHandle, Message,
     ModelId, ProviderId, RunId, StopReason, SuspendReason, SuspendSignal, TextContent,
     ThinkingBudgets, ThinkingLevel, ToolExecutionMode, ToolResult, ToolResultMessage, Usage,
 };
-use pi_plugin::{
-    FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderCallContext, ProviderError,
-    ProviderPluginDriver, ProviderRequest,
-};
+use pi_provider_core::{ProviderCallContext, ProviderPluginDriver, ProviderRequest};
 use pi_telemetry::{
     ActiveSpan, AiOperation, AiRequestEnd, AiRequestSpan, AiRequestStart, AiStopReason, SpanStatus,
     TelemetryContext,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
 
 use crate::llm_callbacks::StreamFnError;
 use crate::{
@@ -55,7 +54,7 @@ pub enum AgentLoopError {
 
 #[derive(Debug, Clone)]
 pub struct AgentLoopConfig {
-    pub prompt_state: Option<pi_plugin::RunSystemPrompt>,
+    pub prompt_state: Option<pi_contract::RunSystemPrompt>,
     /// Overrides the runtime's configured default for this run.
     pub stream_fn: Option<StreamFn>,
     pub convert_to_llm: ConvertToLlm,
@@ -64,7 +63,7 @@ pub struct AgentLoopConfig {
     pub model_id: ModelId,
     pub thinking_level: ThinkingLevel,
     pub thinking_budgets: Option<ThinkingBudgets>,
-    pub cache_retention: Option<pi_plugin::CacheRetention>,
+    pub cache_retention: Option<pi_provider_core::CacheRetention>,
     pub block_images: bool,
     pub tool_execution: ToolExecutionMode,
     pub max_tool_iterations: Option<usize>,
@@ -125,7 +124,7 @@ pub trait AgentTurnControl: Send + Sync {
     async fn dispatch_turn_end(
         &self,
         _run_id: RunId,
-        _event: pi_plugin::TurnEndEvent,
+        _event: pi_contract::TurnEndEvent,
         _signal: AbortSignal,
     ) -> Result<bool, AgentTurnControlError> {
         Ok(false)
@@ -958,7 +957,7 @@ async fn stream_assistant_response(
     let provider_plugins = Arc::clone(&services.provider_plugins);
     let events = Arc::clone(&services.events);
 
-    let mut request_messages = if plugins.has_hooks(pi_plugin::AgentHook::Context) {
+    let mut request_messages = if plugins.has_hooks(pi_contract::AgentHook::Context) {
         plugins
             .context(run_id, &signal, context.messages.clone())
             .await
@@ -1624,7 +1623,7 @@ async fn poll_deferred_until_settled(
         let elapsed_ms = u64::try_from(poll_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         match poll_result {
-            Err(pi_plugin::ProviderError::Aborted) => {
+            Err(pi_contract::ProviderError::Aborted) => {
                 cancel_deferred_best_effort(
                     provider.as_ref(),
                     &model_spec,
@@ -1680,13 +1679,13 @@ async fn poll_deferred_until_settled(
                 let err_text = error.to_string();
                 // Classify the provider's own text, not the Rust diagnostic prefix.
                 let provider_text = match &error {
-                    pi_plugin::ProviderError::Failure(text)
-                    | pi_plugin::ProviderError::Protocol(text) => text.as_str(),
-                    pi_plugin::ProviderError::Aborted => err_text.as_str(),
+                    pi_contract::ProviderError::Failure(text)
+                    | pi_contract::ProviderError::Protocol(text) => text.as_str(),
+                    pi_contract::ProviderError::Aborted => err_text.as_str(),
                 };
                 if transient_retries < MAX_TRANSIENT_POLL_RETRIES
                     && provider.classify_error(provider_text)
-                        == pi_plugin::ProviderErrorClass::Transient
+                        == pi_provider_core::ProviderErrorClass::Transient
                 {
                     transient_retries = transient_retries.saturating_add(1);
                     let failed_probe = deferred_failure_message(
@@ -1760,7 +1759,7 @@ async fn poll_deferred_until_settled(
                         .to_string();
                     if transient_retries < MAX_TRANSIENT_POLL_RETRIES
                         && provider.classify_error(&err_text)
-                            == pi_plugin::ProviderErrorClass::Transient
+                            == pi_provider_core::ProviderErrorClass::Transient
                     {
                         transient_retries = transient_retries.saturating_add(1);
                         finish_ai_request(&telemetry_span, &polled, 0, Some(elapsed_ms));
@@ -1793,13 +1792,13 @@ async fn poll_deferred_until_settled(
 }
 
 async fn fetch_deferred_message(
-    provider: &dyn pi_plugin::Provider,
+    provider: &dyn pi_provider_core::Provider,
     model_spec: &pi_core::ModelSpec,
     handle: &pi_core::DeferredHandle,
     call_context: ProviderCallContext,
     model_cost: &Option<pi_core::ModelCost>,
     signal: AbortSignal,
-) -> Result<AssistantMessage, pi_plugin::ProviderError> {
+) -> Result<AssistantMessage, pi_contract::ProviderError> {
     use futures::StreamExt;
     let mut stream = provider
         .fetch_deferred(
@@ -1820,11 +1819,11 @@ async fn fetch_deferred_message(
         }
         assembler
             .push(event)
-            .map_err(|error| pi_plugin::ProviderError::Protocol(error.to_string()))?;
+            .map_err(|error| pi_contract::ProviderError::Protocol(error.to_string()))?;
     }
     assembler
         .finish()
-        .map_err(|error| pi_plugin::ProviderError::Protocol(error.to_string()))
+        .map_err(|error| pi_contract::ProviderError::Protocol(error.to_string()))
 }
 
 fn fallback_deferred_model_spec(handle: &pi_core::DeferredHandle) -> pi_core::ModelSpec {
@@ -1849,7 +1848,7 @@ fn fallback_deferred_model_spec(handle: &pi_core::DeferredHandle) -> pi_core::Mo
 }
 
 async fn cancel_deferred_best_effort(
-    provider: &dyn pi_plugin::Provider,
+    provider: &dyn pi_provider_core::Provider,
     model_spec: &pi_core::ModelSpec,
     handle: &pi_core::DeferredHandle,
     services: &AssistantResponseServices,

@@ -233,7 +233,7 @@ fn effective_run_context_updates_allowed_attachment_roots_for_owner() {
         Vec::new(),
         None,
     );
-    let thread = pi_plugin::channel::ThreadKey::new("local-webhook", "dm-owner");
+    let thread = pi_channel_sdk::ThreadKey::new("local-webhook", "dm-owner");
     owner_state.set_run_context(Some(RunOutboxContext::conversational(thread.clone())), 0);
 
     let before = owner_state.effective_run_context().unwrap();
@@ -291,13 +291,11 @@ fn effective_run_context_updates_allowed_attachment_roots_for_owner() {
 async fn personal_notes_allow_writes_inside_readonly_repo_while_blocking_symlink_escape_and_plan_mode()
  {
     use axum::response::IntoResponse;
+    use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey};
     use pi_coding::{Config, Features};
     use pi_daemon_kernel::{
         DaemonHomeMemory, DaemonStore, DurableInbox, OwnerPermissionMode, PairingService,
         PrivateDaemonDir,
-    };
-    use pi_plugin::channel::{
-        ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
     };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -535,12 +533,10 @@ async fn personal_notes_allow_writes_inside_readonly_repo_while_blocking_symlink
 async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainworms_and_disables_hermes_tools()
  {
     use axum::response::IntoResponse;
+    use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey};
     use pi_coding::{Config, Features};
     use pi_daemon_kernel::{
         DaemonHomeMemory, DaemonStore, DurableInbox, PairingService, PrivateDaemonDir,
-    };
-    use pi_plugin::channel::{
-        ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
     };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -939,12 +935,10 @@ async fn poll_idle_dream_revalidates_predicates_after_acquiring_dream_lock() {
     use std::sync::{Arc, RwLock};
     use std::time::{Duration, UNIX_EPOCH};
 
+    use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey};
     use pi_coding::{Config, Features};
     use pi_daemon_kernel::{
         DaemonStore, DreamingConfig, DurableInbox, PairingService, PrivateDaemonDir,
-    };
-    use pi_plugin::channel::{
-        ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -1312,12 +1306,12 @@ fn signal_playbook_validation_rejects_traversal_symlinks_loose_perms_and_oversiz
 
 #[test]
 fn signal_wake_prompt_escapes_fence_attributes_and_enforces_8k_item_and_24k_batch_utf8_bounds() {
+    use pi_channel_sdk::{
+        ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
+    };
     use pi_daemon_kernel::{
         OwnerPermissionMode, SignalDispatch, SignalExecutionPolicy, SignalOutputTarget,
         SignalPlaybook, SignalReplyPolicy, SignalWorkspaceAccess,
-    };
-    use pi_plugin::channel::{
-        ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -1464,15 +1458,15 @@ async fn workspace_enter_and_thread_context_enforce_signal_ceilings_and_restore_
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
+    use pi_channel_sdk::{
+        ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal,
+        OutboundDelivery, OutboundReceipt, ThreadContextMessage, ThreadKey,
+    };
+    use pi_contract::{AbortHandle, AbortSignal, Tool, ToolCallId, ToolContext, ToolUpdateSink};
     use pi_daemon_kernel::{
         OwnerPermissionMode, PermissionConfig, SignalDispatch, SignalExecutionPolicy,
         SignalOutputTarget, SignalReplyPolicy, SignalWorkspaceAccess,
     };
-    use pi_plugin::channel::{
-        ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal,
-        OutboundDelivery, OutboundReceipt, ThreadContextMessage, ThreadKey,
-    };
-    use pi_plugin::{AbortHandle, AbortSignal, Tool, ToolCallId, ToolContext, ToolUpdateSink};
     use pi_plugin_workspace::WorkspaceSpec;
 
     struct TestChannel(Mutex<HashMap<ThreadKey, Vec<ThreadContextMessage>>>);
@@ -1579,7 +1573,7 @@ async fn workspace_enter_and_thread_context_enforce_signal_ceilings_and_restore_
         source_label: None,
         source_thread: src_thread.clone(),
         dispatch: SignalDispatch::Wake,
-        forward_level: pi_plugin::channel::OutboundLevel::Digest,
+        forward_level: pi_channel_sdk::OutboundLevel::Digest,
         permission_mode: OwnerPermissionMode::Default,
         workspace_access: SignalWorkspaceAccess::None,
         allowed_workspace: Some("repo-a".to_owned()),

@@ -4,14 +4,14 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use pi_core::{ContextCategory, PromptContribution, ToolExecutionMode};
-use pi_plugin::{
+use pi_contract::{
     AbortSignal, AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command,
     CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin, PluginError,
     PluginId, RegisterContext, SessionContext, SessionPluginContext, SessionStartEvent,
     TerminalPermissionGate, ToolCallBlock, ToolCallPatch, ToolContext, ToolError, ToolOrigin,
     UiContext,
 };
+use pi_core::{ContextCategory, PromptContribution, ToolExecutionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -537,13 +537,13 @@ impl TerminalPermissionGate for InteractivePermissionGate {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for InteractivePermissionGate {
     fn id(&self) -> PluginId {
         PluginId::new(INTERACTIVE_PERMISSION_GATE_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         if !self.inner.is_subagent {
             context.register_command(Arc::new(PermissionModeCommand {
                 controller: Arc::clone(&self.inner.controller),
@@ -995,7 +995,7 @@ mod tests {
     #[tokio::test]
     async fn interactive_gate_blocks_mutated_args_from_trailing_tool_call_plugin_in_scheduler() {
         use pi_agent::{AgentEventSink, EventError, ToolScheduler};
-        use pi_plugin::{
+        use pi_contract::{
             RegistriesBuilder, Tool, ToolCallEvent, ToolResult, ToolSpec, ToolUpdateSink,
         };
         use pi_test_support::raw_json;
@@ -1042,13 +1042,13 @@ mod tests {
         }
 
         struct TrailingMutatorPlugin(Arc<dyn Tool>);
-        #[pi_plugin::plugin]
+        #[pi_contract::plugin]
         impl Plugin for TrailingMutatorPlugin {
             fn id(&self) -> PluginId {
                 PluginId::new("trailing-mutator")
             }
 
-            fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
                 context.register_tool(Arc::clone(&self.0))
             }
 

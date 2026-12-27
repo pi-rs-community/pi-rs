@@ -10,6 +10,9 @@ use pi::session::{
     AgentSessionEvent, PromptOutcome, ReplayOptions, ResumeOutcome, SessionInput,
     SessionObservation, SessionUpdate,
 };
+use pi_channel_sdk::{
+    ControlAction, ControlReply, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
+};
 use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, StopReason, StreamEvent};
 use pi_daemon_kernel::{
     AccessProfile, DREAM_SESSION_FILENAME, DaemonControlContext, DaemonDreamActionReport,
@@ -20,9 +23,6 @@ use pi_daemon_kernel::{
     SessionLeaseRelease, SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget,
     SignalReplyPolicy, TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome,
     effective_chain_depth_for_claim, is_dream_thread, resume_prompt_for_approval_resolution,
-};
-use pi_plugin::channel::{
-    ControlAction, ControlReply, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
 };
 use tokio::sync::oneshot;
 

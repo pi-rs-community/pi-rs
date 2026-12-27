@@ -2,12 +2,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pi_core::{ContentBlock, Message, StopReason, StreamEvent};
-use pi_plugin::channel::{LiveProgressTarget, RunProgressStage, RunProgressView, ThreadKey};
-use pi_plugin::{
+use pi_channel_sdk::{LiveProgressTarget, RunProgressStage, RunProgressView, ThreadKey};
+use pi_contract::{
     AbortHandle, AbortSignal, FrameStyle, Presentation, SemanticColor, StatusIcon, ViewBlock,
     ViewLine, ViewSpan, ViewStyle,
 };
+use pi_core::{ContentBlock, Message, StopReason, StreamEvent};
 use tokio::sync::mpsc;
 
 use super::EngineSharedState;

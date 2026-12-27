@@ -74,13 +74,13 @@ fn queue_observer_can_read_activity_without_blocking_the_publishing_executor() {
             // Exercise idle enqueue/activation, explicit next-run admission, and
             // queue edits as well as empty clear. Every callback reads activity.
             session
-                .queue_user_input("queued steer", pi_plugin::InputStreamingBehavior::Steer)
+                .queue_user_input("queued steer", pi_contract::InputStreamingBehavior::Steer)
                 .await
                 .unwrap();
             session
                 .queue_user_input(
                     "queued follow-up",
-                    pi_plugin::InputStreamingBehavior::FollowUp,
+                    pi_contract::InputStreamingBehavior::FollowUp,
                 )
                 .await
                 .unwrap();

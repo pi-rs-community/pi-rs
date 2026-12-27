@@ -7,7 +7,7 @@
 //!   session/model/thinking/compaction/usage/TPS state tracking via standard [`Plugin`] lifecycle
 //!   hooks ([`runtime_state`]), non-blocking background probes ([`probes::ProbeManager`]), and
 //!   the `/starline` slash command.
-//! - **TUI build (`features = ["ratatui"]`):** implements [`pi_plugin::ratatui::TuiPlugin`],
+//! - **TUI build (`features = ["ratatui"]`):** implements [`pi_tui_sdk::TuiPlugin`],
 //!   registering an interactive Starship-style clickable pill `Footer` (`TuiRegionWidget`),
 //!   anchored detail popovers (`TuiOverlayPlacement::Popover`), optional top-border composer hints
 //!   (`TuiEditorHint`), and the interactive `/starline` settings overlay — with zero Starline-
@@ -25,7 +25,7 @@ pub(crate) mod tui;
 
 use std::sync::Arc;
 
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, MessageEndEvent, MessageEndPatch,
     ModelSelectEvent, Plugin, PluginError, PluginId, PrepareContext, PrepareResult,
     RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent,
@@ -136,7 +136,7 @@ impl StarlinePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for StarlinePlugin {
     type Options = serde_json::Value;
 
@@ -152,7 +152,7 @@ impl Plugin for StarlinePlugin {
         if let Some(store) = FileStarlineSettingsStore::from_env(context.env()) {
             let stored = store
                 .get_effective()
-                .map_err(pi_plugin::PrepareError::initialization)?;
+                .map_err(pi_contract::PrepareError::initialization)?;
             let merged = store::merge_settings_values(stored.as_ref(), options_overlay.as_ref());
             let mut config = StarlineConfig::from_settings(merged.as_ref());
             let explicit_enabled = merged
@@ -175,7 +175,7 @@ impl Plugin for StarlinePlugin {
         Ok(Some(Self::new(config)))
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command_with_completions(
             Arc::new(command::StarlineCommand::new(
                 Arc::clone(&self.runtime_state),
@@ -311,7 +311,7 @@ impl Plugin for StarlinePlugin {
                         .saturating_add(assistant.usage.cache_read)
                         .saturating_add(assistant.usage.cache_write)
                 };
-                (tokens > 0).then_some(pi_plugin::ContextUsage {
+                (tokens > 0).then_some(pi_contract::ContextUsage {
                     tokens: Some(tokens),
                     context_window: 0,
                     percent: None,

@@ -2,11 +2,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use pi_agent::{AgentLoopOutcome, AgentLoopStop, ToolCallRecoveryPlan};
+use pi_contract::FrozenRegistries;
 use pi_core::{
     AgentContext, AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason,
     TextContent, ToolCallId, ToolReplay, ToolResultMessage,
 };
-use pi_plugin::FrozenRegistries;
 use pi_runtime::PiRuntime;
 use serde::{Deserialize, Serialize};
 

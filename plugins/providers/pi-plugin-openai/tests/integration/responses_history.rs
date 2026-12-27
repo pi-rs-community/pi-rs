@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use futures::StreamExt;
 use pi_core::{AbortHandle, AbortSignal, Message, ModelSpec, ThinkingLevel, UserMessage};
-use pi_plugin::{Provider, ProviderCallContext, ProviderRequest};
 use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
-use pi_provider::{HttpResponse, HttpTransport, TransportError};
+use pi_provider_core::{HttpResponse, HttpTransport, TransportError};
+use pi_provider_core::{Provider, ProviderCallContext, ProviderRequest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,9 @@ impl HttpTransport for Transport {
             status: 200,
             headers: vec![],
             content_type: Some("text/event-stream".into()),
-            body: Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(bytes))])),
+            body: Box::pin(futures::stream::iter([Ok(pi_provider_core::Bytes::from(
+                bytes,
+            ))])),
         })
     }
 }
@@ -260,7 +262,9 @@ async fn incomplete_responses_preserve_terminal_metadata_before_reporting_failur
         "openai".into(),
         "model".into(),
         "openai-responses",
-        Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(bytes))])),
+        Box::pin(futures::stream::iter([Ok(pi_provider_core::Bytes::from(
+            bytes,
+        ))])),
         signal,
     )
     .collect::<Vec<_>>()
@@ -280,7 +284,9 @@ async fn truncated_response_streams_do_not_become_successful_tool_calls() {
         "openai".into(),
         "model".into(),
         "openai-responses",
-        Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from(bytes))])),
+        Box::pin(futures::stream::iter([Ok(pi_provider_core::Bytes::from(
+            bytes,
+        ))])),
         signal,
     )
     .collect::<Vec<_>>()

@@ -3,23 +3,23 @@
 
 use std::sync::Arc;
 
+use pi_contract::{
+    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, ContextUsage,
+    EmptyActivityLookup, ScopedModel,
+};
 use pi_core::{
     AssistantMessage, ContextBudget, ContextCategory, ContextCategoryUsage, ContextRequestUsage,
     Environment, Message, StopReason, ThinkingLevel, Usage, UsageCost,
 };
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::layout::Rect;
-use pi_plugin::ratatui::style::{Color, Style};
-use pi_plugin::ratatui::text::Line;
-use pi_plugin::ratatui::{
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::layout::Rect;
+use pi_tui_sdk::style::{Color, Style};
+use pi_tui_sdk::text::Line;
+use pi_tui_sdk::{
     DiffRenderRequest, MarkdownOpts, RenderedBlock, RenderedView, ThemeBgToken, ThemeToken,
     TuiAppearance, TuiCursor, TuiEffect, TuiHost, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers,
     TuiLayoutEnv, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
     TuiOverlayPlacement, TuiOverlayUpdate, TuiRegionWidget, TuiTheme,
-};
-use pi_plugin::{
-    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, ContextUsage,
-    EmptyActivityLookup, ScopedModel,
 };
 
 use crate::config::{StarlineConfig, StarlineIconMode, StarlineSegment};
@@ -214,8 +214,8 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
         animation_frame: 0,
         now_ms: 10_000,
         activities: &EmptyActivityLookup,
-        density: pi_plugin::PresentationDensity::Comfortable,
-        icon_set: pi_plugin::PresentationIconSet::Unicode,
+        density: pi_contract::PresentationDensity::Comfortable,
+        icon_set: pi_contract::PresentationIconSet::Unicode,
         active_provider: "openai-compatible",
         active_model: "gpt-5.6-sol",
         expand_hint: "ctrl+o",
@@ -223,6 +223,7 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
         hyperlinks: false,
         show_images: false,
         expanded_tool_max_lines: None,
+        metrics: Default::default(),
         env: runtime_env,
     }
 }
@@ -368,7 +369,7 @@ fn enabled_starline_renders_pills_hover_cursor_and_run_command_effects() {
 
 #[test]
 fn plugin_hooks_track_tps_usage_and_populate_popover_and_editor_hint() {
-    use pi_plugin::ratatui::TuiEditorHint;
+    use pi_tui_sdk::TuiEditorHint;
 
     let cfg = StarlineConfig {
         enabled: true,
@@ -429,7 +430,7 @@ fn plugin_hooks_track_tps_usage_and_populate_popover_and_editor_hint() {
     assert!(matches!(
         pop.placement(),
         TuiOverlayPlacement::Popover {
-            outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndPassthroughExcept(_),
+            outside_click: pi_tui_sdk::PopoverOutsideClick::DismissAndPassthroughExcept(_),
             ..
         }
     ));
@@ -841,12 +842,12 @@ fn settings_overlay_supports_mouse_hover_click_wheel_and_header_buttons() {
 fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_is_available() {
     struct NoopOverlayHost;
 
-    impl pi_plugin::ratatui::TuiOverlayHost for NoopOverlayHost {
+    impl pi_tui_sdk::TuiOverlayHost for NoopOverlayHost {
         fn open_overlay(
             &self,
-            mut overlay: Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>,
-            _signal: pi_plugin::AbortSignal,
-        ) -> pi_plugin::PluginContextResult<()> {
+            mut overlay: Box<dyn pi_tui_sdk::ErasedTuiOverlay>,
+            _signal: pi_contract::AbortSignal,
+        ) -> pi_contract::PluginContextResult<()> {
             overlay.cancel();
             Ok(())
         }
@@ -858,12 +859,12 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
     };
 
     let headless = crate::StarlinePlugin::new(enabled_cfg.clone());
-    let mut headless_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    let mut headless_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     headless_builder
         .register_plugin(
-            pi_plugin::PluginId::new("starline"),
+            pi_contract::PluginId::new("starline"),
             &headless,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
     assert!(
@@ -871,23 +872,23 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
         "unavailable overlay launcher must not mark Starline TUI active"
     );
     assert!(
-        !headless.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::User)),
+        !headless.probes_allowed(Some(pi_contract::SessionExecutionOrigin::User)),
         "background probes must stay suppressed outside interactive TUI"
     );
 
     let interactive = crate::StarlinePlugin::new(enabled_cfg);
-    let mut interactive_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    let mut interactive_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     interactive_builder
         .register_plugin(
-            pi_plugin::PluginId::new("starline"),
+            pi_contract::PluginId::new("starline"),
             &interactive,
-            pi_plugin::ratatui::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
+            pi_tui_sdk::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
         )
         .unwrap();
     assert!(interactive.ui_state.is_tui_active());
-    assert!(interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::User)));
+    assert!(interactive.probes_allowed(Some(pi_contract::SessionExecutionOrigin::User)));
     assert!(
-        !interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::Subagent)),
+        !interactive.probes_allowed(Some(pi_contract::SessionExecutionOrigin::Subagent)),
         "managed subagent sessions must never spawn Starline background probes"
     );
 }
@@ -1406,7 +1407,7 @@ fn session_start_uses_canonical_session_usage_including_adjustments() {
 
 #[test]
 fn tui_usage_recorded_event_updates_cost_pill_live_without_double_counting() {
-    use pi_plugin::ratatui::TuiLifecycleEvent;
+    use pi_tui_sdk::TuiLifecycleEvent;
 
     let initial_usage = Usage {
         input: 30,

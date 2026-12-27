@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{
+use pi_contract::{
     Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,
 };
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_tool_support::presentation::{
     WRITE_COMPACT_PREVIEW_LINES, WRITE_PREVIEW_LINES, arg_str, blank_line_block,
     extract_error_text, more_lines_with_total_hint, preview_limit, push_error_block,
@@ -108,12 +108,12 @@ impl ToolPresenter for WritePresenter {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for WritePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("write-tool")
     }
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(WriteTool))?;
         context.register_tool_presenter(Arc::new(WritePresenter));
         Ok(())

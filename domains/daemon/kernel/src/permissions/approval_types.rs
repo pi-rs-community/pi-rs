@@ -3,8 +3,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::AbortSignal;
-use pi_plugin::channel::ThreadKey;
+use pi_channel_sdk::ThreadKey;
+use pi_contract::AbortSignal;
 use serde::{Deserialize, Serialize};
 
 use crate::{DaemonError, OutboxTarget, SignalExecutionPolicy};

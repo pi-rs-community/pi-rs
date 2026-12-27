@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use pi_plugin::channel::{ApprovalAction, ControlAction, ReplyPolicy};
+use pi_channel_sdk::{ApprovalAction, ControlAction, ReplyPolicy};
 
 use super::*;
 use crate::{DaemonStore, PairingService, PrivateDaemonDir};

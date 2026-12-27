@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use pi_core::TextPhase;
-use pi_plugin::ratatui::{
+use pi_tui_sdk::{
     TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind, TranscriptRunOutcome,
     TranscriptToolState, TuiLayoutEnv,
 };

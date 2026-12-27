@@ -3,6 +3,10 @@
 //! Regenerate with `python3 scripts/sync-specialized-model-catalog.py` and verify
 //! with its `--check` mode. The generator reads only checked-in files.
 
+#[cfg(test)]
+use pi_provider_core::ProviderFrozenRegistriesExt;
+#[cfg(test)]
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -65,15 +69,15 @@ pub(crate) fn builtin_compiled_specialized()
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use pi_contract::{RegistriesBuilder, Result};
     use pi_core::{
         AbortHandle, AnyModelSpec, ClassifierContext, ClassifierOptions, ContentBlock,
         ImagesContext, ImagesOptions, ModelSpec, ModelType, PluginId, TextContent,
     };
-    use pi_plugin::{
-        Provider, ProviderCallContext, ProviderPlugin, ProviderRegisterContext, RegistriesBuilder,
-        Result,
+    use pi_provider_core::{HttpResponse, HttpTransport, TransportError};
+    use pi_provider_core::{
+        Provider, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
     };
-    use pi_provider::{HttpResponse, HttpTransport, TransportError};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
@@ -85,7 +89,7 @@ mod tests {
         }
     }
     struct ChatCatalog;
-    #[pi_plugin::provider_plugin]
+    #[pi_provider_core::provider_plugin]
     impl ProviderPlugin for ChatCatalog {
         fn id(&self) -> PluginId {
             "chat-catalog".into()
@@ -253,7 +257,7 @@ mod tests {
                     {"image_url":{"url":"data:image/png;base64,cG5n"}}
                 ]}}]})
             };
-            let bytes = pi_provider::Bytes::from(response.to_string());
+            let bytes = pi_provider_core::Bytes::from(response.to_string());
             Ok(HttpResponse {
                 status: 200,
                 content_type: Some("application/json".into()),

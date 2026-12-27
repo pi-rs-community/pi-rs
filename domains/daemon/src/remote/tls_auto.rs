@@ -78,9 +78,8 @@ pub fn generate_self_signed_p256_pem(
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
         .map_err(|err| DaemonError::InvalidInput(format!("ECDSA keygen failed: {err}")))?;
-    let key_pair =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
-            .map_err(|err| DaemonError::InvalidInput(format!("ECDSA key load failed: {err}")))?;
+    let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+        .map_err(|err| DaemonError::InvalidInput(format!("ECDSA key load failed: {err}")))?;
 
     let mut serial = [0u8; 16];
     rng.fill(&mut serial)
@@ -89,7 +88,8 @@ pub fn generate_self_signed_p256_pem(
     serial[0] |= 0x01; // non-zero leading byte
 
     let (dns_sans, ip_sans) = collect_sans(extra_san_entries);
-    let tbs_der = build_tbs_certificate(&serial, key_pair.public_key().as_ref(), &dns_sans, &ip_sans);
+    let tbs_der =
+        build_tbs_certificate(&serial, key_pair.public_key().as_ref(), &dns_sans, &ip_sans);
 
     let sig = key_pair
         .sign(&rng, &tbs_der)
@@ -167,7 +167,10 @@ fn extract_host_from_route_or_addr(raw: &str) -> String {
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {
-    if !list.iter().any(|existing| existing.eq_ignore_ascii_case(&item)) {
+    if !list
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(&item))
+    {
         list.push(item);
     }
 }
@@ -210,7 +213,11 @@ fn build_tbs_certificate(
     // extensions [3] EXPLICIT Extensions
     let mut exts = Vec::new();
     // BasicConstraints (2.5.29.19), critical = true, cA = false -> empty SEQUENCE
-    exts.extend_from_slice(&der_extension(&[0x55, 0x1d, 0x13], true, &der_sequence(&[])));
+    exts.extend_from_slice(&der_extension(
+        &[0x55, 0x1d, 0x13],
+        true,
+        &der_sequence(&[]),
+    ));
     // KeyUsage (2.5.29.15), critical = true, digitalSignature (bit 0 = 0x80, 7 unused)
     exts.extend_from_slice(&der_extension(
         &[0x55, 0x1d, 0x0f],

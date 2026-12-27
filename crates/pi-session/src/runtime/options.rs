@@ -1,12 +1,13 @@
 //! Session initialization options and model-selection policy.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use globset::GlobBuilder;
+use pi_contract::ScopedModel;
 use pi_core::{ModelId, ModelSelection, ModelSpec, PluginId, ProviderId, ThinkingLevel};
-use pi_plugin::ScopedModel;
 use pi_runtime::PiRuntime;
 use serde_json::value::RawValue;
 
@@ -1067,16 +1068,16 @@ mod tests {
     fn initial_model_selection_clamps_thinking_to_model_capabilities() {
         struct Catalog;
 
-        #[pi_plugin::provider_plugin]
-        impl pi_plugin::ProviderPlugin for Catalog {
+        #[pi_provider_core::provider_plugin]
+        impl pi_provider_core::ProviderPlugin for Catalog {
             fn id(&self) -> pi_core::PluginId {
                 pi_core::PluginId::new("thinking-catalog")
             }
 
             fn register(
                 &self,
-                context: &mut pi_plugin::ProviderRegisterContext<'_>,
-            ) -> pi_plugin::Result<()> {
+                context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+            ) -> pi_contract::Result<()> {
                 let mut model = ModelSpec::new("scripted", "sparse", "Sparse", "test");
                 model.reasoning = true;
                 for level in ["minimal", "low", "medium"] {

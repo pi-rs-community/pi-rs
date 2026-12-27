@@ -5,8 +5,8 @@ use crate::{
     model::MemoryTarget,
     review::execution::HermesRuns,
 };
+use pi_contract::{CommandContext, EphemeralSessionStatus};
 use pi_core::AbortHandle;
-use pi_plugin::{CommandContext, EphemeralSessionStatus};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

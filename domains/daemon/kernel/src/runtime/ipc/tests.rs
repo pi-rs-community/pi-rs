@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_core::Message;
-use pi_plugin::PrepareError;
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelPluginDriver, ChannelPluginFactory, ChannelPrincipal, InboundEnvelope, InboundKind,
     ReplyPolicy, ThreadKey,
 };
+use pi_contract::PrepareError;
+use pi_core::Message;
 
 use super::*;
 use crate::{
@@ -1132,16 +1132,16 @@ struct NoProgressChannelPlugin {
     progress_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[pi_plugin::channel_plugin]
-impl pi_plugin::channel::ChannelPlugin for NoProgressChannelPlugin {
+#[pi_channel_sdk::channel_plugin]
+impl pi_channel_sdk::ChannelPlugin for NoProgressChannelPlugin {
     type Options = ();
 
     fn channel_id(&self) -> &str {
         "no-progress"
     }
 
-    fn capabilities(&self) -> pi_plugin::channel::ChannelCapabilities {
-        pi_plugin::channel::ChannelCapabilities {
+    fn capabilities(&self) -> pi_channel_sdk::ChannelCapabilities {
+        pi_channel_sdk::ChannelCapabilities {
             live_progress: false,
             interactive_buttons: false,
             thread_context: false,
@@ -1152,18 +1152,18 @@ impl pi_plugin::channel::ChannelPlugin for NoProgressChannelPlugin {
 
     async fn deliver(
         &self,
-        _item: pi_plugin::channel::OutboundDelivery,
-        _signal: pi_plugin::AbortSignal,
-    ) -> Result<pi_plugin::channel::OutboundReceipt, pi_plugin::channel::ChannelDeliveryError> {
-        Ok(pi_plugin::channel::OutboundReceipt::default())
+        _item: pi_channel_sdk::OutboundDelivery,
+        _signal: pi_contract::AbortSignal,
+    ) -> Result<pi_channel_sdk::OutboundReceipt, pi_channel_sdk::ChannelDeliveryError> {
+        Ok(pi_channel_sdk::OutboundReceipt::default())
     }
 
     async fn update_live_progress(
         &self,
-        _target: &pi_plugin::channel::LiveProgressTarget,
-        _snapshot: &pi_plugin::channel::RunProgressView,
-        _signal: pi_plugin::AbortSignal,
-    ) -> Result<(), pi_plugin::channel::ChannelDeliveryError> {
+        _target: &pi_channel_sdk::LiveProgressTarget,
+        _snapshot: &pi_channel_sdk::RunProgressView,
+        _signal: pi_contract::AbortSignal,
+    ) -> Result<(), pi_channel_sdk::ChannelDeliveryError> {
         self.progress_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -1174,7 +1174,7 @@ impl pi_plugin::channel::ChannelPlugin for NoProgressChannelPlugin {
 async fn engine_bridges_live_events_to_channel_progress_with_throttle_and_terminal_flush() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use pi_plugin::channel::RunProgressStage;
+    use pi_channel_sdk::RunProgressStage;
 
     // 0. Wire backward-compatibility check for `DaemonLiveEvent::RunStarted`.
     let legacy_run_started: DaemonLiveEvent =
@@ -1522,7 +1522,7 @@ async fn pairing_code_redemption_through_engine_enqueues_confirmation_outbox_del
     let receipt_msg = &deliveries[0];
     assert_eq!(
         receipt_msg.level,
-        pi_plugin::channel::OutboundLevel::DirectReply
+        pi_channel_sdk::OutboundLevel::DirectReply
     );
     assert_eq!(
         receipt_msg.target,
@@ -1548,24 +1548,24 @@ struct SlowTerminalChannelPlugin {
     updates: Arc<
         Mutex<
             Vec<(
-                pi_plugin::channel::LiveProgressTarget,
-                pi_plugin::channel::RunProgressView,
+                pi_channel_sdk::LiveProgressTarget,
+                pi_channel_sdk::RunProgressView,
                 bool,
             )>,
         >,
     >,
 }
 
-#[pi_plugin::channel_plugin]
-impl pi_plugin::channel::ChannelPlugin for SlowTerminalChannelPlugin {
+#[pi_channel_sdk::channel_plugin]
+impl pi_channel_sdk::ChannelPlugin for SlowTerminalChannelPlugin {
     type Options = ();
 
     fn channel_id(&self) -> &str {
         "slow-progress"
     }
 
-    fn capabilities(&self) -> pi_plugin::channel::ChannelCapabilities {
-        pi_plugin::channel::ChannelCapabilities {
+    fn capabilities(&self) -> pi_channel_sdk::ChannelCapabilities {
+        pi_channel_sdk::ChannelCapabilities {
             live_progress: true,
             interactive_buttons: false,
             thread_context: false,
@@ -1576,18 +1576,18 @@ impl pi_plugin::channel::ChannelPlugin for SlowTerminalChannelPlugin {
 
     async fn deliver(
         &self,
-        _item: pi_plugin::channel::OutboundDelivery,
-        _signal: pi_plugin::AbortSignal,
-    ) -> Result<pi_plugin::channel::OutboundReceipt, pi_plugin::channel::ChannelDeliveryError> {
-        Ok(pi_plugin::channel::OutboundReceipt::default())
+        _item: pi_channel_sdk::OutboundDelivery,
+        _signal: pi_contract::AbortSignal,
+    ) -> Result<pi_channel_sdk::OutboundReceipt, pi_channel_sdk::ChannelDeliveryError> {
+        Ok(pi_channel_sdk::OutboundReceipt::default())
     }
 
     async fn update_live_progress(
         &self,
-        target: &pi_plugin::channel::LiveProgressTarget,
-        snapshot: &pi_plugin::channel::RunProgressView,
-        signal: pi_plugin::AbortSignal,
-    ) -> Result<(), pi_plugin::channel::ChannelDeliveryError> {
+        target: &pi_channel_sdk::LiveProgressTarget,
+        snapshot: &pi_channel_sdk::RunProgressView,
+        signal: pi_contract::AbortSignal,
+    ) -> Result<(), pi_channel_sdk::ChannelDeliveryError> {
         self.in_progress_notify.notify_waiters();
         tokio::time::sleep(self.delay).await;
         let was_aborted = signal.is_aborted();
@@ -1596,7 +1596,7 @@ impl pi_plugin::channel::ChannelPlugin for SlowTerminalChannelPlugin {
             .unwrap()
             .push((target.clone(), snapshot.clone(), was_aborted));
         if was_aborted {
-            return Err(pi_plugin::channel::ChannelDeliveryError::Aborted);
+            return Err(pi_channel_sdk::ChannelDeliveryError::Aborted);
         }
         Ok(())
     }
@@ -1605,7 +1605,7 @@ impl pi_plugin::channel::ChannelPlugin for SlowTerminalChannelPlugin {
 #[tokio::test]
 async fn progress_bridge_survives_burst_over_512_events_and_preserves_terminal_flushes_across_shutdown()
  {
-    use pi_plugin::channel::RunProgressStage;
+    use pi_channel_sdk::RunProgressStage;
 
     let sandbox = tempfile::tempdir().expect("tempdir");
     let agent_dir = sandbox.path().join("agent");
@@ -1816,11 +1816,11 @@ async fn progress_bridge_survives_burst_over_512_events_and_preserves_terminal_f
 
 #[tokio::test]
 async fn recovered_assistant_error_and_abort_followed_by_clean_turn_complete_as_completed() {
+    use pi_channel_sdk::RunProgressStage;
     use pi_core::{
         AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason, TextContent,
         Usage,
     };
-    use pi_plugin::channel::RunProgressStage;
 
     let sandbox = tempfile::tempdir().expect("tempdir");
     let agent_dir = sandbox.path().join("agent");
@@ -1947,7 +1947,7 @@ async fn recovered_assistant_error_and_abort_followed_by_clean_turn_complete_as_
 
 #[tokio::test]
 async fn thinking_delta_updates_live_progress_stage_and_resets_per_thinking_block() {
-    use pi_plugin::channel::{RunProgressStage, RunProgressView};
+    use pi_channel_sdk::{RunProgressStage, RunProgressView};
 
     // Wire roundtrip check for ThinkingDelta.
     let wire_event = DaemonLiveEvent::ThinkingDelta {

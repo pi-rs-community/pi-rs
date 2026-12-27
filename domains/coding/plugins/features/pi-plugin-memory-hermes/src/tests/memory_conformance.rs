@@ -17,7 +17,7 @@ fn memory_file(root: &Path, name: &str) -> PathBuf {
     root.join("agent").join("memory").join("hermes").join(name)
 }
 
-fn registered_memory_tool(plugin: Arc<HermesMemoryPlugin>) -> Arc<dyn pi_plugin::Tool> {
+fn registered_memory_tool(plugin: Arc<HermesMemoryPlugin>) -> Arc<dyn pi_contract::Tool> {
     let runtime = pi_runtime::PiRuntime::builder()
         .plugin_arc(plugin)
         .provider(ScriptedProviderPlugin::scripted([]))
@@ -33,7 +33,7 @@ fn registered_memory_tool(plugin: Arc<HermesMemoryPlugin>) -> Arc<dyn pi_plugin:
 
 async fn execute_memory_tool(
     root: &Path,
-    tool: &Arc<dyn pi_plugin::Tool>,
+    tool: &Arc<dyn pi_contract::Tool>,
     input: serde_json::Value,
 ) -> pi_core::ToolResult {
     tool.execute(
@@ -720,12 +720,13 @@ async fn background_delete_gate_stages_review_replace_and_remove_while_allowing_
         std::time::Duration::from_secs(5),
     )
     .unwrap();
-    let outcome =
-        pi_plugin::ContextParts::new(session.plugin_context(pi_plugin::PluginContextScope::Base))
-            .session
-            .run_ephemeral(request, AbortHandle::new().1)
-            .await
-            .unwrap();
+    let outcome = pi_contract::ContextParts::new(
+        session.plugin_context(pi_contract::PluginContextScope::Base),
+    )
+    .session
+    .run_ephemeral(request, AbortHandle::new().1)
+    .await
+    .unwrap();
 
     let results = outcome
         .messages

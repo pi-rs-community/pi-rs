@@ -26,10 +26,15 @@ use pi::session::{
     CreateSessionOptions, OpenSessionOptions, PluginContextBinding, Session,
     SessionGenerationOverlay, SessionRepository,
 };
+use pi_channel_sdk::{
+    ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
+};
 use pi_coding::{
     Config, Features, ProductSessionFactory, ProjectTrustService, expand_tilde_path,
     jsonl_session_options,
 };
+use pi_contract::PresentationMode;
+use pi_contract::SessionExecutionOrigin;
 use pi_daemon_kernel::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, AutoClassifierConfig,
     DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, DREAM_SESSION_FILENAME, DaemonError, DaemonHomeMemory,
@@ -40,11 +45,6 @@ use pi_daemon_kernel::{
     SignalRuleStore, UnattendedPolicy, is_dream_thread,
 };
 use pi_js_plugin::JsPluginHost;
-use pi_plugin::PresentationMode;
-use pi_plugin::SessionExecutionOrigin;
-use pi_plugin::channel::{
-    ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
-};
 use pi_plugin_bash::BashToolOptions;
 use pi_plugin_memory::{DreamService, WikiMemoryConfig, WikiMemoryStore, load_wiki_memory_config};
 use pi_plugin_workspace::{

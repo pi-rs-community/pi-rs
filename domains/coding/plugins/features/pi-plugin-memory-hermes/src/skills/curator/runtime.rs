@@ -2,11 +2,11 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pi_core::{AbortHandle, Message};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, Command, CommandContext, CommandError, CommandOutcome, CommandSpec,
     ContextParts, NoticeLevel, RegisterContext, SessionExecutionOrigin,
 };
+use pi_core::{AbortHandle, Message};
 use pi_session::SessionPluginContext;
 
 use super::{
@@ -160,7 +160,7 @@ pub(crate) fn register(
     store: Arc<SkillLibraryStore>,
     config: HermesMemoryConfig,
     runs: Arc<HermesRuns>,
-) -> pi_plugin::Result<()> {
+) -> pi_contract::Result<()> {
     context.register_command(Arc::new(CuratorCommand {
         store,
         config,

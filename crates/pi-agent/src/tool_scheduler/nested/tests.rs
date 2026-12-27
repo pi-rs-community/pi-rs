@@ -1,16 +1,17 @@
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_core::{
-    AbortHandle, AgentContext, AgentEvent, Message, PluginId, RunId, ToolCall, ToolCallId,
-    ToolExecutionMode, ToolResult, ToolSpec,
-};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, NestedToolResult, Plugin, PluginError, RegistriesBuilder, Tool,
     ToolContext, ToolDiscovery, ToolError, ToolExposure, ToolResultEvent, ToolResultPatch,
     ToolUpdateSink,
+};
+use pi_core::{
+    AbortHandle, AgentContext, AgentEvent, Message, PluginId, RunId, ToolCall, ToolCallId,
+    ToolExecutionMode, ToolResult, ToolSpec,
 };
 use pi_test_support::{RawValueExt, raw_json, raw_json_value};
 use serde_json::value::RawValue;
@@ -558,7 +559,7 @@ impl Drop for HookGuard {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for CancellationHooks {
     fn id(&self) -> PluginId {
         PluginId::new("cancellation-hooks")
@@ -715,8 +716,8 @@ impl Tool for EnvTagTool {
 }
 
 struct DetachedPayload {
-    guard: pi_plugin::DetachedNestedGuard,
-    executor: Arc<dyn pi_plugin::NestedToolExecutor>,
+    guard: pi_contract::DetachedNestedGuard,
+    executor: Arc<dyn pi_contract::NestedToolExecutor>,
 }
 
 struct DetachingParent {
@@ -807,8 +808,8 @@ async fn detached_nested_executor_rebinds_generation_drops_g1_and_pins_env_and_w
         .register_plugin_sets_with_context(
             Vec::new(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 g1_env.clone(),
             ),
         )
@@ -840,8 +841,8 @@ async fn detached_nested_executor_rebinds_generation_drops_g1_and_pins_env_and_w
         .register_plugin_sets_with_context(
             Vec::new(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 g2_env,
             ),
         )
@@ -980,7 +981,7 @@ async fn detached_inflight_nested_call_survives_foreground_abort_and_cancels_on_
     struct InFlightDetacher {
         bg_signal: pi_core::AbortSignal,
         started: Arc<tokio::sync::Notify>,
-        detached_guard: Arc<Mutex<Option<pi_plugin::DetachedNestedGuard>>>,
+        detached_guard: Arc<Mutex<Option<pi_contract::DetachedNestedGuard>>>,
         child_task: ChildTaskSlot,
     }
 

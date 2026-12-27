@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use pi_plugin::{UiMouseButton, UiMouseEvent, UiMouseEventKind as Kind, UiMouseResult};
+use pi_contract::{UiMouseButton, UiMouseEvent, UiMouseEventKind as Kind, UiMouseResult};
 
 use super::super::InputDisposition;
 use super::*;
@@ -260,7 +260,7 @@ impl SurfaceOwners {
             return false;
         };
         let region = &self.owners[index].frame.regions[region_index];
-        matches!(runtime::find_node(&region.root, &target.area.node), Some(pi_plugin::UiNode { kind: pi_plugin::UiNodeKind::Custom { mouse: true, instance_id, .. }, .. }) if *instance_id == target.area.instance)
+        matches!(runtime::find_node(&region.root, &target.area.node), Some(pi_contract::UiNode { kind: pi_contract::UiNodeKind::Custom { mouse: true, instance_id, .. }, .. }) if *instance_id == target.area.instance)
             && self.owners[index]
                 .regions
                 .iter()

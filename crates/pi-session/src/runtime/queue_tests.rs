@@ -463,7 +463,7 @@ async fn aborted_live_queues_keep_modes_in_either_arrival_order_without_admittin
 
 #[tokio::test]
 async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt() {
-    use pi_plugin::InputStreamingBehavior;
+    use pi_contract::InputStreamingBehavior;
     let repo = InMemorySessionRepository::new();
     let session = Generation::create_with_journal(
         scripted_runtime([
@@ -551,7 +551,7 @@ async fn idle_user_queues_keep_delivery_modes_and_join_the_next_explicit_prompt(
 
 #[tokio::test]
 async fn idle_user_queue_clear_and_recovery_keep_v4_next_run_semantics() {
-    use pi_plugin::InputStreamingBehavior;
+    use pi_contract::InputStreamingBehavior;
     let repo = InMemorySessionRepository::new();
     let session = Generation::create_with_journal(
         scripted_runtime([ScriptedTurn::Text("saved".into())]),

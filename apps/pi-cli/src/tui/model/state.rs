@@ -1,5 +1,6 @@
 //! Interactive TUI application state, event reduction, and session-rebind lifecycle transitions.
 
+use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -7,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pi_coding::{ProjectTrustOption, ProjectTrustPromptRequest};
+use pi_contract::CommandSpec;
 use pi_core::{AgentEvent, Message, ModelSpec, StopReason, StreamEvent, ThinkingLevel, ToolCallId};
-use pi_plugin::CommandSpec;
 use pi_session::{
     AgentSessionEvent, AgentSessionSnapshot, CacheMissTracker, QueueSnapshot, Session,
     SessionEntry, SessionRuntimeInventory, StartupResourceDiagnostic, StartupResourceEntry,
@@ -723,8 +724,8 @@ pub(in crate::tui) struct SessionMirror {
     pub(in crate::tui) is_suspending: bool,
     pub(in crate::tui) suspended: Option<pi_core::SuspendReason>,
     pub(in crate::tui) command_specs: Vec<CommandSpec>,
-    pub(in crate::tui) command_catalog: Vec<pi_plugin::CommandCatalogEntry>,
-    pub(in crate::tui) command_completions: Vec<pi_plugin::CommandCompletions>,
+    pub(in crate::tui) command_catalog: Vec<pi_contract::CommandCatalogEntry>,
+    pub(in crate::tui) command_completions: Vec<pi_contract::CommandCompletions>,
     pub(in crate::tui) model_specs: Vec<ModelSpec>,
     pub(in crate::tui) registered_plugins: RegisteredPluginInventory,
     pub(in crate::tui) session_choices: Vec<SessionChoice>,
@@ -822,14 +823,11 @@ pub(in crate::tui) struct ViewportState {
 /// Plugin/extension UI bridge, theme/keybinding/settings state, and background scan channels.
 pub(in crate::tui) struct HostUiState {
     pub(in crate::tui) extension_surface: extensions::ExtensionSurface,
-    pub(in crate::tui) presenters: Arc<pi_plugin::PresentationRegistry>,
-    pub(in crate::tui) tui_registry: Arc<pi_plugin::ratatui::TuiRegistry>,
-    pub(in crate::tui) plugin_overlay: Option<Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>>,
+    pub(in crate::tui) presenters: Arc<pi_contract::PresentationRegistry>,
+    pub(in crate::tui) tui_registry: Arc<pi_tui_sdk::TuiRegistry>,
+    pub(in crate::tui) plugin_overlay: Option<Box<dyn pi_tui_sdk::ErasedTuiOverlay>>,
     pub(in crate::tui) plugin_overlay_signal: Option<pi_core::AbortSignal>,
-    pub(in crate::tui) hovered_tui_spot: Option<(
-        pi_plugin::ratatui::TuiSpotKey,
-        pi_plugin::ratatui::TuiCursor,
-    )>,
+    pub(in crate::tui) hovered_tui_spot: Option<(pi_tui_sdk::TuiSpotKey, pi_tui_sdk::TuiCursor)>,
     pub(in crate::tui) hovered_pointer_shape: crate::tui::terminal::PointerShape,
     /// Bumped only when plugin/host state affecting transcript rendering changes.
     pub(in crate::tui) transcript_ui_revision: u64,
@@ -837,13 +835,13 @@ pub(in crate::tui) struct HostUiState {
     pub(in crate::tui) chrome_ui_revision: u64,
     pub(in crate::tui) tui_next_repaint_at: Cell<Option<Instant>>,
     pub(in crate::tui) tui_effect_repaint_at: Option<Instant>,
-    pub(in crate::tui) pending_tui_effects: Vec<pi_plugin::ratatui::TuiEffect>,
+    pub(in crate::tui) pending_tui_effects: Vec<pi_tui_sdk::TuiEffect>,
     pub(in crate::tui) pending_tui_commands: Vec<String>,
     pub(in crate::tui) last_tui_region_areas:
-        RefCell<Vec<(pi_plugin::ratatui::TuiRegionPlacement, String, Rect)>>,
+        RefCell<Vec<(pi_tui_sdk::TuiRegionPlacement, String, Rect)>>,
     pub(in crate::tui) last_plugin_popover_area: Cell<Rect>,
     pub(in crate::tui) last_plugin_bottom_pane_area: Cell<Rect>,
-    pub(in crate::tui) pending_host_op: Option<pi_plugin::UiHostOperation>,
+    pub(in crate::tui) pending_host_op: Option<pi_contract::UiHostOperation>,
     pub(in crate::tui) agent_dir: Option<PathBuf>,
     pub(in crate::tui) theme_override: Option<Arc<theme::Theme>>,
     pub(in crate::tui) theme_file_stamp: Option<theme::ThemeFileStamp>,
@@ -1155,7 +1153,7 @@ impl App {
             let entries = crate::tui::ratatui_host::build_transcript_entries(&app);
             let now_ms = chrono::Utc::now().timestamp_millis();
             let effects = app.host.tui_registry.dispatch_tui_event(
-                pi_plugin::ratatui::TuiLifecycleEvent::SessionLoaded {
+                pi_tui_sdk::TuiLifecycleEvent::SessionLoaded {
                     session_entries: &loaded_session_views,
                     runs: &loaded_runs,
                     entries: &entries,
@@ -1256,7 +1254,7 @@ impl App {
             host: HostUiState {
                 extension_surface: extensions::ExtensionSurface::default(),
                 presenters: Arc::new(pi_coding::builtin_tool_presenters()),
-                tui_registry: Arc::new(pi_plugin::ratatui::TuiRegistry::default()),
+                tui_registry: Arc::new(pi_tui_sdk::TuiRegistry::default()),
                 plugin_overlay: None,
                 plugin_overlay_signal: None,
                 hovered_tui_spot: None,
@@ -1437,7 +1435,7 @@ impl App {
         self.host.plugin_overlay.as_ref().is_some_and(|overlay| {
             matches!(
                 overlay.placement(),
-                pi_plugin::ratatui::TuiOverlayPlacement::Popover { .. }
+                pi_tui_sdk::TuiOverlayPlacement::Popover { .. }
             )
         })
     }
@@ -1783,7 +1781,7 @@ impl App {
 
     pub(in crate::tui) fn scroll_tool_region(
         &mut self,
-        region: &pi_plugin::ratatui::TuiScrollRegion,
+        region: &pi_tui_sdk::TuiScrollRegion,
         delta_lines: isize,
     ) -> bool {
         if delta_lines == 0 {
@@ -2129,9 +2127,7 @@ impl App {
         self.host.tui_next_repaint_at.set(None);
         if self.host.tui_registry.has_tui_event_listeners() {
             let effects = self.host.tui_registry.dispatch_tui_event(
-                pi_plugin::ratatui::TuiLifecycleEvent::Reset(
-                    pi_plugin::ratatui::TuiResetReason::Clear,
-                ),
+                pi_tui_sdk::TuiLifecycleEvent::Reset(pi_tui_sdk::TuiResetReason::Clear),
                 chrono::Utc::now().timestamp_millis(),
             );
             self.host.pending_tui_effects.extend(effects);
@@ -2304,7 +2300,7 @@ impl App {
         &mut self,
         event: AgentSessionEvent,
         event_run_id: Option<String>,
-        synced_runs: Option<Vec<pi_plugin::ratatui::TranscriptRunSummary>>,
+        synced_runs: Option<Vec<pi_tui_sdk::TranscriptRunSummary>>,
     ) {
         match event {
             AgentSessionEvent::Agent(event) => {
@@ -2316,7 +2312,7 @@ impl App {
                 if self.host.tui_registry.has_tui_event_listeners() {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let effects = self.host.tui_registry.dispatch_tui_event(
-                        pi_plugin::ratatui::TuiLifecycleEvent::Agent(event.as_ref()),
+                        pi_tui_sdk::TuiLifecycleEvent::Agent(event.as_ref()),
                         now_ms,
                     );
                     self.host.pending_tui_effects.extend(effects);
@@ -2333,7 +2329,7 @@ impl App {
                 if self.host.tui_registry.has_tui_event_listeners() {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let effects = self.host.tui_registry.dispatch_tui_event(
-                        pi_plugin::ratatui::TuiLifecycleEvent::Agent(&agent_event),
+                        pi_tui_sdk::TuiLifecycleEvent::Agent(&agent_event),
                         now_ms,
                     );
                     self.host.pending_tui_effects.extend(effects);
@@ -2396,7 +2392,7 @@ impl App {
                     let effects =
                         crate::tui::layout_cache::with_synced_mw_entries(self, |entries| {
                             self.host.tui_registry.dispatch_tui_event(
-                                pi_plugin::ratatui::TuiLifecycleEvent::AgentSettled {
+                                pi_tui_sdk::TuiLifecycleEvent::AgentSettled {
                                     aborted,
                                     run_id: settled_run_id.as_deref(),
                                     run: settled_run,
@@ -2665,7 +2661,7 @@ impl App {
                     let effects =
                         crate::tui::layout_cache::with_synced_mw_entries(self, |entries| {
                             self.host.tui_registry.dispatch_tui_event(
-                                pi_plugin::ratatui::TuiLifecycleEvent::EntryAppended {
+                                pi_tui_sdk::TuiLifecycleEvent::EntryAppended {
                                     entry: &view,
                                     entries,
                                 },
@@ -2684,7 +2680,7 @@ impl App {
                     let runs = crate::tui::ratatui_host::summarize_transcript_runs(&document);
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let effects = self.host.tui_registry.dispatch_tui_event(
-                        pi_plugin::ratatui::TuiLifecycleEvent::RunsSynced { runs: &runs },
+                        pi_tui_sdk::TuiLifecycleEvent::RunsSynced { runs: &runs },
                         now_ms,
                     );
                     self.host.pending_tui_effects.extend(effects);
@@ -2730,7 +2726,7 @@ impl App {
                 if self.host.tui_registry.has_tui_event_listeners() {
                     let now_ms = chrono::Utc::now().timestamp_millis();
                     let effects = self.host.tui_registry.dispatch_tui_event(
-                        pi_plugin::ratatui::TuiLifecycleEvent::UsageRecorded(&usage),
+                        pi_tui_sdk::TuiLifecycleEvent::UsageRecorded(&usage),
                         now_ms,
                     );
                     self.host.pending_tui_effects.extend(effects);
@@ -2801,7 +2797,7 @@ impl App {
                 self.transcript.meta.insert(
                     idx,
                     TranscriptItemMeta {
-                        is_error: matches!(level, pi_plugin::NoticeLevel::Error),
+                        is_error: matches!(level, pi_contract::NoticeLevel::Error),
                         ..Default::default()
                     },
                 );

@@ -1,9 +1,9 @@
+use pi_contract::ProviderError;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     ContentMetadata, DeferredHandle, ModelId, ModelSpec, ProviderId, ResponseMetadataPatch,
     StopReason, StreamEvent, ToolCallId, Usage,
 };
-use pi_plugin::ProviderError;
-use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -32,7 +32,7 @@ struct Slot {
     signature: Option<Value>,
     ended: bool,
     done: bool,
-    grammar: Option<(String, pi_provider::GrammarInputBuffer)>,
+    grammar: Option<(String, pi_provider_core::GrammarInputBuffer)>,
 }
 pub(super) struct StreamState {
     slots: Vec<Slot>,
@@ -159,7 +159,10 @@ impl StreamState {
                         "Received custom tool call for unconfigured grammar tool {name}"
                     ))
                 })?;
-                Some((property.clone(), pi_provider::GrammarInputBuffer::default()))
+                Some((
+                    property.clone(),
+                    pi_provider_core::GrammarInputBuffer::default(),
+                ))
             } else {
                 None
             },

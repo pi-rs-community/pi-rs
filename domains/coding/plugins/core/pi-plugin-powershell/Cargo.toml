@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 pi-core.workspace = true
-pi-plugin.workspace = true
+pi-contract.workspace = true
 pi-plugin-bash.workspace = true
 pi-shell.workspace = true
 pi-tool-support.workspace = true

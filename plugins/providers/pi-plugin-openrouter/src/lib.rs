@@ -16,13 +16,14 @@ pub use oauth::{
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderPlugin,
-    ProviderRegisterContext, ProviderRequest, ProviderStream,
-};
 use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
-use pi_provider::{HttpTransport, ReqwestTransport};
+use pi_provider_core::{HttpTransport, ReqwestTransport};
+use pi_provider_core::{
+    Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
+    ProviderRequest, ProviderStream,
+};
 
 pub const OPENROUTER_PROVIDER_ID: &str = "openrouter";
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -35,10 +36,10 @@ pub struct OpenRouterPlugin {
 impl OpenRouterPlugin {
     pub fn with_credential_source(
         mut self,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         transport: Arc<dyn HttpTransport>,
     ) -> Self {
-        self.provider = Arc::new(pi_provider::CredentialProvider::new(
+        self.provider = Arc::new(pi_provider_core::CredentialProvider::new(
             self.provider,
             source,
             move |credential| {
@@ -102,13 +103,13 @@ impl OpenRouterPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for OpenRouterPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("openrouter-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(&self.models)?;
         Ok(())
@@ -193,7 +194,7 @@ fn env(name: &str) -> Option<String> {
 mod tests {
     use super::*;
     use pi_core::AnyModelSpec;
-    use pi_provider::{CredentialKind, CredentialSource, ProviderCredential};
+    use pi_provider_core::{CredentialKind, CredentialSource, ProviderCredential};
     use std::collections::BTreeMap;
     use std::sync::{
         Mutex,
@@ -234,9 +235,9 @@ mod tests {
             _: &BTreeMap<String, String>,
             _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
-        ) -> Result<pi_provider::HttpResponse, pi_provider::TransportError> {
+        ) -> Result<pi_provider_core::HttpResponse, pi_provider_core::TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Err(pi_provider::TransportError::Request(
+            Err(pi_provider_core::TransportError::Request(
                 "unexpected request".into(),
             ))
         }
@@ -253,9 +254,9 @@ mod tests {
             headers: &BTreeMap<String, String>,
             _: &std::sync::Arc<serde_json::value::RawValue>,
             _: AbortSignal,
-        ) -> Result<pi_provider::HttpResponse, pi_provider::TransportError> {
+        ) -> Result<pi_provider_core::HttpResponse, pi_provider_core::TransportError> {
             *self.0.lock().unwrap() = Some((url.into(), headers.clone()));
-            Err(pi_provider::TransportError::Request("captured".into()))
+            Err(pi_provider_core::TransportError::Request("captured".into()))
         }
     }
 

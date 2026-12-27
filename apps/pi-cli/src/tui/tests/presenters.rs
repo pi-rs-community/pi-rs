@@ -1,11 +1,12 @@
+use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::sync::Arc;
 
-use pi_core::{PluginId, ToolCallId};
-use pi_plugin::{
+use pi_contract::{
     EmptyActivityLookup, FrameStyle, Presentation, PresentationDensity, PresentationIconSet,
     PresentationPreferences, PresentationRegistry, SemanticColor, StyleColor,
     ToolPresentationContext, ToolPresenter, ViewSpan,
 };
+use pi_core::{PluginId, ToolCallId};
 use ratatui::style::Color;
 use ratatui::text::Line;
 use serde_json::{Value, json};
@@ -590,13 +591,16 @@ fn custom_theme_slots_and_next_middleware_customize_builtin_coding_tools() {
     }
 
     struct AuditThemePlugin;
-    #[pi_plugin::plugin]
-    impl pi_plugin::Plugin for AuditThemePlugin {
+    #[pi_contract::plugin]
+    impl pi_contract::Plugin for AuditThemePlugin {
         fn id(&self) -> PluginId {
             PluginId::new("user-audit-theme")
         }
 
-        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(
+            &self,
+            context: &mut pi_contract::RegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             context.register_tool_presenter(Arc::new(BorderedBashWrapper));
             Ok(())
         }
@@ -933,7 +937,7 @@ fn feature_plugin_presenters_cover_codemode_schedule_memory_and_tool_search() {
 
 #[test]
 fn js_surface_presentation_bridge_projects_base_presentation_and_renders_animated_ir() {
-    use pi_plugin::{
+    use pi_contract::{
         StatusIcon, UiSurfaceFrame, UiSurfaceSnapshot, UiTranscriptRender, ViewLine, ViewStyle,
     };
 
@@ -1145,8 +1149,8 @@ fn js_surface_presentation_bridge_projects_base_presentation_and_renders_animate
 
 #[test]
 fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() {
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         NextTranscriptLayout, RenderedBlock, RenderedView, TranscriptEntry, TranscriptLayout,
         TranscriptMiddleware, TuiCursor, TuiEffect, TuiHost, TuiHoverBand, TuiLayoutEnv, TuiPlugin,
         TuiRegisterContext, TuiRegistryBuilder, TuiSpot, TuiSpotEvent,
@@ -1185,7 +1189,7 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
                 action_id: "toggle_banner".to_string(),
                 payload: "copied-payload".to_string(),
                 cursor: TuiCursor::Pointer,
-                hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::SpanRange),
+                hover: pi_tui_sdk::TuiSpotHover::band(TuiHoverBand::SpanRange),
             };
             let banner = RenderedBlock::from_view(
                 None,
@@ -1222,7 +1226,7 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
     struct BannerPlugin(Arc<ToggleBannerMiddleware>);
 
     impl TuiPlugin for BannerPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(Arc::clone(&self.0) as Arc<dyn TranscriptMiddleware>);
             Ok(())
         }
@@ -1239,7 +1243,7 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
         .register_plugin(
             owner,
             &BannerPlugin(Arc::clone(&middleware)),
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .expect("register banner plugin");
 
@@ -1350,8 +1354,8 @@ fn tui_transcript_middleware_wraps_layout_tracks_spots_and_dispatches_effects() 
 
 #[test]
 fn tui_markdown_middleware_rewrites_inline_and_code_blocks() {
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         MarkdownContext, MarkdownMiddleware, RenderedView, TuiHost, TuiPlugin, TuiRegisterContext,
         TuiRegistryBuilder,
     };
@@ -1391,7 +1395,7 @@ fn tui_markdown_middleware_rewrites_inline_and_code_blocks() {
 
     struct MdPlugin;
     impl TuiPlugin for MdPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_markdown_middleware(Arc::new(DemoMarkdownMiddleware));
             Ok(())
         }
@@ -1402,7 +1406,7 @@ fn tui_markdown_middleware_rewrites_inline_and_code_blocks() {
         .register_plugin(
             PluginId::new("test-md"),
             &MdPlugin,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
 
@@ -1430,8 +1434,8 @@ fn tui_markdown_middleware_rewrites_inline_and_code_blocks() {
 
 #[test]
 fn tui_tool_and_message_widget_renderers_chain_with_stock_fallback() {
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         MessageWidgetRenderer, NextMessageWidget, NextToolWidget, RenderedView, ToolWidgetRenderer,
         TranscriptEntry, TranscriptEntryKind, TuiHost, TuiLayoutEnv, TuiPlugin, TuiRegisterContext,
         TuiRegistryBuilder,
@@ -1481,7 +1485,7 @@ fn tui_tool_and_message_widget_renderers_chain_with_stock_fallback() {
 
     struct WidgetPlugin;
     impl TuiPlugin for WidgetPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_tool_widget_renderer(Arc::new(CustomToolRenderer));
             ctx.register_message_widget_renderer(Arc::new(CustomMessageRenderer));
             Ok(())
@@ -1493,7 +1497,7 @@ fn tui_tool_and_message_widget_renderers_chain_with_stock_fallback() {
         .register_plugin(
             PluginId::new("test-widgets"),
             &WidgetPlugin,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
 
@@ -1537,8 +1541,8 @@ fn tui_tool_and_message_widget_renderers_chain_with_stock_fallback() {
 
 #[test]
 fn tui_copy_filter_transforms_screen_selection_copy() {
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         TuiCopyFilter, TuiCopyRange, TuiPlugin, TuiRegisterContext, TuiRegistryBuilder,
     };
 
@@ -1561,7 +1565,7 @@ fn tui_copy_filter_transforms_screen_selection_copy() {
 
     struct FilterPlugin;
     impl TuiPlugin for FilterPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_copy_filter(Arc::new(StripPrefixFilter));
             Ok(())
         }
@@ -1572,7 +1576,7 @@ fn tui_copy_filter_transforms_screen_selection_copy() {
         .register_plugin(
             PluginId::new("test-copy"),
             &FilterPlugin,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
 
@@ -1602,8 +1606,8 @@ fn tui_copy_filter_transforms_screen_selection_copy() {
 
 #[test]
 fn tui_region_widget_renders_in_header_and_above_editor_slots() {
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         TuiHost, TuiLayoutEnv, TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext,
         TuiRegistryBuilder,
     };
@@ -1640,7 +1644,7 @@ fn tui_region_widget_renders_in_header_and_above_editor_slots() {
 
     struct RegionPlugin;
     impl TuiPlugin for RegionPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_tui_region(Arc::new(StaticBanner {
                 id: "hdr",
                 placement: TuiRegionPlacement::Header,
@@ -1660,7 +1664,7 @@ fn tui_region_widget_renders_in_header_and_above_editor_slots() {
         .register_plugin(
             PluginId::new("test-region"),
             &RegionPlugin,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
 
@@ -1674,7 +1678,7 @@ fn tui_region_widget_renders_in_header_and_above_editor_slots() {
 #[tokio::test]
 async fn tui_overlay_launcher_drives_plugin_overlay_render_complete_and_cancel() {
     use pi_core::AbortHandle;
-    use pi_plugin::ratatui::{TuiHost, TuiKeyCode, TuiKeyEvent, TuiOverlay, TuiOverlayUpdate};
+    use pi_tui_sdk::{TuiHost, TuiKeyCode, TuiKeyEvent, TuiOverlay, TuiOverlayUpdate};
 
     struct DemoOverlay {
         label: String,
@@ -1886,8 +1890,8 @@ fn osc12_cursor_color_sync_formats_direct_tmux_and_resets_on_restore() {
 
 #[test]
 fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_at_draw_time() {
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         NextTranscriptLayout, RenderedBlock, RenderedView, TranscriptEntry, TranscriptLayout,
         TranscriptMiddleware, TuiCursor, TuiHost, TuiHoverBand, TuiLayoutEnv, TuiPlugin,
         TuiRegisterContext, TuiRegistryBuilder, TuiSpot,
@@ -1926,7 +1930,7 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
                             col_start: 0,
                             col_end: 13,
                             cursor: TuiCursor::Pointer,
-                            hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::FullLine)
+                            hover: pi_tui_sdk::TuiSpotHover::band(TuiHoverBand::FullLine)
                                 .with_glyph_swap("▸", "▶")
                                 .with_glyph_swap("▾", "▼"),
                         },
@@ -1938,9 +1942,9 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
                             col_start: 9,
                             col_end: 13,
                             cursor: TuiCursor::Pointer,
-                            hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::SpanRange)
-                                .with_fg(pi_plugin::ratatui::ThemeToken::Accent)
-                                .skip_fg_if(pi_plugin::ratatui::ThemeToken::Success)
+                            hover: pi_tui_sdk::TuiSpotHover::band(TuiHoverBand::SpanRange)
+                                .with_fg(pi_tui_sdk::ThemeToken::Accent)
+                                .skip_fg_if(pi_tui_sdk::ThemeToken::Success)
                                 .with_modifiers(ratatui::style::Modifier::BOLD),
                         },
                     ],
@@ -1957,7 +1961,7 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
     struct HoverPlugin(Arc<HoverMiddleware>);
 
     impl TuiPlugin for HoverPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(Arc::clone(&self.0) as Arc<dyn TranscriptMiddleware>);
             Ok(())
         }
@@ -1973,7 +1977,7 @@ fn tui_hover_over_full_line_and_copy_chip_spots_reuses_layout_cache_and_paints_a
         .register_plugin(
             owner,
             &HoverPlugin(Arc::clone(&mw)),
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .expect("register hover plugin");
 
@@ -2298,8 +2302,8 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
     assert_eq!(effective_pointer_shape(&app), PointerShape::Grab);
 
     // 3. Expanded `▾` arrow on a FullLine spot swaps to `▼` when hovered.
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         NextTranscriptLayout, RenderedBlock, RenderedView, TranscriptEntry, TranscriptLayout,
         TranscriptMiddleware, TuiCursor, TuiHost, TuiHoverBand, TuiLayoutEnv, TuiPlugin,
         TuiRegisterContext, TuiRegistryBuilder, TuiSpot,
@@ -2328,7 +2332,7 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
                             col_start: 0,
                             col_end: 16,
                             cursor: TuiCursor::Pointer,
-                            hover: pi_plugin::ratatui::TuiSpotHover::band(TuiHoverBand::FullLine)
+                            hover: pi_tui_sdk::TuiSpotHover::band(TuiHoverBand::FullLine)
                                 .with_glyph_swap("▸", "▶")
                                 .with_glyph_swap("▾", "▼"),
                         }],
@@ -2341,7 +2345,7 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
     }
     struct OpenArrowPlugin(PluginId);
     impl TuiPlugin for OpenArrowPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(Arc::new(OpenArrowMw(self.0.clone())));
             Ok(())
         }
@@ -2352,7 +2356,7 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
         .register_plugin(
             owner.clone(),
             &OpenArrowPlugin(owner),
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
     app.host.tui_registry = Arc::new(builder.freeze());
@@ -2378,8 +2382,8 @@ fn pointer_shape_adapts_across_expandable_cards_links_pills_scrollbar_and_expand
 
 #[test]
 fn tui_region_footer_hover_click_run_command_error_row_and_editor_hint_work() {
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::{
         TuiCursor, TuiEditorHint, TuiEffect, TuiHost, TuiLayoutEnv, TuiMouseButton, TuiMouseEvent,
         TuiMouseEventKind, TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext,
         TuiRegistryBuilder,
@@ -2463,7 +2467,7 @@ fn tui_region_footer_hover_click_run_command_error_row_and_editor_hint_work() {
 
     struct DemoPlugin(Arc<AtomicBool>);
     impl TuiPlugin for DemoPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_tui_region(Arc::new(ClickableFooter {
                 enabled: Arc::clone(&self.0),
             }));
@@ -2478,7 +2482,7 @@ fn tui_region_footer_hover_click_run_command_error_row_and_editor_hint_work() {
         .register_plugin(
             PluginId::new("test.clickable-footer"),
             &DemoPlugin(Arc::clone(&enabled)),
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
 
@@ -2585,7 +2589,7 @@ fn tui_region_footer_hover_click_run_command_error_row_and_editor_hint_work() {
 #[tokio::test]
 async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click() {
     use pi_core::AbortHandle;
-    use pi_plugin::ratatui::{
+    use pi_tui_sdk::{
         TuiHost, TuiKeyCode, TuiKeyEvent, TuiMouseEvent, TuiOverlay, TuiOverlayPlacement,
         TuiOverlayUpdate,
     };
@@ -2614,7 +2618,7 @@ async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click
                 anchor_y: 19,
                 max_width: 24,
                 max_height: 4,
-                outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndConsume,
+                outside_click: pi_tui_sdk::PopoverOutsideClick::DismissAndConsume,
             }
         }
 
@@ -2640,7 +2644,7 @@ async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click
             mouse: TuiMouseEvent,
             _area: Rect,
         ) -> TuiOverlayUpdate<Self::Output> {
-            if mouse.kind == pi_plugin::ratatui::TuiMouseEventKind::Press {
+            if mouse.kind == pi_tui_sdk::TuiMouseEventKind::Press {
                 self.clicks += 1;
                 TuiOverlayUpdate::Handled
             } else {
@@ -2727,8 +2731,8 @@ async fn tui_popover_overlay_renders_above_anchor_and_dismisses_on_outside_click
 async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_effect() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use pi_core::AbortHandle;
-    use pi_plugin::ratatui::layout::Rect;
-    use pi_plugin::ratatui::{
+    use pi_tui_sdk::layout::Rect;
+    use pi_tui_sdk::{
         TuiEffect, TuiHost, TuiKeyEvent, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
         TuiOverlayPlacement, TuiOverlayUpdate,
     };
@@ -2763,12 +2767,8 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
             TuiOverlayUpdate::Ignored
         }
 
-        fn hover_cursor(
-            &self,
-            _mouse: TuiMouseEvent,
-            _area: Rect,
-        ) -> pi_plugin::ratatui::TuiCursor {
-            pi_plugin::ratatui::TuiCursor::Pointer
+        fn hover_cursor(&self, _mouse: TuiMouseEvent, _area: Rect) -> pi_tui_sdk::TuiCursor {
+            pi_tui_sdk::TuiCursor::Pointer
         }
 
         fn handle_mouse(
@@ -2860,7 +2860,7 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
                 anchor_y: 19,
                 max_width: 30,
                 max_height: 4,
-                outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndConsume,
+                outside_click: pi_tui_sdk::PopoverOutsideClick::DismissAndConsume,
             }
         }
 
@@ -2939,8 +2939,8 @@ async fn bottom_pane_plugin_overlay_receives_mouse_and_popover_abort_closes_on_e
 async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on_mouse_up() {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use pi_core::AbortHandle;
-    use pi_plugin::ratatui::layout::Rect;
-    use pi_plugin::ratatui::{
+    use pi_tui_sdk::layout::Rect;
+    use pi_tui_sdk::{
         TuiHost, TuiKeyEvent, TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayPlacement,
         TuiOverlayUpdate,
     };
@@ -2960,7 +2960,7 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
                 anchor_y: 12,
                 max_width: 24,
                 max_height: 4,
-                outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndConsume,
+                outside_click: pi_tui_sdk::PopoverOutsideClick::DismissAndConsume,
             }
         }
 
@@ -3138,7 +3138,7 @@ async fn popover_close_and_outside_dismiss_do_not_click_through_to_transcript_on
 
 #[test]
 fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
-    use pi_plugin::ratatui::{
+    use pi_tui_sdk::{
         AttachmentTransform, MarkdownOpts, NextTranscriptLayout, RenderedBlock, TranscriptEntry,
         TranscriptEntryKind, TranscriptLayout, TranscriptMiddleware, TuiHost, TuiLayoutEnv,
         TuiPlugin, TuiRegisterContext, TuiRegistryBuilder,
@@ -3222,7 +3222,7 @@ fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
 
     struct FramedReplyPlugin;
     impl TuiPlugin for FramedReplyPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(Arc::new(FramedReplyMiddleware));
             Ok(())
         }
@@ -3233,10 +3233,10 @@ fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
         .register_plugin(
             pi_core::PluginId::new("framed-reply"),
             &FramedReplyPlugin,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
-    let mut regs = pi_plugin::RegistriesBuilder::new();
+    let mut regs = pi_contract::RegistriesBuilder::new();
     tui_builder.install_into(&mut regs);
     let mut app = demo_app();
     app.transcript.show_startup_header = false;
@@ -3330,10 +3330,10 @@ fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
 async fn abi_v3_popover_outside_click_passthrough_except_anchor_and_paste_and_complete_with_effect()
 {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use pi_contract::PluginId;
     use pi_core::AbortHandle;
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::layout::Rect;
-    use pi_plugin::ratatui::{
+    use pi_tui_sdk::layout::Rect;
+    use pi_tui_sdk::{
         PopoverOutsideClick, TuiEffect, TuiHost, TuiKeyEvent, TuiLayoutEnv, TuiMouseEvent,
         TuiOverlay, TuiOverlayPlacement, TuiOverlayUpdate, TuiPlugin, TuiRegionPlacement,
         TuiRegionWidget, TuiRegisterContext, TuiRegistryBuilder,
@@ -3370,7 +3370,7 @@ async fn abi_v3_popover_outside_click_passthrough_except_anchor_and_paste_and_co
             _env: &TuiLayoutEnv<'_>,
             _host: &dyn TuiHost,
         ) -> TuiEffect {
-            if mouse.kind == pi_plugin::ratatui::TuiMouseEventKind::Press {
+            if mouse.kind == pi_tui_sdk::TuiMouseEventKind::Press {
                 if mouse.x < 6 {
                     self.left_clicks.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -3384,7 +3384,7 @@ async fn abi_v3_popover_outside_click_passthrough_except_anchor_and_paste_and_co
     }
     struct PillsPlugin(Arc<FooterPills>);
     impl TuiPlugin for PillsPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_tui_region(Arc::clone(&self.0) as Arc<dyn TuiRegionWidget>);
             Ok(())
         }
@@ -3435,7 +3435,7 @@ async fn abi_v3_popover_outside_click_passthrough_except_anchor_and_paste_and_co
         .register_plugin(
             PluginId::new("test.pills"),
             &PillsPlugin(Arc::clone(&pills)),
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
 
@@ -3570,7 +3570,7 @@ async fn abi_v3_popover_outside_click_passthrough_except_anchor_and_paste_and_co
 
 #[test]
 fn cli_tui_host_render_diff_honors_context_lines() {
-    use pi_plugin::ratatui::{DiffRenderRequest, TuiHost};
+    use pi_tui_sdk::{DiffRenderRequest, TuiHost};
 
     let app = demo_app();
     let appearance = app.effective_appearance();
@@ -3609,9 +3609,9 @@ fn cli_tui_host_render_diff_honors_context_lines() {
 
 #[test]
 fn chrome_and_region_revisions_do_not_invalidate_transcript_layout_cache() {
-    use pi_plugin::PluginId;
-    use pi_plugin::ratatui::layout::Rect;
-    use pi_plugin::ratatui::{
+    use pi_contract::PluginId;
+    use pi_tui_sdk::layout::Rect;
+    use pi_tui_sdk::{
         NextTranscriptLayout, TranscriptEntry, TranscriptLayout, TranscriptMiddleware, TuiHost,
         TuiLayoutEnv, TuiPlugin, TuiRegionPlacement, TuiRegionWidget, TuiRegisterContext,
         TuiRegistryBuilder,
@@ -3660,7 +3660,7 @@ fn chrome_and_region_revisions_do_not_invalidate_transcript_layout_cache() {
 
     struct SplitCachePlugin(Arc<CountingMw>, Arc<TickingFooter>);
     impl TuiPlugin for SplitCachePlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(Arc::clone(&self.0) as Arc<dyn TranscriptMiddleware>);
             ctx.register_tui_region(Arc::clone(&self.1) as Arc<dyn TuiRegionWidget>);
             Ok(())
@@ -3674,7 +3674,7 @@ fn chrome_and_region_revisions_do_not_invalidate_transcript_layout_cache() {
         .register_plugin(
             PluginId::new("test.split-cache"),
             &SplitCachePlugin(Arc::clone(&mw), Arc::clone(&footer)),
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
 
@@ -3763,8 +3763,8 @@ async fn background_scans_complete_off_ui_thread_and_discard_stale_requests() {
 
 #[test]
 fn tidy_plugin_end_to_end_wheel_scrolls_standalone_and_level3_tools_with_chaining_and_reset() {
-    use pi_plugin::ratatui::{TuiOverlayLauncher, TuiRegistryBuilder};
     use pi_plugin_tidy::{TidyCollapseTurns, TidyConfig, TidyPlugin};
+    use pi_tui_sdk::{TuiOverlayLauncher, TuiRegistryBuilder};
 
     let dump =
         |buf: &ratatui::buffer::Buffer| ScreenTextSurface::capture(buf).plain_rows().join("\n");
@@ -4085,14 +4085,14 @@ fn replay_projects_durable_runs_tool_starts_text_phase_and_forwards_agent_settle
         UserMessage,
         session::{AgentMessage, ProvisionedEntry, SessionEntry},
     };
-    use pi_plugin::ratatui::{
-        NextTranscriptLayout, TranscriptEntry, TranscriptLayout, TranscriptMiddleware,
-        TranscriptRunOutcome, TranscriptRunSummary, TuiHost, TuiLayoutEnv, TuiLifecycleEvent,
-        TuiPlugin, TuiRegisterContext, TuiRegistryBuilder,
-    };
     use pi_session::{
         LaneRecord, LaneRecordEntry, MAIN_LANE, OperationIntent, OperationOutcome, SessionDocument,
         SessionHeader, SessionRecord, SessionStats, StepKind,
+    };
+    use pi_tui_sdk::{
+        NextTranscriptLayout, TranscriptEntry, TranscriptLayout, TranscriptMiddleware,
+        TranscriptRunOutcome, TranscriptRunSummary, TuiHost, TuiLayoutEnv, TuiLifecycleEvent,
+        TuiPlugin, TuiRegisterContext, TuiRegistryBuilder,
     };
 
     use crate::tui::ratatui_host::summarize_transcript_runs;
@@ -4335,7 +4335,7 @@ fn replay_projects_durable_runs_tool_starts_text_phase_and_forwards_agent_settle
 
     struct CapturePlugin(Arc<CaptureMiddleware>);
     impl TuiPlugin for CapturePlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_transcript_middleware(Arc::clone(&self.0) as Arc<dyn TranscriptMiddleware>);
             Ok(())
         }
@@ -4347,7 +4347,7 @@ fn replay_projects_durable_runs_tool_starts_text_phase_and_forwards_agent_settle
         .register_plugin(
             PluginId::new("capture"),
             &CapturePlugin(Arc::clone(&capture)),
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .expect("register capture plugin");
 

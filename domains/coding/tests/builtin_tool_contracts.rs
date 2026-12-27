@@ -1,15 +1,16 @@
 //! Shared built-in declaration contracts from legacy builtin-tool-strict-mode.
 //! Test the native Tool/registry/provider boundary rather than JS wrapper identity.
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::{process::Command, sync::Arc};
 
 use async_trait::async_trait;
 use pi_agent::{Agent, AgentOptions, AgentRuntime};
+use pi_contract::{
+    Plugin, RegisterContext, RegistriesBuilder, Tool, ToolContext, ToolError, ToolUpdateSink,
+};
 use pi_core::{
     AbortHandle, ConstrainedSampling, PluginId, ToolCallId, ToolDeclaration, ToolResult,
     ToolSchemaStrict, ToolSpec,
-};
-use pi_plugin::{
-    Plugin, RegisterContext, RegistriesBuilder, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json, value::RawValue};
@@ -119,13 +120,13 @@ impl Tool for NonStrictTool {
 
 struct NonStrictPlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for NonStrictPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("non-strict-builtins")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for tool in strict_tools() {
             context.register_tool(Arc::new(NonStrictTool(tool)))?;
         }

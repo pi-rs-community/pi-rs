@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-stream = "0.3.6"
 async-trait.workspace = true
 base64 = "0.23.1"
@@ -18,7 +18,7 @@ hex = "0.4"
 hmac = "0.13.0"
 percent-encoding = "2.3"
 pi-core.workspace = true
-pi-provider.workspace = true
+pi-provider-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.3"

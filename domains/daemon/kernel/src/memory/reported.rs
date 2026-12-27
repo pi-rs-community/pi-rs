@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use pi_plugin::channel::OutboundLevel;
+use pi_channel_sdk::OutboundLevel;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 

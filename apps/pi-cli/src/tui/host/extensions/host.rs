@@ -1,7 +1,7 @@
 //! Physical terminal and operating-system operations requested through semantic UI effects.
 use crate::tui::TerminalSession;
 use crate::tui::clipboard::ClipboardWriter;
-use pi_plugin::UiHostOperation;
+use pi_contract::UiHostOperation;
 use std::{path::Path, process::Stdio};
 
 pub(in crate::tui) fn set_title(title: &str) -> Result<(), String> {

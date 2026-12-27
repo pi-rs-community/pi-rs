@@ -4,8 +4,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pi_plugin::AbortSignal;
-use pi_plugin::channel::ChannelDeliveryError;
+use pi_channel_sdk::ChannelDeliveryError;
+use pi_contract::AbortSignal;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};

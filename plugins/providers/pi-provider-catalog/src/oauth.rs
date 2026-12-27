@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pi_provider::{
+use pi_provider_core::{
     AuthCredentialSource, CredentialKind, CredentialPrecedence, CredentialRepository, EnvLookup,
     OAuthRefresher, StoredCredential,
 };
@@ -219,7 +219,7 @@ pub fn builtin_credential_source(
     env_lookup: Option<EnvLookup>,
     provider: &str,
     explicit: Option<String>,
-) -> Arc<dyn pi_provider::CredentialSource> {
+) -> Arc<dyn pi_provider_core::CredentialSource> {
     builtin_credential_source_with_precedence(
         credentials,
         radius_gateways,
@@ -237,7 +237,7 @@ pub fn builtin_credential_source_with_precedence(
     provider: &str,
     explicit: Option<String>,
     precedence: CredentialPrecedence,
-) -> Arc<dyn pi_provider::CredentialSource> {
+) -> Arc<dyn pi_provider_core::CredentialSource> {
     let is_radius = radius_gateways.contains_key(provider);
     let environment = provider_environment_variables(provider, false, is_radius);
     let default_radius_gateway = env_lookup

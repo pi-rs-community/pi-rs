@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Local, Utc};
 use chrono_tz::Tz;
-use pi_plugin::channel::{OutboundLevel, ThreadKey};
+use pi_channel_sdk::{OutboundLevel, ThreadKey};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

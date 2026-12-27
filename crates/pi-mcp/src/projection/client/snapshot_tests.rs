@@ -1,6 +1,6 @@
 use super::*;
+use pi_contract::ToolExposure;
 use pi_core::json::parse_raw_value;
-use pi_plugin::ToolExposure;
 use serde_json::{Value, json};
 
 use crate::peer::McpOutbound;
@@ -130,10 +130,10 @@ async fn from_connections_freezes_inventory_policy_names_and_resource_metadata()
         &old.inner.servers[0].connection,
         &next.inner.servers[0].connection
     ));
-    let (_, old_registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, old_registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![old.plugin()])
         .unwrap();
-    let (_, next_registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, next_registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![next.plugin()])
         .unwrap();
     let old_info = old_registry
@@ -226,7 +226,7 @@ async fn quarantined_final_view_keeps_names_transport_and_original_pool_frozen()
             McpExposure::Hidden
         );
         assert!(!filtered.tool_names().contains(&blocked));
-        let (_, registry) = pi_plugin::RegistriesBuilder::new()
+        let (_, registry) = pi_contract::RegistriesBuilder::new()
             .register_plugins(vec![filtered.plugin()])
             .unwrap();
         assert!(registry.tool(&blocked).is_none());

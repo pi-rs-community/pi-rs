@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
+use pi_contract::{Plugin, PluginError, SessionPluginContext};
 use pi_core::PluginId;
-use pi_plugin::{Plugin, PluginError, SessionPluginContext};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, CreateSessionOptions, InMemorySessionRepository, NoticeLevel,
@@ -51,7 +51,7 @@ impl SessionGenerationFactory for Factory {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for Lifecycle {
     fn id(&self) -> PluginId {
         PluginId::new("observation-lifecycle")

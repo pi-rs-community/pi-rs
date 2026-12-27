@@ -8,17 +8,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::{Library, Symbol};
 
-use pi_plugin::channel::ChannelPlugin;
-use pi_plugin::native::{
+use crate::native::{
     BUILD_FINGERPRINT, CHANNEL_PLUGIN_ABI_VERSION, ChannelPluginCreateV52,
     NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV52, PluginDescriptorFnV1,
     PluginOptionsValue, ProviderPluginCreateV52,
 };
 #[cfg(feature = "ratatui")]
-use pi_plugin::native::{
+use crate::native::{
     PluginCreateTuiV52, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
 };
-use pi_plugin::{Plugin, PrepareContext, ProviderPlugin};
+use pi_channel_sdk::ChannelPlugin;
+use pi_contract::{Plugin, PrepareContext};
+use pi_provider_core::ProviderPlugin;
 use pi_runtime::PiRuntimeBuilder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -464,7 +465,7 @@ impl NativePluginFactory {
 }
 
 #[cfg(feature = "ratatui")]
-pub type NativeTuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::TuiPlugin>);
+pub type NativeTuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_tui_sdk::TuiPlugin>);
 
 #[derive(Clone)]
 pub struct NativeProviderPluginFactory {
@@ -914,7 +915,7 @@ unsafe fn load_symbol<T: Copy>(
 fn descriptor_string(
     path: &Path,
     field: &'static str,
-    bytes: pi_plugin::native::NativeBytes,
+    bytes: crate::native::NativeBytes,
 ) -> Result<String, NativePluginError> {
     // SAFETY: Descriptor pointers are read while the owning library is live
     // and the export contract requires static UTF-8 bytes.
@@ -1298,12 +1299,12 @@ artifact = "plugin.dylib"
         use std::process::Command;
         use std::time::Duration;
 
-        use pi_core::AbortHandle;
-        use pi_plugin::channel::{
+        use pi_channel_sdk::{
             ChannelPluginDriver, ChannelRuntimeContext, InboundEnvelope, InboxAdmitError,
             InboxReceipt, InboxSink, LiveProgressTarget, OutboundDelivery, OutboundLevel,
             RunProgressStage, RunProgressView, ThreadKey,
         };
+        use pi_core::AbortHandle;
         use pi_runtime::PiRuntime;
 
         #[derive(Default)]
@@ -1311,7 +1312,7 @@ artifact = "plugin.dylib"
             envelopes: Mutex<Vec<InboundEnvelope>>,
         }
 
-        #[pi_plugin::prelude::async_trait]
+        #[pi_contract::prelude::async_trait]
         impl InboxSink for RecordingInbox {
             async fn admit(
                 &self,
@@ -1338,11 +1339,12 @@ artifact = "plugin.dylib"
             .args([
                 "build",
                 "-p",
-                "pi-plugin",
+                "pi-plugin-manager",
+                "--no-default-features",
                 "--example",
                 "native-channel",
                 "--features",
-                "native,channel",
+                "channel-abi",
                 "--locked",
                 "--quiet",
             ])
@@ -1414,7 +1416,7 @@ greeting = "booted-from-cdylib"
                 move |ctx: &PrepareContext| {
                     factory
                         .create(ctx)
-                        .map_err(|err| pi_plugin::PrepareError::initialization(err.to_string()))
+                        .map_err(|err| pi_contract::PrepareError::initialization(err.to_string()))
                 }
             }),
         )

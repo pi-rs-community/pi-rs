@@ -8,29 +8,30 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
+use pi_contract::ProviderError;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, DeferredHandle, Message, ModelSpec, ProviderId, ResponseMetadata,
     ResponseMetadataPatch, StopReason, StreamEvent, SystemMessage, ToolDeclaration, ToolSpec,
     Usage,
 };
-use pi_plugin::{
-    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderError,
-    ProviderRequest, ProviderStream,
+use pi_provider_core::{
+    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderRequest,
+    ProviderStream,
 };
-use pi_provider::{
+use pi_provider_core::{
     HttpBodyStream, HttpTransport, ReqwestTransport, SseDecoder, TransportError,
     clamp_prompt_cache_key, get_with_provider_hooks, insert_header, post_json_with_provider_hooks,
     read_error_response, resolve_cache_retention, resolve_sampling_params,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod raw_payload_adapter {
     use std::sync::Arc;
 
+    use pi_contract::ProviderError;
     use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -236,7 +237,7 @@ impl Provider for OpenAiResponsesCompatibleProvider {
         self.config.provider_id.clone()
     }
 
-    fn classify_error(&self, error: &str) -> pi_plugin::ProviderErrorClass {
+    fn classify_error(&self, error: &str) -> pi_provider_core::ProviderErrorClass {
         crate::classify_openai_compatible_error(self.config.provider_id.as_str(), error)
     }
 
@@ -548,7 +549,7 @@ fn tools_with_compat(
         .iter()
         .map(|tool| {
             let mut value = if let Some(grammar) =
-                pi_provider::resolve_grammar_sampling(tool, supports_grammar)
+                pi_provider_core::resolve_grammar_sampling(tool, supports_grammar)
                     .map_err(ProviderError::Protocol)?
             {
                 json!({
@@ -562,8 +563,9 @@ fn tools_with_compat(
                     }
                 })
             } else {
-                let strict = pi_provider::resolve_json_schema_sampling(tool, supports_strict_mode)
-                    .map_err(ProviderError::Protocol)?;
+                let strict =
+                    pi_provider_core::resolve_json_schema_sampling(tool, supports_strict_mode)
+                        .map_err(ProviderError::Protocol)?;
                 let parameters = raw_value(&tool.parameters)?;
                 let mut value = json!({
                     "type": "function",
@@ -604,7 +606,7 @@ pub fn grammar_properties(
             }
         }
     }
-    pi_provider::grammar_tool_input_properties(
+    pi_provider_core::grammar_tool_input_properties(
         &specs,
         ResolvedOpenAiResponsesCompat::for_request(request).supports_open_ai_grammar_tools,
     )
@@ -1889,7 +1891,7 @@ mod tests {
     use super::*;
     use futures::stream;
     use pi_core::{AbortHandle, ContentMetadata, ModelId, ModelSpec, ThinkingLevel, UserMessage};
-    use pi_plugin::ProviderRequest;
+    use pi_provider_core::ProviderRequest;
 
     fn raw(value: Value) -> Arc<serde_json::value::RawValue> {
         pi_core::json::parse_raw_value(&serde_json::to_vec(&value).unwrap()).unwrap()
@@ -2001,7 +2003,7 @@ mod tests {
 
     #[tokio::test]
     async fn adapts_completed_sse_into_semantic_events() {
-        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
             b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n",
         ))]));
         let (_, signal) = AbortHandle::new();
@@ -2024,7 +2026,7 @@ mod tests {
 
     #[tokio::test]
     async fn response_failure_yields_observed_metadata_before_the_error() {
-        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider::Bytes::from_static(
+        let body: HttpBodyStream = Box::pin(stream::iter([Ok(pi_provider_core::Bytes::from_static(
             b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"response-1\"}}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"response-1\",\"status\":\"failed\",\"error\":{\"message\":\"upstream failed\"}}}\n\n",
         ))]));
         let (_, signal) = AbortHandle::new();

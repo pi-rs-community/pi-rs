@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+use pi_provider_core::ProviderFrozenRegistriesExt;
+#[cfg(test)]
+use pi_provider_core::ProviderRegistriesBuilderExt;
 mod catalog;
 mod config;
 mod operations;
@@ -10,9 +14,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pi_contract::{ProviderError, Result};
 use pi_core::{PluginId, ProviderId};
-use pi_plugin::{ProviderError, ProviderPlugin, ProviderRegisterContext, Result};
-use pi_provider::{HttpTransport, ReqwestTransport};
+use pi_provider_core::{HttpTransport, ReqwestTransport};
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 
 use config::{
     PreparedProvider, compile_extension_provider, compile_models_document, load_models_file,
@@ -29,7 +34,7 @@ pub fn models_json_schema() -> serde_json::Value {
 }
 
 type CredentialSourceFactory =
-    dyn Fn(&ProviderId) -> Arc<dyn pi_provider::CredentialSource> + Send + Sync;
+    dyn Fn(&ProviderId) -> Arc<dyn pi_provider_core::CredentialSource> + Send + Sync;
 
 #[derive(Clone)]
 pub struct ModelsPluginOptions {
@@ -160,7 +165,7 @@ impl ModelsPluginOptions {
     pub fn credential_source(
         mut self,
         provider: impl Into<ProviderId>,
-        source: Arc<dyn pi_provider::CredentialSource>,
+        source: Arc<dyn pi_provider_core::CredentialSource>,
         available: bool,
     ) -> Self {
         self.credential_sources
@@ -173,7 +178,10 @@ impl ModelsPluginOptions {
     /// checks current authentication and resolves request credentials independently.
     pub fn credential_source_factory(
         mut self,
-        factory: impl Fn(&ProviderId) -> Arc<dyn pi_provider::CredentialSource> + Send + Sync + 'static,
+        factory: impl Fn(&ProviderId) -> Arc<dyn pi_provider_core::CredentialSource>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.credential_source_factory = Some(Arc::new(factory));
         self
@@ -227,7 +235,7 @@ pub struct ModelsPlugin {
 
 #[derive(Clone)]
 struct ModelCredentialSource {
-    source: Arc<dyn pi_provider::CredentialSource>,
+    source: Arc<dyn pi_provider_core::CredentialSource>,
     available: bool,
 }
 
@@ -408,7 +416,7 @@ impl ModelsPlugin {
                 },
             };
             for (name, value) in &provider.headers {
-                pi_provider::insert_header(
+                pi_provider_core::insert_header(
                     &mut result.headers,
                     name,
                     self.resolver
@@ -455,7 +463,7 @@ impl ModelsPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for ModelsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("models")
@@ -621,8 +629,8 @@ pub struct ProviderCatalogRequest {
 mod tests {
     use super::*;
     use pi_agent::AgentOptions;
+    use pi_contract::RegistriesBuilder;
     use pi_core::{ModelId, ModelInput};
-    use pi_plugin::RegistriesBuilder;
     use pi_plugin_anthropic::AnthropicPlugin;
     use pi_runtime::{PiRuntime, SystemPrompt};
 
@@ -1126,14 +1134,14 @@ mod tests {
                 headers: &BTreeMap<String, String>,
                 _body: &Arc<serde_json::value::RawValue>,
                 _signal: pi_core::AbortSignal,
-            ) -> std::result::Result<pi_provider::HttpResponse, pi_provider::TransportError>
+            ) -> std::result::Result<pi_provider_core::HttpResponse, pi_provider_core::TransportError>
             {
                 *self.0.lock().unwrap() = Some((url.to_string(), headers.clone()));
-                Ok(pi_provider::HttpResponse {
+                Ok(pi_provider_core::HttpResponse {
                     status: 200,
                     content_type: Some("text/event-stream".into()),
                     headers: Vec::new(),
-                    body: Box::pin(futures::stream::iter([Ok(pi_provider::Bytes::from_static(
+                    body: Box::pin(futures::stream::iter([Ok(pi_provider_core::Bytes::from_static(
                         b"data: {\"type\":\"start\",\"partial\":{\"role\":\"assistant\",\"content\":[],\"api\":\"pi-messages\",\"provider\":\"radius-dev\",\"model\":\"custom-rad\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\ndata: {\"type\":\"done\",\"reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":[],\"api\":\"pi-messages\",\"provider\":\"radius-dev\",\"model\":\"custom-rad\",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":2,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}},\"stopReason\":\"stop\",\"timestamp\":1}}\n\n",
                     ))])),
                 })
@@ -1141,14 +1149,14 @@ mod tests {
         }
 
         struct BaseRadius(Arc<dyn HttpTransport>);
-        #[pi_plugin::provider_plugin]
+        #[pi_provider_core::provider_plugin]
         impl ProviderPlugin for BaseRadius {
             fn id(&self) -> PluginId {
                 PluginId::new("radius-dev-base")
             }
             fn register(&self, context: &mut ProviderRegisterContext<'_>) -> Result<()> {
-                let provider = pi_provider::pi_messages::PiMessagesProvider::with_transport(
-                    pi_provider::pi_messages::PiMessagesConfig::without_api_key(
+                let provider = pi_provider_core::pi_messages::PiMessagesProvider::with_transport(
+                    pi_provider_core::pi_messages::PiMessagesConfig::without_api_key(
                         "https://gateway.radius.example/v1",
                     )
                     .provider_id("radius-dev"),
@@ -1241,7 +1249,7 @@ mod tests {
         let (_, signal) = pi_core::AbortHandle::new();
         let mut stream = provider
             .stream(
-                pi_plugin::ProviderRequest {
+                pi_provider_core::ProviderRequest {
                     model: ModelId::new("custom-rad"),
                     model_spec: None,
                     system_prompt: String::new(),
@@ -1259,7 +1267,7 @@ mod tests {
                     metadata_user_id: None,
                     deferred: false,
                 },
-                pi_plugin::ProviderCallContext::without_plugins(
+                pi_provider_core::ProviderCallContext::without_plugins(
                     ProviderId::new("radius-dev"),
                     ModelId::new("custom-rad"),
                 ),

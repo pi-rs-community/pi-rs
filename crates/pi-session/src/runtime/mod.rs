@@ -52,8 +52,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use pi_agent::AgentLoopOutcome;
+use pi_contract::{PluginDriver, SessionDispatchContext};
 use pi_core::{ImageContent, Message};
-use pi_plugin::{PluginDriver, SessionDispatchContext};
 use pi_runtime::{
     PiRuntime, PreparedRuntimeContinuation, PreparedRuntimeMessages, PreparedRuntimePrompt,
 };
@@ -119,7 +119,7 @@ impl PromptOutcome {
 pub struct SessionInput {
     text: String,
     images: Option<Vec<ImageContent>>,
-    source: pi_plugin::InputSource,
+    source: pi_contract::InputSource,
 }
 
 impl SessionInput {
@@ -135,7 +135,7 @@ impl SessionInput {
         Self {
             text: text.into(),
             images: None,
-            source: pi_plugin::InputSource::Interactive,
+            source: pi_contract::InputSource::Interactive,
         }
     }
 
@@ -145,7 +145,7 @@ impl SessionInput {
     }
 
     /// Identifies the submitting frontend for extension input hooks.
-    pub fn with_source(mut self, source: pi_plugin::InputSource) -> Self {
+    pub fn with_source(mut self, source: pi_contract::InputSource) -> Self {
         self.source = source;
         self
     }
@@ -166,9 +166,9 @@ impl From<&str> for SessionInput {
 /// Scope-owned activity mirror injected when a generation joins a live runtime
 /// scope so active background tasks survive `/reload` without flickering.
 pub(crate) trait ScopeActivityMirror: Send + Sync {
-    fn publish(&self, activity: pi_plugin::ActivitySnapshot);
-    fn clear(&self, id: &pi_plugin::ActivityId);
-    fn snapshot(&self) -> Vec<pi_plugin::ActivitySnapshot>;
+    fn publish(&self, activity: pi_contract::ActivitySnapshot);
+    fn clear(&self, id: &pi_contract::ActivityId);
+    fn snapshot(&self) -> Vec<pi_contract::ActivitySnapshot>;
 }
 
 pub(crate) struct Generation {
@@ -179,14 +179,14 @@ pub(crate) struct Generation {
     generation_freshness: Option<Arc<dyn GenerationFreshness>>,
     context_updates: ContextUpdates,
     plugin_driver: Arc<PluginDriver>,
-    diagnostic_subscriptions: Vec<pi_plugin::PluginDiagnosticSubscription>,
+    diagnostic_subscriptions: Vec<pi_contract::PluginDiagnosticSubscription>,
     executor: tokio::runtime::Handle,
     session_dispatch_context: SessionDispatchContext,
     lifecycle: SessionLifecycle,
     usage_recording_open: Arc<AtomicBool>,
     events: Arc<AgentSessionEventHub>,
     scope_activities: std::sync::RwLock<Option<Arc<dyn ScopeActivityMirror>>>,
-    scope_context: std::sync::RwLock<Option<pi_plugin::ScopeContext>>,
+    scope_context: std::sync::RwLock<Option<pi_contract::ScopeContext>>,
     activity: Arc<SessionActivity>,
     initial_model_fallback_message: std::sync::Mutex<Option<String>>,
     pending_recovery: std::sync::Mutex<Option<PendingSessionRecovery>>,
@@ -267,8 +267,8 @@ impl Generation {
     /// Generation-bound capabilities for host and plugin adapters.
     pub(crate) fn plugin_context(
         &self,
-        scope: pi_plugin::PluginContextScope,
-    ) -> pi_plugin::PluginContextHandle {
+        scope: pi_contract::PluginContextScope,
+    ) -> pi_contract::PluginContextHandle {
         self.runtime.plugin_context_handle(scope)
     }
 
@@ -354,7 +354,7 @@ impl Generation {
 
     pub(crate) fn attach_runtime_scope(
         &self,
-        scope_context: pi_plugin::ScopeContext,
+        scope_context: pi_contract::ScopeContext,
         activities: Arc<dyn ScopeActivityMirror>,
         live_target_resolver: Arc<dyn pi_agent::LiveTargetResolver>,
     ) {
@@ -372,14 +372,14 @@ impl Generation {
             .set_live_target_resolver(Some(live_target_resolver));
     }
 
-    pub(crate) fn scope_context(&self) -> Option<pi_plugin::ScopeContext> {
+    pub(crate) fn scope_context(&self) -> Option<pi_contract::ScopeContext> {
         self.scope_context
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    pub(crate) fn publish_activity(&self, activity: pi_plugin::ActivitySnapshot) {
+    pub(crate) fn publish_activity(&self, activity: pi_contract::ActivitySnapshot) {
         if let Some(mirror) = self
             .scope_activities
             .read()
@@ -391,7 +391,7 @@ impl Generation {
         self.events.publish_activity(activity);
     }
 
-    pub(crate) fn clear_activity(&self, id: pi_plugin::ActivityId) {
+    pub(crate) fn clear_activity(&self, id: pi_contract::ActivityId) {
         if let Some(mirror) = self
             .scope_activities
             .read()

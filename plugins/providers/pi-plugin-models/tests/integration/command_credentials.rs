@@ -1,16 +1,16 @@
 //! Exercise command-backed credentials through the public models.json/provider seam.
+use pi_provider_core::ProviderFrozenRegistriesExt;
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{ProviderError, RegistriesBuilder};
 use pi_core::{AbortHandle, AbortSignal, ModelId, ProviderId, ThinkingLevel};
-use pi_plugin::{
-    Provider, ProviderAvailability, ProviderCallContext, ProviderError, ProviderRequest,
-    RegistriesBuilder,
-};
 use pi_plugin_models::{ModelsPlugin, ModelsPluginOptions};
-use pi_provider::{HttpResponse, HttpTransport, TransportError};
+use pi_provider_core::{HttpResponse, HttpTransport, TransportError};
+use pi_provider_core::{Provider, ProviderAvailability, ProviderCallContext, ProviderRequest};
 use serde_json::json;
 
 #[derive(Default)]

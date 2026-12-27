@@ -185,7 +185,7 @@ async fn ready_direct_does_not_wait_for_slow_indirect_and_reports_mixed_states()
         McpServerReadiness::Disabled
     ));
     assert_eq!(prepared.authorization_required[0].server, "auth");
-    let (_, registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![prepared.plugin])
         .unwrap();
     assert!(
@@ -283,7 +283,7 @@ async fn direct_override_reclassifies_existing_attempt_without_reconnecting() {
     let third = prepare(&library, &supervisor).await;
     assert!(original.same_connection(inventory(&supervisor, "server").await.as_ref()));
     assert_eq!(fixture.starts.load(Ordering::Acquire), 1);
-    let (_, registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![third.plugin])
         .unwrap();
     assert_eq!(
@@ -294,7 +294,7 @@ async fn direct_override_reclassifies_existing_attempt_without_reconnecting() {
             .unwrap()
             .discovery
             .exposure,
-        pi_plugin::ToolExposure::Deferred
+        pi_contract::ToolExposure::Deferred
     );
     supervisor.close().await.unwrap();
 }
@@ -351,7 +351,7 @@ async fn plugin_registry_and_library_never_keep_supervisor_alive() {
     let inv = inventory(&supervisor, "server").await;
     let watch = prepared.readiness_watch.unwrap();
     let lease = watch.downgrade();
-    let (_, registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![prepared.plugin.clone()])
         .unwrap();
     drop(supervisor);

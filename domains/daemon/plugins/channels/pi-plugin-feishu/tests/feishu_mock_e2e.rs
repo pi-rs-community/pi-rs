@@ -36,14 +36,14 @@ use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use futures::stream;
+use pi_channel_sdk::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory};
 use pi_coding::{Config, Features};
+use pi_contract::PrepareContext;
 use pi_daemon::{
     DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost, DaemonSessionRunner,
     DaemonStore, DurableInbox, DurableOutbox, OwnerPermissionMode, PairingService,
     PrivateDaemonDir, SignalRouter, SpawnedDaemonEngine, load_signals_config,
 };
-use pi_plugin::PrepareContext;
-use pi_plugin::channel::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory};
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -1932,7 +1932,7 @@ async fn e2e_ws_handshake_ping_pong_fragment_stale_reconnect_and_3s_ack() {
         .bind_owner(
             FEISHU_CHANNEL_ID,
             "ou_owner_ws",
-            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_ws_dm"),
+            &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_ws_dm"),
             true,
             1_000,
         )
@@ -2326,7 +2326,7 @@ async fn e2e_cardkit_streaming_progress_final_close_and_patch_auto_fallback() {
             .bind_owner(
                 FEISHU_CHANNEL_ID,
                 "ou_owner_ck",
-                &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_ck"),
+                &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_ck"),
                 true,
                 1_000,
             )
@@ -2611,7 +2611,7 @@ async fn e2e_cardkit_streaming_progress_final_close_and_patch_auto_fallback() {
             .bind_owner(
                 FEISHU_CHANNEL_ID,
                 "ou_owner_patch",
-                &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_patch"),
+                &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_patch"),
                 true,
                 1_000,
             )
@@ -2778,7 +2778,7 @@ async fn e2e_approval_card_sync_callback_non_owner_guard_owner_approve_and_revis
         .bind_owner(
             FEISHU_CHANNEL_ID,
             "ou_owner_appr",
-            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_appr"),
+            &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_appr"),
             true,
             1_000,
         )
@@ -3315,7 +3315,7 @@ async fn e2e_inbound_images_slow_download_ack_outbound_image_file_fence_thread_c
         .bind_owner(
             FEISHU_CHANNEL_ID,
             "ou_owner_att",
-            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_att"),
+            &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_att"),
             true,
             1_000,
         )
@@ -4012,7 +4012,7 @@ async fn feishu_mock_e2e_control_panel_full_lifecycle() {
         .bind_owner(
             FEISHU_CHANNEL_ID,
             "ou_owner_cp",
-            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_cp"),
+            &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_dm_cp"),
             true,
             1_000,
         )
@@ -4805,7 +4805,7 @@ async fn feishu_mock_e2e_proactive_signal_forward_wake_and_dm_quote_reply_takeov
         .bind_owner(
             FEISHU_CHANNEL_ID,
             "ou_owner_sig",
-            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
+            &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
             true,
             1_000,
         )
@@ -5178,7 +5178,7 @@ async fn feishu_watch_group_mention_resolves_sender_name_and_standalone_group_co
         .bind_owner(
             FEISHU_CHANNEL_ID,
             "ou_owner_e2e",
-            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
+            &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
             true,
             1_000,
         )
@@ -5384,7 +5384,7 @@ async fn feishu_watch_group_guest_mention_replies_in_group_and_escalates_private
         .bind_owner(
             FEISHU_CHANNEL_ID,
             "ou_owner_e2e",
-            &pi_plugin::channel::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
+            &pi_channel_sdk::ThreadKey::new(FEISHU_CHANNEL_ID, "oc_owner_dm"),
             true,
             1_000,
         )

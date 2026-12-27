@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_core::{AbortHandle, AbortSignal, ModelSpec, ThinkingLevel};
-use pi_plugin::{Provider, ProviderCallContext, ProviderRequest};
 use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
-use pi_provider::{HttpResponse, HttpTransport, TransportError};
+use pi_provider_core::{HttpResponse, HttpTransport, TransportError};
+use pi_provider_core::{Provider, ProviderCallContext, ProviderRequest};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
@@ -117,14 +117,14 @@ async fn request_cache_override_beats_environment_and_preserves_routing_identity
     req.model_spec.as_mut().unwrap().compat = Some(raw(json!({
         "supportsExplicitPromptCacheMode": true, "sessionAffinityFormat": "openrouter"
     })));
-    req.cache_retention = Some(pi_plugin::CacheRetention::None);
+    req.cache_retention = Some(pi_provider_core::CacheRetention::None);
     let (headers, body) = capture("gateway-key", req.clone()).await;
     assert!(body.get("prompt_cache_key").is_none());
     assert!(body.get("prompt_cache_retention").is_none());
     assert_eq!(body["prompt_cache_options"], json!({"mode":"explicit"}));
     assert!(!headers.contains_key("x-session-id"));
     assert_eq!(headers["thread-id"], "session-123");
-    req.cache_retention = Some(pi_plugin::CacheRetention::Short);
+    req.cache_retention = Some(pi_provider_core::CacheRetention::Short);
     let (headers, body) = capture("gateway-key", req).await;
     assert_eq!(body["prompt_cache_key"], "session-123");
     assert_eq!(headers["x-session-id"], "session-123");
@@ -152,8 +152,8 @@ async fn request_cache_override_disables_completions_cache_and_affinity() {
     )
     .unwrap();
     for retention in [
-        pi_plugin::CacheRetention::None,
-        pi_plugin::CacheRetention::Long,
+        pi_provider_core::CacheRetention::None,
+        pi_provider_core::CacheRetention::Long,
     ] {
         req.cache_retention = Some(retention);
         let context = ProviderCallContext::without_plugins(provider.id(), req.model.clone());
@@ -162,7 +162,7 @@ async fn request_cache_override_disables_completions_cache_and_affinity() {
             .await
             .unwrap();
         let (_, headers, body) = transport.0.lock().unwrap().take().unwrap();
-        if retention == pi_plugin::CacheRetention::None {
+        if retention == pi_provider_core::CacheRetention::None {
             assert!(!body.to_string().contains("cache_control"));
             assert!(body.get("prompt_cache_key").is_none());
             assert!(body.get("prompt_cache_retention").is_none());
@@ -179,17 +179,17 @@ async fn request_cache_override_disables_completions_cache_and_affinity() {
 
 struct PayloadHook;
 
-#[pi_plugin::provider_plugin]
-impl pi_plugin::ProviderPlugin for PayloadHook {
+#[pi_provider_core::provider_plugin]
+impl pi_provider_core::ProviderPlugin for PayloadHook {
     fn id(&self) -> pi_core::PluginId {
         "payload-fixture".into()
     }
 
     async fn before_provider_request(
         &self,
-        _: pi_plugin::ProviderPluginContext,
-        event: pi_plugin::BeforeProviderRequestEvent,
-    ) -> Result<Option<Arc<RawValue>>, pi_plugin::PluginError> {
+        _: pi_provider_core::ProviderPluginContext,
+        event: pi_provider_core::BeforeProviderRequestEvent,
+    ) -> Result<Option<Arc<RawValue>>, pi_contract::PluginError> {
         let mut payload = value(&event.payload);
         assert!(payload.get("max_output_tokens").is_none());
         payload["max_output_tokens"] = json!(77);
@@ -227,7 +227,7 @@ async fn chatgpt_policy_precedes_explicit_sampling_and_provider_hooks() {
         1,
         "openai".into(),
         request.model.clone(),
-        Arc::new(pi_plugin::ProviderPluginDriver::new(vec![Arc::new(PayloadHook)]).unwrap()),
+        Arc::new(pi_provider_core::ProviderPluginDriver::new(vec![Arc::new(PayloadHook)]).unwrap()),
     );
     let (_, signal) = AbortHandle::new();
     let _stream = provider.stream(request, context, signal).await.unwrap();
@@ -450,9 +450,9 @@ impl HttpTransport for BackgroundMockTransport {
             status,
             content_type: Some(content_type.to_string()),
             headers: Vec::new(),
-            body: Box::pin(futures::stream::iter(vec![Ok(pi_provider::Bytes::from(
-                payload,
-            ))])),
+            body: Box::pin(futures::stream::iter(vec![Ok(
+                pi_provider_core::Bytes::from(payload),
+            )])),
         })
     }
 
@@ -476,9 +476,9 @@ impl HttpTransport for BackgroundMockTransport {
             status,
             content_type: Some(content_type.to_string()),
             headers: Vec::new(),
-            body: Box::pin(futures::stream::iter(vec![Ok(pi_provider::Bytes::from(
-                payload,
-            ))])),
+            body: Box::pin(futures::stream::iter(vec![Ok(
+                pi_provider_core::Bytes::from(payload),
+            )])),
         })
     }
 }

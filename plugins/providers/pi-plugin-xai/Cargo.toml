@@ -7,12 +7,12 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-stream = "0.3.6"
 async-trait.workspace = true
 futures.workspace = true
 pi-core.workspace = true
-pi-provider.workspace = true
+pi-provider-core.workspace = true
 pi-plugin-openai.workspace = true
 reqwest.workspace = true
 serde.workspace = true

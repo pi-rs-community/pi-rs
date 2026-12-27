@@ -1,8 +1,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use pi_channel_sdk::{ChannelDiagnostic, ThreadKey};
 use pi_core::Message;
-use pi_plugin::channel::{ChannelDiagnostic, ThreadKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};

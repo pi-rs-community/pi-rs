@@ -1,10 +1,12 @@
 //! Non-chat model operations capture one immutable generation and never enter the chat loop.
+use pi_contract::ProviderError;
 use pi_core::{
     AbortSignal, AnyModelSpec, ClassifierContext, ClassifierOptions, ClassifierResult,
     ImagesContext, ImagesOptions, ImagesResult, ModelCallStopReason, ModelId, ModelInput,
     ModelType, ProviderId,
 };
-use pi_plugin::{ProviderCallContext, ProviderError};
+use pi_provider_core::ProviderCallContext;
+use pi_provider_core::ProviderFrozenRegistriesExt;
 
 use crate::{PiRuntime, RuntimeError, now_ms};
 

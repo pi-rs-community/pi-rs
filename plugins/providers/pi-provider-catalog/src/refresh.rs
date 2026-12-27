@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use pi_provider::{AuthCredentialSource, StoredCredential};
+use pi_provider_core::{AuthCredentialSource, StoredCredential};
 
 use super::BuiltinProviderSet;
 use super::config::ProviderCatalogConfig;
@@ -65,7 +65,7 @@ impl BuiltinProviderSet {
         &mut self,
         config: &ProviderCatalogConfig,
     ) -> Vec<String> {
-        use pi_provider::CredentialSource;
+        use pi_provider_core::CredentialSource;
 
         let offline = config.is_effectively_offline();
         let models = self
@@ -135,7 +135,10 @@ impl BuiltinProviderSet {
                 None => match AuthCredentialSource::new(config.credentials.clone(), &id)
                     .with_explicit_key(config.selected_api_key(&id))
                     .with_environment(
-                        vec![("RADIUS_API_KEY".into(), pi_provider::CredentialKind::ApiKey)],
+                        vec![(
+                            "RADIUS_API_KEY".into(),
+                            pi_provider_core::CredentialKind::ApiKey,
+                        )],
                         config.env_lookup.clone(),
                     )
                     .with_refresher(refresher.clone())
@@ -277,7 +280,7 @@ impl BuiltinProviderSet {
         &mut self,
         config: &ProviderCatalogConfig,
     ) -> Result<(), String> {
-        use pi_provider::CredentialSource;
+        use pi_provider_core::CredentialSource;
         if config.is_effectively_offline() {
             return Ok(());
         }
@@ -297,7 +300,7 @@ impl BuiltinProviderSet {
                 .with_environment(
                     vec![(
                         "OPENROUTER_API_KEY".into(),
-                        pi_provider::CredentialKind::ApiKey,
+                        pi_provider_core::CredentialKind::ApiKey,
                     )],
                     config.env_lookup.clone(),
                 )

@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
-use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
-use pi_plugin::{
+use pi_contract::{
     CustomMessageContent, InputStreamingBehavior, IsolatedSessionRequest, NewSessionOptions,
-    ProviderPlugin, ProviderRegisterContext,
 };
+use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, CreateSessionOptions, ForkPosition, NoticeLevel, PreparedSessionGeneration,
@@ -18,13 +18,13 @@ use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 struct ApiCatalog;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for ApiCatalog {
     fn id(&self) -> PluginId {
         PluginId::new("session-api-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         let mut reasoning = ModelSpec::new("scripted", "reasoning", "Reasoning", "scripted");
         reasoning.reasoning = true;
         context.register_model(reasoning)?;
@@ -301,7 +301,7 @@ async fn concurrent_standalone_close_serializes_and_keeps_weak_upgrade_alive_dur
     use std::sync::atomic::AtomicUsize;
     use std::task::Poll;
 
-    use pi_plugin::{
+    use pi_contract::{
         Plugin, PluginContext, PluginError, PresentationMode, SessionPluginContext,
         SessionShutdownEvent,
     };
@@ -314,7 +314,7 @@ async fn concurrent_standalone_close_serializes_and_keeps_weak_upgrade_alive_dur
         calls: Arc<AtomicUsize>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for BlockingShutdownPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("blocking-standalone-shutdown")
@@ -441,7 +441,7 @@ async fn cancelled_standalone_close_during_begin_replacement_keeps_session_open(
     use std::sync::atomic::AtomicUsize;
     use std::task::Poll;
 
-    use pi_plugin::{
+    use pi_contract::{
         AgentPluginContext, AgentSettledEvent, Plugin, PluginError, SessionPluginContext,
         SessionShutdownEvent,
     };
@@ -453,7 +453,7 @@ async fn cancelled_standalone_close_during_begin_replacement_keeps_session_open(
         shutdown_calls: Arc<AtomicUsize>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for BlockingSettledPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("blocking-settled-close-cancel")
@@ -546,7 +546,7 @@ async fn managed_session_close_drains_isolated_children_and_is_idempotent() {
     use std::sync::atomic::AtomicBool;
     use std::task::Poll;
 
-    use pi_plugin::{AgentPluginContext, AgentSettledEvent, Plugin, PluginError};
+    use pi_contract::{AgentPluginContext, AgentSettledEvent, Plugin, PluginError};
     use tokio::sync::Notify;
 
     #[derive(Clone, Default)]
@@ -556,7 +556,7 @@ async fn managed_session_close_drains_isolated_children_and_is_idempotent() {
         finished: Arc<AtomicBool>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for ChildSettledProbe {
         fn id(&self) -> PluginId {
             PluginId::new("managed-close-child-probe")
@@ -680,8 +680,8 @@ async fn children_restore_reports_standalone_and_dropped_manager_closed() {
 #[tokio::test]
 async fn session_detach_active_tools_immediately_drains_queued_steering() {
     use async_trait::async_trait;
+    use pi_contract::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
     use pi_core::{ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
     use serde_json::value::RawValue;
     use tokio::sync::Notify;
 
@@ -725,13 +725,13 @@ async fn session_detach_active_tools_immediately_drains_queued_steering() {
 
     struct WatchPlugin(Arc<Notify>);
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for WatchPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("watch-ci-test")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_tool(Arc::new(BlockingDetachTool {
                 entered: Arc::clone(&self.0),
             }))
