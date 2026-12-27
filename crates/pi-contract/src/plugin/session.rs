@@ -131,6 +131,22 @@ impl SessionPluginContext {
         self
     }
 
+    #[doc(hidden)]
+    pub fn from_parts(
+        plugin_id: PluginId,
+        generation: u64,
+        identity: SessionIdentity,
+        context: ContextParts,
+    ) -> Self {
+        Self::with_plugin_context(
+            plugin_id,
+            generation,
+            identity,
+            context,
+            PluginDiagnosticSink::default(),
+        )
+    }
+
     pub(crate) fn with_plugin_context(
         plugin_id: PluginId,
         generation: u64,
@@ -478,5 +494,13 @@ impl SessionHookInterests {
     }
     pub const fn contains(self, hook: SessionHook) -> bool {
         self.0 & (1 << (hook as usize)) != 0
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
     }
 }

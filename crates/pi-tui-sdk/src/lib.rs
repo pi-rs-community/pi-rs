@@ -23,47 +23,6 @@ pub use ratatui_core::widgets::{StatefulWidget, Widget};
 pub use ratatui_core::{buffer, layout, style, symbols, text};
 pub use ratatui_widgets as widgets;
 
-/// Ratatui companion plugin ABI version (ABI 8 adds `TuiSessionMetrics` onto `TuiLayoutEnv`).
-pub const RATATUI_PLUGIN_ABI_VERSION: u32 = 8;
-
-/// Compile-time FNV-1a layout signature over the `ratatui-core` types crossing ABI boundaries.
-pub const RATATUI_LAYOUT_HASH: u64 = {
-    const fn mix(mut h: u64, value: usize) -> u64 {
-        let bytes = (value as u64).to_le_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            h ^= bytes[i] as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            i += 1;
-        }
-        h
-    }
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    h = mix(h, core::mem::size_of::<ratatui_core::buffer::Buffer>());
-    h = mix(h, core::mem::align_of::<ratatui_core::buffer::Buffer>());
-    h = mix(h, core::mem::size_of::<ratatui_core::buffer::Cell>());
-    h = mix(h, core::mem::align_of::<ratatui_core::buffer::Cell>());
-    h = mix(h, core::mem::size_of::<ratatui_core::style::Style>());
-    h = mix(h, core::mem::align_of::<ratatui_core::style::Style>());
-    h = mix(h, core::mem::size_of::<ratatui_core::style::Color>());
-    h = mix(h, core::mem::align_of::<ratatui_core::style::Color>());
-    h = mix(h, core::mem::size_of::<ratatui_core::style::Modifier>());
-    h = mix(h, core::mem::align_of::<ratatui_core::style::Modifier>());
-    h = mix(h, core::mem::size_of::<ratatui_core::text::Line<'static>>());
-    h = mix(
-        h,
-        core::mem::align_of::<ratatui_core::text::Line<'static>>(),
-    );
-    h = mix(h, core::mem::size_of::<ratatui_core::text::Span<'static>>());
-    h = mix(
-        h,
-        core::mem::align_of::<ratatui_core::text::Span<'static>>(),
-    );
-    h = mix(h, core::mem::size_of::<ratatui_core::layout::Rect>());
-    h = mix(h, core::mem::align_of::<ratatui_core::layout::Rect>());
-    if h == 0 { 1 } else { h }
-};
-
 pub mod chrome;
 mod interaction;
 mod markdown;

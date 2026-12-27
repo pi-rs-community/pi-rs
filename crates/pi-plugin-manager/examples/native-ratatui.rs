@@ -1,97 +1,32 @@
-//! Example external native `cdylib` Ratatui plugin using `#[pi_plugin_manager::native_plugin(ratatui)]`.
+//! Example external Stable C-ABI v1 `cdylib` UI plugin using declarative `UiSurfaceFrame`
+//! over `HostVTableV1` (no `ratatui` ABI coupling).
 //!
 //! Build with:
-//! `cargo build -p pi-plugin-manager --no-default-features --example native-ratatui --features ratatui-abi`
+//! `cargo build -p pi-plugin-manager --no-default-features --example native-ratatui --features abi`
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use pi_contract::prelude::*;
-use pi_tui_sdk::prelude::*;
 
 #[derive(Default)]
-struct NativeRatatuiDemoPlugin {
-    launcher: Arc<OnceLock<TuiOverlayLauncher>>,
-}
+struct NativeDeclarativeUiDemoPlugin;
 
-#[pi_plugin_manager::native_plugin(ratatui, id = "native-ratatui-demo")]
-impl Plugin for NativeRatatuiDemoPlugin {
+#[pi_plugin_manager::native_plugin(id = "native-ratatui-demo")]
+impl Plugin for NativeDeclarativeUiDemoPlugin {
     fn register(&self, context: &mut RegisterContext<'_>) -> Result<()> {
-        context.register_command(Arc::new(DemoOverlayCommand {
-            launcher: Arc::clone(&self.launcher),
-        }))?;
+        context.register_command(Arc::new(DemoOverlayCommand))?;
         Ok(())
     }
 }
 
-impl TuiPlugin for NativeRatatuiDemoPlugin {
-    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> Result<()> {
-        let _ = self.launcher.set(ctx.overlay_launcher());
-        ctx.register_tui_region(Arc::new(DemoHeaderBanner));
-        ctx.register_transcript_middleware(Arc::new(DemoTranscriptBanner));
-        Ok(())
-    }
-}
-
-struct DemoHeaderBanner;
-
-impl TuiRegionWidget for DemoHeaderBanner {
-    fn id(&self) -> &str {
-        "native-ratatui-demo:header"
-    }
-
-    fn placement(&self) -> TuiRegionPlacement {
-        TuiRegionPlacement::Header
-    }
-
-    fn desired_height(&self, _width: u16, _env: &TuiLayoutEnv<'_>, _host: &dyn TuiHost) -> u16 {
-        1
-    }
-
-    fn render(&self, area: Rect, buf: &mut Buffer, _env: &TuiLayoutEnv<'_>, host: &dyn TuiHost) {
-        let style = host
-            .theme()
-            .fg(ThemeToken::Accent)
-            .add_modifier(Modifier::BOLD);
-        buf.set_string(area.x, area.y, "native-ratatui demo active", style);
-    }
-}
-
-struct DemoTranscriptBanner;
-
-impl TranscriptMiddleware for DemoTranscriptBanner {
-    fn layout(
-        &self,
-        entries: &[TranscriptEntry],
-        env: &TuiLayoutEnv<'_>,
-        host: &dyn TuiHost,
-        next: NextTranscriptLayout<'_>,
-    ) -> TranscriptLayout {
-        let mut layout = next(entries, env, host);
-        let style = host.theme().fg(ThemeToken::Muted);
-        layout.blocks.insert(
-            0,
-            RenderedBlock::from_view(
-                None,
-                RenderedView::from_lines(vec![Line::from(Span::styled(
-                    "[native-ratatui transcript middleware]",
-                    style,
-                ))]),
-            ),
-        );
-        layout
-    }
-}
-
-struct DemoOverlayCommand {
-    launcher: Arc<OnceLock<TuiOverlayLauncher>>,
-}
+struct DemoOverlayCommand;
 
 #[async_trait]
 impl Command for DemoOverlayCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: "demo-overlay".into(),
-            description: "Open a native Ratatui counter overlay".into(),
+            description: "Open a declarative C-ABI v1 counter overlay".into(),
             argument_hint: None,
         }
     }
@@ -101,74 +36,91 @@ impl Command for DemoOverlayCommand {
         context: CommandContext,
         _args: String,
     ) -> std::result::Result<CommandOutcome, CommandError> {
-        let Some(launcher) = self
-            .launcher
-            .get()
-            .filter(|launcher| launcher.is_available())
-        else {
+        if !context.ui.is_available().unwrap_or(false) {
             let _ = context.ui.notify(
                 NoticeLevel::Info,
-                "native-ratatui demo running headless (no interactive TUI overlay host)",
+                "native-ratatui demo running headless (no interactive UI surface)",
             );
             return Ok(CommandOutcome::Handled);
-        };
-        let result = launcher
-            .run_overlay(DemoCounterOverlay { count: 0 }, context.signal().clone())
-            .await
-            .map_err(|error| CommandError::Execution(error.to_string()))?;
+        }
+        let result = context
+            .ui
+            .custom(DemoCounterComponent { count: 0 }, context.signal().clone())
+            .await?;
         if let Some(value) = result {
             let _ = context.ui.notify(
                 NoticeLevel::Info,
-                format!("Native Ratatui overlay confirmed: {value}"),
+                format!("Native C-ABI v1 overlay confirmed: {value}"),
             );
         }
         Ok(CommandOutcome::Handled)
     }
 }
 
-struct DemoCounterOverlay {
+struct DemoCounterComponent {
     count: u32,
 }
 
-impl TuiOverlay for DemoCounterOverlay {
+impl UiComponent for DemoCounterComponent {
     type Output = u32;
 
-    fn title(&self) -> &str {
-        "native-ratatui demo"
+    fn render(&mut self) -> PluginContextResult<UiSurfaceFrame> {
+        Ok(UiSurfaceFrame {
+            regions: vec![UiRegion {
+                id: "demo-counter".into(),
+                placement: UiRegionPlacement::Overlay,
+                root: UiNode::new(
+                    "panel",
+                    UiNodeKind::Panel {
+                        title: "native-ratatui demo".into(),
+                        child: Box::new(UiNode::new(
+                            "col",
+                            UiNodeKind::Column {
+                                gap: 1,
+                                children: vec![
+                                    UiNode::text("count", format!("Counter: {}", self.count)),
+                                    UiNode::new(
+                                        "inc",
+                                        UiNodeKind::Button {
+                                            text: "Increment".into(),
+                                        },
+                                    ),
+                                    UiNode::new(
+                                        "confirm",
+                                        UiNodeKind::Button {
+                                            text: "Confirm".into(),
+                                        },
+                                    ),
+                                ],
+                            },
+                        )),
+                    },
+                ),
+                overlay: Some(UiOverlayOptions {
+                    width: Some(48),
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        })
     }
 
-    fn desired_height(&self, _width: u16, max_height: u16) -> u16 {
-        3.min(max_height)
-    }
-
-    fn render(&self, area: Rect, buf: &mut Buffer, host: &dyn TuiHost) {
-        if area.is_empty() {
-            return;
-        }
-        let accent = host
-            .theme()
-            .fg(ThemeToken::Accent)
-            .add_modifier(Modifier::BOLD);
-        let text = format!(
-            "Counter: {}  (+/- to adjust, Enter to confirm, Esc to cancel)",
-            self.count
-        );
-        buf.set_string(area.x, area.y, text, accent);
-    }
-
-    fn handle_key(&mut self, key: TuiKeyEvent, _area: Rect) -> TuiOverlayUpdate<Self::Output> {
-        match key.code {
-            TuiKeyCode::Char('+') | TuiKeyCode::Up | TuiKeyCode::Right => {
-                self.count = self.count.saturating_add(1);
-                TuiOverlayUpdate::Handled
+    fn handle_event(
+        &mut self,
+        event: UiSurfaceEvent,
+    ) -> PluginContextResult<UiComponentUpdate<Self::Output>> {
+        if let UiSurfaceEvent::Interaction { node_id, event, .. } = event {
+            match event {
+                UiInteraction::Activate if node_id == "inc" => {
+                    self.count = self.count.saturating_add(1);
+                }
+                UiInteraction::Activate if node_id == "confirm" => {
+                    return Ok(UiComponentUpdate::Complete(self.count));
+                }
+                UiInteraction::Cancel => return Ok(UiComponentUpdate::Cancel),
+                _ => {}
             }
-            TuiKeyCode::Char('-') | TuiKeyCode::Down | TuiKeyCode::Left => {
-                self.count = self.count.saturating_sub(1);
-                TuiOverlayUpdate::Handled
-            }
-            TuiKeyCode::Enter => TuiOverlayUpdate::Complete(self.count),
-            TuiKeyCode::Esc => TuiOverlayUpdate::Cancel,
-            _ => TuiOverlayUpdate::Ignored,
         }
+        Ok(UiComponentUpdate::Continue(Vec::new()))
     }
 }

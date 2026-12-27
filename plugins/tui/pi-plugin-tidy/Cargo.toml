@@ -9,16 +9,9 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
-[[example]]
-name = "tidy-cdylib"
-path = "examples/tidy_cdylib.rs"
-crate-type = ["cdylib"]
-required-features = ["native"]
-
 [features]
 default = []
 ratatui = ["dep:pi-tui-sdk"]
-native = ["dep:pi-plugin-manager", "ratatui"]
 
 [dependencies]
 async-trait.workspace = true
@@ -26,7 +19,6 @@ chrono = "0.4.42"
 pi-core.workspace = true
 pi-contract.workspace = true
 pi-markdown.workspace = true
-pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["ratatui-abi"] }
 pi-tui-kit.workspace = true
 pi-tui-sdk = { workspace = true, optional = true }
 serde.workspace = true

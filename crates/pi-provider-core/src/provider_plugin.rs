@@ -76,6 +76,30 @@ impl ProviderPluginContext {
 
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
+    pub fn from_parts(
+        plugin_id: PluginId,
+        generation: u64,
+        provider_id: ProviderId,
+        model_id: ModelId,
+        abort_signal: AbortSignal,
+        context: ContextParts,
+    ) -> Self {
+        Self {
+            plugin_id,
+            generation,
+            provider_id,
+            model_id,
+            env: context.env().clone(),
+            abort_signal,
+            session: context.session,
+            models: context.models,
+            ui: context.ui,
+            diagnostics: PluginDiagnosticSink::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
     pub fn unavailable_for_testing(
         plugin_id: PluginId,
         generation: u64,

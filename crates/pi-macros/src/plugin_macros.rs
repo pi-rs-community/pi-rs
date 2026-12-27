@@ -21,10 +21,12 @@ impl Parse for ExportArgs {
                 }
                 args.factory = true;
             } else if name == "ratatui" {
-                if args.ratatui {
-                    return Err(syn::Error::new(name.span(), "duplicate `ratatui` option"));
-                }
-                args.ratatui = true;
+                return Err(syn::Error::new(
+                    name.span(),
+                    "the `ratatui` cdylib option was removed in pi-rs 2.0 (Stable C-ABI v1); \
+                     external dynamic plugins render UI via serializable `Presentation` / `UiSurfaceFrame`, \
+                     while first-party `TuiPlugin` implementations stay statically linked",
+                ));
             } else if name == "id" {
                 input.parse::<Token![=]>()?;
                 if args.id.is_some() {
@@ -34,7 +36,7 @@ impl Parse for ExportArgs {
             } else {
                 return Err(syn::Error::new(
                     name.span(),
-                    "expected `factory`, `ratatui`, or `id = \"...\"`",
+                    "expected `factory` or `id = \"...\"`",
                 ));
             }
             if input.is_empty() {
@@ -59,7 +61,7 @@ pub(crate) fn plugin_impl(args: TokenStream, item: TokenStream) -> TokenStream {
     }
     let mut implementation = parse_macro_input!(item as ItemImpl);
     match inject_agent_hook_interests(&mut implementation, quote!(::pi_contract)) {
-        Ok(()) => {
+        Ok(_) => {
             inject_default_options(&mut implementation);
             ensure_async_trait(
                 &mut implementation,
@@ -173,6 +175,7 @@ fn expand_export(
     implementation: &mut ItemImpl,
     kind: PluginKind,
 ) -> syn::Result<proc_macro2::TokenStream> {
+    let _ = args.ratatui;
     let Some((trait_path, _)) = &implementation.trait_ else {
         return Err(syn::Error::new_spanned(
             implementation,
@@ -190,15 +193,11 @@ fn expand_export(
             format!("this macro must annotate an impl of {}", kind.trait_name()),
         ));
     }
-    if args.ratatui && !matches!(kind, PluginKind::Plugin) {
-        return Err(syn::Error::new_spanned(
-            trait_path,
-            "the `ratatui` option is only supported on `#[native_plugin]`",
-        ));
-    }
-    if matches!(kind, PluginKind::Plugin) {
-        inject_agent_hook_interests(implementation, quote!(::pi_contract))?;
-    }
+    let hook_mask_expr = if matches!(kind, PluginKind::Plugin) {
+        inject_agent_hook_interests(implementation, quote!(::pi_contract))?
+    } else {
+        quote!(0_u64)
+    };
     if implementation
         .items
         .iter()
@@ -269,108 +268,27 @@ fn expand_export(
     ensure_async_trait(implementation, async_trait_path);
 
     let self_type = &implementation.self_ty;
-    let (kind_value, trait_type, constructor_name, constructor_alias, channel_abi_version) =
-        match kind {
-            PluginKind::Plugin => (
-                quote!(::pi_plugin_manager::native::NativePluginKind::Plugin as u32),
-                quote!(::pi_contract::Plugin),
-                Ident::new("pi_plugin_create_v52", proc_macro2::Span::call_site()),
-                quote!(::pi_plugin_manager::native::PluginCreateV52),
-                quote!(0),
-            ),
-            PluginKind::Provider => (
-                quote!(::pi_plugin_manager::native::NativePluginKind::Provider as u32),
-                quote!(::pi_provider_core::ProviderPlugin),
-                Ident::new(
-                    "pi_provider_plugin_create_v52",
-                    proc_macro2::Span::call_site(),
-                ),
-                quote!(::pi_plugin_manager::native::ProviderPluginCreateV52),
-                quote!(0),
-            ),
-            PluginKind::Channel => (
-                quote!(::pi_plugin_manager::native::NativePluginKind::Channel as u32),
-                quote!(::pi_channel_sdk::ChannelPlugin),
-                Ident::new(
-                    "pi_channel_plugin_create_v52",
-                    proc_macro2::Span::call_site(),
-                ),
-                quote!(::pi_plugin_manager::native::ChannelPluginCreateV52),
-                quote!(::pi_plugin_manager::native::CHANNEL_PLUGIN_ABI_VERSION),
-            ),
-        };
-
-    let construct = if args.factory {
-        quote! {
-            let options = ::pi_plugin_manager::native::decode_plugin_options::<<#self_type as #trait_type>::Options>(options)?;
-            <#self_type as #trait_type>::prepare(context, options)
-        }
-    } else {
-        quote! {
-            ::pi_plugin_manager::native::ensure_empty_plugin_options(options)?;
-            <#self_type as #trait_type>::prepare(context, ())
-        }
-    };
-    let schema = if args.factory {
-        quote! {
-            ::pi_plugin_manager::native::plugin_options_schema::<<#self_type as #trait_type>::Options>()
-        }
-    } else {
-        quote! {
-            ::pi_plugin_manager::native::empty_plugin_options_schema()
-        }
-    };
-    let (ratatui_abi_version, ratatui_fingerprint, ratatui_layout_hash, tui_constructor) = if args
-        .ratatui
-    {
-        (
-            quote!(::pi_plugin_manager::native::RATATUI_PLUGIN_ABI_VERSION),
-            quote!(::pi_plugin_manager::native::NativeBytes::from_static(
-                ::pi_plugin_manager::native::RATATUI_BUILD_FINGERPRINT.as_bytes()
-            )),
-            quote!(::pi_plugin_manager::native::RATATUI_LAYOUT_HASH),
-            quote! {
-                #[unsafe(no_mangle)]
-                pub fn pi_plugin_create_tui_v52(
-                    context: &::pi_contract::PrepareContext,
-                    options: &::pi_plugin_manager::native::PluginOptionsValue,
-                ) -> ::core::result::Result<
-                    Option<(
-                        ::std::sync::Arc<dyn ::pi_contract::Plugin>,
-                        ::std::sync::Arc<dyn ::pi_tui_sdk::TuiPlugin>,
-                    )>,
-                    ::pi_contract::PrepareError,
-                > {
-                    let construct = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                        #construct
-                    }));
-                    match construct {
-                        Ok(result) => result.map(|plugin| {
-                            plugin.map(|plugin| {
-                                let shared = ::std::sync::Arc::new(plugin);
-                                let core: ::std::sync::Arc<dyn ::pi_contract::Plugin> =
-                                    shared.clone();
-                                let tui: ::std::sync::Arc<dyn ::pi_tui_sdk::TuiPlugin> =
-                                    shared;
-                                (core, tui)
-                            })
-                        }),
-                        Err(_) => Err(::pi_contract::PrepareError::Initialization(
-                            "plugin constructor panicked".to_string(),
-                        )),
-                    }
-                }
-
-                const _: ::pi_plugin_manager::native::PluginCreateTuiV52 = pi_plugin_create_tui_v52;
-            },
-        )
-    } else {
-        (
-            quote!(0),
-            quote!(::pi_plugin_manager::native::NativeBytes::from_static(b"")),
-            quote!(0),
-            quote! {},
-        )
+    let has_factory = args.factory;
+    let vtable_init = match kind {
+        PluginKind::Plugin => quote! {
+            ::pi_plugin_manager::native::cabi_guest::plugin_vtable::<#self_type, #has_factory>(
+                __PI_PLUGIN_ID,
+                env!("CARGO_PKG_VERSION"),
+                #hook_mask_expr,
+            )
+        },
+        PluginKind::Provider => quote! {
+            ::pi_plugin_manager::native::cabi_guest::provider_vtable::<#self_type, #has_factory>(
+                __PI_PLUGIN_ID,
+                env!("CARGO_PKG_VERSION"),
+            )
+        },
+        PluginKind::Channel => quote! {
+            ::pi_plugin_manager::native::cabi_guest::channel_vtable::<#self_type, #has_factory>(
+                __PI_PLUGIN_ID,
+                env!("CARGO_PKG_VERSION"),
+            )
+        },
     };
 
     Ok(quote! {
@@ -378,48 +296,14 @@ fn expand_export(
 
         #implementation
 
-        static __PI_PLUGIN_DESCRIPTOR_V1: ::pi_plugin_manager::native::NativePluginDescriptorV1 =
-            ::pi_plugin_manager::native::NativePluginDescriptorV1 {
-                abi_version: ::pi_plugin_manager::native::NATIVE_PLUGIN_ABI_VERSION,
-                kind: #kind_value,
-                id: ::pi_plugin_manager::native::NativeBytes::from_static(__PI_PLUGIN_ID.as_bytes()),
-                version: ::pi_plugin_manager::native::NativeBytes::from_static(env!("CARGO_PKG_VERSION").as_bytes()),
-                build_fingerprint: ::pi_plugin_manager::native::NativeBytes::from_static(::pi_plugin_manager::native::BUILD_FINGERPRINT.as_bytes()),
-                ratatui_abi_version: #ratatui_abi_version,
-                ratatui_fingerprint: #ratatui_fingerprint,
-                ratatui_layout_hash: #ratatui_layout_hash,
-                channel_abi_version: #channel_abi_version,
-            };
+        static __PI_PLUGIN_VTABLE_V1: ::pi_plugin_manager::native::PluginVTableV1 = #vtable_init;
 
         #[unsafe(no_mangle)]
-        pub extern "C" fn pi_plugin_descriptor_v1() -> *const ::pi_plugin_manager::native::NativePluginDescriptorV1 {
-            &__PI_PLUGIN_DESCRIPTOR_V1
+        pub extern "C" fn pi_plugin_vtable_v1() -> *const ::pi_plugin_manager::native::PluginVTableV1 {
+            &__PI_PLUGIN_VTABLE_V1
         }
 
-        #[unsafe(no_mangle)]
-        pub fn #constructor_name(
-            context: &::pi_contract::PrepareContext,
-            options: &::pi_plugin_manager::native::PluginOptionsValue,
-        ) -> ::core::result::Result<Option<::std::sync::Arc<dyn #trait_type>>, ::pi_contract::PrepareError> {
-            let construct = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                #construct
-            }));
-            match construct {
-                Ok(result) => result.map(|plugin| plugin.map(|plugin| ::std::sync::Arc::new(plugin) as ::std::sync::Arc<dyn #trait_type>)),
-                Err(_) => Err(::pi_contract::PrepareError::Initialization(
-                    "plugin constructor panicked".to_string(),
-                )),
-            }
-        }
-
-        const _: #constructor_alias = #constructor_name;
-
-        #tui_constructor
-
-        #[unsafe(no_mangle)]
-        pub fn pi_plugin_options_schema_v1() -> ::std::string::String {
-            #schema
-        }
+        const _: ::pi_plugin_manager::native::PluginVTableFnV1 = pi_plugin_vtable_v1;
     })
 }
 
@@ -438,7 +322,7 @@ fn inject_default_options(implementation: &mut ItemImpl) {
 fn inject_agent_hook_interests(
     implementation: &mut ItemImpl,
     contract_root: proc_macro2::TokenStream,
-) -> syn::Result<()> {
+) -> syn::Result<proc_macro2::TokenStream> {
     let Some((trait_path, _)) = &implementation.trait_ else {
         return Err(syn::Error::new_spanned(
             implementation,
@@ -533,7 +417,11 @@ fn inject_agent_hook_interests(
             ])
         }
     }));
-    Ok(())
+
+    Ok(quote! {
+        (#contract_root::AgentHookInterests::from_hooks(&[#(#hook_paths),*]).bits() as u64)
+            | ((#contract_root::SessionHookInterests::from_hooks(&[#(#session_paths),*]).bits() as u64) << 32)
+    })
 }
 
 fn ensure_async_trait(implementation: &mut ItemImpl, async_trait_path: proc_macro2::TokenStream) {

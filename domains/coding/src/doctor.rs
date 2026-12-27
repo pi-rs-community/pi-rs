@@ -4,7 +4,7 @@ use std::path::Path;
 use pi::SessionRepository;
 use pi_plugin_manager::HOST_TARGET;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
-use pi_plugin_manager::native::{BUILD_FINGERPRINT, NATIVE_PLUGIN_ABI_VERSION};
+use pi_plugin_manager::native::NATIVE_PLUGIN_ABI_VERSION;
 use pi_session_jsonl::JsonlSessionRepo;
 use pi_settings::{SettingsContext, SettingsManager};
 use serde::Serialize;
@@ -58,7 +58,6 @@ pub struct DoctorReport {
     pub version: &'static str,
     pub target: &'static str,
     pub native_abi_version: u32,
-    pub build_fingerprint: &'static str,
     pub healthy: bool,
     pub checks: Vec<DoctorCheck>,
     pub recent_error_spans: Vec<DoctorErrorSpanSummary>,
@@ -109,11 +108,10 @@ pub async fn collect_report(
         name: "host",
         status: CheckLevel::Ok,
         summary: format!(
-            "pi-rs {} ({}, native ABI {}, fingerprint {})",
+            "pi-rs {} ({}, native C-ABI v{})",
             env!("CARGO_PKG_VERSION"),
             HOST_TARGET,
             NATIVE_PLUGIN_ABI_VERSION,
-            BUILD_FINGERPRINT
         ),
         details: Vec::new(),
     });
@@ -156,7 +154,6 @@ pub async fn collect_report(
         version: env!("CARGO_PKG_VERSION"),
         target: HOST_TARGET,
         native_abi_version: NATIVE_PLUGIN_ABI_VERSION,
-        build_fingerprint: BUILD_FINGERPRINT,
         healthy,
         checks,
         recent_error_spans,
@@ -414,8 +411,8 @@ fn merge_level(current: CheckLevel, next: CheckLevel) -> CheckLevel {
 
 fn print_human_report(report: &DoctorReport) {
     println!(
-        "pi-rs doctor — v{} ({}, ABI {}, fingerprint {})",
-        report.version, report.target, report.native_abi_version, report.build_fingerprint
+        "pi-rs doctor — v{} ({}, C-ABI v{})",
+        report.version, report.target, report.native_abi_version
     );
     for check in &report.checks {
         println!(

@@ -1,0 +1,10 @@
+[package]
+name = "pi-plugin-abi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Stable C-ABI v1 FFI boundary types and async FfiFuture contract for external pi-rs dynamic plugins"
+
+[dependencies]

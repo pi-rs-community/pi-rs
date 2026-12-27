@@ -365,6 +365,14 @@ impl AgentHookInterests {
     pub const fn contains(self, hook: AgentHook) -> bool {
         self.0 & (1_u32 << hook.index()) != 0
     }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
 }
 
 /// Implement with `#[pi_contract::plugin]`; the attribute derives hook

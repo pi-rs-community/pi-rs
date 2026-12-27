@@ -29,6 +29,25 @@ impl AgentPluginContext {
     }
 
     #[doc(hidden)]
+    pub fn from_parts(
+        plugin_id: PluginId,
+        run_id: RunId,
+        abort_signal: AbortSignal,
+        context: ContextParts,
+    ) -> Self {
+        Self {
+            plugin_id,
+            run_id,
+            env: context.env().clone(),
+            abort_signal,
+            session: context.session,
+            models: context.models,
+            ui: context.ui,
+            diagnostics: PluginDiagnosticSink::default(),
+        }
+    }
+
+    #[doc(hidden)]
     pub fn unavailable_for_testing(
         plugin_id: PluginId,
         run_id: RunId,
@@ -106,6 +125,23 @@ pub struct InputContext {
 }
 
 impl InputContext {
+    #[doc(hidden)]
+    pub fn from_parts(
+        plugin_id: PluginId,
+        abort_signal: AbortSignal,
+        context: ContextParts,
+    ) -> Self {
+        Self {
+            plugin_id,
+            env: context.env().clone(),
+            abort_signal,
+            session: context.session,
+            models: context.models,
+            ui: context.ui,
+            diagnostics: PluginDiagnosticSink::default(),
+        }
+    }
+
     pub fn report_hook_failure(
         &self,
         hook: &'static str,
@@ -163,7 +199,8 @@ pub struct RegisterContext<'a> {
 }
 
 impl<'a> RegisterContext<'a> {
-    pub(super) fn new(owner: PluginId, registries: &'a mut RegistriesBuilder) -> Self {
+    #[doc(hidden)]
+    pub fn new(owner: PluginId, registries: &'a mut RegistriesBuilder) -> Self {
         Self { owner, registries }
     }
 

@@ -3673,6 +3673,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-plugin-abi"
+version = "0.1.0"
+
+[[package]]
 name = "pi-plugin-budget"
 version = "0.1.0"
 dependencies = [
@@ -3758,8 +3762,8 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-macros",
+ "pi-plugin-abi",
  "pi-provider-core",
- "pi-tui-sdk",
  "reqwest",
  "rustls",
  "schemars 1.2.3",
@@ -3942,7 +3946,6 @@ dependencies = [
  "async-trait",
  "pi-contract",
  "pi-core",
- "pi-plugin-manager",
  "pi-tui-kit",
  "pi-tui-sdk",
  "serde",
@@ -3984,7 +3987,6 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-markdown",
- "pi-plugin-manager",
  "pi-tui-kit",
  "pi-tui-sdk",
  "serde",

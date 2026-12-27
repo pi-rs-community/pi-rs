@@ -14,6 +14,11 @@ pub enum PluginError {
         source_path: Option<String>,
         message: String,
     },
+    #[error("plugin {plugin_id} faulted: {message}")]
+    Faulted {
+        plugin_id: PluginId,
+        message: String,
+    },
     #[error("plugin failed: {0}")]
     Failure(String),
     #[error("plugin registration failed: {0}")]
@@ -40,9 +45,10 @@ impl PluginError {
 
     pub fn diagnostic_message(&self) -> String {
         match self {
-            Self::Hook { message, .. } | Self::Failure(message) | Self::Registration(message) => {
-                message.clone()
-            }
+            Self::Hook { message, .. }
+            | Self::Faulted { message, .. }
+            | Self::Failure(message)
+            | Self::Registration(message) => message.clone(),
             Self::Context(error) => error.to_string(),
             Self::Json(error) => error.to_string(),
         }

@@ -17,7 +17,7 @@ required-features = ["abi"]
 name = "native-ratatui"
 path = "examples/native-ratatui.rs"
 crate-type = ["cdylib"]
-required-features = ["ratatui-abi"]
+required-features = ["abi"]
 
 [[example]]
 name = "native-channel"
@@ -27,14 +27,20 @@ required-features = ["channel-abi"]
 
 [features]
 default = ["install", "loader"]
-abi = ["dep:pi-core", "dep:pi-contract", "dep:pi-macros", "dep:schemars", "serde_json/preserve_order"]
+abi = [
+  "dep:pi-core",
+  "dep:pi-contract",
+  "dep:pi-macros",
+  "dep:pi-plugin-abi",
+  "dep:schemars",
+  "dep:tokio",
+  "serde_json/preserve_order",
+]
 provider-abi = ["abi", "dep:pi-provider-core"]
-ratatui-abi = ["abi", "dep:pi-tui-sdk"]
 channel-abi = ["abi", "dep:pi-channel-sdk"]
 install = ["dep:fs2", "dep:futures", "dep:reqwest", "dep:rustls", "dep:semver", "dep:tokio", "dep:url"]
-loader = ["abi", "provider-abi", "channel-abi", "dep:libloading", "dep:pi-agent"]
+loader = ["abi", "provider-abi", "channel-abi", "dep:libloading", "dep:pi-agent", "dep:futures"]
 channel = ["loader", "channel-abi"]
-ratatui = ["loader", "ratatui-abi", "pi-agent/ratatui"]
 authoring = ["install", "loader", "dep:tempfile"]
 
 [dependencies]
@@ -46,8 +52,8 @@ pi-channel-sdk = { workspace = true, optional = true }
 pi-contract = { workspace = true, optional = true }
 pi-core = { workspace = true, optional = true }
 pi-macros = { workspace = true, optional = true }
+pi-plugin-abi = { workspace = true, optional = true }
 pi-provider-core = { workspace = true, optional = true }
-pi-tui-sdk = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true, features = ["stream"] }
 rustls = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }

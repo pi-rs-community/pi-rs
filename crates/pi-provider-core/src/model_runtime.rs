@@ -50,6 +50,10 @@ impl ModelCatalogBuilder {
         Ok(())
     }
 
+    pub fn provider_ids(&self) -> &[ProviderId] {
+        &self.provider_order
+    }
+
     pub fn provider(&self, id: &ProviderId) -> Option<Arc<dyn Provider>> {
         self.providers
             .get(id)
@@ -355,6 +359,10 @@ impl ModelRuntime {
             model_order,
             typed_model_order,
         }
+    }
+
+    pub fn provider_ids(&self) -> &[ProviderId] {
+        &self.provider_order
     }
 
     pub fn provider(&self, id: &ProviderId) -> Option<Arc<dyn Provider>> {

@@ -10,7 +10,6 @@ publish = false
 default = []
 ratatui = [
   "dep:pi-tui-sdk",
-  "pi-plugin-manager/ratatui",
   "pi-agent/ratatui",
   "dep:pi-plugin-tidy",
   "dep:pi-plugin-starline",

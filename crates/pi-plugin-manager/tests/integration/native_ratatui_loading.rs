@@ -1,23 +1,21 @@
-//! Cross-feature `cdylib` native plugin loading integration tests.
+//! External Stable C-ABI v1 declarative UI plugin integration tests.
 //!
-//! Exercises:
-//! 1. Under `feature = "ratatui"` (TUI host):
-//!    - A plain native `cdylib` (`native-ui`, compiled WITHOUT `ratatui`) loads cleanly alongside
-//!      Ratatui plugins without any ABI mismatch.
-//!    - A Ratatui native `cdylib` (`native-ratatui`, compiled WITH `native,ratatui`) registers both
-//!      its `Plugin` command (`/demo-overlay`) AND its `TuiPlugin` hooks (Header `TuiRegionWidget`
-//!      and `TranscriptMiddleware`) from the same shared `Arc<Self>` instance, and `/demo-overlay`
-//!      launches an interactive `TuiOverlay` through the host's `TuiOverlayLauncher`.
-//! 2. Under `not(feature = "ratatui")` (headless host):
-//!    - The exact same `native-ratatui` `cdylib` loads cleanly via `pi_plugin_create_v52` and
-//!      executes `/demo-overlay` in headless mode.
+//! External dynamic (`cdylib`) plugins render UI strictly through serializable
+//! `UiSurfaceFrame` / `Presentation` messages over `HostVTableV1` rather than
+//! linking host `ratatui` Rust-ABI types.
 
-#[cfg(feature = "ratatui")]
-use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use pi_agent::PiRuntime;
+use pi_contract::prelude::async_trait;
+use pi_contract::{
+    CommandContext, CommandOutcome, ModelsContextAccess, NoticeLevel, PluginContextEpoch,
+    PluginContextResult, PresentationMode, SessionContextAccess, UiCommand, UiContextAccess,
+    UiInteraction, UiSurfaceEvent, UiSurfaceFrame,
+};
+use pi_core::AbortHandle;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 
 fn workspace_root() -> PathBuf {
@@ -37,7 +35,7 @@ fn fixture_target_dir(subdir: &str) -> PathBuf {
         .join(subdir)
 }
 
-fn build_pi_plugin_example(example: &str, features: &str, cache_dir: &Path) -> PathBuf {
+fn build_pi_plugin_example(example: &str, cache_dir: &Path) -> PathBuf {
     let status = Command::new(env!("CARGO"))
         .args([
             "build",
@@ -47,7 +45,7 @@ fn build_pi_plugin_example(example: &str, features: &str, cache_dir: &Path) -> P
             "--example",
             example,
             "--features",
-            features,
+            "abi",
             "--locked",
             "--quiet",
         ])
@@ -58,7 +56,7 @@ fn build_pi_plugin_example(example: &str, features: &str, cache_dir: &Path) -> P
         .expect("spawn cargo build for native example");
     assert!(
         status.success(),
-        "failed to build pi-plugin example `{example}` with features `{features}`"
+        "failed to build pi-plugin example `{example}`"
     );
     let lib_stem = example.replace('-', "_");
     let path = cache_dir.join("debug/examples").join(format!(
@@ -68,274 +66,122 @@ fn build_pi_plugin_example(example: &str, features: &str, cache_dir: &Path) -> P
     ));
     assert!(
         path.is_file(),
-        "expected compiled cdylib example at {}",
+        "expected compiled cdylib at {}",
         path.display()
     );
     path
 }
 
-#[cfg(feature = "ratatui")]
-#[tokio::test]
-async fn tui_host_loads_plain_and_ratatui_native_cdylib_plugins_with_live_overlay() {
-    use std::sync::{Arc, Mutex};
-
-    use pi_contract::{
-        CommandContext, CommandOutcome, PluginContextResult, PresentationDensity,
-        PresentationIconSet,
-    };
-    use pi_core::AbortHandle;
-    use pi_tui_sdk::prelude::{Buffer, Rect};
-    use pi_tui_sdk::{
-        DefaultTuiTheme, DiffRenderRequest, ErasedOverlayUpdate, ErasedTuiOverlay, MarkdownOpts,
-        RenderedBlock, RenderedView, TranscriptLayout, TuiHost, TuiKeyCode, TuiKeyEvent,
-        TuiLayoutEnv, TuiOverlayHost, TuiOverlayLauncher, TuiRegionPlacement, TuiTheme,
-    };
-
-    struct DummyHost(DefaultTuiTheme);
-    impl TuiHost for DummyHost {
-        fn theme(&self) -> &dyn TuiTheme {
-            &self.0
-        }
-        fn render_entry_default(&self, _index: usize, _width: usize) -> Option<RenderedBlock> {
-            None
-        }
-        fn render_tool_body(
-            &self,
-            _index: usize,
-            _width: usize,
-            _expanded: bool,
-            _unframed: bool,
-        ) -> Option<RenderedView> {
-            None
-        }
-        fn render_markdown(&self, _source: &str, _opts: MarkdownOpts<'_>) -> RenderedView {
-            RenderedView::default()
-        }
-        fn render_diff(
-            &self,
-            _req: DiffRenderRequest<'_>,
-        ) -> Option<Vec<pi_tui_sdk::text::Line<'static>>> {
-            None
-        }
-        fn highlight_code(
-            &self,
-            _lang: &str,
-            _source: &str,
-        ) -> Vec<pi_tui_sdk::text::Line<'static>> {
-            Vec::new()
-        }
-        fn render_latex(
-            &self,
-            _source: &str,
-            _render_math: bool,
-            _width: usize,
-        ) -> Vec<pi_tui_sdk::text::Line<'static>> {
-            Vec::new()
-        }
-    }
-
-    struct EmptyActivities;
-    impl pi_contract::ActivityLookup for EmptyActivities {
-        fn get(&self, _id: &pi_contract::ActivityId) -> Option<&pi_contract::ActivitySnapshot> {
-            None
-        }
-        fn by_tool_call(
-            &self,
-            _id: &pi_core::ToolCallId,
-        ) -> Option<&pi_contract::ActivitySnapshot> {
-            None
-        }
-        fn all(&self) -> Vec<&pi_contract::ActivitySnapshot> {
-            Vec::new()
-        }
-    }
-
-    struct CapturingOverlayHost {
-        tx: tokio::sync::mpsc::UnboundedSender<Box<dyn ErasedTuiOverlay>>,
-        seen_titles: Arc<Mutex<Vec<String>>>,
-    }
-
-    impl TuiOverlayHost for CapturingOverlayHost {
-        fn open_overlay(
-            &self,
-            overlay: Box<dyn ErasedTuiOverlay>,
-            _signal: pi_core::AbortSignal,
-        ) -> PluginContextResult<()> {
-            self.seen_titles
-                .lock()
-                .unwrap()
-                .push(overlay.title().to_string());
-            let _ = self.tx.send(overlay);
-            Ok(())
-        }
-    }
-
-    // Build plain `native-ui` (WITHOUT ratatui) and `native-ratatui` (WITH native,ratatui)
-    // in separate target directories so feature unification cannot leak between them.
-    let plain_artifact = build_pi_plugin_example(
-        "native-ui",
-        "abi",
-        &fixture_target_dir("native-plain-example-cache"),
-    );
-    let ratatui_artifact = build_pi_plugin_example(
-        "native-ratatui",
-        "ratatui-abi",
-        &fixture_target_dir("native-ratatui-example-cache"),
-    );
-
-    let temp = tempfile::tempdir().unwrap();
-    let agent_dir = temp.path().join("agent");
-    let mut options = NativePluginLoaderOptions::new(temp.path(), &agent_dir);
-    options.explicit_paths = vec![plain_artifact, ratatui_artifact];
-    let loaded = NativePluginLoader::new(options).discover().unwrap();
-    assert_eq!(loaded.plugin_factories().len(), 2);
-    assert!(!loaded.plugin_factories()[0].has_tui());
-    assert!(loaded.plugin_factories()[1].has_tui());
-
-    let (overlay_tx, mut overlay_rx) = tokio::sync::mpsc::unbounded_channel();
-    let seen_titles = Arc::new(Mutex::new(Vec::new()));
-    let launcher = TuiOverlayLauncher::new(Arc::new(CapturingOverlayHost {
-        tx: overlay_tx,
-        seen_titles: Arc::clone(&seen_titles),
-    }));
-
-    let runtime = loaded
-        .apply_runtime(PiRuntime::builder().with_tui_overlay_launcher(launcher))
-        .build()
-        .expect("build TUI runtime with plain + ratatui native plugins");
-
-    let registries = runtime.registries();
-    assert!(registries.command("rust-ui").is_some());
-    let demo_cmd = registries
-        .command("demo-overlay")
-        .expect("demo-overlay command registered");
-    let tui_registry = registries.tui_registry();
-    assert!(
-        tui_registry.has_transcript_middleware(),
-        "native Ratatui plugin should register TranscriptMiddleware"
-    );
-    let headers = tui_registry.regions_for(TuiRegionPlacement::Header);
-    assert_eq!(
-        headers.len(),
-        1,
-        "native Ratatui plugin should register Header TuiRegionWidget"
-    );
-
-    // Exercise direct Ratatui rendering across the cdylib ABI boundary (Region + TranscriptMiddleware).
-    let host = DummyHost(DefaultTuiTheme::default());
-    let activities = EmptyActivities;
-    let env_store = pi_core::Environment::empty();
-    let layout_env = TuiLayoutEnv {
-        width: 60,
-        pad: 0,
-        tools_expanded: false,
-        hide_thinking: false,
-        is_running: false,
-        animation_frame: 0,
-        now_ms: 0,
-        activities: &activities,
-        density: PresentationDensity::Compact,
-        icon_set: PresentationIconSet::Unicode,
-        active_provider: "test",
-        active_model: "test",
-        expand_hint: "ctrl+o",
-        code_block_indent: "  ",
-        hyperlinks: false,
-        show_images: false,
-        expanded_tool_max_lines: None,
-        metrics: Default::default(),
-        env: &env_store,
-    };
-    let mut header_buf = Buffer::empty(Rect::new(0, 0, 40, 1));
-    headers[0].render(Rect::new(0, 0, 40, 1), &mut header_buf, &layout_env, &host);
-    let header_row: String = (0..40).map(|x| header_buf[(x, 0)].symbol()).collect();
-    assert!(
-        header_row.contains("native-ratatui demo active"),
-        "expected header widget text across cdylib boundary, got: {header_row:?}"
-    );
-    let tx_layout = tui_registry.run_transcript_middleware(&[], &layout_env, &host, &|_, _, _| {
-        TranscriptLayout::default()
-    });
-    assert_eq!(tx_layout.blocks.len(), 1);
-    assert!(
-        tx_layout.blocks[0].lines[0]
-            .to_string()
-            .contains("[native-ratatui transcript middleware]")
-    );
-
-    // Execute `/demo-overlay` and verify the native cdylib opens, renders, and completes its TuiOverlay
-    // through the same `Arc<Self>` instance whose `TuiPlugin::register_tui` received `launcher`.
-    let (_abort, signal) = AbortHandle::new();
-    let cmd_ctx = CommandContext::standalone(signal);
-    let exec_task = tokio::spawn({
-        let demo_cmd = Arc::clone(&demo_cmd);
-        async move { demo_cmd.execute(cmd_ctx, String::new()).await }
-    });
-
-    let mut overlay = overlay_rx
-        .recv()
-        .await
-        .expect("native cdylib should launch TuiOverlay");
-    let overlay_area = Rect::new(0, 0, 60, 1);
-    assert_eq!(overlay.title(), "native-ratatui demo");
-    assert_eq!(
-        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('+')), overlay_area),
-        ErasedOverlayUpdate::Handled
-    );
-    assert_eq!(
-        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Char('+')), overlay_area),
-        ErasedOverlayUpdate::Handled
-    );
-    let mut overlay_buf = Buffer::empty(overlay_area);
-    overlay.render(overlay_area, &mut overlay_buf, &host);
-    let overlay_row: String = (0..60).map(|x| overlay_buf[(x, 0)].symbol()).collect();
-    assert!(
-        overlay_row.contains("Counter: 2"),
-        "expected overlay buffer text across cdylib boundary, got: {overlay_row:?}"
-    );
-    assert!(matches!(
-        overlay.handle_key(TuiKeyEvent::plain(TuiKeyCode::Enter), overlay_area),
-        ErasedOverlayUpdate::Closed { .. }
-    ));
-
-    let outcome = exec_task.await.unwrap().expect("command succeeds");
-    assert_eq!(outcome, CommandOutcome::Handled);
-    assert_eq!(*seen_titles.lock().unwrap(), vec!["native-ratatui demo"]);
+struct InteractiveTestUiHost {
+    rendered_frames: Arc<Mutex<Vec<UiSurfaceFrame>>>,
+    notices: Arc<Mutex<Vec<String>>>,
+    step: Arc<Mutex<usize>>,
 }
 
-#[cfg(not(feature = "ratatui"))]
-#[tokio::test]
-async fn headless_host_loads_ratatui_native_cdylib_and_runs_core_command() {
-    use pi_contract::{CommandContext, CommandOutcome};
-    use pi_core::AbortHandle;
+#[async_trait]
+impl SessionContextAccess for InteractiveTestUiHost {}
 
-    let ratatui_artifact = build_pi_plugin_example(
+#[async_trait]
+impl ModelsContextAccess for InteractiveTestUiHost {}
+
+#[async_trait]
+impl UiContextAccess for InteractiveTestUiHost {
+    fn mode(&self) -> PluginContextResult<PresentationMode> {
+        Ok(PresentationMode::Tui)
+    }
+
+    fn has_ui(&self) -> PluginContextResult<bool> {
+        Ok(true)
+    }
+
+    fn ui_notify(&self, _level: NoticeLevel, message: String) -> PluginContextResult<()> {
+        self.notices.lock().unwrap().push(message);
+        Ok(())
+    }
+
+    fn ui_command(&self, _owner: String, _command: UiCommand) -> PluginContextResult<()> {
+        Ok(())
+    }
+
+    async fn ui_surface_exchange(
+        &self,
+        frame: UiSurfaceFrame,
+    ) -> PluginContextResult<UiSurfaceEvent> {
+        let revision = frame.revision;
+        self.rendered_frames.lock().unwrap().push(frame);
+        let mut step = self.step.lock().unwrap();
+        let current = *step;
+        *step += 1;
+        let node_id = if current < 2 { "inc" } else { "confirm" };
+        Ok(UiSurfaceEvent::Interaction {
+            revision,
+            region_id: "demo-counter".to_string(),
+            node_id: node_id.to_string(),
+            event: UiInteraction::Activate,
+            snapshot: pi_contract::UiSurfaceSnapshot::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn external_cabi_ui_plugins_exchange_declarative_frames_over_host_vtable() {
+    let plain_artifact = build_pi_plugin_example(
+        "native-ui",
+        &fixture_target_dir("native-plain-example-cache"),
+    );
+    let demo_artifact = build_pi_plugin_example(
         "native-ratatui",
-        "ratatui-abi",
-        &fixture_target_dir("native-ratatui-example-cache"),
+        &fixture_target_dir("native-declarative-ui-example-cache"),
     );
 
     let temp = tempfile::tempdir().unwrap();
     let agent_dir = temp.path().join("agent");
     let mut options = NativePluginLoaderOptions::new(temp.path(), &agent_dir);
-    options.explicit_paths = vec![ratatui_artifact];
+    options.explicit_paths = vec![plain_artifact, demo_artifact];
     let loaded = NativePluginLoader::new(options).discover().unwrap();
-    assert_eq!(loaded.plugin_factories().len(), 1);
+    assert_eq!(loaded.plugin_factories().len(), 2);
 
     let runtime = loaded
         .apply_runtime(PiRuntime::builder())
         .build()
-        .expect("headless host loads Ratatui cdylib via pi_plugin_create_v52");
-
-    let demo_cmd = runtime
-        .registries()
+        .expect("build runtime with declarative C-ABI v1 UI plugins");
+    let registries = runtime.registries();
+    assert!(registries.command("rust-ui").is_some());
+    let demo_cmd = registries
         .command("demo-overlay")
-        .expect("demo-overlay registered in headless mode");
+        .expect("demo-overlay registered");
+
+    // 1. Interactive mode: guest UiComponent renders frames & receives interactions via HostVTableV1.
+    let rendered_frames = Arc::new(Mutex::new(Vec::new()));
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::new(InteractiveTestUiHost {
+        rendered_frames: Arc::clone(&rendered_frames),
+        notices: Arc::clone(&notices),
+        step: Arc::new(Mutex::new(0)),
+    });
+    let epoch = PluginContextEpoch::new(host);
     let (_abort, signal) = AbortHandle::new();
-    let cmd_ctx = CommandContext::standalone(signal);
+    let cmd_ctx = CommandContext::with_plugin_context(signal.clone(), epoch.command_context());
     let outcome = demo_cmd
         .execute(cmd_ctx, String::new())
         .await
-        .expect("headless command executes cleanly");
+        .expect("interactive C-ABI UI command succeeds");
     assert_eq!(outcome, CommandOutcome::Handled);
+    assert_eq!(rendered_frames.lock().unwrap().len(), 3);
+    assert!(
+        notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|msg| msg.contains("confirmed: 2")),
+        "expected confirmed counter value 2, got {:?}",
+        *notices.lock().unwrap()
+    );
+
+    // 2. Headless mode: standalone command context executes cleanly without interactive UI.
+    let outcome_headless = demo_cmd
+        .execute(CommandContext::standalone(signal), String::new())
+        .await
+        .expect("headless command succeeds");
+    assert_eq!(outcome_headless, CommandOutcome::Handled);
 }
