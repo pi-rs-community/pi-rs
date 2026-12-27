@@ -3940,6 +3940,7 @@ dependencies = [
  "pi-session",
  "pi-test-support",
  "rustix",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_stacker",

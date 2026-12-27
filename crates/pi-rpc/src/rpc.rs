@@ -249,6 +249,9 @@ impl RpcCommand {
 
 pub type HtmlExporter = fn(&Session, Option<&str>) -> Result<PathBuf, String>;
 
+/// Maximum concurrent in-flight RPC commands per connection.
+pub const MAX_CONCURRENT_RPC_COMMANDS: usize = 32;
+
 pub async fn run(session: Session, export_html: HtmlExporter) -> Result<(), String> {
     run_connection(session, export_html, crate::ui::RpcConnection::stdio()).await
 }
@@ -286,6 +289,7 @@ pub async fn run_connection_with_options(
     connection
         .bridge
         .bind_generation(&session.current_generation());
+    let command_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RPC_COMMANDS));
     let mut commands = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     let mut shutdown_requested = false;
@@ -318,10 +322,18 @@ pub async fn run_connection_with_options(
                 () = session.wait_for_idle(), if shutdown_requested && commands.is_empty() => break,
             };
             let input = line?;
+            let permit = tokio::select! {
+                biased;
+                () = output.closed() => return Err("RPC output closed".to_string()),
+                permit = Arc::clone(&command_permits).acquire_owned() => {
+                    permit.map_err(|_| "RPC command semaphore closed".to_string())?
+                }
+            };
             let command_session = session.clone();
             let command_bridge = connection.bridge.clone();
             let command_permissions = permissions.clone();
             let mut command = Box::pin(async move {
+                let _permit = permit;
                 handle_line(
                     command_session,
                     command_bridge,
@@ -429,6 +441,217 @@ async fn handle_line(
         output.emit_prepared(response).await?;
     }
     Ok(())
+}
+
+/// Dispatches a strongly-typed `pi-rpc` v2 [`crate::schema::RpcRequest`] against an
+/// in-process managed [`Session`] and returns a strongly-typed [`crate::schema::RpcResponse`].
+pub async fn dispatch_v2(
+    session: &Session,
+    request: crate::schema::RpcRequest,
+    export_html: HtmlExporter,
+    permissions: Option<&InteractivePermissionController>,
+) -> crate::schema::RpcResponse {
+    use crate::schema::{RpcCommand as V2Cmd, RpcData, RpcErrorCode, RpcResponse, RpcWireError};
+
+    let req_id = request.id;
+    let sid = request
+        .session_id
+        .unwrap_or_else(|| Arc::from(session.id()));
+
+    let mapped: Result<RpcCommand, RpcResponse> = match request.command {
+        V2Cmd::SubscribeSession { .. } => {
+            // Capture `(epoch, seq)` before taking the state snapshot so any event
+            // published concurrently with snapshotting is still observable from `seq`.
+            let cursor = session.subscribe(pi_session::CursorDeliveryMode::LossyUiReset);
+            let epoch = cursor.ring().epoch();
+            let seq = cursor.ring().head_seq();
+            let snap = state_json(session, permissions).unwrap_or(Value::Null);
+            return RpcResponse {
+                id: req_id,
+                session_id: Some(Arc::clone(&sid)),
+                result: Ok(RpcData::SessionSubscribed {
+                    session_id: sid,
+                    epoch,
+                    seq,
+                    snapshot: snap,
+                }),
+            };
+        }
+        V2Cmd::UnsubscribeSession {} => {
+            return RpcResponse {
+                id: req_id,
+                session_id: Some(sid),
+                result: Ok(RpcData::Empty),
+            };
+        }
+        V2Cmd::ListSessions {}
+        | V2Cmd::CreateSession { .. }
+        | V2Cmd::ReleaseSessionLease {}
+        | V2Cmd::UiResponse { .. }
+        | V2Cmd::PermissionResponse { .. } => {
+            return RpcResponse {
+                id: req_id,
+                session_id: Some(sid),
+                result: Err(RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "multiplexed daemon lifecycle command requires DaemonRuntime SessionPool",
+                )),
+            };
+        }
+        V2Cmd::Prompt {
+            message,
+            images,
+            streaming_behavior,
+        } => Ok(RpcCommand::Prompt {
+            message,
+            images: images.into_iter().map(Into::into).collect(),
+            streaming_behavior: streaming_behavior.map(|b| match b {
+                crate::schema::RpcStreamingBehavior::Steer => StreamingBehavior::Steer,
+                crate::schema::RpcStreamingBehavior::FollowUp => StreamingBehavior::FollowUp,
+            }),
+        }),
+        V2Cmd::Steer { message, images } => Ok(RpcCommand::Steer {
+            message,
+            images: images.into_iter().map(Into::into).collect(),
+        }),
+        V2Cmd::FollowUp { message, images } => Ok(RpcCommand::FollowUp {
+            message,
+            images: images.into_iter().map(Into::into).collect(),
+        }),
+        V2Cmd::Abort {} => Ok(RpcCommand::Abort {}),
+        V2Cmd::Suspend { reason } => Ok(RpcCommand::Suspend { reason }),
+        V2Cmd::ContinueSuspended {} => Ok(RpcCommand::ContinueSuspended {}),
+        V2Cmd::ContinueStopped {} => Ok(RpcCommand::ContinueStopped {}),
+        V2Cmd::ClearQueue {} => Ok(RpcCommand::ClearQueue {}),
+        V2Cmd::NewSession { parent_session } => Ok(RpcCommand::NewSession { parent_session }),
+        V2Cmd::GetState {} => Ok(RpcCommand::GetState {}),
+        V2Cmd::SetModel { provider, model_id } => Ok(RpcCommand::SetModel { provider, model_id }),
+        V2Cmd::CycleModel {} => Ok(RpcCommand::CycleModel {}),
+        V2Cmd::GetAvailableModels {} => Ok(RpcCommand::GetAvailableModels {}),
+        V2Cmd::SetThinkingLevel { level } => Ok(RpcCommand::SetThinkingLevel {
+            level: level.into(),
+        }),
+        V2Cmd::CycleThinkingLevel {} => Ok(RpcCommand::CycleThinkingLevel {}),
+        V2Cmd::GetAvailableThinkingLevels {} => Ok(RpcCommand::GetAvailableThinkingLevels {}),
+        V2Cmd::SetSteeringMode { mode } => Ok(RpcCommand::SetSteeringMode {
+            mode: match mode {
+                crate::schema::RpcQueueMode::All => RpcQueueMode::All,
+                crate::schema::RpcQueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+            },
+        }),
+        V2Cmd::SetFollowUpMode { mode } => Ok(RpcCommand::SetFollowUpMode {
+            mode: match mode {
+                crate::schema::RpcQueueMode::All => RpcQueueMode::All,
+                crate::schema::RpcQueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+            },
+        }),
+        V2Cmd::Compact {
+            custom_instructions,
+        } => Ok(RpcCommand::Compact {
+            custom_instructions,
+        }),
+        V2Cmd::SetAutoCompaction { enabled } => Ok(RpcCommand::SetAutoCompaction { enabled }),
+        V2Cmd::SetAutoRetry { enabled } => Ok(RpcCommand::SetAutoRetry { enabled }),
+        V2Cmd::AbortRetry {} => Ok(RpcCommand::AbortRetry {}),
+        V2Cmd::Bash {
+            id,
+            command,
+            exclude_from_context,
+        } => Ok(RpcCommand::Bash {
+            id: id.or_else(|| Some(req_id.to_string())),
+            command,
+            exclude_from_context,
+        }),
+        V2Cmd::AbortBash {} => Ok(RpcCommand::AbortBash {}),
+        V2Cmd::GetSessionStats {} => Ok(RpcCommand::GetSessionStats {}),
+        V2Cmd::GetSessionInspect {} => Ok(RpcCommand::GetSessionInspect {}),
+        V2Cmd::ExportHtml { output_path } => Ok(RpcCommand::ExportHtml { output_path }),
+        V2Cmd::SwitchSession { session_path } => Ok(RpcCommand::SwitchSession { session_path }),
+        V2Cmd::Fork { entry_id } => Ok(RpcCommand::Fork { entry_id }),
+        V2Cmd::CloneSession {} => Ok(RpcCommand::CloneSession {}),
+        V2Cmd::GetForkMessages {} => Ok(RpcCommand::GetForkMessages {}),
+        V2Cmd::GetEntries { since } => Ok(RpcCommand::GetEntries { since }),
+        V2Cmd::GetRuns { since } => Ok(RpcCommand::GetRuns { since }),
+        V2Cmd::GetTree {} => Ok(RpcCommand::GetTree {}),
+        V2Cmd::NavigateTree {
+            entry_id,
+            summarize,
+            custom_instructions,
+            replace_instructions,
+            label,
+        } => Ok(RpcCommand::NavigateTree {
+            entry_id,
+            summarize,
+            custom_instructions,
+            replace_instructions,
+            label,
+        }),
+        V2Cmd::SetLabel { entry_id, label } => Ok(RpcCommand::SetLabel { entry_id, label }),
+        V2Cmd::GetLastAssistantText {} => Ok(RpcCommand::GetLastAssistantText {}),
+        V2Cmd::SetSessionName { name } => Ok(RpcCommand::SetSessionName { name }),
+        V2Cmd::GetMessages {} => Ok(RpcCommand::GetMessages {}),
+        V2Cmd::GetCommands {} => Ok(RpcCommand::GetCommands {}),
+        V2Cmd::ResumeInterrupted { restart_limit } => {
+            Ok(RpcCommand::ResumeInterrupted { restart_limit })
+        }
+        V2Cmd::AbandonInterrupted {} => Ok(RpcCommand::AbandonInterrupted {}),
+        V2Cmd::GetPermissionMode {} => Ok(RpcCommand::GetPermissionMode {}),
+        V2Cmd::SetPermissionMode { mode } => {
+            Ok(RpcCommand::SetPermissionMode { mode: mode.into() })
+        }
+        V2Cmd::GetPermissionRules {} => Ok(RpcCommand::GetPermissionRules {}),
+        V2Cmd::AddPermissionRule {
+            bucket,
+            rule,
+            persist,
+        } => Ok(RpcCommand::AddPermissionRule {
+            bucket: bucket.into(),
+            rule,
+            persist,
+        }),
+        V2Cmd::RemovePermissionRule {
+            bucket,
+            rule,
+            persist,
+        } => Ok(RpcCommand::RemovePermissionRule {
+            bucket: bucket.into(),
+            rule,
+            persist,
+        }),
+    };
+
+    let internal_cmd = match mapped {
+        Ok(cmd) => cmd,
+        Err(resp) => return resp,
+    };
+
+    match handle_command(
+        session,
+        internal_cmd,
+        export_html,
+        None,
+        permissions,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(Some(value)) => RpcResponse {
+            id: req_id,
+            session_id: Some(sid),
+            result: Ok(RpcData::Payload { value }),
+        },
+        Ok(None) => RpcResponse {
+            id: req_id,
+            session_id: Some(sid),
+            result: Ok(RpcData::Empty),
+        },
+        Err(message) => RpcResponse {
+            id: req_id,
+            session_id: Some(sid),
+            result: Err(RpcWireError::new(RpcErrorCode::Internal, message)),
+        },
+    }
 }
 
 /// Dispatch a Pi wire request against an in-process managed session.

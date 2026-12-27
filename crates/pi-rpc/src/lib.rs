@@ -6,9 +6,13 @@
 
 #![warn(unreachable_pub)]
 
+pub mod codegen;
 mod events;
 pub mod json_wire;
 mod output;
+pub mod queue;
 mod raw_frame;
 pub mod rpc;
+pub mod schema;
 pub mod ui;
+pub mod v1_compat;

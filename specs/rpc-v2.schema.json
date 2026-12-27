@@ -1,0 +1,2197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RpcV2ProtocolSchema",
+  "description": "Root schema container exported to `specs/rpc-v2.schema.json` and\n`packages/rpc-types/index.d.ts`.",
+  "type": "object",
+  "properties": {
+    "protocolVersion": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "envelope": {
+      "$ref": "#/$defs/RpcWireEnvelope"
+    }
+  },
+  "required": [
+    "protocolVersion",
+    "envelope"
+  ],
+  "$defs": {
+    "RpcWireEnvelope": {
+      "description": "Top-level multiplexed frame exchanged over stdio, `daemon.sock`, and `WSS /v1/ws`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "frame": {
+              "type": "string",
+              "const": "request"
+            }
+          },
+          "$ref": "#/$defs/RpcRequest",
+          "required": [
+            "frame"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "frame": {
+              "type": "string",
+              "const": "response"
+            }
+          },
+          "$ref": "#/$defs/RpcResponse",
+          "required": [
+            "frame"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "frame": {
+              "type": "string",
+              "const": "event"
+            }
+          },
+          "$ref": "#/$defs/RpcEventFrame",
+          "required": [
+            "frame"
+          ]
+        }
+      ]
+    },
+    "RpcCommand": {
+      "description": "Complete strongly-typed `pi-rpc` v2 command union.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "list_sessions"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "create_session"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspacePreset": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "subscribe_session"
+            },
+            "fromSeq": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "unsubscribe_session"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "release_session_lease"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ui_response"
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "type",
+            "requestId",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "permission_response"
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "decision": {
+              "$ref": "#/$defs/RpcPermissionDecision"
+            }
+          },
+          "required": [
+            "type",
+            "requestId",
+            "decision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "prompt"
+            },
+            "message": {
+              "type": "string"
+            },
+            "images": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RpcImageContent"
+              }
+            },
+            "streamingBehavior": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RpcStreamingBehavior"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "steer"
+            },
+            "message": {
+              "type": "string"
+            },
+            "images": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RpcImageContent"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "follow_up"
+            },
+            "message": {
+              "type": "string"
+            },
+            "images": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RpcImageContent"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "abort"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "suspend"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "continue_suspended"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "continue_stopped"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "clear_queue"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "new_session"
+            },
+            "parentSession": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_state"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_model"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "modelId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "provider",
+            "modelId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "cycle_model"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_available_models"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_thinking_level"
+            },
+            "level": {
+              "$ref": "#/$defs/RpcThinkingLevel"
+            }
+          },
+          "required": [
+            "type",
+            "level"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "cycle_thinking_level"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_available_thinking_levels"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_steering_mode"
+            },
+            "mode": {
+              "$ref": "#/$defs/RpcQueueMode"
+            }
+          },
+          "required": [
+            "type",
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_follow_up_mode"
+            },
+            "mode": {
+              "$ref": "#/$defs/RpcQueueMode"
+            }
+          },
+          "required": [
+            "type",
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "compact"
+            },
+            "customInstructions": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_auto_compaction"
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "enabled"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_auto_retry"
+            },
+            "enabled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "enabled"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "abort_retry"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bash"
+            },
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "command": {
+              "type": "string"
+            },
+            "excludeFromContext": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          "required": [
+            "type",
+            "command"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "abort_bash"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_session_stats"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_session_inspect"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "export_html"
+            },
+            "outputPath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "switch_session"
+            },
+            "sessionPath": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "sessionPath"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "fork"
+            },
+            "entryId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "entryId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "clone"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_fork_messages"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_entries"
+            },
+            "since": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_runs"
+            },
+            "since": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_tree"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "navigate_tree"
+            },
+            "entryId": {
+              "type": "string"
+            },
+            "summarize": {
+              "type": "boolean",
+              "default": false
+            },
+            "customInstructions": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "replaceInstructions": {
+              "type": "boolean",
+              "default": false
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "entryId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_label"
+            },
+            "entryId": {
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "entryId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_last_assistant_text"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_session_name"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_messages"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_commands"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "resume_interrupted"
+            },
+            "restartLimit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "abandon_interrupted"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_permission_mode"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "set_permission_mode"
+            },
+            "mode": {
+              "$ref": "#/$defs/RpcPermissionMode"
+            }
+          },
+          "required": [
+            "type",
+            "mode"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "get_permission_rules"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "add_permission_rule"
+            },
+            "bucket": {
+              "$ref": "#/$defs/RpcPermissionRuleBucket"
+            },
+            "rule": {
+              "type": "string"
+            },
+            "persist": {
+              "type": "boolean",
+              "default": true
+            }
+          },
+          "required": [
+            "type",
+            "bucket",
+            "rule"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "remove_permission_rule"
+            },
+            "bucket": {
+              "$ref": "#/$defs/RpcPermissionRuleBucket"
+            },
+            "rule": {
+              "type": "string"
+            },
+            "persist": {
+              "type": "boolean",
+              "default": true
+            }
+          },
+          "required": [
+            "type",
+            "bucket",
+            "rule"
+          ]
+        }
+      ]
+    },
+    "RpcPermissionDecision": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "decision": {
+              "type": "string",
+              "const": "allow_once"
+            }
+          },
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "decision": {
+              "type": "string",
+              "const": "allow_session"
+            }
+          },
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "decision": {
+              "type": "string",
+              "const": "allow_always"
+            },
+            "rule": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "decision": {
+              "type": "string",
+              "const": "deny"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "decision"
+          ]
+        }
+      ]
+    },
+    "RpcImageContent": {
+      "description": "Wire image attachment attached to `prompt`, `steer`, or `follow_up`.",
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "mimeType": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "data",
+        "mimeType"
+      ]
+    },
+    "RpcStreamingBehavior": {
+      "type": "string",
+      "enum": [
+        "steer",
+        "followUp"
+      ]
+    },
+    "RpcThinkingLevel": {
+      "type": "string",
+      "enum": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "RpcQueueMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "one-at-a-time"
+      ]
+    },
+    "RpcPermissionMode": {
+      "type": "string",
+      "enum": [
+        "default",
+        "acceptEdits",
+        "plan",
+        "auto",
+        "dontAsk",
+        "bypass"
+      ]
+    },
+    "RpcPermissionRuleBucket": {
+      "type": "string",
+      "enum": [
+        "allow",
+        "ask",
+        "deny"
+      ]
+    },
+    "RpcRequest": {
+      "description": "Multiplexed client request targeting an optional `session_id`.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "command": {
+          "$ref": "#/$defs/RpcCommand"
+        }
+      },
+      "required": [
+        "id",
+        "command"
+      ]
+    },
+    "Result_of_RpcData_or_RpcWireError": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "Ok": {
+              "$ref": "#/$defs/RpcData"
+            }
+          },
+          "required": [
+            "Ok"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Err": {
+              "$ref": "#/$defs/RpcWireError"
+            }
+          },
+          "required": [
+            "Err"
+          ]
+        }
+      ]
+    },
+    "RpcData": {
+      "description": "Structured success payload returned in `RpcResponse::result = Ok(...)`.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "empty"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "sessions"
+            },
+            "sessions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RpcSessionDescriptor"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "sessions"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_created"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "epoch": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "sessionId",
+            "epoch",
+            "seq"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_subscribed"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "epoch": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "seq": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "snapshot": true
+          },
+          "required": [
+            "kind",
+            "sessionId",
+            "epoch",
+            "seq",
+            "snapshot"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session_lease_released"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "worktreePath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "storageKey": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "sessionId",
+            "cwd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "payload"
+            },
+            "value": true
+          },
+          "required": [
+            "kind",
+            "value"
+          ]
+        }
+      ]
+    },
+    "RpcSessionDescriptor": {
+      "description": "Summary descriptor for one managed session returned by `list_sessions`.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspacePreset": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "isIdle": {
+          "type": "boolean"
+        },
+        "updatedAtMs": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "sessionId",
+        "isIdle",
+        "updatedAtMs"
+      ]
+    },
+    "RpcWireError": {
+      "description": "Structured error payload carried in `RpcResponse::result = Err(...)`.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/RpcErrorCode"
+        },
+        "message": {
+          "type": "string"
+        },
+        "details": true
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "RpcErrorCode": {
+      "description": "Typed machine-readable error code for failed [`RpcResponse`]s.",
+      "type": "string",
+      "enum": [
+        "parse_error",
+        "invalid_command",
+        "unknown_command",
+        "session_not_found",
+        "session_leased",
+        "permission_denied",
+        "cancelled",
+        "busy",
+        "internal"
+      ]
+    },
+    "RpcResponse": {
+      "description": "Correlated server response to an [`RpcRequest`].",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "result": {
+          "$ref": "#/$defs/Result_of_RpcData_or_RpcWireError"
+        }
+      },
+      "required": [
+        "id",
+        "result"
+      ]
+    },
+    "RpcStreamEvent": {
+      "description": "Strongly-typed streaming event payload inside [`RpcEventFrame`].\n\nHot token/tool-argument delta variants (`TextDelta`, `ThinkingDelta`, `ToolCallDelta`)\ncontain pure Rust fields and serialize directly to UTF-8 JSON bytes without intermediate\n`serde_json::Value` allocations.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "text_delta"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "delta": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex",
+            "delta"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "thinking_delta"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "delta": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex",
+            "delta"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tool_call_delta"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "argumentsDelta": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex",
+            "argumentsDelta"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "stream_start"
+            },
+            "streamId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "streamId"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "text_start"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "text_end"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "content": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex",
+            "content"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "thinking_start"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "thinking_end"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "content": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex",
+            "content"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tool_call_start"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "id": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex",
+            "id",
+            "toolName"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tool_call_end"
+            },
+            "streamId": {
+              "type": "string"
+            },
+            "contentIndex": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "id": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            },
+            "arguments": true
+          },
+          "required": [
+            "type",
+            "streamId",
+            "contentIndex",
+            "id",
+            "toolName",
+            "arguments"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "message_start"
+            },
+            "message": true
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "message_end"
+            },
+            "message": true
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_start"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_end"
+            },
+            "willRetry": {
+              "type": "boolean"
+            },
+            "messageCount": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "willRetry",
+            "messageCount"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "agent_settled"
+            },
+            "aborted": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "type",
+            "aborted"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "turn_start"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "turn_end"
+            },
+            "stopReason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "toolResultCount": {
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
+            "message": true
+          },
+          "required": [
+            "type",
+            "toolResultCount"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tool_execution_start"
+            },
+            "toolCallId": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            },
+            "args": true
+          },
+          "required": [
+            "type",
+            "toolCallId",
+            "toolName",
+            "args"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tool_execution_update"
+            },
+            "toolCallId": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            },
+            "args": true,
+            "partialResult": true
+          },
+          "required": [
+            "type",
+            "toolCallId",
+            "toolName",
+            "args",
+            "partialResult"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tool_execution_end"
+            },
+            "toolCallId": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            },
+            "result": true,
+            "isError": {
+              "type": "boolean"
+            },
+            "durationMs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "toolCallId",
+            "toolName",
+            "result",
+            "isError"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "queue_update"
+            },
+            "steering": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "followUp": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "steering",
+            "followUp"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "compaction_start"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "compaction_end"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "aborted": {
+              "type": "boolean"
+            },
+            "willRetry": {
+              "type": "boolean"
+            },
+            "estimatedTokensAfter": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "errorMessage": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "reason",
+            "aborted",
+            "willRetry"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "auto_retry_start"
+            },
+            "attempt": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "maxAttempts": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "delayMs": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "errorMessage": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "attempt",
+            "maxAttempts",
+            "delayMs",
+            "errorMessage"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "auto_retry_end"
+            },
+            "success": {
+              "type": "boolean"
+            },
+            "attempt": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "finalError": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "success",
+            "attempt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "suspend_requested"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "session_suspended"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "session_info_changed"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "thinking_level_changed"
+            },
+            "level": {
+              "$ref": "#/$defs/RpcThinkingLevel"
+            }
+          },
+          "required": [
+            "type",
+            "level"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "bash_execution_update"
+            },
+            "id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "delta": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "delta"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "generation_changed"
+            },
+            "epoch": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "revision": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "epoch",
+            "revision"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "notice"
+            },
+            "level": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "level",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ui_request"
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string"
+            },
+            "payload": true
+          },
+          "required": [
+            "type",
+            "requestId",
+            "method",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "permission_request"
+            },
+            "requestId": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "payload": true
+          },
+          "required": [
+            "type",
+            "requestId",
+            "toolName",
+            "summary",
+            "payload"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "extension_error"
+            },
+            "extensionPath": {
+              "type": "string"
+            },
+            "event": {
+              "type": "string"
+            },
+            "error": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "extensionPath",
+            "event",
+            "error"
+          ]
+        }
+      ]
+    },
+    "RpcEventFrame": {
+      "description": "Sequenced, epoch-stamped streaming event frame scoped to one `session_id`.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "epoch": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "event": {
+          "$ref": "#/$defs/RpcStreamEvent"
+        }
+      },
+      "required": [
+        "sessionId",
+        "epoch",
+        "seq",
+        "event"
+      ]
+    }
+  }
+}

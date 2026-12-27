@@ -7,24 +7,22 @@ use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::queue::BoundedCoalescingQueue;
 use crate::raw_frame::RpcRequestId;
+use crate::schema::{RpcEventFrame, RpcResponse, encode_response_ndjson};
 
 type Completion = oneshot::Sender<Result<(), String>>;
 type StdoutFrame = (Vec<u8>, Option<Completion>);
 
-struct Write {
-    bytes: Vec<u8>,
-    completion: Option<Completion>,
-}
-
 struct Output {
-    sender: mpsc::UnboundedSender<Write>,
+    queue: Arc<BoundedCoalescingQueue>,
     worker: tokio::task::JoinHandle<()>,
     closed: watch::Receiver<bool>,
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
+        self.queue.close();
         self.worker.abort();
     }
 }
@@ -198,33 +196,57 @@ impl RpcOutput {
     }
 
     fn with_destination(mut destination: Destination) -> Self {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<Write>();
+        let queue = BoundedCoalescingQueue::with_default_budget();
+        let worker_queue = Arc::clone(&queue);
         let (closing, closed) = watch::channel(false);
         let coalesce = !matches!(destination, Destination::Channel(_));
         let worker = tokio::spawn(async move {
-            while let Some(first) = receiver.recv().await {
+            while let Some(items) = worker_queue.recv_batch(128).await {
                 if !coalesce {
-                    let result = destination
-                        .write(first.bytes, first.completion.is_some())
-                        .await;
-                    let failed = result.is_err();
-                    if let Some(completion) = first.completion {
-                        let _ = completion.send(result);
+                    let mut failed = false;
+                    for item in items {
+                        let (bytes, completion) = match item.into_wire_bytes() {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                worker_queue.close();
+                                let _ = closing.send(true);
+                                let _ = err;
+                                return;
+                            }
+                        };
+                        let result = destination.write(bytes, completion.is_some()).await;
+                        failed = result.is_err();
+                        if let Some(completion) = completion {
+                            let _ = completion.send(result);
+                        }
+                        if failed {
+                            break;
+                        }
                     }
                     if failed {
+                        worker_queue.close();
                         break;
                     }
                     continue;
                 }
-                let mut batch = first.bytes;
+                let mut batch = Vec::new();
                 let mut completions = Vec::new();
-                if let Some(completion) = first.completion {
-                    completions.push(completion);
-                }
-                while let Ok(next) = receiver.try_recv() {
-                    batch.extend_from_slice(&next.bytes);
-                    if let Some(completion) = next.completion {
-                        completions.push(completion);
+                for item in items {
+                    match item.into_wire_bytes() {
+                        Ok((bytes, completion)) => {
+                            batch.extend_from_slice(&bytes);
+                            if let Some(completion) = completion {
+                                completions.push(completion);
+                            }
+                        }
+                        Err(err) => {
+                            for completion in completions {
+                                let _ = completion.send(Err(err.clone()));
+                            }
+                            worker_queue.close();
+                            let _ = closing.send(true);
+                            return;
+                        }
                     }
                 }
                 let wait_ack = !completions.is_empty();
@@ -234,13 +256,15 @@ impl RpcOutput {
                     let _ = completion.send(result.clone());
                 }
                 if failed {
+                    worker_queue.close();
                     break;
                 }
             }
+            worker_queue.close();
             let _ = closing.send(true);
         });
         Self(Arc::new(Output {
-            sender,
+            queue,
             worker,
             closed,
         }))
@@ -301,13 +325,20 @@ impl RpcOutput {
         prepared: PreparedRpcWrite,
         completion: Option<Completion>,
     ) -> Result<(), String> {
-        self.0
-            .sender
-            .send(Write {
-                bytes: prepared.0,
-                completion,
-            })
-            .map_err(|_| "RPC output closed".to_string())
+        self.0.queue.enqueue_raw_nowait(prepared.0, completion)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn enqueue_v2_event(&self, frame: RpcEventFrame) -> Result<(), String> {
+        self.0.queue.enqueue_event(frame).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn emit_v2_response(&self, response: &RpcResponse) -> Result<(), String> {
+        let bytes = encode_response_ndjson(response).map_err(|err| err.to_string())?;
+        let (completion, result) = oneshot::channel();
+        self.0.queue.enqueue_raw(bytes, Some(completion)).await?;
+        result.await.map_err(|_| "RPC output closed".to_string())?
     }
 
     fn send(&self, value: Value, completion: Option<Completion>) -> Result<(), String> {
@@ -353,12 +384,8 @@ impl RpcOutput {
     pub(crate) async fn flush(&self) -> Result<(), String> {
         let (completion, result) = oneshot::channel();
         self.0
-            .sender
-            .send(Write {
-                bytes: Vec::new(),
-                completion: Some(completion),
-            })
-            .map_err(|_| "RPC output closed".to_string())?;
+            .queue
+            .enqueue_raw_nowait(Vec::new(), Some(completion))?;
         result.await.map_err(|_| "RPC output closed".to_string())?
     }
 }
