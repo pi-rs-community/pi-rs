@@ -8,7 +8,7 @@ use pi_contract::{
     ToolUpdateSink,
 };
 use pi_core::{ToolCallId, ToolResult, ToolSpec};
-use pi_daemon_kernel::{
+use pi_daemon_store::{
     ChannelThreadContextTool, DaemonHomeMemory, DaemonHomePathKind, RunOutboxContext,
     SIGNALS_CONFIG_FILE_NAME, apply_chain_depth_to_environment,
 };

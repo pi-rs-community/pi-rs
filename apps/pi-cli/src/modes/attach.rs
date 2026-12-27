@@ -21,9 +21,10 @@ use pi_contract::{
 };
 use pi_core::{ContentBlock, Message};
 use pi_daemon::{
-    DaemonError, DaemonIpcClient, DaemonLiveEvent, DaemonSessionEventStream, DaemonSessionSnapshot,
-    DaemonSessionSummary, PendingApproval,
+    DaemonError, DaemonIpcClient, DaemonSessionEventStream, DaemonSessionSummary, PendingApproval,
+    UnifiedSessionSnapshotV2,
 };
+use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::Modifier;
@@ -178,7 +179,7 @@ struct AttachSessionView {
 }
 
 impl AttachSessionView {
-    fn from_snapshot(snapshot: DaemonSessionSnapshot) -> Self {
+    fn from_snapshot(snapshot: UnifiedSessionSnapshotV2) -> Self {
         let mut view = Self {
             session_id: snapshot.session_id,
             thread: snapshot.thread,
@@ -420,7 +421,7 @@ impl AttachApp {
         }
     }
 
-    pub(crate) fn from_snapshot(snapshot: DaemonSessionSnapshot) -> Self {
+    pub(crate) fn from_snapshot(snapshot: UnifiedSessionSnapshotV2) -> Self {
         Self::new_with_screen(AttachScreen::Session(Box::new(
             AttachSessionView::from_snapshot(snapshot),
         )))
@@ -479,7 +480,7 @@ impl AttachApp {
         self.screen_selection = None;
     }
 
-    pub(crate) fn set_snapshot(&mut self, snapshot: DaemonSessionSnapshot) {
+    pub(crate) fn set_snapshot(&mut self, snapshot: UnifiedSessionSnapshotV2) {
         self.screen = AttachScreen::Session(Box::new(AttachSessionView::from_snapshot(snapshot)));
         self.status = None;
         self.screen_selection = None;
@@ -500,32 +501,34 @@ impl AttachApp {
         });
     }
 
-    pub(crate) fn apply_live_event(&mut self, event: DaemonLiveEvent) {
+    pub(crate) fn apply_live_event(&mut self, frame: RpcEventFrame) {
         let AttachScreen::Session(view) = &mut self.screen else {
             return;
         };
-        if event.session_id() != view.session_id {
+        if frame.session_id.as_ref() != view.session_id {
             return;
         }
 
-        match event {
-            DaemonLiveEvent::TextDelta { delta, .. } => {
+        match frame.event {
+            RpcStreamEvent::TextDelta { delta, .. } => {
                 view.is_running = true;
                 view.streaming_assistant.push_str(&delta);
             }
-            DaemonLiveEvent::ThinkingDelta { delta, .. } => {
+            RpcStreamEvent::ThinkingDelta { delta, .. } => {
                 view.is_running = true;
                 view.streaming_thinking.push_str(&delta);
             }
-            DaemonLiveEvent::MessageAdded { message, .. } => {
-                view.ingest_message(&message);
+            RpcStreamEvent::MessageEnd { message } => {
+                if let Ok(parsed) = serde_json::from_value::<Message>(message) {
+                    view.ingest_message(&parsed);
+                }
             }
-            DaemonLiveEvent::ToolStart {
+            RpcStreamEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
-                args_json,
-                ..
+                args,
             } => {
+                let args_json = serde_json::to_string(&args).unwrap_or_default();
                 view.is_running = true;
                 if let Some(idx) = view.find_tool_entry_index(&tool_call_id) {
                     if let TranscriptEntry::Tool {
@@ -551,13 +554,23 @@ impl AttachApp {
                     });
                 }
             }
-            DaemonLiveEvent::ToolEnd {
+            RpcStreamEvent::ToolExecutionEnd {
                 tool_call_id,
                 tool_name,
-                output_preview,
+                result,
                 is_error,
                 ..
             } => {
+                let output_preview = result
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        result
+                            .get("outputPreview")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_default();
                 let next_state = if is_error {
                     ToolState::Failed(output_preview.clone())
                 } else {
@@ -580,25 +593,32 @@ impl AttachApp {
                     });
                 }
             }
-            DaemonLiveEvent::ApprovalRequested { approval, .. } => {
-                let incoming = *approval;
-                if let Some(existing) = view
-                    .pending_approvals
-                    .iter_mut()
-                    .find(|item| item.approval_id == incoming.approval_id)
-                {
-                    *existing = incoming;
-                } else {
-                    view.pending_approvals.push(incoming);
+            RpcStreamEvent::ApprovalRequested { approval } => {
+                if let Ok(incoming) = serde_json::from_value::<PendingApproval>(approval) {
+                    if let Some(existing) = view
+                        .pending_approvals
+                        .iter_mut()
+                        .find(|item| item.approval_id == incoming.approval_id)
+                    {
+                        *existing = incoming;
+                    } else {
+                        view.pending_approvals.push(incoming);
+                    }
                 }
             }
-            DaemonLiveEvent::ApprovalResolved { approval, .. } => {
-                view.remove_pending_approval(&approval.approval_id);
+            RpcStreamEvent::ApprovalResolved { approval } => {
+                if let Some(id) = approval
+                    .get("approvalId")
+                    .or_else(|| approval.get("approval_id"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    view.remove_pending_approval(id);
+                }
             }
-            DaemonLiveEvent::RunStarted { .. } => {
+            RpcStreamEvent::RunStarted { .. } => {
                 view.is_running = true;
             }
-            DaemonLiveEvent::RunFinished {
+            RpcStreamEvent::RunFinished {
                 deferred_for_approval,
                 error,
                 ..
@@ -628,6 +648,7 @@ impl AttachApp {
                     });
                 }
             }
+            _ => {}
         }
     }
 
@@ -2223,10 +2244,11 @@ mod tests {
         ToolCall, ToolCallId, ToolResultMessage, Usage, UserMessage,
     };
     use pi_daemon::{
-        ApprovalResolution, ApprovalStatus, DaemonIpcClient, DaemonLiveEvent,
-        DaemonSessionSnapshot, DaemonSessionSummary, DaemonSteerReport, IpcRequest, IpcResponse,
-        PendingApproval, SessionLeaseRelease,
+        ApprovalResolution, ApprovalStatus, DaemonIpcClient, DaemonSessionSummary,
+        DaemonSteerReport, IpcRequest, IpcResponse, PendingApproval, SessionLeaseRelease,
+        UnifiedSessionSnapshotV2,
     };
+    use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
     use pi_session::SessionHeader;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2238,6 +2260,15 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{AttachApp, AttachCommand, AttachExit, execute_takeover_handshake};
+
+    fn make_rpc_event(session_id: &str, seq: u64, event: RpcStreamEvent) -> RpcEventFrame {
+        RpcEventFrame {
+            session_id: Arc::from(session_id),
+            epoch: 1,
+            seq,
+            event,
+        }
+    }
     use crate::cli::{
         Cli, CliCommand, prepare_session_launch, resolve_app_config, split_extension_flags,
     };
@@ -2335,7 +2366,7 @@ mod tests {
 
         let recorded_requests: Arc<Mutex<Vec<IpcRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let session_alive = Arc::new(Mutex::new(true));
-        let (live_tx, live_rx) = mpsc::unbounded_channel::<DaemonLiveEvent>();
+        let (live_tx, live_rx) = mpsc::unbounded_channel::<RpcEventFrame>();
         let shared_live_rx = Arc::new(tokio::sync::Mutex::new(Some(live_rx)));
 
         let server_requests = Arc::clone(&recorded_requests);
@@ -2373,7 +2404,9 @@ mod tests {
 
                     match req {
                         IpcRequest::SubscribeSession { target } => {
-                            let snapshot = DaemonSessionSnapshot {
+                            let snapshot = UnifiedSessionSnapshotV2 {
+                                epoch: 1,
+                                seq: 0,
                                 session_id: target.clone(),
                                 thread: ThreadKey::new("feishu", "oc_payments"),
                                 workspace: Some("payments-svc".to_owned()),
@@ -2415,7 +2448,7 @@ mod tests {
 
                             if let Some(mut rx) = live_rx_holder.lock().await.take() {
                                 while let Some(ev) = rx.recv().await {
-                                    let frame = send_resp(&IpcResponse::LiveEvent {
+                                    let frame = send_resp(&IpcResponse::RpcEvent {
                                         event: Box::new(ev),
                                     });
                                     if write_half.write_all(&frame).await.is_err() {
@@ -2526,10 +2559,15 @@ mod tests {
 
         // 2. Live streaming `TextDelta` updates the rendered transcript.
         live_tx
-            .send(DaemonLiveEvent::TextDelta {
-                session_id: "sess-9ef2a1b".to_owned(),
-                delta: "Streaming live **migration** precheck...".to_owned(),
-            })
+            .send(make_rpc_event(
+                "sess-9ef2a1b",
+                1,
+                RpcStreamEvent::TextDelta {
+                    stream_id: Arc::from("s1"),
+                    content_index: 0,
+                    delta: "Streaming live **migration** precheck...".to_owned(),
+                },
+            ))
             .unwrap();
         let live_ev = stream.next_event().await.unwrap().expect("live delta");
         app.apply_live_event(live_ev);
@@ -2556,10 +2594,13 @@ mod tests {
         let mut resolved_appr = sample_pending_approval("sess-9ef2a1b", "appr-77");
         resolved_appr.status = ApprovalStatus::Approved;
         live_tx
-            .send(DaemonLiveEvent::ApprovalResolved {
-                session_id: "sess-9ef2a1b".to_owned(),
-                approval: Box::new(resolved_appr),
-            })
+            .send(make_rpc_event(
+                "sess-9ef2a1b",
+                2,
+                RpcStreamEvent::ApprovalResolved {
+                    approval: serde_json::to_value(&resolved_appr).unwrap(),
+                },
+            ))
             .unwrap();
         let resolved_ev = stream.next_event().await.unwrap().expect("resolved event");
         app.apply_live_event(resolved_ev);
@@ -2774,7 +2815,9 @@ mod tests {
         );
 
         // Revise flow (`r` -> type instruction -> `Enter`), Reject (`n`), Ctrl-C interrupt, and Ctrl-T takeover.
-        let snapshot = DaemonSessionSnapshot {
+        let snapshot = UnifiedSessionSnapshotV2 {
+            epoch: 1,
+            seq: 0,
             session_id: "sess-alpha".to_owned(),
             thread: ThreadKey::new("feishu", "oc_alpha"),
             workspace: Some("alpha".to_owned()),
@@ -2819,10 +2862,13 @@ mod tests {
         // and detaches when idle; Ctrl-T triggers Takeover.
         let mut resolved = sample_pending_approval("sess-alpha", "appr-99");
         resolved.status = ApprovalStatus::Rejected;
-        app.apply_live_event(DaemonLiveEvent::ApprovalResolved {
-            session_id: "sess-alpha".to_owned(),
-            approval: Box::new(resolved),
-        });
+        app.apply_live_event(make_rpc_event(
+            "sess-alpha",
+            1,
+            RpcStreamEvent::ApprovalResolved {
+                approval: serde_json::to_value(&resolved).unwrap(),
+            },
+        ));
 
         assert_eq!(app.handle_key(key(KeyCode::Char('x'))), None);
         assert_eq!(app.handle_key(ctrl('c')), None); // clears composer draft 'x'
@@ -2832,12 +2878,15 @@ mod tests {
                 target: "sess-alpha".to_owned()
             })
         );
-        app.apply_live_event(DaemonLiveEvent::RunFinished {
-            session_id: "sess-alpha".to_owned(),
-            claim_id: None,
-            deferred_for_approval: false,
-            error: None,
-        });
+        app.apply_live_event(make_rpc_event(
+            "sess-alpha",
+            2,
+            RpcStreamEvent::RunFinished {
+                claim_id: None,
+                deferred_for_approval: false,
+                error: None,
+            },
+        ));
         assert_eq!(app.handle_key(ctrl('c')), Some(AttachCommand::Detach));
         assert_eq!(
             app.handle_key(ctrl('t')),
@@ -2888,8 +2937,10 @@ mod tests {
         }
     }
 
-    fn minimal_snapshot(messages: Vec<Message>, is_running: bool) -> DaemonSessionSnapshot {
-        DaemonSessionSnapshot {
+    fn minimal_snapshot(messages: Vec<Message>, is_running: bool) -> UnifiedSessionSnapshotV2 {
+        UnifiedSessionSnapshotV2 {
+            epoch: 1,
+            seq: 0,
             session_id: "sess-test".to_owned(),
             thread: ThreadKey::new("local", "test"),
             workspace: Some("demo".to_owned()),
@@ -3018,21 +3069,36 @@ mod tests {
         );
 
         // Stream thinking + multiple assistant text deltas; historical entries must stay cached.
-        app.apply_live_event(DaemonLiveEvent::ThinkingDelta {
-            session_id: "sess-test".to_owned(),
-            delta: "Inspecting retry jitter logic...".to_owned(),
-        });
-        app.apply_live_event(DaemonLiveEvent::TextDelta {
-            session_id: "sess-test".to_owned(),
-            delta: "First settled paragraph.\n\n".to_owned(),
-        });
+        app.apply_live_event(make_rpc_event(
+            "sess-test",
+            1,
+            RpcStreamEvent::ThinkingDelta {
+                stream_id: Arc::from("s1"),
+                content_index: 0,
+                delta: "Inspecting retry jitter logic...".to_owned(),
+            },
+        ));
+        app.apply_live_event(make_rpc_event(
+            "sess-test",
+            2,
+            RpcStreamEvent::TextDelta {
+                stream_id: Arc::from("s1"),
+                content_index: 0,
+                delta: "First settled paragraph.\n\n".to_owned(),
+            },
+        ));
         app.tick_animation();
         terminal.draw(|frame| app.render(frame)).unwrap();
 
-        app.apply_live_event(DaemonLiveEvent::TextDelta {
-            session_id: "sess-test".to_owned(),
-            delta: "Second live **chunk**.".to_owned(),
-        });
+        app.apply_live_event(make_rpc_event(
+            "sess-test",
+            3,
+            RpcStreamEvent::TextDelta {
+                stream_id: Arc::from("s1"),
+                content_index: 0,
+                delta: "Second live **chunk**.".to_owned(),
+            },
+        ));
         terminal.draw(|frame| app.render(frame)).unwrap();
 
         let screen = buffer_text(&terminal);

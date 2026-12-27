@@ -12,7 +12,7 @@ use pi_contract::{
     ToolUpdateSink,
 };
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_daemon_kernel::{
+use pi_daemon_store::{
     AdmitOutcome, ChannelThreadContextTool, DurableOutbox, OutboxEnqueueRequest, RunOutboxContext,
     SignalExecutionPolicy, SignalRouter,
 };

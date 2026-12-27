@@ -22,7 +22,8 @@ members = [
     "domains/coding/eval",
     "domains/daemon",
     "domains/daemon/channel-sdk",
-    "domains/daemon/kernel",
+    "domains/daemon/channel-kit",
+    "domains/daemon/store",
     "domains/daemon/plugins/channels/pi-plugin-feishu",
     "examples/order-agent",
     "crates/pi-plugin-manager",
@@ -117,6 +118,7 @@ pi-contract = { path = "crates/pi-contract" }
 pi-provider-core = { path = "crates/pi-provider-core" }
 pi-tui-sdk = { path = "crates/pi-tui-sdk" }
 pi-channel-sdk = { path = "domains/daemon/channel-sdk" }
+pi-channel-kit = { path = "domains/daemon/channel-kit" }
 pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
 pi-session-core = { path = "crates/pi-session-core" }
@@ -138,7 +140,7 @@ pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
 pi-mcp = { path = "crates/pi-mcp" }
 pi-daemon = { path = "domains/daemon" }
-pi-daemon-kernel = { path = "domains/daemon/kernel" }
+pi-daemon-store = { path = "domains/daemon/store" }
 pi-plugin-feishu = { path = "domains/daemon/plugins/channels/pi-plugin-feishu" }
 pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }

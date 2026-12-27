@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
 use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_daemon_kernel::{
+use pi_daemon_store::{
     AccessProfile, DaemonHomeMemory, OwnerPermissionMode, PermissionConfig, RunOutboxContext,
     SignalExecutionPolicy, SignalWorkspaceAccess, intersect_permission_mode,
 };
@@ -24,7 +24,7 @@ use pi_workspace::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
-use super::worktrees::{ManagedWorktree, ManagedWorktreeService};
+use pi_workspace::worktrees::{ManagedWorktree, ManagedWorktreeService};
 
 /// Canonical tool identifier for [`WorkspaceEnterTool`].
 pub const WORKSPACE_ENTER_TOOL_NAME: &str = "workspace_enter";
@@ -367,7 +367,7 @@ impl DaemonSessionState {
 
     /// Returns the live [`RunOutboxContext`] synchronized with any active `workspace_enter`
     /// workspace promotion and attachment root allowlist so tools and
-    /// [`pi_daemon_kernel::ApprovalGatePlugin`] observe live `workspace`,
+    /// [`pi_daemon_store::ApprovalGatePlugin`] observe live `workspace`,
     /// `allowed_attachment_roots`, `agent_dir`, and `now_ms` across warm cached wakes and
     /// mid-turn promotions.
     pub(super) fn effective_run_context(&self) -> Option<RunOutboxContext> {

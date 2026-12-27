@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
 use pi_contract::{AbortHandle, AgentPluginContext, DirectCompletionRequest};
 use pi_core::{ContentBlock, Message, ModelSelection, StopReason, ThinkingLevel, UserMessage};
-use pi_daemon_kernel::{
+use pi_daemon_store::{
     AsyncRiskClassifier, DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, PermissionConfig, PolicyDecision,
     RiskClassificationRequest, redact_sensitive_text,
 };
@@ -454,7 +454,7 @@ impl AsyncRiskClassifier for DaemonLlmRiskClassifier {
 
 #[cfg(test)]
 mod tests {
-    use pi_daemon_kernel::PolicyDecision;
+    use pi_daemon_store::PolicyDecision;
 
     use super::{parse_classifier_verdict, parse_model_selection};
 

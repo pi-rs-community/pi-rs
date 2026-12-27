@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
-//! Coding workspace value types, durable metadata codecs, and [`CodingContextExt`].
+//! Coding workspace value types, durable metadata codecs, Git status/diff/worktree helpers,
+//! and [`CodingContextExt`].
 
 mod codec;
 mod context;
+pub mod git;
 mod session;
 mod spec;
+pub mod worktrees;
 
 pub use codec::{
     AGENT_DIR_ENV_KEY, CodingHostContext, PROJECT_TRUSTED_ENV_KEY, WORKSPACE_METADATA_KEY,
@@ -24,3 +27,4 @@ pub use spec::{
     WorkspaceError, WorkspaceRoot, WorkspaceRootId, WorkspaceRootOwnership, WorkspaceSnapshot,
     WorkspaceSpec,
 };
+pub use worktrees::{ManagedWorktree, ManagedWorktreeService};

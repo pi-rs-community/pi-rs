@@ -14,7 +14,7 @@ use pi_contract::{
     ToolCallBlock, ToolCallEvent, ToolCallPatch,
 };
 use pi_core::{ImageContent, PluginId};
-use pi_daemon_kernel::{
+use pi_daemon_store::{
     ApprovalGatePlugin, CheckpointSaveTool, DaemonError, DurableOutbox, InboxClaim,
     NOTIFICATION_LEDGER_WINDOW_MS, OutboxSendTool, RunOutboxContext, SignalExecutionPolicy,
     SignalOutputTarget, SignalReplyPolicy, read_private_file_bounded,
@@ -27,7 +27,7 @@ use super::tool_fence::{
     check_daemon_tool_confinement,
 };
 use super::workspace_tool::{DaemonSessionState, WorkspaceEnterMode, WorkspaceEnterTool};
-use super::worktrees::ManagedWorktreeService;
+use pi_workspace::worktrees::ManagedWorktreeService;
 
 const DAEMON_SESSION_PLUGIN_ID: &str = "pi-coding-daemon-session";
 const MAX_INBOUND_IMAGE_READ_BYTES: u64 = 20 * 1024 * 1024;
@@ -145,7 +145,7 @@ impl Plugin for DaemonSessionPlugin {
     }
 
     fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
-        let is_dream = pi_daemon_kernel::is_dream_thread(&self.bound_thread);
+        let is_dream = pi_daemon_store::is_dream_thread(&self.bound_thread);
 
         if !is_dream {
             // 1. Register `outbox_send` and `checkpoint_save` bound to the live `RunOutboxContext`.
@@ -264,7 +264,7 @@ impl Plugin for DaemonSessionPlugin {
             RunOutboxContext::now_ms_or_wall_clock,
         );
 
-        let is_dream = pi_daemon_kernel::is_dream_thread(&self.bound_thread);
+        let is_dream = pi_daemon_store::is_dream_thread(&self.bound_thread);
         let is_background_wake = self.state.is_background_wake();
         let active_signal_policy = self.state.current_signal_policy();
         let mut sections = Vec::new();

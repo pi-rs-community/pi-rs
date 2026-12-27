@@ -376,7 +376,7 @@ mod tests {
     use pi_channel_sdk::ChannelPluginDriver;
     use pi_contract::PrepareContext;
     use pi_daemon::{
-        DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost, DaemonStore,
+        DaemonIpcClient, DaemonRuntime, DaemonRuntimeConfig, DaemonSessionHost, DaemonStore,
         DreamingConfig, DurableInbox, DurableOutbox, PairingService, PermissionConfig,
         PrivateDaemonDir, SignalRouter,
     };
@@ -517,11 +517,11 @@ mod tests {
             ) -> Result<Vec<pi_daemon::DaemonSessionSummary>, pi_daemon::DaemonError> {
                 Ok(Vec::new())
             }
-            async fn session_snapshot(
+            async fn session_snapshot_v2(
                 &self,
                 target: &str,
                 _now_ms: i64,
-            ) -> Result<pi_daemon::DaemonSessionSnapshot, pi_daemon::DaemonError> {
+            ) -> Result<pi_daemon::UnifiedSessionSnapshotV2, pi_daemon::DaemonError> {
                 Err(pi_daemon::DaemonError::InvalidInput(target.to_owned()))
             }
             async fn steer_or_resolve_idle_session(
@@ -571,21 +571,19 @@ mod tests {
             }
         }
 
-        let (channel_reload_fn, signal_reload_fn, reload_commit_fn) = discovery.reload_hooks();
-        let bound = DaemonEngine::bind_with_dir(
+        let reload_controller = discovery.reload_controller();
+        let bound = DaemonRuntime::bind_with_dir(
             daemon_dir,
             store,
             driver,
             Arc::new(NoopHost),
             None,
-            DaemonEngineOptions {
+            DaemonRuntimeConfig {
                 channel_drain_timeout: Duration::from_millis(200),
                 prepare_context: ctx,
-                channel_reload_fn: Some(channel_reload_fn),
-                signal_reload_fn: Some(signal_reload_fn),
-                reload_commit_fn: Some(reload_commit_fn),
+                reload_controller: Some(reload_controller),
                 signal_router: Some(Arc::clone(&router)),
-                ..DaemonEngineOptions::default()
+                ..DaemonRuntimeConfig::default()
             },
         )
         .unwrap();

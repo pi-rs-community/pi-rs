@@ -1797,7 +1797,8 @@ async fn inbound_image_attachments_reach_multimodal_provider_and_retain_owner_fi
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
 
-    let live_events: Arc<Mutex<Vec<pi_daemon::DaemonLiveEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let live_events: Arc<Mutex<Vec<Arc<pi_rpc::schema::RpcEventFrame>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let live_events_sink = Arc::clone(&live_events);
 
     let runner = DaemonSessionRunner::new(cfg, store.clone()).unwrap();
@@ -1872,12 +1873,17 @@ async fn inbound_image_attachments_reach_multimodal_provider_and_retain_owner_fi
     // Check `RunStarted` live event carried thread + reply_to_message_id.
     {
         let recorded = live_events.lock().unwrap();
-        let started = recorded.iter().find_map(|ev| match ev {
-            pi_daemon::DaemonLiveEvent::RunStarted {
+        let started = recorded.iter().find_map(|ev| match &ev.event {
+            pi_rpc::schema::RpcStreamEvent::RunStarted {
                 thread,
                 reply_to_message_id,
                 ..
-            } => Some((thread.clone(), reply_to_message_id.clone())),
+            } => {
+                let parsed = thread
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<ThreadKey>(v.clone()).ok());
+                Some((parsed, reply_to_message_id.clone()))
+            }
             _ => None,
         });
         assert_eq!(

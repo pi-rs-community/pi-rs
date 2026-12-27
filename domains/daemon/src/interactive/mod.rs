@@ -25,16 +25,21 @@ use pi_coding::{
 };
 use pi_contract::{PresentationMode, SessionExecutionOrigin};
 use pi_core::{ContentBlock, Message};
-use pi_daemon_kernel::{DaemonError, DaemonSessionHost, OwnerPermissionMode};
+use pi_daemon_store::{DaemonError, OwnerPermissionMode};
 use pi_js_plugin::JsPluginHost;
+use pi_rpc::schema::RpcEventFrame;
 use pi_rpc::ui::{RpcChannelReceiver, RpcChannelSender, RpcConnection, RpcUiBridge};
 use pi_session_jsonl::{JsonlSessionRepo, jsonl_metadata};
+use pi_session_sqlite::{LeaseHolderKind, SessionLease, SqliteSessionRepo};
 use pi_settings::SettingsManager;
 use pi_workspace::CodingContextExt as _;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, oneshot, watch};
+use tokio::sync::{Notify, RwLock, oneshot, watch};
 use uuid::Uuid;
+
+use crate::DaemonSessionHost;
 
 use crate::host::DaemonSessionRunner;
 pub use hub::{
@@ -177,6 +182,7 @@ pub struct InteractiveSessionEntry {
     pump_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     active_subscribers: Arc<AtomicUsize>,
     last_active_at: Arc<Mutex<Instant>>,
+    _sqlite_lease: Option<SessionLease>,
 }
 
 impl InteractiveSessionEntry {
@@ -478,10 +484,26 @@ pub struct InteractiveSessionManager {
     idle_ttl: Duration,
     epoch_counter: AtomicU64,
     sessions: RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>,
+    background_hubs: RwLock<HashMap<String, Arc<SessionBroadcastHub>>>,
+    active_session_notify: Arc<Notify>,
+    lease_repo: Option<Arc<SqliteSessionRepo>>,
     preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
     projects_cache_gen: AtomicU64,
     projects_cache: RwLock<HashMap<Vec<PathBuf>, CachedDiscoveredProjects>>,
     open_lock: tokio::sync::Mutex<()>,
+}
+
+const INTERACTIVE_SQLITE_LEASE_TTL_MS: i64 = 30 * 60 * 1_000;
+
+fn open_pool_lease_repo(agent_dir: &Path, sessions_dir: &Path) -> Option<Arc<SqliteSessionRepo>> {
+    SqliteSessionRepo::open_with_lease_owner(
+        agent_dir.join("sessions.db"),
+        Some(sessions_dir),
+        pi_coding::LeaseHolderKind::Daemon,
+        "daemon",
+        60_000,
+    )
+    .ok()
 }
 
 impl InteractiveSessionManager {
@@ -501,6 +523,7 @@ impl InteractiveSessionManager {
         let budget_service = Some(Arc::clone(runner.budget_service()));
         let js_plugin_host = runner.js_plugin_host().cloned();
         let mcp_oauth_host = runner.mcp_oauth_host().cloned();
+        let lease_repo = open_pool_lease_repo(&base_config.agent_dir, &sessions_dir);
         Self {
             base_config,
             sessions_dir,
@@ -514,6 +537,9 @@ impl InteractiveSessionManager {
             idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
             epoch_counter: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            background_hubs: RwLock::new(HashMap::new()),
+            active_session_notify: Arc::new(Notify::new()),
+            lease_repo,
             preview_cache: Mutex::new(HashMap::new()),
             projects_cache_gen: AtomicU64::new(1),
             projects_cache: RwLock::new(HashMap::new()),
@@ -536,6 +562,7 @@ impl InteractiveSessionManager {
             default_trust,
         )
         .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let lease_repo = open_pool_lease_repo(&config.agent_dir, &sessions_dir);
         Ok(Self {
             base_config: config,
             sessions_dir,
@@ -549,6 +576,9 @@ impl InteractiveSessionManager {
             idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
             epoch_counter: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            background_hubs: RwLock::new(HashMap::new()),
+            active_session_notify: Arc::new(Notify::new()),
+            lease_repo,
             preview_cache: Mutex::new(HashMap::new()),
             projects_cache_gen: AtomicU64::new(1),
             projects_cache: RwLock::new(HashMap::new()),
@@ -579,6 +609,33 @@ impl InteractiveSessionManager {
 
     pub fn daemon_runner(&self) -> Option<&Arc<DaemonSessionRunner>> {
         self.daemon_runner.as_ref()
+    }
+
+    pub fn active_session_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.active_session_notify)
+    }
+
+    pub async fn active_session_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
+    /// Returns (or lazily initializes) the unified `pi-rpc` v2 [`SessionBroadcastHub`]
+    /// for a background daemon session so `daemon.sock` and `WSS /v1/ws` share one ring buffer.
+    pub async fn background_hub_for_session(&self, session_id: &str) -> Arc<SessionBroadcastHub> {
+        if let Some(existing) = self.background_hubs.read().await.get(session_id).cloned() {
+            return existing;
+        }
+        let mut hubs = self.background_hubs.write().await;
+        Arc::clone(hubs.entry(session_id.to_owned()).or_insert_with(|| {
+            let epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel);
+            Arc::new(SessionBroadcastHub::new(session_id, epoch))
+        }))
+    }
+
+    /// Publishes one background daemon [`RpcEventFrame`] into its unified `SessionBroadcastHub`.
+    pub async fn publish_background_event(&self, frame: &RpcEventFrame) -> u64 {
+        let hub = self.background_hub_for_session(&frame.session_id).await;
+        hub.publish_rpc_v2_event(frame.event.clone())
     }
 
     pub(crate) fn projects_cache_generation(&self) -> u64 {
@@ -1510,26 +1567,38 @@ impl InteractiveSessionManager {
         let pump_last_active = Arc::new(Mutex::new(Instant::now()));
         let pump_touch = Arc::clone(&pump_last_active);
         let pump_task = tokio::spawn(async move {
+            #[derive(Deserialize)]
+            struct ShallowHead<'a> {
+                #[serde(default, rename = "type")]
+                kind: Option<&'a str>,
+                #[serde(default)]
+                id: Option<&'a str>,
+            }
             while let Some(raw_frame) = rpc_receiver.recv_raw().await {
                 *pump_touch
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
-                let Ok(value) = serde_json::from_slice::<Value>(&raw_frame) else {
+                let Ok(raw_str) = String::from_utf8(raw_frame) else {
                     continue;
                 };
-                if value.get("type").and_then(Value::as_str) == Some("response")
-                    && let Some(id) = value.get("id").and_then(Value::as_str)
+                if let Ok(head) = serde_json::from_str::<ShallowHead<'_>>(&raw_str)
+                    && head.kind == Some("response")
+                    && let Some(id) = head.id
                 {
                     let waiter = pump_pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(id);
                     if let Some(tx) = waiter {
-                        let _ = tx.send(value);
+                        if let Ok(value) = serde_json::from_str::<Value>(&raw_str) {
+                            let _ = tx.send(value);
+                        }
                         continue;
                     }
                 }
-                pump_hub.publish_rpc_event(value);
+                if let Ok(raw_val) = RawValue::from_string(raw_str) {
+                    pump_hub.publish_raw_json(Arc::from(raw_val));
+                }
             }
             pump_pending
                 .lock()
@@ -1537,6 +1606,18 @@ impl InteractiveSessionManager {
                 .clear();
             pump_hub.publish_closed("rpc_ended");
         });
+
+        let holder_id = format!("daemon-pool-{}", std::process::id());
+        let sqlite_lease = self.lease_repo.as_ref().and_then(|repo| {
+            repo.acquire_lease(
+                &session_id,
+                LeaseHolderKind::Daemon,
+                &holder_id,
+                INTERACTIVE_SQLITE_LEASE_TTL_MS,
+            )
+            .ok()
+        });
+        self.active_session_notify.notify_waiters();
 
         Arc::new(InteractiveSessionEntry {
             session_id,
@@ -1557,6 +1638,7 @@ impl InteractiveSessionManager {
             pump_task: Mutex::new(Some(pump_task)),
             active_subscribers: Arc::new(AtomicUsize::new(0)),
             last_active_at: pump_last_active,
+            _sqlite_lease: sqlite_lease,
         })
     }
 
@@ -1665,7 +1747,7 @@ pub(crate) fn discover_jsonl_files(root: &Path) -> Vec<PathBuf> {
             } else if meta.is_file()
                 && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
                 && path.file_name().and_then(|n| n.to_str())
-                    != Some(pi_daemon_kernel::DREAM_SESSION_FILENAME)
+                    != Some(pi_daemon_store::DREAM_SESSION_FILENAME)
             {
                 out.push(path);
             }

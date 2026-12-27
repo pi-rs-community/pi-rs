@@ -13,32 +13,34 @@ pub mod ws;
 pub use bonjour::BonjourAdvertisement;
 pub use tls_auto::{ensure_self_signed_tls, generate_self_signed_p256_pem};
 
-use std::fmt::Write as _;
+use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
+use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use base64::Engine as _;
 use pi_coding::load_offline_model_catalog;
-use pi_daemon_kernel::{
-    AuthenticatedRemoteDevice, DaemonError, DaemonLiveEvent, OwnerPermissionMode,
-    RemoteAuthService, RemoteGatewayRuntimeInfo, RemoteScope, build_remote_pairing_uri,
+use pi_daemon_store::{
+    AuthenticatedRemoteDevice, DaemonError, OwnerPermissionMode, RemoteAuthService,
+    RemoteGatewayRuntimeInfo, RemoteScope, build_remote_pairing_uri,
 };
+use pi_rpc::schema::RpcEventFrame;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -56,16 +58,70 @@ use crate::remote::protocol::{
 use crate::remote::workspace_api::{
     canonicalize_allowed_roots, discover_projects, git_apply_hunk, git_branch_changes,
     git_branches, git_commit, git_diff, git_status, git_worktrees, is_canonical_path_allowed,
-    list_file_tree, load_blob, read_file_content, resolve_allowed_workspace_root,
-    resolve_prospective_target_canonical, save_blob, search_files,
+    list_file_tree, load_blob, prune_expired_blobs, read_file_content,
+    resolve_allowed_workspace_root, resolve_prospective_target_canonical, save_blob, search_files,
     validate_workspace_preset_allowed,
 };
 use crate::remote::ws::{ActiveWsRegistry, ws_handler};
 
 /// Wire protocol version advertised by `/v1/host/info`.
-pub const REMOTE_PROTOCOL_VERSION: u32 = 1;
+pub const REMOTE_PROTOCOL_VERSION: u32 = 2;
 
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// 28 MiB body limit on `/v1/blobs` (covers 20 MiB raw payload base64-encoded to ~27 MiB).
+const BLOB_UPLOAD_BODY_LIMIT_BYTES: usize = 28 * 1024 * 1024;
+/// Retention window for uploaded remote attachment blobs (24 hours).
+const REMOTE_BLOB_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum concurrent in-flight TLS handshakes accepted by [`RustlsTcpListener`].
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 64;
+/// Per-IP token bucket parameters for `POST /v1/auth/pair/redeem`.
+const PAIR_REDEEM_BUCKET_CAPACITY: f64 = 10.0;
+const PAIR_REDEEM_REFILL_PER_SEC: f64 = 10.0 / 60.0;
+const PAIR_REDEEM_MAX_TRACKED_IPS: usize = 4_096;
+
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Per-IP token-bucket rate limiter protecting `POST /v1/auth/pair/redeem` from brute-force floods.
+#[derive(Debug, Default)]
+pub struct PairRedeemRateLimiter {
+    buckets: Mutex<HashMap<IpAddr, TokenBucket>>,
+}
+
+impl PairRedeemRateLimiter {
+    pub fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= PAIR_REDEEM_MAX_TRACKED_IPS && !map.contains_key(&ip) {
+            map.retain(|_, bucket| {
+                now.duration_since(bucket.last_refill) < Duration::from_secs(300)
+            });
+            if map.len() >= PAIR_REDEEM_MAX_TRACKED_IPS {
+                map.clear();
+            }
+        }
+        let bucket = map.entry(ip).or_insert_with(|| TokenBucket {
+            tokens: PAIR_REDEEM_BUCKET_CAPACITY,
+            last_refill: now,
+        });
+        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens =
+            (bucket.tokens + elapsed * PAIR_REDEEM_REFILL_PER_SEC).min(PAIR_REDEEM_BUCKET_CAPACITY);
+        bucket.last_refill = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Optional TLS certificate/key pair for serving native HTTPS/WSS directly.
 #[derive(Debug, Clone)]
@@ -106,7 +162,8 @@ pub struct RemoteGatewayState {
     pub blobs_dir: PathBuf,
     pub allowed_roots: Vec<PathBuf>,
     pub runtime_info: RemoteGatewayRuntimeInfo,
-    pub daemon_live_events_tx: Option<broadcast::Sender<DaemonLiveEvent>>,
+    pub daemon_live_events_tx: Option<broadcast::Sender<Arc<RpcEventFrame>>>,
+    pub pair_rate_limiter: Arc<PairRedeemRateLimiter>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -180,7 +237,7 @@ impl RemoteGateway {
         config: RemoteGatewayConfig,
         auth: RemoteAuthService,
         interactive: Arc<InteractiveSessionManager>,
-        daemon_live_events_tx: Option<broadcast::Sender<DaemonLiveEvent>>,
+        daemon_live_events_tx: Option<broadcast::Sender<Arc<RpcEventFrame>>>,
     ) -> Result<RemoteGatewayHandle, DaemonError> {
         fs::create_dir_all(&config.blobs_dir)?;
         #[cfg(unix)]
@@ -233,6 +290,7 @@ impl RemoteGateway {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let active_ws = Arc::new(ActiveWsRegistry::default());
+        let blobs_dir_for_gc = config.blobs_dir.clone();
         let state = Arc::new(RemoteGatewayState {
             auth,
             interactive: Arc::clone(&interactive),
@@ -241,6 +299,7 @@ impl RemoteGateway {
             allowed_roots: config.allowed_roots,
             runtime_info: runtime_info.clone(),
             daemon_live_events_tx: daemon_live_events_tx.clone(),
+            pair_rate_limiter: Arc::new(PairRedeemRateLimiter::default()),
             shutdown_rx: shutdown_rx.clone(),
         });
 
@@ -259,15 +318,21 @@ impl RemoteGateway {
             Some((acceptor, _)) => {
                 let tls_listener = RustlsTcpListener::new(tcp_listener, acceptor, local_addr);
                 tokio::spawn(async move {
-                    let _ = axum::serve(tls_listener, router)
-                        .with_graceful_shutdown(graceful)
-                        .await;
+                    let _ = axum::serve(
+                        tls_listener,
+                        router.into_make_service_with_connect_info::<PeerSocketAddr>(),
+                    )
+                    .with_graceful_shutdown(graceful)
+                    .await;
                 })
             }
             None => tokio::spawn(async move {
-                let _ = axum::serve(tcp_listener, router)
-                    .with_graceful_shutdown(graceful)
-                    .await;
+                let _ = axum::serve(
+                    tcp_listener,
+                    router.into_make_service_with_connect_info::<PeerSocketAddr>(),
+                )
+                .with_graceful_shutdown(graceful)
+                .await;
             }),
         };
 
@@ -285,7 +350,11 @@ impl RemoteGateway {
                         }
                         ev = live_rx.recv() => {
                             match ev {
-                                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                Ok(frame) => {
+                                    inv_interactive.publish_background_event(&frame).await;
+                                    inv_interactive.invalidate_discovered_projects_cache().await;
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
                                     inv_interactive.invalidate_discovered_projects_cache().await;
                                 }
                                 Err(broadcast::error::RecvError::Closed) => break,
@@ -297,19 +366,37 @@ impl RemoteGateway {
         });
 
         let evict_interactive = Arc::clone(&interactive);
+        let active_notify = interactive.active_session_notify();
         let mut evict_shutdown = shutdown_rx;
         let evict_task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut next_blob_gc = tokio::time::Instant::now() + REMOTE_BLOB_TTL;
             loop {
+                let has_sessions = evict_interactive.active_session_count().await > 0;
+                let next_evict =
+                    has_sessions.then(|| tokio::time::Instant::now() + IDLE_SWEEP_INTERVAL);
+                let wake_at = match next_evict {
+                    Some(ev) => ev.min(next_blob_gc),
+                    None => next_blob_gc,
+                };
                 tokio::select! {
                     _ = evict_shutdown.changed() => {
                         if *evict_shutdown.borrow() {
                             break;
                         }
                     }
-                    _ = ticker.tick() => {
-                        let _ = evict_interactive.evict_idle_sessions().await;
+                    () = active_notify.notified(), if !has_sessions => {}
+                    () = tokio::time::sleep_until(wake_at) => {
+                        if evict_interactive.active_session_count().await > 0 {
+                            let _ = evict_interactive.evict_idle_sessions().await;
+                        }
+                        if tokio::time::Instant::now() >= next_blob_gc {
+                            let dir = blobs_dir_for_gc.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                prune_expired_blobs(&dir, SystemTime::now(), REMOTE_BLOB_TTL)
+                            })
+                            .await;
+                            next_blob_gc = tokio::time::Instant::now() + REMOTE_BLOB_TTL;
+                        }
                     }
                 }
             }
@@ -395,7 +482,10 @@ pub fn build_router(state: Arc<RemoteGatewayState>) -> Router {
             "/v1/workspaces/{workspace_id}/files/search",
             get(files_search_handler),
         )
-        .route("/v1/blobs", post(blob_upload_handler))
+        .route(
+            "/v1/blobs",
+            post(blob_upload_handler).layer(DefaultBodyLimit::max(BLOB_UPLOAD_BODY_LIMIT_BYTES)),
+        )
         .route("/v1/blobs/{blob_id}", get(blob_download_handler))
         .route("/v1/approvals", get(approvals_list_handler))
         .route("/v1/models", get(models_list_handler))
@@ -522,9 +612,26 @@ async fn host_info_handler(
 }
 
 async fn pair_redeem_handler(
+    extensions: Extensions,
     State(state): State<Arc<RemoteGatewayState>>,
     Json(req): Json<RedeemPairRequest>,
 ) -> ApiResult<Json<RedeemPairResponse>> {
+    let peer_ip = extensions
+        .get::<ConnectInfo<PeerSocketAddr>>()
+        .map(|ConnectInfo(PeerSocketAddr(addr))| addr.ip())
+        .or_else(|| {
+            extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip())
+        })
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if !state.pair_rate_limiter.allow(peer_ip) {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many pairing redemption attempts; try again shortly",
+        ));
+    }
     let now_ms = pi_core::time::unix_timestamp_ms();
     let paired = state
         .auth
@@ -1234,12 +1341,17 @@ struct RustlsTcpListener {
 
 impl RustlsTcpListener {
     fn new(listener: TcpListener, acceptor: TlsAcceptor, local_addr: SocketAddr) -> Self {
-        let (ready_tx, ready_rx) = mpsc::channel(64);
+        let (ready_tx, ready_rx) = mpsc::channel(MAX_CONCURRENT_TLS_HANDSHAKES);
+        let handshake_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
         let accept_task = tokio::spawn(async move {
             loop {
+                let Ok(permit) = Arc::clone(&handshake_permits).acquire_owned().await else {
+                    break;
+                };
                 let (tcp_stream, addr) = match listener.accept().await {
                     Ok(pair) => pair,
                     Err(_) => {
+                        drop(permit);
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
@@ -1247,9 +1359,10 @@ impl RustlsTcpListener {
                 let _ = tcp_stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let ready_tx = ready_tx.clone();
-                // Perform TLS handshakes concurrently so one slow/stalled mobile
-                // connection never stalls accepting other requests.
+                // Perform bounded concurrent TLS handshakes so slow/stalled clients
+                // cannot exhaust file descriptors or spawn unbounded tasks.
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(Ok(tls_stream)) =
                         tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream))
                             .await
@@ -1289,6 +1402,21 @@ impl axum::serve::Listener for RustlsTcpListener {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PeerSocketAddr(SocketAddr);
+
+impl Connected<IncomingStream<'_, RustlsTcpListener>> for PeerSocketAddr {
+    fn connect_info(target: IncomingStream<'_, RustlsTcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
+impl Connected<IncomingStream<'_, TcpListener>> for PeerSocketAddr {
+    fn connect_info(target: IncomingStream<'_, TcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
 fn load_tls_acceptor(cfg: &RemoteTlsConfig) -> Result<(TlsAcceptor, String), DaemonError> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cfg.cert_pem_path)
         .map_err(|err| {
@@ -1302,11 +1430,7 @@ fn load_tls_acceptor(cfg: &RemoteTlsConfig) -> Result<(TlsAcceptor, String), Dae
     let leaf = certs.first().ok_or_else(|| {
         DaemonError::InvalidInput("TLS certificate file contained no certificates".to_owned())
     })?;
-    let digest = Sha256::digest(leaf.as_ref());
-    let mut fp = String::from("sha256:");
-    for byte in digest {
-        let _ = write!(fp, "{byte:02x}");
-    }
+    let fp = tls_auto::extract_spki_sha256_fingerprint(leaf.as_ref())?;
 
     let key = PrivateKeyDer::from_pem_file(&cfg.key_pem_path).map_err(|err| {
         DaemonError::InvalidInput(format!(

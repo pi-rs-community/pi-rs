@@ -39,10 +39,11 @@ const DOMAIN_PRODUCTS: &[&str] = &[
     "pi-coding",
     "pi-coding-eval",
     "pi-daemon",
-    "pi-daemon-kernel",
+    "pi-daemon-store",
+    "pi-channel-kit",
 ];
-const DAEMON_KERNEL_FORBIDDEN_CODING_DEPS: &[&str] = &["pi-coding", "pi-workspace"];
-const CODING_FORBIDDEN_DAEMON_DEPS: &[&str] = &["pi-daemon", "pi-daemon-kernel"];
+const DAEMON_STORE_FORBIDDEN_CODING_DEPS: &[&str] = &["pi-coding", "pi-workspace"];
+const CODING_FORBIDDEN_DAEMON_DEPS: &[&str] = &["pi-daemon", "pi-daemon-store", "pi-channel-kit"];
 const PRODUCT_DIRECTORIES: &[&str] = &["domains", "apps", "plugins", "bindings", "packages"];
 const NON_PLUGIN_PRODUCT_DIRECTORIES: &[&str] = &["domains", "apps", "bindings", "packages"];
 
@@ -203,15 +204,15 @@ fn domain_dependency_violations(metadata: &Metadata) -> Result<Vec<String>, Stri
     })
 }
 
-fn daemon_kernel_coding_decoupling_violations(metadata: &Metadata) -> Result<Vec<String>, String> {
-    let daemon_kernel = named_workspace_packages(metadata, &["pi-daemon-kernel"])?;
-    let forbidden_for_kernel =
-        named_workspace_packages(metadata, DAEMON_KERNEL_FORBIDDEN_CODING_DEPS)?
+fn daemon_store_coding_decoupling_violations(metadata: &Metadata) -> Result<Vec<String>, String> {
+    let daemon_store = named_workspace_packages(metadata, &["pi-daemon-store"])?;
+    let forbidden_for_store =
+        named_workspace_packages(metadata, DAEMON_STORE_FORBIDDEN_CODING_DEPS)?
             .into_iter()
             .map(|package| package.id.as_str())
             .collect::<HashSet<_>>();
-    let mut violations = trace_dependency_violations(metadata, &daemon_kernel, false, |package| {
-        forbidden_for_kernel.contains(package.id.as_str())
+    let mut violations = trace_dependency_violations(metadata, &daemon_store, false, |package| {
+        forbidden_for_store.contains(package.id.as_str())
     })?;
 
     let coding = named_workspace_packages(metadata, &["pi-coding"])?;
@@ -441,13 +442,13 @@ fn workspace_respects_domain_dependency_boundaries() {
 }
 
 #[test]
-fn daemon_kernel_and_coding_remain_decoupled() {
+fn daemon_store_and_coding_remain_decoupled() {
     let metadata = load_workspace_metadata();
-    let violations = daemon_kernel_coding_decoupling_violations(&metadata)
-        .expect("validate mutual decoupling between pi-daemon-kernel and pi-coding");
+    let violations = daemon_store_coding_decoupling_violations(&metadata)
+        .expect("validate mutual decoupling between pi-daemon-store and pi-coding");
     assert!(
         violations.is_empty(),
-        "pi-daemon-kernel and pi-coding must remain mutually decoupled; forbidden dependency paths:\n{}",
+        "pi-daemon-store and pi-coding must remain mutually decoupled; forbidden dependency paths:\n{}",
         violations.join("\n")
     );
 }
@@ -462,7 +463,8 @@ fn wiki_memory_plugin_has_no_domain_or_daemon_dependencies() {
         &[
             "pi-coding",
             "pi-daemon",
-            "pi-daemon-kernel",
+            "pi-daemon-store",
+            "pi-channel-kit",
             "pi-plugin-feishu",
             "pi-plugin-memory-hermes",
         ],
@@ -908,8 +910,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let metadata = load_workspace_metadata();
     let member_count = metadata.workspace_members.len();
     assert!(
-        member_count <= 55,
-        "Tranche 2 workspace crate count ceiling exceeded: found {member_count} members (expected <= 55, down from 74)"
+        member_count <= 56,
+        "Tranche 3 Task 2 workspace crate count ceiling exceeded: found {member_count} members (expected <= 56)"
     );
 
     let core_and_plugin_ids = metadata

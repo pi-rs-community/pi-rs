@@ -8,7 +8,6 @@ mod timer_source;
 mod tool_fence;
 mod wakeup_prompt;
 mod workspace_tool;
-mod worktrees;
 
 #[cfg(test)]
 mod tests;
@@ -37,14 +36,14 @@ use pi_coding::{
 use pi_coding_tools::bash::BashToolOptions;
 use pi_contract::PresentationMode;
 use pi_contract::SessionExecutionOrigin;
-use pi_daemon_kernel::{
+use pi_daemon_store::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, AutoClassifierConfig,
     DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, DREAM_SESSION_FILENAME, DaemonError, DaemonHomeMemory,
     DaemonStore, DreamingConfig, DreamingScheduler, DurableInbox, DurableOutbox,
-    FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink, MidRunPromptMode, OutboxEnqueueRequest,
-    OutboxTarget, OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet,
-    RulePersister, RunOutboxContext, SignalCardHandoff, SignalExecutionPolicy, SignalRouter,
-    SignalRuleStore, UnattendedPolicy, is_dream_thread,
+    FinalizeRunOutcome, GlobalTimerTicker, MidRunPromptMode, OutboxEnqueueRequest, OutboxTarget,
+    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, RulePersister,
+    RunOutboxContext, SignalCardHandoff, SignalExecutionPolicy, SignalRouter, SignalRuleStore,
+    UnattendedPolicy, is_dream_thread,
 };
 use pi_js_plugin::JsPluginHost;
 use pi_plugin_memory::{DreamService, WikiMemoryConfig, WikiMemoryStore, load_wiki_memory_config};
@@ -55,7 +54,11 @@ use pi_plugin_workspace::{
 use pi_session_jsonl::JsonlSessionRepo;
 use pi_settings::SettingsManager;
 use pi_workspace::WorkspaceSpec;
+pub use pi_workspace::worktrees::{ManagedWorktree, ManagedWorktreeService};
+use pi_workspace::worktrees::{ensure_private_dir, short_hex_hash};
 use serde::{Deserialize, Serialize};
+
+use crate::runtime::LiveEventSink;
 
 pub use dreaming_runner::{
     DreamRunRequest, WikiDreamActionResult, WikiDreamStatusSnapshot, apply_staging_run_in_store,
@@ -63,7 +66,6 @@ pub use dreaming_runner::{
 };
 pub use timer_source::CodingTimerSource;
 pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool};
-pub use worktrees::{ManagedWorktree, ManagedWorktreeService};
 
 use guest_sandbox::{
     CHANNEL_THREAD_CONTEXT_TOOL_NAME, ESCALATE_TO_OWNER_TOOL_NAME, GuestRunState,
@@ -75,7 +77,6 @@ use workspace_tool::{
     DaemonSessionState, DaemonWorkspaceState, PersistedDaemonWorkspaceState,
     merge_allowlisted_commands, read_persisted_workspace_state, write_persisted_workspace_state,
 };
-use worktrees::{ensure_private_dir, short_hex_hash};
 
 /// Default idle eviction TTL for daemon-managed [`Session`]s (5 minutes).
 pub const DEFAULT_DAEMON_SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
@@ -95,7 +96,7 @@ pub struct ActiveDaemonSessionInfo {
     pub idle_for_ms: u64,
 }
 
-/// Summary returned after [`DaemonSessionRunner::execute_claim`] completes one [`pi_daemon_kernel::InboxClaim`].
+/// Summary returned after [`DaemonSessionRunner::execute_claim`] completes one [`pi_daemon_store::InboxClaim`].
 #[derive(Debug, Clone)]
 pub struct DaemonClaimOutcome {
     pub claim_id: String,
@@ -210,7 +211,7 @@ impl ThreadBindingFileStamp {
     }
 }
 
-/// Coding-domain daemon session runner executing [`pi_daemon_kernel::InboxClaim`]s against
+/// Coding-domain daemon session runner executing [`pi_daemon_store::InboxClaim`]s against
 /// `idle_ttl`-cached [`Session`]s with lazy `workspace_enter` worktrees and native-only
 /// JavaScript extension fallback.
 pub struct DaemonSessionRunner {

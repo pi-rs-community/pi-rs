@@ -16,16 +16,15 @@ use pi_coding::{CodingHostContext, WorkspaceSpec, attach_coding_environment};
 use pi_contract::{AbortHandle, PrepareContext, PrepareError};
 use pi_core::Environment;
 use pi_daemon::{
-    ChannelFactoryReloadFn, DaemonEngine, DaemonEngineOptions, DaemonError, DaemonIpcClient,
-    DaemonLogOptions, DaemonLogWriter, DaemonSessionHost, DaemonSessionRunner, DaemonStore,
+    DaemonError, DaemonIpcClient, DaemonLogOptions, DaemonLogWriter, DaemonReloadController,
+    DaemonRuntime, DaemonRuntimeConfig, DaemonSessionHost, DaemonSessionRunner, DaemonStore,
     DreamOutcomeStatus, DreamingConfig, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH, EXIT_INVALID_INPUT,
     GlobalTimerTicker, InteractiveSessionManager, LOCAL_WEBHOOK_CHANNEL_ID,
     LocalWebhookChannelPlugin, LocalWebhookOptions, OwnerPermissionMode, PairingService,
-    PermissionConfig, PermissionRuleSet, PrivateDaemonDir, ReloadCommitFn, RemoteAuthService,
-    RemoteDeviceRole, RemoteGateway, RemoteGatewayConfig, RemoteGatewayRuntimeInfo,
-    RemoteTlsConfig, SignalConfig, SignalConfigReloadFn, SignalRouter, SupervisorOptions,
-    WorkerExit, exit_code_for_daemon_error, load_signals_config, redact_sensitive_text,
-    run_supervisor_with_options,
+    PermissionConfig, PermissionRuleSet, PrivateDaemonDir, RemoteAuthService, RemoteDeviceRole,
+    RemoteGateway, RemoteGatewayConfig, RemoteTlsConfig, SignalConfig, SignalRouter,
+    StagedDaemonReload, SupervisorOptions, WorkerExit, exit_code_for_daemon_error,
+    load_signals_config, redact_sensitive_text, run_supervisor_with_options,
 };
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
@@ -1481,17 +1480,23 @@ impl ChannelDiscoveryConfig {
         guard.iter().rev().filter_map(Weak::upgrade).next()
     }
 
-    pub(super) fn reload_hooks(
-        &self,
-    ) -> (ChannelFactoryReloadFn, SignalConfigReloadFn, ReloadCommitFn) {
-        let d_chan = self.clone();
-        let d_sig = self.clone();
-        let d_commit = self.clone();
-        (
-            Arc::new(move |ctx| d_chan.prepare_reload(ctx)),
-            Arc::new(move || d_sig.staged_signal_config()),
-            Arc::new(move || d_commit.commit_staged()),
-        )
+    pub(super) fn reload_controller(&self) -> Arc<dyn DaemonReloadController> {
+        Arc::new(self.clone())
+    }
+}
+
+impl DaemonReloadController for ChannelDiscoveryConfig {
+    fn stage_reload(&self, prepare: &PrepareContext) -> Result<StagedDaemonReload, String> {
+        let factories = self.prepare_reload(prepare)?;
+        let signal_config = self.staged_signal_config()?;
+        Ok(StagedDaemonReload {
+            channel_factories: Some(factories),
+            signal_config: Some(signal_config),
+        })
+    }
+
+    fn commit_reload(&self) {
+        self.commit_staged();
     }
 }
 
@@ -1774,75 +1779,19 @@ async fn run_single_daemon_worker(
     ));
     runner = runner.with_signal_router(Arc::clone(&signal_router));
     let rule_persister = runner.rule_persister();
-    let (channel_reload_fn, signal_reload_fn, reload_commit_fn) = discovery.reload_hooks();
+    let reload_controller = discovery.reload_controller();
     let remote_auth = RemoteAuthService::new(store.clone());
-    let shared_remote_info: Arc<Mutex<Option<RemoteGatewayRuntimeInfo>>> =
-        Arc::new(Mutex::new(None));
-    let shared_remote_ws: Arc<Mutex<Option<Arc<pi_daemon::remote::ws::ActiveWsRegistry>>>> =
-        Arc::new(Mutex::new(None));
-    let mut engine_options = DaemonEngineOptions {
+    let mut engine_options = DaemonRuntimeConfig {
         prepare_context,
-        channel_reload_fn: Some(channel_reload_fn),
-        signal_reload_fn: Some(signal_reload_fn),
-        reload_commit_fn: Some(reload_commit_fn),
+        reload_controller: Some(reload_controller),
         signal_router: Some(Arc::clone(&signal_router)),
-        webhook_addr_probe: Some(Arc::new({
-            let tracked_webhooks = Arc::clone(&tracked_webhooks);
-            move || {
-                let mut guard = tracked_webhooks
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.retain(|weak| weak.strong_count() > 0);
-                guard
-                    .iter()
-                    .rev()
-                    .filter_map(Weak::upgrade)
-                    .find_map(|plugin| plugin.local_addr())
-            }
-        })),
-        remote_gateway_probe: Some(Arc::new({
-            let shared_remote_info = Arc::clone(&shared_remote_info);
-            move || {
-                shared_remote_info
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-            }
-        })),
+        webhook_channels: Some(Arc::clone(&tracked_webhooks)),
         remote_auth: Some(remote_auth.clone()),
-        remote_device_revoked_hook: Some(Arc::new({
-            let shared_remote_ws = Arc::clone(&shared_remote_ws);
-            move |device_id: &str| {
-                if let Some(ref registry) = *shared_remote_ws
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                {
-                    registry.revoke_device(device_id);
-                }
-            }
-        })),
-        permission_mode_probe: Some(Arc::new({
-            let shared_permission_config = Arc::clone(&shared_permission_config);
-            move || {
-                shared_permission_config
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .mode
-            }
-        })),
-        permission_rules_probe: Some(Arc::new({
-            let shared_permission_config = Arc::clone(&shared_permission_config);
-            move || {
-                shared_permission_config
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .rules
-                    .counts()
-            }
-        })),
+        permission_config: Some(Arc::clone(&shared_permission_config)),
         rule_persister: Some(rule_persister),
         log_writer: Some(Arc::clone(&log_writer)),
-        ..DaemonEngineOptions::default()
+        blobs_dir: Some(agent_dir.join("daemon").join("remote-blobs")),
+        ..DaemonRuntimeConfig::default()
     };
 
     if let Some(ms) = idle_ttl_ms {
@@ -1857,7 +1806,7 @@ async fn run_single_daemon_worker(
 
     let runner_arc = Arc::new(runner);
     let host: Arc<dyn DaemonSessionHost> = Arc::clone(&runner_arc) as Arc<dyn DaemonSessionHost>;
-    let bound = DaemonEngine::bind_with_dir(
+    let bound = DaemonRuntime::bind_with_dir(
         daemon_dir,
         store,
         channel_driver,
@@ -1880,12 +1829,7 @@ async fn run_single_daemon_worker(
         )
         .await?;
         let info = handle.runtime_info();
-        *shared_remote_info
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info.clone());
-        *shared_remote_ws
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle.active_ws_registry());
+        bound.attach_remote_gateway(info.clone(), handle.active_ws_registry());
         log_writer.write_entry(
             ChannelLogLevel::Info,
             "daemon.remote_gateway",
@@ -1929,12 +1873,6 @@ async fn run_single_daemon_worker(
     if let Some(handle) = remote_gateway_handle {
         handle.shutdown().await;
     }
-    *shared_remote_info
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    *shared_remote_ws
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *active_engine_stop
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;

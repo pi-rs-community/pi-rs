@@ -1,9 +1,12 @@
-//! Monotonic `epoch + seq` ring buffer and live broadcast hub for interactive remote sessions.
+//! Monotonic `epoch + seq` ring buffer and live broadcast hub storing pre-encoded
+//! `Arc<RawValue>` `pi-rpc` v2 frames (zero per-subscriber `Value` re-serialization).
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::sync::broadcast;
 
 /// Maximum sequenced RPC events retained in memory per active session.
@@ -15,28 +18,35 @@ pub const MAX_RING_BYTES: usize = 8 * 1024 * 1024;
 const BROADCAST_CAPACITY: usize = 1_024;
 
 /// One sequenced unsolicited RPC event frame cached for incremental reconnect replay.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SequencedRpcEvent {
     pub seq: u64,
-    pub payload: Value,
+    pub raw: Arc<RawValue>,
+}
+
+impl SequencedRpcEvent {
+    /// Parses the cached `RawValue` into a `serde_json::Value` when a caller inspects JSON fields.
+    pub fn to_value(&self) -> Value {
+        serde_json::from_str(self.raw.get()).unwrap_or(Value::Null)
+    }
 }
 
 /// Live fan-out events published to all clients subscribed to a session.
 #[derive(Debug, Clone)]
 pub enum SessionHubEvent {
     RpcEvent {
-        session_id: String,
+        session_id: Arc<str>,
         epoch: u64,
         seq: u64,
-        payload: Value,
+        payload: Arc<RawValue>,
     },
     InteractionResolved {
-        session_id: String,
+        session_id: Arc<str>,
         interaction_id: String,
         resolved_by_device: String,
     },
     SessionClosed {
-        session_id: String,
+        session_id: Arc<str>,
         reason: String,
     },
 }
@@ -61,7 +71,7 @@ pub enum SubscribePlan {
 
 struct StoredEvent {
     seq: u64,
-    payload: Value,
+    raw: Arc<RawValue>,
     approx_bytes: usize,
 }
 
@@ -73,7 +83,7 @@ struct RingState {
 
 /// Thread-safe per-session event sequencer, bounded ring buffer, and broadcast fan-out.
 pub struct SessionBroadcastHub {
-    session_id: String,
+    session_id: Arc<str>,
     epoch: u64,
     max_events: usize,
     max_bytes: usize,
@@ -82,12 +92,12 @@ pub struct SessionBroadcastHub {
 }
 
 impl SessionBroadcastHub {
-    pub fn new(session_id: impl Into<String>, epoch: u64) -> Self {
+    pub fn new(session_id: impl Into<Arc<str>>, epoch: u64) -> Self {
         Self::with_limits(session_id, epoch, MAX_RING_EVENTS, MAX_RING_BYTES)
     }
 
     pub fn with_limits(
-        session_id: impl Into<String>,
+        session_id: impl Into<Arc<str>>,
         epoch: u64,
         max_events: usize,
         max_bytes: usize,
@@ -111,6 +121,10 @@ impl SessionBroadcastHub {
         &self.session_id
     }
 
+    pub fn session_id_arc(&self) -> Arc<str> {
+        Arc::clone(&self.session_id)
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -123,9 +137,44 @@ impl SessionBroadcastHub {
             .saturating_sub(1)
     }
 
-    /// Assigns the next monotonic `seq`, caches the frame in the bounded ring buffer, and broadcasts it.
-    pub fn publish_rpc_event(&self, payload: Value) -> u64 {
-        let approx_bytes = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(64);
+    /// Assigns the next monotonic `seq`, encodes an [`RpcEventFrame`] once into `Arc<RawValue>`,
+    /// caches it in the bounded ring buffer, and fans it out to all subscribers.
+    pub fn publish_rpc_v2_event(&self, event: RpcStreamEvent) -> u64 {
+        let (seq, raw) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let seq = state.next_seq;
+            state.next_seq = state.next_seq.saturating_add(1);
+            let frame = RpcEventFrame {
+                session_id: Arc::clone(&self.session_id),
+                epoch: self.epoch,
+                seq,
+                event,
+            };
+            let json = serde_json::to_string(&frame).unwrap_or_else(|_| "{}".to_owned());
+            let raw: Arc<RawValue> = Arc::from(
+                RawValue::from_string(json)
+                    .unwrap_or_else(|_| RawValue::from_string("{}".to_owned()).unwrap()),
+            );
+            let approx_bytes = raw.get().len();
+            self.push_locked(&mut state, seq, Arc::clone(&raw), approx_bytes);
+            (seq, raw)
+        };
+
+        let _ = self.tx.send(SessionHubEvent::RpcEvent {
+            session_id: Arc::clone(&self.session_id),
+            epoch: self.epoch,
+            seq,
+            payload: raw,
+        });
+        seq
+    }
+
+    /// Publishes an already-encoded `Arc<RawValue>` event payload with O(1) byte accounting.
+    pub fn publish_raw_json(&self, raw: Arc<RawValue>) -> u64 {
+        let approx_bytes = raw.get().len();
         let seq = {
             let mut state = self
                 .state
@@ -133,31 +182,51 @@ impl SessionBroadcastHub {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let seq = state.next_seq;
             state.next_seq = state.next_seq.saturating_add(1);
-            state.ring.push_back(StoredEvent {
-                seq,
-                payload: payload.clone(),
-                approx_bytes,
-            });
-            state.ring_bytes = state.ring_bytes.saturating_add(approx_bytes);
-            while state.ring.len() > self.max_events
-                || (state.ring.len() > 1 && state.ring_bytes > self.max_bytes)
-            {
-                if let Some(evicted) = state.ring.pop_front() {
-                    state.ring_bytes = state.ring_bytes.saturating_sub(evicted.approx_bytes);
-                } else {
-                    break;
-                }
-            }
+            self.push_locked(&mut state, seq, Arc::clone(&raw), approx_bytes);
             seq
         };
 
         let _ = self.tx.send(SessionHubEvent::RpcEvent {
-            session_id: self.session_id.clone(),
+            session_id: Arc::clone(&self.session_id),
             epoch: self.epoch,
             seq,
-            payload,
+            payload: raw,
         });
         seq
+    }
+
+    /// Encodes a `serde_json::Value` once into `Arc<RawValue>` and publishes it.
+    pub fn publish_rpc_event(&self, payload: Value) -> u64 {
+        let json = serde_json::to_string(&payload).unwrap_or_else(|_| "null".to_owned());
+        let raw: Arc<RawValue> = Arc::from(
+            RawValue::from_string(json)
+                .unwrap_or_else(|_| RawValue::from_string("null".to_owned()).unwrap()),
+        );
+        self.publish_raw_json(raw)
+    }
+
+    fn push_locked(
+        &self,
+        state: &mut RingState,
+        seq: u64,
+        raw: Arc<RawValue>,
+        approx_bytes: usize,
+    ) {
+        state.ring.push_back(StoredEvent {
+            seq,
+            raw,
+            approx_bytes,
+        });
+        state.ring_bytes = state.ring_bytes.saturating_add(approx_bytes);
+        while state.ring.len() > self.max_events
+            || (state.ring.len() > 1 && state.ring_bytes > self.max_bytes)
+        {
+            if let Some(evicted) = state.ring.pop_front() {
+                state.ring_bytes = state.ring_bytes.saturating_sub(evicted.approx_bytes);
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn publish_interaction_resolved(
@@ -166,7 +235,7 @@ impl SessionBroadcastHub {
         resolved_by_device: impl Into<String>,
     ) {
         let _ = self.tx.send(SessionHubEvent::InteractionResolved {
-            session_id: self.session_id.clone(),
+            session_id: Arc::clone(&self.session_id),
             interaction_id: interaction_id.into(),
             resolved_by_device: resolved_by_device.into(),
         });
@@ -174,7 +243,7 @@ impl SessionBroadcastHub {
 
     pub fn publish_closed(&self, reason: impl Into<String>) {
         let _ = self.tx.send(SessionHubEvent::SessionClosed {
-            session_id: self.session_id.clone(),
+            session_id: Arc::clone(&self.session_id),
             reason: reason.into(),
         });
     }
@@ -229,8 +298,6 @@ impl SessionBroadcastHub {
             };
         };
 
-        // We need every event in `(from_seq, current_seq]`, so the first missing sequence
-        // (`from_seq + 1`) must still be retained in the ring buffer.
         if from_seq.saturating_add(1) < oldest {
             return SubscribePlan::NeedSnapshot {
                 epoch: self.epoch,
@@ -245,7 +312,7 @@ impl SessionBroadcastHub {
             .filter(|item| item.seq > from_seq)
             .map(|item| SequencedRpcEvent {
                 seq: item.seq,
-                payload: item.payload.clone(),
+                raw: Arc::clone(&item.raw),
             })
             .collect();
 
@@ -306,9 +373,7 @@ mod tests {
         for n in 1..=5 {
             hub.publish_rpc_event(json!({"n": n}));
         }
-        // Retained sequences are [3, 4, 5].
 
-        // Wrong epoch always triggers snapshot.
         assert!(matches!(
             hub.subscribe_with_cursor(Some(3), Some(4)),
             SubscribePlan::NeedSnapshot {
@@ -318,7 +383,6 @@ mod tests {
             }
         ));
 
-        // Cursor at 1 misses seq 2 (evicted) -> must snapshot.
         assert!(matches!(
             hub.subscribe_with_cursor(Some(4), Some(1)),
             SubscribePlan::NeedSnapshot {
@@ -328,7 +392,6 @@ mod tests {
             }
         ));
 
-        // Cursor at 2 needs [3, 4, 5] which are all still retained -> replay succeeds.
         match hub.subscribe_with_cursor(Some(4), Some(2)) {
             SubscribePlan::Replay { events, .. } => {
                 let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();

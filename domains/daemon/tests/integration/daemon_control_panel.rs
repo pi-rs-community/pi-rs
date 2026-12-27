@@ -1548,7 +1548,9 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
         OutboundDelivery, OutboundReceipt,
     };
     use pi_contract::AbortSignal;
-    use pi_daemon::{DaemonEngine, DaemonEngineOptions, DurableOutbox, SignalConfig, SignalRouter};
+    use pi_daemon::{
+        DaemonRuntime, DaemonRuntimeConfig, DurableOutbox, SignalConfig, SignalRouter,
+    };
 
     struct PanelSignalChannel {
         runtime: Mutex<Option<ChannelRuntimeContext>>,
@@ -1694,17 +1696,16 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
     tokio::pin!(started_wait);
     started_wait.as_mut().enable();
 
-    let bound = DaemonEngine::bind_with_dir(
+    let bound = DaemonRuntime::bind_with_dir(
         daemon_dir,
         store,
         driver,
         Arc::clone(&runner) as Arc<dyn DaemonSessionHost>,
         None,
-        DaemonEngineOptions {
+        DaemonRuntimeConfig {
             idle_check_interval: Duration::from_millis(20),
-            outbox_dispatch_interval: Duration::from_millis(20),
             signal_router: Some(Arc::clone(&signal_router)),
-            ..DaemonEngineOptions::default()
+            ..DaemonRuntimeConfig::default()
         },
     )
     .unwrap();
@@ -2074,7 +2075,7 @@ async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollb
         OutboundDelivery, OutboundReceipt,
     };
     use pi_core::AbortSignal;
-    use pi_daemon::{DaemonEngine, DaemonEngineOptions, PairingService};
+    use pi_daemon::{DaemonRuntime, DaemonRuntimeConfig, PairingService};
     use pi_plugin_memory::{
         CursorTable, StagingReport, StagingRunStatus, acquire_publish_lock, save_staging_report,
     };
@@ -2240,16 +2241,15 @@ async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollb
     tokio::pin!(started_wait);
     started_wait.as_mut().enable();
 
-    let bound = DaemonEngine::bind_with_dir(
+    let bound = DaemonRuntime::bind_with_dir(
         daemon_dir,
         store,
         driver,
         Arc::clone(&runner) as Arc<dyn DaemonSessionHost>,
         None,
-        DaemonEngineOptions {
+        DaemonRuntimeConfig {
             idle_check_interval: Duration::from_millis(50),
-            outbox_dispatch_interval: Duration::from_millis(20),
-            ..DaemonEngineOptions::default()
+            ..DaemonRuntimeConfig::default()
         },
     )
     .unwrap();

@@ -8,10 +8,9 @@ use pi_channel_sdk::{
     OutboundLevel, ThreadKey,
 };
 use pi_coding::{OfflineModelCatalogSnapshot, load_offline_model_catalog};
-use pi_daemon_kernel::{
-    DaemonControlContext, DaemonDreamReport, DaemonError, DreamOutcomeStatus, MidRunPromptMode,
-    OutboxEnqueueRequest, OwnerPermissionMode, SignalDispatch, SignalRuleStatusSnapshot,
-    redact_sensitive_text,
+use pi_daemon_store::{
+    DaemonError, DreamOutcomeStatus, MidRunPromptMode, OutboxEnqueueRequest, OwnerPermissionMode,
+    SignalDispatch, SignalRuleStatusSnapshot, redact_sensitive_text,
 };
 use pi_plugin_workspace::resolve_preset_spec;
 use pi_session_jsonl::read_jsonl;
@@ -19,6 +18,7 @@ use pi_session_jsonl::read_jsonl;
 use super::DaemonSessionRunner;
 use super::dreaming_runner::DreamRunRequest;
 use super::workspace_tool::read_persisted_workspace_state;
+use crate::runtime::{DaemonControlContext, ipc::DaemonDreamReport};
 
 const MAX_SELECT_OPTIONS: usize = 60;
 const WORKSPACE_CLEAR_VALUE: &str = "__clear__";
@@ -1874,7 +1874,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
-    use pi_daemon_kernel::DaemonError;
+    use pi_daemon_store::DaemonError;
 
     use super::render_dream_outcome_message;
 

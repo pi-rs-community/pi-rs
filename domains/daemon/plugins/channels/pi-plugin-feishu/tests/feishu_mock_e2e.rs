@@ -1,6 +1,6 @@
 //! Offline end-to-end acceptance suite for `pi-plugin-feishu` against a local deterministic
 //! Mock Feishu Open Platform Server (`axum` HTTP + WebSocket `pbbp2`) wired to real
-//! `DaemonEngine`, `DaemonSessionRunner`, `ChannelPluginDriver`, and `FeishuChannelPlugin`.
+//! `DaemonRuntime`, `DaemonSessionRunner`, `ChannelPluginDriver`, and `FeishuChannelPlugin`.
 //!
 //! Covers all 9 Acceptance Criteria from `docs/superpowers/specs/2026-12-11-pi-plugin-feishu-design.md` §8:
 //! - AC #1: WS endpoint handshake, ping/pong keepalive, fragmented `pbbp2` reassembly, `2 * PingInterval`
@@ -16,7 +16,7 @@
 //!   raw bytes in SQLite `state.db`, and `> 1.2s` slow download fast ACK + async admission.
 //! - AC #8: Outbound `outbox_send` image upload (`POST /im/v1/images` -> card `img`) + file upload
 //!   (`POST /im/v1/files` -> follow-up `file` msg) + sensitive/outside-root security fence.
-//! - AC #9: `channel_thread_context` (`GET /im/v1/messages` chronological history) + atomic `DaemonEngine`
+//! - AC #9: `channel_thread_context` (`GET /im/v1/messages` chronological history) + atomic `DaemonRuntime`
 //!   reload draining old WS, rejecting invalid configs without breaking the active WS, and switching cleanly.
 
 use std::collections::{HashMap, VecDeque};
@@ -40,9 +40,9 @@ use pi_channel_sdk::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory};
 use pi_coding::{Config, Features};
 use pi_contract::PrepareContext;
 use pi_daemon::{
-    DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost, DaemonSessionRunner,
+    DaemonIpcClient, DaemonRuntime, DaemonRuntimeConfig, DaemonSessionHost, DaemonSessionRunner,
     DaemonStore, DurableInbox, DurableOutbox, OwnerPermissionMode, PairingService,
-    PrivateDaemonDir, SignalRouter, SpawnedDaemonEngine, load_signals_config,
+    PrivateDaemonDir, SignalRouter, SpawnedDaemonRuntime, load_signals_config,
 };
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use serde_json::{Value, json};
@@ -1612,7 +1612,7 @@ fn spawn_feishu_daemon(
     feishu_opts: FeishuOptions,
     progress_throttle_interval: Duration,
     reload_source: Option<Arc<Mutex<Result<FeishuOptions, String>>>>,
-) -> (SpawnedDaemonEngine, DaemonIpcClient, DaemonStore) {
+) -> (SpawnedDaemonRuntime, DaemonIpcClient, DaemonStore) {
     spawn_feishu_daemon_with_mode(
         agent_dir,
         cwd,
@@ -1630,7 +1630,7 @@ fn spawn_feishu_daemon_with_mode(
     progress_throttle_interval: Duration,
     reload_source: Option<Arc<Mutex<Result<FeishuOptions, String>>>>,
     permission_mode: Option<OwnerPermissionMode>,
-) -> (SpawnedDaemonEngine, DaemonIpcClient, DaemonStore) {
+) -> (SpawnedDaemonRuntime, DaemonIpcClient, DaemonStore) {
     let daemon_dir = PrivateDaemonDir::open(agent_dir).unwrap();
     let store = DaemonStore::open(&daemon_dir).unwrap();
     let prepare_ctx = PrepareContext::default();
@@ -1654,24 +1654,33 @@ fn spawn_feishu_daemon_with_mode(
     }
     let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
 
-    let mut engine_opts = DaemonEngineOptions {
+    let mut engine_opts = DaemonRuntimeConfig {
         progress_throttle_interval,
-        outbox_dispatch_interval: Duration::from_millis(25),
         idle_check_interval: Duration::from_millis(50),
         prepare_context: prepare_ctx,
-        ..DaemonEngineOptions::default()
+        ..DaemonRuntimeConfig::default()
     };
     if let Some(src) = reload_source {
-        engine_opts.channel_reload_fn = Some(Arc::new(move |ctx| {
-            let next_opts = src.lock().unwrap().clone()?;
-            let prepared = FeishuChannelPlugin::prepare(ctx, next_opts)
-                .map_err(|err| err.to_string())?
-                .ok_or_else(|| "feishu disabled".to_owned())?;
-            Ok(vec![ChannelPluginFactory::pinned(Arc::new(prepared))])
-        }));
+        struct TestFeishuReload(Arc<Mutex<Result<FeishuOptions, String>>>);
+        impl pi_daemon::DaemonReloadController for TestFeishuReload {
+            fn stage_reload(
+                &self,
+                ctx: &PrepareContext,
+            ) -> Result<pi_daemon::StagedDaemonReload, String> {
+                let next_opts = self.0.lock().unwrap().clone()?;
+                let prepared = FeishuChannelPlugin::prepare(ctx, next_opts)
+                    .map_err(|err| err.to_string())?
+                    .ok_or_else(|| "feishu disabled".to_owned())?;
+                Ok(pi_daemon::StagedDaemonReload {
+                    channel_factories: Some(vec![ChannelPluginFactory::pinned(Arc::new(prepared))]),
+                    signal_config: None,
+                })
+            }
+        }
+        engine_opts.reload_controller = Some(Arc::new(TestFeishuReload(src)));
     }
 
-    let bound = DaemonEngine::bind_with_dir(
+    let bound = DaemonRuntime::bind_with_dir(
         daemon_dir,
         store.clone(),
         channel_driver,
@@ -1679,7 +1688,7 @@ fn spawn_feishu_daemon_with_mode(
         None,
         engine_opts,
     )
-    .expect("bind DaemonEngine");
+    .expect("bind DaemonRuntime");
     let ipc = DaemonIpcClient::for_agent_dir(agent_dir);
     (bound.spawn(), ipc, store)
 }
@@ -4842,17 +4851,16 @@ async fn feishu_mock_e2e_proactive_signal_forward_wake_and_dm_quote_reply_takeov
         .with_signal_router(Arc::clone(&signal_router));
     let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
 
-    let engine_opts = DaemonEngineOptions {
+    let engine_opts = DaemonRuntimeConfig {
         progress_throttle_interval: Duration::from_millis(25),
-        outbox_dispatch_interval: Duration::from_millis(25),
         idle_check_interval: Duration::from_millis(30),
         prepare_context: prepare_ctx,
         signal_router: Some(Arc::clone(&signal_router)),
-        ..DaemonEngineOptions::default()
+        ..DaemonRuntimeConfig::default()
     };
     let bound =
-        DaemonEngine::bind_with_dir(daemon_dir, store, channel_driver, host, None, engine_opts)
-            .expect("bind DaemonEngine");
+        DaemonRuntime::bind_with_dir(daemon_dir, store, channel_driver, host, None, engine_opts)
+            .expect("bind DaemonRuntime");
     let engine = bound.spawn();
     let ipc = DaemonIpcClient::for_agent_dir(&agent_dir);
 
@@ -5211,19 +5219,18 @@ async fn feishu_watch_group_mention_resolves_sender_name_and_standalone_group_co
             .with_signal_router(Arc::clone(&signal_router));
     let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
 
-    let engine = DaemonEngine::bind_with_dir(
+    let engine = DaemonRuntime::bind_with_dir(
         daemon_dir,
         store,
         channel_driver,
         host,
         None,
-        DaemonEngineOptions {
+        DaemonRuntimeConfig {
             progress_throttle_interval: Duration::from_millis(25),
-            outbox_dispatch_interval: Duration::from_millis(25),
             idle_check_interval: Duration::from_millis(30),
             prepare_context: prepare_ctx,
             signal_router: Some(Arc::clone(&signal_router)),
-            ..DaemonEngineOptions::default()
+            ..DaemonRuntimeConfig::default()
         },
     )
     .unwrap()
@@ -5417,19 +5424,18 @@ async fn feishu_watch_group_guest_mention_replies_in_group_and_escalates_private
             .with_signal_router(Arc::clone(&signal_router));
     let host: Arc<dyn DaemonSessionHost> = Arc::new(runner);
 
-    let engine = DaemonEngine::bind_with_dir(
+    let engine = DaemonRuntime::bind_with_dir(
         daemon_dir,
         store,
         channel_driver,
         host,
         None,
-        DaemonEngineOptions {
+        DaemonRuntimeConfig {
             progress_throttle_interval: Duration::from_millis(25),
-            outbox_dispatch_interval: Duration::from_millis(25),
             idle_check_interval: Duration::from_millis(30),
             prepare_context: prepare_ctx,
             signal_router: Some(Arc::clone(&signal_router)),
-            ..DaemonEngineOptions::default()
+            ..DaemonRuntimeConfig::default()
         },
     )
     .unwrap()

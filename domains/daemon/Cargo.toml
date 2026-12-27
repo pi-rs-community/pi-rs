@@ -12,11 +12,13 @@ axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
 fs2 = "0.4.3"
 futures.workspace = true
+notify = "8.2.2"
 pi.workspace = true
 pi-agent.workspace = true
 pi-coding.workspace = true
 pi-core.workspace = true
-pi-daemon-kernel.workspace = true
+pi-daemon-store.workspace = true
+pi-session-sqlite.workspace = true
 pi-js-plugin.workspace = true
 pi-media.workspace = true
 pi-channel-sdk.workspace = true
@@ -49,4 +51,5 @@ uuid = { workspace = true, features = ["v4", "v7"] }
 pi-plugin-manager = { workspace = true, default-features = false, features = ["abi"] }
 pi-provider-core.workspace = true
 reqwest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true

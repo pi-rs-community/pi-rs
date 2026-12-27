@@ -746,6 +746,27 @@ pub enum RpcStreamEvent {
         summary: String,
         payload: Value,
     },
+    ApprovalRequested {
+        approval: Value,
+    },
+    ApprovalResolved {
+        approval: Value,
+    },
+    RunStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_message_id: Option<String>,
+    },
+    RunFinished {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_id: Option<String>,
+        deferred_for_approval: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     ExtensionError {
         extension_path: String,
         event: String,

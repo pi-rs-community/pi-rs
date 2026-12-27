@@ -13,14 +13,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use pi_channel_sdk::{ApprovalAction, ThreadKey};
-use pi_daemon_kernel::{
-    AuthenticatedRemoteDevice, DaemonLiveEvent, DaemonSessionHost, RemoteScope,
-};
+use pi_daemon_store::{AuthenticatedRemoteDevice, DaemonError, RemoteScope};
+use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 use pi_workspace::CodingContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
+
+use crate::DaemonSessionHost;
 
 use crate::interactive::{InteractiveSessionEntry, SessionHubEvent, SessionProfile, SubscribePlan};
 use crate::remote::RemoteGatewayState;
@@ -407,7 +408,7 @@ async fn handle_socket(
                     }
                     Err(err) => {
                         let code = match err {
-                            pi_daemon_kernel::DaemonError::PermissionDenied(_) => "forbidden",
+                            pi_daemon_store::DaemonError::PermissionDenied(_) => "forbidden",
                             _ => "subscribe_failed",
                         };
                         let _ = try_enqueue(
@@ -468,7 +469,7 @@ async fn handle_socket(
                                 validate_remote_rpc_command(&state_clone, &entry, &mut command)
                             {
                                 let code = match err {
-                                    pi_daemon_kernel::DaemonError::PermissionDenied(_) => {
+                                    pi_daemon_store::DaemonError::PermissionDenied(_) => {
                                         "forbidden"
                                     }
                                     _ => "invalid_command",
@@ -514,7 +515,7 @@ async fn handle_socket(
                         }
                         Err(err) => {
                             let code = match err {
-                                pi_daemon_kernel::DaemonError::PermissionDenied(_) => "forbidden",
+                                pi_daemon_store::DaemonError::PermissionDenied(_) => "forbidden",
                                 _ => "session_unavailable",
                             };
                             let _ = try_enqueue(
@@ -603,7 +604,7 @@ async fn handle_socket(
                         }
                         match entry.send_rpc_raw(payload, &auth.device_name) {
                             Ok(()) => {}
-                            Err(pi_daemon_kernel::DaemonError::PermissionDenied(message)) => {
+                            Err(pi_daemon_store::DaemonError::PermissionDenied(message)) => {
                                 let _ = try_enqueue(
                                     &out_tx,
                                     &slow_abort_tx,
@@ -682,7 +683,7 @@ async fn handle_socket(
                     }
                     Err(err) => {
                         let code = match err {
-                            pi_daemon_kernel::DaemonError::PermissionDenied(_) => "forbidden",
+                            pi_daemon_store::DaemonError::PermissionDenied(_) => "forbidden",
                             _ => "approval_failed",
                         };
                         let _ = try_enqueue(
@@ -764,7 +765,7 @@ async fn subscribe_session(
     from_seq_exclusive: Option<u64>,
     out_tx: mpsc::Sender<WsServerFrame>,
     slow_abort_tx: watch::Sender<bool>,
-) -> Result<tokio::task::JoinHandle<()>, pi_daemon_kernel::DaemonError> {
+) -> Result<tokio::task::JoinHandle<()>, DaemonError> {
     // Enforce `allowed_roots` containment BEFORE touching background snapshots or loading JSONL sessions.
     state
         .interactive
@@ -786,46 +787,107 @@ async fn subscribe_session(
             .ok()
             .is_some_and(|list| list.iter().any(|s| s.session_id == session_id));
         if is_bg {
-            let snapshot = runner.session_snapshot(session_id, now_ms).await?;
-            let sub_id = snapshot.session_id.clone();
-            let _ = try_enqueue(
-                &out_tx,
-                &slow_abort_tx,
-                WsServerFrame::SubscribedSnapshot {
-                    req_id,
-                    session_id: sub_id.clone(),
-                    profile: SessionProfile::Background,
-                    epoch: 0,
-                    seq: 0,
-                    snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
-                },
-            );
+            let hub = state
+                .interactive
+                .background_hub_for_session(session_id)
+                .await;
+            let plan = hub.subscribe_with_cursor(epoch, from_seq_exclusive);
+            let (mut rx, mut last_sent_seq) = match plan {
+                SubscribePlan::Replay {
+                    epoch,
+                    events,
+                    current_seq,
+                    rx,
+                } => {
+                    let _ = try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::SubscribedReplay {
+                            req_id,
+                            session_id: session_id.to_owned(),
+                            epoch,
+                            replayed_count: events.len(),
+                            current_seq,
+                        },
+                    );
+                    for ev in events {
+                        let _ = try_enqueue(
+                            &out_tx,
+                            &slow_abort_tx,
+                            WsServerFrame::RpcEvent {
+                                session_id: session_id.to_owned(),
+                                epoch,
+                                seq: ev.seq,
+                                payload: ev.raw,
+                            },
+                        );
+                    }
+                    (rx, current_seq)
+                }
+                SubscribePlan::NeedSnapshot {
+                    epoch,
+                    current_seq,
+                    rx,
+                } => {
+                    let mut snapshot = runner.session_snapshot_v2(session_id, now_ms).await?;
+                    snapshot.epoch = epoch;
+                    snapshot.seq = current_seq;
+                    let sub_id = snapshot.session_id.clone();
+                    let _ = try_enqueue(
+                        &out_tx,
+                        &slow_abort_tx,
+                        WsServerFrame::SubscribedSnapshot {
+                            req_id,
+                            session_id: sub_id,
+                            profile: SessionProfile::Background,
+                            epoch,
+                            seq: current_seq,
+                            snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                        },
+                    );
+                    (rx, current_seq)
+                }
+            };
 
-            let maybe_rx = state
-                .daemon_live_events_tx
-                .as_ref()
-                .map(|tx| tx.subscribe());
             let handle = tokio::spawn(async move {
-                let Some(mut rx) = maybe_rx else {
-                    std::future::pending::<()>().await;
-                    return;
-                };
                 loop {
                     match rx.recv().await {
-                        Ok(ev) if ev.session_id() == sub_id => {
-                            let val = serde_json::to_value(&ev).unwrap_or(Value::Null);
+                        Ok(SessionHubEvent::RpcEvent {
+                            session_id,
+                            epoch,
+                            seq,
+                            payload,
+                        }) => {
+                            if seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = seq;
                             if !try_enqueue(
                                 &out_tx,
                                 &slow_abort_tx,
-                                WsServerFrame::DaemonEvent {
-                                    session_id: sub_id.clone(),
-                                    event: val,
+                                WsServerFrame::RpcEvent {
+                                    session_id: session_id.to_string(),
+                                    epoch,
+                                    seq,
+                                    payload,
                                 },
                             ) {
                                 break;
                             }
                         }
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Ok(SessionHubEvent::SessionClosed { session_id, reason }) => {
+                            let _ = try_enqueue(
+                                &out_tx,
+                                &slow_abort_tx,
+                                WsServerFrame::SessionClosed {
+                                    session_id: session_id.to_string(),
+                                    reason,
+                                },
+                            );
+                            break;
+                        }
+                        Ok(SessionHubEvent::InteractionResolved { .. }) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -868,7 +930,7 @@ async fn subscribe_session(
                         session_id: entry.session_id().to_owned(),
                         epoch,
                         seq: ev.seq,
-                        payload: ev.payload,
+                        payload: ev.raw,
                     },
                 );
             }
@@ -911,7 +973,7 @@ async fn subscribe_session(
                         &out_tx,
                         &slow_abort_tx,
                         WsServerFrame::RpcEvent {
-                            session_id,
+                            session_id: session_id.to_string(),
                             epoch,
                             seq,
                             payload,
@@ -929,7 +991,7 @@ async fn subscribe_session(
                         &out_tx,
                         &slow_abort_tx,
                         WsServerFrame::InteractionResolved {
-                            session_id,
+                            session_id: session_id.to_string(),
                             interaction_id,
                             resolved_by_device,
                         },
@@ -941,7 +1003,10 @@ async fn subscribe_session(
                     let _ = try_enqueue(
                         &out_tx,
                         &slow_abort_tx,
-                        WsServerFrame::SessionClosed { session_id, reason },
+                        WsServerFrame::SessionClosed {
+                            session_id: session_id.to_string(),
+                            reason,
+                        },
                     );
                     break;
                 }
@@ -1016,18 +1081,18 @@ pub(super) fn required_scope_for_rpc_command(command: &Value) -> RemoteScope {
 fn ensure_entry_cwd_allowed(
     state: &RemoteGatewayState,
     cwd: &Path,
-) -> Result<(), pi_daemon_kernel::DaemonError> {
+) -> Result<(), pi_daemon_store::DaemonError> {
     if state.allowed_roots.is_empty() {
         return Ok(());
     }
     let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
     let canonical_cwd = std::fs::canonicalize(cwd).map_err(|_| {
-        pi_daemon_kernel::DaemonError::PermissionDenied(
+        pi_daemon_store::DaemonError::PermissionDenied(
             "session cwd is unavailable or outside allowed_roots".to_owned(),
         )
     })?;
     if !is_canonical_path_allowed(&canonical_cwd, &state.allowed_roots, &canonical_allowed) {
-        return Err(pi_daemon_kernel::DaemonError::PermissionDenied(
+        return Err(pi_daemon_store::DaemonError::PermissionDenied(
             "session cwd is outside the host's configured allowed_roots".to_owned(),
         ));
     }
@@ -1038,7 +1103,7 @@ pub(super) fn validate_remote_rpc_command(
     state: &RemoteGatewayState,
     entry: &InteractiveSessionEntry,
     command: &mut Value,
-) -> Result<(), pi_daemon_kernel::DaemonError> {
+) -> Result<(), pi_daemon_store::DaemonError> {
     ensure_entry_cwd_allowed(state, entry.cwd())?;
     let active_cwd = entry
         .session()
@@ -1059,21 +1124,21 @@ pub(super) fn validate_remote_rpc_command(
                 Some(Value::String(raw)) => {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
-                        return Err(pi_daemon_kernel::DaemonError::InvalidInput(
+                        return Err(pi_daemon_store::DaemonError::InvalidInput(
                             "export_html `outputPath` must not be empty".to_owned(),
                         ));
                     }
                     pi_plugin_session_transfer::export::resolve_user_path(&active_cwd, trimmed)
                 }
                 Some(_) => {
-                    return Err(pi_daemon_kernel::DaemonError::InvalidInput(
+                    return Err(pi_daemon_store::DaemonError::InvalidInput(
                         "export_html `outputPath` must be a string or null".to_owned(),
                     ));
                 }
             };
             let resolved_dest = resolve_prospective_target_canonical(&candidate)?;
             let resolved_parent = resolved_dest.parent().ok_or_else(|| {
-                pi_daemon_kernel::DaemonError::InvalidInput(
+                pi_daemon_store::DaemonError::InvalidInput(
                     "export_html `outputPath` has no parent directory".to_owned(),
                 )
             })?;
@@ -1088,13 +1153,13 @@ pub(super) fn validate_remote_rpc_command(
                     &state.allowed_roots,
                     &canonical_allowed,
                 ) {
-                    return Err(pi_daemon_kernel::DaemonError::PermissionDenied(
+                    return Err(pi_daemon_store::DaemonError::PermissionDenied(
                         "export_html outputPath parent is outside allowed_roots".to_owned(),
                     ));
                 }
             }
             let obj = command.as_object_mut().ok_or_else(|| {
-                pi_daemon_kernel::DaemonError::InvalidInput(
+                pi_daemon_store::DaemonError::InvalidInput(
                     "RPC command payload must be a JSON object".to_owned(),
                 )
             })?;
@@ -1111,13 +1176,13 @@ pub(super) fn validate_remote_rpc_command(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    pi_daemon_kernel::DaemonError::InvalidInput(
+                    pi_daemon_store::DaemonError::InvalidInput(
                         "switch_session requires a non-empty string `sessionPath`".to_owned(),
                     )
                 })?;
             let sessions_dir = state.interactive.sessions_dir();
             let canonical_sessions_dir = std::fs::canonicalize(sessions_dir).map_err(|_| {
-                pi_daemon_kernel::DaemonError::PermissionDenied(
+                pi_daemon_store::DaemonError::PermissionDenied(
                     "sessions_dir is unavailable".to_owned(),
                 )
             })?;
@@ -1127,27 +1192,27 @@ pub(super) fn validate_remote_rpc_command(
                 canonical_sessions_dir.join(raw_path)
             };
             let canonical_target = std::fs::canonicalize(&candidate).map_err(|_| {
-                pi_daemon_kernel::DaemonError::PermissionDenied(
+                pi_daemon_store::DaemonError::PermissionDenied(
                     "switch_session sessionPath must reference an existing session inside sessions_dir"
                         .to_owned(),
                 )
             })?;
             if !canonical_target.starts_with(&canonical_sessions_dir) {
-                return Err(pi_daemon_kernel::DaemonError::PermissionDenied(
+                return Err(pi_daemon_store::DaemonError::PermissionDenied(
                     "switch_session sessionPath escapes sessions_dir".to_owned(),
                 ));
             }
             if !canonical_target.is_file()
                 || canonical_target.extension().and_then(|e| e.to_str()) != Some("jsonl")
             {
-                return Err(pi_daemon_kernel::DaemonError::PermissionDenied(
+                return Err(pi_daemon_store::DaemonError::PermissionDenied(
                     "switch_session sessionPath must be a .jsonl file inside sessions_dir"
                         .to_owned(),
                 ));
             }
             if !state.allowed_roots.is_empty() {
                 let meta = pi_session_jsonl::jsonl_metadata(&canonical_target).map_err(|err| {
-                    pi_daemon_kernel::DaemonError::InvalidInput(format!(
+                    pi_daemon_store::DaemonError::InvalidInput(format!(
                         "invalid session file metadata: {err}"
                     ))
                 })?;
@@ -1176,9 +1241,9 @@ pub(super) async fn resolve_daemon_approval_action(
     action: &str,
     note: Option<String>,
     device_id: &str,
-) -> Result<String, pi_daemon_kernel::DaemonError> {
+) -> Result<String, pi_daemon_store::DaemonError> {
     let Some(runner) = state.interactive.daemon_runner() else {
-        return Err(pi_daemon_kernel::DaemonError::InvalidInput(
+        return Err(pi_daemon_store::DaemonError::InvalidInput(
             "background daemon approval service is not enabled".to_owned(),
         ));
     };
@@ -1188,7 +1253,7 @@ pub(super) async fn resolve_daemon_approval_action(
             .approvals()
             .get_approval(approval_id)?
             .ok_or_else(|| {
-                pi_daemon_kernel::DaemonError::InvalidInput(format!(
+                pi_daemon_store::DaemonError::InvalidInput(format!(
                     "unknown approval_id: {}",
                     approval_id.trim()
                 ))
@@ -1206,7 +1271,7 @@ pub(super) async fn resolve_daemon_approval_action(
             instruction: note.unwrap_or_default(),
         },
         other => {
-            return Err(pi_daemon_kernel::DaemonError::InvalidInput(format!(
+            return Err(pi_daemon_store::DaemonError::InvalidInput(format!(
                 "unsupported approval action `{other}`"
             )));
         }
@@ -1227,10 +1292,14 @@ pub(super) async fn resolve_daemon_approval_action(
         now_ms,
     )?;
     if let Some(ref tx) = state.daemon_live_events_tx {
-        let _ = tx.send(DaemonLiveEvent::ApprovalResolved {
-            session_id: resolution.approval.session_id.clone(),
-            approval: Box::new(resolution.approval.clone()),
-        });
+        let _ = tx.send(Arc::new(RpcEventFrame {
+            session_id: Arc::from(resolution.approval.session_id.as_str()),
+            epoch: 0,
+            seq: 0,
+            event: RpcStreamEvent::ApprovalResolved {
+                approval: serde_json::to_value(&resolution.approval).unwrap_or(Value::Null),
+            },
+        }));
     }
     let status = json!(resolution.approval.status)
         .as_str()
@@ -1259,9 +1328,9 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::create_dir_all(&safe_dir).unwrap();
 
-        let daemon_dir = pi_daemon_kernel::PrivateDaemonDir::open(&agent_dir).unwrap();
-        let store = pi_daemon_kernel::DaemonStore::open(&daemon_dir).unwrap();
-        let auth = pi_daemon_kernel::RemoteAuthService::new(store);
+        let daemon_dir = pi_daemon_store::PrivateDaemonDir::open(&agent_dir).unwrap();
+        let store = pi_daemon_store::DaemonStore::open(&daemon_dir).unwrap();
+        let auth = pi_daemon_store::RemoteAuthService::new(store);
         let cfg = pi_coding::Config::new(safe_dir.clone(), agent_dir.clone());
         let interactive =
             Arc::new(crate::interactive::InteractiveSessionManager::new_standalone(cfg).unwrap());
@@ -1280,13 +1349,14 @@ mod tests {
             active_ws: Arc::new(ActiveWsRegistry::default()),
             blobs_dir: agent_dir.join("blobs"),
             allowed_roots: vec![safe_dir.clone()],
-            runtime_info: pi_daemon_kernel::RemoteGatewayRuntimeInfo {
+            runtime_info: pi_daemon_store::RemoteGatewayRuntimeInfo {
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 scheme: "http".to_owned(),
                 cert_spki_fingerprint: None,
                 routes: Vec::new(),
             },
             daemon_live_events_tx: None,
+            pair_rate_limiter: Arc::default(),
             shutdown_rx,
         };
 
@@ -1338,15 +1408,15 @@ mod tests {
         .await
         .unwrap();
 
-        let daemon_dir = pi_daemon_kernel::PrivateDaemonDir::open(&agent_dir).unwrap();
-        let store = pi_daemon_kernel::DaemonStore::open(&daemon_dir).unwrap();
-        let auth = pi_daemon_kernel::RemoteAuthService::new(store.clone());
+        let daemon_dir = pi_daemon_store::PrivateDaemonDir::open(&agent_dir).unwrap();
+        let store = pi_daemon_store::DaemonStore::open(&daemon_dir).unwrap();
+        let auth = pi_daemon_store::RemoteAuthService::new(store.clone());
         let cfg = pi_coding::Config::new(safe_dir.clone(), agent_dir.clone());
         let runner = Arc::new(crate::host::DaemonSessionRunner::new(cfg, store).unwrap());
 
         // Create a real pending approval on `secret-bg-1` (outside `allowed_roots`) through
         // `ApprovalGatePlugin`, then resolve it locally so `list_pending_approvals` omits it.
-        let gate = pi_daemon_kernel::ApprovalGatePlugin::new(runner.approvals().clone())
+        let gate = pi_daemon_store::ApprovalGatePlugin::new(runner.approvals().clone())
             .with_session_id("secret-bg-1");
         let (driver, _) = pi_contract::RegistriesBuilder::new()
             .register_plugins(vec![Arc::new(gate)])
@@ -1413,13 +1483,14 @@ mod tests {
             active_ws: Arc::new(ActiveWsRegistry::default()),
             blobs_dir: agent_dir.join("blobs"),
             allowed_roots: vec![safe_dir],
-            runtime_info: pi_daemon_kernel::RemoteGatewayRuntimeInfo {
+            runtime_info: pi_daemon_store::RemoteGatewayRuntimeInfo {
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
                 scheme: "http".to_owned(),
                 cert_spki_fingerprint: None,
                 routes: Vec::new(),
             },
             daemon_live_events_tx: None,
+            pair_rate_limiter: Arc::default(),
             shutdown_rx,
         };
 
@@ -1427,7 +1498,7 @@ mod tests {
             resolve_daemon_approval_action(&state, &approval_id, "approve", None, "approver-watch")
                 .await;
         assert!(
-            matches!(res, Err(pi_daemon_kernel::DaemonError::PermissionDenied(_))),
+            matches!(res, Err(pi_daemon_store::DaemonError::PermissionDenied(_))),
             "out-of-root approval must fail closed with PermissionDenied even when non-pending, got: {res:?}"
         );
 

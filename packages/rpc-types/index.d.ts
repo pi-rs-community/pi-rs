@@ -399,6 +399,22 @@ export type RpcStreamEvent = {
   toolName: string;
   type: "permission_request";
 } | {
+  approval: unknown;
+  type: "approval_requested";
+} | {
+  approval: unknown;
+  type: "approval_resolved";
+} | {
+  claimId?: string | null;
+  replyToMessageId?: string | null;
+  thread?: unknown;
+  type: "run_started";
+} | {
+  claimId?: string | null;
+  deferredForApproval: boolean;
+  error?: string | null;
+  type: "run_finished";
+} | {
   error: string;
   event: string;
   extensionPath: string;

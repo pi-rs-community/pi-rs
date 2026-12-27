@@ -1,10 +1,12 @@
 //! Wire protocol DTOs for `pi-daemon` Remote Gateway v1 (HTTP REST + WebSocket multiplex).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use pi_daemon_kernel::{RemoteDevicePlatform, RemoteDeviceRecord, RemoteDeviceRole, RemoteScope};
+use pi_daemon_store::{RemoteDevicePlatform, RemoteDeviceRecord, RemoteDeviceRole, RemoteScope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::interactive::{
     InteractiveSessionSnapshot, SessionKind, SessionProfile, UnifiedSessionSummary,
@@ -497,7 +499,7 @@ pub enum WsServerFrame {
         session_id: String,
         epoch: u64,
         seq: u64,
-        payload: Value,
+        payload: Arc<RawValue>,
     },
     RpcResponse {
         #[serde(rename = "reqId")]
@@ -505,11 +507,6 @@ pub enum WsServerFrame {
         #[serde(rename = "sessionId")]
         session_id: String,
         response: Value,
-    },
-    DaemonEvent {
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        event: Value,
     },
     DaemonApprovalResolved {
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "reqId")]

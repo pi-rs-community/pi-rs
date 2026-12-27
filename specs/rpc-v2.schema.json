@@ -2144,6 +2144,87 @@
           "properties": {
             "type": {
               "type": "string",
+              "const": "approval_requested"
+            },
+            "approval": true
+          },
+          "required": [
+            "type",
+            "approval"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "approval_resolved"
+            },
+            "approval": true
+          },
+          "required": [
+            "type",
+            "approval"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "run_started"
+            },
+            "claimId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "thread": true,
+            "replyToMessageId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "run_finished"
+            },
+            "claimId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "deferredForApproval": {
+              "type": "boolean"
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "deferredForApproval"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
               "const": "extension_error"
             },
             "extensionPath": {

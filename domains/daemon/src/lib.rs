@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 #![warn(unreachable_pub)]
 
-//! Always-On Daemon domain (`pi-daemon`), composing the domain-neutral
-//! [`pi_daemon_kernel`] primitives with the [`pi_coding`] host runner,
-//! lazy Git worktrees, and unattended tool confinement.
+//! Always-On Daemon domain (`pi-daemon`), unifying [`pi_daemon_store`] with the
+//! [`pi_coding`] host runner, event-driven zero-wake [`DaemonRuntime`], unified
+//! `pi-rpc` v2 [`SessionPool`], and hardened HTTPS/WSS [`RemoteGateway`].
 
 pub mod host;
 pub mod interactive;
 pub mod remote;
+pub mod runtime;
+pub mod session_pool;
 
 pub use host::{
     ActiveDaemonSessionInfo, CodingDaemonSessionRunner, CodingTimerSource,
@@ -23,9 +25,30 @@ pub use interactive::{
     PromoteSessionResult, SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent, SessionKind,
     SessionProfile, SubscribePlan, SubscriberGuard, UnifiedSessionSummary,
 };
-pub use pi_daemon_kernel::*;
+pub use pi_daemon_store::*;
 pub use remote::{
-    BonjourAdvertisement, REMOTE_PROTOCOL_VERSION, RemoteGateway, RemoteGatewayConfig,
-    RemoteGatewayHandle, RemoteGatewayState, RemoteTlsConfig, ensure_self_signed_tls,
-    generate_self_signed_p256_pem,
+    BonjourAdvertisement, PairRedeemRateLimiter, REMOTE_PROTOCOL_VERSION, RemoteGateway,
+    RemoteGatewayConfig, RemoteGatewayHandle, RemoteGatewayState, RemoteTlsConfig,
+    ensure_self_signed_tls, generate_self_signed_p256_pem,
 };
+pub use runtime::{
+    BoundDaemonRuntime, DaemonControlContext, DaemonReloadController, DaemonRuntime,
+    DaemonRuntimeConfig, DaemonSessionHost, HostClaimOutcome, LiveEventSink, SpawnedDaemonRuntime,
+    StagedDaemonReload,
+    ipc::{
+        DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
+        DaemonIpcClient, DaemonPairReport, DaemonReloadReport, DaemonSessionEventStream,
+        DaemonSessionSummary, DaemonStatusReport, DaemonSteerReport, DaemonWikiRevisionSummary,
+        DaemonWorktreeInfo, IpcRequest, IpcResponse, SessionLeaseRelease, UnifiedSessionSnapshotV2,
+    },
+    supervisor::{
+        DEFAULT_HEALTHY_RESET_WINDOW, EXIT_ALREADY_RUNNING, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH,
+        EXIT_INVALID_INPUT, SupervisorOptions, WorkerExit, exit_code_for_daemon_error,
+        run_supervisor, run_supervisor_with_options,
+    },
+    webhook_channel::{
+        LOCAL_WEBHOOK_CHANNEL_ID, LocalWebhookChannelPlugin, LocalWebhookOptions,
+        WebhookInboundRequest,
+    },
+};
+pub use session_pool::SessionPool;
