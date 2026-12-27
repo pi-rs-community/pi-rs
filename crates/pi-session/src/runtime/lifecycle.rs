@@ -427,6 +427,11 @@ impl Generation {
             cached_context_tokens: arc_swap::ArcSwapOption::empty(),
             cache_warmer: Arc::new(super::cache_warmer::CacheWarmer::new(options.cache_warming)),
         });
+        session
+            .events
+            .bind_generation(crate::WeakGenerationHandle::from_weak(Arc::downgrade(
+                &session,
+            )));
         Self::install_session_turn_control(&session)?;
         bridge::attach(&session);
         Ok(session)
@@ -471,7 +476,7 @@ impl Drop for GenerationShutdownGuard<'_> {
         for subscription in &self.0.diagnostic_subscriptions {
             subscription.close();
         }
-        self.0.events.close_observers();
+        self.0.events.close_if_standalone();
         self.0.runtime.retire_plugin_context();
         self.0.runtime.agent().set_live_target_resolver(None);
         self.0.scope_context.store(None);
@@ -553,7 +558,6 @@ impl Generation {
         // flush and holds no activity-state, journal or observer registry lock.
         // Cancellation still takes the nonblocking Drop cleanup path.
         self.runtime.retire_plugin_context();
-        let _ = self.events.retire_observers().await;
     }
 
     pub(crate) fn is_closed(&self) -> bool {

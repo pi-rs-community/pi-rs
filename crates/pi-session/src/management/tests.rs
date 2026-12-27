@@ -1370,7 +1370,7 @@ async fn assert_cancelled_managed_replacement_finishes(phase: ReplacementPause) 
         .await
         .unwrap();
     let original = owner.current();
-    let mut replacements = owner.subscribe();
+    let mut replacements = owner.subscribe_generations();
 
     gates.pause_at(phase);
     let replacement = tokio::spawn({

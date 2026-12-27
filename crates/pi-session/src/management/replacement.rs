@@ -118,6 +118,7 @@ pub(crate) struct SessionSlot {
 
 pub(crate) struct SessionSlotInner {
     current: watch::Sender<Arc<Generation>>,
+    ring: Arc<crate::EventRingBuffer>,
     runtime_scope: std::sync::Mutex<Arc<LiveRuntimeScope>>,
     persistence: std::sync::Mutex<SessionPersistenceSnapshot>,
     owner_latch: Option<Arc<ManagedOwnerLatch>>,
@@ -191,6 +192,7 @@ impl Drop for CloseObservation<'_> {
         self.0.inner.current.send_modify(|_| {
             self.0.inner.state.closed.store(true, Ordering::Release);
         });
+        self.0.inner.ring.close();
     }
 }
 
@@ -518,11 +520,14 @@ impl SessionSlot {
         runtime_scope: Arc<LiveRuntimeScope>,
         persistence: SessionPersistenceSnapshot,
     ) -> Self {
+        session.events.mark_slot_managed();
+        let ring = session.events.ring();
         runtime_scope.enter_live(Arc::clone(&session));
         let (current, _) = watch::channel(session);
         Self {
             inner: Arc::new(SessionSlotInner {
                 current,
+                ring,
                 runtime_scope: std::sync::Mutex::new(runtime_scope),
                 persistence: std::sync::Mutex::new(persistence),
                 stop: owner_latch
@@ -561,12 +566,34 @@ impl SessionSlot {
             .clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Generation>> {
         self.inner.current.subscribe()
     }
 
+    pub(crate) fn subscribe_ring(
+        &self,
+        mode: crate::CursorDeliveryMode,
+    ) -> crate::SessionEventCursor {
+        let cursor = self.inner.ring.subscribe(mode);
+        self.session().publish_initial_fallback_notice();
+        cursor
+    }
+
     pub(super) fn observe(&self) -> super::SessionObservation {
-        super::SessionObservation::new(self.subscribe(), Arc::clone(&self.inner.state))
+        super::SessionObservation::from_cursor(
+            self.subscribe_ring(crate::CursorDeliveryMode::LossyUiReset),
+            self.session(),
+        )
+    }
+
+    pub(super) fn observe_lossless(&self) -> super::SessionObservation {
+        super::SessionObservation::from_cursor(
+            self.subscribe_ring(crate::CursorDeliveryMode::LosslessBackpressured {
+                high_watermark: 2_048,
+            }),
+            self.session(),
+        )
     }
 
     pub(crate) fn submission_abort_epoch(&self) -> Arc<AtomicU64> {
@@ -648,8 +675,6 @@ impl SessionSlot {
         persistence: SessionPersistenceSnapshot,
     ) {
         self.inner.current.send_modify(|current| {
-            // Replacement owns the manager's lifecycle gate. Publish the scope
-            // only with the validated generation, never while preparing its candidate.
             *self
                 .inner
                 .runtime_scope
@@ -661,10 +686,13 @@ impl SessionSlot {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = persistence;
             *current = Arc::clone(&next);
-            self.inner.state.epoch.fetch_add(1, Ordering::Release);
+            let next_epoch = self.inner.state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            next.events.adopt_shared_ring(
+                &self.inner.ring,
+                next_epoch,
+                GenerationHandle::new(Arc::clone(&next)),
+            );
         });
-        // Wake background tasks waiting across the reload barrier strictly after
-        // G2 has finished session_start activation AND subscribers see G2.
         runtime_scope.enter_live(next);
     }
 

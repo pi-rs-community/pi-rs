@@ -17,6 +17,7 @@ mod error;
 mod history;
 mod management;
 mod raw_json;
+mod ring_buffer;
 mod runtime;
 mod store;
 pub use error::SessionError;
@@ -24,10 +25,11 @@ pub use history::*;
 pub use store::{CommitReceipt, SessionStore};
 pub mod plugin;
 
-pub use runtime::{
-    GenerationHandle, SessionCatalog, SessionEventObserver, SessionEventObserverGuard,
-    SessionHistory, WeakGenerationHandle,
+pub use ring_buffer::{
+    CursorDeliveryMode, EVENT_RING_CAPACITY, EventRingBuffer, SessionEventCursor,
+    SessionStreamEvent, SessionStreamPayload, SessionStreamUpdate,
 };
+pub use runtime::{GenerationHandle, SessionCatalog, SessionHistory, WeakGenerationHandle};
 
 pub use management::{
     AllocatedSessionTarget, LiveRuntimeScopeId, NewSessionAllocationRequest,
@@ -51,8 +53,9 @@ pub use management::{IsolatedSessionObservation, IsolatedSessionUsageSnapshot};
 pub use management::{SessionObservation, SessionResetReason, SessionUpdate, SessionVersion};
 pub use runtime::events::{
     AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, AutoRetrySnapshot,
-    BashExecutionSnapshot, CompactionSnapshot, EntryAppendOrigin, QueueSnapshot, QueueUpdateOrigin,
-    QueuedMessageSnapshot, RevisionedAgentSessionEvent, SummarizationSource,
+    BashExecutionSnapshot, CompactionSnapshot, EntryAppendOrigin, GenerationEventReceiver,
+    QueueSnapshot, QueueUpdateOrigin, QueuedMessageSnapshot, RevisionedAgentSessionEvent,
+    SummarizationSource,
 };
 
 pub use management::{

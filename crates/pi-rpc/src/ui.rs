@@ -61,16 +61,27 @@ pub struct RpcUiBridge {
 
 impl RpcUiBridge {
     fn new(output: RpcOutput) -> Self {
+        Self::with_high_watermark(output, crate::events::RPC_EVENT_HIGH_WATERMARK)
+    }
+
+    pub(crate) fn with_high_watermark(output: RpcOutput, high_watermark: usize) -> Self {
         Self {
             state: Arc::default(),
-            events: crate::events::RpcEventStream::new(output.clone()),
+            events: crate::events::RpcEventStream::with_high_watermark(
+                output.clone(),
+                high_watermark,
+            ),
             output,
         }
     }
 
-    /// Install the event observer before this generation's startup hooks run.
+    /// Install the cross-generation event ring cursor before startup hooks run.
     pub fn bind_generation(&self, generation: &GenerationHandle) {
         self.events.bind(generation);
+    }
+
+    pub(crate) fn drain_pending_events(&self) -> Result<(), String> {
+        self.events.drain_pending()
     }
 
     pub(crate) async fn publication_barrier(
@@ -282,6 +293,7 @@ impl InteractiveApprovalPrompt for RpcUiBridge {
             id: id.clone(),
             state: self.state.clone(),
         };
+        let _ = self.events.drain_pending();
 
         tokio::select! {
             biased;
@@ -386,6 +398,7 @@ impl PluginUiBridge for RpcUiBridge {
             id: id.clone(),
             state: self.state.clone(),
         };
+        let _ = self.events.drain_pending();
         let answer = async {
             let mut result = result;
             tokio::select! {
@@ -458,6 +471,7 @@ impl PluginUiBridge for RpcUiBridge {
         };
         request["type"] = json!("extension_ui_request");
         request["id"] = json!(uuid::Uuid::now_v7().to_string());
+        self.events.drain_pending()?;
         self.output.enqueue(request)?;
         Ok(true)
     }
@@ -569,7 +583,15 @@ impl RpcConnection {
     }
 
     fn with_reader(reader: impl AsyncBufRead + Unpin + Send + 'static, output: RpcOutput) -> Self {
-        let bridge = Arc::new(RpcUiBridge::new(output));
+        Self::with_reader_and_watermark(reader, output, crate::events::RPC_EVENT_HIGH_WATERMARK)
+    }
+
+    pub(crate) fn with_reader_and_watermark(
+        reader: impl AsyncBufRead + Unpin + Send + 'static,
+        output: RpcOutput,
+        high_watermark: usize,
+    ) -> Self {
+        let bridge = Arc::new(RpcUiBridge::with_high_watermark(output, high_watermark));
         let (sender, commands) = mpsc::unbounded_channel();
         let reading = bridge.clone();
         let reader = tokio::spawn(async move {

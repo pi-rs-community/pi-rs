@@ -510,10 +510,19 @@ async fn dispatch_command(
             | RpcCommand::ContinueStopped { .. }
     ) {
         let command_name = name;
+        let bridge_for_receipt = ui_bridge;
+        let drain_before_receipt =
+            bridge_for_receipt.map(|b| b as *const crate::ui::RpcUiBridge as usize);
         prompt_output.map(|output| {
             let sent = sent.clone();
             let id = id.clone();
             let raw_id = raw_id.clone();
+            let _ = drain_before_receipt;
+            // Drain any pre-prompt ring events synchronously before creating the receipt
+            // so startup/prior events always precede the preflight response.
+            if let Some(b) = bridge_for_receipt {
+                let _ = b.drain_pending_events();
+            }
             Box::new(move |disposition| {
                 // The runtime invokes this before agent_start; enqueue here rather
                 // than after waking a separate command task. The writer owns I/O.

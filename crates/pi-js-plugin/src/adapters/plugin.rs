@@ -1419,7 +1419,7 @@ impl Plugin for JsPlugin {
                     continue;
                 }
             };
-            parsed.clone().into_core().apply(&mut result);
+            parsed.clone().into_core().apply(Arc::make_mut(&mut result));
             aggregate.merge(&parsed);
         }
         Ok(aggregate.into_core())

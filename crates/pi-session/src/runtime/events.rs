@@ -1,16 +1,18 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use pi_agent::AgentStateSnapshot;
 use pi_contract::NoticeLevel;
-use pi_core::{AgentEvent, Message, ThinkingLevel, Usage};
+use pi_core::{AbortSignal, AgentEvent, Message, ThinkingLevel, Usage};
 use pi_shell::{ShellResult, ShellStream};
-use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
-use super::observers::{EventObservers, SessionEventObserver, SessionEventObserverGuard};
-use crate::{CompactionReason, SharedSessionRecord};
-
-const DEFAULT_EVENT_CAPACITY: usize = 512;
+use crate::ring_buffer::{
+    CursorDeliveryMode, EventRingBuffer, SessionEventCursor, SessionStreamPayload,
+    SessionStreamUpdate,
+};
+use crate::{CompactionReason, GenerationHandle, SharedSessionRecord, WeakGenerationHandle};
 
 /// Why a history entry was appended. This is transient publication provenance,
 /// not a journal flag or a frontend-specific visibility policy.
@@ -232,20 +234,103 @@ pub struct RevisionedAgentSessionEvent {
     pub event: AgentSessionEvent,
 }
 
+/// Generation-pinned lossless cursor adapter over [`EventRingBuffer`].
+pub struct GenerationEventReceiver {
+    cursor: SessionEventCursor,
+    pinned_epoch: u64,
+    ended: bool,
+}
+
+impl GenerationEventReceiver {
+    pub fn try_recv(&mut self) -> Result<RevisionedAgentSessionEvent, TryRecvError> {
+        if self.ended {
+            return Err(TryRecvError::Closed);
+        }
+        loop {
+            match self.cursor.try_recv() {
+                Some(SessionStreamUpdate::Event(ev)) => {
+                    if ev.epoch != self.pinned_epoch {
+                        self.ended = true;
+                        return Err(TryRecvError::Closed);
+                    }
+                    if let SessionStreamPayload::Event(ref payload) = ev.payload {
+                        return Ok(RevisionedAgentSessionEvent {
+                            revision: ev.revision,
+                            run_id: ev.run_id.clone(),
+                            event: payload.clone(),
+                        });
+                    }
+                }
+                Some(SessionStreamUpdate::Reset { reason, .. }) => match reason {
+                    crate::SessionResetReason::Lagged { missed_events } => {
+                        return Err(TryRecvError::Lagged(missed_events));
+                    }
+                    crate::SessionResetReason::Replacement => {
+                        self.ended = true;
+                        return Err(TryRecvError::Closed);
+                    }
+                },
+                None => {
+                    if self.cursor.ring().is_closed() {
+                        self.ended = true;
+                        return Err(TryRecvError::Closed);
+                    }
+                    return Err(TryRecvError::Empty);
+                }
+            }
+        }
+    }
+
+    pub async fn recv(&mut self) -> Result<RevisionedAgentSessionEvent, RecvError> {
+        if self.ended {
+            return Err(RecvError::Closed);
+        }
+        loop {
+            match self.cursor.recv().await {
+                Some(SessionStreamUpdate::Event(ev)) => {
+                    if ev.epoch != self.pinned_epoch {
+                        self.ended = true;
+                        return Err(RecvError::Closed);
+                    }
+                    if let SessionStreamPayload::Event(ref payload) = ev.payload {
+                        return Ok(RevisionedAgentSessionEvent {
+                            revision: ev.revision,
+                            run_id: ev.run_id.clone(),
+                            event: payload.clone(),
+                        });
+                    }
+                }
+                Some(SessionStreamUpdate::Reset { reason, .. }) => match reason {
+                    crate::SessionResetReason::Lagged { missed_events } => {
+                        return Err(RecvError::Lagged(missed_events));
+                    }
+                    crate::SessionResetReason::Replacement => {
+                        self.ended = true;
+                        return Err(RecvError::Closed);
+                    }
+                },
+                None => {
+                    self.ended = true;
+                    return Err(RecvError::Closed);
+                }
+            }
+        }
+    }
+}
+
 /// A race-free initial snapshot plus the subsequent ordered event stream.
-///
-/// Receivers that observe `RecvError::Lagged` must call
-/// a fresh snapshot and resume after that revision.
 pub struct AgentSessionSubscription {
     pub snapshot: AgentSessionSnapshot,
-    pub events: broadcast::Receiver<RevisionedAgentSessionEvent>,
+    pub events: GenerationEventReceiver,
 }
 
 pub(crate) struct AgentSessionEventHub {
+    initial_snapshot: Arc<AgentSessionSnapshot>,
     snapshot: ArcSwap<AgentSessionSnapshot>,
+    ring: ArcSwap<EventRingBuffer>,
+    generation: ArcSwapOption<WeakGenerationHandle>,
+    owns_standalone_ring: AtomicBool,
     publish_lock: parking_lot::Mutex<()>,
-    sender: broadcast::Sender<RevisionedAgentSessionEvent>,
-    observers: Arc<EventObservers>,
 }
 
 impl AgentSessionEventHub {
@@ -256,25 +341,76 @@ impl AgentSessionEventHub {
         pending_recovery: Option<crate::PendingRecoverySummary>,
         suspended: Option<pi_core::SuspendReason>,
     ) -> Arc<Self> {
-        let (sender, _) = broadcast::channel(DEFAULT_EVENT_CAPACITY);
+        let initial = Arc::new(AgentSessionSnapshot {
+            revision: 0,
+            agent,
+            queue,
+            compaction: None,
+            auto_retry: None,
+            bash: None,
+            name,
+            activities: Vec::new(),
+            pending_recovery,
+            is_suspending: false,
+            suspended,
+        });
+        let ring = EventRingBuffer::new(Arc::clone(&initial));
         Arc::new(Self {
-            snapshot: ArcSwap::from_pointee(AgentSessionSnapshot {
-                revision: 0,
-                agent,
-                queue,
-                compaction: None,
-                auto_retry: None,
-                bash: None,
-                name,
-                activities: Vec::new(),
-                pending_recovery,
-                is_suspending: false,
-                suspended,
-            }),
+            initial_snapshot: Arc::clone(&initial),
+            snapshot: ArcSwap::new(initial),
+            ring: ArcSwap::new(ring),
+            generation: ArcSwapOption::empty(),
+            owns_standalone_ring: AtomicBool::new(true),
             publish_lock: parking_lot::Mutex::new(()),
-            sender,
-            observers: Arc::default(),
         })
+    }
+
+    pub(crate) fn bind_generation(&self, generation: WeakGenerationHandle) {
+        self.ring.load().set_generation(generation.clone());
+        self.generation.store(Some(Arc::new(generation)));
+    }
+
+    pub(crate) fn ring(&self) -> Arc<EventRingBuffer> {
+        self.ring.load_full()
+    }
+
+    pub(crate) fn mark_slot_managed(&self) {
+        self.owns_standalone_ring.store(false, Ordering::Release);
+        self.ring.load().clear_startup_overflow_retention();
+    }
+
+    pub(crate) fn adopt_shared_ring(
+        &self,
+        shared_ring: &Arc<EventRingBuffer>,
+        new_epoch: u64,
+        generation: GenerationHandle,
+    ) {
+        let _guard = self.publish_lock.lock();
+        self.owns_standalone_ring.store(false, Ordering::Release);
+        let startup_ring = self.ring.load_full();
+        let startup_events = startup_ring.drain_startup_events();
+        startup_ring.clear_startup_overflow_retention();
+        let latest_snapshot = self.snapshot.load_full();
+        shared_ring.clear_startup_overflow_retention();
+        shared_ring.adopt_generation_transition(
+            new_epoch,
+            Arc::clone(&self.initial_snapshot),
+            latest_snapshot,
+            generation.downgrade(),
+            startup_events,
+        );
+        self.ring.store(Arc::clone(shared_ring));
+    }
+
+    pub(crate) fn close_if_standalone(&self) {
+        if self.owns_standalone_ring.load(Ordering::Acquire) {
+            self.ring.load().close();
+        }
+    }
+
+    pub(crate) async fn wait_for_ring_capacity(&self, signal: &AbortSignal) -> Result<(), String> {
+        let ring = self.ring.load_full();
+        ring.wait_for_capacity(signal).await
     }
 
     pub(crate) fn clear_suspended(&self) {
@@ -285,7 +421,9 @@ impl AgentSessionEventHub {
             next.is_suspending = false;
             next.suspended = None;
             next.revision = next.revision.saturating_add(1);
-            self.snapshot.store(Arc::new(next));
+            let arc = Arc::new(next);
+            self.snapshot.store(Arc::clone(&arc));
+            self.ring.load().update_latest_snapshot(arc);
         }
     }
 
@@ -297,7 +435,9 @@ impl AgentSessionEventHub {
         let mut next = self.snapshot.load().as_ref().clone();
         next.pending_recovery = pending_recovery;
         next.revision = next.revision.saturating_add(1);
-        self.snapshot.store(Arc::new(next));
+        let arc = Arc::new(next);
+        self.snapshot.store(Arc::clone(&arc));
+        self.ring.load().update_latest_snapshot(arc);
     }
 
     /// Wait-free `O(1)` atomic load of the shared session snapshot.
@@ -317,42 +457,28 @@ impl AgentSessionEventHub {
         let mut next = self.snapshot.load().as_ref().clone();
         next.agent = agent;
         next.revision = next.revision.saturating_add(1);
-        self.snapshot.store(Arc::new(next));
+        let arc = Arc::new(next);
+        self.snapshot.store(Arc::clone(&arc));
+        self.ring.load().update_latest_snapshot(arc);
+    }
+
+    pub(crate) fn subscribe_cursor(&self, mode: CursorDeliveryMode) -> SessionEventCursor {
+        let ring = self.ring.load_full();
+        ring.subscribe(mode)
     }
 
     pub(crate) fn subscribe(&self) -> AgentSessionSubscription {
-        // Subscribe first. If a publish races before the snapshot read, the
-        // snapshot already contains it and the receiver contains a harmless
-        // duplicate revision. If it races after, the receiver contains the
-        // next revision.
-        let events = self.sender.subscribe();
-        let snapshot = self.snapshot();
-        AgentSessionSubscription { snapshot, events }
-    }
-
-    pub(crate) fn defer_observers(&self) -> super::observers::ObserverDispatchGuard {
-        self.observers.defer()
-    }
-
-    pub(crate) fn observe(
-        &self,
-        observer: Arc<dyn SessionEventObserver>,
-    ) -> SessionEventObserverGuard {
-        let _guard = self.publish_lock.lock();
-        let revision = self.snapshot.load().revision;
-        self.observers.register(observer, revision)
-    }
-
-    pub(crate) async fn flush_observers(&self, signal: pi_core::AbortSignal) -> Result<(), String> {
-        self.observers.flush(signal).await
-    }
-
-    pub(crate) async fn retire_observers(&self) -> Result<(), String> {
-        self.observers.retire().await
-    }
-
-    pub(crate) fn close_observers(&self) {
-        self.observers.close();
+        let cursor = self.subscribe_cursor(CursorDeliveryMode::LossyUiReset);
+        let snapshot = (**cursor.snapshot()).clone();
+        let pinned_epoch = cursor.epoch();
+        AgentSessionSubscription {
+            snapshot,
+            events: GenerationEventReceiver {
+                cursor,
+                pinned_epoch,
+                ended: false,
+            },
+        }
     }
 
     pub(crate) fn publish_plugin_error(&self, diagnostic: pi_contract::PluginDiagnostic) {
@@ -376,7 +502,9 @@ impl AgentSessionEventHub {
                 next.activities.push(activity);
             }
         }
-        self.snapshot.store(Arc::new(next));
+        let arc = Arc::new(next);
+        self.snapshot.store(Arc::clone(&arc));
+        self.ring.load().update_latest_snapshot(arc);
     }
 
     pub(crate) fn publish_activity(&self, activity: pi_contract::ActivitySnapshot) {
@@ -813,25 +941,21 @@ impl AgentSessionEventHub {
         run_id: Option<String>,
         update: impl FnOnce(&mut AgentSessionSnapshot),
     ) -> u64 {
-        let (revision, dispatch) = {
-            let _guard = self.publish_lock.lock();
-            let mut next = self.snapshot.load().as_ref().clone();
-            update(&mut next);
-            next.revision = next.revision.saturating_add(1);
-            let revision = next.revision;
-            self.snapshot.store(Arc::new(next));
-            let event = RevisionedAgentSessionEvent {
-                revision,
-                run_id: run_id.map(Arc::from),
-                event,
-            };
-            let dispatch = self.observers.enqueue(&event);
-            let _ = self.sender.send(event);
-            (revision, dispatch)
-        };
-        if dispatch {
-            self.observers.dispatch();
-        }
+        let _guard = self.publish_lock.lock();
+        let mut next = self.snapshot.load().as_ref().clone();
+        update(&mut next);
+        next.revision = next.revision.saturating_add(1);
+        let revision = next.revision;
+        let snapshot_arc = Arc::new(next);
+        self.snapshot.store(Arc::clone(&snapshot_arc));
+        let generation = self.generation.load().as_deref().cloned();
+        self.ring.load().publish_event(
+            snapshot_arc,
+            revision,
+            run_id.map(Arc::from),
+            generation,
+            event,
+        );
         revision
     }
 }
@@ -932,9 +1056,8 @@ mod tests {
     fn concurrent_publishers_preserve_revision_and_snapshot_order() {
         const WORKERS: usize = 8;
         const PER_WORKER: usize = 512;
-        let mut hub =
+        let hub =
             AgentSessionEventHub::new(agent_state(), None, QueueSnapshot::default(), None, None);
-        Arc::get_mut(&mut hub).unwrap().sender = broadcast::channel(WORKERS * PER_WORKER).0;
         let mut subscription = hub.subscribe();
         let barrier = std::sync::Barrier::new(WORKERS);
         std::thread::scope(|scope| {

@@ -107,15 +107,31 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         .to_string();
 
     let (sink, _) = pi_contract::ToolUpdateSink::channel();
-    let settled_wait = wait_tool
+    let mut settled_wait = wait_tool
         .execute(
-            context,
+            context.clone(),
             ToolCallId::new("sdk-wait-1"),
             raw_json_value(&json!({"targets": [agent_id], "mode": "all", "timeoutMs": 2000})),
             sink,
         )
         .await
         .unwrap();
+    if tool_details(&settled_wait)["agents"][0]["lastReport"].is_null() {
+        assert_eq!(
+            tool_details(&settled_wait)["messages"][0]["message"],
+            "SDK_CHILD_PING"
+        );
+        let (sink, _) = pi_contract::ToolUpdateSink::channel();
+        settled_wait = wait_tool
+            .execute(
+                context,
+                ToolCallId::new("sdk-wait-2"),
+                raw_json_value(&json!({"targets": [agent_id], "mode": "all", "timeoutMs": 2000})),
+                sink,
+            )
+            .await
+            .unwrap();
+    }
     assert_eq!(
         tool_details(&settled_wait)["agents"][0]["lastReport"]["summary"],
         "sdk turn one done"

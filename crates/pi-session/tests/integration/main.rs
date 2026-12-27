@@ -8,7 +8,7 @@ mod compaction_recovery;
 mod configuration;
 mod deferred_tools;
 mod environment;
-mod event_observers;
+mod event_ring_buffer;
 mod generation_freshness;
 mod generation_freshness_concurrency;
 mod in_run_compaction;

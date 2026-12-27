@@ -128,7 +128,7 @@ async fn run_observed_print_op<T>(
     operation: impl Future<Output = Result<T, SessionError>>,
     on_notice: &mut impl FnMut(String),
 ) -> Result<T, String> {
-    let mut observation = session.observe();
+    let mut observation = session.observe_lossless();
     tokio::pin!(operation);
     let mut observation_open = true;
     loop {

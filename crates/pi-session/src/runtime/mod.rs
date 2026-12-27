@@ -15,7 +15,6 @@ mod freshness;
 mod handle;
 mod lifecycle;
 mod navigation;
-mod observers;
 mod options;
 mod recovery;
 mod run;
@@ -32,7 +31,6 @@ pub use cache_warmer::{
     is_cache_warming_replayable,
 };
 pub use handle::{GenerationHandle, WeakGenerationHandle};
-pub use observers::{SessionEventObserver, SessionEventObserverGuard};
 pub use options::*;
 pub use shell::SessionShellExecutor;
 pub use views::{SessionCatalog, SessionHistory};
@@ -186,7 +184,7 @@ pub(crate) struct Generation {
     session_dispatch_context: SessionDispatchContext,
     lifecycle: SessionLifecycle,
     usage_recording_open: Arc<AtomicBool>,
-    events: Arc<AgentSessionEventHub>,
+    pub(crate) events: Arc<AgentSessionEventHub>,
     scope_activities: arc_swap::ArcSwapOption<ScopeActivityMirrorSlot>,
     scope_context: arc_swap::ArcSwapOption<pi_contract::ScopeContext>,
     activity: Arc<SessionActorHandle>,
@@ -414,38 +412,20 @@ impl Generation {
     }
 
     /// Atomically captures initial state and subscribes to subsequent product
-    /// events. Consumers should ignore revisions at or below the snapshot's
-    /// revision and refresh via [`Self::snapshot`] after receiver lag.
+    /// events pinned to this generation.
     pub fn subscribe(&self) -> crate::AgentSessionSubscription {
         let subscription = self.events.subscribe();
         self.publish_initial_fallback_notice();
         subscription
     }
 
-    /// Observe publications synchronously without the broadcast capacity/lag contract.
-    /// Retain the returned guard; callbacks run in revision order outside session locks.
-    pub fn observe_events(
-        &self,
-        observer: Arc<dyn SessionEventObserver>,
-    ) -> SessionEventObserverGuard {
-        let guard = self.events.observe(observer);
+    pub fn subscribe_cursor(&self, mode: crate::CursorDeliveryMode) -> crate::SessionEventCursor {
+        let cursor = self.events.subscribe_cursor(mode);
         self.publish_initial_fallback_notice();
-        guard
+        cursor
     }
 
-    /// Acknowledge observer delivery through the publications preceding this call.
-    /// Abort releases the producer but does not discard data already accepted by an observer.
-    pub(crate) async fn flush_events(
-        &self,
-        signal: pi_core::AbortSignal,
-    ) -> Result<(), crate::SessionError> {
-        self.events
-            .flush_observers(signal)
-            .await
-            .map_err(crate::SessionError::Runtime)
-    }
-
-    fn publish_initial_fallback_notice(&self) {
+    pub(crate) fn publish_initial_fallback_notice(&self) {
         if let Some(message) = self.initial_model_fallback_message.swap(None) {
             self.events
                 .publish_extension_notice((*message).clone(), crate::NoticeLevel::Warning);
@@ -453,9 +433,13 @@ impl Generation {
     }
 
     /// Publishes a transient, presentation-neutral notice from an extension.
-    /// The notice is delivered to active frontend subscribers and is not
-    /// written into the session store.
     pub fn notify_plugin(&self, message: String, level: crate::NoticeLevel) {
+        self.publish_plugin_notice(message, level);
+    }
+
+    pub async fn notify_plugin_async(&self, message: String, level: crate::NoticeLevel) {
+        let (_abort, signal) = pi_core::AbortHandle::new();
+        let _ = self.events.wait_for_ring_capacity(&signal).await;
         self.publish_plugin_notice(message, level);
     }
 

@@ -3929,6 +3929,7 @@ name = "pi-rpc"
 version = "1.0.6"
 dependencies = [
  "async-trait",
+ "parking_lot",
  "pi-agent",
  "pi-contract",
  "pi-core",

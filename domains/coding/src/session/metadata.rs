@@ -1,6 +1,6 @@
 //! Coding-domain session metadata keys and legacy tree-entry helpers.
 
-use pi_session::{HistoryError, SessionHeader};
+use pi::session::{HistoryError, SessionHeader};
 
 pub const CODING_PARENT_SESSION_METADATA_KEY: &str = "pi.coding-agent.parentSession";
 pub const CODING_LEGACY_METADATA_PREFIX: &str = "pi.coding-agent.legacy";

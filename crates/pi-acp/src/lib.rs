@@ -744,7 +744,7 @@ impl AcpState {
         })];
         let (_sync_guard, mut observation_sync) =
             ActiveObservationSync::arm(&managed.observation_sync);
-        let mut observation = managed.session.observe();
+        let mut observation = managed.session.observe_lossless();
         let mut tool_origins = tool_origins_for(&observation.current_generation());
         let prompt = managed.session.run_messages(messages);
         tokio::pin!(prompt);

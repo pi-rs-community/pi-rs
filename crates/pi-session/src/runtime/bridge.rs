@@ -29,7 +29,10 @@ pub(super) fn attach(session: &Arc<Generation>) {
                     if !events.publish_agent_message_update(event, || agent.state()) {
                         return Ok(());
                     }
-                    events.flush_observers(signal).await.map_err(EventError)?;
+                    events
+                        .wait_for_ring_capacity(&signal)
+                        .await
+                        .map_err(EventError)?;
                     return Ok(());
                 }
                 if matches!(event, AgentEvent::ToolExecutionUpdate { .. }) {
@@ -37,7 +40,10 @@ pub(super) fn attach(session: &Arc<Generation>) {
                         return Ok(());
                     }
                     events.publish_tool_execution_update(event);
-                    events.flush_observers(signal).await.map_err(EventError)?;
+                    events
+                        .wait_for_ring_capacity(&signal)
+                        .await
+                        .map_err(EventError)?;
                     return Ok(());
                 }
                 let Some(state) = agent.state() else {
@@ -104,7 +110,10 @@ pub(super) fn attach(session: &Arc<Generation>) {
                         );
                     }
                 }
-                events.flush_observers(signal).await.map_err(EventError)?;
+                events
+                    .wait_for_ring_capacity(&signal)
+                    .await
+                    .map_err(EventError)?;
                 Ok(())
             }
         },

@@ -149,9 +149,12 @@ fn streamed_turn(deltas: usize) -> ScriptedTurn {
 
 #[tokio::test]
 async fn a_lagged_stream_subscription_recovers_from_the_current_snapshot() {
-    let session = Session::ephemeral(runtime([streamed_turn(2_048)]), Default::default())
-        .await
-        .unwrap();
+    let session = Session::ephemeral(
+        runtime([streamed_turn(pi_session::EVENT_RING_CAPACITY + 64)]),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let mut subscription = session.subscribe_run();
     session
         .prompt("stream past the receiver capacity")

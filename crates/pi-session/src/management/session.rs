@@ -22,11 +22,11 @@ use super::{
 };
 use crate::runtime::{ActivityPhase, DeliveryPlan, Generation, SessionDelivery, SessionSubmission};
 use crate::{
-    AgentMessage, AgentSessionSnapshot, AgentSessionSubscription, ForkPosition, GenerationHandle,
-    NoticeLevel, OpenedJournal, PendingRecoverySummary, PromptDisposition, PromptOutcome,
-    ReplayOptions, ResumeOutcome, SessionCatalog, SessionError, SessionEventObserver,
-    SessionEventObserverGuard, SessionHistory, SessionInput, SessionLocation, SessionOptions,
-    SessionRuntimeInventory, SessionStore, ShellExecutionOptions,
+    AgentMessage, AgentSessionSnapshot, AgentSessionSubscription, CursorDeliveryMode, ForkPosition,
+    GenerationHandle, NoticeLevel, OpenedJournal, PendingRecoverySummary, PromptDisposition,
+    PromptOutcome, ReplayOptions, ResumeOutcome, SessionCatalog, SessionError, SessionEventCursor,
+    SessionHistory, SessionInput, SessionLocation, SessionOptions, SessionRuntimeInventory,
+    SessionStore, ShellExecutionOptions,
 };
 
 impl Session {
@@ -100,37 +100,29 @@ impl Session {
 
     /// Watches replacements and final closure of the handle.
     #[cfg(test)]
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Generation>> {
+    pub(crate) fn subscribe_generations(&self) -> watch::Receiver<Arc<Generation>> {
         self.slot.subscribe()
     }
 
-    /// Observes product events across new, resume, fork and reload, with state
-    /// resets on replacement or lag and termination after final closure.
+    /// Subscribes an [`EventRingBuffer`] cursor across all generations of this session.
+    pub fn subscribe(&self, mode: CursorDeliveryMode) -> SessionEventCursor {
+        self.slot.subscribe_ring(mode)
+    }
+
+    /// Observes product events across new, resume, fork and reload using [`CursorDeliveryMode::LossyUiReset`].
     pub fn observe(&self) -> SessionObservation {
         self.slot.observe()
     }
 
+    /// Observes product events across new, resume, fork and reload using [`CursorDeliveryMode::LosslessBackpressured`].
+    pub fn observe_lossless(&self) -> SessionObservation {
+        self.slot.observe_lossless()
+    }
+
     /// Captures the current snapshot and subscribes to subsequent product events
     /// pinned to the current generation.
-    ///
-    /// Unlike [`Self::observe`], this subscription does not follow managed
-    /// replacements (`new_session`, `resume_session`, `fork_session`, `reload`).
     pub fn subscribe_run(&self) -> AgentSessionSubscription {
         self.current().subscribe()
-    }
-
-    /// Observes publications synchronously on the current generation without
-    /// broadcast lag. Retain the returned guard.
-    pub fn observe_events(
-        &self,
-        observer: Arc<dyn SessionEventObserver>,
-    ) -> SessionEventObserverGuard {
-        self.current().observe_events(observer)
-    }
-
-    /// Acknowledges observer delivery through the publications preceding this call.
-    pub async fn flush_events(&self, signal: pi_core::AbortSignal) -> Result<(), SessionError> {
-        self.current().flush_events(signal).await
     }
 
     pub fn id(&self) -> String {
@@ -480,6 +472,12 @@ impl Session {
     /// Publishes a transient, presentation-neutral notice from an extension.
     pub fn notify_plugin(&self, message: String, level: NoticeLevel) {
         self.current().notify_plugin(message, level);
+    }
+
+    /// Publishes a transient notice and awaits [`EventRingBuffer`] batch backpressure if any
+    /// lossless subscriber has reached its `high_watermark`.
+    pub async fn notify_plugin_async(&self, message: String, level: NoticeLevel) {
+        self.current().notify_plugin_async(message, level).await;
     }
 
     pub(crate) async fn dispatch_message(

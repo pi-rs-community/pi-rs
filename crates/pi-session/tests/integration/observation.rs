@@ -233,7 +233,7 @@ async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
         .await
         .unwrap();
     let mut observation = handle.observe();
-    for index in 0..1024 {
+    for index in 0..(pi_session::EVENT_RING_CAPACITY + 64) {
         handle.notify_plugin(format!("notice {index}"), NoticeLevel::Info);
     }
     handle

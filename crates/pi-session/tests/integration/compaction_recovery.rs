@@ -155,13 +155,18 @@ fn response(reason: StopReason, usage: Usage) -> ScriptedTurn {
     ])
 }
 
-#[derive(Default)]
-struct Events(Mutex<Vec<pi_session::AgentSessionEvent>>);
-impl pi_session::SessionEventObserver for Events {
-    fn on_event(&self, event: &pi_session::RevisionedAgentSessionEvent) -> Result<(), String> {
-        self.0.lock().unwrap().push(event.event.clone());
-        Ok(())
+fn collect_events(
+    cursor: &mut pi_session::SessionEventCursor,
+) -> Vec<pi_session::AgentSessionEvent> {
+    let mut out = Vec::new();
+    while let Some(update) = cursor.try_recv() {
+        if let pi_session::SessionStreamUpdate::Event(ev) = update
+            && let pi_session::SessionStreamPayload::Event(ref payload) = ev.payload
+        {
+            out.push(payload.clone());
+        }
     }
+    out
 }
 
 #[tokio::test]
@@ -189,8 +194,12 @@ async fn early_length_stops_recover_once_even_far_below_the_context_threshold() 
         false,
     )
     .await;
-    let events = Arc::new(Events::default());
-    let _subscription = harness.session.observe_events(events.clone());
+    let mut cursor =
+        harness
+            .session
+            .subscribe(pi_session::CursorDeliveryMode::LosslessBackpressured {
+                high_watermark: 256,
+            });
     harness.session.prompt("seed history").await.unwrap();
     harness.session.prompt("finish work").await.unwrap();
     assert_eq!(harness.provider.requests().len(), 3);
@@ -198,7 +207,8 @@ async fn early_length_stops_recover_once_even_far_below_the_context_threshold() 
         *harness.reasons.lock().unwrap(),
         [(CompactionReason::Overflow, true)]
     );
-    assert!(events.0.lock().unwrap().iter().any(|event| matches!(event,
+    let events = collect_events(&mut cursor);
+    assert!(events.iter().any(|event| matches!(event,
         pi_session::AgentSessionEvent::CompactionEnd { error_message: Some(message), will_retry: false, .. }
             if message == "Truncated response recovery failed after one compact-and-retry attempt.")));
 }
@@ -444,69 +454,163 @@ async fn pre_prompt_recovery_does_not_continue_the_old_turn() {
     );
 }
 
-struct AbortAtStart(WeakSession);
-impl pi_session::SessionEventObserver for AbortAtStart {
-    fn on_event(&self, event: &pi_session::RevisionedAgentSessionEvent) -> Result<(), String> {
-        if matches!(
-            event.event,
-            pi_session::AgentSessionEvent::CompactionStart { .. }
-        ) && let Some(session) = self.0.upgrade()
+struct AbortCompactionPolicy {
+    target: Mutex<Option<WeakSession>>,
+}
+
+impl pi_session::SessionCompactionPolicy for AbortCompactionPolicy {
+    fn prepare(
+        &self,
+        _path_entries: &[pi_session::SharedSessionRecord],
+        _preparation: &mut pi_session::CompactionPreparation,
+    ) {
+        if let Some(weak) = self.target.lock().unwrap().as_ref()
+            && let Some(session) = weak.upgrade()
         {
             session.compaction().abort();
         }
-        Ok(())
     }
 }
 
 #[tokio::test]
 async fn cancellation_from_compaction_start_prevents_hooks_and_summary_requests() {
-    let harness = Harness::new([ScriptedTurn::Text("previous response".into())], false).await;
-    harness.session.prompt("seed history").await.unwrap();
-    let _observer = harness
-        .session
-        .observe_events(Arc::new(AbortAtStart(harness.session.downgrade())));
+    let repo = InMemorySessionRepository::new();
+    let plugin = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("previous response".into())]);
+    let provider = plugin.provider();
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let policy = Arc::new(AbortCompactionPolicy {
+        target: Mutex::new(None),
+    });
+    let runtime = PiRuntime::builder()
+        .provider(plugin)
+        .provider(Catalog)
+        .plugin(pi_test_support::TestToolsPlugin::new())
+        .plugin(SummaryHook {
+            reasons: reasons.clone(),
+            cancel: false,
+        })
+        .build()
+        .unwrap();
+    let session = Session::create_standalone(
+        runtime,
+        SessionPersistenceConfig::Journal(
+            repo.create(&pi_session::SessionHeader::new("session"))
+                .await
+                .unwrap(),
+        ),
+        SessionOptions::default()
+            .context_window(100_000)
+            .compaction_policy(policy.clone())
+            .compaction(CompactionSettings {
+                reserve_tokens: 100,
+                keep_recent_tokens: 1,
+                ..CompactionSettings::default()
+            })
+            .retry(AutoRetrySettings {
+                enabled: false,
+                ..AutoRetrySettings::default()
+            }),
+    )
+    .await
+    .unwrap();
+    session.prompt("seed history").await.unwrap();
+    *policy.target.lock().unwrap() = Some(session.downgrade());
     assert!(matches!(
-        harness.session.compaction().compact(None).await,
+        session.compaction().compact(None).await,
         Err(pi_session::SessionError::Cancelled(_))
     ));
-    assert!(harness.reasons.lock().unwrap().is_empty());
-    assert_eq!(harness.provider.requests().len(), 1);
-    assert!(harness.session.is_idle());
+    assert!(reasons.lock().unwrap().is_empty());
+    assert_eq!(provider.requests().len(), 1);
+    assert!(session.is_idle());
 }
 
-struct AbortOnAssistantEnd(WeakSession);
-impl pi_session::SessionEventObserver for AbortOnAssistantEnd {
-    fn on_event(&self, event: &pi_session::RevisionedAgentSessionEvent) -> Result<(), String> {
-        if matches!(&event.event, pi_session::AgentSessionEvent::Agent(event)
-            if matches!(event.as_ref(), pi_core::AgentEvent::MessageEnd { message: Message::Assistant(_) }))
-            && let Some(session) = self.0.upgrade()
+struct AbortOnAssistantEndPlugin(Mutex<Option<WeakSession>>);
+
+#[pi_contract::plugin]
+impl Plugin for AbortOnAssistantEndPlugin {
+    fn id(&self) -> PluginId {
+        PluginId::new("abort-on-assistant-end")
+    }
+
+    async fn message_end(
+        &self,
+        _context: pi_contract::AgentPluginContext,
+        event: pi_contract::MessageEndEvent,
+    ) -> Result<pi_contract::MessageEndPatch, PluginError> {
+        if matches!(event.message, Message::Assistant(_))
+            && let Some(weak) = self.0.lock().unwrap().as_ref()
+            && let Some(session) = weak.upgrade()
         {
             session.abort();
         }
-        Ok(())
+        Ok(pi_contract::MessageEndPatch::default())
     }
 }
 
 #[tokio::test]
 async fn abort_at_message_end_never_starts_post_run_compaction() {
-    let harness = Harness::new(
-        [response(
-            StopReason::Stop,
-            Usage {
-                input: 100_001,
-                ..Default::default()
-            },
-        )],
-        false,
+    let repo = InMemorySessionRepository::new();
+    let plugin = ScriptedProviderPlugin::scripted([response(
+        StopReason::Stop,
+        Usage {
+            input: 100_001,
+            ..Default::default()
+        },
+    )]);
+    let provider = plugin.provider();
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let abort_plugin = Arc::new(AbortOnAssistantEndPlugin(Mutex::new(None)));
+    struct SharedAbortPlugin(Arc<AbortOnAssistantEndPlugin>);
+    #[pi_contract::plugin]
+    impl Plugin for SharedAbortPlugin {
+        fn id(&self) -> PluginId {
+            self.0.id()
+        }
+        async fn message_end(
+            &self,
+            context: pi_contract::AgentPluginContext,
+            event: pi_contract::MessageEndEvent,
+        ) -> Result<pi_contract::MessageEndPatch, PluginError> {
+            self.0.message_end(context, event).await
+        }
+    }
+    let runtime = PiRuntime::builder()
+        .provider(plugin)
+        .provider(Catalog)
+        .plugin(pi_test_support::TestToolsPlugin::new())
+        .plugin(SharedAbortPlugin(abort_plugin.clone()))
+        .plugin(SummaryHook {
+            reasons: reasons.clone(),
+            cancel: false,
+        })
+        .build()
+        .unwrap();
+    let session = Session::create_standalone(
+        runtime,
+        SessionPersistenceConfig::Journal(
+            repo.create(&pi_session::SessionHeader::new("session"))
+                .await
+                .unwrap(),
+        ),
+        SessionOptions::default()
+            .context_window(100_000)
+            .compaction(CompactionSettings {
+                reserve_tokens: 100,
+                keep_recent_tokens: 1,
+                ..CompactionSettings::default()
+            })
+            .retry(AutoRetrySettings {
+                enabled: false,
+                ..AutoRetrySettings::default()
+            }),
     )
-    .await;
-    let _observer = harness
-        .session
-        .observe_events(Arc::new(AbortOnAssistantEnd(harness.session.downgrade())));
-    harness.session.prompt("work").await.unwrap();
-    assert!(harness.reasons.lock().unwrap().is_empty());
-    assert_eq!(harness.provider.requests().len(), 1);
-    assert!(harness.session.is_idle());
+    .await
+    .unwrap();
+    *abort_plugin.0.lock().unwrap() = Some(session.downgrade());
+    session.prompt("work").await.unwrap();
+    assert!(reasons.lock().unwrap().is_empty());
+    assert_eq!(provider.requests().len(), 1);
+    assert!(session.is_idle());
 }
 
 struct PausedSummary {

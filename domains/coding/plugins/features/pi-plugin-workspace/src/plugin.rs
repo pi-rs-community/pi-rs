@@ -562,14 +562,14 @@ impl Plugin for WorkspacePlugin {
             return Ok(ToolResultPatch::default());
         }
 
-        let mut content = event.result.content;
+        let mut content = event.result.content.clone();
         content.push(ContentBlock::Text(TextContent::new(
             render_lazy_context_files(&root.name, &new_files),
         )));
 
         Ok(ToolResultPatch {
             content: Some(content),
-            structured_content: event.result.structured_content,
+            structured_content: event.result.structured_content.clone(),
             ..ToolResultPatch::default()
         })
     }

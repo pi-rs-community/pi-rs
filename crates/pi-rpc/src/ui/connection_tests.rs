@@ -19,10 +19,21 @@ use tokio::sync::Notify;
 use super::*;
 
 fn connection(capacity: usize) -> (RpcConnection, DuplexStream, BufReader<DuplexStream>) {
+    connection_with_watermark(capacity, crate::events::RPC_EVENT_HIGH_WATERMARK)
+}
+
+fn connection_with_watermark(
+    capacity: usize,
+    high_watermark: usize,
+) -> (RpcConnection, DuplexStream, BufReader<DuplexStream>) {
     let (input, reader) = tokio::io::duplex(256);
     let (writer, output) = tokio::io::duplex(capacity);
     (
-        RpcConnection::with_reader(BufReader::new(reader), RpcOutput::with_writer(writer)),
+        RpcConnection::with_reader_and_watermark(
+            BufReader::new(reader),
+            RpcOutput::with_writer(writer),
+            high_watermark,
+        ),
         input,
         BufReader::new(output),
     )
@@ -517,78 +528,118 @@ async fn eof_during_graceful_publication_fence_releases_old_observer_leases() {
 }
 
 async fn replacement_tail(cancel: bool) {
-    struct Gate {
-        entered: std::sync::mpsc::Sender<()>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    struct ShutdownPause {
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
     }
-    #[async_trait]
-    impl pi_session::SessionEventObserver for Gate {
-        fn on_event(&self, event: &pi_session::RevisionedAgentSessionEvent) -> Result<(), String> {
-            if matches!(&event.event, pi_session::AgentSessionEvent::PluginNotice { message, .. } if message == "held")
-            {
-                self.entered.send(()).map_err(|e| e.to_string())?;
-                self.release
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .map_err(|e| e.to_string())?;
+    #[pi_contract::plugin]
+    impl Plugin for ShutdownPause {
+        fn id(&self) -> PluginId {
+            PluginId::new("shutdown-pause")
+        }
+        async fn session_shutdown(
+            &self,
+            _: &SessionPluginContext,
+            _: &SessionShutdownEvent,
+        ) -> Result<(), PluginError> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
             }
             Ok(())
         }
     }
+
     let (connection, mut input, mut output) = connection(16 * 1024);
-    let queued = Arc::new(Notify::new());
-    let (manager, session) =
-        managed_with_turns(connection.ui_bridge(), 1, vec![], Some(queued.clone())).await;
+    let bridge = connection.ui_bridge();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let armed_plugin = armed.clone();
+    let entered_plugin = entered.clone();
+    let release_plugin = release.clone();
+    let shutdown_queued = Arc::new(Notify::new());
+    let shutdown_plugin = shutdown_queued.clone();
+
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let bridge = bridge.clone();
+        let armed_plugin = armed_plugin.clone();
+        let entered_plugin = entered_plugin.clone();
+        let release_plugin = release_plugin.clone();
+        let shutdown_plugin = shutdown_plugin.clone();
+        async move {
+            let context = Arc::new(pi_session::PiPluginContext::new(
+                pi_contract::PresentationMode::Rpc,
+                pi_session::PluginContextBinding::new(),
+            ));
+            let runtime = PiRuntime::builder()
+                .plugin_context(context.clone())
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .plugin(StartupBurst {
+                    count: 1,
+                    shutdown: Some(shutdown_plugin),
+                })
+                .plugin(ShutdownPause {
+                    armed: armed_plugin,
+                    entered: entered_plugin,
+                    release: release_plugin,
+                })
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            Ok(
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(context)
+                    .bind_generation(move |generation| {
+                        bridge.bind_generation(&generation);
+                    }),
+            )
+        }
+    });
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
     assert_eq!(record(&mut output).await["message"], "startup:0");
     let old = session.current_generation();
-    let (entered, entering) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    // RPC was registered first. This observer freezes a legal concurrent
-    // publication after RPC accepted E1, without holding any session lock.
-    let gate = Arc::new(Gate {
-        entered,
-        release: Mutex::new(released),
-    });
-    let _guard = old.observe_events(gate.clone());
-    let publishing = session.clone();
-    let producer =
-        std::thread::spawn(move || publishing.notify_plugin("held".into(), NoticeLevel::Info));
-    entering.recv_timeout(Duration::from_secs(5)).unwrap();
-    let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
+    let old_weak = old.downgrade();
+    session.notify_plugin("held".into(), NoticeLevel::Info);
+
+    let running = tokio::spawn(crate::rpc::run_connection(
+        session.clone(),
+        export_html,
+        connection,
+    ));
     input
         .write_all(b"{\"id\":\"replace\",\"type\":\"new_session\"}\n")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), queued.notified())
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
     if cancel {
-        assert!(
-            !old.is_closed(),
-            "normal retirement did not wait for its published tail"
-        );
         input.shutdown().await.unwrap();
         let finished = tokio::time::timeout(Duration::from_secs(5), running).await;
-        release.send(()).unwrap();
-        producer.join().unwrap();
+        release.notify_waiters();
         finished.unwrap().unwrap().unwrap();
-        // Managed replacement is complete-on-drop: disposal joins its transaction
-        // after the external callback is released, rather than rolling it back.
         tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
             .await
             .unwrap()
             .unwrap();
         assert!(old.is_closed());
-        assert_eq!(
-            Arc::strong_count(&gate),
-            1,
-            "disposal after EOF retained an old observer"
+        drop(old);
+        drop(session);
+        assert!(
+            old_weak.upgrade().is_none(),
+            "disposal after EOF retained a generation reference in RpcEventStream"
         );
         return;
     }
-    release.send(()).unwrap();
-    producer.join().unwrap();
+    release.notify_waiters();
     assert_eq!(record(&mut output).await["message"], "held");
     assert_eq!(record(&mut output).await["message"], "shutdown-tail");
     assert_eq!(record(&mut output).await["message"], "startup:0");
@@ -596,10 +647,10 @@ async fn replacement_tail(cancel: bool) {
         record(&mut output).await,
         json!({"id":"replace","type":"response","command":"new_session","success":true,"data":{"cancelled":false}})
     );
-    assert_eq!(
-        Arc::strong_count(&gate),
-        1,
-        "normal retirement retained an old observer"
+    drop(old);
+    assert!(
+        old_weak.upgrade().is_none(),
+        "normal retirement retained an old generation reference in RpcEventStream"
     );
     input.shutdown().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), running)
@@ -742,7 +793,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
             Ok(())
         }
     }
-    let (connection, mut input, mut output) = connection(1);
+    let (connection, mut input, mut output) = connection_with_watermark(1, 1);
     let bridge = connection.ui_bridge();
     let factory_bridge = bridge.clone();
     let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
@@ -894,7 +945,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
 
 #[tokio::test]
 async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releases_it() {
-    let (connection, _input, output) = connection(1);
+    let (connection, _input, output) = connection_with_watermark(1, 1);
     let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
@@ -923,7 +974,7 @@ async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releas
     );
     assert!(
         provider.requests().is_empty(),
-        "agent requested a provider before stdout acknowledged agent_start"
+        "agent requested a provider after hitting ring high_watermark while stdout was backpressured"
     );
     drop(output); // Input remains open; this is stdout failure, not stdin EOF.
     let _outcome = tokio::time::timeout(Duration::from_secs(5), running)

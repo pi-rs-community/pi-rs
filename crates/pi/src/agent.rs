@@ -790,7 +790,9 @@ fn spawn_prompt_stream(
 ) -> PromptStream {
     let (tx, rx) = mpsc::unbounded_channel();
     let (cancel_on_drop, signal) = AbortHandle::new();
-    let mut subscription = session.subscribe_run();
+    let mut cursor = session.subscribe(pi_session::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 2_048,
+    });
 
     tokio::spawn(async move {
         let result = {
@@ -802,14 +804,20 @@ fn spawn_prompt_stream(
             loop {
                 tokio::select! {
                     biased;
-                    rev = subscription.events.recv() => {
-                        if let Ok(rev) = rev {
-                            emit_prompt_stream_event(&tx, rev.event);
+                    update = cursor.recv() => {
+                        if let Some(pi_session::SessionStreamUpdate::Event(ev)) = update
+                            && let pi_session::SessionStreamPayload::Event(ref payload) = ev.payload
+                        {
+                            emit_prompt_stream_event(&tx, payload.clone());
                         }
                     }
                     res = &mut prompt_fut => {
-                        while let Ok(rev) = subscription.events.try_recv() {
-                            emit_prompt_stream_event(&tx, rev.event);
+                        while let Some(update) = cursor.try_recv() {
+                            if let pi_session::SessionStreamUpdate::Event(ev) = update
+                                && let pi_session::SessionStreamPayload::Event(ref payload) = ev.payload
+                            {
+                                emit_prompt_stream_event(&tx, payload.clone());
+                            }
                         }
                         break res;
                     }

@@ -641,7 +641,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
         ))
         .await
         .unwrap();
-    let mut changes = session.subscribe();
+    let mut changes = session.subscribe_generations();
     let first = session.current();
     first.store().materialize().await.unwrap();
 
@@ -1941,19 +1941,17 @@ async fn generation_handle_exposes_read_only_identity_location_and_observers() {
     );
     assert!(weak.ptr_eq(&handle.downgrade()));
 
-    let seen = Arc::new(AtomicUsize::new(0));
-    struct CountObserver(Arc<AtomicUsize>);
-    impl crate::SessionEventObserver for CountObserver {
-        fn on_event(&self, _event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        }
-    }
-    let _guard = handle.observe_events(Arc::new(CountObserver(Arc::clone(&seen))));
+    let mut cursor = handle.subscribe(crate::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 256,
+    });
     session
         .current()
         .notify_plugin("ping".into(), crate::NoticeLevel::Info);
-    assert_eq!(seen.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        cursor.try_recv(),
+        Some(crate::SessionStreamUpdate::Event(ev))
+            if matches!(&ev.payload, crate::SessionStreamPayload::Event(crate::AgentSessionEvent::PluginNotice { message, .. }) if message == "ping")
+    ));
 
     manager.shutdown().await.unwrap();
     assert!(handle.is_closed());
@@ -1999,30 +1997,32 @@ async fn explicit_replacement_cancels_submission_waiting_on_activity_gate() {
         .await
         .unwrap();
     let gen1 = session.current_generation();
-    let started = Arc::new(tokio::sync::Notify::new());
-    struct AgentStartObserver(Arc<tokio::sync::Notify>);
-    impl crate::SessionEventObserver for AgentStartObserver {
-        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-            if matches!(
-                &event.event,
-                crate::AgentSessionEvent::Agent(agent)
-                    if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
-            ) {
-                self.0.notify_one();
-            }
-            Ok(())
-        }
-    }
-    let _observer = gen1.observe_events(Arc::new(AgentStartObserver(Arc::clone(&started))));
+    let mut cursor = gen1.subscribe(crate::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 256,
+    });
 
     let active_run = tokio::spawn({
         let session = session.clone();
         async move { session.prompt("hold gen1 busy").await }
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
-        .await
-        .expect("gen1 started active run");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(update) = cursor.recv().await {
+            if matches!(
+                update,
+                crate::SessionStreamUpdate::Event(ref ev)
+                    if matches!(
+                        &ev.payload,
+                        crate::SessionStreamPayload::Event(crate::AgentSessionEvent::Agent(agent))
+                            if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
+                    )
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("gen1 started active run");
 
     let waiting_submission = tokio::spawn({
         let session = session.clone();
@@ -2106,31 +2106,31 @@ async fn shutdown_cancels_submission_waiting_on_activity_gate() {
         .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    let started = Arc::new(tokio::sync::Notify::new());
-    struct AgentStartObserver(Arc<tokio::sync::Notify>);
-    impl crate::SessionEventObserver for AgentStartObserver {
-        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-            if matches!(
-                &event.event,
-                crate::AgentSessionEvent::Agent(agent)
-                    if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
-            ) {
-                self.0.notify_one();
-            }
-            Ok(())
-        }
-    }
-    let _observer = session
-        .current_generation()
-        .observe_events(Arc::new(AgentStartObserver(Arc::clone(&started))));
+    let mut cursor = session.subscribe(crate::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 256,
+    });
 
     let active_run = tokio::spawn({
         let session = session.clone();
         async move { session.prompt("hold busy until shutdown").await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
-        .await
-        .expect("active run started");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(update) = cursor.recv().await {
+            if matches!(
+                update,
+                crate::SessionStreamUpdate::Event(ref ev)
+                    if matches!(
+                        &ev.payload,
+                        crate::SessionStreamPayload::Event(crate::AgentSessionEvent::Agent(agent))
+                            if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
+                    )
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("active run started");
 
     let waiting_submission = tokio::spawn({
         let session = session.clone();
@@ -2300,23 +2300,6 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
         }
     }
 
-    struct ErrorNoticeObserver(tokio::sync::watch::Sender<usize>);
-
-    impl crate::SessionEventObserver for ErrorNoticeObserver {
-        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-            if matches!(
-                event.event,
-                crate::AgentSessionEvent::PluginNotice {
-                    level: crate::NoticeLevel::Error,
-                    ..
-                }
-            ) {
-                self.0.send_modify(|count| *count += 1);
-            }
-            Ok(())
-        }
-    }
-
     let revision = Arc::new(AtomicUsize::new(0));
     let builds = Arc::new(AtomicUsize::new(0));
     let pause_next = Arc::new(AtomicBool::new(false));
@@ -2324,7 +2307,6 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
     let release_refresh = Arc::new(tokio::sync::Notify::new());
     let (agent_end_tx, mut agent_end_rx) = tokio::sync::watch::channel(0usize);
     let (error_notice_tx, mut error_notice_rx) = tokio::sync::watch::channel(0usize);
-    let observer_guards = Arc::new(StdMutex::new(Vec::<crate::SessionEventObserverGuard>::new()));
     let contexts = Arc::new(StdMutex::new(Vec::<Arc<crate::PiPluginContext>>::new()));
     let binding = crate::PluginContextBinding::new();
 
@@ -2335,8 +2317,6 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
         let entered_refresh = Arc::clone(&entered_refresh);
         let release_refresh = Arc::clone(&release_refresh);
         let agent_end_tx = agent_end_tx.clone();
-        let error_notice_tx = error_notice_tx.clone();
-        let observer_guards = Arc::clone(&observer_guards);
         let contexts = Arc::clone(&contexts);
         let binding = binding.clone();
         move |request: SessionGenerationRequest| {
@@ -2346,8 +2326,6 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
             let entered_refresh = Arc::clone(&entered_refresh);
             let release_refresh = Arc::clone(&release_refresh);
             let agent_end_tx = agent_end_tx.clone();
-            let error_notice_tx = error_notice_tx.clone();
-            let observer_guards = Arc::clone(&observer_guards);
             let contexts = Arc::clone(&contexts);
             let binding = binding.clone();
             async move {
@@ -2385,15 +2363,7 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
                         Ok(revision.load(Ordering::Acquire) != baseline)
                     })),
                 )
-                .bind_plugin_context(access)
-                .bind_generation(move |handle| {
-                    let guard =
-                        handle.observe_events(Arc::new(ErrorNoticeObserver(error_notice_tx)));
-                    observer_guards
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(guard);
-                }))
+                .bind_plugin_context(access))
             }
         }
     });
@@ -2402,6 +2372,26 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
         .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
+    let mut error_cursor = session.subscribe(crate::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 256,
+    });
+    tokio::spawn(async move {
+        while let Some(update) = error_cursor.recv().await {
+            if matches!(
+                update,
+                crate::SessionStreamUpdate::Event(ref ev)
+                    if matches!(
+                        ev.payload,
+                        crate::SessionStreamPayload::Event(crate::AgentSessionEvent::PluginNotice {
+                            level: crate::NoticeLevel::Error,
+                            ..
+                        })
+                    )
+            ) {
+                error_notice_tx.send_modify(|count| *count += 1);
+            }
+        }
+    });
     let ctx = || {
         Arc::clone(
             contexts

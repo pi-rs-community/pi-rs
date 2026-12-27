@@ -556,7 +556,6 @@ impl SessionActor {
             CommitDurability::Buffered,
         )
         .await?;
-        let _dispatch = self.events.defer_observers();
         self.recovered_queue.remove(index);
         item.kind = Some(QueueKind::NextRun);
         item.run_id = None;
@@ -626,7 +625,6 @@ impl SessionActor {
             .await?;
         }
         let entry_id = target.id.clone();
-        let _dispatch = self.events.defer_observers();
         let is_user_queue = is_user_queue_message(&cloned_message);
         let new_pending = PendingSessionMessage {
             kind: Some(input.kind),
@@ -697,7 +695,6 @@ impl SessionActor {
             .collect::<Result<Vec<_>, _>>()?;
         self.apply_lane_actions_batch(actions, CommitDurability::Durable)
             .await?;
-        let _dispatch = self.events.defer_observers();
         let has_user_items = retained
             .iter()
             .any(|item| is_user_queue_message(&item.message));
@@ -733,7 +730,6 @@ impl SessionActor {
         if !is_user && !matches!(message, Message::Custom(_)) {
             return None;
         }
-        let _dispatch = self.events.defer_observers();
         let queued = agent.queued_message_ids()?;
         let pending = self
             .active_run
@@ -1150,7 +1146,6 @@ impl SessionActor {
                 .await?;
         }
 
-        let _dispatch = self.events.defer_observers();
         self.recovered_queue
             .retain(|item| !is_user_queue_message(&item.message));
         if let Some(run) = &mut self.active_run {
@@ -1287,7 +1282,6 @@ impl SessionActor {
         if recovered {
             self.apply_lane_actions_batch(lane_actions, CommitDurability::Durable)
                 .await?;
-            let _dispatch = self.events.defer_observers();
             self.recovered_queue
                 .retain(|item| !is_user_queue_message(&item.message));
             self.recovered_queue.extend(replacement);
@@ -1323,7 +1317,6 @@ impl SessionActor {
                     self.lane_state = next_lane;
                 }
             }
-            let _dispatch = self.events.defer_observers();
             let pending = &mut self.active_run.as_mut().expect("live queued input").pending;
             pending.retain(|item| {
                 item.started || item.kind != Some(kind) || !is_user_queue_message(&item.message)
@@ -1379,7 +1372,6 @@ impl SessionActor {
             .await;
 
         {
-            let _dispatch = self.events.defer_observers();
             let run = self
                 .active_run
                 .take()
@@ -1477,7 +1469,6 @@ impl SessionActor {
         })?;
         let recovered =
             RecoveredQueue::recover(&self.log, &records, missing_initial_messages).await?;
-        let _dispatch = self.events.defer_observers();
         let before = self.queue_snapshot();
         self.recovered_queue = recovered.0;
         self.lane_state.operation = None;
@@ -1503,7 +1494,6 @@ impl SessionActor {
         if self.active_run.is_some() {
             return Err(SessionError::Busy);
         }
-        let _dispatch = self.events.defer_observers();
         let mut pending = Vec::new();
         for target in &op.pending_steer {
             if let Some(mut item) = pending_session_message(
