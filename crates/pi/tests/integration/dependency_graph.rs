@@ -824,3 +824,122 @@ fn headless_products_exclude_tui_plugins() {
         }
     }
 }
+
+fn longest_internal_normal_chain<'a>(
+    metadata: &'a Metadata,
+    included_ids: &HashSet<&'a str>,
+) -> (usize, Vec<&'a str>) {
+    let resolve = metadata
+        .resolve
+        .as_ref()
+        .expect("cargo metadata must include resolved graph");
+    let packages_by_id = metadata
+        .packages
+        .iter()
+        .filter(|package| included_ids.contains(package.id.as_str()))
+        .map(|package| (package.id.as_str(), package))
+        .collect::<HashMap<_, _>>();
+    let mut adjacency: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+    for node in &resolve.nodes {
+        if !included_ids.contains(node.id.as_str()) {
+            continue;
+        }
+        let edges = node
+            .deps
+            .iter()
+            .filter(|dep| included_ids.contains(dep.pkg.as_str()))
+            .filter(|dep| dep.dep_kinds.iter().any(|usage| usage.kind.is_none()))
+            .map(|dep| dep.pkg.as_str())
+            .collect::<Vec<_>>();
+        adjacency.insert(node.id.as_str(), edges);
+    }
+
+    fn dfs<'a>(
+        node: &'a str,
+        adjacency: &HashMap<&'a str, Vec<&'a str>>,
+        packages_by_id: &HashMap<&'a str, &'a Package>,
+        memo: &mut HashMap<&'a str, (usize, Vec<&'a str>)>,
+        visiting: &mut HashSet<&'a str>,
+    ) -> (usize, Vec<&'a str>) {
+        if let Some(cached) = memo.get(node) {
+            return cached.clone();
+        }
+        assert!(
+            visiting.insert(node),
+            "cycle detected in internal normal dependency graph at `{node}`"
+        );
+        let name = packages_by_id[node].name.as_str();
+        let mut best_edges = 0usize;
+        let mut best_path = vec![name];
+        if let Some(neighbors) = adjacency.get(node) {
+            for &next in neighbors {
+                let (child_edges, child_path) =
+                    dfs(next, adjacency, packages_by_id, memo, visiting);
+                let candidate_edges = 1 + child_edges;
+                if candidate_edges > best_edges {
+                    best_edges = candidate_edges;
+                    let mut path = Vec::with_capacity(1 + child_path.len());
+                    path.push(name);
+                    path.extend(child_path);
+                    best_path = path;
+                }
+            }
+        }
+        visiting.remove(node);
+        let result = (best_edges, best_path);
+        memo.insert(node, result.clone());
+        result
+    }
+
+    let mut memo = HashMap::new();
+    let mut visiting = HashSet::new();
+    let mut ids = included_ids.iter().copied().collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.into_iter()
+        .map(|id| dfs(id, &adjacency, &packages_by_id, &mut memo, &mut visiting))
+        .max_by_key(|(edges, _)| *edges)
+        .unwrap_or((0, Vec::new()))
+}
+
+#[test]
+fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
+    let metadata = load_workspace_metadata();
+    let member_count = metadata.workspace_members.len();
+    assert!(
+        member_count <= 56,
+        "Tranche 1 workspace crate count ceiling exceeded: found {member_count} members (expected <= 56, down from 74)"
+    );
+
+    let core_and_plugin_ids = metadata
+        .packages
+        .iter()
+        .filter(|package| metadata.workspace_members.contains(&package.id))
+        .filter(|package| {
+            manifest_in_directories(package, &metadata.workspace_root, &["crates", "plugins"])
+                .is_some()
+        })
+        .map(|package| package.id.as_str())
+        .collect::<HashSet<_>>();
+    let (core_plugin_edges, core_plugin_path) =
+        longest_internal_normal_chain(&metadata, &core_and_plugin_ids);
+    assert!(
+        core_plugin_edges <= 7,
+        "Core + plugin internal normal DAG depth exceeded 7 edges (found {core_plugin_edges}): {}",
+        core_plugin_path.join(" -> ")
+    );
+
+    let all_workspace_ids = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let (full_workspace_edges, full_workspace_path) =
+        longest_internal_normal_chain(&metadata, &all_workspace_ids);
+    // With `--all-features` enabled (`pi-cli/daemon`), outer product/app/binding shells add
+    // `pi-napi -> pi-cli -> pi-daemon -> pi-coding` (4 hops) above the 7-edge core+plugin DAG.
+    assert!(
+        full_workspace_edges <= 11,
+        "Full workspace (--all-features) internal normal DAG depth exceeded 11 edges (found {full_workspace_edges}): {}",
+        full_workspace_path.join(" -> ")
+    );
+}
