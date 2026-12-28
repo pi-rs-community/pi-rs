@@ -3121,7 +3121,7 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     .unwrap();
     let sub_a_resp = recv_json(&mut ws_a).await;
     assert_eq!(sub_a_resp["result"]["mode"], "snapshot");
-    let epoch = sub_a_resp["result"]["epoch"].as_u64().unwrap();
+    let _epoch = sub_a_resp["result"]["epoch"].as_u64().unwrap();
     let initial_seq = sub_a_resp["result"]["seq"].as_u64().unwrap();
 
     // 2. Client B (Owner-iPhone) connects via `Sec-WebSocket-Protocol: pi-ticket.<t>`, handshakes,
@@ -3323,6 +3323,24 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     .unwrap();
     assert_eq!(recv_json(&mut ws_r).await["id"], "init-r");
 
+    // Duplicate `initialize` even with malformed params must return `-32600` (`invalid_request`)!
+    ws_r.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "dup-init-bad",
+            "method": "initialize",
+            "params": { "protocolVersion": "wrong-type" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let dup_init_err = recv_json(&mut ws_r).await;
+    assert_eq!(dup_init_err["id"], "dup-init-bad");
+    assert_eq!(dup_init_err["error"]["code"], -32600);
+
+    // Reconnect `session/subscribe` omitting `epoch` (with `fromSeqExclusive`) still reports `mode: "replay"`.
     ws_r.send(WsMsg::Text(
         json!({
             "jsonrpc": "2.0",
@@ -3330,7 +3348,6 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
             "method": "session/subscribe",
             "params": {
                 "sessionId": session_id,
-                "epoch": epoch,
                 "fromSeqExclusive": initial_seq
             }
         })

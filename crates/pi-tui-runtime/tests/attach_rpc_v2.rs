@@ -215,6 +215,7 @@ async fn tui_runtime_attaches_to_daemon_session_over_rpc_v2_and_renders_live_tur
                         .write_all(&encode_error_ndjson(id.as_ref(), &error).unwrap())
                         .await;
                 }
+                IncomingJsonRpc::UnmatchedErrorResponse(_) => {}
             }
         }
     });

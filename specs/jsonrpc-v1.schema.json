@@ -3073,6 +3073,92 @@
           "properties": {
             "method": {
               "type": "string",
+              "const": "stream/start"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "streamId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "streamId"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "stream/textStart"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "streamId": {
+                  "type": "string"
+                },
+                "contentIndex": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "streamId",
+                "contentIndex"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
               "const": "stream/textDelta"
             },
             "params": {
@@ -3110,6 +3196,102 @@
                 "streamId",
                 "contentIndex",
                 "delta"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "stream/textEnd"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "streamId": {
+                  "type": "string"
+                },
+                "contentIndex": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "content": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "streamId",
+                "contentIndex",
+                "content"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "stream/thinkingStart"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "streamId": {
+                  "type": "string"
+                },
+                "contentIndex": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "streamId",
+                "contentIndex"
               ]
             }
           },
@@ -3173,6 +3355,110 @@
           "properties": {
             "method": {
               "type": "string",
+              "const": "stream/thinkingEnd"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "streamId": {
+                  "type": "string"
+                },
+                "contentIndex": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "content": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "streamId",
+                "contentIndex",
+                "content"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "stream/toolCallStart"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "streamId": {
+                  "type": "string"
+                },
+                "contentIndex": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "id": {
+                  "type": "string"
+                },
+                "toolName": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "streamId",
+                "contentIndex",
+                "id",
+                "toolName"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
               "const": "stream/toolCallDelta"
             },
             "params": {
@@ -3210,6 +3496,1362 @@
                 "streamId",
                 "contentIndex",
                 "argumentsDelta"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "stream/toolCallEnd"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "streamId": {
+                  "type": "string"
+                },
+                "contentIndex": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "id": {
+                  "type": "string"
+                },
+                "toolName": {
+                  "type": "string"
+                },
+                "arguments": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "streamId",
+                "contentIndex",
+                "id",
+                "toolName",
+                "arguments"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/messageStart"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "message": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "message"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/messageEnd"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "message": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "message"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/agentStart"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/agentEnd"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "willRetry": {
+                  "type": "boolean"
+                },
+                "messageCount": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "willRetry",
+                "messageCount"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/agentSettled"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "aborted": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "aborted"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/start"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/end"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "stopReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "toolResultCount": {
+                  "type": "integer",
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "message": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "toolResultCount"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/queueUpdated"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "steering": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "followUp": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "steering",
+                "followUp"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "turn/bashDelta"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "delta": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "delta"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "tool/start"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "toolCallId": {
+                  "type": "string"
+                },
+                "toolName": {
+                  "type": "string"
+                },
+                "args": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "toolCallId",
+                "toolName",
+                "args"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "tool/update"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "toolCallId": {
+                  "type": "string"
+                },
+                "toolName": {
+                  "type": "string"
+                },
+                "args": true,
+                "partialResult": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "toolCallId",
+                "toolName",
+                "args",
+                "partialResult"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "tool/end"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "toolCallId": {
+                  "type": "string"
+                },
+                "toolName": {
+                  "type": "string"
+                },
+                "result": true,
+                "isError": {
+                  "type": "boolean"
+                },
+                "durationMs": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "toolCallId",
+                "toolName",
+                "result",
+                "isError"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/compactionStart"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "reason"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/compactionEnd"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "aborted": {
+                  "type": "boolean"
+                },
+                "willRetry": {
+                  "type": "boolean"
+                },
+                "estimatedTokensAfter": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "errorMessage": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "reason",
+                "aborted",
+                "willRetry"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/autoRetryStart"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "attempt": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "maxAttempts": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "delayMs": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "errorMessage": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "attempt",
+                "maxAttempts",
+                "delayMs",
+                "errorMessage"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/autoRetryEnd"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "success": {
+                  "type": "boolean"
+                },
+                "attempt": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "finalError": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "success",
+                "attempt"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/suspendRequested"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "reason"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/suspended"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "reason"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/infoChanged"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/thinkingLevelChanged"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "level": {
+                  "$ref": "#/$defs/RpcThinkingLevel"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "level"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/generationChanged"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "generationEpoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "revision": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "generationEpoch",
+                "revision"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/permissionModeChanged"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "mode": {
+                  "type": "string"
+                },
+                "previousMode": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "mode",
+                "previousMode"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/approvalRequested"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "approval": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "approval"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/approvalResolved"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "approval": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "approval"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/runStarted"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "claimId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "thread": true,
+                "replyToMessageId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/runFinished"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "claimId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "deferredForApproval": {
+                  "type": "boolean"
+                },
+                "error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "deferredForApproval"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/snapshotResync"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "snapshot": true
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "snapshot"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/extensionError"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "extensionPath": {
+                  "type": "string"
+                },
+                "event": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "extensionPath",
+                "event",
+                "error"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/closed"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "epoch": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "seq": {
+                  "type": "integer",
+                  "format": "uint64",
+                  "minimum": 0
+                },
+                "reason": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId",
+                "epoch",
+                "seq",
+                "reason"
               ]
             }
           },

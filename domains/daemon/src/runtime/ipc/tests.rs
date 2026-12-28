@@ -2756,3 +2756,219 @@ async fn daemon_sock_speaks_unified_jsonrpc_handshake_daemon_and_session_methods
     .await;
     running.stop_and_join().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_regressions_daemon_sock_pair_role_concurrent_approval_ui_notify_and_replay_mode() {
+    use pi_coding::Config;
+    use pi_rpc::jsonrpc::{IncomingJsonRpc, parse_incoming_jsonrpc};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let agent_dir = sandbox.path().join("agent");
+    let project_dir = sandbox.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let mut coding_cfg = Config::new(project_dir.clone(), agent_dir.clone());
+    coding_cfg.discover_extensions = false;
+    coding_cfg.load_mcp_config = false;
+    coding_cfg.features = pi_coding::Features::none();
+    let interactive =
+        Arc::new(crate::InteractiveSessionManager::new_standalone(coding_cfg).unwrap());
+    let driver = Arc::new(ChannelPluginDriver::empty());
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(RecordingHost::default());
+
+    let bound = DaemonRuntime::bind(
+        &agent_dir,
+        DaemonRuntimeConfig {
+            interactive_sessions: Some(Arc::clone(&interactive)),
+            ..DaemonRuntimeConfig::default()
+        },
+        move |_store| Ok((Arc::clone(&driver), Arc::clone(&host), None)),
+    )
+    .expect("bind");
+    let sock_path = bound.socket_path().to_path_buf();
+    let running = bound.spawn();
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut lines = BufReader::new(read_half).lines();
+
+    async fn write_frame(w: &mut tokio::net::unix::OwnedWriteHalf, frame: Value) {
+        let mut raw = serde_json::to_vec(&frame).unwrap();
+        raw.push(b'\n');
+        w.write_all(&raw).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    async fn next_frame(
+        l: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    ) -> IncomingJsonRpc {
+        let line = tokio::time::timeout(Duration::from_secs(3), l.next_line())
+            .await
+            .expect("daemon.sock timed out")
+            .unwrap()
+            .expect("unexpected EOF");
+        parse_incoming_jsonrpc(line.as_bytes())
+    }
+
+    write_frame(
+        &mut write_half,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }),
+    )
+    .await;
+    assert!(matches!(
+        next_frame(&mut lines).await,
+        IncomingJsonRpc::Response { result: Ok(_), .. }
+    ));
+
+    // 1. Invalid `daemon/pair` `role` MUST fail closed with `-32602` (`invalid_params`), never escalate to `Owner`!
+    write_frame(
+        &mut write_half,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "daemon/pair", "params": { "remote": true, "role": "readonly" } }),
+    )
+    .await;
+    match next_frame(&mut lines).await {
+        IncomingJsonRpc::Response {
+            result: Err(err), ..
+        } => assert_eq!(err.code, -32602, "invalid role must return -32602: {err:?}"),
+        other => panic!("expected -32602 error for invalid role, got {other:?}"),
+    }
+
+    // 2. Create Default-mode interactive session and subscribe.
+    write_frame(
+        &mut write_half,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/create",
+            "params": { "cwd": project_dir.to_string_lossy(), "permissionMode": "default" }
+        }),
+    )
+    .await;
+    let sid = match next_frame(&mut lines).await {
+        IncomingJsonRpc::Response {
+            result: Ok(val), ..
+        } => val["sessionId"].as_str().unwrap().to_owned(),
+        other => panic!("create failed: {other:?}"),
+    };
+
+    write_frame(
+        &mut write_half,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/subscribe",
+            "params": { "sessionId": sid }
+        }),
+    )
+    .await;
+    let sub1 = match next_frame(&mut lines).await {
+        IncomingJsonRpc::Response {
+            result: Ok(val), ..
+        } => val,
+        other => panic!("subscribe failed: {other:?}"),
+    };
+    assert_eq!(sub1["mode"], "snapshot");
+    let seq0 = sub1["seq"].as_u64().unwrap();
+
+    // 3. One-way extension `setStatus` on the session hub must emit `ui/notify` Notification (not `ui/request`)!
+    let entry = interactive.get_live_session(&sid).await.unwrap();
+    entry.hub().publish_rpc_event(json!({
+        "type": "extension_ui_request",
+        "id": "status-1",
+        "method": "setStatus",
+        "statusKey": "ext:key",
+        "statusText": "ready"
+    }));
+    match next_frame(&mut lines).await {
+        IncomingJsonRpc::Notification(notif) => {
+            assert_eq!(notif.method, "ui/notify", "setStatus must be ui/notify: {notif:?}");
+        }
+        other => panic!("setStatus must not be a ServerRequest: {other:?}"),
+    }
+
+    // 4. Re-subscribe with `fromSeqExclusive: seq0` (without explicit `epoch`) -> must report `mode: "replay"`!
+    write_frame(
+        &mut write_half,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/subscribe",
+            "params": { "sessionId": sid, "fromSeqExclusive": seq0 }
+        }),
+    )
+    .await;
+    let sub_replay = loop {
+        match next_frame(&mut lines).await {
+            IncomingJsonRpc::Response {
+                id,
+                result: Ok(val),
+            } if id.as_key_str() == "5" => break val,
+            IncomingJsonRpc::Notification(_) => continue,
+            other => panic!("unexpected frame waiting for replay subscribe: {other:?}"),
+        }
+    };
+    assert_eq!(sub_replay["mode"], "replay", "expected replay mode: {sub_replay}");
+    assert_eq!(sub_replay["replayedCount"], 1);
+    // Drain the 1 replayed `ui/notify` notification.
+    let _ = next_frame(&mut lines).await;
+
+    // 5. Concurrent `turn/bash` triggering interactive `permission/request` on the SAME `daemon.sock`
+    //    must NOT deadlock the server read loop!
+    write_frame(
+        &mut write_half,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "bash-live",
+            "method": "turn/bash",
+            "params": { "sessionId": sid, "command": "echo ipc-bidirectional-ok" }
+        }),
+    )
+    .await;
+
+    let perm_id = loop {
+        match next_frame(&mut lines).await {
+            IncomingJsonRpc::Request(req) if req.method == "permission/request" => break req.id,
+            IncomingJsonRpc::Notification(_) => continue,
+            other => panic!("expected permission/request before turn/bash completes, got {other:?}"),
+        }
+    };
+
+    write_frame(
+        &mut write_half,
+        json!({
+            "jsonrpc": "2.0",
+            "id": perm_id,
+            "result": { "decision": "allow_once" }
+        }),
+    )
+    .await;
+
+    let bash_result = loop {
+        match next_frame(&mut lines).await {
+            IncomingJsonRpc::Response {
+                id,
+                result: Ok(val),
+            } if id.as_key_str() == "bash-live" => break val,
+            IncomingJsonRpc::Notification(_) => continue,
+            other => panic!("unexpected frame waiting for turn/bash response: {other:?}"),
+        }
+    };
+    assert!(
+        bash_result["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ipc-bidirectional-ok"),
+        "unexpected bash result: {bash_result}"
+    );
+
+    write_frame(
+        &mut write_half,
+        json!({ "jsonrpc": "2.0", "id": 99, "method": "daemon/stop", "params": {} }),
+    )
+    .await;
+    running.stop_and_join().await.unwrap();
+}

@@ -109,14 +109,18 @@ pub(in crate::runtime) async fn handle_ipc_connection(
         }
     });
 
-    let handshake = HandshakeTracker::new();
+    let handshake = Arc::new(HandshakeTracker::new());
     let conn_actor = format!("ipc:{}", Uuid::now_v7());
-    let mut active_subscriptions: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let active_subscriptions: Arc<
+        tokio::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let mut stop_requested = false;
 
     loop {
         let line = tokio::select! {
             () = state.stop_signal.wait() => break,
+            Some(_) = in_flight.join_next(), if !in_flight.is_empty() => continue,
             res = read_bounded_ndjson_line(&mut reader) => match res {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
@@ -138,46 +142,107 @@ pub(in crate::runtime) async fn handle_ipc_connection(
                     break;
                 }
             }
+            IncomingJsonRpc::UnmatchedErrorResponse(_) => {}
             IncomingJsonRpc::Notification(_) => {
                 // `initialized`, `$/cancelRequest`, or client notifications require no reply.
             }
             IncomingJsonRpc::Response { id, result } => {
-                route_client_server_request_response(&state, &id, result, &conn_actor).await;
+                if handshake.is_initialized() {
+                    route_client_server_request_response(&state, &id, result, &conn_actor).await;
+                }
             }
             IncomingJsonRpc::Request(req) => {
                 let req_id = req.id.clone();
-                let is_stop = req.method == "daemon/stop";
-                let outcome = dispatch_jsonrpc_ipc_request(
-                    &handshake,
-                    req.method.as_str(),
-                    &req.params,
-                    &state,
-                    &out_queue,
-                    &mut active_subscriptions,
-                    &conn_actor,
-                )
-                .await;
-
-                let is_ok = outcome.is_ok();
-                let bytes_res = match outcome {
-                    Ok(val) => encode_success_ndjson(&req_id, &val),
-                    Err(err) => encode_error_ndjson(Some(&req_id), &err),
-                };
-                if let Ok(bytes) = bytes_res
-                    && out_queue.enqueue_raw(bytes, None).await.is_err()
-                {
-                    break;
+                if handshake.is_initialized() && req.method == "session/subscribe" {
+                    if !handle_ipc_subscribe_session(
+                        &req_id,
+                        &req.params,
+                        &state,
+                        &out_queue,
+                        &active_subscriptions,
+                        &conn_actor,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
                 }
-                if is_stop && is_ok {
-                    stop_requested = true;
-                    break;
+
+                let run_inline = !handshake.is_initialized()
+                    || matches!(
+                        req.method.as_str(),
+                        "initialize" | "daemon/stop" | "session/unsubscribe"
+                    );
+                if run_inline {
+                    let is_stop = req.method == "daemon/stop";
+                    let outcome = dispatch_jsonrpc_ipc_request(
+                        &handshake,
+                        req.method.as_str(),
+                        &req.params,
+                        &state,
+                        &out_queue,
+                        &active_subscriptions,
+                        &conn_actor,
+                    )
+                    .await;
+
+                    let is_ok = outcome.is_ok();
+                    let bytes_res = match outcome {
+                        Ok(val) => encode_success_ndjson(&req_id, &val),
+                        Err(err) => encode_error_ndjson(Some(&req_id), &err),
+                    };
+                    if let Ok(bytes) = bytes_res
+                        && out_queue.enqueue_raw(bytes, None).await.is_err()
+                    {
+                        break;
+                    }
+                    if is_stop && is_ok {
+                        stop_requested = true;
+                        break;
+                    }
+                } else {
+                    let handshake_clone = Arc::clone(&handshake);
+                    let state_clone = Arc::clone(&state);
+                    let out_clone = Arc::clone(&out_queue);
+                    let subs_clone = Arc::clone(&active_subscriptions);
+                    let actor_clone = conn_actor.clone();
+                    in_flight.spawn(async move {
+                        let outcome = dispatch_jsonrpc_ipc_request(
+                            &handshake_clone,
+                            req.method.as_str(),
+                            &req.params,
+                            &state_clone,
+                            &out_clone,
+                            &subs_clone,
+                            &actor_clone,
+                        )
+                        .await;
+                        let bytes_res = match outcome {
+                            Ok(val) => encode_success_ndjson(&req_id, &val),
+                            Err(err) => encode_error_ndjson(Some(&req_id), &err),
+                        };
+                        if let Ok(bytes) = bytes_res {
+                            let _ = out_clone.enqueue_raw(bytes, None).await;
+                        }
+                    });
                 }
             }
         }
     }
 
-    for (_, task) in active_subscriptions {
-        task.abort();
+    if !stop_requested && !in_flight.is_empty() {
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while in_flight.join_next().await.is_some() {}
+        })
+        .await;
+    }
+    in_flight.abort_all();
+    {
+        let mut subs = active_subscriptions.lock().await;
+        for (_, task) in subs.drain() {
+            task.abort();
+        }
     }
     out_queue.close();
     let _ = writer_task.await;
@@ -297,7 +362,7 @@ pub(crate) async fn enqueue_hub_raw_as_jsonrpc(
             }
             Some("extension_ui_request") => {
                 let dialog_method = val.get("method").and_then(Value::as_str).unwrap_or("dialog");
-                if dialog_method != "notify"
+                if matches!(dialog_method, "select" | "confirm" | "input" | "editor")
                     && let Some(req_id) =
                         val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 {
@@ -332,7 +397,7 @@ async fn dispatch_jsonrpc_ipc_request(
     params: &Value,
     state: &Arc<EngineSharedState>,
     out_queue: &Arc<BoundedCoalescingQueue>,
-    active_subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    active_subscriptions: &Arc<tokio::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     conn_actor: &str,
 ) -> Result<Value, JsonRpcError> {
     if method == "initialize" {
@@ -369,6 +434,79 @@ async fn dispatch_jsonrpc_ipc_request(
         return dispatch_daemon_namespace(method, params, state, conn_actor)
             .await
             .map_err(daemon_error_to_jsonrpc);
+    }
+
+    if method == "session/create" {
+        let Some(mgr) = interactive_manager(state) else {
+            return Err(JsonRpcError::new(
+                JsonRpcErrorCode::InvalidParams,
+                "interactive session manager is not attached to this daemon",
+            ));
+        };
+        let permission_mode = match params.get("permissionMode") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let raw = v.as_str().ok_or_else(|| {
+                    JsonRpcError::new(
+                        JsonRpcErrorCode::InvalidParams,
+                        "`permissionMode` must be a string",
+                    )
+                })?;
+                Some(
+                    raw.parse::<pi_daemon_store::OwnerPermissionMode>()
+                        .map_err(|e| JsonRpcError::new(JsonRpcErrorCode::InvalidParams, e.to_string()))?,
+                )
+            }
+        };
+        let cwd_path = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| mgr.base_config().cwd.clone());
+        let workspace_preset = params
+            .get("workspacePreset")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let additional_directories: Vec<PathBuf> = params
+            .get("additionalDirectories")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(PathBuf::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let session_kind: crate::interactive::SessionKind = params
+            .get("sessionKind")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let parent_session_id = params
+            .get("parentSessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let entry = mgr
+            .create_session(CreateInteractiveSessionRequest {
+                cwd: cwd_path,
+                workspace_preset,
+                additional_directories,
+                permission_mode,
+                model,
+                session_kind,
+                parent_session_id,
+            })
+            .await
+            .map_err(daemon_error_to_jsonrpc)?;
+        return Ok(json!({
+            "sessionId": entry.session_id(),
+            "epoch": entry.hub().epoch(),
+            "seq": entry.hub().current_seq(),
+        }));
     }
 
     if method == "session/list" {
@@ -664,11 +802,12 @@ async fn dispatch_daemon_namespace(
         "daemon/stop" => Ok(json!({ "stopping": true })),
         "daemon/pair" => {
             if params.get("remote").and_then(Value::as_bool) == Some(true) {
-                let role: RemoteDeviceRole = params
-                    .get("role")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or(RemoteDeviceRole::Owner);
+                let role: RemoteDeviceRole = match params.get("role") {
+                    None | Some(Value::Null) => RemoteDeviceRole::Owner,
+                    Some(v) => serde_json::from_value(v.clone()).map_err(|err| {
+                        DaemonError::InvalidInput(format!("invalid remote device role: {err}"))
+                    })?,
+                };
                 let issued = state.remote_auth.issue_pairing_code(role, now_ms)?;
                 let remote_gateway = state
                     .remote_gateway_info
@@ -1135,13 +1274,412 @@ fn resolve_approval_silently(
     Ok(resolution)
 }
 
+async fn handle_ipc_subscribe_session(
+    req_id: &JsonRpcId,
+    params: &Value,
+    state: &Arc<EngineSharedState>,
+    out_queue: &Arc<BoundedCoalescingQueue>,
+    active_subscriptions: &Arc<tokio::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    conn_actor: &str,
+) -> bool {
+    async fn send_res(
+        out_queue: &BoundedCoalescingQueue,
+        req_id: &JsonRpcId,
+        outcome: Result<Value, JsonRpcError>,
+    ) -> bool {
+        let bytes_res = match outcome {
+            Ok(val) => encode_success_ndjson(req_id, &val),
+            Err(err) => encode_error_ndjson(Some(req_id), &err),
+        };
+        match bytes_res {
+            Ok(bytes) => out_queue.enqueue_raw(bytes, None).await.is_ok(),
+            Err(_) => true,
+        }
+    }
+
+    let Some(target_id) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return send_res(
+            out_queue,
+            req_id,
+            Err(JsonRpcError::new(
+                JsonRpcErrorCode::InvalidParams,
+                "session/subscribe requires sessionId",
+            )),
+        )
+        .await;
+    };
+
+    let explicit_epoch = params.get("epoch").and_then(Value::as_u64);
+    let from_seq = params
+        .get("fromSeqExclusive")
+        .or_else(|| params.get("fromSeq"))
+        .and_then(Value::as_u64);
+    let now_ms = pi_core::time::unix_timestamp_ms();
+
+    if let Some(mgr) = interactive_manager(state)
+        && let Some(entry) = mgr.get_live_session(target_id).await
+    {
+        let resolved_id = entry.session_id().to_owned();
+        let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
+        let sub_guard = entry.acquire_subscriber_guard();
+        let hub_epoch = entry.hub().epoch();
+        let cursor_epoch = explicit_epoch.or_else(|| from_seq.map(|_| hub_epoch));
+        let plan = entry.hub().subscribe_with_cursor(cursor_epoch, from_seq);
+
+        let (is_replay, epoch, seq, snapshot_json, replay_events, mut rx) = match plan {
+            SubscribePlan::Replay {
+                epoch,
+                events,
+                current_seq,
+                rx,
+            } => {
+                let snap = entry.session().snapshot();
+                let pending = entry.ui_bridge().pending_requests_snapshot();
+                let snapshot_json = json!({
+                    "sessionId": resolved_id,
+                    "epoch": epoch,
+                    "seq": current_seq,
+                    "cwd": entry.cwd().to_string_lossy(),
+                    "workspacePreset": entry.workspace_preset(),
+                    "sessionJsonlPath": entry.jsonl_path().map(|p| p.to_string_lossy().into_owned()),
+                    "isRunning": !entry.is_idle(),
+                    "provider": snap.agent.provider_id,
+                    "model": snap.agent.model_id,
+                    "thinking": snap.agent.thinking_level.as_str(),
+                    "sessionName": snap.name,
+                    "messages": snap.agent.messages,
+                    "pendingApprovals": pending.permissions,
+                });
+                (true, epoch, current_seq, snapshot_json, events, rx)
+            }
+            SubscribePlan::NeedSnapshot { rx, .. } => {
+                let (snap_epoch, snap_seq, interactive_snap) = match entry.snapshot().await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return send_res(out_queue, req_id, Err(daemon_error_to_jsonrpc(err)))
+                            .await;
+                    }
+                };
+                let state_obj = &interactive_snap.state;
+                let snap = entry.session().snapshot();
+                let snapshot_json = json!({
+                    "sessionId": resolved_id,
+                    "epoch": snap_epoch,
+                    "seq": snap_seq,
+                    "cwd": interactive_snap.cwd.to_string_lossy(),
+                    "workspacePreset": interactive_snap.workspace_preset,
+                    "sessionJsonlPath": interactive_snap.jsonl_path.map(|p| p.to_string_lossy().into_owned()),
+                    "isRunning": !entry.is_idle(),
+                    "provider": state_obj.get("model").and_then(|m| m.get("provider")).and_then(Value::as_str).unwrap_or(snap.agent.provider_id.as_str()),
+                    "model": state_obj.get("model").and_then(|m| m.get("id")).and_then(Value::as_str).unwrap_or(snap.agent.model_id.as_str()),
+                    "thinking": state_obj.get("thinkingLevel").and_then(Value::as_str).unwrap_or(snap.agent.thinking_level.as_str()),
+                    "sessionName": state_obj.get("sessionName").and_then(Value::as_str).or(snap.name.as_deref()),
+                    "messages": interactive_snap.messages,
+                    "pendingApprovals": interactive_snap.pending_permissions,
+                });
+                (false, snap_epoch, snap_seq, snapshot_json, Vec::new(), rx)
+            }
+        };
+
+        let result_val = if is_replay {
+            json!({
+                "mode": "replay",
+                "sessionId": resolved_id,
+                "epoch": epoch,
+                "seq": seq,
+                "currentSeq": seq,
+                "replayedCount": replay_events.len(),
+                "snapshot": snapshot_json,
+            })
+        } else {
+            json!({
+                "mode": "snapshot",
+                "sessionId": resolved_id,
+                "epoch": epoch,
+                "seq": seq,
+                "snapshot": snapshot_json,
+            })
+        };
+
+        if let Some(prev) = active_subscriptions.lock().await.remove(&resolved_id) {
+            prev.abort();
+        }
+        // Enqueue the `session/subscribe` Response BEFORE spawning replay/live notifications!
+        if !send_res(out_queue, req_id, Ok(result_val)).await {
+            return false;
+        }
+
+        let out_clone = Arc::clone(out_queue);
+        let stop_signal = state.stop_signal.clone();
+        let entry_clone = Arc::clone(&entry);
+        let my_actor = conn_actor.to_owned();
+        let forward_task = tokio::spawn(async move {
+            let _guard = sub_guard;
+            for ev in replay_events {
+                if enqueue_hub_raw_as_jsonrpc(&out_clone, &sid_arc, epoch, ev.seq, ev.raw.as_ref())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let mut last_sent_seq = seq;
+            loop {
+                tokio::select! {
+                    () = stop_signal.wait() => break,
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(SessionHubEvent::RpcEvent {
+                                session_id: ev_sid,
+                                epoch: ev_epoch,
+                                seq: ev_seq,
+                                payload,
+                            }) => {
+                                if ev_seq <= last_sent_seq {
+                                    continue;
+                                }
+                                last_sent_seq = ev_seq;
+                                if enqueue_hub_raw_as_jsonrpc(
+                                    &out_clone,
+                                    &ev_sid,
+                                    ev_epoch,
+                                    ev_seq,
+                                    payload.as_ref(),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(SessionHubEvent::InteractionResolved {
+                                interaction_id,
+                                resolved_by_device,
+                                ..
+                            }) => {
+                                if resolved_by_device != my_actor
+                                    && let Ok(bytes) = encode_cancel_request_ndjson(
+                                        &JsonRpcId::from(interaction_id.as_str()),
+                                        "resolved_elsewhere",
+                                        Some(&resolved_by_device),
+                                    )
+                                    && out_clone.enqueue_raw(bytes, None).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(SessionHubEvent::SessionClosed { .. }) => break,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if let Ok((resync_epoch, resync_seq, resync_snap)) =
+                                    entry_clone.snapshot().await
+                                {
+                                    last_sent_seq = resync_seq;
+                                    let frame = RpcEventFrame {
+                                        session_id: Arc::clone(&sid_arc),
+                                        epoch: resync_epoch,
+                                        seq: resync_seq,
+                                        event: RpcStreamEvent::SnapshotResync {
+                                            snapshot: serde_json::to_value(resync_snap)
+                                                .unwrap_or(Value::Null),
+                                        },
+                                    };
+                                    if out_clone.enqueue_event(frame).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+        active_subscriptions
+            .lock()
+            .await
+            .insert(resolved_id, forward_task);
+        return true;
+    }
+
+    let mut snapshot = match state.host.session_snapshot_v2(target_id, now_ms).await {
+        Ok(s) => s,
+        Err(err) => {
+            let rpc_err = wire_error_to_jsonrpc(RpcWireError::new(
+                RpcErrorCode::SessionNotFound,
+                err.to_string(),
+            ));
+            return send_res(out_queue, req_id, Err(rpc_err)).await;
+        }
+    };
+    let resolved_id = snapshot.session_id.clone();
+    let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
+    let hub = state.background_hub_for_session(&resolved_id);
+    let cursor_epoch = explicit_epoch.or_else(|| from_seq.map(|_| hub.epoch()));
+    let plan = hub.subscribe_with_cursor(cursor_epoch, from_seq);
+    let (is_replay, epoch, seq, replay_events, mut rx) = match plan {
+        SubscribePlan::Replay {
+            epoch,
+            events,
+            current_seq,
+            rx,
+        } => (true, epoch, current_seq, events, rx),
+        SubscribePlan::NeedSnapshot {
+            epoch,
+            current_seq,
+            rx,
+        } => {
+            snapshot = match state
+                .host
+                .session_snapshot_v2(&resolved_id, pi_core::time::unix_timestamp_ms())
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    let rpc_err = wire_error_to_jsonrpc(RpcWireError::new(
+                        RpcErrorCode::SessionNotFound,
+                        err.to_string(),
+                    ));
+                    return send_res(out_queue, req_id, Err(rpc_err)).await;
+                }
+            };
+            let post_seq = hub.current_seq().max(current_seq);
+            (false, epoch, post_seq, Vec::new(), rx)
+        }
+    };
+    snapshot.epoch = epoch;
+    snapshot.seq = seq;
+    let snapshot_json = match serde_json::to_value(&snapshot) {
+        Ok(v) => v,
+        Err(err) => {
+            return send_res(
+                out_queue,
+                req_id,
+                Err(JsonRpcError::new(
+                    JsonRpcErrorCode::InternalError,
+                    format!("failed to serialize session snapshot: {err}"),
+                )),
+            )
+            .await;
+        }
+    };
+
+    let result_val = if is_replay {
+        json!({
+            "mode": "replay",
+            "sessionId": resolved_id,
+            "epoch": epoch,
+            "seq": seq,
+            "currentSeq": seq,
+            "replayedCount": replay_events.len(),
+            "snapshot": snapshot_json,
+        })
+    } else {
+        json!({
+            "mode": "snapshot",
+            "sessionId": resolved_id,
+            "epoch": epoch,
+            "seq": seq,
+            "snapshot": snapshot_json,
+        })
+    };
+
+    if let Some(prev) = active_subscriptions.lock().await.remove(&resolved_id) {
+        prev.abort();
+    }
+    if !send_res(out_queue, req_id, Ok(result_val)).await {
+        return false;
+    }
+
+    let out_clone = Arc::clone(out_queue);
+    let stop_signal = state.stop_signal.clone();
+    let host_clone = Arc::clone(&state.host);
+    let hub_clone = Arc::clone(&hub);
+    let sub_id = resolved_id.clone();
+    let forward_task = tokio::spawn(async move {
+        for ev in replay_events {
+            if let Some(frame) =
+                SessionBroadcastHub::decode_v2_event_frame(&sid_arc, epoch, ev.seq, ev.raw.as_ref())
+                && out_clone.enqueue_event(frame).await.is_err()
+            {
+                return;
+            }
+        }
+        let mut last_sent_seq = seq;
+        loop {
+            tokio::select! {
+                () = stop_signal.wait() => break,
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(SessionHubEvent::RpcEvent {
+                            session_id: ev_sid,
+                            epoch: ev_epoch,
+                            seq: ev_seq,
+                            payload,
+                        }) => {
+                            if ev_seq <= last_sent_seq {
+                                continue;
+                            }
+                            last_sent_seq = ev_seq;
+                            if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                                &ev_sid,
+                                ev_epoch,
+                                ev_seq,
+                                payload.as_ref(),
+                            ) && out_clone.enqueue_event(frame).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(SessionHubEvent::SessionClosed { .. }) => break,
+                        Ok(SessionHubEvent::InteractionResolved { .. }) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(mut resync_snap) = host_clone
+                                .session_snapshot_v2(&sub_id, pi_core::time::unix_timestamp_ms())
+                                .await
+                            {
+                                let resync_seq = hub_clone.current_seq();
+                                resync_snap.epoch = hub_clone.epoch();
+                                resync_snap.seq = resync_seq;
+                                last_sent_seq = resync_seq;
+                                let frame = RpcEventFrame {
+                                    session_id: Arc::clone(&sid_arc),
+                                    epoch: hub_clone.epoch(),
+                                    seq: resync_seq,
+                                    event: RpcStreamEvent::SnapshotResync {
+                                        snapshot: serde_json::to_value(resync_snap)
+                                            .unwrap_or(Value::Null),
+                                    },
+                                };
+                                if out_clone.enqueue_event(frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+    active_subscriptions
+        .lock()
+        .await
+        .insert(resolved_id, forward_task);
+    true
+}
+
 async fn dispatch_daemon_session_command(
     target_opt: Option<&str>,
     command: RpcCommand,
     state: &Arc<EngineSharedState>,
-    out_queue: &Arc<BoundedCoalescingQueue>,
-    active_subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
-    conn_actor: &str,
+    _out_queue: &Arc<BoundedCoalescingQueue>,
+    active_subscriptions: &Arc<tokio::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    _conn_actor: &str,
 ) -> Result<RpcData, RpcWireError> {
     let now_ms = pi_core::time::unix_timestamp_ms();
     let target = target_opt.map(str::trim).filter(|s| !s.is_empty());
@@ -1226,309 +1764,9 @@ async fn dispatch_daemon_session_command(
                 seq: entry.hub().current_seq(),
             })
         }
-        RpcCommand::SubscribeSession { from_seq } => {
-            let target_id = target.ok_or_else(|| {
-                RpcWireError::new(
-                    RpcErrorCode::InvalidCommand,
-                    "session/subscribe requires sessionId",
-                )
-            })?;
-
-            if let Some(mgr) = interactive_manager(state)
-                && let Some(entry) = mgr.get_live_session(target_id).await
-            {
-                let resolved_id = entry.session_id().to_owned();
-                let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
-                let sub_guard = entry.acquire_subscriber_guard();
-                let hub_epoch = entry.hub().epoch();
-                let plan = entry
-                    .hub()
-                    .subscribe_with_cursor(from_seq.map(|_| hub_epoch), from_seq);
-
-                let (epoch, seq, snapshot_json, replay_events, mut rx) = match plan {
-                    SubscribePlan::Replay {
-                        epoch,
-                        events,
-                        current_seq,
-                        rx,
-                    } => {
-                        let snap = entry.session().snapshot();
-                        let pending = entry.ui_bridge().pending_requests_snapshot();
-                        let snapshot_json = json!({
-                            "sessionId": resolved_id,
-                            "epoch": epoch,
-                            "seq": current_seq,
-                            "cwd": entry.cwd().to_string_lossy(),
-                            "workspacePreset": entry.workspace_preset(),
-                            "sessionJsonlPath": entry.jsonl_path().map(|p| p.to_string_lossy().into_owned()),
-                            "isRunning": !entry.is_idle(),
-                            "provider": snap.agent.provider_id,
-                            "model": snap.agent.model_id,
-                            "thinking": snap.agent.thinking_level.as_str(),
-                            "sessionName": snap.name,
-                            "messages": snap.agent.messages,
-                            "pendingApprovals": pending.permissions,
-                        });
-                        (epoch, current_seq, snapshot_json, events, rx)
-                    }
-                    SubscribePlan::NeedSnapshot { rx, .. } => {
-                        let (snap_epoch, snap_seq, interactive_snap) =
-                            entry.snapshot().await.map_err(daemon_error_to_rpc)?;
-                        let state_obj = &interactive_snap.state;
-                        let snap = entry.session().snapshot();
-                        let snapshot_json = json!({
-                            "sessionId": resolved_id,
-                            "epoch": snap_epoch,
-                            "seq": snap_seq,
-                            "cwd": interactive_snap.cwd.to_string_lossy(),
-                            "workspacePreset": interactive_snap.workspace_preset,
-                            "sessionJsonlPath": interactive_snap.jsonl_path.map(|p| p.to_string_lossy().into_owned()),
-                            "isRunning": !entry.is_idle(),
-                            "provider": state_obj.get("model").and_then(|m| m.get("provider")).and_then(Value::as_str).unwrap_or(snap.agent.provider_id.as_str()),
-                            "model": state_obj.get("model").and_then(|m| m.get("id")).and_then(Value::as_str).unwrap_or(snap.agent.model_id.as_str()),
-                            "thinking": state_obj.get("thinkingLevel").and_then(Value::as_str).unwrap_or(snap.agent.thinking_level.as_str()),
-                            "sessionName": state_obj.get("sessionName").and_then(Value::as_str).or(snap.name.as_deref()),
-                            "messages": interactive_snap.messages,
-                            "pendingApprovals": interactive_snap.pending_permissions,
-                        });
-                        (snap_epoch, snap_seq, snapshot_json, Vec::new(), rx)
-                    }
-                };
-
-                let out_clone = Arc::clone(out_queue);
-                let stop_signal = state.stop_signal.clone();
-                let entry_clone = Arc::clone(&entry);
-                let my_actor = conn_actor.to_owned();
-                if let Some(prev) = active_subscriptions.remove(&resolved_id) {
-                    prev.abort();
-                }
-                let forward_task = tokio::spawn(async move {
-                    let _guard = sub_guard;
-                    for ev in replay_events {
-                        if enqueue_hub_raw_as_jsonrpc(
-                            &out_clone,
-                            &sid_arc,
-                            epoch,
-                            ev.seq,
-                            ev.raw.as_ref(),
-                        )
-                        .await
-                        .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    let mut last_sent_seq = seq;
-                    loop {
-                        tokio::select! {
-                            () = stop_signal.wait() => break,
-                            recv = rx.recv() => {
-                                match recv {
-                                    Ok(SessionHubEvent::RpcEvent {
-                                        session_id: ev_sid,
-                                        epoch: ev_epoch,
-                                        seq: ev_seq,
-                                        payload,
-                                    }) => {
-                                        if ev_seq <= last_sent_seq {
-                                            continue;
-                                        }
-                                        last_sent_seq = ev_seq;
-                                        if enqueue_hub_raw_as_jsonrpc(
-                                            &out_clone,
-                                            &ev_sid,
-                                            ev_epoch,
-                                            ev_seq,
-                                            payload.as_ref(),
-                                        )
-                                        .await
-                                        .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Ok(SessionHubEvent::InteractionResolved {
-                                        interaction_id,
-                                        resolved_by_device,
-                                        ..
-                                    }) => {
-                                        if resolved_by_device != my_actor
-                                            && let Ok(bytes) = encode_cancel_request_ndjson(
-                                                &JsonRpcId::from(interaction_id.as_str()),
-                                                "resolved_elsewhere",
-                                                Some(&resolved_by_device),
-                                            )
-                                            && out_clone.enqueue_raw(bytes, None).await.is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Ok(SessionHubEvent::SessionClosed { .. }) => break,
-                                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                                        if let Ok((resync_epoch, resync_seq, resync_snap)) =
-                                            entry_clone.snapshot().await
-                                        {
-                                            last_sent_seq = resync_seq;
-                                            let frame = RpcEventFrame {
-                                                session_id: Arc::clone(&sid_arc),
-                                                epoch: resync_epoch,
-                                                seq: resync_seq,
-                                                event: RpcStreamEvent::SnapshotResync {
-                                                    snapshot: serde_json::to_value(resync_snap)
-                                                        .unwrap_or(Value::Null),
-                                                },
-                                            };
-                                            if out_clone.enqueue_event(frame).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    Err(broadcast::error::RecvError::Closed) => break,
-                                }
-                            }
-                        }
-                    }
-                });
-                active_subscriptions.insert(resolved_id.clone(), forward_task);
-
-                return Ok(RpcData::SessionSubscribed {
-                    session_id: Arc::from(resolved_id.as_str()),
-                    epoch,
-                    seq,
-                    snapshot: snapshot_json,
-                });
-            }
-
-            let mut snapshot = state
-                .host
-                .session_snapshot_v2(target_id, now_ms)
-                .await
-                .map_err(|err| RpcWireError::new(RpcErrorCode::SessionNotFound, err.to_string()))?;
-            let resolved_id = snapshot.session_id.clone();
-            let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
-            let hub = state.background_hub_for_session(&resolved_id);
-            let plan = hub.subscribe_with_cursor(from_seq.map(|_| hub.epoch()), from_seq);
-            let (epoch, seq, replay_events, mut rx) = match plan {
-                SubscribePlan::Replay {
-                    epoch,
-                    events,
-                    current_seq,
-                    rx,
-                } => (epoch, current_seq, events, rx),
-                SubscribePlan::NeedSnapshot {
-                    epoch,
-                    current_seq,
-                    rx,
-                } => {
-                    snapshot = state
-                        .host
-                        .session_snapshot_v2(&resolved_id, pi_core::time::unix_timestamp_ms())
-                        .await
-                        .map_err(|err| {
-                            RpcWireError::new(RpcErrorCode::SessionNotFound, err.to_string())
-                        })?;
-                    let post_seq = hub.current_seq().max(current_seq);
-                    (epoch, post_seq, Vec::new(), rx)
-                }
-            };
-            snapshot.epoch = epoch;
-            snapshot.seq = seq;
-            let snapshot_json = serde_json::to_value(&snapshot).map_err(|err| {
-                RpcWireError::new(
-                    RpcErrorCode::Internal,
-                    format!("failed to serialize session snapshot: {err}"),
-                )
-            })?;
-
-            let out_clone = Arc::clone(out_queue);
-            let stop_signal = state.stop_signal.clone();
-            let host_clone = Arc::clone(&state.host);
-            let hub_clone = Arc::clone(&hub);
-            let sub_id = resolved_id.clone();
-            if let Some(prev) = active_subscriptions.remove(&resolved_id) {
-                prev.abort();
-            }
-            let forward_task = tokio::spawn(async move {
-                for ev in replay_events {
-                    if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
-                        &sid_arc,
-                        epoch,
-                        ev.seq,
-                        ev.raw.as_ref(),
-                    ) && out_clone.enqueue_event(frame).await.is_err()
-                    {
-                        return;
-                    }
-                }
-                let mut last_sent_seq = seq;
-                loop {
-                    tokio::select! {
-                        () = stop_signal.wait() => break,
-                        recv = rx.recv() => {
-                            match recv {
-                                Ok(SessionHubEvent::RpcEvent {
-                                    session_id: ev_sid,
-                                    epoch: ev_epoch,
-                                    seq: ev_seq,
-                                    payload,
-                                }) => {
-                                    if ev_seq <= last_sent_seq {
-                                        continue;
-                                    }
-                                    last_sent_seq = ev_seq;
-                                    if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
-                                        &ev_sid,
-                                        ev_epoch,
-                                        ev_seq,
-                                        payload.as_ref(),
-                                    ) && out_clone.enqueue_event(frame).await.is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Ok(SessionHubEvent::SessionClosed { .. }) => break,
-                                Ok(SessionHubEvent::InteractionResolved { .. }) => {}
-                                Err(broadcast::error::RecvError::Lagged(_)) => {
-                                    if let Ok(mut resync_snap) = host_clone
-                                        .session_snapshot_v2(&sub_id, pi_core::time::unix_timestamp_ms())
-                                        .await
-                                    {
-                                        let resync_seq = hub_clone.current_seq();
-                                        resync_snap.epoch = hub_clone.epoch();
-                                        resync_snap.seq = resync_seq;
-                                        last_sent_seq = resync_seq;
-                                        let frame = RpcEventFrame {
-                                            session_id: Arc::clone(&sid_arc),
-                                            epoch: hub_clone.epoch(),
-                                            seq: resync_seq,
-                                            event: RpcStreamEvent::SnapshotResync {
-                                                snapshot: serde_json::to_value(resync_snap)
-                                                    .unwrap_or(Value::Null),
-                                            },
-                                        };
-                                        if out_clone.enqueue_event(frame).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                    }
-                }
-            });
-            active_subscriptions.insert(resolved_id.clone(), forward_task);
-
-            Ok(RpcData::SessionSubscribed {
-                session_id: Arc::from(resolved_id.as_str()),
-                epoch,
-                seq,
-                snapshot: snapshot_json,
-            })
-        }
         RpcCommand::UnsubscribeSession {} => {
             if let Some(target_id) = target
-                && let Some(task) = active_subscriptions.remove(target_id)
+                && let Some(task) = active_subscriptions.lock().await.remove(target_id)
             {
                 task.abort();
             }

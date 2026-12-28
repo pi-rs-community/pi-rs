@@ -954,7 +954,7 @@ fn dispatch_incoming_jsonrpc(
                 _ => {}
             }
         }
-        IncomingJsonRpc::Invalid { .. } => {}
+        IncomingJsonRpc::Invalid { .. } | IncomingJsonRpc::UnmatchedErrorResponse(_) => {}
     }
 }
 

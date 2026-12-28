@@ -490,6 +490,7 @@ async fn handle_socket(
                     break;
                 }
             }
+            IncomingJsonRpc::UnmatchedErrorResponse(_) => {}
             IncomingJsonRpc::Notification(_) => {
                 // `initialized`, `$/cancelRequest`, etc. require no reply.
             }
@@ -654,6 +655,17 @@ async fn handle_ws_jsonrpc_request(
     let req_id = req.id.clone();
 
     if req.method == "initialize" {
+        if handshake.is_initialized() {
+            return enqueue_jsonrpc_result(
+                out_queue,
+                &req_id,
+                Err(JsonRpcError::new(
+                    JsonRpcErrorCode::InvalidRequest,
+                    "connection is already initialized",
+                )),
+            )
+            .await;
+        }
         let outcome = match serde_json::from_value::<InitializeParams>(req.params) {
             Ok(_) => handshake
                 .complete_initialize()
@@ -1050,7 +1062,7 @@ async fn ws_subscribe_session(
                 events,
                 current_seq,
                 rx,
-            } => (explicit_epoch.is_some(), epoch, current_seq, events, rx),
+            } => (true, epoch, current_seq, events, rx),
             SubscribePlan::NeedSnapshot {
                 epoch,
                 current_seq,
@@ -1223,7 +1235,7 @@ async fn ws_subscribe_session(
                 "pendingExtensionUi": pending.extension_ui,
             });
             (
-                explicit_epoch.is_some(),
+                true,
                 epoch,
                 current_seq,
                 snapshot_json,

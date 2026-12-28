@@ -611,10 +611,46 @@ export type SchemaServerNotification = {
     resolvedBy?: string | null;
   };
 } | {
+  method: "stream/start";
+  params: {
+    epoch: number;
+    seq: number;
+    sessionId: string;
+    streamId: string;
+  };
+} | {
+  method: "stream/textStart";
+  params: {
+    contentIndex: number;
+    epoch: number;
+    seq: number;
+    sessionId: string;
+    streamId: string;
+  };
+} | {
   method: "stream/textDelta";
   params: {
     contentIndex: number;
     delta: string;
+    epoch: number;
+    seq: number;
+    sessionId: string;
+    streamId: string;
+  };
+} | {
+  method: "stream/textEnd";
+  params: {
+    content: string;
+    contentIndex: number;
+    epoch: number;
+    seq: number;
+    sessionId: string;
+    streamId: string;
+  };
+} | {
+  method: "stream/thinkingStart";
+  params: {
+    contentIndex: number;
     epoch: number;
     seq: number;
     sessionId: string;
@@ -631,6 +667,27 @@ export type SchemaServerNotification = {
     streamId: string;
   };
 } | {
+  method: "stream/thinkingEnd";
+  params: {
+    content: string;
+    contentIndex: number;
+    epoch: number;
+    seq: number;
+    sessionId: string;
+    streamId: string;
+  };
+} | {
+  method: "stream/toolCallStart";
+  params: {
+    contentIndex: number;
+    epoch: number;
+    id: string;
+    seq: number;
+    sessionId: string;
+    streamId: string;
+    toolName: string;
+  };
+} | {
   method: "stream/toolCallDelta";
   params: {
     argumentsDelta: string;
@@ -639,6 +696,279 @@ export type SchemaServerNotification = {
     seq: number;
     sessionId: string;
     streamId: string;
+  };
+} | {
+  method: "stream/toolCallEnd";
+  params: {
+    arguments: unknown;
+    contentIndex: number;
+    epoch: number;
+    id: string;
+    seq: number;
+    sessionId: string;
+    streamId: string;
+    toolName: string;
+  };
+} | {
+  method: "turn/messageStart";
+  params: {
+    epoch: number;
+    message: unknown;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "turn/messageEnd";
+  params: {
+    epoch: number;
+    message: unknown;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "turn/agentStart";
+  params: {
+    epoch: number;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "turn/agentEnd";
+  params: {
+    epoch: number;
+    messageCount: number;
+    seq: number;
+    sessionId: string;
+    willRetry: boolean;
+  };
+} | {
+  method: "turn/agentSettled";
+  params: {
+    aborted: boolean;
+    epoch: number;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "turn/start";
+  params: {
+    epoch: number;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "turn/end";
+  params: {
+    epoch: number;
+    message?: unknown;
+    seq: number;
+    sessionId: string;
+    stopReason?: string | null;
+    toolResultCount: number;
+  };
+} | {
+  method: "turn/queueUpdated";
+  params: {
+    epoch: number;
+    followUp: string[];
+    seq: number;
+    sessionId: string;
+    steering: string[];
+  };
+} | {
+  method: "turn/bashDelta";
+  params: {
+    delta: string;
+    epoch: number;
+    id?: string | null;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "tool/start";
+  params: {
+    args: unknown;
+    epoch: number;
+    seq: number;
+    sessionId: string;
+    toolCallId: string;
+    toolName: string;
+  };
+} | {
+  method: "tool/update";
+  params: {
+    args: unknown;
+    epoch: number;
+    partialResult: unknown;
+    seq: number;
+    sessionId: string;
+    toolCallId: string;
+    toolName: string;
+  };
+} | {
+  method: "tool/end";
+  params: {
+    durationMs?: number | null;
+    epoch: number;
+    isError: boolean;
+    result: unknown;
+    seq: number;
+    sessionId: string;
+    toolCallId: string;
+    toolName: string;
+  };
+} | {
+  method: "session/compactionStart";
+  params: {
+    epoch: number;
+    reason: string;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/compactionEnd";
+  params: {
+    aborted: boolean;
+    epoch: number;
+    errorMessage?: string | null;
+    estimatedTokensAfter?: number | null;
+    reason: string;
+    seq: number;
+    sessionId: string;
+    willRetry: boolean;
+  };
+} | {
+  method: "session/autoRetryStart";
+  params: {
+    attempt: number;
+    delayMs: number;
+    epoch: number;
+    errorMessage: string;
+    maxAttempts: number;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/autoRetryEnd";
+  params: {
+    attempt: number;
+    epoch: number;
+    finalError?: string | null;
+    seq: number;
+    sessionId: string;
+    success: boolean;
+  };
+} | {
+  method: "session/suspendRequested";
+  params: {
+    epoch: number;
+    reason: string;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/suspended";
+  params: {
+    epoch: number;
+    reason: string;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/infoChanged";
+  params: {
+    epoch: number;
+    name?: string | null;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/thinkingLevelChanged";
+  params: {
+    epoch: number;
+    level: RpcThinkingLevel;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/generationChanged";
+  params: {
+    epoch: number;
+    generationEpoch: number;
+    revision: number;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/permissionModeChanged";
+  params: {
+    epoch: number;
+    mode: string;
+    previousMode: string;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/approvalRequested";
+  params: {
+    approval: unknown;
+    epoch: number;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/approvalResolved";
+  params: {
+    approval: unknown;
+    epoch: number;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/runStarted";
+  params: {
+    claimId?: string | null;
+    epoch: number;
+    replyToMessageId?: string | null;
+    seq: number;
+    sessionId: string;
+    thread?: unknown;
+  };
+} | {
+  method: "session/runFinished";
+  params: {
+    claimId?: string | null;
+    deferredForApproval: boolean;
+    epoch: number;
+    error?: string | null;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/snapshotResync";
+  params: {
+    epoch: number;
+    seq: number;
+    sessionId: string;
+    snapshot: unknown;
+  };
+} | {
+  method: "session/extensionError";
+  params: {
+    epoch: number;
+    error: string;
+    event: string;
+    extensionPath: string;
+    seq: number;
+    sessionId: string;
+  };
+} | {
+  method: "session/closed";
+  params: {
+    epoch: number;
+    reason: string;
+    seq: number;
+    sessionId: string;
   };
 } | {
   method: "ui/notify";

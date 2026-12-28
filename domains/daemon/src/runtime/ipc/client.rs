@@ -86,7 +86,8 @@ impl DaemonSessionEventStream {
                     IncomingJsonRpc::Response {
                         result: Err(err), ..
                     }
-                    | IncomingJsonRpc::Invalid { error: err, .. } => {
+                    | IncomingJsonRpc::Invalid { error: err, .. }
+                    | IncomingJsonRpc::UnmatchedErrorResponse(err) => {
                         return Err(jsonrpc_error_to_daemon(err));
                     }
                     _ => {}
@@ -189,7 +190,8 @@ impl DaemonIpcClient {
                     id: JsonRpcId::Number(2),
                     result,
                 } => return result.map_err(jsonrpc_error_to_daemon),
-                IncomingJsonRpc::Invalid { error, .. } => {
+                IncomingJsonRpc::Invalid { error, .. }
+                | IncomingJsonRpc::UnmatchedErrorResponse(error) => {
                     return Err(jsonrpc_error_to_daemon(error));
                 }
                 _ => {}
@@ -532,7 +534,8 @@ impl DaemonIpcClient {
                     IncomingJsonRpc::Response {
                         result: Err(err), ..
                     }
-                    | IncomingJsonRpc::Invalid { error: err, .. } => {
+                    | IncomingJsonRpc::Invalid { error: err, .. }
+                    | IncomingJsonRpc::UnmatchedErrorResponse(err) => {
                         return Err(jsonrpc_error_to_daemon(err));
                     }
                     _ => {}

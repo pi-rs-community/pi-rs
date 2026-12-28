@@ -4114,6 +4114,7 @@ dependencies = [
  "pi-provider-core",
  "pi-session",
  "pi-test-support",
+ "regex",
  "rustix",
  "schemars 1.2.3",
  "serde",

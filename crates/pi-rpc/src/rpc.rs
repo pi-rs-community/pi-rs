@@ -3,7 +3,6 @@
 //! Commands and responses use strict LF-delimited JSON. Session events are
 //! projected by `pi_json_wire`, so JSON and RPC cannot drift independently.
 
-use std::borrow::Cow;
 use std::future::{Future, poll_fn};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -496,9 +495,13 @@ async fn handle_line_jsonrpc(
             let bytes = encode_error_ndjson(id.as_ref(), &error).map_err(|e| e.to_string())?;
             output.emit_raw(bytes).await
         }
+        IncomingJsonRpc::UnmatchedErrorResponse(_) => Ok(()),
         IncomingJsonRpc::Notification(notif) => {
-            if notif.method == "$/cancelRequest" {
-                bridge.cancel_pending();
+            if notif.method == "$/cancelRequest"
+                && let Some(id_val) = notif.params.get("id")
+                && let Ok(cancel_id) = serde_json::from_value::<crate::jsonrpc::JsonRpcId>(id_val.clone())
+            {
+                bridge.cancel_pending_by_id(&cancel_id);
             }
             // Per JSON-RPC 2.0, notifications never receive a response.
             Ok(())
@@ -915,6 +918,25 @@ async fn repo_search_sessions(
         .get("caseSensitive")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let use_regex = params
+        .get("regex")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let compiled_regex = if use_regex {
+        Some(
+            regex::RegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .build()
+                .map_err(|e| {
+                    JsonRpcError::new(
+                        JsonRpcErrorCode::InvalidParams,
+                        format!("invalid regex `{query}`: {e}"),
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
     let cwd_filter = params.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty());
     let limit = params
         .get("limit")
@@ -981,12 +1003,14 @@ async fn repo_search_sessions(
                 _ => continue,
             };
             for line in text.lines() {
-                let hay = if case_sensitive {
-                    Cow::Borrowed(line)
+                let matched = if let Some(ref re) = compiled_regex {
+                    re.is_match(line)
+                } else if case_sensitive {
+                    line.contains(&needle)
                 } else {
-                    Cow::Owned(line.to_lowercase())
+                    line.to_lowercase().contains(&needle)
                 };
-                if hay.contains(&needle) {
+                if matched {
                     total_matches += 1;
                     if hits.len() < 30 {
                         hits.push(json!({
@@ -1993,6 +2017,9 @@ async fn handle_command(
             let previous = ctrl.set_mode(mode);
             if let Some(output) = event_output {
                 if output.protocol_mode() == crate::v1_compat::RpcProtocolMode::JsonRpc {
+                    if let Some(b) = ui_bridge {
+                        let _ = b.drain_pending_events();
+                    }
                     let (sid, epoch, seq) = ui_bridge.map_or_else(
                         || (Arc::from(session.id()), 0, 0),
                         |b| b.current_session_identity_and_next_seq(),

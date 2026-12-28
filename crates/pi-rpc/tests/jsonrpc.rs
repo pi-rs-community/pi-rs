@@ -794,3 +794,271 @@ async fn bounded_queue_coalesces_adjacent_deltas_and_backpressures_non_delta_fra
         "tok-1 tok-2 tok-3 tok-4 tok-5 tok-6 tok-7 tok-8 tok-9 tok-10 "
     );
 }
+
+#[tokio::test]
+async fn review_regressions_cancel_by_id_null_error_echo_pre_init_abort_regex_search_and_schema_notifications()
+{
+    let repo = InMemorySessionRepository::new();
+    let mut header = SessionHeader::new("sess-rx-1");
+    header.extra.insert(
+        "cwd".to_owned(),
+        serde_json::value::to_raw_value("/repo/rx").unwrap().into(),
+    );
+    let mut journal = repo.create(&header).await.unwrap();
+    let msg = pi_session::AgentMessage::from_message(Message::User(Arc::new(UserMessage::text(
+        "Error code E0425 in parser",
+        1000,
+    ))))
+    .unwrap();
+    let mutation = SessionMutation::Entry {
+        lane: Some("main".to_owned()),
+        record: Arc::new(SessionRecord {
+            seq: 1,
+            id: "e-rx-1".to_owned(),
+            parent_id: None,
+            timestamp_ms: 1000,
+            entry: Arc::new(pi_session::SessionEntry::message(msg)),
+            raw: None,
+        }),
+    };
+    journal.materialize(&header, &[mutation]).await.unwrap();
+    drop(journal);
+
+    let controller = Arc::new(
+        pi_agent::permissions::InteractivePermissionController::new(
+            OwnerPermissionMode::Default,
+            Default::default(),
+        ),
+    );
+    let (mut writer, mut lines, bridge, _mgr, _session, server_task) =
+        spawn_test_jsonrpc_server(Vec::new(), Some(repo), Some(controller), 16 * 1024, 64 * 1024)
+            .await;
+
+    // 1. Pre-handshake `turn/abort` must NOT cancel pending bridge requests before initialization!
+    let (_abort_pre, sig_pre) = AbortHandle::new();
+    let b_pre = Arc::clone(&bridge);
+    let pre_perm = tokio::spawn(async move {
+        b_pre
+            .prompt(
+                InteractiveApprovalRequest {
+                    request_id: "perm-pre-init".to_owned(),
+                    tool_call_id: "tc-pre".to_owned(),
+                    tool_name: "bash".to_owned(),
+                    args: json!({}),
+                    summary: "Pre-init pending".to_owned(),
+                    risk: InteractiveApprovalRisk::Low,
+                    mode: OwnerPermissionMode::Default,
+                    suggested_rule: None,
+                    is_subagent: false,
+                    source_session_id: None,
+                },
+                sig_pre,
+            )
+            .await
+    });
+    let srv_pre = next_json(&mut lines).await;
+    assert_eq!(srv_pre["id"], "perm-pre-init");
+
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "uninit-abort",
+            "method": "turn/abort",
+            "params": {}
+        })
+        .to_string(),
+    )
+    .await;
+    let uninit_resp = next_json(&mut lines).await;
+    assert_eq!(uninit_resp["id"], "uninit-abort");
+    assert_eq!(uninit_resp["error"]["code"], -32000);
+    assert!(
+        !pre_perm.is_finished(),
+        "pre-handshake turn/abort must not cancel pending requests"
+    );
+
+    // Complete handshake, then answer `perm-pre-init`.
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "init-1",
+            "method": "initialize",
+            "params": { "protocolVersion": CONTROL_PLANE_PROTOCOL_VERSION }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(next_json(&mut lines).await["id"], "init-1");
+
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "perm-pre-init",
+            "result": { "decision": "allow_once" }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(pre_perm.await.unwrap(), InteractiveApprovalDecision::AllowOnce);
+
+    // 2. Inbound Error Response with `id: null` must NOT be echoed back on the wire!
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": -32700, "message": "peer parse error" }
+        })
+        .to_string(),
+    )
+    .await;
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "ping-after-null-err",
+            "method": "ping",
+            "params": { "ts": 123 }
+        })
+        .to_string(),
+    )
+    .await;
+    let after_null_err = next_json(&mut lines).await;
+    assert_eq!(
+        after_null_err["id"], "ping-after-null-err",
+        "id: null error response must be dropped, not echoed back: {after_null_err}"
+    );
+
+    // 3. `$/cancelRequest` cancels ONLY the matching `params.id`, leaving sibling prompts intact.
+    let (_ab_a, sig_a) = AbortHandle::new();
+    let (_ab_b, sig_b) = AbortHandle::new();
+    let ba = Arc::clone(&bridge);
+    let bb = Arc::clone(&bridge);
+    let fut_a = tokio::spawn(async move {
+        ba.prompt(
+            InteractiveApprovalRequest {
+                request_id: "perm-a".to_owned(),
+                tool_call_id: "tc-a".to_owned(),
+                tool_name: "bash".to_owned(),
+                args: json!({}),
+                summary: "Op A".to_owned(),
+                risk: InteractiveApprovalRisk::Medium,
+                mode: OwnerPermissionMode::Default,
+                suggested_rule: None,
+                is_subagent: false,
+                source_session_id: None,
+            },
+            sig_a,
+        )
+        .await
+    });
+    let _ = next_json(&mut lines).await;
+    let fut_b = tokio::spawn(async move {
+        bb.prompt(
+            InteractiveApprovalRequest {
+                request_id: "perm-b".to_owned(),
+                tool_call_id: "tc-b".to_owned(),
+                tool_name: "bash".to_owned(),
+                args: json!({}),
+                summary: "Op B".to_owned(),
+                risk: InteractiveApprovalRisk::Medium,
+                mode: OwnerPermissionMode::Default,
+                suggested_rule: None,
+                is_subagent: false,
+                source_session_id: None,
+            },
+            sig_b,
+        )
+        .await
+    });
+    let _ = next_json(&mut lines).await;
+
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": "perm-a", "reason": "client_cancelled" }
+        })
+        .to_string(),
+    )
+    .await;
+    let res_a = tokio::time::timeout(Duration::from_secs(2), fut_a)
+        .await
+        .expect("perm-a must cancel promptly")
+        .unwrap();
+    assert!(matches!(res_a, InteractiveApprovalDecision::Reject { .. }));
+    assert!(
+        !fut_b.is_finished(),
+        "$/cancelRequest for perm-a must not cancel unrelated perm-b"
+    );
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "perm-b",
+            "result": { "decision": "allow_once" }
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(fut_b.await.unwrap(), InteractiveApprovalDecision::AllowOnce);
+
+    // 4. `session/search` honors `regex: true` and rejects invalid regex with `-32602`.
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "rx-ok",
+            "method": "session/search",
+            "params": { "query": "code\\s+E\\d{4}", "regex": true }
+        })
+        .to_string(),
+    )
+    .await;
+    let rx_ok = next_json(&mut lines).await;
+    assert_eq!(rx_ok["id"], "rx-ok");
+    assert_eq!(rx_ok["result"]["matches"], 1, "regex search must match: {rx_ok}");
+
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "rx-bad",
+            "method": "session/search",
+            "params": { "query": "[unclosed", "regex": true }
+        })
+        .to_string(),
+    )
+    .await;
+    let rx_bad = next_json(&mut lines).await;
+    assert_eq!(rx_bad["id"], "rx-bad");
+    assert_eq!(rx_bad["error"]["code"], -32602);
+
+    // 5. Generated JSON Schema covers full Server → Client notification surface.
+    let schema = pi_rpc::codegen::generate_jsonrpc_json_schema();
+    for method in [
+        "stream/start",
+        "stream/textDelta",
+        "turn/agentStart",
+        "turn/agentSettled",
+        "turn/messageStart",
+        "turn/messageEnd",
+        "tool/start",
+        "tool/end",
+        "session/permissionModeChanged",
+        "session/snapshotResync",
+        "session/closed",
+    ] {
+        assert!(
+            schema.contains(method),
+            "JSON-RPC schema missing notification `{method}`"
+        );
+    }
+
+    drop(writer);
+    server_task.await.unwrap().unwrap();
+}

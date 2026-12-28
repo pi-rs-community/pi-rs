@@ -312,6 +312,16 @@ impl RpcUiBridge {
         state.pending_permissions.clear();
     }
 
+    pub(crate) fn cancel_pending_by_id(&self, id: &JsonRpcId) {
+        let key = id.as_key_str();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pending.remove(key.as_ref());
+        state.pending_permissions.remove(key.as_ref());
+    }
+
     fn close(&self) {
         let mut state = self
             .state
@@ -915,7 +925,7 @@ async fn read_input_jsonrpc(
                 bridge.answer_jsonrpc_response(&id, result);
             }
             IncomingJsonRpc::Request(req) => {
-                if req.method == "turn/abort" {
+                if req.method == "turn/abort" && bridge.handshake.is_initialized() {
                     bridge.cancel_pending();
                 }
                 if commands

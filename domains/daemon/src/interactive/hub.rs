@@ -517,34 +517,61 @@ fn v1_raw_json_to_v2_stream_event(val: &Value) -> Option<RpcStreamEvent> {
         "permission_request" => Some(RpcStreamEvent::ApprovalRequested {
             approval: val.clone(),
         }),
-        "extension_ui_request" => {
-            if val.get("method").and_then(Value::as_str) == Some("notify") {
-                Some(RpcStreamEvent::Notice {
-                    level: val
-                        .get("notifyType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("info")
-                        .to_owned(),
-                    message: val
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                })
-            } else {
-                Some(RpcStreamEvent::UiRequest {
-                    request_id: Arc::from(
-                        val.get("id").and_then(Value::as_str).unwrap_or_default(),
-                    ),
-                    method: val
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("dialog")
-                        .to_owned(),
-                    payload: val.clone(),
-                })
-            }
-        }
+        "extension_ui_request" => match val.get("method").and_then(Value::as_str) {
+            Some("notify") => Some(RpcStreamEvent::Notice {
+                level: val
+                    .get("notifyType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("info")
+                    .to_owned(),
+                message: val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            }),
+            Some("setStatus") => Some(RpcStreamEvent::UiRequest {
+                request_id: Arc::from("notify"),
+                method: "notification".to_owned(),
+                payload: serde_json::json!({
+                    "type": "status",
+                    "key": val.get("statusKey").cloned().unwrap_or(Value::Null),
+                    "text": val.get("statusText").cloned().unwrap_or(Value::Null),
+                }),
+            }),
+            Some("setWidget") => Some(RpcStreamEvent::UiRequest {
+                request_id: Arc::from("notify"),
+                method: "notification".to_owned(),
+                payload: serde_json::json!({
+                    "type": "widget",
+                    "key": val.get("widgetKey").cloned().unwrap_or(Value::Null),
+                    "lines": val.get("widgetLines").cloned().unwrap_or_else(|| serde_json::json!([])),
+                }),
+            }),
+            Some("setTitle") => Some(RpcStreamEvent::UiRequest {
+                request_id: Arc::from("notify"),
+                method: "notification".to_owned(),
+                payload: serde_json::json!({
+                    "type": "title",
+                    "title": val.get("title").cloned().unwrap_or(Value::Null),
+                }),
+            }),
+            Some("set_editor_text") => Some(RpcStreamEvent::UiRequest {
+                request_id: Arc::from("notify"),
+                method: "notification".to_owned(),
+                payload: serde_json::json!({
+                    "type": "editorText",
+                    "text": val.get("text").cloned().unwrap_or(Value::Null),
+                }),
+            }),
+            other => Some(RpcStreamEvent::UiRequest {
+                request_id: Arc::from(
+                    val.get("id").and_then(Value::as_str).unwrap_or_default(),
+                ),
+                method: other.unwrap_or("dialog").to_owned(),
+                payload: val.clone(),
+            }),
+        },
         "extension_error" => Some(RpcStreamEvent::ExtensionError {
             extension_path: val
                 .get("extensionPath")
