@@ -571,7 +571,7 @@ async fn dispatch_jsonrpc_ipc_request(
         if profile == Some("interactive") || include_stats || !workspace_filters.is_empty() || limit.is_some() {
             let now_ms = pi_core::time::unix_timestamp_ms();
             let mut entries = if let Some(mgr) = interactive_manager(state) {
-                mgr.list_unified_sessions(now_ms)
+                mgr.list_unified_sessions_filtered(now_ms, &workspace_filters, limit)
                     .await
                     .map_err(daemon_error_to_jsonrpc)?
             } else {
@@ -1661,9 +1661,17 @@ async fn handle_ipc_subscribe_session(
             if is_background {
                 None
             } else {
-                mgr.open_or_get_session_with_extensions(target_id, &[], &extensions)
+                match mgr
+                    .open_or_get_session_with_extensions(target_id, &[], &extensions)
                     .await
-                    .ok()
+                {
+                    Ok(entry) => Some(entry),
+                    Err(DaemonError::InvalidInput(_)) => None,
+                    Err(err) => {
+                        return send_res(out_queue, req_id, Err(daemon_error_to_jsonrpc(err)))
+                            .await;
+                    }
+                }
             }
         }
     } else {

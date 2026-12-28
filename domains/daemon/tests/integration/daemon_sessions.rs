@@ -3538,3 +3538,197 @@ async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_
     );
     mgr2.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn fork_of_migrated_jsonl_session_stays_in_sqlite_search_truncation_is_exact_and_storage_errors_propagate() {
+    use pi_daemon::{
+        CreateInteractiveSessionRequest, InteractiveSessionManager, InteractiveSessionSearchRequest,
+    };
+    use pi_session::SessionRepository;
+    use pi_session_sqlite::SqliteSessionRepo;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let mock = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("needle line one\nneedle line two"),
+        ScriptedTurn::Reply("needle in second"),
+    ])
+    .await;
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let mgr = InteractiveSessionManager::new_standalone(cfg).unwrap();
+    let s1 = mgr
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_dir.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let s2 = mgr
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_dir.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let s1_id = s1.session_id().to_owned();
+    s1.send_rpc_command(
+        json!({ "type": "prompt", "message": "first" }),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    s2.send_rpc_command(
+        json!({ "type": "prompt", "message": "second" }),
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    for entry in [&s1, &s2] {
+        for _ in 0..80 {
+            if entry.is_idle() && entry.session().snapshot().agent.messages.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    // Exact session limit (2 of 2) must NOT report truncated=true.
+    let exact = mgr
+        .search_sessions(InteractiveSessionSearchRequest {
+            query: "needle".to_owned(),
+            regex: false,
+            case_sensitive: false,
+            role: None,
+            workspaces: vec![repo_dir.clone()],
+            limit: 2,
+            max_lines_per_session: 5,
+        })
+        .await
+        .unwrap();
+    assert_eq!(exact.sessions.len(), 2);
+    assert!(
+        !exact.truncated,
+        "exact limit match with no extra sessions must not set truncated=true"
+    );
+
+    // Tighter session limit (1 of 2) MUST report truncated=true.
+    let capped = mgr
+        .search_sessions(InteractiveSessionSearchRequest {
+            query: "needle".to_owned(),
+            regex: false,
+            case_sensitive: false,
+            role: None,
+            workspaces: vec![repo_dir.clone()],
+            limit: 1,
+            max_lines_per_session: 5,
+        })
+        .await
+        .unwrap();
+    assert_eq!(capped.sessions.len(), 1);
+    assert!(capped.truncated, "dropping a matching session must set truncated=true");
+
+    // Per-session line limit dropping a 2nd matching line MUST set truncated=true.
+    let per_session_capped = mgr
+        .search_sessions(InteractiveSessionSearchRequest {
+            query: "needle".to_owned(),
+            regex: false,
+            case_sensitive: false,
+            role: None,
+            workspaces: vec![repo_dir.clone()],
+            limit: 10,
+            max_lines_per_session: 1,
+        })
+        .await
+        .unwrap();
+    assert!(
+        per_session_capped.truncated,
+        "dropping extra matching lines inside a session must set truncated=true"
+    );
+
+    // Seed a real legacy `.jsonl` session carrying `parentSession` ending in `.jsonl`,
+    // then let SQLite auto-import it and fork/clone it.
+    let repo = SqliteSessionRepo::open(agent_dir.join("sessions.db"), None).unwrap();
+    let legacy_parent = root.join("legacy-parent.jsonl");
+    let legacy_dir = agent_dir.join("sessions").join("migrated");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let migrated_id = "019a0000-0000-7000-8000-000000000042";
+    let migrated_jsonl = legacy_dir.join(format!("2026-12-20_{migrated_id}.jsonl"));
+    fs::write(
+        &migrated_jsonl,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "kind": "header",
+                "version": 4,
+                "id": migrated_id,
+                "createdAt": 1_700_000_000_000i64,
+                "cwd": repo_dir,
+                "metadata": {
+                    "pi.coding-agent.parentSession": legacy_parent.display().to_string()
+                }
+            }),
+            json!({
+                "kind": "entry",
+                "lane": "main",
+                "id": "m1",
+                "seq": 1,
+                "parentId": null,
+                "timestamp": 1_700_000_001_000i64,
+                "type": "message",
+                "message": { "role": "user", "content": [{ "type": "text", "text": "migrated turn" }], "timestamp": 1_700_000_001_000i64 }
+            }),
+        ),
+    )
+    .unwrap();
+    let _ = mgr
+        .list_unified_sessions(pi_core::time::unix_timestamp_ms())
+        .await
+        .unwrap();
+
+    let cloned = mgr
+        .fork_or_clone_session(migrated_id, None, &[])
+        .await
+        .unwrap();
+    assert!(
+        repo.find_by_id(&cloned.session_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "fork/clone of migrated JSONL session must persist in SQLite, not redirect to .jsonl"
+    );
+
+    // Drop `sessions` table via sqlite3 so the existing pooled SQLite connection sees a real DB error.
+    let db_path = agent_dir.join("sessions.db");
+    let drop_status = std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg("DROP TABLE sessions;")
+        .status()
+        .unwrap();
+    assert!(drop_status.success(), "sqlite3 DROP TABLE sessions failed");
+
+    let del_err = mgr.delete_session(&s1_id).await;
+    assert!(
+        del_err.is_err(),
+        "delete_session must propagate SQLite storage errors instead of swallowing them: {del_err:?}"
+    );
+    let open_err = mgr
+        .open_or_get_session_with_extensions("non-live-id", &[], &[])
+        .await;
+    assert!(
+        matches!(open_err, Err(pi_daemon_store::DaemonError::TransientStorage(_))),
+        "open_or_get_session must propagate SQLite storage errors instead of returning not-found"
+    );
+
+    mgr.shutdown_all().await;
+}

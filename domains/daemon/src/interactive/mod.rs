@@ -511,9 +511,16 @@ impl InteractiveSessionEntry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(handle) = rpc_handle {
-            handle.abort();
-            let _ = handle.await;
+        if let Some(mut handle) = rpc_handle {
+            // Prefer graceful exit via `shutdown_tx` so `run_connection_with_options`
+            // joins any internal tasks and releases its SQLite `SessionLease` deterministically.
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
         }
         let pump_handle = self
             .pump_task
@@ -573,6 +580,15 @@ struct CachedJsonlPreview {
 }
 
 #[derive(Debug, Clone)]
+struct CachedSqlitePreview {
+    modified_at_ms: i64,
+    title: Option<String>,
+    first_user_message: Option<String>,
+    message_count: usize,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct CachedDiscoveredProjects {
     pub(crate) generation: u64,
     pub(crate) captured_at: Instant,
@@ -598,6 +614,7 @@ pub struct InteractiveSessionManager {
     active_session_notify: Arc<Notify>,
     lease_repo: Option<Arc<SqliteSessionRepo>>,
     preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
+    sqlite_preview_cache: Mutex<HashMap<String, CachedSqlitePreview>>,
     projects_cache_gen: AtomicU64,
     projects_cache: RwLock<HashMap<Vec<PathBuf>, CachedDiscoveredProjects>>,
     open_lock: tokio::sync::Mutex<()>,
@@ -651,6 +668,7 @@ impl InteractiveSessionManager {
             active_session_notify: Arc::new(Notify::new()),
             lease_repo,
             preview_cache: Mutex::new(HashMap::new()),
+            sqlite_preview_cache: Mutex::new(HashMap::new()),
             projects_cache_gen: AtomicU64::new(1),
             projects_cache: RwLock::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
@@ -690,6 +708,7 @@ impl InteractiveSessionManager {
             active_session_notify: Arc::new(Notify::new()),
             lease_repo,
             preview_cache: Mutex::new(HashMap::new()),
+            sqlite_preview_cache: Mutex::new(HashMap::new()),
             projects_cache_gen: AtomicU64::new(1),
             projects_cache: RwLock::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
@@ -1211,10 +1230,21 @@ impl InteractiveSessionManager {
             .extension()
             .and_then(|e| e.to_str())
             == Some("jsonl");
-        if !is_explicit_jsonl
+        let sqlite_summary = if !is_explicit_jsonl
             && let Some(ref repo) = self.lease_repo
-            && let Ok(Some(sum)) = repo.find_by_id(trimmed).await
         {
+            match repo.find_by_id(trimmed).await {
+                Ok(found) => found,
+                Err(err) => {
+                    return Err(DaemonError::TransientStorage(format!(
+                        "SQLite session lookup failed for `{trimmed}`: {err}"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(sum) = sqlite_summary {
             self.validate_sqlite_summary_allowed(&sum, allowed_roots, &canonical_allowed)?;
             let parsed_meta = sum
                 .metadata
@@ -1565,12 +1595,22 @@ impl InteractiveSessionManager {
                 .remove(path);
         }
 
+        self.sqlite_preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(trimmed);
+
         let mut deleted_any = had_live_entry;
-        if let Some(ref repo) = self.lease_repo
-            && let Ok(deleted_sql) = repo.delete(trimmed).await
-            && deleted_sql
-        {
-            deleted_any = true;
+        if let Some(ref repo) = self.lease_repo {
+            match repo.delete(trimmed).await {
+                Ok(true) => deleted_any = true,
+                Ok(false) => {}
+                Err(err) => {
+                    return Err(DaemonError::TransientStorage(format!(
+                        "SQLite session delete failed for `{trimmed}`: {err}"
+                    )));
+                }
+            }
         }
 
         if let Some(path) = path_to_remove
@@ -1731,6 +1771,10 @@ impl InteractiveSessionManager {
                         .set_name_with_entry(opt_name)
                         .await
                         .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+                    self.sqlite_preview_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(trimmed_id);
                     return Ok(());
                 }
                 Err(pi::HistoryError::NotFound(_)) => {}
@@ -1785,35 +1829,152 @@ impl InteractiveSessionManager {
             .collect();
         let role_filter = req.role.as_deref().map(str::to_ascii_lowercase);
 
+        struct SearchCandidate {
+            session_id: String,
+            cwd: PathBuf,
+            updated_at_ms: i64,
+            jsonl_path: Option<PathBuf>,
+            title_hint: Option<String>,
+            live: Option<Arc<InteractiveSessionEntry>>,
+        }
+
+        let mut candidates_by_id: HashMap<String, SearchCandidate> = HashMap::new();
+        let matches_workspace = |cwd: &Path| -> bool {
+            if canonical_workspaces.is_empty() {
+                return true;
+            }
+            let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            canonical_workspaces.iter().any(|ws| ws == &canon)
+        };
+
+        // 1. Lightweight SQLite candidate list (no read_document yet).
+        if let Some(ref repo) = self.lease_repo
+            && let Ok(sql_summaries) = repo.list().await
+        {
+            for sum in sql_summaries {
+                let parsed_meta = sum
+                    .metadata
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                if parsed_meta
+                    .as_ref()
+                    .and_then(|v| v.get("pi-rs.session-kind"))
+                    .and_then(Value::as_str)
+                    == Some("sidecar")
+                {
+                    continue;
+                }
+                let cwd = extract_summary_cwd(&sum)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.base_config.cwd.clone());
+                if !matches_workspace(&cwd) {
+                    continue;
+                }
+                candidates_by_id.insert(
+                    sum.id.clone(),
+                    SearchCandidate {
+                        session_id: sum.id,
+                        cwd,
+                        updated_at_ms: sum.modified_at as i64,
+                        jsonl_path: None,
+                        title_hint: None,
+                        live: None,
+                    },
+                );
+            }
+        }
+
+        // 2. Any un-imported legacy `.jsonl` candidates matching workspace filter.
+        for path in discover_jsonl_files(&self.sessions_dir) {
+            let Ok(meta) = jsonl_metadata(&path) else {
+                continue;
+            };
+            if candidates_by_id.contains_key(&meta.id) {
+                continue;
+            }
+            let cwd = meta
+                .cwd
+                .clone()
+                .unwrap_or_else(|| self.base_config.cwd.clone());
+            if !matches_workspace(&cwd) {
+                continue;
+            }
+            let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+            let preview = self.cached_jsonl_preview(&path);
+            candidates_by_id.insert(
+                meta.id.clone(),
+                SearchCandidate {
+                    session_id: meta.id,
+                    cwd,
+                    updated_at_ms,
+                    jsonl_path: Some(path),
+                    title_hint: preview.name.or(preview.first_user_message),
+                    live: None,
+                },
+            );
+        }
+
+        // 3. Live in-memory interactive sessions take precedence (skip ephemeral/sidecar).
         let now_ms = pi_core::time::unix_timestamp_ms();
-        let summaries = self.list_unified_sessions(now_ms).await?;
+        {
+            let map = self.sessions.read().await;
+            for entry in map.values() {
+                if entry.session_kind == SessionKind::Sidecar || entry.ephemeral {
+                    continue;
+                }
+                if !matches_workspace(&entry.cwd) {
+                    continue;
+                }
+                let updated_at_ms = entry
+                    .jsonl_path
+                    .as_deref()
+                    .and_then(file_mtime_ms)
+                    .unwrap_or(now_ms);
+                let title_hint = entry
+                    .session
+                    .snapshot()
+                    .name
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                candidates_by_id.insert(
+                    entry.session_id.clone(),
+                    SearchCandidate {
+                        session_id: entry.session_id.clone(),
+                        cwd: entry.cwd.clone(),
+                        updated_at_ms,
+                        jsonl_path: entry.jsonl_path.clone(),
+                        title_hint,
+                        live: Some(Arc::clone(entry)),
+                    },
+                );
+            }
+        }
+
+        let mut candidates: Vec<SearchCandidate> = candidates_by_id.into_values().collect();
+        candidates.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
 
         let mut sessions_out = Vec::new();
         let mut total_matches = 0usize;
         let mut truncated = false;
-        const GLOBAL_MAX_MATCHES: usize = 500;
+        const GLOBAL_MAX_MATCHES: usize = 2_000;
 
-        for sum in summaries {
-            if sum.profile != SessionProfile::Interactive {
-                continue;
-            }
-            if !canonical_workspaces.is_empty() {
-                let sum_cwd = fs::canonicalize(&sum.cwd).unwrap_or_else(|_| sum.cwd.clone());
-                if !canonical_workspaces.iter().any(|ws| ws == &sum_cwd) {
-                    continue;
-                }
-            }
-            let doc_opt = if let Some(live) = self.get_live_session(&sum.session_id).await {
+        for cand in candidates {
+            let doc_opt = if let Some(ref live) = cand.live {
                 live.session
                     .history()
                     .shared_document()
                     .ok()
                     .map(|arc| (*arc).clone())
             } else if let Some(ref repo) = self.lease_repo
-                && let Ok(doc) = repo.read_document(&sum.session_id).await
+                && cand.jsonl_path.is_none()
+                && let Ok(doc) = repo.read_document(&cand.session_id).await
             {
                 Some(doc)
-            } else if let Some(ref path) = sum.jsonl_path {
+            } else if let Some(ref path) = cand.jsonl_path {
                 pi_session_jsonl::read_jsonl(path).ok()
             } else {
                 None
@@ -1822,7 +1983,17 @@ impl InteractiveSessionManager {
                 continue;
             };
 
+            let doc_title = cand.title_hint.or_else(|| {
+                doc.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| extract_doc_preview_and_stats(&doc).0)
+            });
+
             let mut hits = Vec::new();
+            let mut hit_cap_reached = false;
             for rec in &doc.entries {
                 let SessionEntry::Message(m) = rec.entry.as_ref() else {
                     continue;
@@ -1871,6 +2042,14 @@ impl InteractiveSessionManager {
                         find_case_insensitive_span(line, &needle_lower)
                     };
                     if let Some((match_start, match_end)) = matched_span {
+                        if hits.len() >= max_lines
+                            || total_matches >= GLOBAL_MAX_MATCHES
+                            || sessions_out.len() >= limit
+                        {
+                            truncated = true;
+                            hit_cap_reached = true;
+                            break;
+                        }
                         let (excerpt, adj_start, adj_end) =
                             clip_search_excerpt(line, match_start, match_end, 160);
                         hits.push(InteractiveSessionSearchHit {
@@ -1880,28 +2059,24 @@ impl InteractiveSessionManager {
                             match_end: adj_end,
                         });
                         total_matches += 1;
-                        if hits.len() >= max_lines || total_matches >= GLOBAL_MAX_MATCHES {
-                            break;
-                        }
                     }
                 }
-                if hits.len() >= max_lines || total_matches >= GLOBAL_MAX_MATCHES {
+                if hit_cap_reached {
                     break;
                 }
             }
 
             if !hits.is_empty() {
                 sessions_out.push(InteractiveSessionSearchSessionHits {
-                    session_id: sum.session_id,
-                    cwd: sum.cwd,
-                    title: sum.title.or(sum.first_user_message),
-                    updated_at_ms: sum.updated_at_ms,
+                    session_id: cand.session_id,
+                    cwd: cand.cwd,
+                    title: doc_title,
+                    updated_at_ms: cand.updated_at_ms,
                     hits,
                 });
-                if sessions_out.len() >= limit || total_matches >= GLOBAL_MAX_MATCHES {
-                    truncated = true;
-                    break;
-                }
+            }
+            if truncated && (total_matches >= GLOBAL_MAX_MATCHES || sessions_out.len() >= limit) {
+                break;
             }
         }
 
@@ -1968,7 +2143,24 @@ impl InteractiveSessionManager {
             .set_cwd(&source_entry.cwd)
             .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
         if let Some(ref meta) = doc.header.metadata {
-            target_header.metadata = Some(Arc::clone(meta));
+            // Strip legacy `.jsonl` `parentSession` hint so `SqliteSessionRepo::fork` always
+            // persists the forked session in SQLite rather than falling back to a `.jsonl` file.
+            if let Ok(mut meta_val) = serde_json::from_str::<Value>(meta.get())
+                && let Some(obj) = meta_val.as_object_mut()
+                && obj
+                    .get("pi.coding-agent.parentSession")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.ends_with(".jsonl"))
+            {
+                obj.remove("pi.coding-agent.parentSession");
+                if !obj.is_empty()
+                    && let Ok(raw) = serde_json::value::RawValue::from_string(meta_val.to_string())
+                {
+                    target_header.metadata = Some(Arc::from(raw));
+                }
+            } else {
+                target_header.metadata = Some(Arc::clone(meta));
+            }
         }
 
         // Build `PreparedFork` directly from the live source session's in-memory store so even
@@ -2066,21 +2258,47 @@ impl InteractiveSessionManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let (title, first_user_message, message_count, size_bytes) =
+        let modified_at_ms = sum.modified_at as i64;
+        let cached = self
+            .sqlite_preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&sum.id)
+            .filter(|c| c.modified_at_ms == modified_at_ms)
+            .cloned();
+        let (title, first_user_message, message_count, size_bytes) = if let Some(hit) = cached {
+            (
+                hit.title,
+                hit.first_user_message,
+                Some(hit.message_count),
+                Some(hit.size_bytes),
+            )
+        } else {
             match repo.read_document(&sum.id).await {
                 Ok(doc) => {
                     let (first_user, count, bytes) = extract_doc_preview_and_stats(&doc);
-                    (
-                        doc.name
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty()),
-                        first_user,
-                        Some(count),
-                        Some(bytes),
-                    )
+                    let title = doc
+                        .name
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    self.sqlite_preview_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            sum.id.clone(),
+                            CachedSqlitePreview {
+                                modified_at_ms,
+                                title: title.clone(),
+                                first_user_message: first_user.clone(),
+                                message_count: count,
+                                size_bytes: bytes,
+                            },
+                        );
+                    (title, first_user, Some(count), Some(bytes))
                 }
                 Err(_) => (None, None, None, None),
-            };
+            }
+        };
         UnifiedSessionSummary {
             session_id: sum.id.clone(),
             profile: SessionProfile::Interactive,
@@ -2158,25 +2376,66 @@ impl InteractiveSessionManager {
         &self,
         now_ms: i64,
     ) -> Result<Vec<UnifiedSessionSummary>, DaemonError> {
-        let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
+        self.list_unified_sessions_filtered(now_ms, &[], None).await
+    }
 
-        // 1. Persisted SQLite sessions from `<agent_dir>/sessions.db` (auto-imports legacy JSONL).
+    /// Lists unified sessions with optional workspace pre-filtering and limit applied
+    /// before reading heavy SQLite documents from disk.
+    pub async fn list_unified_sessions_filtered(
+        &self,
+        now_ms: i64,
+        workspace_filters: &[PathBuf],
+        limit: Option<usize>,
+    ) -> Result<Vec<UnifiedSessionSummary>, DaemonError> {
+        let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
+        let canonical_filters: Vec<PathBuf> = workspace_filters
+            .iter()
+            .map(|ws| fs::canonicalize(ws).unwrap_or_else(|_| ws.clone()))
+            .collect();
+        let matches_ws = |cwd: &Path| -> bool {
+            if canonical_filters.is_empty() {
+                return true;
+            }
+            let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            canonical_filters.iter().any(|f| f == &canon)
+        };
+
+        // 1. Persisted SQLite sessions from `<agent_dir>/sessions.db` (pre-filtered before read_document).
         if let Some(ref repo) = self.lease_repo
             && let Ok(sql_summaries) = repo.list().await
         {
-            for sum in sql_summaries {
-                let parsed_meta = sum
-                    .metadata
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                if parsed_meta
-                    .as_ref()
-                    .and_then(|v| v.get("pi-rs.session-kind"))
-                    .and_then(Value::as_str)
-                    == Some("sidecar")
-                {
-                    continue;
-                }
+            let mut filtered_sql: Vec<pi::session::SessionSummary> = sql_summaries
+                .into_iter()
+                .filter(|sum| {
+                    let parsed_meta = sum
+                        .metadata
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                    if parsed_meta
+                        .as_ref()
+                        .and_then(|v| v.get("pi-rs.session-kind"))
+                        .and_then(Value::as_str)
+                        == Some("sidecar")
+                    {
+                        return false;
+                    }
+                    let cwd = extract_summary_cwd(sum)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| self.base_config.cwd.clone());
+                    matches_ws(&cwd)
+                })
+                .collect();
+            filtered_sql.sort_by(|a, b| {
+                (b.modified_at as i64)
+                    .cmp(&(a.modified_at as i64))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            if let Some(max) = limit
+                && max > 0
+            {
+                filtered_sql.truncate(max);
+            }
+            for sum in filtered_sql {
                 let unified = self.summary_from_sqlite_row(repo, &sum).await;
                 by_id.insert(unified.session_id.clone(), unified);
             }
