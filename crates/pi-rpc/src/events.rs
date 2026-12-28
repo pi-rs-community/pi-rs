@@ -262,7 +262,7 @@ fn pop_projected_batch_locked(
                         .map(Arc::from)
                         .unwrap_or_else(|| Arc::from("stream"));
                     match mode {
-                        RpcProtocolMode::V2 => {
+                        RpcProtocolMode::JsonRpc | RpcProtocolMode::V2 => {
                             if let Some(v2_event) = session_event_to_v2(payload, &stream_id) {
                                 let seq =
                                     seq_counter.fetch_add(1, Ordering::AcqRel).saturating_add(1);

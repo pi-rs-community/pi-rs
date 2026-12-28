@@ -12,6 +12,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
+use crate::jsonrpc::encode_jsonrpc_event_ndjson;
 use crate::schema::{RpcEventFrame, RpcStreamEvent, encode_event_frame_ndjson};
 use crate::v1_compat::{RpcProtocolMode, v2_event_to_v1_json};
 
@@ -45,6 +46,10 @@ impl QueuedRpcItem {
     ) -> Result<(Vec<u8>, Option<WriteCompletion>), String> {
         match self {
             Self::EventFrame(frame) => match mode {
+                RpcProtocolMode::JsonRpc => {
+                    let bytes = encode_jsonrpc_event_ndjson(&frame).map_err(|e| e.to_string())?;
+                    Ok((bytes, None))
+                }
                 RpcProtocolMode::V2 => {
                     let bytes = encode_event_frame_ndjson(&frame).map_err(|e| e.to_string())?;
                     Ok((bytes, None))

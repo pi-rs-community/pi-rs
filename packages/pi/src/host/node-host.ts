@@ -376,10 +376,14 @@ export class PiNodeHost {
 
       const rpc = this.arguments.some(
         (argument, index) =>
+          argument === "--jsonrpc" ||
           argument === "--mode=rpc" ||
+          argument === "--mode=jsonrpc" ||
           argument === "--mode=rpc-v2" ||
           (argument === "--mode" &&
-            (this.arguments[index + 1] === "rpc" || this.arguments[index + 1] === "rpc-v2")),
+            (this.arguments[index + 1] === "rpc" ||
+              this.arguments[index + 1] === "jsonrpc" ||
+              this.arguments[index + 1] === "rpc-v2")),
       );
       // Replace Node's default terminating handlers before Rust installs its chained
       // signal handlers. RpcSignals owns graceful disposal and repeated-signal exit.

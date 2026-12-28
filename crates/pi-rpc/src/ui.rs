@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::jsonrpc::{
+    HandshakeTracker, IncomingJsonRpc, JsonRpcError, JsonRpcId, encode_cancel_request_ndjson,
+    encode_request_ndjson, parse_incoming_jsonrpc, parse_permission_response_value,
+};
 use crate::output::RpcOutput;
 use crate::queue::DEFAULT_RPC_QUEUE_MAX_BYTES;
 use crate::raw_frame::{DecodedRpcFrame, RawRpcCodec, RawRpcReader};
@@ -62,6 +66,7 @@ pub struct RpcUiBridge {
     state: Arc<Mutex<State>>,
     pub(crate) output: RpcOutput,
     events: crate::events::RpcEventStream,
+    pub(crate) handshake: HandshakeTracker,
 }
 
 impl RpcUiBridge {
@@ -77,6 +82,7 @@ impl RpcUiBridge {
                 high_watermark,
             ),
             output,
+            handshake: HandshakeTracker::new(),
         }
     }
 
@@ -265,6 +271,40 @@ impl RpcUiBridge {
         }
     }
 
+    pub(crate) fn current_session_identity_and_next_seq(&self) -> (Arc<str>, u64, u64) {
+        let (sid, epoch) = self.events.current_session_identity();
+        let seq = self.events.next_seq();
+        (sid, epoch, seq)
+    }
+
+    pub(crate) fn answer_jsonrpc_response(
+        &self,
+        id: &JsonRpcId,
+        result: Result<Value, JsonRpcError>,
+    ) {
+        let key = id.as_key_str();
+        let has_perm = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_permissions
+            .contains_key(key.as_ref());
+        if has_perm {
+            let decision = match result {
+                Ok(val) => parse_permission_response_value(&val),
+                Err(err) => RpcPermissionDecision::Deny {
+                    reason: Some(err.message),
+                },
+            };
+            self.answer_v2_permission_response(key.as_ref(), decision);
+            return;
+        }
+        match result {
+            Ok(val) => self.answer_v2_ui_response(key.as_ref(), &val),
+            Err(_) => self.answer_v2_ui_response(key.as_ref(), &json!({ "cancelled": true })),
+        }
+    }
+
     pub(crate) fn cancel_pending(&self) {
         let mut state = self
             .state
@@ -352,33 +392,62 @@ impl InteractiveApprovalPrompt for RpcUiBridge {
         let _ = self.events.drain_pending();
 
         let emit_fut = async {
-            if self.output.protocol_mode() == RpcProtocolMode::V2 {
-                let (session_id, epoch) = self.events.current_session_identity();
-                let seq = self.events.next_seq();
-                self.output
-                    .enqueue_v2_event(RpcEventFrame {
-                        session_id,
-                        epoch,
-                        seq,
-                        event: RpcStreamEvent::PermissionRequest {
-                            request_id: Arc::from(id.as_str()),
-                            tool_name: request.tool_name.clone(),
-                            summary: request.summary.clone(),
-                            payload,
-                        },
-                    })
-                    .await?;
-                self.output.flush().await
-            } else {
-                self.output.emit(payload).await
+            match self.output.protocol_mode() {
+                RpcProtocolMode::JsonRpc => {
+                    let (session_id, _epoch) = self.events.current_session_identity();
+                    let req_id = JsonRpcId::from(id.as_str());
+                    let params = json!({
+                        "sessionId": session_id,
+                        "toolName": request.tool_name,
+                        "summary": request.summary,
+                        "payload": payload,
+                    });
+                    let bytes = encode_request_ndjson(&req_id, "permission/request", &params)
+                        .map_err(|e| e.to_string())?;
+                    self.output.emit_raw(bytes).await
+                }
+                RpcProtocolMode::V2 => {
+                    let (session_id, epoch) = self.events.current_session_identity();
+                    let seq = self.events.next_seq();
+                    self.output
+                        .enqueue_v2_event(RpcEventFrame {
+                            session_id,
+                            epoch,
+                            seq,
+                            event: RpcStreamEvent::PermissionRequest {
+                                request_id: Arc::from(id.as_str()),
+                                tool_name: request.tool_name.clone(),
+                                summary: request.summary.clone(),
+                                payload,
+                            },
+                        })
+                        .await?;
+                    self.output.flush().await
+                }
+                RpcProtocolMode::V1Compat => self.output.emit(payload).await,
+            }
+        };
+
+        let emit_cancel_if_jsonrpc = |req_id_str: &str| {
+            if self.output.protocol_mode() == RpcProtocolMode::JsonRpc
+                && let Ok(bytes) = encode_cancel_request_ndjson(
+                    &JsonRpcId::from(req_id_str),
+                    "cancelled",
+                    None,
+                )
+            {
+                let _ = self.output.enqueue_raw_nowait(bytes);
             }
         };
 
         tokio::select! {
             biased;
-            () = signal.wait() => InteractiveApprovalDecision::Reject {
-                reason: Some("Tool permission request cancelled; operation was not executed.".to_owned()),
-            },
+            () = signal.wait() => {
+                emit_cancel_if_jsonrpc(&id);
+                InteractiveApprovalDecision::Reject {
+                    reason: Some("Tool permission request cancelled; operation was not executed.".to_owned()),
+                }
+            }
             answer = &mut answer_rx => answer.unwrap_or_else(|_| InteractiveApprovalDecision::Reject {
                 reason: Some("Tool permission request cancelled.".to_owned()),
             }),
@@ -391,9 +460,12 @@ impl InteractiveApprovalPrompt for RpcUiBridge {
                 } else {
                     tokio::select! {
                         biased;
-                        () = signal.wait() => InteractiveApprovalDecision::Reject {
-                            reason: Some("Tool permission request cancelled; operation was not executed.".to_owned()),
-                        },
+                        () = signal.wait() => {
+                            emit_cancel_if_jsonrpc(&id);
+                            InteractiveApprovalDecision::Reject {
+                                reason: Some("Tool permission request cancelled; operation was not executed.".to_owned()),
+                            }
+                        }
                         answer = answer_rx => answer.unwrap_or_else(|_| InteractiveApprovalDecision::Reject {
                             reason: Some("Tool permission request cancelled.".to_owned()),
                         }),
@@ -479,34 +551,45 @@ impl PluginUiBridge for RpcUiBridge {
         };
         let _ = self.events.drain_pending();
         let emit_dialog = async {
-            if self.output.protocol_mode() == RpcProtocolMode::V2 {
-                let (session_id, epoch) = self.events.current_session_identity();
-                let seq = self.events.next_seq();
-                let method = request["method"].as_str().unwrap_or("dialog").to_owned();
-                self.output
-                    .enqueue_v2_event(RpcEventFrame {
-                        session_id,
-                        epoch,
-                        seq,
-                        event: RpcStreamEvent::UiRequest {
-                            request_id: Arc::from(id.as_str()),
-                            method,
-                            payload: request,
-                        },
-                    })
-                    .await?;
-                self.output.flush().await
-            } else {
-                self.output.emit(request).await
+            match self.output.protocol_mode() {
+                RpcProtocolMode::JsonRpc => {
+                    let (session_id, _epoch) = self.events.current_session_identity();
+                    let dialog_method = request["method"].as_str().unwrap_or("dialog").to_owned();
+                    let req_id = JsonRpcId::from(id.as_str());
+                    let params = json!({
+                        "sessionId": session_id,
+                        "dialogMethod": dialog_method,
+                        "payload": request,
+                    });
+                    let bytes = encode_request_ndjson(&req_id, "ui/request", &params)
+                        .map_err(|e| e.to_string())?;
+                    self.output.emit_raw(bytes).await
+                }
+                RpcProtocolMode::V2 => {
+                    let (session_id, epoch) = self.events.current_session_identity();
+                    let seq = self.events.next_seq();
+                    let method = request["method"].as_str().unwrap_or("dialog").to_owned();
+                    self.output
+                        .enqueue_v2_event(RpcEventFrame {
+                            session_id,
+                            epoch,
+                            seq,
+                            event: RpcStreamEvent::UiRequest {
+                                request_id: Arc::from(id.as_str()),
+                                method,
+                                payload: request,
+                            },
+                        })
+                        .await?;
+                    self.output.flush().await
+                }
+                RpcProtocolMode::V1Compat => self.output.emit(request).await,
             }
         };
         let answer = async {
             let mut result = result;
             tokio::select! {
                 biased;
-                // EOF/abort clears the pending sender. Observe that even while
-                // the writer is backpressured; dropping emit does not remove its
-                // already enqueued frame from the connection's output queue.
                 answer = &mut result => answer.unwrap_or(UiDialogResponse::Cancelled),
                 written = emit_dialog => {
                     if written.is_err() {
@@ -519,11 +602,26 @@ impl PluginUiBridge for RpcUiBridge {
             }
         };
         Ok(Some(match timeout_ms {
-            Some(timeout_ms) => {
-                tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), answer)
-                    .await
-                    .unwrap_or(UiDialogResponse::Cancelled)
-            }
+            Some(timeout_ms) => match tokio::time::timeout(
+                std::time::Duration::from_millis(timeout_ms),
+                answer,
+            )
+            .await
+            {
+                Ok(ans) => ans,
+                Err(_) => {
+                    if self.output.protocol_mode() == RpcProtocolMode::JsonRpc
+                        && let Ok(bytes) = encode_cancel_request_ndjson(
+                            &JsonRpcId::from(id.as_str()),
+                            "timeout",
+                            None,
+                        )
+                    {
+                        let _ = self.output.enqueue_raw_nowait(bytes);
+                    }
+                    UiDialogResponse::Cancelled
+                }
+            },
             None => answer.await,
         }))
     }
@@ -536,7 +634,10 @@ impl PluginUiBridge for RpcUiBridge {
     }
 
     fn notification(&self, notification: UiNotification) -> Result<bool, String> {
-        if self.output.protocol_mode() == RpcProtocolMode::V2 {
+        if matches!(
+            self.output.protocol_mode(),
+            RpcProtocolMode::JsonRpc | RpcProtocolMode::V2
+        ) {
             self.events.drain_pending()?;
             let (session_id, epoch) = self.events.current_session_identity();
             let seq = self.events.next_seq();
@@ -618,6 +719,7 @@ pub struct RpcConnection {
 pub(crate) enum RpcInput {
     Frame(DecodedRpcFrame),
     V2Request(RpcRequest),
+    JsonRpc(IncomingJsonRpc),
     Invalid(String),
 }
 
@@ -697,6 +799,31 @@ impl RpcConnection {
         Self::with_reader(reader, RpcOutput::with_writer(writer))
     }
 
+    /// Opens a native JSON-RPC 2.0 stdio connection (used by `--mode jsonrpc` / `--jsonrpc`).
+    pub fn stdio_jsonrpc() -> Self {
+        Self::stdio_with_mode(RpcProtocolMode::JsonRpc)
+    }
+
+    /// Creates a native JSON-RPC 2.0 connection over arbitrary async byte streams.
+    pub fn from_io_jsonrpc(
+        reader: impl AsyncBufRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
+        Self::from_io_jsonrpc_with_budget(reader, writer, DEFAULT_RPC_QUEUE_MAX_BYTES)
+    }
+
+    /// Creates a native JSON-RPC 2.0 connection with an explicit outbound queue byte budget.
+    pub fn from_io_jsonrpc_with_budget(
+        reader: impl AsyncBufRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+        max_bytes: usize,
+    ) -> Self {
+        Self::with_reader(
+            reader,
+            RpcOutput::with_writer_and_budget(writer, max_bytes, RpcProtocolMode::JsonRpc),
+        )
+    }
+
     /// Creates a native `pi-rpc` v2 connection over arbitrary async byte streams.
     pub fn from_io_v2(
         reader: impl AsyncBufRead + Unpin + Send + 'static,
@@ -763,6 +890,7 @@ impl RpcConnection {
         let reading = bridge.clone();
         let reader = tokio::spawn(async move {
             match mode {
+                RpcProtocolMode::JsonRpc => read_input_jsonrpc(reader, &reading, sender).await,
                 RpcProtocolMode::V2 => read_input_v2(reader, &reading, sender).await,
                 RpcProtocolMode::V1Compat => read_input(reader, &reading, sender).await,
             }
@@ -825,6 +953,47 @@ async fn read_bounded_line(
         }
         buf.extend_from_slice(available);
         reader.consume(chunk_len);
+    }
+}
+
+async fn read_input_jsonrpc(
+    mut reader: impl AsyncBufRead + Unpin,
+    bridge: &RpcUiBridge,
+    commands: mpsc::UnboundedSender<Result<RpcInput, String>>,
+) {
+    loop {
+        let line = match read_bounded_line(&mut reader, DEFAULT_RPC_QUEUE_MAX_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
+            Err(error) => {
+                let _ = commands.send(Err(error.to_string()));
+                return;
+            }
+        };
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        match parse_incoming_jsonrpc(&line) {
+            IncomingJsonRpc::Response { id, result } => {
+                bridge.answer_jsonrpc_response(&id, result);
+            }
+            IncomingJsonRpc::Request(req) => {
+                if req.method == "turn/abort" {
+                    bridge.cancel_pending();
+                }
+                if commands
+                    .send(Ok(RpcInput::JsonRpc(IncomingJsonRpc::Request(req))))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            other => {
+                if commands.send(Ok(RpcInput::JsonRpc(other))).is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1571,6 +1740,7 @@ mod tests {
         match inbound {
             RpcInput::Frame(frame) => assert_eq!(frame.command_type(), "get_state"),
             RpcInput::V2Request(req) => panic!("unexpected v2 request on v1 channel: {req:?}"),
+            RpcInput::JsonRpc(frame) => panic!("unexpected jsonrpc frame on v1 channel: {frame:?}"),
             RpcInput::Invalid(err) => panic!("unexpected invalid frame: {err}"),
         }
 

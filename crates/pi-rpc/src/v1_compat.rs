@@ -14,10 +14,11 @@ use crate::schema::{
     RpcResponse, RpcStreamEvent, RpcWireError,
 };
 
-/// Selects native `pi-rpc` v2 framing or opt-in `--rpc-v1-compat` translation.
+/// Selects unified JSON-RPC 2.0 framing, transitional v2 framing, or legacy v1 compat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RpcProtocolMode {
     #[default]
+    JsonRpc,
     V2,
     V1Compat,
 }

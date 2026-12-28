@@ -9,6 +9,7 @@
 pub mod codegen;
 mod events;
 pub mod json_wire;
+pub mod jsonrpc;
 mod output;
 pub mod queue;
 mod raw_frame;

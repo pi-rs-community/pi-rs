@@ -209,6 +209,15 @@ impl Session {
         self.current().cache_warming_status()
     }
 
+    /// Persistence repository backing this session's manager, when managed.
+    pub fn session_repository(&self) -> Option<Arc<dyn crate::SessionRepository>> {
+        self.manager
+            .as_ref()?
+            .upgrade()?
+            .factory
+            .session_repository()
+    }
+
     /// Updates the prompt-cache warming mode for the current generation.
     pub fn set_cache_warming_mode(&self, mode: crate::CacheWarmingMode) {
         self.current().set_cache_warming_mode(mode);

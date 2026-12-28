@@ -388,6 +388,16 @@ impl RpcOutput {
         result.await.map_err(|_| "RPC output closed".to_string())?
     }
 
+    pub(crate) fn enqueue_raw_nowait(&self, bytes: Vec<u8>) -> Result<(), String> {
+        self.0.queue.enqueue_raw_nowait(bytes, None)
+    }
+
+    pub(crate) async fn emit_raw(&self, bytes: Vec<u8>) -> Result<(), String> {
+        let (completion, result) = oneshot::channel();
+        self.0.queue.enqueue_raw(bytes, Some(completion)).await?;
+        result.await.map_err(|_| "RPC output closed".to_string())?
+    }
+
     fn send(&self, value: Value, completion: Option<Completion>) -> Result<(), String> {
         let prepared = self.prepare(value)?;
         self.send_prepared(prepared, completion)
