@@ -1,10 +1,9 @@
-//! Isolated opt-in `--rpc-v1-compat` envelope translator for external `Pie` / `pi-code`
-//! clients during the `pi-rpc` v2 cutover window.
+//! Isolated legacy `pi-rpc` v1 envelope translator for stdio `--mode rpc` ecosystem compatibility.
 //!
-//! All in-repo callers (`pi-cli`, `pi attach`, daemon IPC, conformance tests) speak native
+//! `daemon.sock`, Remote Gateway `WSS /v1/ws`, and stdio `--mode rpc-v2` speak native
 //! [`crate::schema::RpcWireEnvelope`] v2 directly. This module translates legacy flat
 //! `{"type": "<cmd>", "id": ...}` frames into [`RpcRequest`] and projects [`RpcResponse`] /
-//! [`RpcEventFrame`] back into v1 wire JSON objects when `--rpc-v1-compat` is requested.
+//! [`RpcEventFrame`] back into v1 wire JSON objects for legacy Pi `--mode rpc` clients.
 
 use std::sync::Arc;
 

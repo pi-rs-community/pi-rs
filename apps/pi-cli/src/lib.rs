@@ -164,7 +164,9 @@ async fn run_with_exit_code(
         )
         .await;
     }
-    let signals = (cli.mode == Some(OutputMode::Rpc))
+    let signals = cli
+        .mode
+        .is_some_and(OutputMode::is_rpc)
         .then(RpcSignals::new)
         .transpose()?;
     run(cli, js_host, extension_flag_values, signals.as_ref()).await?;
@@ -272,7 +274,7 @@ async fn run(
 
     let input = if let Some(command) = &curator_command {
         Some(pi_session::SessionInput::new(command.clone()))
-    } else if cli.acp || cli.mode == Some(OutputMode::Rpc) {
+    } else if cli.acp || cli.mode.is_some_and(OutputMode::is_rpc) {
         None
     } else {
         let auto_resize = ui_settings.effective().images.auto_resize;
@@ -328,13 +330,8 @@ async fn run(
     plugin_surface_requests.theme = ui_settings.effective().theme.clone();
     plugin_surface_requests.external_editor = ui_settings.effective().external_editor.clone();
     plugin_surface_requests.show_images = ui_settings.effective().terminal.show_images;
-    let rpc_connection = matches!(cli_mode, CliMode::Rpc).then(|| {
-        if cli.rpc_v1_compat {
-            pi_rpc::ui::RpcConnection::stdio_v1_compat()
-        } else {
-            pi_rpc::ui::RpcConnection::stdio()
-        }
-    });
+    let rpc_connection = matches!(cli_mode, CliMode::Rpc)
+        .then(|| pi_rpc::ui::RpcConnection::stdio_with_mode(stdio_rpc_protocol_mode(&cli)));
     let json_events =
         matches!(cli_mode, CliMode::Json { .. }).then(modes::json::JsonEventStream::new);
     let rpc_ui = rpc_connection
@@ -613,6 +610,14 @@ impl pi_agent::permissions::InteractiveRuleStore for SettingsPermissionRuleStore
     }
 }
 
+fn stdio_rpc_protocol_mode(cli: &Cli) -> pi_rpc::v1_compat::RpcProtocolMode {
+    if cli.mode == Some(OutputMode::RpcV2) || cli.rpc_v2 {
+        pi_rpc::v1_compat::RpcProtocolMode::V2
+    } else {
+        pi_rpc::v1_compat::RpcProtocolMode::V1Compat
+    }
+}
+
 fn format_non_tui_plugin_diagnostics(
     diagnostics: &[pi_session::StartupResourceDiagnostic],
 ) -> Vec<String> {
@@ -638,8 +643,63 @@ fn format_non_tui_plugin_diagnostics(
 
 #[cfg(test)]
 mod diagnostic_tests {
-    use super::format_non_tui_plugin_diagnostics;
+    use super::{format_non_tui_plugin_diagnostics, stdio_rpc_protocol_mode};
+    use crate::cli::{Cli, OutputMode};
+    use crate::modes::CliMode;
+    use clap::Parser;
+    use pi_contract::PresentationMode;
+    use pi_rpc::v1_compat::RpcProtocolMode;
     use pi_session::StartupResourceDiagnostic;
+
+    #[test]
+    fn stdio_mode_rpc_defaults_to_legacy_v1_and_explicit_v2_opts_in() {
+        let legacy_default = Cli::try_parse_from(["pi", "--mode", "rpc"]).expect("parse --mode rpc");
+        assert_eq!(legacy_default.mode, Some(OutputMode::Rpc));
+        assert_eq!(
+            stdio_rpc_protocol_mode(&legacy_default),
+            RpcProtocolMode::V1Compat
+        );
+        assert_eq!(
+            CliMode::requested_presentation(&legacy_default, true),
+            PresentationMode::Rpc
+        );
+        assert!(matches!(
+            CliMode::resolve(&legacy_default, None, true),
+            Ok(CliMode::Rpc)
+        ));
+
+        let legacy_explicit =
+            Cli::try_parse_from(["pi", "--mode", "rpc", "--rpc-v1-compat"]).expect("parse v1 compat");
+        assert_eq!(
+            stdio_rpc_protocol_mode(&legacy_explicit),
+            RpcProtocolMode::V1Compat
+        );
+
+        let v2_by_mode = Cli::try_parse_from(["pi", "--mode", "rpc-v2"]).expect("parse rpc-v2");
+        assert_eq!(v2_by_mode.mode, Some(OutputMode::RpcV2));
+        assert_eq!(stdio_rpc_protocol_mode(&v2_by_mode), RpcProtocolMode::V2);
+        assert_eq!(
+            CliMode::requested_presentation(&v2_by_mode, true),
+            PresentationMode::Rpc
+        );
+        assert!(matches!(
+            CliMode::resolve(&v2_by_mode, None, true),
+            Ok(CliMode::Rpc)
+        ));
+
+        let v2_by_flag =
+            Cli::try_parse_from(["pi", "--mode", "rpc", "--rpc-v2"]).expect("parse --rpc-v2");
+        assert_eq!(stdio_rpc_protocol_mode(&v2_by_flag), RpcProtocolMode::V2);
+
+        let conflicting_flags =
+            Cli::try_parse_from(["pi", "--mode", "rpc", "--rpc-v2", "--rpc-v1-compat"]);
+        assert!(conflicting_flags.is_err());
+
+        let conflicting_mode_and_flag =
+            Cli::try_parse_from(["pi", "--mode", "rpc-v2", "--rpc-v1-compat"])
+                .expect("mode + compat parses before resolve");
+        assert!(CliMode::resolve(&conflicting_mode_and_flag, None, true).is_err());
+    }
 
     #[test]
     fn formats_only_plugin_and_extension_issues_without_repeating_paths() {

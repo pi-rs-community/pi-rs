@@ -671,12 +671,12 @@ impl RpcChannelReceiver {
 }
 
 impl RpcConnection {
-    /// Opens a native `pi-rpc` v2 stdio connection (default for `pi --mode rpc`).
+    /// Opens a native `pi-rpc` v2 stdio connection (used by `--mode rpc-v2` / `--rpc-v2`).
     pub fn stdio() -> Self {
         Self::stdio_with_mode(RpcProtocolMode::V2)
     }
 
-    /// Opens an opt-in `--rpc-v1-compat` stdio connection translating legacy v1 frames.
+    /// Opens a legacy pi-rpc v1 stdio connection (default for `--mode rpc`).
     pub fn stdio_v1_compat() -> Self {
         Self::stdio_with_mode(RpcProtocolMode::V1Compat)
     }

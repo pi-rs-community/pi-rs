@@ -55,7 +55,7 @@ pub enum CliMode {
 
 impl CliMode {
     pub(crate) fn requested_presentation(cli: &Cli, stdin_is_terminal: bool) -> PresentationMode {
-        if cli.acp || cli.mode == Some(OutputMode::Rpc) {
+        if cli.acp || cli.mode.is_some_and(OutputMode::is_rpc) {
             PresentationMode::Rpc
         } else if cli.json || cli.mode == Some(OutputMode::Json) {
             PresentationMode::Json
@@ -74,7 +74,12 @@ impl CliMode {
         if cli.acp {
             return Ok(Self::Acp);
         }
-        if cli.mode == Some(OutputMode::Rpc) {
+        if cli.mode.is_some_and(OutputMode::is_rpc) {
+            if cli.mode == Some(OutputMode::RpcV2) && cli.rpc_v1_compat {
+                return Err(
+                    "--mode rpc-v2 cannot be combined with --rpc-v1-compat".to_string()
+                );
+            }
             if cli.prompt.iter().any(|argument| argument.starts_with('@')) {
                 return Err("@file arguments are not supported in RPC mode".to_string());
             }
