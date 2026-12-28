@@ -857,12 +857,18 @@ async fn ws_list_sessions(
         .await
         .map_err(daemon_err_to_jsonrpc)?;
     if !state.allowed_roots.is_empty() {
-        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-        unified.retain(|item| {
-            std::fs::canonicalize(&item.cwd).is_ok_and(|canon| {
-                is_canonical_path_allowed(&canon, &state.allowed_roots, &canonical_allowed)
-            })
-        });
+        let mut allowed = Vec::with_capacity(unified.len());
+        for item in unified {
+            if state
+                .interactive
+                .ensure_session_allowed(&item.session_id, &state.allowed_roots, false)
+                .await
+                .is_ok()
+            {
+                allowed.push(item);
+            }
+        }
+        unified = allowed;
     }
     let sessions: Vec<RpcSessionDescriptor> = unified
         .into_iter()
@@ -967,6 +973,8 @@ async fn ws_create_session(
             model,
             session_kind,
             parent_session_id,
+            ephemeral: false,
+            extensions: Vec::new(),
         })
         .await
         .map_err(daemon_err_to_jsonrpc)?;

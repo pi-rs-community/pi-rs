@@ -2752,6 +2752,7 @@ async fn interactive_gateway_session_supports_reload_fork_and_runs_shutdown_hook
             additional_directories: Vec::new(),
             session_kind: SessionKind::Main,
             parent_session_id: None,
+            ..Default::default()
         })
         .await
         .expect("create interactive session");
@@ -3366,4 +3367,172 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     assert!(first_replayed["params"]["seq"].as_u64().unwrap() > initial_seq);
 
     gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_delete_ephemeral_and_multiclient_fork() {
+    use pi_daemon::{
+        CreateInteractiveSessionRequest, InteractiveSessionManager, InteractiveSessionSearchRequest,
+    };
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let mock = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("alpha-sqlite-needle-42"),
+        ScriptedTurn::Reply("beta-second-turn"),
+    ])
+    .await;
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    // 1. Seed a persistent SQLite interactive session and an ephemeral sidecar session.
+    let mgr = InteractiveSessionManager::new_standalone(cfg.clone()).unwrap();
+    assert!(
+        !mgr.has_js_plugin_host(),
+        "standalone config without JsPluginHost must report false"
+    );
+
+    let main_entry = mgr
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_dir.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let main_id = main_entry.session_id().to_owned();
+    let prompt_resp = main_entry
+        .send_rpc_command(
+            json!({ "type": "prompt", "message": "find needle alpha-42" }),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prompt_resp["success"], true);
+    // Wait until turn finishes and persists into sessions.db.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if main_entry.is_idle() && !main_entry.session().snapshot().agent.messages.is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for main prompt");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let ephemeral_entry = mgr
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_dir.clone(),
+            ephemeral: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ephemeral_id = ephemeral_entry.session_id().to_owned();
+    assert!(agent_dir.join("sessions.db").exists(), "Main session must persist to sessions.db");
+
+    // Ephemeral session must NOT appear in `list_unified_sessions`, whereas Main session MUST.
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let listed = mgr.list_unified_sessions(now_ms).await.unwrap();
+    assert!(
+        listed.iter().any(|s| s.session_id == main_id && s.storage_kind.as_deref() == Some("sqlite")),
+        "Main session must be listed as sqlite: {listed:?}"
+    );
+    assert!(
+        !listed.iter().any(|s| s.session_id == ephemeral_id),
+        "Ephemeral session must not appear in list_unified_sessions: {listed:?}"
+    );
+
+    // 2. Multi-client-safe fork/clone: creates a distinct live InteractiveSessionEntry without
+    //    mutating `main_entry.session_id()`.
+    let _sub_guard = main_entry.acquire_subscriber_guard();
+    let forked = mgr
+        .fork_or_clone_session(&main_id, None, &[])
+        .await
+        .unwrap();
+    assert!(!forked.cancelled);
+    assert_ne!(forked.session_id, main_id, "clone must create a distinct session_id");
+    assert_eq!(
+        main_entry.session_id(),
+        main_id,
+        "source InteractiveSessionEntry must keep its immutable session_id"
+    );
+    assert!(mgr.get_live_session(&forked.session_id).await.is_some());
+    drop(_sub_guard);
+    drop(main_entry);
+    drop(ephemeral_entry);
+
+    // 3. Shutdown manager so all sessions become cold in `sessions.db`, then reopen fresh manager.
+    mgr.shutdown_all().await;
+    drop(mgr);
+    let mgr2 = InteractiveSessionManager::new_standalone(cfg).unwrap();
+
+    // Cold rename without booting agent runtime.
+    mgr2.rename_session_cold_or_live(&main_id, "Renamed Cold SQLite Session")
+        .await
+        .unwrap();
+    assert!(
+        mgr2.get_live_session(&main_id).await.is_none(),
+        "cold rename must not boot a live session runtime"
+    );
+    let summary = mgr2
+        .get_session_summary(&main_id, pi_core::time::unix_timestamp_ms())
+        .await
+        .unwrap()
+        .expect("cold SQLite session summary must exist");
+    assert_eq!(summary.title.as_deref(), Some("Renamed Cold SQLite Session"));
+    assert!(summary.message_count.unwrap_or(0) >= 2);
+    assert!(summary.size_bytes.unwrap_or(0) > 0);
+
+    // Regex search across cold SQLite sessions with workspace filter.
+    let search = mgr2
+        .search_sessions(InteractiveSessionSearchRequest {
+            query: "alpha-sqlite-needle-\\d+".to_owned(),
+            regex: true,
+            case_sensitive: false,
+            role: Some("assistant".to_owned()),
+            workspaces: vec![repo_dir.clone()],
+            limit: 50,
+            max_lines_per_session: 5,
+        })
+        .await
+        .unwrap();
+    assert!(
+        search.sessions.iter().any(|s| s.session_id == main_id && !s.hits.is_empty()),
+        "regex search must match cold SQLite session: {search:?}"
+    );
+    let hit = &search
+        .sessions
+        .iter()
+        .find(|s| s.session_id == main_id)
+        .unwrap()
+        .hits[0];
+    assert!(hit.match_end > hit.match_start);
+
+    // Cold open SQLite session by session_id.
+    let reopened = mgr2
+        .open_or_get_session_with_extensions(&main_id, &[], &[])
+        .await
+        .unwrap();
+    assert_eq!(reopened.session_id(), main_id);
+    assert!(reopened.session().snapshot().agent.messages.len() >= 2);
+
+    // Delete SQLite session cleanly.
+    assert!(mgr2.delete_session(&main_id).await.unwrap());
+    assert!(
+        mgr2.get_session_summary(&main_id, pi_core::time::unix_timestamp_ms())
+            .await
+            .unwrap()
+            .is_none(),
+        "deleted SQLite session must not remain in summary lookup"
+    );
+    mgr2.shutdown_all().await;
 }

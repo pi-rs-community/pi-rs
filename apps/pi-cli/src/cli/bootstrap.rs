@@ -445,6 +445,29 @@ pub fn resolve_js_host_exec_plan(
     })
 }
 
+/// Resolves a Node JS host re-exec plan for `pi daemon start` / `pi daemon run` so
+/// `JsPluginHost` is enabled by default whenever a local JS host entrypoint exists
+/// and `--no-extensions` was not passed.
+pub(crate) fn resolve_daemon_js_host_exec_plan(
+    no_extensions: bool,
+    host_available: bool,
+    recursion_guarded: bool,
+) -> Option<JsHostExecPlan> {
+    if no_extensions || host_available || recursion_guarded {
+        return None;
+    }
+    let entrypoint = discover_js_host_entrypoint(None)?;
+    let program = std::env::var_os("PI_NODE_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("node"));
+    Some(JsHostExecPlan {
+        program,
+        args: vec![entrypoint.to_string_lossy().into_owned()],
+        entrypoint,
+    })
+}
+
 pub(crate) fn try_exec_js_host(plan: &JsHostExecPlan) -> Result<i32, String> {
     let mut command = std::process::Command::new(&plan.program);
     command

@@ -270,6 +270,16 @@ impl SessionHistory {
         self.log.shared_document().map_err(Into::into)
     }
 
+    pub fn prepare_fork(
+        &self,
+        target_header: crate::SessionHeader,
+        options: &crate::ForkOptions,
+    ) -> Result<crate::PreparedFork, SessionError> {
+        self.log
+            .prepare_fork(target_header, options)
+            .map_err(Into::into)
+    }
+
     pub fn leaf_id(&self) -> Option<String> {
         self.log.leaf_id()
     }

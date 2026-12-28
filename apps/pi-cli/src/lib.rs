@@ -11,8 +11,9 @@ use std::sync::Arc;
 use cli::{
     AuthCommand, Cli, CliCommand, JS_HOST_EXEC_GUARD_ENV, OutputMode,
     ensure_javascript_host_available, evaluate_noninteractive_project_trust,
-    prepare_session_launch, resolve_app_config, resolve_js_host_exec_plan,
-    resolve_project_trust_with_js_host, split_extension_flags, try_exec_js_host,
+    prepare_session_launch, resolve_app_config, resolve_daemon_js_host_exec_plan,
+    resolve_js_host_exec_plan, resolve_project_trust_with_js_host, split_extension_flags,
+    try_exec_js_host,
 };
 use commands::curator::CuratorDispatch;
 use modes::{
@@ -89,6 +90,16 @@ async fn run_with_exit_code(
         return commands::doctor::run(&cli, *json).await;
     }
     if let Some(CliCommand::Daemon { command }) = &cli.command {
+        if matches!(
+            command,
+            pi_daemon_cli::DaemonCommand::Start { .. } | pi_daemon_cli::DaemonCommand::Run { .. }
+        ) && let Some(plan) = resolve_daemon_js_host_exec_plan(
+            cli.no_extensions,
+            js_host.is_some(),
+            std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
+        ) {
+            return try_exec_js_host(&plan);
+        }
         return commands::daemon::run_daemon(&cli, command, js_host.clone()).await;
     }
     if let Some(CliCommand::Memory { command }) = &cli.command {

@@ -499,6 +499,8 @@ async fn dispatch_jsonrpc_ipc_request(
                 model,
                 session_kind,
                 parent_session_id,
+                ephemeral: false,
+                extensions: Vec::new(),
             })
             .await
             .map_err(daemon_error_to_jsonrpc)?;

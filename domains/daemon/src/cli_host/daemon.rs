@@ -415,31 +415,57 @@ pub(crate) fn parse_thread_key(raw: &str) -> Result<ThreadKey, String> {
     })
 }
 
-pub(super) fn resolve_spawn_executable() -> Result<(PathBuf, Vec<String>), String> {
-    if let Ok(explicit_bin) = std::env::var("PI_RS_NATIVE_BIN") {
-        let trimmed = explicit_bin.trim();
-        if !trimmed.is_empty() {
-            let path = PathBuf::from(trimmed);
-            if path.is_file() {
-                return Ok((path, Vec::new()));
-            }
-        }
-    }
-
-    let current_exe =
-        std::env::current_exe().map_err(|err| format!("cannot locate pi executable: {err}"))?;
+pub(super) fn resolve_spawn_executable_with_inputs(
+    prefer_js_host: bool,
+    native_bin_env: Option<&str>,
+    script_entrypoint_env: Option<&str>,
+    current_exe: &Path,
+) -> (PathBuf, Vec<String>) {
     let exe_stem = current_exe
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if (exe_stem == "node" || exe_stem == "tsx")
-        && let Ok(script) = std::env::var("PI_CLI_SCRIPT_ENTRYPOINT")
-        && !script.trim().is_empty()
-    {
-        return Ok((current_exe, vec![script]));
+    let node_entrypoint = (exe_stem == "node" || exe_stem == "tsx")
+        .then(|| {
+            script_entrypoint_env
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .flatten();
+
+    if prefer_js_host && let Some(script) = node_entrypoint.clone() {
+        return (current_exe.to_path_buf(), vec![script]);
     }
-    Ok((current_exe, Vec::new()))
+
+    if let Some(trimmed) = native_bin_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(trimmed);
+        if path.is_file() {
+            return (path, Vec::new());
+        }
+    }
+
+    if let Some(script) = node_entrypoint {
+        return (current_exe.to_path_buf(), vec![script]);
+    }
+
+    (current_exe.to_path_buf(), Vec::new())
+}
+
+pub(super) fn resolve_spawn_executable(
+    prefer_js_host: bool,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let current_exe =
+        std::env::current_exe().map_err(|err| format!("cannot locate pi executable: {err}"))?;
+    let native_bin = std::env::var("PI_RS_NATIVE_BIN").ok();
+    let script_entry = std::env::var("PI_CLI_SCRIPT_ENTRYPOINT").ok();
+    Ok(resolve_spawn_executable_with_inputs(
+        prefer_js_host,
+        native_bin.as_deref(),
+        script_entry.as_deref(),
+        &current_exe,
+    ))
 }
 
 struct StartupStderrCapture {
@@ -567,7 +593,7 @@ async fn run_start(
     };
     let log_path = dir.log_path();
 
-    let (exe, prefix_args) = resolve_spawn_executable()?;
+    let (exe, prefix_args) = resolve_spawn_executable(!cli.no_extensions)?;
     let mut cmd = Command::new(&exe);
     cmd.args(prefix_args);
     cmd.arg("--cwd")
@@ -2959,5 +2985,32 @@ mod tests {
             ..Default::default()
         };
         assert!(conflicting_tls.validate().is_err());
+    }
+
+    #[test]
+    fn resolve_spawn_executable_prefers_node_entrypoint_over_native_bin_when_js_host_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_native = dir.path().join("pi-native");
+        fs::write(&fake_native, "#!/bin/sh\n").unwrap();
+        let fake_node = dir.path().join("node");
+        fs::write(&fake_node, "#!/bin/sh\n").unwrap();
+
+        let (exe_js, args_js) = resolve_spawn_executable_with_inputs(
+            true,
+            Some(fake_native.to_string_lossy().as_ref()),
+            Some("/opt/pi/dist/bin/pi.js"),
+            &fake_node,
+        );
+        assert_eq!(exe_js, fake_node);
+        assert_eq!(args_js, vec!["/opt/pi/dist/bin/pi.js".to_owned()]);
+
+        let (exe_native, args_native) = resolve_spawn_executable_with_inputs(
+            false,
+            Some(fake_native.to_string_lossy().as_ref()),
+            Some("/opt/pi/dist/bin/pi.js"),
+            &fake_node,
+        );
+        assert_eq!(exe_native, fake_native);
+        assert!(args_native.is_empty());
     }
 }

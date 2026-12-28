@@ -21,10 +21,12 @@ pub use host::{
     permission_config_from_settings, rollback_wiki_in_store,
 };
 pub use interactive::{
-    CreateInteractiveSessionRequest, DEFAULT_INTERACTIVE_IDLE_TTL, InteractiveSessionEntry,
-    InteractiveSessionManager, InteractiveSessionSnapshot, MAX_RING_BYTES, MAX_RING_EVENTS,
-    PromoteSessionResult, SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent, SessionKind,
-    SessionProfile, SubscribePlan, SubscriberGuard, UnifiedSessionSummary,
+    CreateInteractiveSessionRequest, DEFAULT_INTERACTIVE_IDLE_TTL, ForkOrCloneResult,
+    InteractiveSessionEntry, InteractiveSessionManager, InteractiveSessionSearchHit,
+    InteractiveSessionSearchRequest, InteractiveSessionSearchResponse,
+    InteractiveSessionSearchSessionHits, InteractiveSessionSnapshot, MAX_RING_BYTES,
+    MAX_RING_EVENTS, PromoteSessionResult, SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent,
+    SessionKind, SessionProfile, SubscribePlan, SubscriberGuard, UnifiedSessionSummary,
 };
 pub use pi_daemon_store::*;
 pub use remote::{

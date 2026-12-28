@@ -801,24 +801,11 @@ async fn sessions_list_handler(
             {
                 continue;
             }
-            if let Some(ref jsonl_path) = summary.jsonl_path
-                && let Ok(meta) = pi_session_jsonl::jsonl_metadata(jsonl_path)
-                && state
-                    .interactive
-                    .validate_jsonl_meta_allowed(&meta, &state.allowed_roots, &canonical_allowed)
-                    .is_err()
-            {
-                continue;
-            }
-            if summary.in_memory
-                && let Some(live) = state
-                    .interactive
-                    .get_live_session(&summary.session_id)
-                    .await
-                && state
-                    .interactive
-                    .validate_live_entry_allowed(&live, &state.allowed_roots, &canonical_allowed)
-                    .is_err()
+            if state
+                .interactive
+                .ensure_session_allowed(&summary.session_id, &state.allowed_roots, false)
+                .await
+                .is_err()
             {
                 continue;
             }

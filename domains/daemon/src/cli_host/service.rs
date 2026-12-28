@@ -587,7 +587,7 @@ pub(crate) async fn run_service_install(
         warnings.push(secret_warning);
     }
 
-    let (exe, prefix_args) = resolve_spawn_executable()?;
+    let (exe, prefix_args) = resolve_spawn_executable(!cli.no_extensions)?;
     let canonical_exe = fs::canonicalize(&exe).unwrap_or(exe);
     let spec = ServiceSpec::for_agent_dir(
         &validated_agent_dir,
@@ -1680,7 +1680,7 @@ fn emit_warnings(warnings: &[String], json_output: bool) {
 }
 
 fn resolve_canonical_current_binary() -> PathBuf {
-    let resolved = resolve_spawn_executable()
+    let resolved = resolve_spawn_executable(true)
         .map(|(path, _)| path)
         .or_else(|_| std::env::current_exe().map_err(|e| e.to_string()))
         .unwrap_or_else(|_| PathBuf::from("pi"));

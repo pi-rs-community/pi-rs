@@ -13,7 +13,9 @@ pub use bootstrap::{
     javascript_host_required, prepare_session_launch, resolve_app_config,
     resolve_ephemeral_mcp_servers, resolve_js_host_exec_plan,
 };
-pub(crate) use bootstrap::{JS_HOST_EXEC_GUARD_ENV, try_exec_js_host};
+pub(crate) use bootstrap::{
+    JS_HOST_EXEC_GUARD_ENV, resolve_daemon_js_host_exec_plan, try_exec_js_host,
+};
 pub(crate) use trust::resolve_project_trust;
 pub use trust::{
     ResolvedProjectTrust, evaluate_noninteractive_project_trust, resolve_project_trust_with_js_host,
