@@ -30,8 +30,8 @@ pub(super) fn is_recoverable_length(message: &AssistantMessage, desired_max_outp
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::{Provider, ProviderErrorClass};
-    use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
+    use pi_provider_core::{Provider, ProviderErrorClass};
+    use pi_wire_openai::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 
     // Pi's `isContextOverflow`: explicit error classification, then window signals.
     // Vendor-specific cases are classified by an OpenAI-compatible provider registered

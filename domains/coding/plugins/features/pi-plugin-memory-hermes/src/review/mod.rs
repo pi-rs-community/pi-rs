@@ -13,18 +13,17 @@ use std::time::Duration;
 use pi_core::{AbortHandle, AbortSignal};
 
 #[derive(Default)]
-pub(crate) struct SessionActivity {
-    pub(crate) user_turn_count: u64,
-    pub(crate) turns_since_review: u64,
-    pub(crate) iterations_since_skill: u64,
-    pub(crate) memory_due: bool,
-    pub(crate) final_response: bool,
-    pub(crate) running: Option<Arc<ReviewRun>>,
+struct SessionActivity {
+    user_turn_count: u64,
+    turns_since_review: u64,
+    memory_due: bool,
+    final_response: bool,
+    running: Option<Arc<ReviewRun>>,
 }
 
-pub(crate) struct ReviewRun {
-    pub(crate) abort: AbortHandle,
-    pub(crate) finished: AbortSignal,
+struct ReviewRun {
+    abort: AbortHandle,
+    finished: AbortSignal,
 }
 
 pub(crate) struct ReviewCompletion(AbortHandle);
@@ -61,7 +60,7 @@ impl ReviewScheduler {
                 SessionActivity {
                     user_turn_count,
                     turns_since_review,
-                    ..SessionActivity::default()
+                    ..Default::default()
                 },
             );
     }
@@ -88,51 +87,27 @@ impl ReviewScheduler {
         }
     }
 
-    pub(crate) fn record_assistant_turn(
-        &self,
-        session_id: String,
-        skill_nudge_interval: u64,
-        used_skill_manage: bool,
-        final_response: bool,
-    ) {
-        let mut activities = self
-            .activity
+    pub(crate) fn record_assistant_turn(&self, session_id: String, final_response: bool) {
+        self.activity
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = activities.entry(session_id).or_default();
-        if skill_nudge_interval > 0 {
-            state.iterations_since_skill += 1;
-            if used_skill_manage {
-                state.iterations_since_skill = 0;
-            }
-        }
-        state.final_response = final_response;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id)
+            .or_default()
+            .final_response = final_response;
     }
 
-    pub(crate) fn take_due_review(
-        &self,
-        session_id: &str,
-        review_enabled: bool,
-        skill_nudge_interval: u64,
-        skill_manage_active: bool,
-    ) -> Option<(bool, bool)> {
+    pub(crate) fn take_due_review(&self, session_id: &str, review_enabled: bool) -> bool {
         let mut activities = self
             .activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = activities.entry(session_id.to_string()).or_default();
-        let memory = std::mem::take(&mut state.memory_due);
-        let skills = skill_nudge_interval > 0
-            && state.iterations_since_skill >= skill_nudge_interval
-            && skill_manage_active;
-        if skills {
-            state.iterations_since_skill = 0;
-        }
-        if !review_enabled || !state.final_response || !(memory || skills) {
-            return None;
+        let due = std::mem::take(&mut state.memory_due);
+        if !review_enabled || !state.final_response || !due {
+            return false;
         }
         state.final_response = false;
-        Some((memory, skills))
+        true
     }
 
     pub(crate) fn begin_review(
@@ -157,13 +132,26 @@ impl ReviewScheduler {
         Some((signal, ReviewCompletion(finish)))
     }
 
+    /// Non-blocking cancellation invoked on `before_agent_start` (zero wait latency).
+    pub(crate) fn cancel_review_nonblocking(&self, session_id: &str) {
+        if let Some(run) = self
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(session_id)
+            .and_then(|s| s.running.take())
+        {
+            run.abort.abort();
+        }
+    }
+
     pub(crate) async fn cancel_review(&self, session_id: &str) {
         let run = self
             .activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(session_id)
-            .and_then(|state| state.running.clone());
+            .get_mut(session_id)
+            .and_then(|s| s.running.take());
         if let Some(run) = run {
             run.abort.abort();
             let _ = tokio::time::timeout(Duration::from_secs(2), run.finished.wait()).await;
@@ -175,7 +163,7 @@ impl ReviewScheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
-            .map_or(0, |state| state.user_turn_count)
+            .map_or(0, |s| s.user_turn_count)
     }
 
     pub(crate) fn remove_session(&self, session_id: &str) {
@@ -183,15 +171,5 @@ impl ReviewScheduler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn running_handles(&self) -> Vec<AbortSignal> {
-        self.activity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .filter_map(|state| state.running.as_ref().map(|run| run.finished.clone()))
-            .collect()
     }
 }

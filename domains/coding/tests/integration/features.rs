@@ -5,22 +5,16 @@ use std::sync::Arc;
 
 use crate::{json_value, raw_json};
 use pi_coding::{Config, Features, Pi};
+use pi_contract::BeforeAgentStartEvent;
 use pi_core::PluginId;
-use pi_plugin::BeforeAgentStartEvent;
 use pi_session::Session;
 use serde_json::json;
 
 mod command;
 
 const CORE_TOOLS: &[&str] = &["read", "write", "edit", "bash"];
-const MEMORY_TOOLS: &[&str] = &[
-    "memory",
-    "memory_search",
-    "session_search",
-    "skill_view",
-    "skills_list",
-    "skill_manage",
-];
+const MEMORY_TOOLS: &[&str] = &["memory"];
+const SKILL_TOOLS: &[&str] = &["skill_view", "skills_list", "skill_manage"];
 const SUBAGENT_TOOLS: &[&str] = &[
     "spawn_agent",
     "send_message",
@@ -158,6 +152,27 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
             assert_eq!(active.contains(*name), enabled, "active tool {name}");
         }
     }
+    assert!(
+        tools.contains("session_search"),
+        "orthogonal session_search must always be registered"
+    );
+    assert_eq!(
+        active.contains("session_search"),
+        features.memory,
+        "active tool session_search"
+    );
+    for name in SKILL_TOOLS {
+        assert_eq!(
+            tools.contains(*name),
+            features.skills,
+            "registered skill tool {name}"
+        );
+        assert_eq!(
+            active.contains(*name),
+            features.skills && features.memory,
+            "active skill tool {name}"
+        );
+    }
     for name in [
         "grep",
         "find",
@@ -172,15 +187,10 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
     for (names, enabled) in [
         (
             &[
+                "memory",
                 "memory-consolidate",
-                "memory-index-sessions",
                 "memory-insights",
-                "memory-interview",
-                "learn-memory-tool",
                 "memory-preview-context",
-                "refine",
-                "memory-skills",
-                "memory-sync-markdown",
             ][..],
             features.memory,
         ),
@@ -223,16 +233,16 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
 
 // Observe the real ordered preparation hooks, then cancel before any provider I/O.
 struct PromptProbe;
-#[pi_plugin::plugin]
-impl pi_plugin::Plugin for PromptProbe {
+#[pi_contract::plugin]
+impl pi_contract::Plugin for PromptProbe {
     fn id(&self) -> PluginId {
         PluginId::new("feature-prompt-probe")
     }
     async fn before_agent_start(
         &self,
-        context: pi_plugin::AgentPluginContext,
+        context: pi_contract::AgentPluginContext,
         event: BeforeAgentStartEvent,
-    ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
+    ) -> Result<pi_contract::BeforeAgentStartPatch, pi_contract::PluginError> {
         context
             .session
             .append_entry(
@@ -288,7 +298,7 @@ async fn explicitly_enabled_features_retain_registrations_and_skill_prompt() {
     let (pi, session) = create_session(fixture_config(root.path())).await;
     assert_feature_registrations(&session, &Features::all());
     let initial_prompt = session
-        .plugin_context(pi_plugin::PluginContextScope::Command)
+        .plugin_context(pi_contract::PluginContextScope::Command)
         .access_for_adapter()
         .unwrap()
         .system_prompt()
@@ -365,7 +375,7 @@ async fn each_feature_can_be_enabled_without_enabling_the_others() {
         assert_feature_registrations(&session, &features);
         assert_eq!(
             session
-                .plugin_context(pi_plugin::PluginContextScope::Command)
+                .plugin_context(pi_contract::PluginContextScope::Command)
                 .access_for_adapter()
                 .unwrap()
                 .system_prompt()
@@ -462,13 +472,37 @@ async fn memory_profile_reload_keeps_tools_skills_and_frozen_context_together() 
     fs::write(&profile_path, r#"{"enabled":false}"#).unwrap();
     session.reload().await.unwrap();
     assert!(original.is_closed());
-    assert_feature_registrations(
-        &session,
-        &Features {
-            memory: false,
-            ..enabled_features
-        },
+    let disabled_tools = session
+        .catalog()
+        .tool_specs()
+        .into_iter()
+        .map(|t| t.name)
+        .collect::<BTreeSet<_>>();
+    assert!(
+        !disabled_tools.contains("memory"),
+        "Hermes memory tool must unload when memory.json has enabled=false"
     );
+    assert!(
+        disabled_tools.contains("session_search"),
+        "orthogonal session_search must remain available when memory.json has enabled=false"
+    );
+    let disabled_commands = session
+        .catalog()
+        .command_specs()
+        .into_iter()
+        .map(|c| c.name)
+        .collect::<BTreeSet<_>>();
+    for cmd in [
+        "memory",
+        "memory-consolidate",
+        "memory-insights",
+        "memory-preview-context",
+    ] {
+        assert!(
+            !disabled_commands.contains(cmd),
+            "Hermes command {cmd} must unload"
+        );
+    }
     let disabled_prompt = projected_prompt(&session).await;
     assert!(!disabled_prompt.contains("Prefers concise responses."));
     assert!(!disabled_prompt.contains("Prefers source-backed responses."));
@@ -772,11 +806,7 @@ async fn default_tools_and_features_recompute_independently_across_reload_and_pr
             "interrupt_agent",
             "list_agents",
             "memory",
-            "memory_search",
             "session_search",
-            "skill_view",
-            "skills_list",
-            "skill_manage",
         ]
     );
 
@@ -982,23 +1012,23 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     config.workspace = Some(workspace.clone());
 
     struct MidChainForceOverride(Arc<std::sync::atomic::AtomicBool>);
-    #[pi_plugin::plugin]
-    impl pi_plugin::Plugin for MidChainForceOverride {
+    #[pi_contract::plugin]
+    impl pi_contract::Plugin for MidChainForceOverride {
         fn id(&self) -> PluginId {
             PluginId::new("mid-chain-force-override")
         }
         async fn before_agent_start(
             &self,
-            _: pi_plugin::AgentPluginContext,
+            _: pi_contract::AgentPluginContext,
             _: BeforeAgentStartEvent,
-        ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
+        ) -> Result<pi_contract::BeforeAgentStartPatch, pi_contract::PluginError> {
             if self.0.load(std::sync::atomic::Ordering::SeqCst) {
-                Ok(pi_plugin::BeforeAgentStartPatch {
+                Ok(pi_contract::BeforeAgentStartPatch {
                     system_prompt: Some("EXACT_FORCED_OVERRIDE".into()),
                     ..Default::default()
                 })
             } else {
-                Ok(pi_plugin::BeforeAgentStartPatch::default())
+                Ok(pi_contract::BeforeAgentStartPatch::default())
             }
         }
     }

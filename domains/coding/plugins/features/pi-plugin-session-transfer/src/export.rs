@@ -117,8 +117,8 @@ fn export_snapshot(
     destination: &Path,
 ) -> Result<PathBuf, SessionError> {
     if !materialized {
-        return Err(SessionError::Storage(
-            "nothing to export yet; wait for the first assistant response".to_string(),
+        return Err(SessionError::storage(
+            "nothing to export yet; wait for the first assistant response",
         ));
     }
     if source.is_some_and(|source| {
@@ -126,12 +126,12 @@ fn export_snapshot(
             || std::fs::canonicalize(destination)
                 .is_ok_and(|path| std::fs::canonicalize(source).is_ok_and(|source| source == path))
     }) {
-        return Err(SessionError::Storage(
-            "cannot export over the active session file".to_string(),
+        return Err(SessionError::storage(
+            "cannot export over the active session file",
         ));
     }
     let mutations = snapshot()?;
-    header.created_at = pi_utils::time::unix_timestamp_ms();
+    header.created_at = pi_core::time::unix_timestamp_ms();
     header.parent_session_id = None;
     atomic_write_with(destination, |file| {
         serde_json::to_writer(&mut *file, &header)?;

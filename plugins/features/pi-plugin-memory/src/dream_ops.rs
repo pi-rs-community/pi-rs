@@ -27,6 +27,16 @@ pub struct DreamRunLockGuard {
     _file: File,
 }
 
+impl Drop for DreamRunLockGuard {
+    fn drop(&mut self) {
+        // Explicitly release the `flock` on the shared kernel open file description (`fileglob`)
+        // before closing the fd so an in-flight `posix_spawn`/`fork` on another thread that
+        // temporarily duplicated parent fds prior to `FD_CLOEXEC` at `execve` cannot keep the
+        // advisory lock alive past `Drop`.
+        let _ = self._file.unlock();
+    }
+}
+
 /// Request parameters for triggering a Wiki Dreaming consolidation pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,9 +137,14 @@ pub fn try_acquire_dream_run_lock(
     let file = open_dream_run_lock_file(store_dir)?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(Some(DreamRunLockGuard { _file: file })),
-        Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(None),
+        Err(err) if is_lock_contention(&err) => Ok(None),
         Err(err) => Err(WikiMemoryError::Io(err)),
     }
+}
+
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 /// Blockingly acquires `<store_dir>/.dream.lock` (`0600`).
@@ -325,4 +340,31 @@ pub fn format_verification_issues(issues: &[VerificationIssue]) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dream_run_lock_drop_unlocks_immediately_even_when_spawn_holds_duplicated_ofd() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("wiki-store");
+
+        let guard = try_acquire_dream_run_lock(&store_dir)
+            .unwrap()
+            .expect("initial try_acquire_dream_run_lock must succeed");
+        // Simulate an in-flight `posix_spawn` / `fork` on another thread duplicating the parent's
+        // open file description (`fileglob`) before `FD_CLOEXEC` closes it during `execve`.
+        let transient_child_dup = guard._file.try_clone().unwrap();
+        drop(guard);
+
+        let reacquired = try_acquire_dream_run_lock(&store_dir).unwrap();
+        assert!(
+            reacquired.is_some(),
+            "dropping DreamRunLockGuard must explicitly unlock the OS file description immediately"
+        );
+        drop(reacquired);
+        drop(transient_child_dup);
+    }
 }

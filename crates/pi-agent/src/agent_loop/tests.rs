@@ -5,6 +5,7 @@
 //! results and lifecycle ordering are asserted directly. Rust's default stream
 //! is scoped to the runtime generation; typed tool patches express Pi's mutations.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
 #[path = "tests/fixtures.rs"]
 mod fixtures;
 
@@ -15,10 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_core::{ToolCall, ToolCallId, ToolSpec, UsageCost};
-use pi_plugin::{
+use pi_contract::{
     Tool, ToolCallBlock, ToolCallPatch, ToolContext, ToolError, ToolResultPatch, ToolUpdateSink,
 };
+use pi_core::{ToolCall, ToolCallId, ToolSpec, UsageCost};
 
 use super::*;
 use fixtures::*;
@@ -88,7 +89,7 @@ async fn response_stream_ttft_ignores_start_and_metadata_until_first_content_eve
             pi_core::StreamEvent::done(StopReason::Stop, Usage::default()),
         ),
     ];
-    let stream: pi_plugin::ProviderStream = Box::pin(futures::stream::unfold(
+    let stream: pi_provider_core::ProviderStream = Box::pin(futures::stream::unfold(
         events.into_iter(),
         |mut iter| async move {
             let (delay_ms, ev) = iter.next()?;
@@ -292,7 +293,7 @@ mod agent_loop_with_agent_message {
                 let observed = observed.clone();
                 let patched_usage = patched_usage.clone();
                 move |event| {
-                    *observed.lock().unwrap() = event.result.usage;
+                    *observed.lock().unwrap() = event.result.usage.clone();
                     ToolResultPatch {
                         usage: Some(patched_usage.clone()),
                         ..ToolResultPatch::default()
@@ -377,13 +378,13 @@ mod agent_loop_with_agent_message {
     }
 
     #[tokio::test]
-    async fn should_execute_mutated_before_tool_call_args_without_revalidation() {
+    async fn should_revalidate_mutated_before_tool_call_args_and_reject_invalid_patches() {
         let probe = Arc::new(ToolProbe::default());
-        let hooks = Hooks {
+        let valid_hooks = Hooks {
             before: Some(Box::new(|event| {
                 assert!(event.validated_args.wire_eq(&value_arguments("hello")));
                 ToolCallPatch {
-                    arguments: Some(raw_json(r#"{"value":123}"#)),
+                    arguments: Some(value_arguments("patched")),
                     block: None,
                     ..ToolCallPatch::default()
                 }
@@ -393,22 +394,40 @@ mod agent_loop_with_agent_message {
         let harness = TestLoop::new(
             [calls(&["hello"]), done()],
             vec![Arc::new(EchoTool::new(&probe))],
-            vec![Arc::new(hooks)],
+            vec![Arc::new(valid_hooks)],
         );
         let outcome = harness.run("echo something").await;
 
         assert!(documents_wire_eq(
             &probe.executions.lock().unwrap(),
-            &[raw_json(r#"{"value":123}"#)]
+            &[value_arguments("patched")]
         ));
         assert!(documents_wire_eq(
             &probe.validations.lock().unwrap(),
-            &[value_arguments("hello")]
+            &[value_arguments("hello"), value_arguments("patched")]
         ));
         assert_eq!(
             text(&tool_results(&outcome.new_messages)[0].content),
-            "echoed: 123"
+            "echoed: patched"
         );
+
+        let invalid_probe = Arc::new(ToolProbe::default());
+        let invalid_hooks = Hooks {
+            before: Some(Box::new(|_| ToolCallPatch {
+                arguments: Some(raw_json(r#"{"value":123}"#)),
+                block: None,
+                ..ToolCallPatch::default()
+            })),
+            ..Hooks::default()
+        };
+        let invalid_harness = TestLoop::new(
+            [calls(&["hello"]), done()],
+            vec![Arc::new(EchoTool::new(&invalid_probe))],
+            vec![Arc::new(invalid_hooks)],
+        );
+        let invalid_outcome = invalid_harness.run("echo invalid patch").await;
+        assert!(invalid_probe.executions.lock().unwrap().is_empty());
+        assert!(tool_results(&invalid_outcome.new_messages)[0].is_error);
     }
 
     #[tokio::test]
@@ -1098,7 +1117,7 @@ mod agent_loop_continue_with_agent_message {
     async fn provider_stream_aborted_error_settles_as_aborted_not_error() {
         let mut harness = TestLoop::new([], vec![], vec![]);
         harness.config.stream_fn = Some(StreamFn::new(|_request, _ctx, _signal| async {
-            let stream: pi_plugin::ProviderStream = Box::pin(futures::stream::iter(vec![
+            let stream: pi_provider_core::ProviderStream = Box::pin(futures::stream::iter(vec![
                 Ok(StreamEvent::Start {
                     metadata: Box::new(pi_core::ResponseMetadata {
                         provider_thinking_level: None,
@@ -1146,8 +1165,8 @@ mod agent_loop_continue_with_agent_message {
 
 mod cooperative_suspension {
     use super::*;
+    use pi_contract::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
     use pi_core::{PluginId, SuspendHandle, SuspendKind, SuspendReason};
-    use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
 
     struct QueuesFixture {
         steering: Mutex<Vec<Message>>,
@@ -1219,7 +1238,7 @@ mod cooperative_suspension {
         reason: SuspendReason,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for SuspendSpecificTool {
         fn id(&self) -> PluginId {
             PluginId::new("suspend-specific-tool")

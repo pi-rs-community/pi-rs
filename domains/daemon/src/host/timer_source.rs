@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
-use pi_daemon_kernel::{DaemonError, DueTimerJob, DueTimerSource, TimerRunOutcome};
+use pi_daemon_store::{DaemonError, DueTimerJob, DueTimerSource, TimerRunOutcome};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_cwd,
 };
@@ -54,7 +54,7 @@ struct CachedPresets {
 
 /// Coding-domain [`DueTimerSource`] scanning `<agent_dir>/schedule` and trusted project
 /// `.pi/schedule` stores via [`pi_plugin_schedule::claim_due_jobs`], keeping per-job OS `flock`
-/// handles alive inside [`DueTimerJob`] leases until [`pi_daemon_kernel::GlobalTimerTicker::settle_claim`] runs.
+/// handles alive inside [`DueTimerJob`] leases until [`pi_daemon_store::GlobalTimerTicker::settle_claim`] runs.
 #[derive(Clone)]
 pub struct CodingTimerSource {
     agent_dir: PathBuf,
@@ -259,5 +259,19 @@ impl DueTimerSource for CodingTimerSource {
         }
 
         Ok(due_jobs)
+    }
+
+    fn next_due_at_ms(&self, _now_ms: i64) -> Result<Option<i64>, DaemonError> {
+        let jobs = self.list_all_jobs()?;
+        Ok(jobs
+            .into_iter()
+            .filter(|job| job.enabled)
+            .filter_map(|job| job.next_run_at)
+            .min())
+    }
+
+    fn watch_roots(&self) -> Vec<PathBuf> {
+        let (roots, _) = self.collect_store_roots_and_preset_map();
+        roots
     }
 }

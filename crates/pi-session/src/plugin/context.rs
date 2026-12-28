@@ -2,7 +2,7 @@ use crate::management::ManagedOwnerLatch;
 use crate::runtime::Generation;
 use crate::{Session, SessionDocument, SessionReplacement, WeakSession};
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     NoticeLevel, PluginContextError, PluginContextReplacement, PluginContextScope,
     PresentationMode, UiDialogRequest, UiDialogResponse, UiNotification,
 };
@@ -148,16 +148,16 @@ pub trait PluginUiBridge: Send + Sync {
         }
         Ok(false)
     }
-    fn surface_snapshot(&self) -> Result<pi_plugin::UiSurfaceSnapshot, String> {
+    fn surface_snapshot(&self) -> Result<pi_contract::UiSurfaceSnapshot, String> {
         Err("extension surfaces unavailable".into())
     }
-    fn ui_command(&self, _owner: String, _command: pi_plugin::UiCommand) -> Result<(), String> {
+    fn ui_command(&self, _owner: String, _command: pi_contract::UiCommand) -> Result<(), String> {
         Err("extension surfaces unavailable".into())
     }
     async fn surface_exchange(
         &self,
-        _frame: pi_plugin::UiSurfaceFrame,
-    ) -> Result<pi_plugin::UiSurfaceEvent, String> {
+        _frame: pi_contract::UiSurfaceFrame,
+    ) -> Result<pi_contract::UiSurfaceEvent, String> {
         Err("extension surfaces unavailable".into())
     }
     /// Semantic dialog independent of declarative component rendering.
@@ -606,7 +606,7 @@ fn documents_equal(left: &RawValue, right: &RawValue) -> bool {
 mod tests {
     use super::*;
     use crate::SessionOptions;
-    use pi_runtime::PiRuntime;
+    use pi_agent::PiRuntime;
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     #[tokio::test]

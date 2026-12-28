@@ -771,7 +771,7 @@ instructions remain Rust product extensions, not Hermes Agent's exact CLI. Corre
 longer trigger automatic writes.
 Extra pre-compaction/shutdown flushes are opt-in, off by default.
 
-See [architecture](../../docs/architecture.md#memory-systems) for the pinned baseline, verified
+See [architecture](../../docs/architecture/plugins.md) for the pinned baseline, verified
 mechanisms, and remaining Rust-specific adaptations; this is not a byte-for-byte Hermes port.
 
 `<agent-dir>/memory.json` selects the provider (defaulting to `"wiki"` when `features.memory` is
@@ -1082,13 +1082,14 @@ pi plugin remove <plugin-id>
 
 Pass `-l` to plugin-management commands to operate on the trusted project's `.pi` configuration
 instead of the global agent directory. See
-[`crates/pi-plugin/docs/native.md`](../../crates/pi-plugin/docs/native.md) for the native author API and
+[`crates/pi-plugin-manager/docs/native.md`](../../crates/pi-plugin-manager/docs/native.md) for the native author API and
 [`crates/pi-plugin-manager/README.md`](../../crates/pi-plugin-manager/README.md) for package and
 registry formats.
 
 ## Always-On daemon and Feishu channel
 
-> **Optional feature:** `pi daemon`, `pi attach`, `pi approve`, and `pi reject` are gated behind the optional Cargo feature `daemon` (`default = []` keeps coding-only builds and releases free of `pi-daemon` and `pi-plugin-feishu`). Build with `cargo build --release -p pi-cli --features daemon` to enable them.
+`pi daemon`, `pi attach`, `pi approve`, and `pi reject` are built into `pi-cli` unconditionally via
+`pi-daemon-cli` and `pi-daemon` (`cargo build --release -p pi-cli`).
 
 `pi daemon` runs a single-owner background coding agent with SQLite-backed durable Inbox/Outbox,
 0-token deferred tool approvals, isolated Git worktrees, and live terminal takeover (`pi attach`).

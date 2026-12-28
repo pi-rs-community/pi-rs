@@ -213,7 +213,14 @@ export async function prepareGeneration(
     mcpServers: new McpServerRegistry(),
     streams: new Map(),
     nextCallbackId: 0,
-    hooks: new GenerationHookRegistry(extensions.map((extension) => extension.id)),
+    hooks: new GenerationHookRegistry(
+      extensions.map((extension) => extension.id),
+      (activeHookMask, hookRevision) => {
+        if (!state.initializing) {
+          host.notifyHooksChanged?.(generationId, activeHookMask, hookRevision);
+        }
+      },
+    ),
     sources: new Map(extensions.map((extension) => [extension.id, extension.path])),
     registrations: new RegistrationPlanner(),
   };
@@ -512,6 +519,7 @@ export async function prepareGeneration(
     return {
       generationId,
       dynamicHooks: true,
+      activeHookMask: state.hooks.activeHookMask(),
       agentPlugins: state.registrations.plan(agentPlugins),
       providerPlugins,
       providerRegistrations: state.providerRegistrations,

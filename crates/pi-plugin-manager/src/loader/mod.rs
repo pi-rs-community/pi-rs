@@ -1,5 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod cabi_adapter;
+
 use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
@@ -7,28 +9,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::{Library, Symbol};
-
-use pi_plugin::channel::ChannelPlugin;
-use pi_plugin::native::{
-    BUILD_FINGERPRINT, CHANNEL_PLUGIN_ABI_VERSION, ChannelPluginCreateV52,
-    NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginCreateV52, PluginDescriptorFnV1,
-    PluginOptionsValue, ProviderPluginCreateV52,
+use pi_agent::PiRuntimeBuilder;
+use pi_channel_sdk::ChannelPlugin;
+use pi_contract::{Plugin, PrepareContext};
+use pi_plugin_abi::{
+    CSlice, PI_C_ABI_VERSION_V1, PI_PLUGIN_VTABLE_SYMBOL, PluginVTableFnV1, PluginVTableV1,
 };
-#[cfg(feature = "ratatui")]
-use pi_plugin::native::{
-    PluginCreateTuiV52, RATATUI_BUILD_FINGERPRINT, RATATUI_LAYOUT_HASH, RATATUI_PLUGIN_ABI_VERSION,
-};
-use pi_plugin::{Plugin, PrepareContext, ProviderPlugin};
-use pi_runtime::PiRuntimeBuilder;
+use pi_provider_core::ProviderPlugin;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const DESCRIPTOR_SYMBOL: &[u8] = b"pi_plugin_descriptor_v1\0";
-const PLUGIN_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_v52\0";
-#[cfg(feature = "ratatui")]
-const PLUGIN_TUI_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_plugin_create_tui_v52\0";
-const PROVIDER_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_provider_plugin_create_v52\0";
-const CHANNEL_CONSTRUCTOR_SYMBOL: &[u8] = b"pi_channel_plugin_create_v52\0";
+use crate::native::wire::{ChannelDescribeWire, PluginDescribeWire, ProviderDescribeWire};
+use crate::native::{NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginOptionsValue};
+use cabi_adapter::{
+    CAbiChannelAdapter, CAbiInstance, CAbiPluginAdapter, CAbiProviderPluginAdapter,
+};
+
 const MANIFEST_FILE_NAME: &str = "pi-plugin.toml";
 
 #[derive(Debug, thiserror::Error)]
@@ -56,40 +52,10 @@ pub enum NativePluginError {
         symbol: &'static str,
         message: String,
     },
-    #[error("native plugin {path} returned a null descriptor")]
+    #[error("native plugin {path} returned a null vtable")]
     NullDescriptor { path: PathBuf },
-    #[error("native plugin {path} uses ABI {actual}; host requires ABI {expected}")]
+    #[error("native plugin {path} uses C-ABI v{actual}; host requires C-ABI v{expected}")]
     AbiMismatch {
-        path: PathBuf,
-        expected: u32,
-        actual: u32,
-    },
-    #[error("native plugin {path} build fingerprint {actual} is incompatible with host {expected}")]
-    BuildMismatch {
-        path: PathBuf,
-        expected: String,
-        actual: String,
-    },
-    #[error(
-        "native Ratatui plugin {path} uses Ratatui ABI {actual}; host requires Ratatui ABI {expected}"
-    )]
-    RatatuiAbiMismatch {
-        path: PathBuf,
-        expected: u32,
-        actual: u32,
-    },
-    #[error(
-        "native Ratatui plugin {path} Ratatui fingerprint {actual} is incompatible with host {expected}"
-    )]
-    RatatuiBuildMismatch {
-        path: PathBuf,
-        expected: String,
-        actual: String,
-    },
-    #[error(
-        "native Channel plugin {path} uses Channel ABI {actual}; host requires Channel ABI {expected}"
-    )]
-    ChannelAbiMismatch {
         path: PathBuf,
         expected: u32,
         actual: u32,
@@ -133,7 +99,7 @@ pub struct NativePluginDescriptor {
     pub artifact: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativePluginLoaderOptions {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
@@ -192,8 +158,8 @@ impl NativePluginLoader {
 
     /// Discovers and loads native plugins without aborting on individual plugin errors.
     ///
-    /// Broken manifests, incompatible ABIs/fingerprints, unreadable artifacts, and duplicate
-    /// plugin identities are recorded as diagnostics and skipped so healthy plugins still load.
+    /// Broken manifests, incompatible ABIs, unreadable artifacts, and duplicate plugin
+    /// identities are recorded as diagnostics and skipped so healthy plugins still load.
     pub fn discover_with_diagnostics(&self) -> NativePluginDiscovery {
         let mut discovery = NativePluginDiscovery::default();
         let mut sources = Vec::new();
@@ -273,7 +239,7 @@ impl NativePluginLoader {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct NativePlugins {
     plugins: Vec<NativePluginFactory>,
     provider: Vec<NativeProviderPluginFactory>,
@@ -312,12 +278,6 @@ impl NativePlugins {
     pub fn apply_runtime(&self, mut builder: PiRuntimeBuilder) -> PiRuntimeBuilder {
         for factory in &self.plugins {
             let factory = factory.clone();
-            #[cfg(feature = "ratatui")]
-            if factory.has_tui() {
-                builder =
-                    builder.prepare_tui_plugin_with(move |context| factory.create_tui(context));
-                continue;
-            }
             builder = builder.prepare_plugin_with(move |context| factory.create(context));
         }
         for factory in &self.provider {
@@ -337,25 +297,6 @@ impl NativePlugins {
         for factory in &self.plugins {
             let factory = factory.clone();
             let diagnostics = Arc::clone(&diagnostics);
-            #[cfg(feature = "ratatui")]
-            if factory.has_tui() {
-                builder = builder.prepare_tui_plugin_with(move |context| {
-                    match factory.create_tui(context) {
-                        Ok(plugin) => Ok::<_, NativePluginError>(plugin),
-                        Err(error) => {
-                            diagnostics
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(NativePluginDiagnostic {
-                                    path: factory.descriptor().artifact.clone(),
-                                    message: error.to_string(),
-                                });
-                            Ok(None)
-                        }
-                    }
-                });
-                continue;
-            }
             builder = builder.prepare_plugin_with(move |context| match factory.create(context) {
                 Ok(plugin) => Ok::<_, NativePluginError>(plugin),
                 Err(error) => {
@@ -403,12 +344,13 @@ impl NativePlugins {
     }
 }
 
-struct PinnedLibrary {
+pub(super) struct PinnedLibrary {
     _library: ManuallyDrop<Library>,
 }
 
 struct FactoryCommon {
-    _library: Arc<PinnedLibrary>,
+    library: Arc<PinnedLibrary>,
+    vtable: PluginVTableV1,
     descriptor: NativePluginDescriptor,
     options: PluginOptionsValue,
 }
@@ -416,9 +358,6 @@ struct FactoryCommon {
 #[derive(Clone)]
 pub struct NativePluginFactory {
     common: Arc<FactoryCommon>,
-    create: PluginCreateV52,
-    #[cfg(feature = "ratatui")]
-    create_tui: Option<PluginCreateTuiV52>,
 }
 
 impl NativePluginFactory {
@@ -430,46 +369,24 @@ impl NativePluginFactory {
         &self,
         context: &PrepareContext,
     ) -> Result<Option<Arc<dyn Plugin>>, NativePluginError> {
-        (self.create)(context, &self.common.options).map_err(|error| {
-            NativePluginError::Initialization {
-                id: self.common.descriptor.id.clone(),
-                message: error.to_string(),
-            }
-        })
-    }
-
-    #[cfg(feature = "ratatui")]
-    pub fn has_tui(&self) -> bool {
-        self.create_tui.is_some()
-    }
-
-    #[cfg(feature = "ratatui")]
-    pub fn create_tui(
-        &self,
-        context: &PrepareContext,
-    ) -> Result<Option<NativeTuiPluginPair>, NativePluginError> {
-        let Some(create_tui) = self.create_tui else {
-            return Err(NativePluginError::Initialization {
-                id: self.common.descriptor.id.clone(),
-                message: "plugin does not export a Ratatui TUI constructor".to_string(),
-            });
+        let Some(instance) = CAbiInstance::create(
+            Arc::clone(&self.common.library),
+            self.common.vtable,
+            &self.common.descriptor.id,
+            context,
+            &self.common.options,
+        )?
+        else {
+            return Ok(None);
         };
-        create_tui(context, &self.common.options).map_err(|error| {
-            NativePluginError::Initialization {
-                id: self.common.descriptor.id.clone(),
-                message: error.to_string(),
-            }
-        })
+        let describe: PluginDescribeWire = instance.describe()?;
+        Ok(Some(Arc::new(CAbiPluginAdapter::new(instance, describe))))
     }
 }
-
-#[cfg(feature = "ratatui")]
-pub type NativeTuiPluginPair = (Arc<dyn Plugin>, Arc<dyn pi_plugin::ratatui::TuiPlugin>);
 
 #[derive(Clone)]
 pub struct NativeProviderPluginFactory {
     common: Arc<FactoryCommon>,
-    create: ProviderPluginCreateV52,
 }
 
 impl NativeProviderPluginFactory {
@@ -481,19 +398,26 @@ impl NativeProviderPluginFactory {
         &self,
         context: &PrepareContext,
     ) -> Result<Option<Arc<dyn ProviderPlugin>>, NativePluginError> {
-        (self.create)(context, &self.common.options).map_err(|error| {
-            NativePluginError::Initialization {
-                id: self.common.descriptor.id.clone(),
-                message: error.to_string(),
-            }
-        })
+        let Some(instance) = CAbiInstance::create(
+            Arc::clone(&self.common.library),
+            self.common.vtable,
+            &self.common.descriptor.id,
+            context,
+            &self.common.options,
+        )?
+        else {
+            return Ok(None);
+        };
+        let describe: ProviderDescribeWire = instance.describe()?;
+        Ok(Some(Arc::new(CAbiProviderPluginAdapter::new(
+            instance, describe,
+        ))))
     }
 }
 
 #[derive(Clone)]
 pub struct NativeChannelPluginFactory {
     common: Arc<FactoryCommon>,
-    create: ChannelPluginCreateV52,
 }
 
 impl NativeChannelPluginFactory {
@@ -505,12 +429,18 @@ impl NativeChannelPluginFactory {
         &self,
         context: &PrepareContext,
     ) -> Result<Option<Arc<dyn ChannelPlugin>>, NativePluginError> {
-        (self.create)(context, &self.common.options).map_err(|error| {
-            NativePluginError::Initialization {
-                id: self.common.descriptor.id.clone(),
-                message: error.to_string(),
-            }
-        })
+        let Some(instance) = CAbiInstance::create(
+            Arc::clone(&self.common.library),
+            self.common.vtable,
+            &self.common.descriptor.id,
+            context,
+            &self.common.options,
+        )?
+        else {
+            return Ok(None);
+        };
+        let describe: ChannelDescribeWire = instance.describe()?;
+        Ok(Some(Arc::new(CAbiChannelAdapter::new(instance, describe))))
     }
 }
 
@@ -623,183 +553,109 @@ fn load_library(
 ) -> Result<LoadedFactory, NativePluginError> {
     let load_path = snapshot_artifact(&package.artifact, agent_dir)?;
     let pinned = pinned_library(&load_path, &package.artifact)?;
-    let raw_descriptor = {
-        // SAFETY: Symbol lookup is immediately copied while `pinned` is live.
-        let descriptor: Symbol<'_, PluginDescriptorFnV1> = unsafe {
-            pinned._library.get(DESCRIPTOR_SYMBOL).map_err(|error| {
-                NativePluginError::MissingSymbol {
+    let vtable: PluginVTableV1 = {
+        // SAFETY: `PI_PLUGIN_VTABLE_SYMBOL` is the stable C-ABI v1 entry point (`extern "C"`).
+        let vtable_fn: Symbol<'_, PluginVTableFnV1> = unsafe {
+            pinned
+                ._library
+                .get(PI_PLUGIN_VTABLE_SYMBOL)
+                .map_err(|error| NativePluginError::MissingSymbol {
                     path: package.artifact.clone(),
-                    symbol: "pi_plugin_descriptor_v1",
+                    symbol: "pi_plugin_vtable_v1",
                     message: error.to_string(),
-                }
-            })?
+                })?
         };
-        // SAFETY: The C-layout descriptor function has no inputs. The returned
-        // pointer is validated before dereference.
-        let pointer = unsafe { descriptor() };
+        // SAFETY: The C-ABI vtable getter takes no inputs and returns a static pointer.
+        let pointer = unsafe { vtable_fn() };
         if pointer.is_null() {
             return Err(NativePluginError::NullDescriptor {
                 path: package.artifact,
             });
         }
-        // SAFETY: Read only `abi_version` (offset 0, present in every historical
-        // `NativePluginDescriptorV1` revision) before copying the full struct so
-        // older ABI artifacts cannot trigger an out-of-bounds read.
+        // SAFETY: Read only the 2-field prefix (`struct_size`, `abi_version`) before reading the
+        // rest of `PluginVTableV1` so older/smaller or mismatched vtables never read out of bounds.
+        let struct_size = unsafe { std::ptr::addr_of!((*pointer).struct_size).read() };
+        if struct_size < std::mem::size_of::<usize>() + std::mem::size_of::<u32>() {
+            return Err(NativePluginError::InvalidDescriptor {
+                path: package.artifact,
+                field: "struct_size",
+                message: format!("vtable struct_size {struct_size} is truncated"),
+            });
+        }
         let abi_version = unsafe { std::ptr::addr_of!((*pointer).abi_version).read() };
         verify_abi_version(&package.artifact, abi_version)?;
-        // SAFETY: `abi_version` matched `NATIVE_PLUGIN_ABI_VERSION`, and export macros
-        // return a pointer to an immutable static descriptor valid while pinned.
-        unsafe { *pointer }
+        if struct_size < pi_plugin_abi::PI_PLUGIN_VTABLE_V1_BASE_SIZE {
+            return Err(NativePluginError::InvalidDescriptor {
+                path: package.artifact,
+                field: "struct_size",
+                message: format!(
+                    "vtable struct_size {struct_size} is smaller than base v1 size {}",
+                    pi_plugin_abi::PI_PLUGIN_VTABLE_V1_BASE_SIZE
+                ),
+            });
+        }
+        // SAFETY: `struct_size >= PI_PLUGIN_VTABLE_V1_BASE_SIZE`, so all base fields through
+        // `invoke_async` are in-bounds; `invoke_sync` is only read when `struct_size` covers it.
+        unsafe {
+            PluginVTableV1 {
+                struct_size,
+                abi_version,
+                kind: std::ptr::addr_of!((*pointer).kind).read(),
+                id: std::ptr::addr_of!((*pointer).id).read(),
+                version: std::ptr::addr_of!((*pointer).version).read(),
+                hook_mask: std::ptr::addr_of!((*pointer).hook_mask).read(),
+                options_schema: std::ptr::addr_of!((*pointer).options_schema).read(),
+                create: std::ptr::addr_of!((*pointer).create).read(),
+                destroy: std::ptr::addr_of!((*pointer).destroy).read(),
+                describe: std::ptr::addr_of!((*pointer).describe).read(),
+                invoke_async: std::ptr::addr_of!((*pointer).invoke_async).read(),
+                invoke_sync: if struct_size >= std::mem::size_of::<PluginVTableV1>() {
+                    std::ptr::addr_of!((*pointer).invoke_sync).read()
+                } else {
+                    None
+                },
+            }
+        }
     };
-    let kind = NativePluginKind::from_u32(raw_descriptor.kind).ok_or_else(|| {
+
+    let kind = NativePluginKind::from_u32(vtable.kind).ok_or_else(|| {
         NativePluginError::InvalidDescriptor {
             path: package.artifact.clone(),
             field: "kind",
-            message: raw_descriptor.kind.to_string(),
+            message: vtable.kind.to_string(),
         }
     })?;
-    let id = descriptor_string(&package.artifact, "id", raw_descriptor.id)?;
+    let id = vtable_string(&package.artifact, "id", vtable.id)?;
     validate_plugin_id(&package.artifact, &id)?;
-    let version = descriptor_string(&package.artifact, "version", raw_descriptor.version)?;
-    let fingerprint = descriptor_string(
-        &package.artifact,
-        "build_fingerprint",
-        raw_descriptor.build_fingerprint,
-    )?;
-    if fingerprint != BUILD_FINGERPRINT {
-        return Err(NativePluginError::BuildMismatch {
-            path: package.artifact,
-            expected: BUILD_FINGERPRINT.to_string(),
-            actual: fingerprint,
-        });
-    }
+    let version = vtable_string(&package.artifact, "version", vtable.version)?;
     if let Some(expected) = &package.expected {
         verify_manifest(expected, &id, &version, kind)?;
     }
 
     let descriptor = NativePluginDescriptor {
-        id: id.clone(),
+        id,
         version,
         kind,
-        artifact: package.artifact.clone(),
+        artifact: package.artifact,
     };
     let common = Arc::new(FactoryCommon {
-        _library: Arc::clone(&pinned),
+        library: pinned,
+        vtable,
         descriptor,
         options: package.options,
     });
 
-    match kind {
-        NativePluginKind::Plugin => {
-            #[cfg(feature = "ratatui")]
-            let has_ratatui = if raw_descriptor.ratatui_abi_version != 0 {
-                if raw_descriptor.ratatui_abi_version != RATATUI_PLUGIN_ABI_VERSION {
-                    return Err(NativePluginError::RatatuiAbiMismatch {
-                        path: package.artifact,
-                        expected: RATATUI_PLUGIN_ABI_VERSION,
-                        actual: raw_descriptor.ratatui_abi_version,
-                    });
-                }
-                let ratatui_fingerprint = descriptor_string(
-                    &package.artifact,
-                    "ratatui_fingerprint",
-                    raw_descriptor.ratatui_fingerprint,
-                )?;
-                if RATATUI_BUILD_FINGERPRINT.is_empty()
-                    || ratatui_fingerprint != RATATUI_BUILD_FINGERPRINT
-                {
-                    return Err(NativePluginError::RatatuiBuildMismatch {
-                        path: package.artifact,
-                        expected: RATATUI_BUILD_FINGERPRINT.to_string(),
-                        actual: ratatui_fingerprint,
-                    });
-                }
-                if raw_descriptor.ratatui_layout_hash != RATATUI_LAYOUT_HASH {
-                    return Err(NativePluginError::RatatuiBuildMismatch {
-                        path: package.artifact,
-                        expected: format!("layout:{RATATUI_LAYOUT_HASH:016x}"),
-                        actual: format!("layout:{:016x}", raw_descriptor.ratatui_layout_hash),
-                    });
-                }
-                true
-            } else {
-                false
-            };
-            // SAFETY: The exact build fingerprint was verified before resolving
-            // this Rust-ABI constructor, and the library remains pinned.
-            let create = unsafe {
-                load_symbol::<PluginCreateV52>(
-                    &pinned._library,
-                    &package.artifact,
-                    PLUGIN_CONSTRUCTOR_SYMBOL,
-                    "pi_plugin_create_v52",
-                )?
-            };
-            #[cfg(feature = "ratatui")]
-            let create_tui = if has_ratatui {
-                // SAFETY: Both the base build fingerprint and the Ratatui ABI version
-                // and fingerprint matched before resolving the Ratatui constructor.
-                Some(unsafe {
-                    load_symbol::<PluginCreateTuiV52>(
-                        &pinned._library,
-                        &package.artifact,
-                        PLUGIN_TUI_CONSTRUCTOR_SYMBOL,
-                        "pi_plugin_create_tui_v52",
-                    )?
-                })
-            } else {
-                None
-            };
-            Ok(LoadedFactory::Plugin(NativePluginFactory {
-                common,
-                create,
-                #[cfg(feature = "ratatui")]
-                create_tui,
-            }))
-        }
+    Ok(match kind {
+        NativePluginKind::Plugin => LoadedFactory::Plugin(NativePluginFactory { common }),
         NativePluginKind::Provider => {
-            // SAFETY: See the agent constructor branch above.
-            let create = unsafe {
-                load_symbol::<ProviderPluginCreateV52>(
-                    &pinned._library,
-                    &package.artifact,
-                    PROVIDER_CONSTRUCTOR_SYMBOL,
-                    "pi_provider_plugin_create_v52",
-                )?
-            };
-            Ok(LoadedFactory::Provider(NativeProviderPluginFactory {
-                common,
-                create,
-            }))
+            LoadedFactory::Provider(NativeProviderPluginFactory { common })
         }
-        NativePluginKind::Channel => {
-            if raw_descriptor.channel_abi_version != CHANNEL_PLUGIN_ABI_VERSION {
-                return Err(NativePluginError::ChannelAbiMismatch {
-                    path: package.artifact,
-                    expected: CHANNEL_PLUGIN_ABI_VERSION,
-                    actual: raw_descriptor.channel_abi_version,
-                });
-            }
-            // SAFETY: Both the base build fingerprint and the Channel ABI version
-            // matched before resolving the Channel constructor.
-            let create = unsafe {
-                load_symbol::<ChannelPluginCreateV52>(
-                    &pinned._library,
-                    &package.artifact,
-                    CHANNEL_CONSTRUCTOR_SYMBOL,
-                    "pi_channel_plugin_create_v52",
-                )?
-            };
-            Ok(LoadedFactory::Channel(NativeChannelPluginFactory {
-                common,
-                create,
-            }))
-        }
-    }
+        NativePluginKind::Channel => LoadedFactory::Channel(NativeChannelPluginFactory { common }),
+    })
 }
 
 fn verify_abi_version(path: &Path, actual: u32) -> Result<(), NativePluginError> {
-    if actual == NATIVE_PLUGIN_ABI_VERSION {
+    if actual == PI_C_ABI_VERSION_V1 {
         Ok(())
     } else {
         Err(NativePluginError::AbiMismatch {
@@ -879,9 +735,9 @@ fn pinned_library(
         return Ok(Arc::clone(library));
     }
 
-    // SAFETY: Loading trusted native code is the explicit purpose of this
-    // adapter. Only the C-layout descriptor is used before exact-build
-    // compatibility has been checked.
+    // SAFETY: Loading external C-ABI v1 dynamic libraries is the explicit purpose of this loader.
+    // The library stays pinned in process memory (`ManuallyDrop<Library>`) while content-hashed
+    // snapshot paths allow loading freshly rebuilt versions on `/reload`.
     let library =
         unsafe { Library::new(load_path) }.map_err(|error| NativePluginError::LibraryLoad {
             path: source_path.to_path_buf(),
@@ -894,30 +750,12 @@ fn pinned_library(
     Ok(library)
 }
 
-unsafe fn load_symbol<T: Copy>(
-    library: &Library,
-    path: &Path,
-    symbol: &[u8],
-    symbol_name: &'static str,
-) -> Result<T, NativePluginError> {
-    // SAFETY: The caller verified the native build fingerprint and supplies
-    // the exact symbol type emitted by the matching SDK macro.
-    let loaded: Symbol<'_, T> =
-        unsafe { library.get(symbol) }.map_err(|error| NativePluginError::MissingSymbol {
-            path: path.to_path_buf(),
-            symbol: symbol_name,
-            message: error.to_string(),
-        })?;
-    Ok(*loaded)
-}
-
-fn descriptor_string(
+fn vtable_string(
     path: &Path,
     field: &'static str,
-    bytes: pi_plugin::native::NativeBytes,
+    bytes: CSlice,
 ) -> Result<String, NativePluginError> {
-    // SAFETY: Descriptor pointers are read while the owning library is live
-    // and the export contract requires static UTF-8 bytes.
+    // SAFETY: Vtable slices point to immutable static UTF-8 bytes inside the pinned library.
     let bytes = unsafe { bytes.as_slice() };
     std::str::from_utf8(bytes)
         .map(str::to_owned)
@@ -1064,21 +902,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_older_abis_before_loading_a_constructor() {
+    fn rejects_mismatched_c_abi_versions() {
         let path = Path::new("legacy-plugin.dylib");
-
-        for actual in 1..NATIVE_PLUGIN_ABI_VERSION {
+        for actual in [0, 2, 53] {
             let error = verify_abi_version(path, actual).unwrap_err();
             assert!(matches!(
                 error,
                 NativePluginError::AbiMismatch {
-                    expected: NATIVE_PLUGIN_ABI_VERSION,
+                    expected: PI_C_ABI_VERSION_V1,
                     actual: rejected,
                     ..
                 } if rejected == actual
             ));
         }
-        assert!(verify_abi_version(path, NATIVE_PLUGIN_ABI_VERSION).is_ok());
+        assert!(verify_abi_version(path, PI_C_ABI_VERSION_V1).is_ok());
     }
 
     #[test]
@@ -1202,13 +1039,11 @@ artifact = "plugin.dylib"
         let agent_dir = root.path().join("agent");
         let project_dir = root.path().join("project");
 
-        // 1. Broken manifest TOML in user plugins
         let bad_toml_dir = agent_dir.join("plugins/bad-toml");
         std::fs::create_dir_all(&bad_toml_dir).unwrap();
         let bad_toml_manifest = bad_toml_dir.join(MANIFEST_FILE_NAME);
         std::fs::write(&bad_toml_manifest, "not = [valid toml").unwrap();
 
-        // 2. Corrupt dylib in user plugins
         let bad_lib_dir = agent_dir.join("plugins/bad-lib");
         std::fs::create_dir_all(&bad_lib_dir).unwrap();
         let bad_lib_manifest = bad_lib_dir.join(MANIFEST_FILE_NAME);
@@ -1225,7 +1060,6 @@ artifact = "plugin.dylib"
         )
         .unwrap();
 
-        // 3. Broken project plugin (only scanned when trusted)
         let proj_bad_dir = project_dir.join(".pi/plugins/untrusted-bad");
         std::fs::create_dir_all(&proj_bad_dir).unwrap();
         let proj_bad_manifest = proj_bad_dir.join(MANIFEST_FILE_NAME);
@@ -1242,7 +1076,6 @@ artifact = "plugin.dylib"
         )
         .unwrap();
 
-        // Untrusted: only the 2 user plugin failures are reported; project plugin is untouched.
         let untrusted =
             NativePluginLoader::new(NativePluginLoaderOptions::new(&project_dir, &agent_dir))
                 .discover_with_diagnostics();
@@ -1261,7 +1094,6 @@ artifact = "plugin.dylib"
                 .any(|d| d.path == bad_lib_manifest)
         );
 
-        // Trusted: all 3 broken plugins are reported without aborting discovery.
         let mut trusted_opts = NativePluginLoaderOptions::new(&project_dir, &agent_dir);
         trusted_opts.project_trusted = true;
         let trusted = NativePluginLoader::new(trusted_opts).discover_with_diagnostics();
@@ -1298,20 +1130,20 @@ artifact = "plugin.dylib"
         use std::process::Command;
         use std::time::Duration;
 
-        use pi_core::AbortHandle;
-        use pi_plugin::channel::{
+        use pi_agent::PiRuntime;
+        use pi_channel_sdk::{
             ChannelPluginDriver, ChannelRuntimeContext, InboundEnvelope, InboxAdmitError,
             InboxReceipt, InboxSink, LiveProgressTarget, OutboundDelivery, OutboundLevel,
             RunProgressStage, RunProgressView, ThreadKey,
         };
-        use pi_runtime::PiRuntime;
+        use pi_core::AbortHandle;
 
         #[derive(Default)]
         struct RecordingInbox {
             envelopes: Mutex<Vec<InboundEnvelope>>,
         }
 
-        #[pi_plugin::prelude::async_trait]
+        #[pi_contract::prelude::async_trait]
         impl InboxSink for RecordingInbox {
             async fn admit(
                 &self,
@@ -1338,11 +1170,12 @@ artifact = "plugin.dylib"
             .args([
                 "build",
                 "-p",
-                "pi-plugin",
+                "pi-plugin-manager",
+                "--no-default-features",
                 "--example",
                 "native-channel",
                 "--features",
-                "native,channel",
+                "channel-abi",
                 "--locked",
                 "--quiet",
             ])
@@ -1395,7 +1228,6 @@ greeting = "booted-from-cdylib"
         assert_eq!(loaded.provider_factories().len(), 0);
         assert_eq!(loaded.descriptors()[0].kind, NativePluginKind::Channel);
 
-        // Standalone `pi-cli` session runtime ignores `Channel` plugins completely.
         let session_runtime = loaded
             .apply_runtime(PiRuntime::builder())
             .build()
@@ -1405,7 +1237,6 @@ greeting = "booted-from-cdylib"
             "apply_runtime must register 0 session plugins for Channel libraries"
         );
 
-        // Daemon host prepares and drives the native `ChannelPlugin` across the cdylib ABI boundary.
         let prepare_ctx = PrepareContext::default();
         let driver = ChannelPluginDriver::prepare(
             &prepare_ctx,
@@ -1414,7 +1245,7 @@ greeting = "booted-from-cdylib"
                 move |ctx: &PrepareContext| {
                     factory
                         .create(ctx)
-                        .map_err(|err| pi_plugin::PrepareError::initialization(err.to_string()))
+                        .map_err(|err| pi_contract::PrepareError::initialization(err.to_string()))
                 }
             }),
         )
@@ -1425,7 +1256,6 @@ greeting = "booted-from-cdylib"
         let runtime_ctx = ChannelRuntimeContext::new(Arc::clone(&inbox) as Arc<dyn InboxSink>);
         driver.start_all(runtime_ctx).await;
 
-        // Wait briefly for the spawned `start` task to admit its greeting into `InboxSink`.
         for _ in 0..50 {
             if !inbox.envelopes.lock().unwrap().is_empty() {
                 break;

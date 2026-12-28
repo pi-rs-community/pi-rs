@@ -25,31 +25,23 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.3
-          cache: npm
-          cache-dependency-path: packages/pi/package-lock.json
-
-      - name: Install release tooling and synchronize Cargo.lock
-        working-directory: packages/pi
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run --silent release:sync-lock
-
-      - name: High-iteration property tests (SSE, StreamAssembler, Session Journal)
+      - name: High-iteration property tests (SSE, StreamAssembler, ShellLexer, Markdown, VT, Session JSONL)
         env:
           PROPTEST_CASES: "1000"
         run: |
-          cargo test --locked -p pi-provider --lib sse::tests::proptests::
+          cargo test --locked -p pi-provider-core --lib sse::tests::proptests::
           cargo test --locked -p pi-agent --lib stream_assembler::tests::proptests::
+          cargo test --locked -p pi-agent --lib shell_lexer_never_panics
+          cargo test --locked -p pi-markdown --test proptest_parsers
+          cargo test --locked -p pi-tui-runtime --lib vt_input_decoder_never_panics
+          cargo test --locked -p pi-session-jsonl --test proptest_codec
           cargo test --locked -p pi-session --test proptest_invariants
 
       - name: Long-running session soak & FD leak check
@@ -57,47 +49,46 @@ jobs:
           PI_SOAK_TURNS: ${{ env.SOAK_TURNS }}
         run: cargo test --locked --release -p pi-session --test soak_stability
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.22.3
+          cache: npm
+          cache-dependency-path: packages/pi/package-lock.json
+
       - name: Cross-platform Node-to-NAPI-to-Rust bridge tests
         working-directory: packages/pi
         run: |
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run build:native
           npm run test:native
 
   bench-smoke:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.3
-          cache: npm
-          cache-dependency-path: packages/pi/package-lock.json
-
-      - name: Synchronize Cargo.lock
-        working-directory: packages/pi
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run --silent release:sync-lock
-
-      - name: Run deterministic runtime benchmark smoke suite
+      - name: Run deterministic runtime benchmark & allocation budget suite
         env:
           PI_BENCH_WARMUP: "1"
           PI_BENCH_SAMPLES: "5"
           PI_BENCH_OUTPUT: "${{ runner.temp }}/nightly-bench"
         run: |
           mkdir -p "$PI_BENCH_OUTPUT"
+          cargo test --locked --release -p pi-bench --test alloc_budget
           cargo bench --locked -p pi-bench --bench session_stream --bench session_io
+          cargo bench --locked -p pi-cli --bench tui_perf
           test -s "$PI_BENCH_OUTPUT/session_io.json"
           test -s "$PI_BENCH_OUTPUT/session_stream.json"
+          test -s "$PI_BENCH_OUTPUT/tui_perf.json"
+          python3 scripts/check-bench-budgets.py --reports-dir "$PI_BENCH_OUTPUT"
 
       - name: Archive pi.bench.v1 metrics
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: nightly-pi-bench-metrics
           path: ${{ runner.temp }}/nightly-bench

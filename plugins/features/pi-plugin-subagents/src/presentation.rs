@@ -6,13 +6,13 @@
 
 use std::sync::Arc;
 
-use pi_core::ToolCallId;
-use pi_plugin::{
+use pi_contract::{
     ActivityId, ActivitySnapshot, ActivityStatus, FrameStyle, MessagePresentationContext,
     MessagePresenter, Presentation, PresentationDensity, PresentationIconSet,
     PresentationPreferences, SemanticColor, StatusIcon, StyleColor, ToolPresentationContext,
     ToolPresenter, TreeNode, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
+use pi_core::ToolCallId;
 use serde_json::Value;
 
 use crate::runtime::{
@@ -180,7 +180,7 @@ impl SubagentPresenter {
         &self,
         agent_id: Option<&str>,
         tool_call_id: Option<&ToolCallId>,
-        activities: &dyn pi_plugin::ActivityLookup,
+        activities: &dyn pi_contract::ActivityLookup,
         profile_hint: &str,
         task_hint: &str,
     ) -> Option<AgentView> {
@@ -211,7 +211,7 @@ impl SubagentPresenter {
     fn resolve_target_role(
         &self,
         target: &str,
-        activities: &dyn pi_plugin::ActivityLookup,
+        activities: &dyn pi_contract::ActivityLookup,
     ) -> String {
         if target == "parent" {
             return "parent".to_string();

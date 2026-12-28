@@ -202,7 +202,9 @@ pub fn summarize_runs(document: &SessionDocument, lane: Option<&str>) -> Vec<Run
             }
             LaneRecordEntry::AbortRequested { .. }
             | LaneRecordEntry::QueueEnqueued { run_id: None, .. }
-            | LaneRecordEntry::QueueCancelled { .. } => {}
+            | LaneRecordEntry::QueueCancelled { .. }
+            | LaneRecordEntry::RecoveryAttempt { .. }
+            | LaneRecordEntry::CacheWarm { .. } => {}
         }
     }
 

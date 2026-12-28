@@ -20,7 +20,7 @@ Runtime depends on `pi-session-core` and executable `pi-plugin` contracts. Manag
 Runtime; the Plugin Adapter translates capabilities to Runtime/Management operations. Runtime has
 zero `runtime/` → `management/` coupling (enforced by `tests/module_boundaries.rs`) and never
 imports concrete storage adapters. The dependency diagram and invariants are in
-[the architecture guide](../../docs/architecture.md#session-modules).
+[the session architecture guide](../../docs/architecture/session.md).
 
 `pi_session::SessionStore` owns a session's recorded history behind a cancel-safe, write-ahead async
 journal writer with non-blocking `RwLock` reads (readers never wait on journal I/O). Commits run on
@@ -104,11 +104,12 @@ queued final events have been drained. Lag resets state without replaying missed
 
 Generation-pinned consumers use `session.snapshot()` / `session.subscribe_run()` (returning
 `AgentSessionSubscription` yielding `RevisionedAgentSessionEvent`) and remain pinned to that
-generation. Refresh on lag and ignore events at or below the snapshot revision. Consumers that
-require zero-lag synchronous publication order (such as RPC) install a `SessionEventObserver` via
-`Session::observe_events` or `GenerationHandle::observe_events`. Historical messages are shared
-through `Arc<Vec<Message>>`; retaining a snapshot preserves completed history while new chunks
-update the separate stream handle.
+generation. Refresh on lag and ignore events at or below the snapshot revision. Cross-generation
+protocol streams (such as RPC, `--mode json`, `--mode print`, ACP, and the SDK) subscribe an
+`EventRingBuffer` cursor via `Session::subscribe(CursorDeliveryMode::LosslessBackpressured { .. })`
+or `GenerationHandle::subscribe(...)`, while TUI cursors use `CursorDeliveryMode::LossyUiReset`.
+Historical messages are shared through `Arc<Vec<Message>>`; retaining a snapshot preserves completed
+history while new chunks update the separate stream handle.
 
 `session.catalog()` (`SessionCatalog`) exposes models, tools, diagnostics, prompt/resource metadata,
 and the generation-local `Environment` (`env()`). `session.history()` (`SessionHistory`) exposes
@@ -116,7 +117,7 @@ immutable journal records, context, and branch queries. Read the current tool se
 `session.snapshot().agent.active_tools` and registered tool definitions from
 `session.catalog().tool_specs()`. Read-only `GenerationHandle` / `WeakGenerationHandle` values
 expose `id`, `location`, `history`, `catalog`, `desired_active_tools`, `is_closed`, and
-`observe_events` without exposing mutations, execution, abort, or shutdown. Route changes through
+`subscribe` without exposing mutations, execution, abort, or shutdown. Route changes through
 `Session` and its grouped handles; plugin adapters use `session.plugin_context(scope)` for
 generation-bound capabilities. Standalone `Agent`, `PiRuntime`, and `SessionStore` remain available
 when no product session is needed.

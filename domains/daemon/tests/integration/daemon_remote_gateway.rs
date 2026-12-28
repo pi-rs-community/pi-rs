@@ -31,7 +31,7 @@ async fn pair_device_http(
     name: &str,
     platform: RemoteDevicePlatform,
 ) -> (String, String) {
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let issued = auth.issue_pairing_code(role, now_ms).expect("issue code");
     let resp = http
         .post(format!("{base_url}/v1/auth/pair/redeem"))
@@ -62,9 +62,8 @@ async fn mint_ticket(http: &reqwest::Client, base_url: &str, token: &str) -> Str
     body["ticket"].as_str().unwrap().to_owned()
 }
 
-type WsStream = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn connect_ws_first_frame_auth(ws_url: &str, ticket: &str) -> (WsStream, Value) {
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
@@ -78,7 +77,10 @@ async fn connect_ws_first_frame_auth(ws_url: &str, ticket: &str) -> (WsStream, V
     .await
     .expect("send auth frame");
     let auth_ok = recv_ws_json(&mut ws).await;
-    assert_eq!(auth_ok["type"], "auth_ok", "unexpected auth frame: {auth_ok}");
+    assert_eq!(
+        auth_ok["type"], "auth_ok",
+        "unexpected auth frame: {auth_ok}"
+    );
     (ws, auth_ok)
 }
 
@@ -442,7 +444,7 @@ async fn remote_gateway_enforces_scopes_broadcasts_to_multi_clients_and_kicks_re
 
     // Revoke Observer device -> active WebSocket immediately receives `auth_revoked` and HTTP returns 401.
     assert!(
-        auth.revoke_device(&observer_id, pi_utils::time::unix_timestamp_ms())
+        auth.revoke_device(&observer_id, pi_core::time::unix_timestamp_ms())
             .unwrap()
     );
     assert_eq!(gateway.revoke_device_connections(&observer_id), 1);
@@ -544,7 +546,12 @@ async fn remote_gateway_git_files_confinement_and_blobs_work_end_to_end() {
         .json()
         .await
         .unwrap();
-    assert!(diff["diff"].as_str().unwrap().contains("+pub fn answer() -> i32 { 42 }"));
+    assert!(
+        diff["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+pub fn answer() -> i32 { 42 }")
+    );
 
     // 3. File tree, content, and search work inside root, while traversal outside root is rejected.
     let content: Value = http
@@ -601,7 +608,8 @@ async fn remote_gateway_git_files_confinement_and_blobs_work_end_to_end() {
 }
 
 #[tokio::test]
-async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolves_after_reconnect() {
+async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolves_after_reconnect()
+{
     let mock = MockOpenAiServer::start(vec![
         ScriptedTurn::ToolCalls(vec![(
             "call_write_1",
@@ -1034,7 +1042,11 @@ async fn remote_git_diff_handles_deleted_and_untracked_files_while_rejecting_tra
         "initial commit",
     );
     fs::remove_file(repo_dir.join("sub/deleted.txt")).unwrap();
-    fs::write(repo_dir.join("untracked.txt"), "brand new line 1\nbrand new line 2\n").unwrap();
+    fs::write(
+        repo_dir.join("untracked.txt"),
+        "brand new line 1\nbrand new line 2\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&outside_dir, repo_dir.join("escape_link")).unwrap();
@@ -1242,7 +1254,9 @@ async fn remote_git_branches_and_branch_changes_return_default_base_and_stats() 
 
     // 2. Branch changes omitting `base` falls back to `defaultBaseRef` ("main").
     let changes_resp = http
-        .get(format!("{base_url}/v1/workspaces/{ws_id}/git/branch-changes"))
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/git/branch-changes"
+        ))
         .bearer_auth(&token)
         .send()
         .await
@@ -1251,7 +1265,10 @@ async fn remote_git_branches_and_branch_changes_return_default_base_and_stats() 
     let changes_json: Value = changes_resp.json().await.unwrap();
     assert_eq!(changes_json["baseRef"], "main");
     let files = changes_json["files"].as_array().unwrap();
-    let lib = files.iter().find(|f| f["path"] == "lib.rs").expect("lib.rs");
+    let lib = files
+        .iter()
+        .find(|f| f["path"] == "lib.rs")
+        .expect("lib.rs");
     assert_eq!(lib["status"], "modified");
     assert_eq!(lib["additions"], 2);
     assert_eq!(lib["deletions"], 0);
@@ -1261,7 +1278,10 @@ async fn remote_git_branches_and_branch_changes_return_default_base_and_stats() 
         .expect("added.rs");
     assert_eq!(added["status"], "added");
     assert_eq!(added["additions"], 1);
-    let deleted = files.iter().find(|f| f["path"] == "old.rs").expect("old.rs");
+    let deleted = files
+        .iter()
+        .find(|f| f["path"] == "old.rs")
+        .expect("old.rs");
     assert_eq!(deleted["status"], "deleted");
     assert_eq!(deleted["deletions"], 1);
 
@@ -1294,10 +1314,8 @@ async fn remote_git_branches_and_branch_changes_return_default_base_and_stats() 
 
 #[tokio::test]
 async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotable() {
-    let mock = MockOpenAiServer::start(vec![ScriptedTurn::Reply(
-        "Sidecar answered cleanly!",
-    )])
-    .await;
+    let mock =
+        MockOpenAiServer::start(vec![ScriptedTurn::Reply("Sidecar answered cleanly!")]).await;
 
     let sandbox = tempfile::tempdir().unwrap();
     let agent_dir = sandbox.path().join("agent");

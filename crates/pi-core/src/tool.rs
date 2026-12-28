@@ -119,14 +119,111 @@ impl PartialEq for ToolSpec {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct ToolDeclaration {
     pub name: String,
     pub description: String,
     pub parameters: Arc<RawValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constrained_sampling: Option<ConstrainedSampling>,
+    pub unknown_fields: Option<Box<std::collections::BTreeMap<Box<str>, Box<RawValue>>>>,
+}
+
+impl Serialize for ToolDeclaration {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let extra_len = self.unknown_fields.as_ref().map_or(0, |extra| extra.len());
+        let len = 3 + usize::from(self.constrained_sampling.is_some()) + extra_len;
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("description", &self.description)?;
+        map.serialize_entry("parameters", &self.parameters)?;
+        if let Some(constrained_sampling) = &self.constrained_sampling {
+            map.serialize_entry("constrainedSampling", constrained_sampling)?;
+        }
+        if let Some(extra) = &self.unknown_fields {
+            for (key, value) in extra.iter() {
+                map.serialize_entry(key.as_ref(), value.as_ref())?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolDeclaration {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use std::borrow::Cow;
+        use std::collections::BTreeMap;
+
+        struct ToolDeclarationVisitor;
+        impl<'de> serde::de::Visitor<'de> for ToolDeclarationVisitor {
+            type Value = ToolDeclaration;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a tool declaration object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut name: Option<String> = None;
+                let mut description: Option<String> = None;
+                let mut parameters: Option<Arc<RawValue>> = None;
+                let mut constrained_sampling: Option<Option<ConstrainedSampling>> = None;
+                let mut unknown_fields: Option<Box<BTreeMap<Box<str>, Box<RawValue>>>> = None;
+
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "name" => {
+                            if name.is_some() {
+                                return Err(serde::de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        "description" => {
+                            if description.is_some() {
+                                return Err(serde::de::Error::duplicate_field("description"));
+                            }
+                            description = Some(map.next_value()?);
+                        }
+                        "parameters" => {
+                            if parameters.is_some() {
+                                return Err(serde::de::Error::duplicate_field("parameters"));
+                            }
+                            parameters = Some(map.next_value()?);
+                        }
+                        "constrainedSampling" => {
+                            if constrained_sampling.is_some() {
+                                return Err(serde::de::Error::duplicate_field(
+                                    "constrainedSampling",
+                                ));
+                            }
+                            constrained_sampling = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let value: Box<RawValue> = map.next_value()?;
+                            unknown_fields
+                                .get_or_insert_with(|| Box::new(BTreeMap::new()))
+                                .insert(key.into_owned().into_boxed_str(), value);
+                        }
+                    }
+                }
+
+                Ok(ToolDeclaration {
+                    name: name.ok_or_else(|| serde::de::Error::missing_field("name"))?,
+                    description: description
+                        .ok_or_else(|| serde::de::Error::missing_field("description"))?,
+                    parameters: parameters
+                        .ok_or_else(|| serde::de::Error::missing_field("parameters"))?,
+                    constrained_sampling: constrained_sampling.flatten(),
+                    unknown_fields,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(ToolDeclarationVisitor)
+    }
 }
 
 impl PartialEq for ToolDeclaration {
@@ -135,6 +232,17 @@ impl PartialEq for ToolDeclaration {
             && self.description == other.description
             && self.parameters.get() == other.parameters.get()
             && self.constrained_sampling == other.constrained_sampling
+            && match (&self.unknown_fields, &other.unknown_fields) {
+                (None, None) => true,
+                (Some(left), Some(right)) => {
+                    left.len() == right.len()
+                        && left
+                            .iter()
+                            .zip(right.iter())
+                            .all(|((lk, lv), (rk, rv))| lk == rk && lv.get() == rv.get())
+                }
+                _ => false,
+            }
     }
 }
 
@@ -145,6 +253,7 @@ impl From<&ToolSpec> for ToolDeclaration {
             description: spec.description.clone(),
             parameters: spec.parameters.clone(),
             constrained_sampling: spec.constrained_sampling.clone(),
+            unknown_fields: None,
         }
     }
 }
@@ -265,12 +374,14 @@ mod raw_contract_tests {
             description: "raw contract".into(),
             parameters: document(r#"{"a":1,"b":2}"#),
             constrained_sampling: None,
+            unknown_fields: None,
         };
         let right = ToolDeclaration {
             name: "raw".into(),
             description: "raw contract".into(),
             parameters: document(r#"{ "b" : 2, "a" : 1 }"#),
             constrained_sampling: None,
+            unknown_fields: None,
         };
 
         assert_ne!(left, right);

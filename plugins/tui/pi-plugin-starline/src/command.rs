@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, UiCompletion,
 };
 

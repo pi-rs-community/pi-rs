@@ -2,9 +2,9 @@
 //! matching `Andy8647/pi-tidy` (`draw/frame-draw.ts`, `draw/rhythm.ts`, `draw/copy-chip.ts`).
 
 use pi_core::PluginId;
-use pi_plugin::ratatui::style::{Modifier, Style};
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_tui_sdk::style::{Modifier, Style};
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     AttachmentTransform, ThemeToken, TuiCursor, TuiHoverBand, TuiLayoutEnv, TuiSpot, TuiSpotHover,
     TuiTheme,
 };
@@ -722,7 +722,7 @@ fn replace_first_non_space_char(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::ratatui::DefaultTuiTheme;
+    use pi_tui_sdk::DefaultTuiTheme;
 
     #[test]
     fn renders_rail_and_frame_with_matching_column_alignment_and_copy_chip() {

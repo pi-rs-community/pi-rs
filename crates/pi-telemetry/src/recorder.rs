@@ -3,7 +3,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,7 @@ use crate::{SpanStatus, TelemetryRecord, TelemetrySink};
 pub const TELEMETRY_LOG_ENV: &str = "PI_TELEMETRY_LOG";
 pub const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub const DEFAULT_RING_CAPACITY: usize = 512;
+pub const FLIGHT_RECORDER_QUEUE_CAPACITY: usize = 4096;
 const ACTIVE_LOG_NAME: &str = "telemetry.jsonl";
 const ROTATED_LOG_NAME: &str = "telemetry.1.jsonl";
 
@@ -41,15 +44,27 @@ pub struct FlightRecorderEntry {
     pub record: TelemetryRecord,
 }
 
-struct RecorderState {
-    ring: VecDeque<FlightRecorderEntry>,
-    writer: Option<(File, u64)>,
+enum WriterCommand {
+    Write(Vec<u8>),
+    Flush(SyncSender<()>),
+    Shutdown,
 }
 
-/// Bounded in-memory ring buffer + size-rotated, credential-scrubbed JSONL flight recorder.
+struct BackgroundWriterHandle {
+    tx: SyncSender<WriterCommand>,
+    join: Option<JoinHandle<()>>,
+}
+
+struct RecorderState {
+    ring: VecDeque<FlightRecorderEntry>,
+    writer: Option<BackgroundWriterHandle>,
+}
+
+/// Bounded in-memory ring buffer + async background size-rotated, credential-scrubbed JSONL flight recorder.
 ///
-/// File creation is lazy (triggered on the first recorded span) and any I/O failure degrades
-/// silently so observability never crashes or writes to terminal streams.
+/// File creation and background writer thread spawning are lazy (triggered on the first recorded
+/// span when `max_file_bytes > 0`) and any I/O failure or full queue degrades silently without
+/// blocking caller async executor threads.
 pub struct FlightRecorderSink {
     config: FlightRecorderConfig,
     pid: u32,
@@ -69,6 +84,10 @@ impl FlightRecorderSink {
         }
     }
 
+    pub const fn queue_capacity() -> usize {
+        FLIGHT_RECORDER_QUEUE_CAPACITY
+    }
+
     pub fn recent_entries(&self) -> Vec<FlightRecorderEntry> {
         self.state
             .lock()
@@ -79,51 +98,131 @@ impl FlightRecorderSink {
             .collect()
     }
 
-    fn write_entry_line(&self, state: &mut RecorderState, line: &[u8]) {
+    pub fn flush(&self) {
+        let tx = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.writer.as_ref().map(|w| w.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if tx.send(WriterCommand::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+
+    fn ensure_writer_locked(&self, state: &mut RecorderState) -> Option<SyncSender<WriterCommand>> {
         if self.config.max_file_bytes == 0 {
+            return None;
+        }
+        if let Some(existing) = &state.writer {
+            return Some(existing.tx.clone());
+        }
+        let (tx, rx) = mpsc::sync_channel::<WriterCommand>(FLIGHT_RECORDER_QUEUE_CAPACITY);
+        let config = self.config.clone();
+        let join = std::thread::Builder::new()
+            .name("pi-flight-recorder".to_string())
+            .spawn(move || run_writer_loop(config, rx))
+            .ok()?;
+        state.writer = Some(BackgroundWriterHandle {
+            tx: tx.clone(),
+            join: Some(join),
+        });
+        Some(tx)
+    }
+}
+
+impl Drop for FlightRecorderSink {
+    fn drop(&mut self) {
+        let writer = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .writer
+            .take();
+        if let Some(mut handle) = writer {
+            let _ = handle.tx.send(WriterCommand::Shutdown);
+            if let Some(join) = handle.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+fn run_writer_loop(config: FlightRecorderConfig, rx: mpsc::Receiver<WriterCommand>) {
+    let mut file_state: Option<(File, u64)> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            WriterCommand::Write(line) => {
+                write_entry_line(&config, &mut file_state, &line);
+            }
+            WriterCommand::Flush(ack) => {
+                if let Some((file, _)) = &mut file_state {
+                    let _ = file.flush();
+                }
+                let _ = ack.send(());
+            }
+            WriterCommand::Shutdown => {
+                if let Some((file, _)) = &mut file_state {
+                    let _ = file.flush();
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn write_entry_line(
+    config: &FlightRecorderConfig,
+    file_state: &mut Option<(File, u64)>,
+    line: &[u8],
+) {
+    if config.max_file_bytes == 0 {
+        return;
+    }
+    let active_path = config.log_dir.join(ACTIVE_LOG_NAME);
+    if file_state.is_none() {
+        if fs::create_dir_all(&config.log_dir).is_err() {
             return;
         }
-        let active_path = self.config.log_dir.join(ACTIVE_LOG_NAME);
-        if state.writer.is_none() {
-            if fs::create_dir_all(&self.config.log_dir).is_err() {
-                return;
-            }
-            let Ok(file) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&active_path)
-            else {
-                return;
-            };
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            state.writer = Some((file, len));
-        }
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&active_path)
+        else {
+            return;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        *file_state = Some((file, len));
+    }
 
-        let needs_rotation = state.writer.as_ref().is_some_and(|(_, current_len)| {
-            current_len.saturating_add(line.len() as u64) > self.config.max_file_bytes
-                && *current_len > 0
-        });
-        if needs_rotation {
-            state.writer = None;
-            let rotated_path = self.config.log_dir.join(ROTATED_LOG_NAME);
-            let _ = fs::rename(&active_path, &rotated_path);
-            let Ok(file) = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&active_path)
-            else {
-                return;
-            };
-            state.writer = Some((file, 0));
-        }
+    let needs_rotation = file_state.as_ref().is_some_and(|(_, current_len)| {
+        current_len.saturating_add(line.len() as u64) > config.max_file_bytes && *current_len > 0
+    });
+    if needs_rotation {
+        *file_state = None;
+        let rotated_path = config.log_dir.join(ROTATED_LOG_NAME);
+        let _ = fs::rename(&active_path, &rotated_path);
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&active_path)
+        else {
+            return;
+        };
+        *file_state = Some((file, 0));
+    }
 
-        if let Some((file, current_len)) = &mut state.writer {
-            if file.write_all(line).is_ok() {
-                *current_len = current_len.saturating_add(line.len() as u64);
-            } else {
-                state.writer = None;
-            }
+    if let Some((file, current_len)) = file_state {
+        if file.write_all(line).is_ok() {
+            *current_len = current_len.saturating_add(line.len() as u64);
+        } else {
+            *file_state = None;
         }
     }
 }
@@ -144,23 +243,36 @@ impl TelemetrySink for FlightRecorderSink {
             pid: self.pid,
             record,
         };
-        let encoded = serde_json::to_vec(&entry).ok().map(|mut bytes| {
-            bytes.push(b'\n');
-            bytes
-        });
+        let encoded = if self.config.max_file_bytes > 0 {
+            serde_json::to_vec(&entry).ok().map(|mut bytes| {
+                bytes.push(b'\n');
+                bytes
+            })
+        } else {
+            None
+        };
 
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cap = self.config.ring_capacity.max(1);
-        if state.ring.len() >= cap {
-            state.ring.pop_front();
+        let tx = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cap = self.config.ring_capacity.max(1);
+            if state.ring.len() >= cap {
+                state.ring.pop_front();
+            }
+            state.ring.push_back(entry);
+            encoded
+                .as_ref()
+                .and_then(|_| self.ensure_writer_locked(&mut state))
+        };
+        if let (Some(tx), Some(line)) = (tx, encoded) {
+            let _ = tx.try_send(WriterCommand::Write(line));
         }
-        state.ring.push_back(entry);
-        if let Some(line) = encoded {
-            self.write_entry_line(&mut state, &line);
-        }
+    }
+
+    fn flush(&self) {
+        FlightRecorderSink::flush(self);
     }
 }
 
@@ -186,13 +298,25 @@ impl GatedTelemetrySink {
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Acquire)
     }
+
+    pub fn flush(&self) {
+        self.inner.flush();
+    }
 }
 
 impl TelemetrySink for GatedTelemetrySink {
+    fn is_enabled(&self) -> bool {
+        GatedTelemetrySink::is_enabled(self) && self.inner.is_enabled()
+    }
+
     fn record(&self, record: TelemetryRecord) {
-        if self.is_enabled() {
+        if GatedTelemetrySink::is_enabled(self) {
             self.inner.record(record);
         }
+    }
+
+    fn flush(&self) {
+        GatedTelemetrySink::flush(self);
     }
 }
 
@@ -338,7 +462,6 @@ mod tests {
             max_file_bytes: 600,
             ring_capacity: 4,
         });
-        // Lazy initialization: directory does not exist before first span.
         assert!(!dir.path().join("logs").exists());
 
         for idx in 0..8 {
@@ -366,6 +489,7 @@ mod tests {
                 },
             });
         }
+        sink.flush();
 
         let log_dir = dir.path().join("logs");
         assert!(log_dir.join(ACTIVE_LOG_NAME).is_file());
@@ -402,6 +526,7 @@ mod tests {
             name: "pi.harness.run".to_string(),
             attributes: json!({}),
         });
+        gated.flush();
         assert!(!log_dir.exists());
 
         gated.set_enabled(true);
@@ -411,6 +536,37 @@ mod tests {
             attributes: json!({}),
             status: SpanStatus::Ok,
         });
+        gated.flush();
         assert!(log_dir.join(ACTIVE_LOG_NAME).is_file());
+    }
+
+    #[test]
+    fn async_flight_recorder_flushes_background_writer_without_blocking_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_dir = dir.path().join("async-logs");
+        let sink = FlightRecorderSink::new(FlightRecorderConfig {
+            log_dir: log_dir.clone(),
+            max_file_bytes: 4096,
+            ring_capacity: 16,
+        });
+        assert_eq!(FlightRecorderSink::queue_capacity(), 4096);
+        let op = crate::AiOperation::Classify;
+        for idx in 0..12 {
+            sink.record(TelemetryRecord::Start {
+                id: idx + 1,
+                parent_id: None,
+                name: "pi.ai.request".to_string(),
+                attributes: json!({
+                    "op": op,
+                    "authorization": "Bearer super-secret-async-token",
+                    "idx": idx,
+                }),
+            });
+        }
+        sink.flush();
+        let entries = read_recent_telemetry(&log_dir, 20);
+        assert_eq!(entries.len(), 12);
+        let raw = fs::read_to_string(log_dir.join(ACTIVE_LOG_NAME)).unwrap();
+        assert!(!raw.contains("super-secret-async-token"));
     }
 }

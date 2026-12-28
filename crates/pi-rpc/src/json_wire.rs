@@ -56,6 +56,14 @@ pub fn session_event_json(
     generation: &GenerationHandle,
     run_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
+    session_event_json_optional_generation(event, Some(generation), run_id)
+}
+
+pub(crate) fn session_event_json_optional_generation(
+    event: AgentSessionEvent,
+    generation: Option<&GenerationHandle>,
+    run_id: Option<&str>,
+) -> Result<Option<Value>, String> {
     let attach_run_id = match &event {
         AgentSessionEvent::Agent(event) => !matches!(
             event.as_ref(),
@@ -115,10 +123,15 @@ pub fn session_event_json(
             object.insert("aborted".to_string(), json!(aborted));
             object.insert("willRetry".to_string(), json!(will_retry));
             if let Some(record) = result {
-                let document = generation
-                    .history()
-                    .shared_document()
-                    .map_err(|error| error.to_string())?;
+                let document = match generation {
+                    Some(g) => g
+                        .history()
+                        .shared_document()
+                        .map_err(|error| error.to_string())?,
+                    None => Arc::new(
+                        pi_session::SessionState::new().document(&SessionHeader::new("closed")),
+                    ),
+                };
                 let mut result = compaction_result_json(&record, &document)?;
                 if let Some(tokens) = estimated_tokens_after {
                     result["estimatedTokensAfter"] = json!(tokens);
@@ -176,10 +189,15 @@ pub fn session_event_json(
             if origin != pi_session::EntryAppendOrigin::Explicit {
                 return Ok(None);
             }
-            let document = generation
-                .history()
-                .shared_document()
-                .map_err(|error| error.to_string())?;
+            let document = match generation {
+                Some(g) => g
+                    .history()
+                    .shared_document()
+                    .map_err(|error| error.to_string())?,
+                None => Arc::new(
+                    pi_session::SessionState::new().document(&SessionHeader::new("closed")),
+                ),
+            };
             json!({"type":"entry_appended","entry":session_entry_json(&entry, &document)?})
         }
         AgentSessionEvent::SessionInfoChanged { name } => {
@@ -474,6 +492,75 @@ pub fn agent_event_json(event: AgentEvent) -> Result<Option<Value>, String> {
     }))
 }
 
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TypedAssistantMessageEvent<'a> {
+    Start,
+    #[serde(rename_all = "camelCase")]
+    TextStart {
+        content_index: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    TextDelta {
+        content_index: usize,
+        delta: &'a str,
+    },
+    #[serde(rename_all = "camelCase")]
+    TextEnd {
+        content_index: usize,
+        content: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThinkingStart {
+        content_index: usize,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThinkingDelta {
+        content_index: usize,
+        delta: &'a str,
+    },
+    #[serde(rename_all = "camelCase")]
+    ThinkingEnd {
+        content_index: usize,
+        content: String,
+    },
+    #[serde(rename = "toolcall_start", rename_all = "camelCase")]
+    ToolCallStart {
+        content_index: usize,
+        id: &'a str,
+        tool_name: &'a str,
+    },
+    #[serde(rename = "toolcall_delta", rename_all = "camelCase")]
+    ToolCallDelta {
+        content_index: usize,
+        delta: &'a str,
+    },
+    #[serde(rename = "toolcall_end", rename_all = "camelCase")]
+    ToolCallEnd {
+        content_index: usize,
+        tool_call: ContentBlock,
+    },
+    #[serde(rename = "error")]
+    Error {
+        reason: StopReason,
+        error: AssistantMessage,
+    },
+    #[serde(rename = "done")]
+    Done {
+        reason: StopReason,
+        message: AssistantMessage,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TypedMessageUpdateEnvelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    usage: pi_core::Usage,
+    assistant_message_event: TypedAssistantMessageEvent<'a>,
+}
+
 fn message_update_json(
     stream: &AssistantStream,
     update: Arc<StreamEvent>,
@@ -488,48 +575,56 @@ fn message_update_json(
     let assistant_message_event = match update.as_ref() {
         StreamEvent::Start { .. } => {
             usage = stream_usage(stream)?;
-            json!({"type":"start"})
+            TypedAssistantMessageEvent::Start
         }
         StreamEvent::Metadata { .. } | StreamEvent::ContentMetadata { .. } => unreachable!(),
         StreamEvent::TextStart { content_index } => {
             usage = stream_usage(stream)?;
-            json!({"type":"text_start","contentIndex":content_index})
+            TypedAssistantMessageEvent::TextStart {
+                content_index: *content_index,
+            }
         }
         StreamEvent::TextDelta {
             content_index,
             delta,
         } => {
             usage = stream_usage(stream)?;
-            json!({"type":"text_delta","contentIndex":content_index,"delta":delta})
+            TypedAssistantMessageEvent::TextDelta {
+                content_index: *content_index,
+                delta: delta.as_str(),
+            }
         }
         StreamEvent::TextEnd { content_index, .. } => {
             usage = stream_usage(stream)?;
             let text = stream_text_at(stream, *content_index)?;
-            json!({
-                "type":"text_end",
-                "contentIndex":content_index,
-                "content":text,
-            })
+            TypedAssistantMessageEvent::TextEnd {
+                content_index: *content_index,
+                content: text,
+            }
         }
         StreamEvent::ThinkingStart { content_index } => {
             usage = stream_usage(stream)?;
-            json!({"type":"thinking_start","contentIndex":content_index})
+            TypedAssistantMessageEvent::ThinkingStart {
+                content_index: *content_index,
+            }
         }
         StreamEvent::ThinkingDelta {
             content_index,
             delta,
         } => {
             usage = stream_usage(stream)?;
-            json!({"type":"thinking_delta","contentIndex":content_index,"delta":delta})
+            TypedAssistantMessageEvent::ThinkingDelta {
+                content_index: *content_index,
+                delta: delta.as_str(),
+            }
         }
         StreamEvent::ThinkingEnd { content_index, .. } => {
             usage = stream_usage(stream)?;
             let thinking = stream_thinking_at(stream, *content_index)?;
-            json!({
-                "type":"thinking_end",
-                "contentIndex":content_index,
-                "content":thinking,
-            })
+            TypedAssistantMessageEvent::ThinkingEnd {
+                content_index: *content_index,
+                content: thinking,
+            }
         }
         StreamEvent::ToolCallStart {
             content_index,
@@ -537,32 +632,29 @@ fn message_update_json(
             name,
         } => {
             usage = stream_usage(stream)?;
-            json!({
-                "type":"toolcall_start",
-                "contentIndex":content_index,
-                "id":id,
-                "toolName":name,
-            })
+            TypedAssistantMessageEvent::ToolCallStart {
+                content_index: *content_index,
+                id: id.as_str(),
+                tool_name: name.as_str(),
+            }
         }
         StreamEvent::ToolCallDelta {
             content_index,
             arguments_delta,
         } => {
             usage = stream_usage(stream)?;
-            json!({
-                "type":"toolcall_delta",
-                "contentIndex":content_index,
-                "delta":arguments_delta,
-            })
+            TypedAssistantMessageEvent::ToolCallDelta {
+                content_index: *content_index,
+                delta: arguments_delta.as_str(),
+            }
         }
         StreamEvent::ToolCallEnd { content_index, .. } => {
             usage = stream_usage(stream)?;
             let tool_call = stream_tool_call_at(stream, *content_index)?;
-            json!({
-                "type":"toolcall_end",
-                "contentIndex":content_index,
-                "toolCall":tool_call,
-            })
+            TypedAssistantMessageEvent::ToolCallEnd {
+                content_index: *content_index,
+                tool_call,
+            }
         }
         StreamEvent::Done {
             reason,
@@ -571,28 +663,31 @@ fn message_update_json(
             usage = final_usage.as_ref().clone();
             let message = stream_snapshot(stream)?;
             match *reason {
-                StopReason::Error | StopReason::Aborted => json!({
-                    "type":"error",
-                    "reason":reason,
-                    "error":message,
-                }),
+                StopReason::Error | StopReason::Aborted => TypedAssistantMessageEvent::Error {
+                    reason: *reason,
+                    error: message,
+                },
                 StopReason::Stop
                 | StopReason::Length
                 | StopReason::ToolUse
-                | StopReason::Deferred => {
-                    json!({"type":"done","reason":reason,"message":message})
-                }
+                | StopReason::Deferred => TypedAssistantMessageEvent::Done {
+                    reason: *reason,
+                    message,
+                },
                 StopReason::Pending => {
                     return Err("message_update done event has pending stop reason".to_string());
                 }
             }
         }
     };
-    Ok(Some(json!({
-        "type":"message_update",
-        "usage":usage,
-        "assistantMessageEvent":assistant_message_event,
-    })))
+    let envelope = TypedMessageUpdateEnvelope {
+        kind: "message_update",
+        usage,
+        assistant_message_event,
+    };
+    serde_json::to_value(&envelope)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 fn stream_usage(stream: &AssistantStream) -> Result<pi_core::Usage, String> {
@@ -632,7 +727,7 @@ fn stream_tool_call_at(stream: &AssistantStream, index: usize) -> Result<Content
     }
 }
 
-fn tool_result_json(result: &ToolResult) -> Result<Value, String> {
+pub(crate) fn tool_result_json(result: &ToolResult) -> Result<Value, String> {
     let mut object = Map::new();
     object.insert("content".to_string(), json!(result.content));
     if let Some(structured) = &result.structured_content {
@@ -858,7 +953,7 @@ mod tests {
             tool_call_id: "call-1".into(),
             tool_name: "bash".to_string(),
             args: raw_fixture(&json!({"command":"pwd"})),
-            partial_result: Box::new(ToolResult {
+            partial_result: Arc::new(ToolResult {
                 structured_content: None,
                 content: vec![ContentBlock::Text(TextContent::new("/tmp"))],
                 details: Some(raw_fixture(&json!({"fullOutputPath":null}))),

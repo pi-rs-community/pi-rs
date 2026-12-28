@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use pi_plugin::ratatui::chrome::truncate_width;
-use pi_plugin::ratatui::style::Color;
-use pi_plugin::ratatui::{ThemeToken, TuiHost, TuiLayoutEnv, TuiTheme};
+use pi_tui_sdk::chrome::truncate_width;
+use pi_tui_sdk::style::Color;
+use pi_tui_sdk::{ThemeToken, TuiHost, TuiLayoutEnv, TuiTheme};
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::{StarlineConfig, StarlineSegment};
@@ -14,9 +14,7 @@ use super::super::state::StarlineUiState;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub(crate) use pi_tui_support::format::{
-    format_compact_tokens, format_elapsed_secs as format_elapsed,
-};
+pub(crate) use pi_tui_kit::format::{format_compact_tokens, format_elapsed_secs as format_elapsed};
 
 #[derive(Debug, Clone)]
 pub(crate) struct RenderedPill {
@@ -126,7 +124,11 @@ pub(super) fn build_pills(
                 pills.push(RenderedPill::new(segment, text, accent, use_nerd_caps));
             }
             StarlineSegment::Thinking => {
-                let level = snap.thinking.trim();
+                let level = env
+                    .metrics
+                    .thinking_level
+                    .map(|lvl| lvl.as_str())
+                    .unwrap_or_else(|| snap.thinking.trim());
                 if !level.is_empty() && level != "off" {
                     let icon = if use_nerd { "󰔟 " } else { "~ " };
                     let token = match level {
@@ -151,9 +153,22 @@ pub(super) fn build_pills(
                 let cwd = env.cwd();
                 let dir = compact_cwd(cwd.as_deref().unwrap_or(""));
                 let icon = if use_nerd { "󰉋 " } else { "" };
-                let preset = snap
+                let env_preset = env
+                    .env
+                    .metadata::<serde_json::Value>("pi-rs.workspace")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| {
+                        v.get("preset")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                let preset = env
+                    .metrics
                     .workspace_preset
                     .as_deref()
+                    .or(env_preset.as_deref())
+                    .or(snap.workspace_preset.as_deref())
                     .filter(|s| !s.is_empty())
                     .map(|p| format!(" [{p}]"))
                     .unwrap_or_default();
@@ -168,10 +183,21 @@ pub(super) fn build_pills(
             StarlineSegment::Git => {
                 let cwd = env.cwd();
                 let git_snap = runtime.probes().git_snapshot();
-                let fast_branch = runtime.fast_git_branch(cwd.as_deref().unwrap_or(""));
+                let env_branch = env.metrics.git_branch.as_deref().filter(|b| !b.is_empty());
+                let fast_branch = if env_branch.is_none()
+                    && git_snap
+                        .as_deref()
+                        .and_then(|s| s.branch.as_deref())
+                        .is_none()
+                {
+                    runtime.fast_git_branch(cwd.as_deref().unwrap_or(""))
+                } else {
+                    None
+                };
                 let branch = git_snap
                     .as_deref()
                     .and_then(|s| s.branch.as_deref())
+                    .or(env_branch)
                     .or(fast_branch.as_deref())
                     .filter(|b| !b.is_empty());
                 if let Some(branch) = branch {
@@ -229,10 +255,11 @@ pub(super) fn build_pills(
             }
             StarlineSegment::Context => {
                 let icon = if use_nerd { "󰊚 " } else { "ctx " };
+                let context_tokens = env.metrics.context_tokens.or(snap.context_tokens);
+                let context_window = env.metrics.context_window.or(snap.context_window);
                 let (text, default_token) = if snap.is_compacting {
                     ("ctx compacting…".to_string(), ThemeToken::Warning)
-                } else if let (Some(tokens), Some(window)) =
-                    (snap.context_tokens, snap.context_window)
+                } else if let (Some(tokens), Some(window)) = (context_tokens, context_window)
                     && window > 0
                 {
                     let pct = (tokens as f64 / window as f64 * 100.0).min(999.0);
@@ -258,18 +285,25 @@ pub(super) fn build_pills(
                 pills.push(RenderedPill::new(segment, text, accent, use_nerd_caps));
             }
             StarlineSegment::Cost => {
-                if snap.usage.cost.total > 0.0 || snap.usage.total_tokens > 0 {
-                    let mut text = if snap.usage.cost.total > 0.0 {
-                        format!("${:.3}", snap.usage.cost.total)
+                let usage =
+                    if env.metrics.usage.cost.total > 0.0 || env.metrics.usage.total_tokens > 0 {
+                        &env.metrics.usage
+                    } else {
+                        &snap.usage
+                    };
+                let cache_rate = env.metrics.cache_hit_rate.or(snap.latest_cache_hit_rate);
+                if usage.cost.total > 0.0 || usage.total_tokens > 0 {
+                    let mut text = if usage.cost.total > 0.0 {
+                        format!("${:.3}", usage.cost.total)
                     } else {
                         format!(
                             "↑{} ↓{}",
-                            format_compact_tokens(snap.usage.input),
-                            format_compact_tokens(snap.usage.output)
+                            format_compact_tokens(usage.input),
+                            format_compact_tokens(usage.output)
                         )
                     };
-                    if let Some(rate) = snap.latest_cache_hit_rate
-                        && (snap.usage.cache_read > 0 || snap.usage.cache_write > 0)
+                    if let Some(rate) = cache_rate
+                        && (usage.cache_read > 0 || usage.cache_write > 0)
                     {
                         text.push_str(&format!(" · {rate:.0}%"));
                     }
@@ -278,8 +312,10 @@ pub(super) fn build_pills(
                 }
             }
             StarlineSegment::Queue => {
-                let (queued_steering, queued_follow_up) = runtime.pending_messages();
-                let count = queued_steering.len() + queued_follow_up.len();
+                let count = env.metrics.queued_count.unwrap_or_else(|| {
+                    let (queued_steering, queued_follow_up) = runtime.pending_messages();
+                    queued_steering.len() + queued_follow_up.len()
+                });
                 if count > 0 {
                     let icon = if use_nerd { "󰇘 " } else { "Q:" };
                     let accent = resolve_segment_color(cfg, segment, theme, ThemeToken::Warning);
@@ -326,7 +362,13 @@ pub(super) fn build_pills(
                 }
             }
             StarlineSegment::Session => {
-                if let Some(name) = snap.session_name.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(name) = env
+                    .metrics
+                    .session_name
+                    .as_deref()
+                    .or(snap.session_name.as_deref())
+                    .filter(|s| !s.is_empty())
+                {
                     let accent =
                         resolve_segment_color(cfg, segment, theme, ThemeToken::CustomMessageLabel);
                     pills.push(RenderedPill::new(

@@ -1,14 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{
+    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
+};
 use pi_core::{AbortHandle, Message, PluginId, RunId, UserMessage};
 use pi_js_plugin::{
     JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsContextHookBatchInvocation,
     JsContextHookBatchResult, JsContextReplacement, JsGenerationManifest, JsHookBatchError,
     JsHookManifest, JsInvocation, JsPluginGeneration, PluginContextHandle,
-};
-use pi_plugin::{
-    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
 };
 use serde_json::{Value, json};
 
@@ -145,6 +145,7 @@ fn generation(dispatcher: Arc<Dispatcher>, plugins: &[(&str, &[&str])]) -> JsPlu
         JsGenerationManifest {
             generation_id: "context-generation".into(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: plugins
                 .iter()
                 .map(|(id, callbacks)| JsAgentPluginManifest {
@@ -173,7 +174,7 @@ fn generation(dispatcher: Arc<Dispatcher>, plugins: &[(&str, &[&str])]) -> JsPlu
 }
 
 struct NativeContext;
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for NativeContext {
     fn id(&self) -> PluginId {
         PluginId::new("native")

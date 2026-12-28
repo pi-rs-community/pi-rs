@@ -99,12 +99,20 @@ pub(super) fn aggregate_usage(
     let mut image_output = base.image_output.map(i128::from);
     let mut cost = base.cost;
 
-    for adjustment in records.iter().filter_map(|record| {
-        let LaneRecordEntry::Usage(record) = record.record.as_ref() else {
-            return None;
-        };
-        matches!(record.attribution, UsageAttribution::Adjustment { .. }).then_some(&record.usage)
-    }) {
+    for adjustment in records
+        .iter()
+        .filter_map(|record| match record.record.as_ref() {
+            LaneRecordEntry::Usage(record)
+                if matches!(record.attribution, UsageAttribution::Adjustment { .. }) =>
+            {
+                Some(std::borrow::Cow::Borrowed(&record.usage))
+            }
+            LaneRecordEntry::CacheWarm { usage, .. } => {
+                Some(std::borrow::Cow::Owned(crate::SessionUsage::from(usage)))
+            }
+            _ => None,
+        })
+    {
         input = input.saturating_add(i128::from(adjustment.input));
         output = output.saturating_add(i128::from(adjustment.output));
         cache_read = cache_read.saturating_add(i128::from(adjustment.cache_read));

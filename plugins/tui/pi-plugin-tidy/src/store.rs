@@ -1,13 +1,13 @@
 //! Optional, domain-neutral settings persistence port for [`crate::TidyPlugin`], backed by the
-//! shared layered JSON settings store in [`pi_tui_support::store`].
+//! shared layered JSON settings store in [`pi_tui_kit::store`].
 
 use std::path::PathBuf;
 
 use pi_core::Environment;
-use pi_tui_support::store::{FileScopedJsonStore, InMemoryScopedJsonStore};
+use pi_tui_kit::store::{FileScopedJsonStore, InMemoryScopedJsonStore};
 use serde_json::Value;
 
-pub use pi_tui_support::store::{
+pub use pi_tui_kit::store::{
     ScopedSettingsStore as TidySettingsStore, SettingsScopeInfo as TidySettingsScopeInfo,
 };
 
@@ -15,7 +15,7 @@ pub(crate) fn merge_settings_values(
     base: Option<&Value>,
     overlay: Option<&Value>,
 ) -> Option<Value> {
-    pi_tui_support::store::merge_json_values(base, overlay)
+    pi_tui_kit::store::merge_json_values(base, overlay)
 }
 
 #[cfg(feature = "ratatui")]
@@ -23,7 +23,7 @@ pub(crate) fn apply_settings_patch(
     base: Option<&Value>,
     patch: Value,
 ) -> Result<Option<Value>, String> {
-    pi_tui_support::store::apply_json_patch(base, patch, "tidy")
+    pi_tui_kit::store::apply_json_patch(base, patch, "tidy")
 }
 
 /// Thread-safe in-memory [`TidySettingsStore`] for programmable embedders and tests.

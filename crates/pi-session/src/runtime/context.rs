@@ -12,8 +12,8 @@ use pi_core::{CustomMessage, Usage};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pi_agent::{PiRuntime, RuntimeRestoreState};
 use pi_core::{AssistantMessage, Message};
-use pi_runtime::{PiRuntime, RuntimeRestoreState};
 
 use super::configuration::clamp_thinking_for_model;
 use super::selection_intent::ToolSelection;
@@ -267,8 +267,8 @@ impl ContextUpdates {
             if self.runtime.agent().state().messages.iter().any(|message| {
                 matches!(message, Message::Assistant(value) if value.as_ref() == assistant)
             }) {
-                return Err(SessionError::InvalidEntry(
-                    "Cannot persist recovery omission because a projected message has no source entry".into(),
+                return Err(SessionError::invalid_entry(
+                    "Cannot persist recovery omission because a projected message has no source entry",
                 ));
             }
             return Ok(());
@@ -377,7 +377,7 @@ pub(super) fn restore_runtime_context_with_request(
     let thinking_level = context
         .thinking_level
         .parse()
-        .map_err(SessionError::InvalidPayload)?;
+        .map_err(SessionError::invalid_payload)?;
     let thinking_level = clamp_thinking_for_model(runtime, &provider, &model_id, thinking_level);
     let active_tools = tool_selection.effective(
         context
@@ -398,7 +398,7 @@ pub(super) fn restore_runtime_context_with_request(
 impl Generation {
     pub(crate) fn isolated_fork_point(
         &self,
-    ) -> Result<Option<pi_plugin::IsolatedForkPoint>, SessionError> {
+    ) -> Result<Option<pi_contract::IsolatedForkPoint>, SessionError> {
         if !self.log.is_materialized() {
             return Ok(None);
         }
@@ -415,7 +415,7 @@ impl Generation {
             })
             .flatten();
         let entries = crate::history::fork_entries(&entries, request);
-        Ok(entries.last().map(|entry| pi_plugin::IsolatedForkPoint {
+        Ok(entries.last().map(|entry| pi_contract::IsolatedForkPoint {
             parent_session_id: self.log.id().to_string(),
             parent_entry_id: entry.id.clone(),
         }))
@@ -435,7 +435,7 @@ impl Generation {
 
     pub(crate) fn isolated_context_seed_at(
         &self,
-        fork_point: &pi_plugin::IsolatedForkPoint,
+        fork_point: &pi_contract::IsolatedForkPoint,
         fork_turns: Option<usize>,
     ) -> Result<crate::history::IsolatedContextSeed, SessionError> {
         if fork_point.parent_session_id != self.log.id() {
@@ -479,7 +479,7 @@ impl Generation {
                 SessionEntry::Custom(CustomEntry {
                     custom_type: crate::history::ISOLATED_CONTEXT_TYPE.to_string(),
                     data: Some(
-                        crate::raw_json::document(&seed).map_err(SessionError::InvalidPayload)?,
+                        crate::raw_json::document(&seed).map_err(SessionError::invalid_payload)?,
                     ),
                 }),
                 ContextActivation::KeepConfiguration,
@@ -530,7 +530,7 @@ impl Generation {
         custom_type: impl Into<String>,
         data: Option<Arc<serde_json::value::RawValue>>,
     ) -> Result<SharedSessionRecord, SessionError> {
-        self.append_custom_record_batch_from_plugin(vec![pi_plugin::CustomEntryInput {
+        self.append_custom_record_batch_from_plugin(vec![pi_contract::CustomEntryInput {
             custom_type: custom_type.into(),
             data,
         }])
@@ -540,7 +540,7 @@ impl Generation {
 
     pub(crate) async fn append_custom_records_from_plugin(
         &self,
-        entries: Vec<pi_plugin::CustomEntryInput>,
+        entries: Vec<pi_contract::CustomEntryInput>,
     ) -> Result<Vec<String>, SessionError> {
         self.append_custom_record_batch_from_plugin(entries)
             .await
@@ -554,7 +554,7 @@ impl Generation {
 
     async fn append_custom_record_batch_from_plugin(
         &self,
-        entries: Vec<pi_plugin::CustomEntryInput>,
+        entries: Vec<pi_contract::CustomEntryInput>,
     ) -> Result<Vec<SharedSessionRecord>, SessionError> {
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -591,6 +591,11 @@ impl Generation {
         if !self.usage_recording_open.load(Ordering::Acquire) {
             return Err(SessionError::Closed);
         }
+        match self.lifecycle.phase() {
+            LifecyclePhase::Open | LifecyclePhase::ShuttingDown => {}
+            LifecyclePhase::Closed => return Err(SessionError::Closed),
+            LifecyclePhase::Transitioning => return Err(SessionError::Busy),
+        }
         let id = next_unique_id("usage");
         self.log
             .append_record(NewLaneRecord {
@@ -604,6 +609,38 @@ impl Generation {
                         details,
                     },
                 })),
+            })
+            .await?;
+        self.events.publish_usage(usage);
+        Ok(id)
+    }
+
+    pub(super) async fn record_cache_warm(
+        &self,
+        provider: pi_core::ProviderId,
+        model: pi_core::ModelId,
+        saved_usd: f64,
+        usage: Usage,
+    ) -> Result<String, SessionError> {
+        if !self.usage_recording_open.load(Ordering::Acquire) {
+            return Err(SessionError::Closed);
+        }
+        match self.lifecycle.phase() {
+            LifecyclePhase::Open | LifecyclePhase::ShuttingDown => {}
+            LifecyclePhase::Closed => return Err(SessionError::Closed),
+            LifecyclePhase::Transitioning => return Err(SessionError::Busy),
+        }
+        let id = next_unique_id("cache-warm");
+        self.log
+            .append_record(NewLaneRecord {
+                id: id.clone(),
+                lane: MAIN_LANE.to_string(),
+                record: Arc::new(LaneRecordEntry::CacheWarm {
+                    provider: Some(provider),
+                    model,
+                    saved_usd,
+                    usage: usage.clone(),
+                }),
             })
             .await?;
         self.events.publish_usage(usage);

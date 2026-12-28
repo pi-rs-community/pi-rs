@@ -111,9 +111,9 @@ pub fn package(options: &PackageOptions) -> Result<PathBuf> {
     semver::Version::parse(&descriptor.version)
         .map_err(|e| invalid(format!("invalid plugin version: {e}")))?;
     let kind = match descriptor.kind {
-        pi_plugin::native::NativePluginKind::Plugin => "plugin",
-        pi_plugin::native::NativePluginKind::Provider => "provider",
-        pi_plugin::native::NativePluginKind::Channel => "channel",
+        crate::native::NativePluginKind::Plugin => "plugin",
+        crate::native::NativePluginKind::Provider => "provider",
+        crate::native::NativePluginKind::Channel => "channel",
     };
     let options_value = package
         .metadata

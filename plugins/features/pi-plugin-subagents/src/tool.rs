@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi_contract::{IsolatedSessionRequest, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{
     CustomMessageContent, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec, ToolUpdate,
 };
-use pi_plugin::{IsolatedSessionRequest, Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 

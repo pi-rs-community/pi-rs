@@ -3,20 +3,20 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use pi_core::{ContentBlock, TextContent};
-use pi_plugin::{
+use pi_coding_tools::bash::{BashPresenter, BashTool};
+use pi_coding_tools::edit::{EditPresenter, EditTool};
+use pi_coding_tools::find::{FindPresenter, FindTool};
+use pi_coding_tools::grep::{GrepPresenter, GrepTool};
+use pi_coding_tools::ls::{LsPresenter, LsTool};
+use pi_coding_tools::read::{ReadPresenter, ReadTool};
+use pi_coding_tools::support::resolve_to_cwd;
+use pi_coding_tools::write::{WritePresenter, WriteTool};
+use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError, Plugin,
     PluginError, PluginId, RegisterContext, SessionCompactEvent, SessionPluginContext,
     ToolCallEvent, ToolCallPatch, ToolResultEvent, ToolResultPatch,
 };
-use pi_plugin_bash::{BashPresenter, BashTool};
-use pi_plugin_edit::{EditPresenter, EditTool};
-use pi_plugin_find::{FindPresenter, FindTool};
-use pi_plugin_grep::{GrepPresenter, GrepTool};
-use pi_plugin_ls::{LsPresenter, LsTool};
-use pi_plugin_read::{ReadPresenter, ReadTool};
-use pi_plugin_write::{WritePresenter, WriteTool};
-use pi_tool_support::resolve_to_cwd;
+use pi_core::{ContentBlock, TextContent};
 use pi_workspace::{CodingContextExt, WorkspaceSnapshot, WorkspaceSpec};
 
 use crate::command::WorkspaceCommand;
@@ -211,13 +211,13 @@ impl WorkspacePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for WorkspacePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi.workspace")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         if self.config.confine_to_roots && self.config.enable_bash {
             return Err(CoreError::Plugin(PluginError::Registration(
                 "cannot enable bash tool on a confined WorkspacePlugin because shell commands are not path-sandboxed"
@@ -562,14 +562,14 @@ impl Plugin for WorkspacePlugin {
             return Ok(ToolResultPatch::default());
         }
 
-        let mut content = event.result.content;
+        let mut content = event.result.content.clone();
         content.push(ContentBlock::Text(TextContent::new(
             render_lazy_context_files(&root.name, &new_files),
         )));
 
         Ok(ToolResultPatch {
             content: Some(content),
-            structured_content: event.result.structured_content,
+            structured_content: event.result.structured_content.clone(),
             ..ToolResultPatch::default()
         })
     }
@@ -611,11 +611,11 @@ mod tests {
             "/app/src",
         )
         .unwrap();
-        let epoch = pi_plugin::PluginContextEpoch::with_env(
-            Arc::new(pi_plugin::UnavailablePluginContext),
+        let epoch = pi_contract::PluginContextEpoch::with_env(
+            Arc::new(pi_contract::UnavailablePluginContext),
             workspace_environment(spec.snapshot()),
         );
-        let driver = pi_plugin::PluginDriver::new_with_context(
+        let driver = pi_contract::PluginDriver::new_with_context(
             vec![Arc::new(WorkspacePlugin::new())],
             epoch,
         )

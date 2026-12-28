@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::Duration;
 
+use pi_contract::{RegistriesBuilder, ToolContext, ToolUpdateSink};
 use pi_core::AbortHandle;
 use pi_mcp::{McpServerConfig, McpToolSet};
-use pi_plugin::{RegistriesBuilder, ToolContext, ToolUpdateSink};
 use pi_plugin_mcp::{McpLibrary, McpScope};
 use serde_json::json;
 

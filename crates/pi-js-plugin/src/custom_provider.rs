@@ -6,14 +6,14 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures_core::Stream;
+use pi_contract::{PluginContextEpoch, PluginContextScope, ProviderError};
 use pi_core::{
     AbortSignal, AnyModelSpec, ModelCost, ModelId, ModelInput, ModelSpec, ModelType, PluginId,
     ProviderId, StreamEvent,
 };
-use pi_plugin::{
-    CacheRetention, PluginContextEpoch, PluginContextScope, Provider, ProviderAvailability,
-    ProviderCallContext, ProviderError, ProviderPlugin, ProviderRegisterContext, ProviderRequest,
-    ProviderStream,
+use pi_provider_core::{
+    CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
+    ProviderRegisterContext, ProviderRequest, ProviderStream,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -414,13 +414,13 @@ impl JsCustomProvidersPlugin {
     }
 }
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for JsCustomProvidersPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("js:custom-providers")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         for provider in &self.providers {
             context.register_provider_override(Arc::clone(provider) as Arc<dyn Provider>)?;
             if provider.has_models_array {

@@ -587,7 +587,7 @@ async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
             directory.path(),
         )))
         .provider(plugin)
-        .plugin(pi_plugin_read::ReadPlugin)
+        .plugin(pi_coding_tools::read::ReadPlugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),
@@ -666,7 +666,7 @@ async fn coding_session_configuration_preserves_file_metadata_in_compaction() {
             directory.path(),
         )))
         .provider(provider_plugin)
-        .plugin(pi_plugin_read::ReadPlugin)
+        .plugin(pi_coding_tools::read::ReadPlugin)
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
             model_id: ModelId::new("test"),

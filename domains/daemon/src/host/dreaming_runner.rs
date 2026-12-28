@@ -12,15 +12,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use crate::runtime::ipc::DaemonDreamReport;
 use pi::SessionManager;
-use pi_coding::{CodingDreamSessionHost, Config, DreamWarningSink};
-use pi_daemon_kernel::{
-    DaemonDreamReport, DaemonError, DreamOutcomeStatus, DreamingConfig, DreamingScheduler,
-    DreamingState, DurableInbox, DurableOutbox, OutboxEnqueueRequest, redact_sensitive_text,
-};
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ChannelLogLevel, ChannelLogSink, ControlPanel, ControlPanelButton, ControlPanelRow,
     OutboundButtonStyle, OutboundLevel,
+};
+use pi_coding::{CodingDreamSessionHost, Config, DreamWarningSink};
+use pi_daemon_store::{
+    DaemonError, DreamOutcomeStatus, DreamingConfig, DreamingScheduler, DreamingState,
+    DurableInbox, DurableOutbox, OutboxEnqueueRequest, redact_sensitive_text,
 };
 use pi_plugin_budget::BudgetService;
 use pi_plugin_memory::{
@@ -311,6 +312,32 @@ impl DaemonSessionRunner {
         self.dream_service
             .is_auto_dream_due(idle_elapsed, &BTreeSet::new(), now_ms)
             .map_err(map_wiki_err)
+    }
+
+    pub fn next_idle_dream_at_ms(
+        &self,
+        now_ms: i64,
+        last_ordinary_activity_ms: i64,
+    ) -> Result<Option<i64>, DaemonError> {
+        let cfg = self
+            .dreaming_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !cfg.enabled {
+            return Ok(None);
+        }
+        let state = self.dreaming_scheduler.load_state()?;
+        let idle_ready = last_ordinary_activity_ms.saturating_add(cfg.min_idle_ms.max(0));
+        let interval_ready = if state.last_dream_at_ms > 0 {
+            state
+                .last_dream_at_ms
+                .saturating_add(cfg.interval_ms.max(0))
+        } else {
+            now_ms
+        };
+        let target = idle_ready.max(interval_ready).max(state.cooldown_until_ms);
+        Ok(Some(target.max(now_ms)))
     }
 
     /// Runs an automatic idle Dreaming check under `dream_lock` and `<store_dir>/.dream.lock`.

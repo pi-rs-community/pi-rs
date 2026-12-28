@@ -9,16 +9,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use base64::Engine;
-use pi_core::{
-    AbortHandle, AbortSignal, AnyModelSpec, ClassifierContext, ClassifierOptions, ClassifierResult,
-    ImagesContext, ImagesOptions, ImagesResult, ModelId, ModelType, ProviderId, ToolCallId,
-    ToolExecutionMode, ToolResult, ToolSpec,
-};
-use pi_plugin::{
+use pi_contract::{
     ContextParts, ModelsContextAccess, NestedToolExecutor, NestedToolResult, PluginContextEpoch,
     PluginContextError, PluginContextResult, PluginContextScope, PluginDriver, RegistriesBuilder,
     SessionContextAccess, ToolContext, ToolDiscovery, ToolError, ToolInfo, ToolNamespace,
     ToolUpdateSink, UiContextAccess,
+};
+use pi_core::{
+    AbortHandle, AbortSignal, AnyModelSpec, ClassifierContext, ClassifierOptions, ClassifierResult,
+    ImagesContext, ImagesOptions, ImagesResult, ModelId, ModelType, ProviderId, ToolCallId,
+    ToolExecutionMode, ToolResult, ToolSpec,
 };
 use pi_plugin_codemode::{CodemodeOptions, ConfiguredCodemodePlugin};
 use serde::Deserialize;

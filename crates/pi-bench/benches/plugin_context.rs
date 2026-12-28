@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
+use pi_contract::{
+    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
+};
 use pi_core::{
     AbortHandle, AssistantMessage, ContentBlock, Message, ModelId, PluginId, ProviderId, RunId,
     StopReason, TextContent, Usage, UserMessage,
@@ -13,13 +16,10 @@ use pi_js_plugin::{
     JsContextHookBatchResult, JsGenerationManifest, JsHookManifest, JsHostOperation, JsInvocation,
     JsPluginGeneration, PluginContextHandle,
 };
-use pi_plugin::{
-    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
-};
 use serde_json::Value;
 
 struct NoopContext(usize);
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for NoopContext {
     fn id(&self) -> PluginId {
         PluginId::new(format!("context-{}", self.0))
@@ -77,6 +77,7 @@ fn js_plugins(count: usize, dispatcher: Arc<EncodeOnlyDispatcher>) -> Vec<Arc<dy
         JsGenerationManifest {
             generation_id: "bench-context".into(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: (0..count)
                 .map(|index| JsAgentPluginManifest {
                     id: format!("context-{index}"),

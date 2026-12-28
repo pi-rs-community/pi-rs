@@ -2,18 +2,17 @@
 
 mod cli;
 mod commands;
-mod markdown;
 mod modes;
-mod tui;
 
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::sync::Arc;
 
 use cli::{
-    AuthCommand, Cli, CliCommand, OutputMode, ensure_javascript_host_available,
-    evaluate_noninteractive_project_trust, javascript_host_required, prepare_session_launch,
-    resolve_app_config, resolve_project_trust_with_js_host, split_extension_flags,
+    AuthCommand, Cli, CliCommand, JS_HOST_EXEC_GUARD_ENV, OutputMode,
+    ensure_javascript_host_available, evaluate_noninteractive_project_trust,
+    prepare_session_launch, resolve_app_config, resolve_js_host_exec_plan,
+    resolve_project_trust_with_js_host, split_extension_flags, try_exec_js_host,
 };
 use commands::curator::CuratorDispatch;
 use modes::{
@@ -21,8 +20,8 @@ use modes::{
     rpc::RpcSignals, run_mode_with_shutdown,
 };
 use pi_coding::ProductSessionFactory;
+use pi_contract::PresentationMode;
 use pi_js_plugin::JsPluginHost;
-use pi_plugin::PresentationMode;
 use pi_session::{PluginContextBinding, SessionManager};
 use pi_settings::SettingsManager;
 
@@ -30,6 +29,8 @@ use pi_settings::SettingsManager;
 pub async fn run_from_env() -> Result<(), String> {
     completed_with_exit_code(run_from_env_with_exit_code().await?)
 }
+
+pub use pi_coding::execute_compat_tool;
 
 /// Runs the native CLI and preserves command-specific process exit codes.
 pub async fn run_from_env_with_exit_code() -> Result<i32, String> {
@@ -77,7 +78,7 @@ fn completed_with_exit_code(code: i32) -> Result<(), String> {
 }
 
 async fn run_with_exit_code(
-    #[cfg_attr(not(feature = "daemon"), allow(unused_mut))] mut cli: Cli,
+    mut cli: Cli,
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
 ) -> Result<i32, String> {
@@ -87,24 +88,12 @@ async fn run_with_exit_code(
     if let Some(CliCommand::Doctor { json }) = &cli.command {
         return commands::doctor::run(&cli, *json).await;
     }
-    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Daemon { command }) = &cli.command {
-        return commands::daemon::run_daemon(&cli, command).await;
-    }
-    #[cfg(not(feature = "daemon"))]
-    if let Some(subcommand) = match &cli.command {
-        Some(CliCommand::Daemon { .. }) => Some("daemon"),
-        Some(CliCommand::Approve { .. }) => Some("approve"),
-        Some(CliCommand::Reject { .. }) => Some("reject"),
-        Some(CliCommand::Attach { .. }) => Some("attach"),
-        _ => None,
-    } {
-        return Err(daemon_feature_disabled_error(subcommand));
+        return commands::daemon::run_daemon(&cli, command, js_host.clone()).await;
     }
     if let Some(CliCommand::Memory { command }) = &cli.command {
         return commands::memory::run_memory(&cli, command).await;
     }
-    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Approve {
         approval_id,
         session,
@@ -113,7 +102,6 @@ async fn run_with_exit_code(
     {
         return commands::daemon::run_approve(&cli, approval_id, *session, *json).await;
     }
-    #[cfg(feature = "daemon")]
     if let Some(CliCommand::Reject {
         approval_id,
         reason,
@@ -124,17 +112,30 @@ async fn run_with_exit_code(
         return commands::daemon::run_reject(&cli, approval_id, reason.as_deref(), *silent, *json)
             .await;
     }
-    #[cfg(feature = "daemon")]
-    if let Some(CliCommand::Attach { target, takeover }) = cli.command.clone() {
-        match modes::attach::run_attach(&cli, target.as_deref(), takeover).await? {
-            modes::attach::AttachExit::Detached => return Ok(0),
-            modes::attach::AttachExit::Takeover(resume_target) => {
+    if let Some(CliCommand::Attach {
+        target,
+        takeover,
+        url,
+        token,
+    }) = cli.command.clone()
+    {
+        match commands::daemon::run_attach(
+            &cli,
+            target.as_deref(),
+            takeover,
+            url.as_deref(),
+            token.as_deref(),
+        )
+        .await?
+        {
+            pi_daemon_cli::AttachExit::Detached => return Ok(0),
+            pi_daemon_cli::AttachExit::Takeover(resume_target) => {
                 cli.command = None;
                 cli.prompt.clear();
                 cli.workspace = None;
                 cli.session_id = None;
-                cli.session = Some(resume_target.session_jsonl_path);
-                cli.cwd = Some(resume_target.worktree_cwd);
+                cli.session = resume_target.storage_key.map(std::path::PathBuf::from);
+                cli.cwd = Some(resume_target.worktree_path.unwrap_or(resume_target.cwd));
             }
         }
     }
@@ -219,11 +220,38 @@ async fn run(
         return commands::package::run(&cli, &config, command, &settings).await;
     }
 
+    // Native-first zero-Node fast path: if JS extensions are already required (global,
+    // explicit `-e`, or previously-trusted project), hand off BEFORE acquiring any
+    // SQLite session lease or prompting interactively for trust.
+    if js_host.is_none() {
+        let pre_trusted = evaluate_noninteractive_project_trust(
+            &config.agent_dir,
+            &config.cwd,
+            config.trust_override,
+            &settings,
+        )
+        .map(|(_, trusted)| trusted)
+        .unwrap_or(false);
+        if let Some(plan) = resolve_js_host_exec_plan(
+            &config,
+            pre_trusted,
+            false,
+            &settings,
+            None,
+            std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
+        ) {
+            let code = try_exec_js_host(&plan)?;
+            return completed_with_exit_code(code);
+        }
+    }
+
     let startup_cwd = config.cwd.clone();
     let session_dir_override = cli
         .session_dir
         .as_deref()
         .or(configured_session_dir_str.as_deref());
+    let use_explicit_jsonl =
+        cli.session.is_some() || session_dir_override.is_some_and(|path| !path.trim().is_empty());
     let launch = prepare_session_launch(&cli, &mut config, session_dir_override).await?;
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let interactive =
@@ -236,17 +264,18 @@ async fn run(
         js_host.as_deref(),
     )
     .await?;
+    let ui_settings = if trust.trusted() {
+        settings.load(&config.settings_context(true))
+    } else {
+        startup_settings
+    };
 
     let input = if let Some(command) = &curator_command {
         Some(pi_session::SessionInput::new(command.clone()))
     } else if cli.acp || cli.mode == Some(OutputMode::Rpc) {
         None
     } else {
-        let auto_resize = settings
-            .load(&config.settings_context(trust.trusted()))
-            .effective()
-            .images
-            .auto_resize;
+        let auto_resize = ui_settings.effective().images.auto_resize;
         let arguments = cli.prompt.clone();
         // Startup @files are relative to the invocation's --cwd (or --workspace preset cwd),
         // even when a resumed session restores a different working directory.
@@ -265,16 +294,23 @@ async fn run(
     };
 
     let cli_mode = CliMode::resolve(&cli, input, stdin_is_terminal)?;
-    if matches!(cli_mode, CliMode::Acp) {
-        if javascript_host_required(&config, trust.trusted(), &settings) {
-            return Err(
-                "ACP sessions currently support native Rust plugins and client-provided MCP servers, but not JavaScript/TypeScript extensions. Pass --no-extensions and remove explicit -e/--extension sources for this run."
-                    .to_string(),
-            );
-        }
-    } else {
-        ensure_javascript_host_available(&config, trust.trusted(), js_host.is_some(), &settings)?;
+    if js_host.is_none()
+        && let Some(plan) = resolve_js_host_exec_plan(
+            &config,
+            trust.trusted(),
+            false,
+            &settings,
+            None,
+            std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
+        )
+    {
+        // Drop `launch` before spawning Node (critical on Windows so any resumed
+        // SQLite session lease is released prior to child process startup).
+        drop(launch);
+        let code = try_exec_js_host(&plan)?;
+        return completed_with_exit_code(code);
     }
+    ensure_javascript_host_available(&config, trust.trusted(), js_host.is_some(), &settings)?;
 
     let cwd = config.cwd.clone();
     let agent_dir = config.agent_dir.clone();
@@ -287,12 +323,18 @@ async fn run(
     // Preserve the CLI's --no-mcp / --no-extensions ceiling in every other mode.
     config.load_mcp_config &= !matches!(cli_mode, CliMode::Acp);
 
-    let (plugin_ui, mut plugin_surface_requests) = tui::extensions::PluginUiService::channel();
-    let ui_settings = settings.load(&config.settings_context(trust.trusted()));
+    let (plugin_ui, mut plugin_surface_requests) =
+        pi_tui_runtime::extensions::PluginUiService::channel();
     plugin_surface_requests.theme = ui_settings.effective().theme.clone();
     plugin_surface_requests.external_editor = ui_settings.effective().external_editor.clone();
     plugin_surface_requests.show_images = ui_settings.effective().terminal.show_images;
-    let rpc_connection = matches!(cli_mode, CliMode::Rpc).then(pi_rpc::ui::RpcConnection::stdio);
+    let rpc_connection = matches!(cli_mode, CliMode::Rpc).then(|| {
+        if cli.rpc_v1_compat {
+            pi_rpc::ui::RpcConnection::stdio_v1_compat()
+        } else {
+            pi_rpc::ui::RpcConnection::stdio()
+        }
+    });
     let json_events =
         matches!(cli_mode, CliMode::Json { .. }).then(modes::json::JsonEventStream::new);
     let rpc_ui = rpc_connection
@@ -318,23 +360,30 @@ async fn run(
         None
     };
 
+    let initial_settings_seed = Some(modes::InitialSettingsSeed {
+        cwd: config.cwd.clone(),
+        workspace_preset: config.workspace_preset.clone(),
+        project_trusted: trust.trusted(),
+        snapshot: ui_settings,
+    });
     let sync_policy = config.session_sync_policy;
     let (tui_overlay_launcher, tui_overlays, tui_repaint) =
-        tui::ratatui_host::tui_overlay_channel();
+        pi_tui_runtime::ratatui_host::tui_overlay_channel();
     let mut factory = ProductSessionFactory::new(config, trust.service.clone(), settings)
         .with_plugin_context(cli_mode.presentation_mode(), plugin_context_binding.clone())
         .with_plugin_ui_bridge(plugin_ui)
         .with_permission_controller(Arc::clone(&permission_controller));
     if matches!(cli_mode, CliMode::Tui { .. }) {
         factory = factory
-            .with_mcp_oauth_host(Arc::new(commands::mcp_oauth::NativeMcpOAuthHost::default()))
+            .with_mcp_oauth_host(Arc::new(pi_coding::NativeMcpOAuthHost::default()))
             .with_tui_overlay_launcher(tui_overlay_launcher);
     }
     if let Some(bridge) = rpc_ui.clone() {
         factory = factory.with_generation_binding(move |generation| {
             // Managed child generations have their own observers; only the RPC
             // frontend's user session publishes directly on this connection.
-            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
+            if generation.catalog().execution_origin() == pi_contract::SessionExecutionOrigin::User
+            {
                 bridge.bind_generation(generation);
             }
         });
@@ -343,7 +392,8 @@ async fn run(
         factory = factory.with_generation_binding(move |generation| {
             // Managed child generations have their own observers; only the JSON
             // frontend's user session emits NDJSON on stdout.
-            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
+            if generation.catalog().execution_origin() == pi_contract::SessionExecutionOrigin::User
+            {
                 stream.bind_generation(generation);
             }
         });
@@ -378,7 +428,7 @@ async fn run(
             use pi_coding::CreateSessionOptionsWorkspaceExt;
             let mut options = if cli.no_session {
                 pi_session::CreateSessionOptions::ephemeral()
-            } else {
+            } else if use_explicit_jsonl {
                 let session_path = session_path.clone();
                 tokio::task::spawn_blocking(move || {
                     pi_coding::jsonl_session_options_with_sync_policy(&session_path, sync_policy)
@@ -386,6 +436,8 @@ async fn run(
                 .await
                 .map_err(|error| format!("session setup task failed: {error}"))?
                 .map_err(|error| error.to_string())?
+            } else {
+                pi_session::CreateSessionOptions::repository()
             }
             .session_id(launch.create_session_id);
             if let Some(workspace) = initial_workspace {
@@ -405,7 +457,7 @@ async fn run(
         }
     };
     let session = if matches!(cli_mode.presentation_mode(), PresentationMode::Tui) {
-        tui::extensions::during_startup(
+        pi_tui_runtime::extensions::during_startup(
             startup,
             &mut plugin_surface_requests,
             cli.fullscreen_enabled(),
@@ -458,6 +510,7 @@ async fn run(
                 rpc_connection,
                 json_events,
                 permissions: Some(permission_controller),
+                initial_settings: initial_settings_seed,
             },
             agent_dir,
             CliShutdown {
@@ -473,6 +526,7 @@ async fn run(
         signals.begin_shutdown();
     }
     let shutdown = sessions.shutdown().await.map_err(|error| error.to_string());
+    let _ = pi_shell::cleanup_persisted_temp_logs();
     let flushed = match rpc_ui {
         Some(_) if rpc_signals.is_some_and(|signals| signals.exit_code() == 143) => Ok(()),
         Some(ui) => ui.flush().await,
@@ -483,7 +537,20 @@ async fn run(
 
 #[doc(hidden)]
 pub mod bench_support {
-    pub use crate::tui::bench_support::*;
+    pub use pi_tui_runtime::bench_support::*;
+}
+
+#[doc(hidden)]
+pub mod test_support {
+    pub use crate::cli::{
+        AppConfig, AuthCommand, Cli, CliCommand, JsHostExecPlan, MemoryCommand, OutputMode,
+        PluginCommand, PluginPublishCommand, PreparedSessionLaunch, ResolvedProjectTrust,
+        ensure_javascript_host_available, evaluate_noninteractive_project_trust,
+        javascript_host_required, normalize_pi_arg, prepare_session_launch, resolve_app_config,
+        resolve_ephemeral_mcp_servers, resolve_js_host_exec_plan,
+        resolve_project_trust_with_js_host, split_extension_flags,
+    };
+    pub use crate::modes::{CliMode, CodingToolPreviewProvider, finish_run, input, json, print};
 }
 
 fn build_interactive_permission_controller(
@@ -492,28 +559,28 @@ fn build_interactive_permission_controller(
     cli_mode: &CliMode,
     settings: SettingsManager,
     rpc_ui: Option<Arc<pi_rpc::ui::RpcUiBridge>>,
-) -> Result<Arc<pi_permissions::InteractivePermissionController>, String> {
+) -> Result<Arc<pi_agent::permissions::InteractivePermissionController>, String> {
     let settings_mode = match settings_perms.default_mode.as_deref() {
-        Some(raw) => Some(raw.parse::<pi_permissions::OwnerPermissionMode>()?),
+        Some(raw) => Some(raw.parse::<pi_agent::permissions::OwnerPermissionMode>()?),
         None => None,
     };
     let cli_override = match cli.permission_mode.as_deref() {
-        Some(raw) => Some(raw.parse::<pi_permissions::OwnerPermissionMode>()?),
+        Some(raw) => Some(raw.parse::<pi_agent::permissions::OwnerPermissionMode>()?),
         None => None,
     };
     // Preserve backward-compatible CLI default (`bypass`) when neither `--permission-mode`
     // nor `settings.json` `permissions.defaultMode` is explicitly configured.
     let initial_mode = cli_override
         .or(settings_mode)
-        .unwrap_or(pi_permissions::OwnerPermissionMode::Bypass);
-    let initial_rules = pi_permissions::PermissionRuleSet {
+        .unwrap_or(pi_agent::permissions::OwnerPermissionMode::Bypass);
+    let initial_rules = pi_agent::permissions::PermissionRuleSet {
         deny: settings_perms.deny.clone(),
         ask: settings_perms.ask.clone(),
         allow: settings_perms.allow.clone(),
     };
     let fail_closed_without_ui = !matches!(cli_mode, CliMode::Tui { .. } | CliMode::Rpc);
     let mut controller =
-        pi_permissions::InteractivePermissionController::new(initial_mode, initial_rules)
+        pi_agent::permissions::InteractivePermissionController::new(initial_mode, initial_rules)
             .with_rule_store(Arc::new(SettingsPermissionRuleStore(settings)))
             .with_fail_closed_without_ui(fail_closed_without_ui);
     if let Some(bridge) = rpc_ui {
@@ -524,10 +591,10 @@ fn build_interactive_permission_controller(
 
 struct SettingsPermissionRuleStore(SettingsManager);
 
-impl pi_permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
+impl pi_agent::permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
     fn add_rule(
         &self,
-        bucket: pi_permissions::PermissionRuleBucket,
+        bucket: pi_agent::permissions::PermissionRuleBucket,
         rule: &str,
     ) -> Result<bool, String> {
         self.0
@@ -537,7 +604,7 @@ impl pi_permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
 
     fn remove_rule(
         &self,
-        bucket: pi_permissions::PermissionRuleBucket,
+        bucket: pi_agent::permissions::PermissionRuleBucket,
         rule: &str,
     ) -> Result<bool, String> {
         self.0
@@ -567,15 +634,6 @@ fn format_non_tui_plugin_diagnostics(
             format!("[{}] {}{suffix}", diag.category, diag.message)
         })
         .collect()
-}
-
-#[cfg(not(feature = "daemon"))]
-fn daemon_feature_disabled_error(subcommand: &str) -> String {
-    format!(
-        "the `{subcommand}` subcommand is not enabled in this build (compiled without Cargo feature `daemon`). \
-         Rebuild `pi` with `cargo build --release -p pi-cli --features daemon` (or point `PI_RS_NATIVE_BIN` to a daemon-enabled `pi` binary). \
-         To send `{subcommand}` as a literal prompt instead, separate it with `--` (e.g. `pi -- {subcommand} ...`)."
-    )
 }
 
 #[cfg(test)]
@@ -612,69 +670,6 @@ mod diagnostic_tests {
                 "[Extension issues] Failed to load extension \"/tmp/ext.ts\": Cannot find module 'x'",
                 "[Native plugin issues] failed to initialize (/tmp/plugin.dylib)",
             ]
-        );
-    }
-
-    #[cfg(not(feature = "daemon"))]
-    #[tokio::test]
-    async fn daemon_subcommands_fail_fast_without_creating_sessions_when_feature_disabled() {
-        let agent_dir = tempfile::tempdir().expect("temp agent dir");
-        let agent_dir_str = agent_dir.path().to_string_lossy().into_owned();
-
-        for (subcommand, args) in [
-            (
-                "daemon",
-                vec![
-                    "--agent-dir",
-                    agent_dir_str.as_str(),
-                    "--no-extensions",
-                    "daemon",
-                    "status",
-                    "--json",
-                ],
-            ),
-            (
-                "approve",
-                vec!["--agent-dir", agent_dir_str.as_str(), "approve", "appr-1"],
-            ),
-            (
-                "reject",
-                vec![
-                    "--agent-dir",
-                    agent_dir_str.as_str(),
-                    "reject",
-                    "appr-1",
-                    "--reason",
-                    "nope",
-                ],
-            ),
-            (
-                "attach",
-                vec![
-                    "--agent-dir",
-                    agent_dir_str.as_str(),
-                    "attach",
-                    "latest",
-                    "--takeover",
-                ],
-            ),
-        ] {
-            let cli = crate::cli::Cli::try_parse_pi_from(
-                args.into_iter().map(String::from).collect(),
-            )
-            .expect("parse reserved daemon subcommand");
-            let err = crate::run_with_exit_code(cli, None, std::collections::BTreeMap::new())
-                .await
-                .expect_err("must fail fast when daemon feature is disabled");
-            assert!(
-                err.contains(subcommand) && err.contains("--features daemon"),
-                "unexpected error for `{subcommand}`: {err}"
-            );
-        }
-
-        assert!(
-            !agent_dir.path().join("sessions").exists(),
-            "disabled daemon subcommands must never create session files"
         );
     }
 }

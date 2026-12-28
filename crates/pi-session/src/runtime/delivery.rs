@@ -98,14 +98,15 @@ impl Generation {
                 preprocess,
             } => {
                 if running && queue.is_none() {
-                    return Err(SessionError::InvalidPayload(
-                        "Agent is already processing. Specify deliverAs ('steer' or 'followUp') to queue the message.".into(),
+                    return Err(SessionError::invalid_payload(
+                        "Agent is already processing. Specify deliverAs ('steer' or 'followUp') to queue the message.",
                     ));
                 }
                 let (text, blocks) = user_content(content);
                 let message = Message::user(UserMessage {
                     content: blocks.clone(),
                     timestamp_ms: crate::now_ms(),
+                    display_text: None,
                 });
                 if running {
                     DeliveryPlan::Enqueue {
@@ -120,7 +121,7 @@ impl Generation {
                     DeliveryPlan::Submit(
                         SessionInput::new(text)
                             .with_images(images)
-                            .with_source(pi_plugin::InputSource::Extension),
+                            .with_source(pi_contract::InputSource::Extension),
                     )
                 } else {
                     DeliveryPlan::Run(message)

@@ -1,8 +1,9 @@
+use pi_contract::{FrozenRegistries, ToolOrigin};
 use pi_core::{
     ContentBlock, ContextCategory, ContextCategoryUsage, ContextRequestUsage, ContextUsageItem,
     CustomMessageContent, Message, PromptContribution,
 };
-use pi_plugin::{FrozenRegistries, ProviderRequest, ToolOrigin};
+use pi_provider_core::ProviderRequest;
 
 fn tokens(bytes: usize) -> u64 {
     u64::try_from(bytes.div_ceil(4)).unwrap_or(u64::MAX)

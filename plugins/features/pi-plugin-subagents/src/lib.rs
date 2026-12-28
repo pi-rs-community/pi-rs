@@ -17,11 +17,11 @@ mod tool;
 
 use std::sync::Arc;
 
-use pi_core::{ContentBlock, Message, PluginId};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin,
     PluginError, RegisterContext,
 };
+use pi_core::{ContentBlock, Message, PluginId};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
@@ -35,7 +35,7 @@ pub use crate::catalog::{SubagentCatalogError, SubagentLoaderOptions, SubagentPr
 pub use crate::profiles::{SubagentProfile, SystemPromptMode};
 pub use crate::runtime::SubagentRuntime;
 pub use crate::skills::SubagentSkillPromptProjector;
-use pi_plugin::{
+use pi_contract::{
     NoticeLevel, SessionExecutionOrigin, SessionPluginContext, SessionShutdownEvent,
     SessionStartEvent,
 };
@@ -141,13 +141,13 @@ impl Default for SubagentsPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for SubagentsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("subagents")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for kind in [
             AgentToolKind::Spawn,
             AgentToolKind::SendMessage,
@@ -167,8 +167,8 @@ impl Plugin for SubagentsPlugin {
         }
         commands::register_commands(context, &self.runtime)?;
         let presenter = Arc::new(presentation::SubagentPresenter::new(self.runtime.clone()));
-        let tool_presenter: Arc<dyn pi_plugin::ToolPresenter> = presenter.clone();
-        let message_presenter: Arc<dyn pi_plugin::MessagePresenter> = presenter;
+        let tool_presenter: Arc<dyn pi_contract::ToolPresenter> = presenter.clone();
+        let message_presenter: Arc<dyn pi_contract::MessagePresenter> = presenter;
         context.register_tool_presenter(tool_presenter);
         context.register_message_presenter(message_presenter);
         Ok(())
@@ -278,8 +278,8 @@ impl Plugin for SubagentsPlugin {
     async fn context(
         &self,
         context: AgentPluginContext,
-        event: pi_plugin::ContextEvent,
-    ) -> Result<pi_plugin::ContextPatch, PluginError> {
+        event: pi_contract::ContextEvent,
+    ) -> Result<pi_contract::ContextPatch, PluginError> {
         let session_id = context.session.id()?;
         let assignment = self.runtime.assignment_for_session(&session_id);
         if assignment.is_none() {
@@ -290,10 +290,10 @@ impl Plugin for SubagentsPlugin {
             if consumed.is_empty()
                 || !collaboration::has_consumed_projections(&event.messages, &consumed)
             {
-                return Ok(pi_plugin::ContextPatch::default());
+                return Ok(pi_contract::ContextPatch::default());
             }
             let messages = Arc::unwrap_or_clone(event.messages);
-            return Ok(pi_plugin::ContextPatch {
+            return Ok(pi_contract::ContextPatch {
                 messages: Some(collaboration::remove_consumed_projections(
                     messages, &consumed,
                 )),
@@ -302,7 +302,7 @@ impl Plugin for SubagentsPlugin {
         let (run_id, _) = assignment.expect("checked Some above");
         let messages = Arc::unwrap_or_clone(event.messages);
         let messages = fork_context::project_inherited_messages(messages, &run_id);
-        Ok(pi_plugin::ContextPatch {
+        Ok(pi_contract::ContextPatch {
             messages: Some(
                 self.runtime
                     .project_collaboration_context(&session_id, messages),
@@ -371,6 +371,7 @@ mod tests {
         let messages = [Message::user(UserMessage {
             content: vec![ContentBlock::Text(TextContent::new("ordinary task"))],
             timestamp_ms: 0,
+            display_text: None,
         })];
         assert_eq!(marker_from_messages(&messages), None);
     }
@@ -379,7 +380,7 @@ mod tests {
     async fn before_agent_start_respects_prior_hook_active_tools() {
         struct DropSpawnAgentHook;
 
-        #[pi_plugin::plugin]
+        #[pi_contract::plugin]
         impl Plugin for DropSpawnAgentHook {
             fn id(&self) -> PluginId {
                 PluginId::new("drop-spawn-agent")
@@ -409,17 +410,17 @@ mod tests {
         let provider = scripted.provider();
         let binding = pi_session::PluginContextBinding::new();
         let access = Arc::new(pi_session::PiPluginContext::new(
-            pi_plugin::PresentationMode::Print,
+            pi_contract::PresentationMode::Print,
             binding.clone(),
         ));
-        let runtime = pi_runtime::PiRuntime::builder()
-            .system_prompt(pi_runtime::SystemPrompt::dynamic(
+        let runtime = pi_agent::PiRuntime::builder()
+            .system_prompt(pi_agent::SystemPrompt::dynamic(
                 |_: &pi_core::Environment| {
-                    Ok::<_, String>(pi_runtime::PreparedSystemPrompt::new(
-                        |_: pi_runtime::PromptContext<'_>| {
-                            Ok(pi_runtime::PromptOutput {
+                    Ok::<_, String>(pi_agent::PreparedSystemPrompt::new(
+                        |_: pi_agent::PromptContext<'_>| {
+                            Ok(pi_agent::PromptOutput {
                                 system_prompt: "base".into(),
-                                ..pi_runtime::PromptOutput::default()
+                                ..pi_agent::PromptOutput::default()
                             })
                         },
                     ))

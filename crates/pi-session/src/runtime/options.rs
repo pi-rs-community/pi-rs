@@ -1,13 +1,14 @@
 //! Session initialization options and model-selection policy.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use globset::GlobBuilder;
+use pi_agent::PiRuntime;
+use pi_contract::ScopedModel;
 use pi_core::{ModelId, ModelSelection, ModelSpec, PluginId, ProviderId, ThinkingLevel};
-use pi_plugin::ScopedModel;
-use pi_runtime::PiRuntime;
 use serde_json::value::RawValue;
 
 use crate::{
@@ -85,6 +86,9 @@ pub struct SessionOptions {
     /// The product owns this policy; session replay only reconciles names
     /// against the new registry and persists the resulting selection.
     pub additional_active_tools: Vec<String>,
+    /// Generation-local tools the product deactivates when a feature flag turns off
+    /// across reload while the tool remains registered for explicit opt-in.
+    pub removed_active_tools: Vec<String>,
     /// Exact product-approved names whose selection may outlive temporary absence
     /// from this generation's registry. This does not select or register tools.
     /// Desired names remain in ordinary v4 selection records; only registered
@@ -216,6 +220,11 @@ impl SessionOptions {
 
     pub fn additional_active_tools(mut self, tools: Vec<String>) -> Self {
         self.additional_active_tools = tools;
+        self
+    }
+
+    pub fn removed_active_tools(mut self, tools: Vec<String>) -> Self {
+        self.removed_active_tools = tools;
         self
     }
 
@@ -1067,16 +1076,16 @@ mod tests {
     fn initial_model_selection_clamps_thinking_to_model_capabilities() {
         struct Catalog;
 
-        #[pi_plugin::provider_plugin]
-        impl pi_plugin::ProviderPlugin for Catalog {
+        #[pi_provider_core::provider_plugin]
+        impl pi_provider_core::ProviderPlugin for Catalog {
             fn id(&self) -> pi_core::PluginId {
                 pi_core::PluginId::new("thinking-catalog")
             }
 
             fn register(
                 &self,
-                context: &mut pi_plugin::ProviderRegisterContext<'_>,
-            ) -> pi_plugin::Result<()> {
+                context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+            ) -> pi_contract::Result<()> {
                 let mut model = ModelSpec::new("scripted", "sparse", "Sparse", "test");
                 model.reasoning = true;
                 for level in ["minimal", "low", "medium"] {

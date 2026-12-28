@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pi_plugin::{
+use pi_contract::{
     ActivitySnapshot, ActivityStatus, FrameStyle, Presentation, PresentationDensity,
     PresentationIconSet, SemanticColor, StatusIcon, StyleColor, ToolPresentationContext,
     ToolPresenter, TreeNode, ViewBlock, ViewLine, ViewSpan, ViewStyle,
@@ -512,8 +512,8 @@ fn format_duration(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_contract::{ActivityId, ActivityLookup, EmptyActivityLookup, PresentationPreferences};
     use pi_core::ToolCallId;
-    use pi_plugin::{ActivityId, ActivityLookup, EmptyActivityLookup, PresentationPreferences};
     use serde_json::json;
 
     struct SingleActivity(ActivitySnapshot);

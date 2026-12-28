@@ -6,8 +6,8 @@ use crate::{
     SessionInfoChangedEvent, ThinkingLevelEntry,
 };
 use pi_agent::QueueMode;
+use pi_agent::{PiRuntime, RuntimeConfigurationPatch};
 use pi_core::{ModelId, ProviderId, ThinkingLevel};
-use pi_runtime::{PiRuntime, RuntimeConfigurationPatch};
 
 impl Generation {
     pub fn update_setting(&self, setting: crate::SessionSetting) -> Result<(), SessionError> {
@@ -155,7 +155,7 @@ impl Generation {
         self.set_model_with_thinking(provider, model_id, None).await
     }
 
-    pub fn scoped_models(&self) -> Vec<pi_plugin::ScopedModel> {
+    pub fn scoped_models(&self) -> Vec<pi_contract::ScopedModel> {
         self.config.scoped_models.clone()
     }
 
@@ -177,7 +177,7 @@ impl Generation {
         } else {
             available
                 .into_iter()
-                .map(|model| pi_plugin::ScopedModel {
+                .map(|model| pi_contract::ScopedModel {
                     model,
                     thinking_level: None,
                 })

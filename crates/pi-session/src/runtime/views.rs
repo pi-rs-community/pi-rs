@@ -3,9 +3,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use pi_agent::{PiRuntime, ResourceDiagnostic};
+use pi_contract::{CommandSpec, ContextUsage, PluginDiagnostic};
 use pi_core::{Environment, ModelId, ModelSpec, PluginId, ProviderId, ToolSpec};
-use pi_plugin::{CommandSpec, ContextUsage, PluginDiagnostic, ProviderStatus};
-use pi_runtime::{PiRuntime, ResourceDiagnostic};
+use pi_provider_core::ProviderStatus;
 
 use crate::{
     BranchQuery, EntryQuery, HistoryError, SessionContext, SessionDocument, SessionError,
@@ -23,8 +24,9 @@ impl super::Generation {
         let seq = self.log.sequence();
         let cached = self
             .cached_context_tokens
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .load()
+            .as_deref()
+            .copied()
             .filter(|(cached_seq, _)| *cached_seq == seq)
             .map(|(_, tokens)| tokens);
         let tokens = match cached {
@@ -35,10 +37,8 @@ impl super::Generation {
                 let computed = current_session_context_tokens(&branch, &context.messages)?
                     .map(|usage| usage.tokens);
                 if self.log.sequence() == seq {
-                    *self
-                        .cached_context_tokens
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((seq, computed));
+                    self.cached_context_tokens
+                        .store(Some(Arc::new((seq, computed))));
                 }
                 computed
             }
@@ -93,7 +93,7 @@ impl SessionCatalog {
         self.runtime.generation()
     }
 
-    pub fn execution_origin(&self) -> pi_plugin::SessionExecutionOrigin {
+    pub fn execution_origin(&self) -> pi_contract::SessionExecutionOrigin {
         self.runtime.execution_origin()
     }
 
@@ -101,11 +101,11 @@ impl SessionCatalog {
         self.runtime.models()
     }
 
-    pub fn presenters(&self) -> Arc<pi_plugin::PresentationRegistry> {
+    pub fn presenters(&self) -> Arc<pi_contract::PresentationRegistry> {
         self.runtime.presenters()
     }
 
-    pub fn registries(&self) -> Arc<pi_plugin::FrozenRegistries> {
+    pub fn registries(&self) -> Arc<pi_contract::FrozenRegistries> {
         self.runtime.registries()
     }
 
@@ -154,7 +154,7 @@ impl SessionCatalog {
         self.runtime.tool_specs()
     }
 
-    pub fn tool_infos(&self) -> Vec<pi_plugin::ToolInfo> {
+    pub fn tool_infos(&self) -> Vec<pi_contract::ToolInfo> {
         self.runtime.tool_infos()
     }
 
@@ -162,11 +162,11 @@ impl SessionCatalog {
         self.runtime.command_specs()
     }
 
-    pub fn command_completions(&self) -> Vec<pi_plugin::CommandCompletions> {
+    pub fn command_completions(&self) -> Vec<pi_contract::CommandCompletions> {
         self.runtime.command_completions()
     }
 
-    pub fn command_catalog(&self) -> Vec<pi_plugin::CommandCatalogEntry> {
+    pub fn command_catalog(&self) -> Vec<pi_contract::CommandCatalogEntry> {
         self.runtime.command_catalog()
     }
 
@@ -208,7 +208,7 @@ impl SessionCatalog {
 /// }
 /// ```
 /// ```compile_fail
-/// fn raw_runtime(generation: &pi_session::GenerationHandle) -> &pi_runtime::PiRuntime {
+/// fn raw_runtime(generation: &pi_session::GenerationHandle) -> &pi_agent::PiRuntime {
 ///     generation.runtime()
 /// }
 /// ```

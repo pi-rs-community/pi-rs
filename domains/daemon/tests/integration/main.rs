@@ -6,4 +6,6 @@ mod daemon_prompt_batch_and_classifier;
 mod daemon_remote_gateway;
 mod daemon_sessions;
 mod daemon_signals;
+mod daemon_v2_unification;
 mod daemon_wiki_dreaming;
+mod remote_security;

@@ -5,14 +5,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use pi_channel_sdk::{
+    ChannelPluginDriver, ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
+};
 use pi_coding::{Config, Features};
 use pi_daemon::{
-    DREAM_SESSION_FILENAME, DaemonEngine, DaemonEngineOptions, DaemonIpcClient, DaemonSessionHost,
-    DaemonSessionRunner, DaemonStore, DreamOutcomeStatus, DreamingConfig, DurableInbox,
-    OwnerPermissionMode, PairingService, PrivateDaemonDir, TaskCheckpoint,
-};
-use pi_plugin::channel::{
-    ChannelPluginDriver, ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
+    DREAM_SESSION_FILENAME, DaemonIpcClient, DaemonReloadController, DaemonRuntime,
+    DaemonRuntimeConfig, DaemonSessionHost, DaemonSessionRunner, DaemonStore, DreamOutcomeStatus,
+    DreamingConfig, DurableInbox, OwnerPermissionMode, PairingService, PrivateDaemonDir,
+    StagedDaemonReload, TaskCheckpoint,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -721,15 +722,15 @@ async fn budget_exhausted_dreaming_aborts_at_zero_http_requests_and_sets_24h_coo
 
     let driver = Arc::new(ChannelPluginDriver::empty());
     let host: Arc<dyn DaemonSessionHost> = Arc::clone(&runner) as Arc<dyn DaemonSessionHost>;
-    let engine = DaemonEngine::bind_with_dir(
+    let engine = DaemonRuntime::bind_with_dir(
         daemon_dir,
         store,
         driver,
         host,
         None,
-        DaemonEngineOptions {
+        DaemonRuntimeConfig {
             idle_check_interval: Duration::from_millis(25),
-            ..DaemonEngineOptions::default()
+            ..DaemonRuntimeConfig::default()
         },
     )
     .unwrap();
@@ -878,22 +879,44 @@ async fn ipc_trigger_dream_and_channels_json_dreaming_config_hot_reload() {
 
     let channels_path_for_reload = channels_path.clone();
     let dreaming_for_reload = Arc::clone(&shared_dreaming);
-    let reload_fn = Arc::new(move |_ctx: &pi_plugin::PrepareContext| {
+    let reload_fn = Arc::new(move |_ctx: &pi_contract::PrepareContext| {
         let raw = fs::read_to_string(&channels_path_for_reload).map_err(|e| e.to_string())?;
         let parsed: TestChannelsFile = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         *dreaming_for_reload.write().unwrap() = parsed.daemon.dreaming;
         Ok(Vec::new())
     });
 
-    let engine = DaemonEngine::bind_with_dir(
+    struct ClosureReload<F>(F);
+    impl<F> DaemonReloadController for ClosureReload<F>
+    where
+        F: Fn(
+                &pi_contract::PrepareContext,
+            ) -> Result<Vec<pi_channel_sdk::ChannelPluginFactory>, String>
+            + Send
+            + Sync,
+    {
+        fn stage_reload(
+            &self,
+            prepare: &pi_contract::PrepareContext,
+        ) -> Result<StagedDaemonReload, String> {
+            Ok(StagedDaemonReload {
+                channel_factories: Some((self.0)(prepare)?),
+                signal_config: None,
+            })
+        }
+    }
+
+    let engine = DaemonRuntime::bind_with_dir(
         daemon_dir,
         store,
         Arc::new(ChannelPluginDriver::empty()),
         Arc::clone(&runner) as Arc<dyn DaemonSessionHost>,
         None,
-        DaemonEngineOptions {
-            channel_reload_fn: Some(reload_fn),
-            ..DaemonEngineOptions::default()
+        DaemonRuntimeConfig {
+            reload_controller: Some(Arc::new(ClosureReload(
+                move |ctx: &pi_contract::PrepareContext| reload_fn(ctx),
+            ))),
+            ..DaemonRuntimeConfig::default()
         },
     )
     .unwrap();

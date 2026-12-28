@@ -5,27 +5,32 @@ members = [
     "crates/pi",
     "crates/pi-core",
     "crates/pi-macros",
-    "crates/pi-plugin",
-    "crates/pi-permissions",
+    "crates/pi-contract",
+    "crates/pi-provider-core",
+    "crates/pi-tui-sdk",
+    "crates/pi-markdown",
+    "crates/pi-tui-kit",
+    "crates/pi-tui-runtime",
     "crates/pi-media",
     "crates/pi-agent",
-    "crates/pi-runtime",
-    "crates/pi-provider",
-    "crates/pi-utils",
     "crates/pi-session-core",
     "crates/pi-session-jsonl",
+    "crates/pi-session-sqlite",
     "crates/pi-session",
     "crates/pi-shell",
     "domains/coding/settings",
     "domains/coding/workspace",
-    "domains/coding/tool-support",
+    "domains/coding/tools",
     "domains/coding",
     "domains/coding/eval",
     "domains/daemon",
-    "domains/daemon/kernel",
+    "domains/daemon/cli",
+    "domains/daemon/channel-sdk",
+    "domains/daemon/channel-kit",
+    "domains/daemon/store",
     "domains/daemon/plugins/channels/pi-plugin-feishu",
     "examples/order-agent",
-    "crates/pi-plugin-macros",
+    "crates/pi-plugin-abi",
     "crates/pi-plugin-manager",
     "crates/pi-js-package-manager",
     "crates/pi-js-plugin",
@@ -39,41 +44,24 @@ members = [
     "plugins/features/pi-plugin-budget",
     "plugins/features/pi-plugin-mcp",
     "plugins/features/pi-plugin-memory",
-    "plugins/features/pi-plugin-tool-images",
+    "plugins/features/pi-plugin-session-search",
     "plugins/features/pi-plugin-tool-search",
     "bindings/pi-napi",
     "plugins/features/pi-plugin-prompts",
     "plugins/features/pi-plugin-skills",
     "plugins/features/pi-plugin-subagents",
-    "plugins/tui/pi-tui-support",
     "plugins/tui/pi-plugin-tidy",
     "plugins/tui/pi-plugin-starline",
-    "plugins/providers/pi-plugin-models",
+    "plugins/providers/pi-wire-openai",
+    "plugins/providers/pi-wire-anthropic",
+    "plugins/providers/pi-wire-cloud",
     "plugins/providers/pi-provider-catalog",
-    "plugins/providers/pi-plugin-gateways",
-    "plugins/providers/pi-plugin-anthropic",
-    "plugins/providers/pi-plugin-openai",
-    "plugins/providers/pi-plugin-xai",
-    "plugins/providers/pi-plugin-google",
-    "plugins/providers/pi-plugin-mistral",
-    "plugins/providers/pi-plugin-azure-openai",
-    "plugins/providers/pi-plugin-openrouter",
-    "plugins/providers/pi-plugin-copilot",
-    "plugins/providers/pi-plugin-bedrock",
-    "domains/coding/plugins/core/pi-plugin-read",
-    "domains/coding/plugins/core/pi-plugin-write",
-    "domains/coding/plugins/core/pi-plugin-edit",
-    "domains/coding/plugins/core/pi-plugin-bash",
-    "domains/coding/plugins/core/pi-plugin-powershell",
-    "domains/coding/plugins/core/pi-plugin-grep",
-    "domains/coding/plugins/core/pi-plugin-find",
-    "domains/coding/plugins/core/pi-plugin-ls",
     "domains/coding/plugins/features/pi-plugin-workspace",
-    "domains/coding/plugins/features/pi-plugin-hashline-edit",
     "domains/coding/plugins/features/pi-plugin-codemode",
     "domains/coding/plugins/features/pi-plugin-session-transfer",
     "domains/coding/plugins/features/pi-plugin-memory-hermes",
     "domains/coding/plugins/features/pi-plugin-schedule",
+    "tests/cli-integration",
 ]
 resolver = "2"
 
@@ -84,19 +72,34 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
+arc-swap = "1.9.5"
 async-trait = "0.1.92"
+base64 = "0.23.1"
 bytes = "1.12.2"
 flate2 = "1.1"
 futures = "0.3.34"
 futures-core = "0.3.34"
 gcp_auth = { version = "0.13.1", default-features = false, features = ["ring"] }
 garde = { version = "0.23.0", features = ["derive"] }
+globset = "0.4.22"
 indexmap = { version = "2.15.0", features = ["serde"] }
 memchr = "2.8.4"
+parking_lot = "0.12.5"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-rendered-line-info"] }
+ratatui-core = "0.1.2"
+ratatui-widgets = "0.3.2"
+regex = "1.13.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_stacker = "0.1.14"
+sha2 = "0.11.3"
+similar = "3.3.0"
+smallvec = "1.16.6"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = [
     "macros",
@@ -104,37 +107,39 @@ tokio = { version = "1.54.2", features = [
     "sync",
     "time",
 ] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 tokio-util = "0.7.20"
 dotenvy = "0.15.7"
 libloading = "0.9.1"
 proptest = "1.12.0"
-similar = "3.3.0"
-ratatui-core = "0.1.2"
-ratatui-widgets = "0.3.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 toml = "1.2.3"
 url = "2.5.9"
+uuid = "1.18.1"
 
 pi = { path = "crates/pi" }
 pi-core = { path = "crates/pi-core" }
 pi-macros = { path = "crates/pi-macros" }
-pi-plugin = { path = "crates/pi-plugin" }
-pi-permissions = { path = "crates/pi-permissions" }
+pi-contract = { path = "crates/pi-contract" }
+pi-provider-core = { path = "crates/pi-provider-core" }
+pi-tui-sdk = { path = "crates/pi-tui-sdk" }
+pi-markdown = { path = "crates/pi-markdown" }
+pi-tui-kit = { path = "crates/pi-tui-kit" }
+pi-tui-runtime = { path = "crates/pi-tui-runtime" }
+pi-channel-sdk = { path = "domains/daemon/channel-sdk" }
+pi-channel-kit = { path = "domains/daemon/channel-kit" }
 pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
-pi-runtime = { path = "crates/pi-runtime" }
-pi-provider = { path = "crates/pi-provider" }
-pi-utils = { path = "crates/pi-utils" }
 pi-session-core = { path = "crates/pi-session-core" }
 pi-session-jsonl = { path = "crates/pi-session-jsonl" }
+pi-session-sqlite = { path = "crates/pi-session-sqlite" }
 pi-session = { path = "crates/pi-session" }
 pi-shell = { path = "crates/pi-shell" }
 pi-settings = { path = "domains/coding/settings" }
 pi-workspace = { path = "domains/coding/workspace" }
 pi-coding = { path = "domains/coding" }
 pi-coding-eval = { path = "domains/coding/eval" }
-pi-plugin-macros = { path = "crates/pi-plugin-macros" }
+pi-plugin-abi = { path = "crates/pi-plugin-abi" }
 pi-plugin-manager = { path = "crates/pi-plugin-manager" }
 pi-js-package-manager = { path = "crates/pi-js-package-manager" }
 pi-js-plugin = { path = "crates/pi-js-plugin" }
@@ -145,42 +150,25 @@ pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
 pi-mcp = { path = "crates/pi-mcp" }
 pi-daemon = { path = "domains/daemon" }
-pi-daemon-kernel = { path = "domains/daemon/kernel" }
+pi-daemon-cli = { path = "domains/daemon/cli" }
+pi-daemon-store = { path = "domains/daemon/store" }
 pi-plugin-feishu = { path = "domains/daemon/plugins/channels/pi-plugin-feishu" }
 pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }
 pi-plugin-mcp = { path = "plugins/features/pi-plugin-mcp" }
 pi-plugin-memory = { path = "plugins/features/pi-plugin-memory" }
-pi-plugin-tool-images = { path = "plugins/features/pi-plugin-tool-images" }
+pi-plugin-session-search = { path = "plugins/features/pi-plugin-session-search" }
 pi-plugin-tool-search = { path = "plugins/features/pi-plugin-tool-search" }
 pi-plugin-prompts = { path = "plugins/features/pi-plugin-prompts" }
 pi-plugin-skills = { path = "plugins/features/pi-plugin-skills" }
 pi-plugin-subagents = { path = "plugins/features/pi-plugin-subagents" }
-pi-tui-support = { path = "plugins/tui/pi-tui-support" }
 pi-plugin-tidy = { path = "plugins/tui/pi-plugin-tidy" }
 pi-plugin-starline = { path = "plugins/tui/pi-plugin-starline" }
-pi-plugin-gateways = { path = "plugins/providers/pi-plugin-gateways" }
-pi-plugin-models = { path = "plugins/providers/pi-plugin-models" }
+pi-wire-openai = { path = "plugins/providers/pi-wire-openai" }
+pi-wire-anthropic = { path = "plugins/providers/pi-wire-anthropic" }
+pi-wire-cloud = { path = "plugins/providers/pi-wire-cloud" }
 pi-provider-catalog = { path = "plugins/providers/pi-provider-catalog" }
-pi-plugin-anthropic = { path = "plugins/providers/pi-plugin-anthropic" }
-pi-plugin-openai = { path = "plugins/providers/pi-plugin-openai" }
-pi-plugin-xai = { path = "plugins/providers/pi-plugin-xai" }
-pi-plugin-google = { path = "plugins/providers/pi-plugin-google" }
-pi-plugin-mistral = { path = "plugins/providers/pi-plugin-mistral" }
-pi-plugin-azure-openai = { path = "plugins/providers/pi-plugin-azure-openai" }
-pi-plugin-openrouter = { path = "plugins/providers/pi-plugin-openrouter" }
-pi-plugin-copilot = { path = "plugins/providers/pi-plugin-copilot" }
-pi-plugin-bedrock = { path = "plugins/providers/pi-plugin-bedrock" }
-pi-tool-support = { path = "domains/coding/tool-support" }
-pi-plugin-read = { path = "domains/coding/plugins/core/pi-plugin-read" }
-pi-plugin-write = { path = "domains/coding/plugins/core/pi-plugin-write" }
-pi-plugin-edit = { path = "domains/coding/plugins/core/pi-plugin-edit" }
-pi-plugin-bash = { path = "domains/coding/plugins/core/pi-plugin-bash" }
-pi-plugin-powershell = { path = "domains/coding/plugins/core/pi-plugin-powershell" }
-pi-plugin-grep = { path = "domains/coding/plugins/core/pi-plugin-grep" }
-pi-plugin-find = { path = "domains/coding/plugins/core/pi-plugin-find" }
-pi-plugin-ls = { path = "domains/coding/plugins/core/pi-plugin-ls" }
+pi-coding-tools = { path = "domains/coding/tools" }
 pi-plugin-workspace = { path = "domains/coding/plugins/features/pi-plugin-workspace" }
-pi-plugin-hashline-edit = { path = "domains/coding/plugins/features/pi-plugin-hashline-edit" }
 pi-plugin-codemode = { path = "domains/coding/plugins/features/pi-plugin-codemode" }
 pi-plugin-session-transfer = { path = "domains/coding/plugins/features/pi-plugin-session-transfer" }
 pi-plugin-memory-hermes = { path = "domains/coding/plugins/features/pi-plugin-memory-hermes" }
@@ -189,8 +177,8 @@ pi-plugin-schedule = { path = "domains/coding/plugins/features/pi-plugin-schedul
 [profile.release]
 # Optimize release artifacts for binary size (`opt-level = "s"` + thin LTO, which
 # preserves per-crate `opt-level = 3` hot-crate codegen better than fat LTO here)
-# while keeping default `panic = "unwind"` because plugin isolation (`pi-plugin`,
-# `pi-plugin-macros`), session observers, MCP/subagent supervisors, and NAPI rely on
+# while keeping default `panic = "unwind"` because plugin isolation (`pi-contract`,
+# `pi-macros`), session observers, MCP/subagent supervisors, and NAPI rely on
 # `catch_unwind`.
 opt-level = "s"
 lto = "thin"
@@ -210,6 +198,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.pi-session-jsonl]
+opt-level = 3
+
+[profile.release.package.pi-session-sqlite]
 opt-level = 3
 
 [profile.release.package.pi-plugin-skills]
@@ -239,10 +230,7 @@ opt-level = 3
 [profile.release.package.ignore]
 opt-level = 3
 
-[profile.release.package.pi-plugin-grep]
-opt-level = 3
-
-[profile.release.package.pi-plugin-find]
+[profile.release.package.pi-coding-tools]
 opt-level = 3
 
 [profile.release.package.djs-core]
@@ -253,3 +241,6 @@ opt-level = 1
 
 [profile.dev.package.djs-libm]
 opt-level = 1
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2

@@ -76,8 +76,8 @@ mod tests {
 
     #[tokio::test]
     async fn user_shell_sanitizes_streams_while_bash_tool_preserves_raw_output() {
+        use pi_contract::{Tool, ToolUpdateSink};
         use pi_core::{AbortHandle, ContentBlock, ToolCallId};
-        use pi_plugin::{Tool, ToolUpdateSink};
         use std::sync::{Arc, Mutex};
 
         let directory = tempfile::tempdir().unwrap();
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(streamed, "red\n");
 
         let (updates, _) = ToolUpdateSink::channel();
-        let tool_result = pi_plugin_bash::BashTool
+        let tool_result = pi_coding_tools::bash::BashTool
             .execute(
                 standalone_tool_context(directory.path(), signal),
                 ToolCallId::new("raw-shell-tool"),

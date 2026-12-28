@@ -5,18 +5,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_bench::{
-    BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure_with_setup, parameter_map,
+    BenchConfig, BenchResult, BenchmarkReport, CountingAlloc, fixture_hash, measure_with_setup,
+    parameter_map,
+};
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc::new();
+use pi_contract::{
+    AgentPluginContext, BoundaryResult, Plugin, PluginError, RegisterContext, Tool, ToolContext,
+    ToolError, ToolUpdateSink, TurnEndEvent,
 };
 use pi_core::{
     Message, ModelId, PluginId, ProviderId, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay,
     ToolResult, ToolSpec, UserMessage,
 };
-use pi_plugin::{
-    AgentPluginContext, BoundaryResult, Plugin, PluginError, RegisterContext, Tool, ToolContext,
-    ToolError, ToolUpdateSink, TurnEndEvent,
-};
-use pi_runtime::PiRuntime;
 use pi_session::{
     ActiveToolsEntry, AgentMessage, BranchQuery, CompactionSettings, EntryQuery, ForkOptions,
     ForkPosition, ModelChangeEntry, QueueKind, Session, SessionEntry, SessionHeader,
@@ -329,6 +333,47 @@ fn main() -> BenchResult {
             )?);
         }
     }
+
+    // 10,000-entry multi-compaction replay and branch projection benchmark.
+    let compaction_seed = Seed::new_with_compactions(10_000, 4)?;
+    report.push(measure_with_setup(
+        "compact_and_replay_10000_entries",
+        config,
+        identity("multi-compaction:4", 10_000),
+        parameter_map(&[("history_entries", "10000"), ("compactions", "4")]),
+        || {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("compacted-10k.jsonl");
+            let mut file = File::create(&path)?;
+            let mut header = SessionHeader::new("session-io-10k");
+            header.created_at = TIMESTAMP_MS;
+            serde_json::to_writer(&mut file, &header)?;
+            file.write_all(b"\n")?;
+            file.write_all(&compaction_seed.0)?;
+            file.sync_all()?;
+            Ok((directory, path))
+        },
+        |(_dir, path)| -> BenchResult<usize> {
+            let decoded = pi_session_jsonl::read_jsonl(&*path)?;
+            let opened = executor.block_on(pi_session_jsonl::open_jsonl_journal(path.as_path()))?;
+            let store = SessionStore::from_opened(opened, executor.handle().clone())?;
+            let query = BranchQuery {
+                entries: EntryQuery {
+                    limit: Some(100),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let tail = store.find_entries_on_branch(&query)?;
+            black_box(decoded.stats.message_count);
+            Ok(tail.len())
+        },
+        |_, tail_len| {
+            assert_eq!(*tail_len, 100);
+            Ok(())
+        },
+    )?);
+
     report.finish()
 }
 
@@ -390,6 +435,62 @@ impl Seed {
             serde_json::to_writer(&mut bytes, &mutation)?;
             bytes.push(b'\n');
             parent_id = Some(id);
+        }
+        Ok(Self(bytes))
+    }
+
+    fn new_with_compactions(history: usize, compaction_count: usize) -> BenchResult<Self> {
+        let mut bytes = Vec::new();
+        let stride = (history / compaction_count.max(1)).max(1);
+        let mut parent_id = None;
+        let mut seq = 1u64;
+        for i in 0..history {
+            let id = format!("msg-{i}");
+            let mutation = SessionMutation::Entry {
+                lane: Some("main".into()),
+                record: Arc::new(SessionRecord {
+                    id: id.clone(),
+                    seq,
+                    parent_id: parent_id.clone(),
+                    timestamp_ms: TIMESTAMP_MS + i as i64,
+                    entry: Arc::new(message_entry(i)),
+                    raw: None,
+                }),
+            };
+            serde_json::to_writer(&mut bytes, &mutation)?;
+            bytes.push(b'\n');
+            parent_id = Some(id.clone());
+            seq += 1;
+            if i > 0 && i % stride == 0 {
+                let comp_id = format!("comp-{i}");
+                let comp = SessionMutation::Entry {
+                    lane: Some("main".into()),
+                    record: Arc::new(SessionRecord {
+                        id: comp_id.clone(),
+                        seq,
+                        parent_id: parent_id.clone(),
+                        timestamp_ms: TIMESTAMP_MS + i as i64,
+                        entry: Arc::new(SessionEntry::Compaction(Box::new(
+                            pi_session::CompactionEntry {
+                                summary: format!("Compacted summary up to entry {i}"),
+                                first_kept_entry_id: Some(id),
+                                tokens_before: 120_000,
+                                details: None,
+                                from_hook: None,
+                                system_message: None,
+                                retained_tail: Vec::new(),
+                                retained_entry_ids: Vec::new(),
+                                usage: None,
+                            },
+                        ))),
+                        raw: None,
+                    }),
+                };
+                serde_json::to_writer(&mut bytes, &comp)?;
+                bytes.push(b'\n');
+                parent_id = Some(comp_id);
+                seq += 1;
+            }
         }
         Ok(Self(bytes))
     }
@@ -509,7 +610,7 @@ fn runtime(_cwd: &Path) -> BenchResult<PiRuntime> {
 
 struct BoundaryHook(String);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BoundaryHook {
     fn id(&self) -> PluginId {
         PluginId::new(&self.0)
@@ -569,13 +670,13 @@ struct BenchToolsPlugin {
     replay: ToolReplay,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BenchToolsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("bench-tools")
     }
 
-    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         registry.register_tool(Arc::new(BenchParallelTool {
             replay: self.replay,
         }))?;

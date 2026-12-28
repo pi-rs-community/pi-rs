@@ -13,16 +13,16 @@ impl AgentTurnControl for SessionTurnControl {
     async fn dispatch_turn_end(
         &self,
         run_id: pi_core::RunId,
-        event: pi_plugin::TurnEndEvent,
+        event: pi_contract::TurnEndEvent,
         signal: pi_core::AbortSignal,
     ) -> Result<bool, AgentTurnControlError> {
         let Some(session) = self.session.upgrade() else {
             return Ok(false);
         };
         let outcome = match event.message.stop_reason {
-            StopReason::Aborted => pi_plugin::AgentActivityOutcome::Aborted,
-            StopReason::Error => pi_plugin::AgentActivityOutcome::Error,
-            _ => pi_plugin::AgentActivityOutcome::Completed,
+            StopReason::Aborted => pi_contract::AgentActivityOutcome::Aborted,
+            StopReason::Error => pi_contract::AgentActivityOutcome::Error,
+            _ => pi_contract::AgentActivityOutcome::Completed,
         };
         let resume = session
             .run_boundary(&run_id, Some(event), outcome, &signal)
@@ -110,7 +110,7 @@ impl AgentTurnControl for SessionTurnControl {
     fn on_provider_request(
         &self,
         provider_id: &pi_core::ProviderId,
-        request: &pi_plugin::ProviderRequest,
+        request: &pi_provider_core::ProviderRequest,
     ) {
         if let Some(session) = self.session.upgrade() {
             session.cache_warmer.start(&session, provider_id, request);

@@ -9,22 +9,16 @@ publish = false
 [lib]
 crate-type = ["rlib"]
 
-[[example]]
-name = "starline-cdylib"
-path = "examples/starline_cdylib.rs"
-crate-type = ["cdylib"]
-required-features = ["native"]
-
 [features]
 default = []
-ratatui = ["pi-plugin/ratatui"]
-native = ["pi-plugin/native", "ratatui"]
+ratatui = ["dep:pi-tui-sdk"]
 
 [dependencies]
 async-trait.workspace = true
 pi-core.workspace = true
-pi-plugin.workspace = true
-pi-tui-support.workspace = true
+pi-contract.workspace = true
+pi-tui-kit.workspace = true
+pi-tui-sdk = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

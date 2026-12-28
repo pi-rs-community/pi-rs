@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::PresentationIconSet;
-use pi_plugin::ratatui::style::Style;
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_contract::PresentationIconSet;
+use pi_tui_sdk::style::Style;
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     AttachmentTransform, MarkdownOpts, RenderedBlock, ThemeToken, TranscriptAssistantSegment,
     TranscriptEntry, TranscriptEntryKind, TranscriptToolState, TuiHost, TuiHoverBand, TuiLayoutEnv,
     TuiSpot,
@@ -198,7 +198,7 @@ pub(super) fn render_turn_summary_block(
                 if is_err {
                     failed_tools += 1;
                 }
-                if let Some(run) = nested_run_of(render_result.as_ref()) {
+                if let Some(run) = nested_run_of(render_result.as_deref()) {
                     nested_failed += run.calls.iter().filter(|c| c.status.failed()).count();
                 }
             }
@@ -305,7 +305,7 @@ pub(super) fn render_turn_summary_block(
                 } else {
                     counts.push((kind.clone(), 1));
                 }
-                if let Some(run) = nested_run_of(render_result.as_ref()) {
+                if let Some(run) = nested_run_of(render_result.as_deref()) {
                     let owner = nested_counts.entry(kind).or_default();
                     for call in run.calls {
                         let nk = tool_kind_name(&call.name).to_string();
@@ -451,7 +451,7 @@ pub(super) fn apply_open_turn_rail(
             s
         })
         .collect();
-    let new_scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion> = block
+    let new_scroll_regions: Vec<pi_tui_sdk::TuiScrollRegion> = block
         .scroll_regions
         .iter()
         .map(|r| r.shifted(0, col_shift))
@@ -530,7 +530,7 @@ pub(super) fn render_final_reply_block(
         segments
             .iter()
             .filter_map(|seg| match seg {
-                TranscriptAssistantSegment::Text(t) => Some(t.as_str()),
+                TranscriptAssistantSegment::Text(t) => Some(t.as_ref()),
                 TranscriptAssistantSegment::Thinking(_) => None,
             })
             .collect::<Vec<_>>()

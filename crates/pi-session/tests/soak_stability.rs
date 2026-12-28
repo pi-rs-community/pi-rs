@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
+use pi_contract::{
+    Plugin, RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult,
+    SessionPluginContext, Tool, ToolContext, ToolError, ToolUpdateSink,
+};
 use pi_core::{
     ContentBlock, Message, ModelSpec, PluginId, StopReason, ToolCall, ToolExecutionMode,
     ToolResult, ToolSpec,
 };
-use pi_plugin::{
-    Plugin, RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult,
-    SessionPluginContext, Tool, ToolContext, ToolError, ToolUpdateSink,
-};
-use pi_runtime::PiRuntime;
 use pi_session::{
     AutoRetrySettings, CompactionEntry, CompactionSettings, CreateSessionOptions,
     InMemorySessionRepository, PluginError, PreparedSessionGeneration, SessionError,
@@ -30,16 +30,16 @@ use serde_json::value::RawValue;
 
 struct SoakCatalog;
 
-#[pi_plugin::provider_plugin]
-impl pi_plugin::ProviderPlugin for SoakCatalog {
+#[pi_provider_core::provider_plugin]
+impl pi_provider_core::ProviderPlugin for SoakCatalog {
     fn id(&self) -> PluginId {
         PluginId::new("soak-catalog")
     }
 
     fn register(
         &self,
-        context: &mut pi_plugin::ProviderRegisterContext<'_>,
-    ) -> pi_plugin::Result<()> {
+        context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+    ) -> pi_contract::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.context_window = 100_000;
         model.max_tokens = 256;
@@ -91,13 +91,13 @@ struct SoakPlugin {
     compactions: Arc<AtomicUsize>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for SoakPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("soak-plugin")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(ChaosEchoTool))
     }
 

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use crate::raw_json;
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     PresentationMode, UiCommand, UiInteraction, UiNode, UiNodeKind, UiSurfaceEvent, UiSurfaceFrame,
     UiSurfaceSnapshot,
 };
@@ -48,7 +48,7 @@ fn selection(node: &UiNode) -> Option<(&str, &[String])> {
 
 #[async_trait]
 impl PluginUiBridge for SelectionUi {
-    fn notify(&self, _level: pi_plugin::NoticeLevel, message: String) -> Result<bool, String> {
+    fn notify(&self, _level: pi_contract::NoticeLevel, message: String) -> Result<bool, String> {
         self.notices.lock().unwrap().push(message);
         Ok(false)
     }
@@ -320,7 +320,7 @@ async fn failed_activation_reports_saved_settings_and_retains_the_working_genera
     assert!(error.contains("/reload to retry"), "{error}");
     assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|envelope| matches!(
         envelope.event,
-        pi_session::AgentSessionEvent::PluginNotice { level: pi_plugin::NoticeLevel::Error, message }
+        pi_session::AgentSessionEvent::PluginNotice { level: pi_contract::NoticeLevel::Error, message }
             if message.contains("reload failed")
     )));
     assert!(original.ptr_eq(&session.current_generation()));

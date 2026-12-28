@@ -1,3 +1,5 @@
+#[cfg(feature = "ratatui")]
+use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::sync::Arc;
 
 use pi::SubagentRuntime;
@@ -53,7 +55,7 @@ fn build_runtime_with_codex_credentials(
     native_plugins: &NativePlugins,
     js_generation: Option<&JsPluginGeneration>,
     dynamic_providers: Option<&DynamicProviderCandidate>,
-    codex_credentials: Option<pi_plugin_openai::CodexCredentials>,
+    codex_credentials: Option<pi_wire_openai::CodexCredentials>,
 ) -> Result<PiRuntime, RuntimeError> {
     let catalog_config = load_provider_catalog_config(config, &settings.values, None);
     GenerationComponents {
@@ -75,13 +77,15 @@ fn build_runtime_with_codex_credentials(
         budget_origin_override: None,
         is_subagent: false,
         permission_controller: None,
+        workspace_cache: None,
     }
     .build_runtime(RuntimeBuildInput {
         config,
         settings,
-        catalog_config: &catalog_config,
+        catalog_config: Some(&catalog_config),
+        runtime_scope: catalog_config.runtime_scope(),
         project_trusted,
-        context: Arc::new(pi_plugin::UnavailablePluginContext),
+        context: Arc::new(pi_contract::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
         dynamic_providers,
         builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -89,10 +93,11 @@ fn build_runtime_with_codex_credentials(
             codex_credentials,
             None,
         )?,
+        cached_model_runtime: None,
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
         #[cfg(feature = "ratatui")]
-        tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
     })
     .map(|built| built.runtime)
 }
@@ -102,7 +107,7 @@ async fn build_runtime_with_first_party_memory(
     settings: &GenerationSettings,
 ) -> Result<PiRuntime, RuntimeError> {
     let memory =
-        prepare_memory(config, settings, false, None, false).map_err(RuntimeError::Build)?;
+        prepare_memory(config, settings, false, None, false, None).map_err(RuntimeError::Build)?;
     let catalog_config = load_provider_catalog_config(config, &settings.values, None);
     GenerationComponents {
         features: FeaturesPlugin::new(
@@ -123,24 +128,27 @@ async fn build_runtime_with_first_party_memory(
         budget_origin_override: None,
         is_subagent: false,
         permission_controller: None,
+        workspace_cache: None,
     }
     .build_runtime(RuntimeBuildInput {
         config,
         settings,
-        catalog_config: &catalog_config,
+        catalog_config: Some(&catalog_config),
+        runtime_scope: catalog_config.runtime_scope(),
         project_trusted: false,
-        context: Arc::new(pi_plugin::UnavailablePluginContext),
+        context: Arc::new(pi_contract::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
         dynamic_providers: None,
         builtin_providers: BuiltinProviderSet::prepare_with_overrides(
             &catalog_config,
-            Some(pi_plugin_openai::CodexCredentials::default()),
+            Some(pi_wire_openai::CodexCredentials::default()),
             None,
         )?,
+        cached_model_runtime: None,
         telemetry: pi_telemetry::TelemetryContext::noop(),
         base_tool_lease: None,
         #[cfg(feature = "ratatui")]
-        tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+        tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
     })
     .map(|built| built.runtime)
 }
@@ -157,7 +165,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
         let mut settings = GenerationSettings::default();
         settings.values.features.memory = true;
         let (runtime, session_plugins, provider) = {
-            let memory = prepare_memory(&config, &settings, false, None, false)
+            let memory = prepare_memory(&config, &settings, false, None, false, None)
                 .unwrap()
                 .unwrap();
             let memory_arc = memory.as_plugin_arc();
@@ -182,27 +190,30 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                 budget_origin_override: None,
                 is_subagent: false,
                 permission_controller: None,
+                workspace_cache: None,
             };
             let catalog_config = load_provider_catalog_config(&config, &settings.values, None);
             let runtime = components
                 .build_runtime(RuntimeBuildInput {
                     config: &config,
                     settings: &settings,
-                    catalog_config: &catalog_config,
+                    catalog_config: Some(&catalog_config),
+                    runtime_scope: catalog_config.runtime_scope(),
                     project_trusted: false,
-                    context: Arc::new(pi_plugin::UnavailablePluginContext),
+                    context: Arc::new(pi_contract::UnavailablePluginContext),
                     overlay: &SessionGenerationOverlay::default(),
                     dynamic_providers: None,
                     builtin_providers: BuiltinProviderSet::prepare_with_overrides(
                         &catalog_config,
-                        Some(pi_plugin_openai::CodexCredentials::default()),
+                        Some(pi_wire_openai::CodexCredentials::default()),
                         None,
                     )
                     .unwrap(),
+                    cached_model_runtime: None,
                     telemetry: pi_telemetry::TelemetryContext::noop(),
                     base_tool_lease: None,
                     #[cfg(feature = "ratatui")]
-                    tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+                    tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
                 })
                 .unwrap()
                 .runtime;
@@ -264,7 +275,7 @@ fn javascript_provider_candidate_is_compiled_into_the_runtime_generation() {
         &NativePlugins::default(),
         None,
         Some(&candidate),
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
     let model = runtime
@@ -313,7 +324,7 @@ fn tool_search_is_registered_inactive_without_mcp_and_can_be_selected_explicitly
             &NativePlugins::default(),
             None,
             None,
-            Some(pi_plugin_openai::CodexCredentials::default()),
+            Some(pi_wire_openai::CodexCredentials::default()),
         )
         .unwrap();
         assert_eq!(
@@ -357,7 +368,7 @@ fn product_runtime_registers_schedule_without_creating_storage() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
     assert!(runtime.active_tools().iter().any(|tool| tool == "schedule"));
@@ -383,7 +394,7 @@ fn product_runtime_registers_the_agent_collaboration_tools() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
 
@@ -467,14 +478,10 @@ async fn product_runtime_registers_hermes_memory_tools_commands_and_skills() {
             .any(|command| command.name == "skill:deploy-demo")
     );
     for command in [
+        "memory",
         "memory-consolidate",
-        "memory-index-sessions",
         "memory-insights",
-        "memory-interview",
-        "learn-memory-tool",
         "memory-preview-context",
-        "memory-skills",
-        "memory-sync-markdown",
     ] {
         assert!(
             runtime
@@ -554,7 +561,7 @@ fn trusted_project_markdown_agents_extend_the_subagent_catalog() {
             &NativePlugins::default(),
             None,
             None,
-            Some(pi_plugin_openai::CodexCredentials::default()),
+            Some(pi_wire_openai::CodexCredentials::default()),
         )
         .unwrap()
     };
@@ -615,7 +622,7 @@ fn current_settings_configure_runtime_tools_thinking_queues_and_compaction() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
     let state = runtime.agent().state();
@@ -661,7 +668,7 @@ fn codex_catalog_is_registered_even_when_another_provider_is_selected() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
 
@@ -688,7 +695,7 @@ fn xai_catalog_is_registered_but_unavailable_without_credentials() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
 
@@ -719,7 +726,7 @@ fn explicit_xai_selection_uses_cli_credentials_without_duplicate_registration() 
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
 
@@ -752,7 +759,7 @@ fn stored_google_api_key_registers_and_selects_builtin_catalog() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
 
@@ -804,7 +811,7 @@ fn expanded_provider_catalogs_use_stored_auth_and_copilot_account_filtering() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
 
@@ -860,7 +867,7 @@ fn anthropic_catalog_is_registered_and_cli_credentials_select_claude() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
 
@@ -924,7 +931,7 @@ fn openai_codex_provider_loads_its_builtin_model_catalog() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
 
@@ -1021,7 +1028,7 @@ fn missing_models_json_keeps_the_cli_fallback() {
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
     let state = runtime.agent().state();
@@ -1130,7 +1137,7 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
     assert_eq!(
@@ -1160,7 +1167,7 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
     assert_eq!(disabled_runtime.active_tools(), ["grep"]);
@@ -1174,7 +1181,7 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
         &NativePlugins::default(),
         None,
         None,
-        Some(pi_plugin_openai::CodexCredentials::default()),
+        Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
     assert_eq!(
@@ -1217,6 +1224,10 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "resume_agent",
             "interrupt_agent",
             "list_agents",
+            "session_search",
+            "skill_view",
+            "skills_list",
+            "skill_manage",
             "wiki_note_save",
             "schedule",
         ]
@@ -1259,7 +1270,6 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "interrupt_agent",
             "list_agents",
             "memory",
-            "memory_search",
             "session_search",
             "skill_view",
             "skills_list",
@@ -1287,17 +1297,17 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
 #[test]
 fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_enabled() {
     use async_trait::async_trait;
+    use pi_contract::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
     use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 
     struct OverlayToolPlugin;
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for OverlayToolPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("overlay-tool-plugin")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_tool(Arc::new(OverlayTool))
         }
     }
@@ -1355,25 +1365,28 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             budget_origin_override: None,
             is_subagent: false,
             permission_controller: None,
+            workspace_cache: None,
         }
         .build_runtime(RuntimeBuildInput {
             config,
             settings,
-            catalog_config: &catalog_config,
+            catalog_config: Some(&catalog_config),
+            runtime_scope: catalog_config.runtime_scope(),
             project_trusted: false,
-            context: Arc::new(pi_plugin::UnavailablePluginContext),
+            context: Arc::new(pi_contract::UnavailablePluginContext),
             overlay: &overlay,
             dynamic_providers: None,
             builtin_providers: BuiltinProviderSet::prepare_with_overrides(
                 &catalog_config,
-                Some(pi_plugin_openai::CodexCredentials::default()),
+                Some(pi_wire_openai::CodexCredentials::default()),
                 None,
             )
             .unwrap(),
+            cached_model_runtime: None,
             telemetry: pi_telemetry::TelemetryContext::noop(),
             base_tool_lease: None,
             #[cfg(feature = "ratatui")]
-            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         })
         .unwrap()
     };
@@ -1503,12 +1516,20 @@ async fn test_coding_provider_wiki_mounts_wiki_plugin_and_excludes_hermes_tools_
         "wiki_note_save should be active; got {active:?}"
     );
     let registered: Vec<String> = runtime.tool_specs().into_iter().map(|s| s.name).collect();
-    for forbidden in ["memory", "memory_search", "skill_manage", "session_search"] {
+    for forbidden in ["memory", "memory_search"] {
         assert!(
             !registered.iter().any(|t| t == forbidden),
-            "Hermes tool `{forbidden}` must not register under provider=wiki"
+            "Hermes-only tool `{forbidden}` must not register under provider=wiki"
         );
     }
+    assert!(
+        registered.iter().any(|t| t == "session_search"),
+        "orthogonal session_search must register under provider=wiki"
+    );
+    assert!(
+        registered.iter().any(|t| t == "skill_manage"),
+        "skills-owned skill_manage must register under provider=wiki"
+    );
     assert!(
         !runtime
             .command_specs()
@@ -1550,8 +1571,9 @@ async fn test_coding_memory_defaults_to_wiki_and_supports_explicit_hermes_or_dis
         .map(|s| s.name)
         .collect();
     assert!(default_tools.iter().any(|t| t == "wiki_note_save"));
+    assert!(default_tools.iter().any(|t| t == "session_search"));
+    assert!(default_tools.iter().any(|t| t == "skill_manage"));
     assert!(!default_tools.iter().any(|t| t == "memory"));
-    assert!(!default_tools.iter().any(|t| t == "skill_manage"));
     let default_commands: Vec<String> = default_rt
         .command_specs()
         .into_iter()
@@ -1687,7 +1709,7 @@ fn ratatui_builtin_tidy_and_starline_yield_to_js_commands_when_disabled() {
         async fn invoke(
             &self,
             _invocation: pi_js_plugin::JsInvocation,
-            _context: pi_plugin::PluginContextHandle,
+            _context: pi_contract::PluginContextHandle,
         ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
             Ok(serde_json::Value::Null)
         }
@@ -1836,7 +1858,7 @@ fn ratatui_builtin_tidy_and_starline_yield_to_external_native_descriptors() {
     let external = vec![NativePluginDescriptor {
         id: "tidy".to_string(),
         version: "0.2.0".to_string(),
-        kind: pi_plugin::native::NativePluginKind::Plugin,
+        kind: pi_plugin_manager::native::NativePluginKind::Plugin,
         artifact: std::path::PathBuf::from("/tmp/libtidy.dylib"),
     }];
     assert!(!super::super::composition::should_register_builtin_tui_plugin(&external, "tidy",));
@@ -1873,7 +1895,7 @@ fn headless_runtime_omits_builtin_tidy_and_starline() {
 #[test]
 fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
     let directory = tempfile::tempdir().unwrap();
-    let registry = Arc::new(pi_tool_support::background::BackgroundTaskRegistry::new());
+    let registry = Arc::new(pi_coding_tools::support::background::BackgroundTaskRegistry::new());
     let build = |config: &Config, settings: &GenerationSettings| {
         let catalog_config = load_provider_catalog_config(config, &settings.values, None);
         GenerationComponents {
@@ -1895,25 +1917,28 @@ fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
             budget_origin_override: None,
             is_subagent: false,
             permission_controller: None,
+            workspace_cache: None,
         }
         .build_runtime(RuntimeBuildInput {
             config,
             settings,
-            catalog_config: &catalog_config,
+            catalog_config: Some(&catalog_config),
+            runtime_scope: catalog_config.runtime_scope(),
             project_trusted: false,
-            context: Arc::new(pi_plugin::UnavailablePluginContext),
+            context: Arc::new(pi_contract::UnavailablePluginContext),
             overlay: &SessionGenerationOverlay::default(),
             dynamic_providers: None,
             builtin_providers: pi::providers::catalog::BuiltinProviderSet::prepare_with_overrides(
                 &catalog_config,
-                Some(pi_plugin_openai::CodexCredentials::default()),
+                Some(pi_wire_openai::CodexCredentials::default()),
                 None,
             )
             .unwrap(),
+            cached_model_runtime: None,
             telemetry: pi_telemetry::TelemetryContext::noop(),
             base_tool_lease: None,
             #[cfg(feature = "ratatui")]
-            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         })
         .unwrap()
     };

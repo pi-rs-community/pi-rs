@@ -8,10 +8,9 @@ publish = false
 
 [dependencies]
 ignore = "0.4.23"
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-trait.workspace = true
 pi-core.workspace = true
-pi-utils = { workspace = true, features = ["frontmatter"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde_stacker.workspace = true
@@ -22,6 +21,6 @@ trash = "5.2"
 
 [dev-dependencies]
 pi-test-support.workspace = true
-pi-runtime.workspace = true
+pi-agent.workspace = true
 tempfile = "3.21.0"
 tokio.workspace = true

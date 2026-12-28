@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -72,12 +72,21 @@ impl DetachHandle {
 }
 
 impl DetachSignal {
-    /// Returns a signal that can never be detached.
-    pub fn none() -> Self {
-        Self {
+    fn none_singleton() -> &'static Self {
+        static NONE: OnceLock<DetachSignal> = OnceLock::new();
+        NONE.get_or_init(|| Self {
             token: CancellationToken::new(),
             acknowledged: Arc::new(AtomicBool::new(false)),
-        }
+        })
+    }
+
+    /// Returns a zero-allocation singleton signal that can never be detached.
+    pub fn none() -> Self {
+        Self::none_singleton().clone()
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.acknowledged, &other.acknowledged)
     }
 
     pub fn is_detached(&self) -> bool {
@@ -87,7 +96,9 @@ impl DetachSignal {
     /// Marks that a detach-capable tool actually handed off execution to a background runner,
     /// allowing the scheduler to skip unstarted later sibling calls in the same batch.
     pub fn acknowledge_detached(&self) {
-        self.acknowledged.store(true, Ordering::Release);
+        if !Arc::ptr_eq(&self.acknowledged, &Self::none_singleton().acknowledged) {
+            self.acknowledged.store(true, Ordering::Release);
+        }
     }
 
     /// Reports whether at least one tool in this batch acknowledged moving work to background.

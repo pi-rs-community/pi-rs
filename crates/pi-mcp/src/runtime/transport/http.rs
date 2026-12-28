@@ -79,7 +79,7 @@ struct CommonStreamCursor {
 }
 
 impl CommonStreamCursor {
-    fn observe(&mut self, event: &sse_stream::Sse) {
+    fn observe(&mut self, event: &crate::http_client::SseFrame) {
         if let Some(id) = event.id.as_ref().filter(|id| !id.contains('\0')) {
             self.id = Some(id.clone());
         }
@@ -965,7 +965,7 @@ impl HttpShared {
         }
     }
 
-    fn decode_sse_message(&self, event: sse_stream::Sse) -> Option<McpIncoming> {
+    fn decode_sse_message(&self, event: crate::http_client::SseFrame) -> Option<McpIncoming> {
         let data = event.data?;
         if data.trim().is_empty() || event.event.as_deref().is_some_and(|kind| kind != "message") {
             return None;

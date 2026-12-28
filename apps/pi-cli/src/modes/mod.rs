@@ -1,32 +1,33 @@
 //! Execution frontends (`tui`, `print`, `json`, `rpc`, `acp`) over `SessionManager` / `Session`.
 
 pub(crate) mod acp;
-#[cfg(feature = "daemon")]
-pub(crate) mod attach;
-pub(crate) mod input;
-pub(crate) mod json;
-pub(crate) mod print;
+pub mod input;
+pub mod json;
+pub mod print;
 pub(crate) mod rpc;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use pi_coding::{ProjectTrustPromptRequest, ProjectTrustService};
+use pi_coding::{ProjectTrustEvaluation, ProjectTrustPromptRequest, ProjectTrustService};
+use pi_contract::PresentationMode;
 use pi_core::{ContentBlock, Message};
-use pi_plugin::PresentationMode;
 use pi_session::{PluginContextBinding, Session, SessionInput, SessionObservation, SessionUpdate};
 use tokio::sync::mpsc;
 
 use crate::cli::{Cli, OutputMode};
-use crate::tui;
+
+pub(crate) use pi_tui_runtime::InitialSettingsSeed;
 
 pub(crate) struct InteractiveRequestReceivers {
     pub(crate) project_trust: mpsc::UnboundedReceiver<ProjectTrustPromptRequest>,
-    pub(crate) plugin_surface: tui::extensions::SurfaceReceiver,
-    pub(crate) tui_overlays: tui::ratatui_host::TuiOverlayReceiver,
-    pub(crate) tui_repaint: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) plugin_surface: pi_tui_runtime::extensions::SurfaceReceiver,
+    pub(crate) tui_overlays: pi_tui_runtime::ratatui_host::TuiOverlayReceiver,
+    pub(crate) tui_repaint: Arc<tokio::sync::Notify>,
     pub(crate) rpc_connection: Option<pi_rpc::ui::RpcConnection>,
     pub(crate) json_events: Option<json::JsonEventStream>,
-    pub(crate) permissions: Option<std::sync::Arc<pi_permissions::InteractivePermissionController>>,
+    pub(crate) permissions: Option<Arc<pi_agent::permissions::InteractivePermissionController>>,
+    pub(crate) initial_settings: Option<InitialSettingsSeed>,
 }
 
 pub(crate) struct CliShutdown<'a> {
@@ -35,7 +36,7 @@ pub(crate) struct CliShutdown<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CliMode {
+pub enum CliMode {
     Tui {
         initial_prompt: Option<SessionInput>,
         resume_run: bool,
@@ -65,7 +66,7 @@ impl CliMode {
         }
     }
 
-    pub(crate) fn resolve(
+    pub fn resolve(
         cli: &Cli,
         input: Option<SessionInput>,
         stdin_is_terminal: bool,
@@ -113,12 +114,11 @@ impl CliMode {
         })
     }
 
-    #[cfg(test)]
-    fn is_interactive(&self) -> bool {
+    pub fn is_interactive(&self) -> bool {
         matches!(self, Self::Tui { .. })
     }
 
-    pub(crate) fn presentation_mode(&self) -> PresentationMode {
+    pub fn presentation_mode(&self) -> PresentationMode {
         match self {
             Self::Tui { .. } => PresentationMode::Tui,
             Self::Print { .. } => PresentationMode::Print,
@@ -184,11 +184,42 @@ pub(crate) async fn run_mode_with_shutdown(
     }
 }
 
-pub(crate) struct CodingToolPreviewProvider;
+pub struct CodingToolPreviewProvider {
+    source: PreviewRegistrySource,
+}
 
-impl tui::ToolPreviewProvider for CodingToolPreviewProvider {
+enum PreviewRegistrySource {
+    LiveSession(Session),
+    Fixed(Arc<pi_contract::FrozenRegistries>),
+}
+
+impl CodingToolPreviewProvider {
+    pub(crate) fn for_session(session: Session) -> Self {
+        Self {
+            source: PreviewRegistrySource::LiveSession(session),
+        }
+    }
+
+    pub fn from_registries(registries: Arc<pi_contract::FrozenRegistries>) -> Self {
+        Self {
+            source: PreviewRegistrySource::Fixed(registries),
+        }
+    }
+
+    fn lookup_tool(&self, tool_name: &str) -> Option<Arc<dyn pi_contract::Tool>> {
+        match &self.source {
+            PreviewRegistrySource::LiveSession(session) => {
+                session.catalog().registries().tool(tool_name)
+            }
+            PreviewRegistrySource::Fixed(registries) => registries.tool(tool_name),
+        }
+    }
+}
+
+impl pi_tui_runtime::ToolPreviewProvider for CodingToolPreviewProvider {
     fn supports_tool(&self, tool_name: &str) -> bool {
-        matches!(tool_name, "edit" | "hashline_edit")
+        self.lookup_tool(tool_name)
+            .is_some_and(|tool| tool.supports_preview_diff())
     }
 
     fn compute_preview(
@@ -197,13 +228,19 @@ impl tui::ToolPreviewProvider for CodingToolPreviewProvider {
         cwd: &std::path::Path,
         args: &serde_json::Value,
     ) -> Option<Result<String, String>> {
-        match tool_name {
-            "edit" => {
-                pi_plugin_edit::compute_edit_preview(cwd, args).map(|res| res.map(|p| p.diff))
-            }
-            "hashline_edit" => pi_plugin_hashline_edit::compute_hashline_edit_preview(cwd, args)
-                .map(|res| res.map(|p| p.diff)),
-            _ => None,
+        let tool = self.lookup_tool(tool_name)?;
+        if !tool.supports_preview_diff() {
+            return None;
+        }
+        let raw_args = serde_json::value::to_raw_value(args).ok()?;
+        match tool.preview_diff(cwd, &raw_args) {
+            Ok(Some(diff)) => Some(Ok(diff)),
+            Ok(None) => None,
+            Err(
+                pi_contract::ToolError::Execution(msg)
+                | pi_contract::ToolError::InvalidArguments(msg),
+            ) => Some(Err(msg)),
+            Err(other) => Some(Err(other.to_string())),
         }
     }
 }
@@ -233,21 +270,182 @@ async fn run_mode(
             initial_prompt,
             resume_run,
         } => {
-            let hooks = tui::TuiHostHooks {
-                tool_preview_provider: Some(std::sync::Arc::new(CodingToolPreviewProvider)),
+            let mut raw_trust_rx = interactive_requests.project_trust;
+            let (trust_tx, trust_rx) =
+                mpsc::unbounded_channel::<pi_tui_runtime::TrustPromptRequest>();
+            tokio::spawn(async move {
+                while let Some(req) = raw_trust_rx.recv().await {
+                    let options = req
+                        .options
+                        .into_iter()
+                        .map(|opt| pi_tui_runtime::TrustOption { label: opt.label })
+                        .collect();
+                    let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<Option<usize>>();
+                    if trust_tx
+                        .send(pi_tui_runtime::TrustPromptRequest {
+                            cwd: req.cwd,
+                            options,
+                            response: resp_tx,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let selected = resp_rx.await.ok().flatten();
+                    let _ = req.response.send(selected);
+                }
+            });
+
+            let channels = pi_tui_runtime::TuiRuntimeChannels {
+                project_trust: trust_rx,
+                plugin_surface: interactive_requests.plugin_surface,
+                tui_overlays: interactive_requests.tui_overlays,
+                tui_repaint: interactive_requests.tui_repaint,
+                initial_settings: interactive_requests.initial_settings,
             };
-            tui::run(
+            let hooks = pi_tui_runtime::TuiHostHooks {
+                tool_preview_provider: Some(Arc::new(CodingToolPreviewProvider::for_session(
+                    session.clone(),
+                ))),
+                auth_port: Some(Arc::new(CodingAuthPortAdapter)),
+            };
+            pi_tui_runtime::run(
                 session,
                 fullscreen,
                 initial_prompt,
                 resume_run,
-                project_trust,
-                interactive_requests,
+                Arc::new(CodingTrustPortAdapter(project_trust)),
+                channels,
                 agent_dir,
                 hooks,
             )
             .await
         }
+    }
+}
+
+struct CodingTrustPortAdapter(ProjectTrustService);
+
+impl pi_tui_runtime::TrustPort for CodingTrustPortAdapter {
+    fn is_trusted(&self, cwd: &Path) -> bool {
+        matches!(
+            self.0.evaluate_resource_access(cwd),
+            Ok(ProjectTrustEvaluation::Known(true))
+        )
+    }
+
+    fn manual_options(&self, cwd: &Path) -> Result<Vec<pi_tui_runtime::TrustOption>, String> {
+        self.0
+            .manual_options(cwd)
+            .map(|opts| {
+                opts.into_iter()
+                    .map(|opt| pi_tui_runtime::TrustOption { label: opt.label })
+                    .collect()
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn apply_option(&self, cwd: &Path, option_index: usize) -> Result<bool, String> {
+        let options = self
+            .0
+            .manual_options(cwd)
+            .map_err(|error| error.to_string())?;
+        let Some(option) = options.get(option_index) else {
+            return Err(format!("invalid trust option index {option_index}"));
+        };
+        let trusted = self
+            .0
+            .apply_option(cwd, option)
+            .map_err(|error| error.to_string())?;
+        self.0
+            .remember(cwd, trusted)
+            .map_err(|error| error.to_string())?;
+        Ok(trusted)
+    }
+}
+
+struct CodingAuthPrompterBridge<'a>(&'a dyn pi_tui_runtime::AuthPrompter);
+
+#[async_trait::async_trait]
+impl pi_coding::AuthPrompter for CodingAuthPrompterBridge<'_> {
+    fn is_interactive(&self) -> bool {
+        self.0.is_interactive()
+    }
+
+    async fn show_info(&self, message: &str) {
+        self.0.show_info(message).await;
+    }
+
+    async fn show_auth_url(&self, url: &str, instructions: Option<&str>) {
+        self.0.show_auth_url(url, instructions).await;
+    }
+
+    async fn show_device_code(&self, verification_uri: &str, user_code: &str) {
+        self.0.show_device_code(verification_uri, user_code).await;
+    }
+
+    async fn prompt_select(&self, title: &str, options: &[&str]) -> Result<usize, String> {
+        self.0.prompt_select(title, options).await
+    }
+
+    async fn prompt_input(
+        &self,
+        message: &str,
+        placeholder: Option<&str>,
+        secret: bool,
+    ) -> Result<String, String> {
+        self.0.prompt_input(message, placeholder, secret).await
+    }
+}
+
+struct CodingAuthPortAdapter;
+
+#[async_trait::async_trait]
+impl pi_tui_runtime::AuthPort for CodingAuthPortAdapter {
+    fn is_oauth_authenticated(&self, agent_dir: Option<&Path>, provider: &str) -> bool {
+        pi_coding::is_oauth_authenticated(agent_dir, provider)
+    }
+
+    fn login_provider_catalog(
+        &self,
+        agent_dir: &Path,
+    ) -> Result<Vec<pi_tui_runtime::AuthProviderInfo>, String> {
+        Ok(pi_coding::login_provider_catalog(agent_dir)?
+            .into_iter()
+            .map(|info| pi_tui_runtime::AuthProviderInfo {
+                id: info.id,
+                supports_oauth: info.supports_oauth,
+                stored_kind: info.stored_kind,
+            })
+            .collect())
+    }
+
+    fn logout_provider_catalog(
+        &self,
+        agent_dir: &Path,
+    ) -> Result<Vec<pi_tui_runtime::AuthProviderInfo>, String> {
+        Ok(pi_coding::logout_provider_catalog(agent_dir)?
+            .into_iter()
+            .map(|info| pi_tui_runtime::AuthProviderInfo {
+                id: info.id,
+                supports_oauth: info.supports_oauth,
+                stored_kind: info.stored_kind,
+            })
+            .collect())
+    }
+
+    async fn run_login(
+        &self,
+        agent_dir: &Path,
+        provider: &str,
+        prompter: &dyn pi_tui_runtime::AuthPrompter,
+    ) -> Result<String, String> {
+        pi_coding::run_login_with_prompter(agent_dir, provider, &CodingAuthPrompterBridge(prompter))
+            .await
+    }
+
+    fn run_logout(&self, agent_dir: &Path, provider: &str) -> Result<String, String> {
+        pi_coding::run_logout(agent_dir, provider)
     }
 }
 
@@ -264,10 +462,7 @@ pub(super) async fn poll_observation_now(
     .await
 }
 
-pub(crate) fn finish_run(
-    result: Result<(), String>,
-    shutdown: Result<(), String>,
-) -> Result<(), String> {
+pub fn finish_run(result: Result<(), String>, shutdown: Result<(), String>) -> Result<(), String> {
     match (result, shutdown) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -303,100 +498,4 @@ pub(crate) fn shell_command(input: &str) -> Option<(String, bool)> {
     }
     .trim();
     (!command.is_empty()).then(|| (command.to_string(), excluded))
-}
-
-#[cfg(test)]
-mod tests {
-    use pi_plugin::PresentationMode;
-
-    use super::{CliMode, finish_run};
-    use crate::cli::Cli;
-
-    fn cli(arguments: &[&str]) -> Cli {
-        Cli::try_parse_pi_from(
-            arguments
-                .iter()
-                .map(|argument| (*argument).to_string())
-                .collect(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn resolves_each_frontend_through_one_mode_boundary() {
-        let tui = CliMode::resolve(&cli(&[]), None, true).unwrap();
-        assert_eq!(
-            tui,
-            CliMode::Tui {
-                initial_prompt: None,
-                resume_run: false,
-            }
-        );
-        assert!(tui.is_interactive());
-        assert_eq!(tui.presentation_mode(), PresentationMode::Tui);
-
-        let print = CliMode::resolve(&cli(&[]), Some("piped".into()), false).unwrap();
-        assert_eq!(
-            print,
-            CliMode::Print {
-                input: Some("piped".into()),
-                resume_run: false,
-            }
-        );
-        assert!(!print.is_interactive());
-        assert_eq!(print.presentation_mode(), PresentationMode::Print);
-
-        let json =
-            CliMode::resolve(&cli(&["--print", "--json"]), Some("prompt".into()), true).unwrap();
-        assert_eq!(json.presentation_mode(), PresentationMode::Json);
-
-        let rpc = CliMode::resolve(&cli(&["--mode", "rpc"]), None, true).unwrap();
-        assert_eq!(rpc, CliMode::Rpc);
-        assert!(!rpc.is_interactive());
-        assert_eq!(rpc.presentation_mode(), PresentationMode::Rpc);
-
-        let acp = CliMode::resolve(&cli(&["--acp"]), None, false).unwrap();
-        assert_eq!(acp, CliMode::Acp);
-        assert!(!acp.is_interactive());
-        assert_eq!(acp.presentation_mode(), PresentationMode::Rpc);
-    }
-
-    #[test]
-    fn noninteractive_frontends_require_input_before_application_startup() {
-        assert_eq!(
-            CliMode::resolve(&cli(&["--json"]), None, true),
-            Err("--json requires a prompt or stdin".to_string())
-        );
-        assert_eq!(
-            CliMode::resolve(&cli(&["--print"]), None, true),
-            Err("--print requires a prompt or stdin".to_string())
-        );
-        assert_eq!(
-            CliMode::resolve(&cli(&[]), None, false),
-            Err("--print requires a prompt or stdin".to_string())
-        );
-        assert_eq!(
-            CliMode::resolve(&cli(&["--mode", "json"]), None, true),
-            Err("JSON mode requires a prompt or stdin".to_string())
-        );
-        assert_eq!(
-            CliMode::resolve(&cli(&["--mode", "text"]), None, true),
-            Err("text mode requires a prompt or stdin".to_string())
-        );
-    }
-
-    #[test]
-    fn frontend_error_stays_primary_when_shutdown_also_fails() {
-        assert_eq!(
-            finish_run(
-                Err("frontend failed".to_string()),
-                Err("shutdown failed".to_string())
-            ),
-            Err("frontend failed\nmulti-session shutdown also failed: shutdown failed".to_string())
-        );
-        assert_eq!(
-            finish_run(Ok(()), Err("shutdown failed".to_string())),
-            Err("shutdown failed".to_string())
-        );
-    }
 }

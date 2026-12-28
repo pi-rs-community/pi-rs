@@ -1,0 +1,57 @@
+[package]
+name = "pi-tui-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+arboard = { version = "3.6.1", default-features = false, features = ["wayland-data-control", "image-data"] }
+async-trait.workspace = true
+base64.workspace = true
+chrono = "0.4.42"
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures.workspace = true
+image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+pi-agent = { workspace = true, features = ["ratatui"] }
+pi-contract.workspace = true
+pi-core.workspace = true
+pi-markdown.workspace = true
+pi-media.workspace = true
+pi-provider-core.workspace = true
+pi-rpc.workspace = true
+pi-session.workspace = true
+pi-session-jsonl.workspace = true
+pi-settings.workspace = true
+pi-shell.workspace = true
+pi-tui-kit = { workspace = true, features = ["widgets"] }
+pi-tui-sdk.workspace = true
+ratatui.workspace = true
+ratatui-textarea = { version = "0.9.2", default-features = false }
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+termina = "0.4.0"
+tokio = { version = "1.54.2", features = ["io-std", "io-util", "net", "signal", "sync", "time", "rt-multi-thread", "macros"] }
+tokio-tungstenite.workspace = true
+unicode-width = "0.2"
+url.workspace = true
+uuid = { version = "1.18.1", features = ["v7"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "termios", "process"] }
+
+[dev-dependencies]
+pi-plugin-tidy = { workspace = true, features = ["ratatui"] }
+pi-plugin-starline = { workspace = true, features = ["ratatui"] }
+pi-test-support.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

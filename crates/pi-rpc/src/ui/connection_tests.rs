@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
-use pi_core::PluginId;
-use pi_plugin::{
+use pi_agent::PiRuntime;
+use pi_contract::{
     Plugin, PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
 };
-use pi_runtime::PiRuntime;
+use pi_core::PluginId;
 use pi_session::{
     CreateSessionOptions, PreparedSessionGeneration, Session, SessionGenerationRequest,
     SessionManager, SessionOptions,
@@ -19,10 +19,21 @@ use tokio::sync::Notify;
 use super::*;
 
 fn connection(capacity: usize) -> (RpcConnection, DuplexStream, BufReader<DuplexStream>) {
+    connection_with_watermark(capacity, crate::events::RPC_EVENT_HIGH_WATERMARK)
+}
+
+fn connection_with_watermark(
+    capacity: usize,
+    high_watermark: usize,
+) -> (RpcConnection, DuplexStream, BufReader<DuplexStream>) {
     let (input, reader) = tokio::io::duplex(256);
     let (writer, output) = tokio::io::duplex(capacity);
     (
-        RpcConnection::with_reader(BufReader::new(reader), RpcOutput::with_writer(writer)),
+        RpcConnection::with_reader_and_watermark(
+            BufReader::new(reader),
+            RpcOutput::with_writer(writer),
+            high_watermark,
+        ),
         input,
         BufReader::new(output),
     )
@@ -36,7 +47,7 @@ struct StartupBurst {
     count: usize,
     shutdown: Option<Arc<Notify>>,
 }
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for StartupBurst {
     fn id(&self) -> PluginId {
         PluginId::new("startup-burst")
@@ -82,7 +93,7 @@ async fn managed_with_turns(
         let shutdown = shutdown.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_plugin::PresentationMode::Rpc,
+                pi_contract::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
             let runtime = PiRuntime::builder()
@@ -125,7 +136,7 @@ async fn record(reader: &mut BufReader<DuplexStream>) -> Value {
 #[tokio::test]
 async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
     struct Failing;
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for Failing {
         fn id(&self) -> PluginId {
             PluginId::new("bad-extension")
@@ -144,7 +155,7 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
         let bridge = bridge.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_plugin::PresentationMode::Rpc,
+                pi_contract::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
             let runtime = PiRuntime::builder()
@@ -517,78 +528,118 @@ async fn eof_during_graceful_publication_fence_releases_old_observer_leases() {
 }
 
 async fn replacement_tail(cancel: bool) {
-    struct Gate {
-        entered: std::sync::mpsc::Sender<()>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    struct ShutdownPause {
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
     }
-    #[async_trait]
-    impl pi_session::SessionEventObserver for Gate {
-        fn on_event(&self, event: &pi_session::RevisionedAgentSessionEvent) -> Result<(), String> {
-            if matches!(&event.event, pi_session::AgentSessionEvent::PluginNotice { message, .. } if message == "held")
-            {
-                self.entered.send(()).map_err(|e| e.to_string())?;
-                self.release
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .map_err(|e| e.to_string())?;
+    #[pi_contract::plugin]
+    impl Plugin for ShutdownPause {
+        fn id(&self) -> PluginId {
+            PluginId::new("shutdown-pause")
+        }
+        async fn session_shutdown(
+            &self,
+            _: &SessionPluginContext,
+            _: &SessionShutdownEvent,
+        ) -> Result<(), PluginError> {
+            if self.armed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.release.notified().await;
             }
             Ok(())
         }
     }
+
     let (connection, mut input, mut output) = connection(16 * 1024);
-    let queued = Arc::new(Notify::new());
-    let (manager, session) =
-        managed_with_turns(connection.ui_bridge(), 1, vec![], Some(queued.clone())).await;
+    let bridge = connection.ui_bridge();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let armed_plugin = armed.clone();
+    let entered_plugin = entered.clone();
+    let release_plugin = release.clone();
+    let shutdown_queued = Arc::new(Notify::new());
+    let shutdown_plugin = shutdown_queued.clone();
+
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let bridge = bridge.clone();
+        let armed_plugin = armed_plugin.clone();
+        let entered_plugin = entered_plugin.clone();
+        let release_plugin = release_plugin.clone();
+        let shutdown_plugin = shutdown_plugin.clone();
+        async move {
+            let context = Arc::new(pi_session::PiPluginContext::new(
+                pi_contract::PresentationMode::Rpc,
+                pi_session::PluginContextBinding::new(),
+            ));
+            let runtime = PiRuntime::builder()
+                .plugin_context(context.clone())
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .plugin(StartupBurst {
+                    count: 1,
+                    shutdown: Some(shutdown_plugin),
+                })
+                .plugin(ShutdownPause {
+                    armed: armed_plugin,
+                    entered: entered_plugin,
+                    release: release_plugin,
+                })
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            Ok(
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_plugin_context(context)
+                    .bind_generation(move |generation| {
+                        bridge.bind_generation(&generation);
+                    }),
+            )
+        }
+    });
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
     assert_eq!(record(&mut output).await["message"], "startup:0");
     let old = session.current_generation();
-    let (entered, entering) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel();
-    // RPC was registered first. This observer freezes a legal concurrent
-    // publication after RPC accepted E1, without holding any session lock.
-    let gate = Arc::new(Gate {
-        entered,
-        release: Mutex::new(released),
-    });
-    let _guard = old.observe_events(gate.clone());
-    let publishing = session.clone();
-    let producer =
-        std::thread::spawn(move || publishing.notify_plugin("held".into(), NoticeLevel::Info));
-    entering.recv_timeout(Duration::from_secs(5)).unwrap();
-    let running = tokio::spawn(crate::rpc::run_connection(session, export_html, connection));
+    let old_weak = old.downgrade();
+    session.notify_plugin("held".into(), NoticeLevel::Info);
+
+    let running = tokio::spawn(crate::rpc::run_connection(
+        session.clone(),
+        export_html,
+        connection,
+    ));
     input
         .write_all(b"{\"id\":\"replace\",\"type\":\"new_session\"}\n")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), queued.notified())
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
     if cancel {
-        assert!(
-            !old.is_closed(),
-            "normal retirement did not wait for its published tail"
-        );
         input.shutdown().await.unwrap();
         let finished = tokio::time::timeout(Duration::from_secs(5), running).await;
-        release.send(()).unwrap();
-        producer.join().unwrap();
+        release.notify_waiters();
         finished.unwrap().unwrap().unwrap();
-        // Managed replacement is complete-on-drop: disposal joins its transaction
-        // after the external callback is released, rather than rolling it back.
         tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
             .await
             .unwrap()
             .unwrap();
         assert!(old.is_closed());
-        assert_eq!(
-            Arc::strong_count(&gate),
-            1,
-            "disposal after EOF retained an old observer"
+        drop(old);
+        drop(session);
+        assert!(
+            old_weak.upgrade().is_none(),
+            "disposal after EOF retained a generation reference in RpcEventStream"
         );
         return;
     }
-    release.send(()).unwrap();
-    producer.join().unwrap();
+    release.notify_waiters();
     assert_eq!(record(&mut output).await["message"], "held");
     assert_eq!(record(&mut output).await["message"], "shutdown-tail");
     assert_eq!(record(&mut output).await["message"], "startup:0");
@@ -596,10 +647,10 @@ async fn replacement_tail(cancel: bool) {
         record(&mut output).await,
         json!({"id":"replace","type":"response","command":"new_session","success":true,"data":{"cancelled":false}})
     );
-    assert_eq!(
-        Arc::strong_count(&gate),
-        1,
-        "normal retirement retained an old observer"
+    drop(old);
+    assert!(
+        old_weak.upgrade().is_none(),
+        "normal retirement retained an old generation reference in RpcEventStream"
     );
     input.shutdown().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), running)
@@ -705,9 +756,9 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
     struct BackgroundQuestion {
         starts: Arc<std::sync::atomic::AtomicUsize>,
         replaced: Arc<Notify>,
-        answer: tokio::sync::mpsc::UnboundedSender<Result<bool, pi_plugin::PluginContextError>>,
+        answer: tokio::sync::mpsc::UnboundedSender<Result<bool, pi_contract::PluginContextError>>,
     }
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for BackgroundQuestion {
         fn id(&self) -> PluginId {
             PluginId::new("background-question")
@@ -742,7 +793,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
             Ok(())
         }
     }
-    let (connection, mut input, mut output) = connection(1);
+    let (connection, mut input, mut output) = connection_with_watermark(1, 1);
     let bridge = connection.ui_bridge();
     let factory_bridge = bridge.clone();
     let (answer, mut answers) = tokio::sync::mpsc::unbounded_channel();
@@ -760,7 +811,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
         async move {
             let context = Arc::new(
                 pi_session::PiPluginContext::new(
-                    pi_plugin::PresentationMode::Rpc,
+                    pi_contract::PresentationMode::Rpc,
                     pi_session::PluginContextBinding::new(),
                 )
                 .with_ui_bridge(bridge.clone()),
@@ -835,7 +886,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
             .await
             .unwrap()
             .unwrap(),
-        Err(pi_plugin::PluginContextError::Retired)
+        Err(pi_contract::PluginContextError::Retired)
     ));
     assert!(old.is_closed());
     assert!(bridge.state.lock().unwrap().pending.is_empty());
@@ -894,7 +945,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
 
 #[tokio::test]
 async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releases_it() {
-    let (connection, _input, output) = connection(1);
+    let (connection, _input, output) = connection_with_watermark(1, 1);
     let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::Text("done".into())]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder()
@@ -923,7 +974,7 @@ async fn actual_writer_backpressure_stops_the_agent_and_output_disconnect_releas
     );
     assert!(
         provider.requests().is_empty(),
-        "agent requested a provider before stdout acknowledged agent_start"
+        "agent requested a provider after hitting ring high_watermark while stdout was backpressured"
     );
     drop(output); // Input remains open; this is stdout failure, not stdin EOF.
     let _outcome = tokio::time::timeout(Duration::from_secs(5), running)
@@ -940,9 +991,9 @@ async fn permission_commands_and_get_state_capabilities_work_over_rpc() {
     let (connection, mut input, mut output) = connection(8192);
     let bridge = connection.ui_bridge();
     let (manager, session) = managed(bridge.clone(), 0).await;
-    let permissions = Arc::new(pi_permissions::InteractivePermissionController::new(
-        pi_permissions::OwnerPermissionMode::Default,
-        pi_permissions::PermissionRuleSet::default(),
+    let permissions = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        pi_agent::permissions::OwnerPermissionMode::Default,
+        pi_agent::permissions::PermissionRuleSet::default(),
     ));
     let running = tokio::spawn(crate::rpc::run_connection_with_options(
         session,
@@ -984,7 +1035,7 @@ async fn permission_commands_and_get_state_capabilities_work_over_rpc() {
     assert_eq!(mode_resp["data"]["mode"], "plan");
     assert_eq!(
         permissions.mode(),
-        pi_permissions::OwnerPermissionMode::Plan
+        pi_agent::permissions::OwnerPermissionMode::Plan
     );
 
     // 3. add_permission_rule and remove_permission_rule update live rules.
@@ -1050,7 +1101,7 @@ async fn get_state_projects_workspace_metadata_when_present() {
         let bridge = bridge.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_plugin::PresentationMode::Rpc,
+                pi_contract::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
             let runtime = PiRuntime::builder()
@@ -1135,36 +1186,45 @@ async fn get_session_inspect_projects_prompt_sections_tools_and_inventory() {
         let bridge = bridge.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_plugin::PresentationMode::Rpc,
+                pi_contract::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
-            let prompt = pi_runtime::SystemPrompt::dynamic(|_env: &pi_core::Environment| {
-                let mut prepared = pi_runtime::PreparedSystemPrompt::new(|_ctx: pi_runtime::PromptContext<'_>| {
-                    let sections = vec![
-                        ("preamble".to_owned(), "You are a helpful coding assistant.".to_owned()),
-                        ("skills".to_owned(), "<skills>\n- demo-skill\n</skills>".to_owned()),
-                    ];
-                    let text = sections
-                        .iter()
-                        .map(|(_, body)| body.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    Ok(pi_runtime::PromptOutput {
-                        system_prompt: text,
-                        sections: Some(sections),
-                        contributions: vec![pi_core::PromptContribution {
-                            category: pi_core::ContextCategory::Skills,
-                            name: "demo-skill".to_owned(),
-                            text: "- demo-skill".to_owned(),
-                        }],
-                        ..Default::default()
-                    })
-                });
-                prepared.prompt_contributions.push(pi_core::PromptContribution {
-                    category: pi_core::ContextCategory::MemoryFiles,
-                    name: "AGENTS.md".to_owned(),
-                    text: "You are a helpful coding assistant.".to_owned(),
-                });
+            let prompt = pi_agent::SystemPrompt::dynamic(|_env: &pi_core::Environment| {
+                let mut prepared =
+                    pi_agent::PreparedSystemPrompt::new(|_ctx: pi_agent::PromptContext<'_>| {
+                        let sections = vec![
+                            (
+                                "preamble".to_owned(),
+                                "You are a helpful coding assistant.".to_owned(),
+                            ),
+                            (
+                                "skills".to_owned(),
+                                "<skills>\n- demo-skill\n</skills>".to_owned(),
+                            ),
+                        ];
+                        let text = sections
+                            .iter()
+                            .map(|(_, body)| body.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        Ok(pi_agent::PromptOutput {
+                            system_prompt: text,
+                            sections: Some(sections),
+                            contributions: vec![pi_core::PromptContribution {
+                                category: pi_core::ContextCategory::Skills,
+                                name: "demo-skill".to_owned(),
+                                text: "- demo-skill".to_owned(),
+                            }],
+                            ..Default::default()
+                        })
+                    });
+                prepared
+                    .prompt_contributions
+                    .push(pi_core::PromptContribution {
+                        category: pi_core::ContextCategory::MemoryFiles,
+                        name: "AGENTS.md".to_owned(),
+                        text: "You are a helpful coding assistant.".to_owned(),
+                    });
                 Ok(prepared)
             });
             let runtime = PiRuntime::builder()
@@ -1244,5 +1304,255 @@ async fn get_session_inspect_projects_prompt_sections_tools_and_inventory() {
         .unwrap()
         .unwrap()
         .unwrap();
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rpc_bash_command_is_gated_by_permission_controller() {
+    struct StubShell {
+        executed: Arc<Mutex<Vec<String>>>,
+    }
+    #[pi_contract::plugin]
+    impl Plugin for StubShell {
+        fn id(&self) -> PluginId {
+            PluginId::new("stub-shell")
+        }
+        async fn user_bash(
+            &self,
+            _: &SessionPluginContext,
+            event: &pi_contract::UserBashEvent,
+        ) -> Result<Option<pi_contract::UserBashOverride>, PluginError> {
+            self.executed.lock().unwrap().push(event.command.clone());
+            Ok(Some(pi_contract::UserBashOverride::Result(
+                pi_contract::UserBashResult {
+                    output: format!("ran: {}", event.command),
+                    exit_code: Some(0),
+                    cancelled: false,
+                    truncated: false,
+                    full_output_path: None,
+                },
+            )))
+        }
+    }
+
+    let executed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let executed_for_factory = Arc::clone(&executed);
+    let (connection, mut input, mut output) = connection(8192);
+    let bridge = connection.ui_bridge();
+
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let bridge = bridge.clone();
+        let executed_for_factory = Arc::clone(&executed_for_factory);
+        async move {
+            let context = Arc::new(
+                pi_session::PiPluginContext::new(
+                    pi_contract::PresentationMode::Rpc,
+                    pi_session::PluginContextBinding::new(),
+                )
+                .with_ui_bridge(bridge.clone()),
+            );
+            let runtime = PiRuntime::builder()
+                .plugin_context(context.clone())
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .plugin(StubShell {
+                    executed: executed_for_factory,
+                })
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            let mut options = SessionOptions::default();
+            options.retry.enabled = false;
+            Ok(PreparedSessionGeneration::new(runtime, options)
+                .bind_plugin_context(context)
+                .bind_generation(move |generation| {
+                    bridge.bind_generation(&generation);
+                }))
+        }
+    });
+
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+
+    let mut rules = pi_agent::permissions::PermissionRuleSet::default();
+    rules.add_rule(
+        pi_agent::permissions::PermissionRuleBucket::Deny,
+        "Bash(rm -rf *)",
+    );
+    let permissions = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        pi_agent::permissions::OwnerPermissionMode::Plan,
+        rules,
+    ));
+
+    let running = tokio::spawn(crate::rpc::run_connection_with_options(
+        session,
+        export_html,
+        connection,
+        std::future::pending::<()>(),
+        Some(permissions.clone()),
+    ));
+
+    // 1. Plan mode denies mutating shell commands without invoking `execute_shell`.
+    input
+        .write_all(b"{\"id\":\"b-plan-deny\",\"type\":\"bash\",\"command\":\"cargo build\"}\n")
+        .await
+        .unwrap();
+    let deny_resp = record(&mut output).await;
+    assert_eq!(deny_resp["id"], "b-plan-deny");
+    assert_eq!(deny_resp["success"], false);
+    assert!(executed.lock().unwrap().is_empty());
+
+    // 2. Plan mode still allows safe read-only shell commands (`git status`).
+    input
+        .write_all(b"{\"id\":\"b-plan-ro\",\"type\":\"bash\",\"command\":\"git status\"}\n")
+        .await
+        .unwrap();
+    let ro_resp = record(&mut output).await;
+    assert_eq!(ro_resp["id"], "b-plan-ro");
+    assert_eq!(ro_resp["success"], true);
+    assert_eq!(executed.lock().unwrap().as_slice(), ["git status"]);
+
+    // 3. Default mode emits `permission_request`, rejects when user sends `reject`, and runs on `allow_once`.
+    permissions.set_mode(pi_agent::permissions::OwnerPermissionMode::Default);
+    input
+        .write_all(b"{\"id\":\"b-def-rej\",\"type\":\"bash\",\"command\":\"npm test\"}\n")
+        .await
+        .unwrap();
+    let perm_req1 = record(&mut output).await;
+    assert_eq!(perm_req1["type"], "permission_request");
+    assert_eq!(perm_req1["toolName"], "bash");
+    let req_id1 = perm_req1["id"].as_str().unwrap().to_owned();
+    input
+        .write_all(
+            format!(
+                "{{\"type\":\"permission_response\",\"id\":\"{req_id1}\",\"decision\":\"reject\",\"reason\":\"no\"}}\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let rej_resp = record(&mut output).await;
+    assert_eq!(rej_resp["id"], "b-def-rej");
+    assert_eq!(rej_resp["success"], false);
+    assert_eq!(executed.lock().unwrap().as_slice(), ["git status"]);
+
+    input
+        .write_all(b"{\"id\":\"b-def-ok\",\"type\":\"bash\",\"command\":\"npm test\"}\n")
+        .await
+        .unwrap();
+    let perm_req2 = record(&mut output).await;
+    assert_eq!(perm_req2["type"], "permission_request");
+    let req_id2 = perm_req2["id"].as_str().unwrap().to_owned();
+    input
+        .write_all(
+            format!(
+                "{{\"type\":\"permission_response\",\"id\":\"{req_id2}\",\"decision\":\"allow_once\"}}\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let ok_resp = record(&mut output).await;
+    assert_eq!(ok_resp["id"], "b-def-ok");
+    assert_eq!(ok_resp["success"], true);
+    assert_eq!(
+        executed.lock().unwrap().as_slice(),
+        ["git status", "npm test"]
+    );
+
+    // 4. Bypass mode still enforces explicit `permissions.deny` rules.
+    permissions.set_mode(pi_agent::permissions::OwnerPermissionMode::Bypass);
+    input
+        .write_all(b"{\"id\":\"b-byp-deny\",\"type\":\"bash\",\"command\":\"rm -rf /tmp/demo\"}\n")
+        .await
+        .unwrap();
+    let byp_deny = record(&mut output).await;
+    assert_eq!(byp_deny["id"], "b-byp-deny");
+    assert_eq!(byp_deny["success"], false);
+    assert_eq!(
+        executed.lock().unwrap().as_slice(),
+        ["git status", "npm test"]
+    );
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rpc_event_stream_delivers_pre_reload_events_after_old_generation_drops() {
+    let (writer, raw_output) = tokio::io::duplex(4);
+    let mut output = BufReader::new(raw_output);
+    let rpc_output = RpcOutput::with_writer(writer);
+    let stream = Arc::new(crate::events::RpcEventStream::with_high_watermark(
+        rpc_output.clone(),
+        64,
+    ));
+
+    let stream_for_factory = Arc::clone(&stream);
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let stream_for_factory = Arc::clone(&stream_for_factory);
+        async move {
+            let runtime = PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            Ok(
+                PreparedSessionGeneration::new(runtime, SessionOptions::default()).bind_generation(
+                    move |generation| {
+                        stream_for_factory.bind(&generation);
+                    },
+                ),
+            )
+        }
+    });
+
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let old_weak = session.current_generation().downgrade();
+
+    // Fill the tiny 4-byte duplex pipe so the background pump task blocks inside `output.flush().await`.
+    rpc_output
+        .enqueue(json!({"type":"filler","pad":"0123456789abcdef"}))
+        .unwrap();
+    tokio::task::yield_now().await;
+
+    // Emit a non-PluginNotice event (`thinking_level_changed`) on generation 0, then reload so
+    // generation 0 is retired and its strong Arc drops completely BEFORE the pump drains it.
+    session
+        .config()
+        .set_thinking_level(pi_core::ThinkingLevel::High)
+        .await
+        .unwrap();
+    session.reload().await.unwrap();
+    assert!(
+        old_weak.upgrade().is_none(),
+        "retired generation 0 must be dropped immediately after reload"
+    );
+
+    // Drain the duplex output and verify `thinking_level_changed` was NOT silently dropped.
+    let first = record(&mut output).await;
+    assert_eq!(first["type"], "filler");
+    let second = tokio::time::timeout(Duration::from_millis(500), record(&mut output))
+        .await
+        .expect("thinking_level_changed frame should not be lost after old generation drops");
+    assert_eq!(second["type"], "thinking_level_changed");
+    assert_eq!(second["level"], "high");
+
+    stream.close();
     manager.shutdown().await.unwrap();
 }

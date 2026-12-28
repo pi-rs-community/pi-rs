@@ -94,6 +94,13 @@ pub fn save_inbox_note(
             "inbox note content must be <= 8192 UTF-8 bytes".to_owned(),
         ));
     }
+    let scanner = crate::security::MemorySecurityScanner::global();
+    if let Err(reason) = scanner.scan_content(topic) {
+        return Err(WikiMemoryError::InvalidConfig(reason));
+    }
+    if let Err(reason) = scanner.scan_content(content) {
+        return Err(WikiMemoryError::InvalidConfig(reason));
+    }
 
     let inbox_dir = store.store_dir().join(INBOX_NOTES_DIRNAME);
     ensure_private_dir_0700(&inbox_dir, "wiki inbox-notes")?;

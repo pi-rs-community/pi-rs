@@ -4,16 +4,16 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use pi_agent::{AgentLoopStop, AgentStateSnapshot};
-use pi_core::{
-    AbortHandle, AbortSignal, AgentEvent, ContentBlock, CustomMessageContent, CustomMessageInput,
-    Message, StreamEvent, SuspendHandle, SuspendReason, SuspendSignal, ToolCallId, Usage,
-    UsageCost, UserMessage,
-};
-use pi_plugin::{
+use pi_contract::{
     IsolatedFollowUpReceipt, IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionId,
     IsolatedSessionOutcome, IsolatedSessionProgressEvent, IsolatedSessionProgressSnapshot,
     IsolatedSessionProgressSubscription, IsolatedSessionStop, IsolatedSessionTurnId,
     IsolatedToolProgressStatus, IsolatedToolProgressStep,
+};
+use pi_core::{
+    AbortHandle, AbortSignal, AgentEvent, ContentBlock, CustomMessageContent, CustomMessageInput,
+    Message, StreamEvent, SuspendHandle, SuspendReason, SuspendSignal, ToolCallId, Usage,
+    UsageCost, UserMessage,
 };
 use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 
@@ -1048,6 +1048,7 @@ fn user_message(content: CustomMessageContent) -> Message {
     Message::user(UserMessage {
         content: content.into_blocks(),
         timestamp_ms: now_ms(),
+        display_text: None,
     })
 }
 

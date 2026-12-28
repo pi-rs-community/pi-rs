@@ -2,10 +2,10 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use pi_agent::{PiRuntime, PiRuntimeBuilder};
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
+use pi_contract::Plugin;
 use pi_core::PluginId;
-use pi_plugin::Plugin;
-use pi_runtime::{PiRuntime, PiRuntimeBuilder};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 fn main() -> BenchResult<()> {
@@ -59,7 +59,7 @@ struct BenchPlugin {
     id: String,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BenchPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.id.clone())
@@ -69,7 +69,7 @@ impl Plugin for BenchPlugin {
 fn runtime_with_factories(
     factory_count: usize,
     failure: Option<Arc<AtomicBool>>,
-) -> Result<PiRuntime, pi_runtime::RuntimeError> {
+) -> Result<PiRuntime, pi_agent::RuntimeError> {
     let stable_count = factory_count - usize::from(failure.is_some());
     let mut builder = PiRuntimeBuilder::new();
     for index in 0..stable_count {

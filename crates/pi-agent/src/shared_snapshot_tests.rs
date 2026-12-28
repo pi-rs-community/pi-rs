@@ -1,11 +1,12 @@
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use pi_contract::{
+    AgentPluginContext, MessageEndEvent, MessageEndPatch, Plugin, PluginError, RegistriesBuilder,
+};
 use pi_core::{
     AbortSignal, AgentEvent, ContentBlock, Message, ModelId, PluginId, ProviderId,
     ResponseMetadata, StopReason, StreamEvent, TextContent, Usage, UserMessage,
-};
-use pi_plugin::{
-    AgentPluginContext, MessageEndEvent, MessageEndPatch, Plugin, PluginError, RegistriesBuilder,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -91,7 +92,7 @@ struct ReplacingPlugin {
     before_replacement: Arc<Mutex<Option<Arc<Vec<Message>>>>>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ReplacingPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("snapshot-replacement")

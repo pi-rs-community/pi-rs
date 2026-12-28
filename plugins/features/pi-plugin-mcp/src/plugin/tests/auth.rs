@@ -112,7 +112,7 @@ async fn semantic_auth_mutations_reload_and_notify_only_through_the_replacement_
                 result.unwrap();
                 assert!(matches!(
                     context.ui.is_available(),
-                    Err(pi_plugin::PluginContextError::Retired)
+                    Err(pi_contract::PluginContextError::Retired)
                 ));
                 let notices = next_access.notices.lock().unwrap();
                 assert_eq!(notices.len(), 1);
@@ -319,17 +319,17 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         first.server_readiness["account"],
         crate::McpServerReadiness::NeedsAuth(_)
     ));
-    let (_, first_registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, first_registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![first.plugin.clone()])
         .unwrap();
     let session_ctx = {
         let access = Arc::new(ManagerAccess::new(vec![], None));
         let epoch = PluginContextEpoch::new(access);
         let parts = epoch.context();
-        let mut ctx = pi_plugin::SessionPluginContext::unavailable_for_testing(
+        let mut ctx = pi_contract::SessionPluginContext::unavailable_for_testing(
             PluginId::new("mcp"),
             1,
-            pi_plugin::SessionIdentity {
+            pi_contract::SessionIdentity {
                 id: "step-up".into(),
                 path: directory.path().join("session.jsonl"),
                 parent_session_id: None,
@@ -343,8 +343,8 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         .plugin
         .session_start(
             &session_ctx,
-            &pi_plugin::SessionStartEvent {
-                reason: pi_plugin::SessionStartReason::Startup,
+            &pi_contract::SessionStartEvent {
+                reason: pi_contract::SessionStartReason::Startup,
                 previous_session_file: None,
             },
         )
@@ -380,15 +380,15 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         second.server_readiness["account"],
         crate::McpServerReadiness::Ready
     ));
-    let (_, second_registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, second_registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![second.plugin.clone()])
         .unwrap();
     first
         .plugin
         .session_shutdown(
             &session_ctx,
-            &pi_plugin::SessionShutdownEvent {
-                reason: pi_plugin::SessionShutdownReason::Reload,
+            &pi_contract::SessionShutdownEvent {
+                reason: pi_contract::SessionShutdownReason::Reload,
                 target_session_file: None,
             },
         )
@@ -399,8 +399,8 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         .plugin
         .session_start(
             &session_ctx,
-            &pi_plugin::SessionStartEvent {
-                reason: pi_plugin::SessionStartReason::Reload,
+            &pi_contract::SessionStartEvent {
+                reason: pi_contract::SessionStartReason::Reload,
                 previous_session_file: None,
             },
         )
@@ -409,10 +409,10 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
 
     // 3. Tool call hits 403 insufficient_scope (mcp:write) and marks the supervised slot NeedsAuth.
     let tool = second_registry.tool("mcp__account__write_item").unwrap();
-    let (updates, _) = pi_plugin::ToolUpdateSink::channel();
+    let (updates, _) = pi_contract::ToolUpdateSink::channel();
     let err = tool
         .execute(
-            pi_plugin::ToolContext::standalone(pi_core::AbortHandle::new().1),
+            pi_contract::ToolContext::standalone(pi_core::AbortHandle::new().1),
             "call-1".into(),
             Arc::from(serde_json::value::to_raw_value(&json!({})).unwrap()),
             updates,
@@ -457,15 +457,15 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         .prepare_supervised_generation(supervisor.clone(), Default::default())
         .await
         .unwrap();
-    let (_, third_registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, third_registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![third.plugin.clone()])
         .unwrap();
     second
         .plugin
         .session_shutdown(
             &session_ctx,
-            &pi_plugin::SessionShutdownEvent {
-                reason: pi_plugin::SessionShutdownReason::Reload,
+            &pi_contract::SessionShutdownEvent {
+                reason: pi_contract::SessionShutdownReason::Reload,
                 target_session_file: None,
             },
         )
@@ -476,19 +476,19 @@ async fn supervised_login_escalates_step_up_challenge_and_unions_granted_scopes(
         .plugin
         .session_start(
             &session_ctx,
-            &pi_plugin::SessionStartEvent {
-                reason: pi_plugin::SessionStartReason::Reload,
+            &pi_contract::SessionStartEvent {
+                reason: pi_contract::SessionStartReason::Reload,
                 previous_session_file: None,
             },
         )
         .await
         .unwrap();
-    let (updates, _) = pi_plugin::ToolUpdateSink::channel();
+    let (updates, _) = pi_contract::ToolUpdateSink::channel();
     let ok = third_registry
         .tool("mcp__account__write_item")
         .unwrap()
         .execute(
-            pi_plugin::ToolContext::standalone(pi_core::AbortHandle::new().1),
+            pi_contract::ToolContext::standalone(pi_core::AbortHandle::new().1),
             "call-2".into(),
             Arc::from(serde_json::value::to_raw_value(&json!({})).unwrap()),
             updates,

@@ -8,7 +8,7 @@ use pi_bench::{
     BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure_with_setup, parameter_map,
 };
 use pi_coding::{Config, JsonlSessionRepo, Pi};
-use pi_plugin::PresentationMode;
+use pi_contract::PresentationMode;
 use pi_session::SessionHeader;
 use serde_json::json;
 use tempfile::TempDir;

@@ -1,15 +1,15 @@
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
+use pi_contract::{
+    AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult, Plugin,
+    PluginError, SessionBoundaryDraft, TurnEndEvent,
+};
 use pi_core::{
     AbortSignal, AgentEvent, CustomMessage, CustomMessageContent, Message, ModelId, PluginId,
     ProviderId, ResponseMetadata, StopReason, StreamEvent, Usage, UserMessage,
 };
-use pi_plugin::{
-    AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult, Plugin,
-    PluginError, SessionBoundaryDraft, TurnEndEvent,
-};
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, BranchSummaryEntry, CompactionEntry, CompactionSettings, ContextEditEntry,
     ContextEditReplacement, InMemorySessionRepository, Session, SessionEntry, SessionHeader,
@@ -149,9 +149,12 @@ fn streamed_turn(deltas: usize) -> ScriptedTurn {
 
 #[tokio::test]
 async fn a_lagged_stream_subscription_recovers_from_the_current_snapshot() {
-    let session = Session::ephemeral(runtime([streamed_turn(2_048)]), Default::default())
-        .await
-        .unwrap();
+    let session = Session::ephemeral(
+        runtime([streamed_turn(pi_session::EVENT_RING_CAPACITY + 64)]),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let mut subscription = session.subscribe_run();
     session
         .prompt("stream past the receiver capacity")
@@ -336,7 +339,7 @@ impl FinalContextEdit {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for FinalContextEdit {
     fn id(&self) -> PluginId {
         PluginId::new("final-context-edit")

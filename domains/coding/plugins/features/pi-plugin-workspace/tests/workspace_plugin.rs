@@ -2,20 +2,20 @@ use std::sync::{Arc, Mutex};
 
 use pi::{Agent, ModelSelection};
 use pi_core::{ModelSpec, PluginId, ToolCall};
-use pi_plugin::{ProviderPlugin, ProviderRegisterContext};
 use pi_plugin_workspace::WorkspacePlugin;
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::json;
 
 struct TestCatalogPlugin;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for TestCatalogPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("workspace-test-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_model(ModelSpec::new("scripted", "test", "Test", "scripted"))
     }
 }

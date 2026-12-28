@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_contract::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde_json::{Value, json, value::RawValue};
 
 use super::tool_json;
@@ -15,7 +15,7 @@ use crate::{parse_json, raw_json};
 pub(super) fn register(
     context: &mut RegisterContext<'_>,
     coordinator: Arc<MemoryCoordinator>,
-) -> pi_plugin::Result<()> {
+) -> pi_contract::Result<()> {
     for spec in coordinator.tool_specs() {
         context.register_tool(Arc::new(ExternalMemoryTool {
             spec,
@@ -68,30 +68,25 @@ impl Tool for ExternalMemoryTool {
         match outcome {
             Ok(value) => {
                 let text = match &value {
-                    Value::String(text) => text.clone(),
+                    Value::String(s) => s.clone(),
                     other => {
                         serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string())
                     }
                 };
                 Ok(tool_json(
                     text,
-                    json!({
-                        "success": true,
-                        "tool": self.spec.name,
-                        "result": value,
-                    }),
+                    json!({ "success": true, "tool": self.spec.name, "result": value }),
                     false,
                 ))
             }
-            Err(error) => Ok(tool_json(
-                error.to_string(),
-                json!({
-                    "success": false,
-                    "tool": self.spec.name,
-                    "error": error.to_string(),
-                }),
-                true,
-            )),
+            Err(error) => {
+                let msg = error.to_string();
+                Ok(tool_json(
+                    msg.clone(),
+                    json!({ "success": false, "tool": self.spec.name, "error": msg }),
+                    true,
+                ))
+            }
         }
     }
 }

@@ -1,0 +1,24 @@
+[package]
+name = "pi-plugin-session-search"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+chrono = "0.4.45"
+pi-contract.workspace = true
+pi-core.workspace = true
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+pi-session-core.workspace = true
+pi-session-sqlite.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

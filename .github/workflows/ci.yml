@@ -19,9 +19,14 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2
+
+      - name: Check documentation links and benchmark budget schema
+        run: |
+          python3 scripts/check-doc-links.py
+          python3 scripts/check-bench-budgets.py --check-schema
 
       - name: Check patch whitespace and classify changed files
         id: filter
@@ -79,26 +84,20 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: actions/setup-node@v4
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
-          node-version: 22.22.3
-          cache: npm
-          cache-dependency-path: packages/pi/package-lock.json
+          tool: cargo-deny
 
-      - name: Install release tooling
-        working-directory: packages/pi
-        run: npm ci --ignore-scripts --no-audit --no-fund
-
-      - name: Synchronize inherited workspace versions in Cargo.lock
-        working-directory: packages/pi
-        run: npm run --silent release:sync-lock
+      - name: Check dependency bans
+        run: cargo deny --locked check bans
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -106,43 +105,25 @@ jobs:
       - name: Lint workspace
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Lint pi-cli with optional daemon feature
-        run: cargo clippy -p pi-cli --features daemon --all-targets --locked -- -D warnings
-
   rust-test:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - uses: actions/setup-node@v4
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
-          node-version: 22.22.3
-          cache: npm
-          cache-dependency-path: packages/pi/package-lock.json
+          tool: nextest
 
-      - name: Install release tooling
-        working-directory: packages/pi
-        run: npm ci --ignore-scripts --no-audit --no-fund
-
-      - name: Synchronize inherited workspace versions in Cargo.lock
-        working-directory: packages/pi
-        run: npm run --silent release:sync-lock
-
-      - name: Test workspace (nextest)
+      - name: Test workspace (nextest, retries = 0)
         run: cargo nextest run --workspace --locked --profile ci
-
-      - name: Test pi-cli optional daemon feature (nextest)
-        run: cargo nextest run -p pi-cli --features daemon --locked --profile ci -E 'test(daemon) | test(attach)'
 
       - name: Test workspace doc-tests
         run: cargo test --doc --workspace --locked
@@ -152,18 +133,21 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.22.3
           cache: npm
           cache-dependency-path: packages/pi/package-lock.json
+
+      - name: Install pinned pyte for 2D VT PTY assertions
+        run: python3 -m pip install --break-system-packages pyte==0.8.2
 
       - name: Install and build Node host and shared pi-cli binary
         shell: bash
@@ -187,9 +171,10 @@ jobs:
         run: |
           env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 conformance/legacy-pi-core/test/{C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle,C12-host-selection,C12-release}.test.mjs
 
-      - name: Test interactive TUI PTY conformance harness
+      - name: Test interactive TUI PTY conformance harness (mandatory pyte)
         shell: bash
         run: |
+          python3 -c "import pyte"
           env -u PI_RS_NATIVE_BINDING python3 -m unittest -v conformance/legacy-pi-core/test/C10_tui_test.py
 
   tool-platforms:
@@ -201,34 +186,17 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.3
-          cache: npm
-          cache-dependency-path: packages/pi/package-lock.json
-
-      - name: Install release tooling
-        working-directory: packages/pi
-        run: npm ci --ignore-scripts --no-audit --no-fund
-
-      - name: Synchronize inherited workspace versions in Cargo.lock
-        working-directory: packages/pi
-        run: npm run --silent release:sync-lock
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Test real filesystem and shell behavior
         run: >-
           cargo test --locked
-          -p pi-plugin-read -p pi-plugin-write -p pi-plugin-edit
-          -p pi-plugin-hashline-edit -p pi-plugin-bash -p pi-plugin-powershell
-          -p pi-plugin-grep -p pi-plugin-find -p pi-plugin-ls
-          -p pi-tool-support -p pi-shell -p pi-media
+          -p pi-coding-tools -p pi-shell -p pi-media
 
       - name: Test embedded DJS Codemode
         run: cargo test --locked -p pi-plugin-codemode
@@ -247,9 +215,9 @@ jobs:
       run:
         working-directory: packages/pi
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.22.3
           cache: npm
@@ -275,14 +243,14 @@ jobs:
       run:
         working-directory: packages/pi
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.22.3
           cache: npm
@@ -302,26 +270,22 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.22.3
           cache: npm
-          cache-dependency-path: packages/pi/package-lock.json
+          cache-dependency-path: conformance/mcp-conformance/package-lock.json
 
-      - name: Install release tooling
-        working-directory: packages/pi
+      - name: Install pinned MCP conformance CLI
+        working-directory: conformance/mcp-conformance
         run: npm ci --ignore-scripts --no-audit --no-fund
-
-      - name: Synchronize inherited workspace versions in Cargo.lock
-        working-directory: packages/pi
-        run: npm run --silent release:sync-lock
 
       - name: MCP client conformance
         run: node conformance/mcp-conformance/run.mjs

@@ -1,5 +1,5 @@
 use super::*;
-use pi_plugin::{
+use pi_contract::{
     SessionIdentity, SessionPluginContext, SessionShutdownEvent, SessionShutdownReason,
     SessionStartEvent, SessionStartReason,
 };
@@ -92,16 +92,16 @@ async fn publication_precedes_failed_pending_direct_notice_and_shutdown_is_reaso
 async fn prompt(
     prepared: &PreparedMcpGeneration,
     _root: &Path,
-) -> pi_plugin::BeforeAgentStartPatch {
+) -> pi_contract::BeforeAgentStartPatch {
     prepared
         .plugin
         .before_agent_start(
-            pi_plugin::AgentPluginContext::unavailable_for_testing(
+            pi_contract::AgentPluginContext::unavailable_for_testing(
                 "mcp".into(),
                 pi_core::RunId::next(),
                 pi_core::AbortHandle::new().1,
             ),
-            pi_plugin::BeforeAgentStartEvent {
+            pi_contract::BeforeAgentStartEvent {
                 system_prompt: "base".into(),
                 prompt_state: None,
                 input_messages: vec![],
@@ -146,7 +146,7 @@ async fn pending_auth_and_failed_indirect_hints_are_bounded_frozen_and_safe() {
     assert!(!text.contains("realm=fixture"));
     assert!(!text.contains("400"));
     assert!(patch.prompt_contributions[0].text.encode_utf16().count() < 4200);
-    let (_, registry) = pi_plugin::RegistriesBuilder::new()
+    let (_, registry) = pi_contract::RegistriesBuilder::new()
         .register_plugins(vec![prepared.plugin.clone()])
         .unwrap();
     assert!(

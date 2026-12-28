@@ -10,7 +10,8 @@ publish = false
 pi-coding.workspace = true
 pi-eval.workspace = true
 pi-js-plugin.workspace = true
-pi-plugin.workspace = true
+pi-contract.workspace = true
+pi-provider-core.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

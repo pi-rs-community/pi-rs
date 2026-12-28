@@ -131,7 +131,7 @@ async fn live_compaction_captures_the_current_system_snapshot_at_its_committed_t
     .await
     .unwrap();
     drop(log);
-    let runtime = pi_runtime::PiRuntime::builder()
+    let runtime = pi_agent::PiRuntime::builder()
         .provider(pi_test_support::ScriptedProviderPlugin::scripted([]))
         .agent_options(pi_agent::AgentOptions {
             provider_id: "scripted".into(),

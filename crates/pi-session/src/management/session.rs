@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use pi_agent::AgentLoopOutcome;
+use pi_agent::PiRuntime;
+use pi_contract::{InputStreamingBehavior, IsolatedMessageReceipt, PluginContextError};
 use pi_core::{AbortSignal, CustomMessageInput, Message};
-use pi_plugin::{InputStreamingBehavior, IsolatedMessageReceipt, PluginContextError};
-use pi_runtime::PiRuntime;
 #[cfg(test)]
 use tokio::sync::watch;
 
@@ -22,11 +22,11 @@ use super::{
 };
 use crate::runtime::{ActivityPhase, DeliveryPlan, Generation, SessionDelivery, SessionSubmission};
 use crate::{
-    AgentMessage, AgentSessionSnapshot, AgentSessionSubscription, ForkPosition, GenerationHandle,
-    NoticeLevel, OpenedJournal, PendingRecoverySummary, PromptDisposition, PromptOutcome,
-    ReplayOptions, ResumeOutcome, SessionCatalog, SessionError, SessionEventObserver,
-    SessionEventObserverGuard, SessionHistory, SessionInput, SessionLocation, SessionOptions,
-    SessionRuntimeInventory, SessionStore, ShellExecutionOptions,
+    AgentMessage, AgentSessionSnapshot, AgentSessionSubscription, CursorDeliveryMode, ForkPosition,
+    GenerationHandle, NoticeLevel, OpenedJournal, PendingRecoverySummary, PromptDisposition,
+    PromptOutcome, ReplayOptions, ResumeOutcome, SessionCatalog, SessionError, SessionEventCursor,
+    SessionHistory, SessionInput, SessionLocation, SessionOptions, SessionRuntimeInventory,
+    SessionStore, ShellExecutionOptions,
 };
 
 impl Session {
@@ -72,6 +72,7 @@ impl Session {
         Self {
             registration_id: Arc::from(uuid::Uuid::now_v7().to_string()),
             slot,
+            tree_gate: Arc::new(tokio::sync::RwLock::new(())),
             manager: None,
         }
     }
@@ -99,37 +100,29 @@ impl Session {
 
     /// Watches replacements and final closure of the handle.
     #[cfg(test)]
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Generation>> {
+    pub(crate) fn subscribe_generations(&self) -> watch::Receiver<Arc<Generation>> {
         self.slot.subscribe()
     }
 
-    /// Observes product events across new, resume, fork and reload, with state
-    /// resets on replacement or lag and termination after final closure.
+    /// Subscribes an [`EventRingBuffer`] cursor across all generations of this session.
+    pub fn subscribe(&self, mode: CursorDeliveryMode) -> SessionEventCursor {
+        self.slot.subscribe_ring(mode)
+    }
+
+    /// Observes product events across new, resume, fork and reload using [`CursorDeliveryMode::LossyUiReset`].
     pub fn observe(&self) -> SessionObservation {
         self.slot.observe()
     }
 
+    /// Observes product events across new, resume, fork and reload using [`CursorDeliveryMode::LosslessBackpressured`].
+    pub fn observe_lossless(&self) -> SessionObservation {
+        self.slot.observe_lossless()
+    }
+
     /// Captures the current snapshot and subscribes to subsequent product events
     /// pinned to the current generation.
-    ///
-    /// Unlike [`Self::observe`], this subscription does not follow managed
-    /// replacements (`new_session`, `resume_session`, `fork_session`, `reload`).
     pub fn subscribe_run(&self) -> AgentSessionSubscription {
         self.current().subscribe()
-    }
-
-    /// Observes publications synchronously on the current generation without
-    /// broadcast lag. Retain the returned guard.
-    pub fn observe_events(
-        &self,
-        observer: Arc<dyn SessionEventObserver>,
-    ) -> SessionEventObserverGuard {
-        self.current().observe_events(observer)
-    }
-
-    /// Acknowledges observer delivery through the publications preceding this call.
-    pub async fn flush_events(&self, signal: pi_core::AbortSignal) -> Result<(), SessionError> {
-        self.current().flush_events(signal).await
     }
 
     pub fn id(&self) -> String {
@@ -227,9 +220,14 @@ impl Session {
             .set_cache_warming_delay_override_for_test(delay_ms);
     }
 
-    /// Returns the authoritative frontend state at its current revision.
+    /// Returns the authoritative frontend state at its current revision (`O(1)` lock-free load).
     pub fn snapshot(&self) -> AgentSessionSnapshot {
         self.current().snapshot()
+    }
+
+    /// Returns a shared `Arc` to the authoritative frontend state without cloning.
+    pub fn snapshot_arc(&self) -> Arc<AgentSessionSnapshot> {
+        self.current().snapshot_arc()
     }
 
     /// Returns the durable `run_id` of the currently running operation, if any.
@@ -250,8 +248,8 @@ impl Session {
     /// Generation-bound capabilities for host and plugin adapters.
     pub fn plugin_context(
         &self,
-        scope: pi_plugin::PluginContextScope,
-    ) -> pi_plugin::PluginContextHandle {
+        scope: pi_contract::PluginContextScope,
+    ) -> pi_contract::PluginContextHandle {
         self.current().plugin_context(scope)
     }
 
@@ -474,6 +472,12 @@ impl Session {
     /// Publishes a transient, presentation-neutral notice from an extension.
     pub fn notify_plugin(&self, message: String, level: NoticeLevel) {
         self.current().notify_plugin(message, level);
+    }
+
+    /// Publishes a transient notice and awaits [`EventRingBuffer`] batch backpressure if any
+    /// lossless subscriber has reached its `high_watermark`.
+    pub async fn notify_plugin_async(&self, message: String, level: NoticeLevel) {
+        self.current().notify_plugin_async(message, level).await;
     }
 
     pub(crate) async fn dispatch_message(
@@ -815,7 +819,7 @@ impl Session {
             {
                 Ok(crate::PromptOutcome::Queued { .. }) => {
                     return Ok(IsolatedMessageReceipt {
-                        accepted_as: pi_plugin::IsolatedMessageDelivery::Steer,
+                        accepted_as: pi_contract::IsolatedMessageDelivery::Steer,
                         turn_id: None,
                     });
                 }
@@ -835,7 +839,7 @@ impl Session {
                 .await;
         });
         Ok(IsolatedMessageReceipt {
-            accepted_as: pi_plugin::IsolatedMessageDelivery::Mailbox,
+            accepted_as: pi_contract::IsolatedMessageDelivery::Mailbox,
             turn_id: None,
         })
     }
@@ -844,7 +848,7 @@ impl Session {
     /// factory's [`crate::SessionGenerationFactory::allocate_new_session`] port.
     pub async fn new_session(
         &self,
-        options: pi_plugin::NewSessionOptions,
+        options: pi_contract::NewSessionOptions,
     ) -> Result<SessionReplacement, SessionManagerError> {
         self.replace(SessionReplacementRequest::New { options })
             .await
@@ -876,7 +880,7 @@ impl Session {
 
     pub(crate) async fn resume_prepared_session(
         &self,
-        publication: Box<dyn pi_plugin::PreparedSessionSwitch>,
+        publication: Box<dyn pi_contract::PreparedSessionSwitch>,
     ) -> Result<SessionReplacement, SessionManagerError> {
         let path = publication.path().to_path_buf();
         let log = publication
@@ -964,7 +968,8 @@ impl Session {
         manager.request_close_session_tree(self);
         let session = self.clone();
         super::complete_on_drop(async move {
-            let _operation = manager.operation_gate.write().await;
+            let _shutdown = manager.shutdown_gate.read().await;
+            let _tree = session.tree_gate.write().await;
             if manager.ensure_open().is_err() {
                 return session.slot.shutdown().await;
             }
@@ -1052,7 +1057,6 @@ impl WeakSession {
                 .upgrade()?
                 .sessions
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(self.registration_id.as_ref())
                 .cloned(),
             WeakSessionInner::Standalone(slot) => {
@@ -1063,6 +1067,7 @@ impl WeakSession {
                 Some(Session {
                     registration_id: Arc::clone(&self.registration_id),
                     slot,
+                    tree_gate: Arc::new(tokio::sync::RwLock::new(())),
                     manager: None,
                 })
             }

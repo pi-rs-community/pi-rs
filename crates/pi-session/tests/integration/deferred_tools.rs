@@ -3,16 +3,16 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
-use pi_core::{
-    Environment, Message, PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
-};
-use pi_plugin::{
+use pi_agent::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
+use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, MessageEndEvent,
     MessageEndPatch, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool, ToolContext,
     ToolDiscovery, ToolError, ToolExposure, ToolNamespace, ToolResultEvent, ToolResultPatch,
     ToolUpdateSink,
 };
-use pi_runtime::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
+use pi_core::{
+    Environment, Message, PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
+};
 use pi_session::{
     CompactionSettings, HistoryError, InMemorySessionRepository, Session, SessionEntry,
     SessionHeader, SessionJournal, SessionLocation, SessionMutation, SessionOptions,
@@ -31,13 +31,13 @@ struct DiscoveryPlugin {
     result_error: bool,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for DiscoveryPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("discovery-fixture")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for name in ["discover", "ordinary"] {
             context.register_tool(Arc::new(DiscoveryTool {
                 name,
@@ -442,7 +442,7 @@ struct BreakJournal {
     fail_writes: Arc<AtomicBool>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BreakJournal {
     fn id(&self) -> PluginId {
         PluginId::new("break-discovery-journal")

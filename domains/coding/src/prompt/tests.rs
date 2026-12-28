@@ -22,7 +22,7 @@ impl pi_js_plugin::JsCallbackDispatcher for OptionsDispatcher {
     async fn invoke(
         &self,
         invocation: pi_js_plugin::JsInvocation,
-        _: pi_plugin::PluginContextHandle,
+        _: pi_contract::PluginContextHandle,
     ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
         let mode = self.0.load(Ordering::SeqCst);
         let event = &invocation.payload["event"];
@@ -81,8 +81,8 @@ fn options_runtime(
             crate::WorkspaceSpec::from_cwd(cwd),
         ))
         .provider(provider)
-        .plugin(pi_plugin_read::ReadPlugin)
-        .plugin(pi_plugin_write::WritePlugin)
+        .plugin(pi_coding_tools::read::ReadPlugin)
+        .plugin(pi_coding_tools::write::WritePlugin)
         .plugin(SkillsPlugin::from_skills([SkillInfo::from_file(
             "inspect",
             "Inspect the project",
@@ -266,7 +266,7 @@ impl pi_js_plugin::JsCallbackDispatcher for ForcedSectionDeltaDispatcher {
     async fn invoke(
         &self,
         invocation: pi_js_plugin::JsInvocation,
-        _: pi_plugin::PluginContextHandle,
+        _: pi_contract::PluginContextHandle,
     ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
         let mut options = invocation.payload["event"]["systemPromptOptions"].clone();
         options["sections"]["forced_turn_delta"] = serde_json::json!("persisted behind force");
@@ -301,7 +301,7 @@ async fn forced_prompt_persists_underlying_section_deltas_without_persisting_for
             crate::WorkspaceSpec::from_cwd(directory.path()),
         ))
         .provider(plugin)
-        .plugin(pi_plugin_read::ReadPlugin)
+        .plugin(pi_coding_tools::read::ReadPlugin)
         .agent_options(AgentOptions {
             active_tools: vec!["read".into()],
             ..Default::default()
@@ -403,7 +403,7 @@ async fn hidden_read_declaration_uses_indirect_skill_instructions() {
             crate::WorkspaceSpec::from_cwd(directory.path()),
         ))
         .provider(plugin)
-        .plugin(pi_plugin_read::ReadPlugin)
+        .plugin(pi_coding_tools::read::ReadPlugin)
         .plugin(ConfiguredCodemodePlugin::new(CodemodeOptions {
             mode: CodemodeMode::Only,
             ..Default::default()
@@ -468,8 +468,8 @@ async fn resources_are_frozen_until_reload_and_prompt_options_follow_active_tool
         .provider(pi_test_support::ScriptedProviderPlugin::scripted([
             pi_test_support::ScriptedTurn::Text("done".into()),
         ]))
-        .plugin(pi_plugin_read::ReadPlugin)
-        .plugin(pi_plugin_write::WritePlugin)
+        .plugin(pi_coding_tools::read::ReadPlugin)
+        .plugin(pi_coding_tools::write::WritePlugin)
         .agent_options(AgentOptions {
             active_tools: vec!["read".to_string()],
             ..AgentOptions::default()
@@ -729,8 +729,8 @@ fn guidelines_are_ordered_and_deduplicated() {
 
 #[test]
 fn codemode_loadout_consumes_bottom_up_nested_bash_spec_in_on_and_only_modes() {
-    use pi_plugin::RegistriesBuilder;
-    use pi_plugin_bash::{BackgroundTaskRegistry, BashToolOptions, ConfiguredBashPlugin};
+    use pi_coding_tools::bash::{BackgroundTaskRegistry, BashToolOptions, ConfiguredBashPlugin};
+    use pi_contract::RegistriesBuilder;
     use pi_plugin_codemode::{CodemodeMode, CodemodeOptions, ConfiguredCodemodePlugin};
 
     let registry = Arc::new(BackgroundTaskRegistry::new());

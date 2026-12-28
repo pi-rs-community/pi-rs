@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use pi_agent::PiRuntime;
 use pi_core::{AbortHandle, AbortSignal, ModelSelection};
-use pi_runtime::PiRuntime;
 use serde_json::value::RawValue;
 use tokio::sync::watch;
 
@@ -93,7 +93,7 @@ pub(crate) enum ResolvedSessionTransition {
         locator: String,
         storage_key: String,
         log: Option<SessionStore>,
-        publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
+        publication: Option<Box<dyn pi_contract::PreparedSessionSwitch>>,
     },
     Fork {
         entry_id: String,
@@ -118,6 +118,7 @@ pub(crate) struct SessionSlot {
 
 pub(crate) struct SessionSlotInner {
     current: watch::Sender<Arc<Generation>>,
+    ring: Arc<crate::EventRingBuffer>,
     runtime_scope: std::sync::Mutex<Arc<LiveRuntimeScope>>,
     persistence: std::sync::Mutex<SessionPersistenceSnapshot>,
     owner_latch: Option<Arc<ManagedOwnerLatch>>,
@@ -191,6 +192,7 @@ impl Drop for CloseObservation<'_> {
         self.0.inner.current.send_modify(|_| {
             self.0.inner.state.closed.store(true, Ordering::Release);
         });
+        self.0.inner.ring.close();
     }
 }
 
@@ -293,9 +295,8 @@ impl ResolvedSessionTarget {
             } => {
                 if matches!(persistence, SessionPersistenceConfig::Repository) {
                     let Some(repo) = factory.session_repository() else {
-                        return Err(SessionError::Storage(
-                            "no session repository configured for persistent session creation"
-                                .to_string(),
+                        return Err(SessionError::storage(
+                            "no session repository configured for persistent session creation",
                         ));
                     };
                     if let Some(id) = &session_id {
@@ -519,11 +520,14 @@ impl SessionSlot {
         runtime_scope: Arc<LiveRuntimeScope>,
         persistence: SessionPersistenceSnapshot,
     ) -> Self {
+        session.events.mark_slot_managed();
+        let ring = session.events.ring();
         runtime_scope.enter_live(Arc::clone(&session));
         let (current, _) = watch::channel(session);
         Self {
             inner: Arc::new(SessionSlotInner {
                 current,
+                ring,
                 runtime_scope: std::sync::Mutex::new(runtime_scope),
                 persistence: std::sync::Mutex::new(persistence),
                 stop: owner_latch
@@ -562,12 +566,34 @@ impl SessionSlot {
             .clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn subscribe(&self) -> watch::Receiver<Arc<Generation>> {
         self.inner.current.subscribe()
     }
 
+    pub(crate) fn subscribe_ring(
+        &self,
+        mode: crate::CursorDeliveryMode,
+    ) -> crate::SessionEventCursor {
+        let cursor = self.inner.ring.subscribe(mode);
+        self.session().publish_initial_fallback_notice();
+        cursor
+    }
+
     pub(super) fn observe(&self) -> super::SessionObservation {
-        super::SessionObservation::new(self.subscribe(), Arc::clone(&self.inner.state))
+        super::SessionObservation::from_cursor(
+            self.subscribe_ring(crate::CursorDeliveryMode::LossyUiReset),
+            self.session(),
+        )
+    }
+
+    pub(super) fn observe_lossless(&self) -> super::SessionObservation {
+        super::SessionObservation::from_cursor(
+            self.subscribe_ring(crate::CursorDeliveryMode::LosslessBackpressured {
+                high_watermark: 2_048,
+            }),
+            self.session(),
+        )
     }
 
     pub(crate) fn submission_abort_epoch(&self) -> Arc<AtomicU64> {
@@ -649,8 +675,6 @@ impl SessionSlot {
         persistence: SessionPersistenceSnapshot,
     ) {
         self.inner.current.send_modify(|current| {
-            // Replacement owns the manager's lifecycle gate. Publish the scope
-            // only with the validated generation, never while preparing its candidate.
             *self
                 .inner
                 .runtime_scope
@@ -662,10 +686,13 @@ impl SessionSlot {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = persistence;
             *current = Arc::clone(&next);
-            self.inner.state.epoch.fetch_add(1, Ordering::Release);
+            let next_epoch = self.inner.state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            next.events.adopt_shared_ring(
+                &self.inner.ring,
+                next_epoch,
+                GenerationHandle::new(Arc::clone(&next)),
+            );
         });
-        // Wake background tasks waiting across the reload barrier strictly after
-        // G2 has finished session_start activation AND subscribers see G2.
         runtime_scope.enter_live(next);
     }
 
@@ -814,7 +841,7 @@ impl SessionSlot {
 
         current.abandon_interrupted().await?;
         self.bump_submission_abort_epoch();
-        let _session_transition = current.begin_replacement().await?;
+        let session_transition = current.begin_replacement().await?;
         let source = current.store().header();
         let id = uuid::Uuid::now_v7().to_string();
         let mut header = SessionHeader::new(id);
@@ -833,8 +860,8 @@ impl SessionSlot {
         header.parent_session_id = Some(source.id);
 
         if current.store().is_persistent() && !current.store().is_materialized() {
-            return Err(SessionError::Storage(
-                "session has not been saved yet; wait for the first assistant response".to_string(),
+            return Err(SessionError::storage(
+                "session has not been saved yet; wait for the first assistant response",
             ));
         }
 
@@ -894,11 +921,14 @@ impl SessionSlot {
         } = candidate;
         let mut scope_guard = ScopeTransitionGuard::new(Arc::clone(&next_scope));
         current_scope.close();
-        current
-            .shutdown_with(SessionShutdownEvent {
-                reason: SessionShutdownReason::Fork,
-                target_session_file,
-            })
+        session_transition
+            .commit_shutdown_with(
+                &current,
+                SessionShutdownEvent {
+                    reason: SessionShutdownReason::Fork,
+                    target_session_file,
+                },
+            )
             .await;
         next_scope.attach_to_generation(&prepared.session());
         let next = prepared.activate(start_event).await;
@@ -974,10 +1004,10 @@ impl SessionSlot {
         self.inner
             .stop
             .rotate(|| self.bump_submission_abort_epoch());
-        let _transition = current.begin_replacement().await?;
+        let transition = current.begin_replacement().await?;
         let _close = CloseObservation(self);
         self.runtime_scope_handle().close();
-        current.shutdown().await;
+        transition.commit_shutdown(&current).await;
         Ok(())
     }
 
@@ -987,10 +1017,10 @@ impl SessionSlot {
         target: SessionTarget,
         events: SessionReplacementEvents,
         initial_state: Option<SessionInitialState>,
-        publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
+        publication: Option<Box<dyn pi_contract::PreparedSessionSwitch>>,
         idle_only: bool,
     ) -> Result<(), SessionError> {
-        let _session_transition = if idle_only {
+        let session_transition = if idle_only {
             current.begin_idle_replacement()?
         } else {
             self.bump_submission_abort_epoch();
@@ -1046,7 +1076,9 @@ impl SessionSlot {
         } else {
             current_scope.close();
         }
-        current.shutdown_with(shutdown).await;
+        session_transition
+            .commit_shutdown_with(&current, shutdown)
+            .await;
         next_scope.attach_to_generation(&prepared.session());
         let next = prepared.activate(start).await;
         self.publish(next, next_scope, persistence);

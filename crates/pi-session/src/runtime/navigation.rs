@@ -1,16 +1,16 @@
 use super::Generation;
-use super::activity::{ActivityPhase, CancellationStage, SessionActivity};
+use super::activity::{ActivityPhase, CancellationStage, SessionActorHandle};
 use super::compaction::{CompactionCompleter, serialize_conversation};
 use crate::{
     AgentMessage, BranchSummaryEntry, CompactionPreparation, FileOperations,
     SessionBeforeTreeEvent, SessionContext, SessionDocument, SessionError, SessionTreeEvent,
     TreePreparation, estimate_tokens, now_ms,
 };
+use pi_agent::RuntimeCompletionRequest;
 use pi_core::{AbortHandle, AbortSignal, ContentBlock, Message, StopReason, UserMessage};
-use pi_runtime::RuntimeCompletionRequest;
 
 /// The operation gate owns this slot; every exit clears it, including errors.
-struct TreeCancellation<'a>(&'a SessionActivity);
+struct TreeCancellation<'a>(&'a SessionActorHandle);
 impl Drop for TreeCancellation<'_> {
     fn drop(&mut self) {
         self.0.clear_cancellation(CancellationStage::Boundary);
@@ -537,7 +537,7 @@ fn prepare_branch_summary_messages(
                         "role":"compactionSummary", "summary":compaction.summary,
                         "tokensBefore":compaction.tokens_before, "timestamp":record.timestamp_ms,
                     }))
-                    .map_err(SessionError::InvalidPayload)?,
+                    .map_err(SessionError::invalid_payload)?,
                 )?],
                 true,
             ),
@@ -547,7 +547,7 @@ fn prepare_branch_summary_messages(
                         "role":"branchSummary", "summary":branch.summary,
                         "fromId":branch.from_id, "timestamp":record.timestamp_ms,
                     }))
-                    .map_err(SessionError::InvalidPayload)?,
+                    .map_err(SessionError::invalid_payload)?,
                 )?],
                 true,
             ),

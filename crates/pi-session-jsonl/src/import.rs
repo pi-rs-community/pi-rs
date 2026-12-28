@@ -232,7 +232,7 @@ pub(crate) fn stage_session_import_sync(
     source: &Path,
     destination: &Path,
 ) -> Result<StagedJournal, HistoryError> {
-    stage_session_import_sync_with_policy(source, destination, SyncPolicy::Strict)
+    stage_session_import_sync_with_policy(source, destination, SyncPolicy::Boundary)
 }
 
 pub(crate) fn stage_session_import_sync_with_policy(

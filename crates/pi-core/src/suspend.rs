@@ -118,12 +118,18 @@ impl SuspendHandle {
 }
 
 impl SuspendSignal {
-    /// Returns a signal that can never be suspended.
+    /// Returns a zero-allocation singleton signal that can never be suspended.
     pub fn none() -> Self {
-        Self {
+        static NONE: OnceLock<SuspendSignal> = OnceLock::new();
+        NONE.get_or_init(|| Self {
             token: CancellationToken::new(),
             reason: Arc::new(OnceLock::new()),
-        }
+        })
+        .clone()
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.reason, &other.reason)
     }
 
     pub fn is_suspended(&self) -> bool {

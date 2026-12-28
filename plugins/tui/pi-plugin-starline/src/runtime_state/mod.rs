@@ -1,7 +1,6 @@
 //! Generation-local runtime state maintained directly by [`crate::StarlinePlugin`]'s
 //! `Plugin` lifecycle hooks (zero Ratatui dependencies).
 
-mod jsonl;
 #[cfg(feature = "ratatui")]
 mod pickers;
 mod snapshot;
@@ -13,8 +12,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use pi_contract::{ContextUsage, ModelsContext, SessionContext};
 use pi_core::{ContextBudget, Message, ModelSpec, ThinkingLevel};
-use pi_plugin::{ContextUsage, ModelsContext, SessionContext};
 
 use crate::config::StarlineConfig;
 use crate::context_breakdown::{
@@ -22,9 +21,6 @@ use crate::context_breakdown::{
 };
 use crate::probes::ProbeManager;
 
-pub use jsonl::{
-    aggregate_entries_usage, parse_workspace_preset_from_header, read_fast_git_branch,
-};
 #[cfg(feature = "ratatui")]
 pub(crate) use pickers::{ModelPickerChoices, ThinkingPickerChoices};
 pub(crate) use snapshot::now_epoch_ms;
@@ -305,7 +301,7 @@ impl StarlineRuntimeState {
                 return guard.1.clone();
             }
         }
-        let branch = read_fast_git_branch(Path::new(cwd));
+        let branch = pi_tui_kit::detect_git_branch(Path::new(cwd));
         let mut guard = self
             .fast_git_branch
             .write()
@@ -318,16 +314,28 @@ impl StarlineRuntimeState {
         &self,
         session: SessionContext,
         models: ModelsContext,
+        env_workspace_preset: Option<String>,
         git_probe_enabled: bool,
         runtime_probe_enabled: bool,
     ) {
         let model = models.current().ok().flatten();
         let thinking = models.thinking_level().ok().flatten();
         let session_name = session.name().ok().flatten();
-        let header = session.header().ok();
+        let header_workspace_preset = session
+            .header()
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+            .and_then(|val| {
+                val.get("pi-rs.workspace")
+                    .and_then(|ws| ws.get("preset").or_else(|| ws.get("name")))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let workspace_preset = env_workspace_preset.or(header_workspace_preset);
         let context_usage = session.context_usage().ok().flatten();
-        let entries = session.entries().unwrap_or_default();
-        let session_usage = session.usage().ok();
+        let usage = session.usage().unwrap_or_default();
         let cwd = session
             .directory()
             .ok()
@@ -343,11 +351,7 @@ impl StarlineRuntimeState {
             ctxs.models = Some(models);
         }
 
-        let (entry_usage, latest_cache_hit_rate) = aggregate_entries_usage(&entries);
-        let usage = session_usage.unwrap_or(entry_usage);
-        let workspace_preset = header
-            .as_deref()
-            .and_then(parse_workspace_preset_from_header);
+        let latest_cache_hit_rate = cache_hit_rate(&usage);
 
         self.mutate_snapshot(|snap| {
             if let Some(m) = model {
@@ -442,9 +446,8 @@ impl StarlineRuntimeState {
 
     pub(crate) fn on_session_tree(&self, session: &SessionContext) {
         let context_usage = session.context_usage().ok().flatten();
-        let entries = session.entries().unwrap_or_default();
-        let (entry_usage, latest_cache_hit_rate) = aggregate_entries_usage(&entries);
-        let usage = session.usage().unwrap_or(entry_usage);
+        let usage = session.usage().unwrap_or_default();
+        let latest_cache_hit_rate = cache_hit_rate(&usage);
         self.mutate_snapshot(|snap| {
             snap.usage = usage;
             snap.latest_cache_hit_rate = latest_cache_hit_rate;

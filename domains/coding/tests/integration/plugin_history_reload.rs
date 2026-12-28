@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex};
 use crate::{json_value, raw_json};
 use async_trait::async_trait;
 use pi_coding::{Config, Pi};
+use pi_contract::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+    RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
+};
 use pi_core::{
     CustomMessage, CustomMessageContent, Message, PluginId, ToolCallId, ToolExecutionMode,
     ToolResult, ToolSpec, UserMessage,
-};
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_session::{AgentMessage, Session, SessionGenerationOverlay};
 use serde_json::{Value, json, value::RawValue};
@@ -27,13 +27,13 @@ struct HistoryPlugin {
     executions: Arc<AtomicUsize>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for HistoryPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("history-fixture")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         if let Some(name) = self.version.tool_name {
             context.register_tool(Arc::new(HistoryTool {
                 name,

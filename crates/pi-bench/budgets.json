@@ -1,0 +1,46 @@
+{
+  "schema": "pi.bench.budgets.v1",
+  "description": "CI regression budgets for pi.bench.v1 suites (generous ceilings for shared GitHub Actions runners while catching O(N^2) regressions and allocation explosions).",
+  "suites": {
+    "session_stream": {
+      "stream_256_deltas_after_64_messages": {
+        "max_p95_ns": 150000000,
+        "max_allocated_bytes": 16777216
+      },
+      "stream_256_deltas_after_4096_messages": {
+        "max_p95_ns": 500000000,
+        "max_allocated_bytes": 67108864
+      },
+      "stream_256_deltas_with_rpc_and_tui_cursors": {
+        "max_p95_ns": 250000000,
+        "max_allocated_bytes": 33554432
+      },
+      "stream_tool_execution_5mb_payload_with_cursors": {
+        "max_p95_ns": 1000000000,
+        "max_allocated_bytes": 134217728
+      }
+    },
+    "session_io": {
+      "durable_append_16_retained_true": {
+        "max_p95_ns": 100000000
+      },
+      "branch_newest_50_of_16384": {
+        "max_p95_ns": 50000000
+      },
+      "compact_and_replay_10000_entries": {
+        "max_p95_ns": 2000000000
+      }
+    },
+    "tui_perf": {
+      "tui_streaming_delta_dark_256_pairs": {
+        "max_p95_ns": 25000000
+      },
+      "tui_draw_cached_frame_256_pairs": {
+        "max_p95_ns": 10000000
+      },
+      "tui_5mb_tool_payload_frame": {
+        "max_p95_ns": 50000000
+      }
+    }
+  }
+}

@@ -3,12 +3,12 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::chrome::{paint_line_with_bg, truncate_width};
-use pi_plugin::ratatui::layout::Rect;
-use pi_plugin::ratatui::style::{Color, Modifier, Style};
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::chrome::{paint_line_with_bg, truncate_width};
+use pi_tui_sdk::layout::Rect;
+use pi_tui_sdk::style::{Color, Modifier, Style};
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     PopoverOutsideClick, ThemeBgToken, ThemeToken, TuiCursor, TuiEffect, TuiHost, TuiKeyCode,
     TuiKeyEvent, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay, TuiOverlayPlacement,
     TuiOverlayUpdate,
@@ -241,7 +241,7 @@ const fn is_activity_segment(segment: StarlineSegment) -> bool {
 }
 
 fn activity_row_action(row: &ActivityRow, key: TuiKeyCode) -> Option<PopoverAction> {
-    use pi_plugin::ActivityStatus;
+    use pi_contract::ActivityStatus;
     let safe_task_id = !row.id.is_empty() && !row.id.chars().any(char::is_whitespace);
     let is_bg_task = matches!(row.kind.as_str(), "shell" | "codemode");
     match key {

@@ -5,7 +5,7 @@ struct TreeHook {
     block: bool,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for TreeHook {
     fn id(&self) -> PluginId {
         PluginId::new("tree-hook")
@@ -25,7 +25,7 @@ impl Plugin for TreeHook {
             event.signal.wait().await;
         }
         Ok(Some(SessionBeforeTreeResult {
-            summary: Some(pi_plugin::SessionTreeSummary {
+            summary: Some(pi_contract::SessionTreeSummary {
                 summary: "plugin summary".into(),
                 details: Some(crate::test_raw_json(serde_json::json!({"source":"plugin"}))),
                 usage: None,

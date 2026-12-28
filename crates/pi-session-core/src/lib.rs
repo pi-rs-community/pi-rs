@@ -8,6 +8,7 @@
 //! SQLite, Postgres, Redis, S3, or memory implement [`SessionJournal`] and
 //! [`SessionRepository`].
 
+mod arena;
 mod cache_stats;
 mod codec;
 mod journal;
@@ -24,6 +25,7 @@ mod types;
 mod usage;
 mod validation;
 
+pub use arena::{ArenaNode, CompactionCheckpoint, EntryArena, EntryId};
 pub use cache_stats::{
     CACHE_MISS_NOISE_FLOOR_TOKENS, CACHE_MISS_NOTICE_MIN_COST, CACHE_MISS_NOTICE_MIN_TOKENS,
     CACHE_TTL_MS, CACHE_WARM_USAGE_KIND, CacheMiss, CacheMissTracker, CacheWasteTotals,
@@ -54,11 +56,11 @@ pub use provenance::{
     is_seed as is_inherited_context_entry, retain_recent_turns,
 };
 pub use reducer::{
-    EffectiveLaneConfiguration, LaneOperationState, LaneReductionInput, LaneReductionResult,
-    LaneState, LaneStepState, NewestOwnEntryState, OperationTargetState, RecordLogCorruption,
-    RecordLogCorruptionReason, RecordLogSlice, TerminalFailureSource, TerminalFailureState,
-    ToolBatchCallState, ToolBatchState, reduce_lane_operation, reduce_lane_state,
-    validate_record_log,
+    EffectiveLaneConfiguration, LaneAction, LaneEffect, LaneOperationState, LaneReductionInput,
+    LaneReductionResult, LaneState, LaneStepOutcome, LaneStepState, LaneToolIntent,
+    NewestOwnEntryState, OperationTargetState, RecordLogCorruption, RecordLogCorruptionReason,
+    RecordLogSlice, TerminalFailureSource, TerminalFailureState, ToolBatchCallState,
+    ToolBatchState, reduce_lane_operation, reduce_lane_state, validate_record_log,
 };
 pub use repository::{InMemorySessionRepository, SessionRepository};
 pub use runs::{RunOutcome, RunSummary, summarize_main_lane_runs, summarize_runs};
@@ -85,7 +87,7 @@ pub fn validate_session_id(id: &str) -> Result<(), HistoryError> {
     }
 }
 
-pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;
+pub(crate) use pi_core::time::unix_timestamp_ms as now_ms;
 
 pub(crate) fn next_unique_id(_kind: &str) -> String {
     uuid::Uuid::now_v7().to_string()

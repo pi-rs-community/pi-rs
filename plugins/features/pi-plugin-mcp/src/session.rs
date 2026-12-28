@@ -6,10 +6,13 @@ mod dynamic;
 mod prepare;
 
 pub use auth::{
-    McpCredentialSnapshot, RadiusGatewayLookup, build_mcp_client_auth, programmatic_mcp_client_auth,
+    McpCredentialSnapshot, McpProviderCredentialSourceFactory, build_mcp_client_auth,
+    programmatic_mcp_client_auth,
 };
 pub use cache::{McpSessionCache, McpToolSelectionBinding};
-pub use dynamic::{DynamicMcpCandidate, DynamicMcpPreparation, DynamicMcpRegistry};
+pub use dynamic::{
+    DynamicMcpCandidate, DynamicMcpPreparation, DynamicMcpRegistry, McpServerOverlayMutation,
+};
 pub use prepare::{
     PreparedMcpSessionGeneration, ProgrammaticMcpInput, filtered_restored_mcp_selection,
     prepare_programmatic_mcp, supervise_mcp_library,

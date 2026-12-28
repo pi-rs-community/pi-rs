@@ -123,6 +123,10 @@ impl ConnectionInput {
         &self.config().name
     }
 
+    pub(super) fn is_stdio(&self) -> bool {
+        matches!(self.config().transport, crate::McpTransport::Stdio { .. })
+    }
+
     pub(super) async fn connect(
         self,
         signal: pi_core::AbortSignal,

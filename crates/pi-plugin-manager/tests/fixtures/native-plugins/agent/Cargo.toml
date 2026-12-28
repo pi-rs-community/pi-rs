@@ -8,4 +8,5 @@ rust-version = "1.100"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pi-plugin = { path = "../../../../../pi-plugin", features = ["native"] }
+pi-contract = { path = "../../../../../pi-contract" }
+pi-plugin-manager = { path = "../../../..", default-features = false, features = ["abi"] }

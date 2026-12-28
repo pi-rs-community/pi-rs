@@ -20,7 +20,11 @@ use serde_json::Value;
 use crate::config::{
     DEFAULT_EXTERNAL_PREFETCH_TIMEOUT_MS, DEFAULT_EXTERNAL_SYNC_TIMEOUT_MS, ExternalProviderConfig,
 };
-use crate::security::sanitize_prompt_text;
+use pi_plugin_memory::MemorySecurityScanner;
+
+fn sanitize_prompt_text(label: &str, content: &str) -> String {
+    MemorySecurityScanner::global().sanitize_prompt_text(label, content)
+}
 
 pub use port::{
     ExternalMemoryProvider, ExternalToolSpec, PreCompressPayload, PrefetchInput, ProviderError,
@@ -125,38 +129,34 @@ impl MemoryCoordinator {
             .unwrap_or_default()
     }
 
-    /// Initializes the external provider and caches its sanitized session-level
-    /// system prompt block. Strictly fail-open: returns an optional warning string.
+    /// Initializes the external provider and caches its sanitized session-level prompt block.
     pub(crate) async fn on_session_start(&self, ctx: &ProviderInitContext) -> Option<String> {
         let provider = self.external.as_ref()?;
         *self
             .cached_system_block
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-
-        match tokio::time::timeout(self.prefetch_timeout, provider.initialize(ctx)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                let message = format!(
-                    "External memory provider '{}' initialize failed (continuing fail-open): {error}",
-                    provider.id()
-                );
-                self.set_last_error(Some(error.to_string()));
-                return Some(message);
-            }
-            Err(_) => {
-                let message = format!(
-                    "External memory provider '{}' initialize timed out after {}ms (continuing fail-open)",
-                    provider.id(),
-                    self.prefetch_timeout.as_millis()
-                );
-                self.set_last_error(Some("initialize timeout".to_string()));
-                return Some(message);
-            }
+        if let Err(warning) = self
+            .run_timed(
+                self.prefetch_timeout,
+                provider.id(),
+                "initialize",
+                provider.initialize(ctx),
+            )
+            .await
+        {
+            return Some(warning);
         }
-
-        match tokio::time::timeout(self.prefetch_timeout, provider.system_prompt_block()).await {
-            Ok(Ok(Some(raw))) if !raw.trim().is_empty() => {
+        match self
+            .run_timed(
+                self.prefetch_timeout,
+                provider.id(),
+                "system_prompt_block",
+                provider.system_prompt_block(),
+            )
+            .await
+        {
+            Ok(Some(raw)) if !raw.trim().is_empty() => {
                 let label = format!("external-memory:{}", provider.id());
                 let sanitized = sanitize_prompt_text(&label, raw.trim());
                 let fenced = format!(
@@ -167,30 +167,10 @@ impl MemoryCoordinator {
                     .cached_system_block
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fenced);
-                self.set_last_error(None);
                 None
             }
-            Ok(Ok(_)) => {
-                self.set_last_error(None);
-                None
-            }
-            Ok(Err(error)) => {
-                let message = format!(
-                    "External memory provider '{}' system_prompt_block failed (continuing fail-open): {error}",
-                    provider.id()
-                );
-                self.set_last_error(Some(error.to_string()));
-                Some(message)
-            }
-            Err(_) => {
-                let message = format!(
-                    "External memory provider '{}' system_prompt_block timed out after {}ms (continuing fail-open)",
-                    provider.id(),
-                    self.prefetch_timeout.as_millis()
-                );
-                self.set_last_error(Some("system_prompt_block timeout".to_string()));
-                Some(message)
-            }
+            Ok(_) => None,
+            Err(warning) => Some(warning),
         }
     }
 
@@ -223,15 +203,22 @@ impl MemoryCoordinator {
         if input.user_prompt.trim().is_empty() {
             return (None, None);
         }
-        match tokio::time::timeout(self.prefetch_timeout, provider.prefetch(input)).await {
-            Ok(Ok(Some(raw))) if !raw.trim().is_empty() => {
+        match self
+            .run_timed(
+                self.prefetch_timeout,
+                provider.id(),
+                "prefetch",
+                provider.prefetch(input),
+            )
+            .await
+        {
+            Ok(Some(raw)) if !raw.trim().is_empty() => {
                 let label = format!("external-memory:{}", provider.id());
                 let sanitized = sanitize_prompt_text(&label, raw.trim());
                 let fenced = format!(
                     "<external-memory-context provider=\"{}\" scope=\"turn\">\n{sanitized}\n</external-memory-context>",
                     provider.id()
                 );
-                self.set_last_error(None);
                 (
                     Some(PromptContribution {
                         category: ContextCategory::MemoryFiles,
@@ -241,99 +228,61 @@ impl MemoryCoordinator {
                     None,
                 )
             }
-            Ok(Ok(_)) => {
-                self.set_last_error(None);
-                (None, None)
-            }
-            Ok(Err(error)) => {
-                let warning = format!(
-                    "External memory provider '{}' prefetch failed (continuing fail-open): {error}",
-                    provider.id()
-                );
-                self.set_last_error(Some(error.to_string()));
-                (None, Some(warning))
-            }
-            Err(_) => {
-                let warning = format!(
-                    "External memory provider '{}' prefetch timed out after {}ms (continuing fail-open)",
-                    provider.id(),
-                    self.prefetch_timeout.as_millis()
-                );
-                self.set_last_error(Some("prefetch timeout".to_string()));
-                (None, Some(warning))
-            }
+            Ok(_) => (None, None),
+            Err(warning) => (None, Some(warning)),
         }
     }
 
     pub(crate) async fn sync_turn(&self, payload: &TurnSyncPayload) -> Option<String> {
         let provider = self.external.as_ref()?;
-        match tokio::time::timeout(self.sync_timeout, provider.sync_turn(payload)).await {
-            Ok(Ok(())) => {
-                self.set_last_error(None);
-                None
-            }
-            Ok(Err(error)) => {
-                self.set_last_error(Some(error.to_string()));
-                Some(format!(
-                    "External memory provider '{}' sync_turn failed: {error}",
-                    provider.id()
-                ))
-            }
-            Err(_) => {
-                self.set_last_error(Some("sync_turn timeout".to_string()));
-                Some(format!(
-                    "External memory provider '{}' sync_turn timed out after {}ms",
-                    provider.id(),
-                    self.sync_timeout.as_millis()
-                ))
-            }
-        }
+        self.run_timed(
+            self.sync_timeout,
+            provider.id(),
+            "sync_turn",
+            provider.sync_turn(payload),
+        )
+        .await
+        .err()
     }
 
     pub(crate) async fn on_pre_compress(&self, payload: &PreCompressPayload) -> Option<String> {
         let provider = self.external.as_ref()?;
-        match tokio::time::timeout(LIFECYCLE_TIMEOUT, provider.on_pre_compress(payload)).await {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => {
-                self.set_last_error(Some(error.to_string()));
-                Some(format!(
-                    "External memory provider '{}' pre_compress failed: {error}",
-                    provider.id()
-                ))
-            }
-            Err(_) => {
-                self.set_last_error(Some("pre_compress timeout".to_string()));
-                Some(format!(
-                    "External memory provider '{}' pre_compress timed out",
-                    provider.id()
-                ))
-            }
-        }
+        self.run_timed(
+            LIFECYCLE_TIMEOUT,
+            provider.id(),
+            "pre_compress",
+            provider.on_pre_compress(payload),
+        )
+        .await
+        .err()
     }
 
     pub(crate) async fn on_session_end(&self, payload: &SessionEndPayload) -> Option<String> {
         let provider = self.external.as_ref()?;
         let mut warnings = Vec::new();
-        match tokio::time::timeout(LIFECYCLE_TIMEOUT, provider.on_session_end(payload)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warnings.push(format!("session_end failed: {error}")),
-            Err(_) => warnings.push("session_end timed out".to_string()),
+        if let Err(w) = self
+            .run_timed(
+                LIFECYCLE_TIMEOUT,
+                provider.id(),
+                "session_end",
+                provider.on_session_end(payload),
+            )
+            .await
+        {
+            warnings.push(w);
         }
-        match tokio::time::timeout(LIFECYCLE_TIMEOUT, provider.shutdown()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => warnings.push(format!("shutdown failed: {error}")),
-            Err(_) => warnings.push("shutdown timed out".to_string()),
+        if let Err(w) = self
+            .run_timed(
+                LIFECYCLE_TIMEOUT,
+                provider.id(),
+                "shutdown",
+                provider.shutdown(),
+            )
+            .await
+        {
+            warnings.push(w);
         }
-        if warnings.is_empty() {
-            None
-        } else {
-            let joined = warnings.join("; ");
-            self.set_last_error(Some(joined.clone()));
-            Some(format!(
-                "External memory provider '{}': {joined}",
-                provider.id()
-            ))
-        }
+        (!warnings.is_empty()).then(|| warnings.join("; "))
     }
 
     pub(crate) async fn call_tool(&self, name: &str, args: Value) -> Result<Value, ProviderError> {
@@ -342,9 +291,36 @@ impl MemoryCoordinator {
             .as_ref()
             .ok_or_else(|| ProviderError::ToolNotFound(name.to_string()))?;
         let timeout = self.sync_timeout.max(self.prefetch_timeout);
-        match tokio::time::timeout(timeout, provider.call_tool(name, args)).await {
-            Ok(result) => result,
-            Err(_) => Err(ProviderError::Timeout),
+        tokio::time::timeout(timeout, provider.call_tool(name, args))
+            .await
+            .map_err(|_| ProviderError::Timeout)?
+    }
+
+    async fn run_timed<T>(
+        &self,
+        timeout: Duration,
+        provider_id: &str,
+        op: &str,
+        fut: impl std::future::Future<Output = Result<T, ProviderError>>,
+    ) -> Result<T, String> {
+        match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok(val)) => {
+                self.set_last_error(None);
+                Ok(val)
+            }
+            Ok(Err(err)) => {
+                self.set_last_error(Some(err.to_string()));
+                Err(format!(
+                    "External memory provider '{provider_id}' {op} failed (continuing fail-open): {err}"
+                ))
+            }
+            Err(_) => {
+                self.set_last_error(Some(format!("{op} timeout")));
+                Err(format!(
+                    "External memory provider '{provider_id}' {op} timed out after {}ms (continuing fail-open)",
+                    timeout.as_millis()
+                ))
+            }
         }
     }
 

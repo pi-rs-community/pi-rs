@@ -6,8 +6,7 @@ use crate::{
     SharedSessionRecord, UsageAttribution,
 };
 use async_trait::async_trait;
-use pi_core::{AbortSignal, AssistantMessage, CustomMessageContent, CustomMessageInput, Usage};
-use pi_plugin::{
+use pi_contract::{
     CompactOptions, CustomEntryInput, CustomEntryReceipt, DirectCompletionRequest, ForkOptions,
     IsolatedFollowUpReceipt, IsolatedMessageReceipt, IsolatedSessionId, IsolatedSessionOutcome,
     IsolatedSessionRequest, IsolatedSessionTurnId, MessageDelivery, NavigateTreeOptions,
@@ -15,6 +14,7 @@ use pi_plugin::{
     PluginContextScope, SendMessageOptions, SendUserMessageOptions, SessionContextAccess,
     SessionEntryKind, SessionEntryView, SessionSnapshot, SessionUsageAdjustment,
 };
+use pi_core::{AbortSignal, AssistantMessage, CustomMessageContent, CustomMessageInput, Usage};
 use serde::Serialize;
 use serde_json::json;
 use serde_json::value::RawValue;
@@ -24,16 +24,16 @@ use std::sync::Arc;
 
 #[async_trait]
 impl SessionContextAccess for PiPluginContext {
-    fn execution_origin(&self) -> Result<pi_plugin::SessionExecutionOrigin, PluginContextError> {
+    fn execution_origin(&self) -> Result<pi_contract::SessionExecutionOrigin, PluginContextError> {
         Ok(self.session()?.runtime().execution_origin())
     }
 
     fn upgrade_to_scope(
         &self,
         _scope: PluginContextScope,
-    ) -> Result<pi_plugin::ScopeContext, PluginContextError> {
+    ) -> Result<pi_contract::ScopeContext, PluginContextError> {
         let session = self.session()?;
-        if session.runtime().execution_origin() != pi_plugin::SessionExecutionOrigin::User {
+        if session.runtime().execution_origin() != pi_contract::SessionExecutionOrigin::User {
             return Err(PluginContextError::Unavailable(
                 "runtime scope upgrade is only available in user sessions".into(),
             ));
@@ -46,9 +46,9 @@ impl SessionContextAccess for PiPluginContext {
     async fn run_ephemeral(
         &self,
         _scope: PluginContextScope,
-        request: pi_plugin::EphemeralSessionRequest,
+        request: pi_contract::EphemeralSessionRequest,
         signal: AbortSignal,
-    ) -> Result<pi_plugin::EphemeralSessionOutcome, PluginContextError> {
+    ) -> Result<pi_contract::EphemeralSessionOutcome, PluginContextError> {
         self.session()?
             .runtime()
             .run_ephemeral(request, signal)
@@ -133,7 +133,7 @@ impl SessionContextAccess for PiPluginContext {
         Ok((queue.steering, queue.follow_up))
     }
 
-    fn context_usage(&self) -> Result<Option<pi_plugin::ContextUsage>, PluginContextError> {
+    fn context_usage(&self) -> Result<Option<pi_contract::ContextUsage>, PluginContextError> {
         self.session()?.context_usage().map_err(context_failed)
     }
 
@@ -333,11 +333,11 @@ impl SessionContextAccess for PiPluginContext {
         Ok(self.session()?.runtime().tool_specs())
     }
 
-    fn all_tool_infos(&self) -> Result<Vec<pi_plugin::ToolInfo>, PluginContextError> {
+    fn all_tool_infos(&self) -> Result<Vec<pi_contract::ToolInfo>, PluginContextError> {
         Ok(self.session()?.runtime().tool_infos())
     }
 
-    fn commands(&self) -> Result<Vec<pi_plugin::CommandSpec>, PluginContextError> {
+    fn commands(&self) -> Result<Vec<pi_contract::CommandSpec>, PluginContextError> {
         Ok(self.session()?.runtime().command_specs())
     }
 
@@ -367,7 +367,7 @@ impl SessionContextAccess for PiPluginContext {
     }
 
     fn shutdown(&self) -> Result<(), PluginContextError> {
-        if self.mode != pi_plugin::PresentationMode::Rpc
+        if self.mode != pi_contract::PresentationMode::Rpc
             && let Ok(session) = self.managed_session()
         {
             session.abort();
@@ -424,7 +424,7 @@ impl SessionContextAccess for PiPluginContext {
                 .await
         };
         match result {
-            Err(crate::SessionError::InvalidPayload(message)) => {
+            Err(crate::SessionError::History(crate::HistoryError::InvalidPayload(message))) => {
                 generation.notify_plugin(message, NoticeLevel::Error);
                 Ok(())
             }
@@ -560,7 +560,7 @@ impl SessionContextAccess for PiPluginContext {
         let state = runtime.agent().state();
         runtime
             .complete(
-                pi_runtime::RuntimeCompletionRequest {
+                pi_agent::RuntimeCompletionRequest {
                     system_prompt: request.system_prompt,
                     messages: request.messages,
                     model: request.model,
@@ -578,7 +578,7 @@ impl SessionContextAccess for PiPluginContext {
 
     fn isolated_fork_point(
         &self,
-    ) -> Result<Option<pi_plugin::IsolatedForkPoint>, PluginContextError> {
+    ) -> Result<Option<pi_contract::IsolatedForkPoint>, PluginContextError> {
         self.session()?
             .isolated_fork_point()
             .map_err(context_failed)
@@ -740,14 +740,14 @@ impl SessionContextAccess for PiPluginContext {
         &self,
         _scope: PluginContextScope,
         id: IsolatedSessionId,
-    ) -> Result<pi_plugin::IsolatedSessionProgressSubscription, PluginContextError> {
+    ) -> Result<pi_contract::IsolatedSessionProgressSubscription, PluginContextError> {
         self.managed_session()?.children().subscribe_progress(&id)
     }
 
     fn publish_activity(
         &self,
         _scope: PluginContextScope,
-        activity: pi_plugin::ActivitySnapshot,
+        activity: pi_contract::ActivitySnapshot,
     ) -> Result<(), PluginContextError> {
         self.session()?.publish_activity(activity);
         Ok(())
@@ -756,7 +756,7 @@ impl SessionContextAccess for PiPluginContext {
     fn clear_activity(
         &self,
         _scope: PluginContextScope,
-        id: pi_plugin::ActivityId,
+        id: pi_contract::ActivityId,
     ) -> Result<(), PluginContextError> {
         self.session()?.clear_activity(id);
         Ok(())
@@ -838,7 +838,7 @@ impl SessionContextAccess for PiPluginContext {
     async fn switch_prepared_session(
         &self,
         scope: PluginContextScope,
-        prepared: Box<dyn pi_plugin::PreparedSessionSwitch>,
+        prepared: Box<dyn pi_contract::PreparedSessionSwitch>,
     ) -> Result<PluginContextReplacement, PluginContextError> {
         require_command(scope, "switchSession")?;
         let session = self.managed_session()?;
@@ -912,7 +912,9 @@ fn delivery_queue(delivery: MessageDelivery) -> QueueKind {
 
 fn delivery_failed(error: crate::SessionError) -> PluginContextError {
     match error {
-        crate::SessionError::InvalidPayload(message) => PluginContextError::Invalid(message),
+        crate::SessionError::History(crate::HistoryError::InvalidPayload(message)) => {
+            PluginContextError::Invalid(message)
+        }
         error => context_failed(error),
     }
 }

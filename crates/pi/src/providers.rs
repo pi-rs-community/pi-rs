@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use pi_core::{ModelId, ModelSelection, ProviderId};
-use pi_plugin::ProviderPlugin;
+use pi_provider_core::ProviderPlugin;
 #[cfg(any(feature = "anthropic", feature = "openai"))]
-use pi_provider::{HttpTransport, ReqwestTransport, ReqwestTransportConfig};
+use pi_provider_core::{HttpTransport, ReqwestTransport, ReqwestTransportConfig};
 
 use crate::agent::AgentBuilder;
 #[cfg(any(
@@ -82,11 +82,11 @@ pub mod anthropic {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection, PluginId, ProviderId};
-    use pi_plugin::{Provider, ProviderPlugin, ProviderRegisterContext};
-    use pi_plugin_anthropic::{
+    use pi_provider_core::{HttpTransport, ReqwestTransportConfig};
+    use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
+    use pi_wire_anthropic::{
         AnthropicCompatibleConfig, AnthropicCompatibleProvider, AnthropicPlugin,
     };
-    use pi_provider::{HttpTransport, ReqwestTransportConfig};
 
     use super::{build_transport, read_nonempty_env};
     use crate::agent::AgentBuilder;
@@ -100,13 +100,13 @@ pub mod anthropic {
         provider: Arc<dyn Provider>,
     }
 
-    #[pi_plugin::provider_plugin]
+    #[pi_provider_core::provider_plugin]
     impl ProviderPlugin for CustomEndpointAnthropicPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("anthropic-custom-endpoint-provider")
         }
 
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_provider(Arc::clone(&self.provider))
         }
     }
@@ -121,7 +121,8 @@ pub mod anthropic {
         /// Creates an isolated Anthropic client with an explicit API key (zero disk, zero env).
         pub fn new(api_key: impl Into<String>) -> Self {
             let api_key = api_key.into();
-            let transport: Arc<dyn HttpTransport> = Arc::new(pi_provider::ReqwestTransport::new());
+            let transport: Arc<dyn HttpTransport> =
+                Arc::new(pi_provider_core::ReqwestTransport::new());
             Self {
                 factory: Arc::new(move || {
                     Ok(Arc::new(AnthropicPlugin::with_api_key_and_transport(
@@ -137,7 +138,7 @@ pub mod anthropic {
         pub fn from_env() -> Result<Self, PiError> {
             if let Ok(token) = read_nonempty_env("ANTHROPIC_OAUTH_TOKEN") {
                 let transport: Arc<dyn HttpTransport> =
-                    Arc::new(pi_provider::ReqwestTransport::new());
+                    Arc::new(pi_provider_core::ReqwestTransport::new());
                 return Ok(Self {
                     factory: Arc::new(move || {
                         Ok(Arc::new(AnthropicPlugin::new_isolated_with_transport(
@@ -239,11 +240,11 @@ pub mod openai {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection, PluginId};
-    use pi_plugin::{Provider, ProviderPlugin, ProviderRegisterContext};
-    use pi_plugin_openai::{
+    use pi_provider_core::{HttpTransport, ReqwestTransportConfig};
+    use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
+    use pi_wire_openai::{
         OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider, openai_models,
     };
-    use pi_provider::{HttpTransport, ReqwestTransportConfig};
 
     use super::{build_transport, read_nonempty_env};
     use crate::agent::AgentBuilder;
@@ -257,13 +258,13 @@ pub mod openai {
         provider: Arc<dyn Provider>,
     }
 
-    #[pi_plugin::provider_plugin]
+    #[pi_provider_core::provider_plugin]
     impl ProviderPlugin for IsolatedOpenAiPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("openai-provider")
         }
 
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_provider(Arc::clone(&self.provider))?;
             for model in openai_models() {
                 context.register_model(model)?;
@@ -372,9 +373,9 @@ pub mod openai_compatible {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection, ProviderId};
-    use pi_plugin::ProviderPlugin;
-    use pi_plugin_openai::{OpenAiCompatibleConfig, OpenAiCompatiblePlugin};
-    use pi_provider::{HttpTransport, ReqwestTransportConfig};
+    use pi_provider_core::ProviderPlugin;
+    use pi_provider_core::{HttpTransport, ReqwestTransportConfig};
+    use pi_wire_openai::{OpenAiCompatibleConfig, OpenAiCompatiblePlugin};
 
     use super::build_transport;
     use crate::agent::AgentBuilder;
@@ -482,9 +483,9 @@ pub mod google {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection};
-    use pi_plugin::ProviderPlugin;
-    use pi_plugin_google::GooglePlugin;
-    use pi_provider::HttpTransport;
+    use pi_provider_core::HttpTransport;
+    use pi_provider_core::ProviderPlugin;
+    use pi_wire_cloud::GooglePlugin;
 
     use super::read_nonempty_env;
     use crate::agent::AgentBuilder;
@@ -502,7 +503,8 @@ pub mod google {
     impl Client {
         pub fn new(api_key: impl Into<String>) -> Result<Self, PiError> {
             let key = api_key.into();
-            let transport: Arc<dyn HttpTransport> = Arc::new(pi_provider::ReqwestTransport::new());
+            let transport: Arc<dyn HttpTransport> =
+                Arc::new(pi_provider_core::ReqwestTransport::new());
             let _ = GooglePlugin::new_with_transport(Some(key.clone()), Arc::clone(&transport))?;
             Ok(Self {
                 factory: Arc::new(move || {
@@ -530,9 +532,9 @@ pub mod openrouter {
     use std::sync::Arc;
 
     use pi_core::{ModelId, ModelSelection};
-    use pi_plugin::ProviderPlugin;
-    use pi_plugin_openrouter::OpenRouterPlugin;
-    use pi_provider::HttpTransport;
+    use pi_provider_catalog::openrouter::OpenRouterPlugin;
+    use pi_provider_core::HttpTransport;
+    use pi_provider_core::ProviderPlugin;
 
     use super::read_nonempty_env;
     use crate::agent::AgentBuilder;
@@ -547,7 +549,8 @@ pub mod openrouter {
     impl Client {
         pub fn new(api_key: impl Into<String>) -> Result<Self, PiError> {
             let key = api_key.into();
-            let transport: Arc<dyn HttpTransport> = Arc::new(pi_provider::ReqwestTransport::new());
+            let transport: Arc<dyn HttpTransport> =
+                Arc::new(pi_provider_core::ReqwestTransport::new());
             let _ =
                 OpenRouterPlugin::new_with_transport(Some(key.clone()), Arc::clone(&transport))?;
             Ok(Self {
@@ -575,13 +578,13 @@ pub mod openrouter {
 mod catalog_router {
     use std::sync::Arc;
 
+    use pi_agent::ResourceDiagnostic;
     use pi_core::ProviderId;
-    use pi_provider::{
+    use pi_provider_catalog::{BuiltinProviderSet, ProviderCatalogConfig};
+    use pi_provider_core::{
         CredentialRepository, CredentialStore, EnvLookup, ReqwestTransportConfig, StoredCredential,
         process_env_lookup,
     };
-    use pi_provider_catalog::{BuiltinProviderSet, ProviderCatalogConfig};
-    use pi_runtime::ResourceDiagnostic;
     use serde_json::Value;
 
     use crate::agent::{AgentBuilder, IntoModelSelection};

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use chrono::{DateTime, Datelike, Local, Timelike};
-use pi_plugin::{SemanticColor, StyleColor};
+use pi_contract::{SemanticColor, StyleColor};
 
 use crate::config::{TidyConfig, TidyMessageBorderColors};
 use crate::icons::tool_kind_name;

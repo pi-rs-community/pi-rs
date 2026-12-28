@@ -20,22 +20,23 @@ pub mod providers;
 mod tool;
 
 pub use agent::{
-    Agent, AgentBuilder, AgentSessionHandle, IntoModelSelection, PromptResponse, SessionBuilder,
+    Agent, AgentBuilder, AgentSessionHandle, IntoModelSelection, PromptResponse, PromptStream,
+    PromptStreamEvent, SessionBuilder,
 };
 pub use error::PiError;
 pub use harness::{AgentHarness, AgentHarnessBuilder, GenerationBuilder};
+pub use pi_agent::{
+    PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt, SystemPromptFactory,
+    SystemPromptRenderer,
+};
+pub use pi_contract::{Plugin, Tool, ToolContext, ToolError, ToolResult};
 pub use pi_core::{
     Environment, EnvironmentBuilder, ModelId, ModelSelection, ProviderId, ThinkingLevel, Usage,
 };
 pub use pi_macros::tool;
-pub use pi_plugin::{Plugin, ProviderPlugin, Tool, ToolContext, ToolError, ToolResult};
-pub use pi_provider::{
-    CredentialRepository, CredentialStore, EnvLookup, ReqwestTransportConfig, StoredCredential,
-    map_env_lookup, process_env_lookup,
-};
-pub use pi_runtime::{
-    PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt, SystemPromptFactory,
-    SystemPromptRenderer,
+pub use pi_provider_core::{
+    CredentialRepository, CredentialStore, EnvLookup, ProviderPlugin, ReqwestTransportConfig,
+    StoredCredential, map_env_lookup, process_env_lookup,
 };
 pub use pi_session::{
     AllocatedSessionTarget, CommitDurability, CommitReceipt, CreateSessionOptions,
@@ -59,18 +60,17 @@ pub mod core {
 
 /// Low-level plugin contracts, contexts, and registries for custom domain hosts.
 pub mod plugin {
-    pub use pi_plugin::*;
+    pub use pi_contract::*;
 }
 
-/// Vendor-neutral transport, SSE, OAuth, and credential repository primitives.
+/// Vendor-neutral provider contracts, transport, SSE, OAuth, and credential primitives.
 pub mod provider {
-    pub use pi_provider::*;
+    pub use pi_provider_core::*;
 }
 
 /// Low-level runtime generation primitives and queue modes for custom domain hosts.
 pub mod runtime {
-    pub use pi_agent::{AgentOptions, QueueMode};
-    pub use pi_runtime::*;
+    pub use pi_agent::*;
 }
 
 /// Low-level session management, compaction, shell, and recovery ports for custom domain hosts.
@@ -95,7 +95,7 @@ pub mod subagents {
 
 #[cfg(feature = "tool-images")]
 pub mod tool_images {
-    pub use pi_plugin_tool_images::*;
+    pub use pi_media::plugin::*;
 }
 
 #[cfg(feature = "skills")]
@@ -116,17 +116,19 @@ pub mod prelude {
     pub use crate::SubagentProfile;
     pub use crate::{
         Agent, AgentBuilder, AgentSessionHandle, Environment, HistoryError, IntoModelSelection,
-        Json, PiError, PromptResponse, SessionHeader, SessionJournal, SessionLocation,
-        ThinkingLevel, ToolContext, ToolFn, ToolResult,
+        Json, PiError, PromptResponse, PromptStream, PromptStreamEvent, SessionHeader,
+        SessionJournal, SessionLocation, ThinkingLevel, ToolContext, ToolFn, ToolResult,
     };
 }
 
 #[doc(hidden)]
 pub mod __macro_support {
     pub use async_trait::async_trait;
+    pub use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
     pub use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-    pub use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
     pub use serde_json::value::RawValue;
 
-    pub use crate::tool::{EmptyToolArgs, IntoToolOutput, build_tool_spec, parse_tool_args};
+    pub use crate::tool::{
+        EmptyToolArgs, IntoToolOutput, build_tool_spec, parse_tool_args, validate_tool_args,
+    };
 }

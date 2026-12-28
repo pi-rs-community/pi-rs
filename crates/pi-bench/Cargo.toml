@@ -51,15 +51,13 @@ serde_json.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
-pi-plugin.workspace = true
+pi-contract.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
 pi-js-plugin.workspace = true
-pi-plugin-find.workspace = true
-pi-plugin-grep.workspace = true
+pi-coding-tools.workspace = true
 pi-plugin-skills.workspace = true
 pi-rpc.workspace = true
-pi-runtime.workspace = true
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
 pi-test-support.workspace = true

@@ -7,18 +7,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::CreateSessionOptionsWorkspaceExt;
 use async_trait::async_trait;
 use pi::SessionManager;
 use pi::session::{CreateSessionOptions, PluginContextBinding, Session, SessionGenerationOverlay};
+use pi_contract::PresentationMode;
 use pi_core::ModelCost;
-use pi_plugin::PresentationMode;
 use pi_plugin_budget::{BudgetCheckRequest, BudgetService};
 use pi_plugin_memory::{
     DreamExecutionHint, DreamHostFactory, DreamRunRequest, DreamService, DreamSessionHost,
     WikiDreamRunOutput, WikiMemoryError, WikiMemoryStore, load_wiki_memory_config,
 };
 use pi_settings::SettingsManager;
-use pi_workspace::CreateSessionOptionsWorkspaceExt;
 use serde_json::Value;
 
 use crate::{Config, ProductSessionFactory, ProjectTrustService, load_offline_model_catalog};

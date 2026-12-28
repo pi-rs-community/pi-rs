@@ -9,14 +9,14 @@ use pi::session::{
     CompactionEntry, CompactionReason, CompactionSettings, ModelChangeEntry, Session, SessionEntry,
     SessionHeader,
 };
+use pi_contract::{
+    Plugin, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionPluginContext,
+};
 use pi_core::{
     AssistantMessage, Message, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata,
     StopReason, StreamEvent, Usage, UserMessage,
 };
-use pi_plugin::{
-    Plugin, ProviderPlugin, ProviderRegisterContext, SessionBeforeCompactEvent,
-    SessionBeforeCompactResult, SessionPluginContext,
-};
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_settings::{SettingsContext, SettingsManager};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{Value, json};
@@ -27,7 +27,7 @@ type Preparations = Arc<Mutex<Vec<SessionBeforeCompactEvent>>>;
 
 struct Capture(Preparations);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for Capture {
     fn id(&self) -> PluginId {
         "compaction-settings-capture".into()
@@ -37,7 +37,7 @@ impl Plugin for Capture {
         &self,
         _context: &SessionPluginContext,
         event: &SessionBeforeCompactEvent,
-    ) -> Result<Option<SessionBeforeCompactResult>, pi_plugin::PluginError> {
+    ) -> Result<Option<SessionBeforeCompactResult>, pi_contract::PluginError> {
         self.0.lock().unwrap().push(event.clone());
         Ok(Some(SessionBeforeCompactResult {
             cancel: false,
@@ -58,13 +58,13 @@ impl Plugin for Capture {
 
 struct Catalog;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for Catalog {
     fn id(&self) -> PluginId {
         "compaction-settings-catalog".into()
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         for (id, window) in [("small", 4000), ("family/big", 10000)] {
             let mut model = ModelSpec::new("scripted", id, id, "scripted");
             model.context_window = window;

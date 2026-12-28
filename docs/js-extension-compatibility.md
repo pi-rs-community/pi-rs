@@ -168,7 +168,7 @@ input queue overflowing also cancels it; Ctrl+C/Ctrl+D remain available. Cancell
 do not click through to app controls, and replies from replaced mounts cannot steal focus. These
 deadline/cancellation rules are host additions to Pi's synchronous mouse callback contract.
 
-See [the shared plugin UI contract](plugin-ui.md) for usage and deliberate API changes.
+See [the shared TUI and presentation architecture](architecture/tui.md) for usage and deliberate API changes.
 
 The provider registration surface supports both `pi.registerProvider(name, config)` and the full
 `pi.registerProvider(provider)` object overload with `name`, `baseUrl`, `apiKey`, `api`, `headers`,

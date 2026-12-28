@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::models::ModelsPlugin;
+use pi_agent::PiRuntime;
 use pi_core::{AbortHandle, ModelId, ProviderId};
-use pi_plugin_models::ModelsPlugin;
-use pi_provider::AuthCredentialSource;
-use pi_runtime::PiRuntime;
+use pi_provider_core::AuthCredentialSource;
 use pi_session::InitialModelRequest;
 use serde::Serialize;
 
@@ -185,8 +185,8 @@ async fn check_inner(
     }
     if credential.is_none() {
         let default_radius_gateway = config
-            .lookup_env(pi_plugin_gateways::radius::ENV_RADIUS_GATEWAY)
-            .map(|url| pi_plugin_gateways::radius::normalize_radius_gateway_url(&url));
+            .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
+            .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
         let refresher = Arc::new(BuiltinOAuthRefresher::new(
             radius_gateways,
             default_radius_gateway,

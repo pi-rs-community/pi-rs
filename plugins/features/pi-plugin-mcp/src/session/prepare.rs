@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use pi_provider::CredentialRepository;
+use pi_provider_core::CredentialRepository;
 use pi_session::{
     GenerationFreshness, LiveRuntimeScopeId, RestoredSessionConfiguration, RestoredToolSelection,
     SessionError, SessionGenerationOverlay, ToolSelectionAvailability,
@@ -23,7 +23,7 @@ pub struct ProgrammaticMcpInput<'a> {
 }
 
 pub struct PreparedMcpSessionGeneration {
-    pub plugin: Option<Arc<dyn pi_plugin::Plugin>>,
+    pub plugin: Option<Arc<dyn pi_contract::Plugin>>,
     pub freshness: Option<Arc<dyn GenerationFreshness>>,
     pub tool_selection: BTreeMap<String, ToolSelectionAvailability>,
     pub selection_binding: McpToolSelectionBinding,

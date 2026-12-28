@@ -17,7 +17,11 @@ use super::entries::{MemoryMutationOperation, MemoryResult, MutationAction, fail
 use crate::config::{HermesMemoryConfig, char_len, char_prefix};
 use crate::model::{MemoryTarget, StoreError};
 use crate::review::execution::HermesRunKind;
-use crate::security::scan_content;
+use pi_plugin_memory::MemorySecurityScanner;
+
+fn scan_content(content: &str) -> Result<(), String> {
+    MemorySecurityScanner::global().scan_content(content)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -197,6 +201,7 @@ impl ApprovalQueue {
         Ok(entries)
     }
 
+    #[cfg(test)]
     pub(crate) fn count(&self) -> Result<usize, StoreError> {
         Ok(self.list()?.len())
     }
@@ -392,7 +397,6 @@ fn compact_preview(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core_memory::FailureOptions;
 
     #[test]
     fn should_stage_matches_write_approval_and_background_delete_gate_matrix() {
@@ -411,9 +415,6 @@ mod tests {
                 action: MutationAction::Add,
                 content: Some("fact".to_string()),
                 old_text: None,
-                category: None,
-                failure_reason: None,
-                project: None,
             }],
         };
         let destructive_batch = PendingMemoryRequest::Batch {
@@ -422,17 +423,11 @@ mod tests {
                     action: MutationAction::Add,
                     content: Some("new fact".to_string()),
                     old_text: None,
-                    category: None,
-                    failure_reason: None,
-                    project: None,
                 },
                 MemoryMutationOperation {
                     action: MutationAction::Remove,
                     content: None,
                     old_text: Some("old fact".to_string()),
-                    category: None,
-                    failure_reason: None,
-                    project: None,
                 },
             ],
         };
@@ -508,18 +503,10 @@ mod tests {
         let store = CoreMemoryStore::load(dir.path(), HermesMemoryConfig::default())
             .expect("load core memory");
         store
-            .add(
-                MemoryTarget::Memory,
-                "Old fact alpha",
-                FailureOptions::default(),
-            )
+            .add(MemoryTarget::Memory, "Old fact alpha")
             .expect("seed alpha");
         store
-            .add(
-                MemoryTarget::Memory,
-                "Old fact beta",
-                FailureOptions::default(),
-            )
+            .add(MemoryTarget::Memory, "Old fact beta")
             .expect("seed beta");
 
         let fp = store
@@ -593,11 +580,7 @@ mod tests {
             .expect("stage third");
         // External write changes fingerprint
         store
-            .add(
-                MemoryTarget::Memory,
-                "External concurrent fact",
-                FailureOptions::default(),
-            )
+            .add(MemoryTarget::Memory, "External concurrent fact")
             .expect("external add");
         let (_, conflict) = store
             .approval()

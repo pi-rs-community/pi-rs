@@ -1,6 +1,6 @@
 //! Structured subagent & background-delegate notice extraction matching `messages/extension-notice.ts`.
 
-use pi_plugin::SemanticColor;
+use pi_contract::SemanticColor;
 use serde_json::Value;
 
 /// Custom message type emitted when background delegate runs finish (`billion-context`).

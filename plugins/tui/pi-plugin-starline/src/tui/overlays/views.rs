@@ -1,13 +1,13 @@
 //! Picker row builders and detail-view line formatters for [`super::PillPopoverOverlay`].
 
-use pi_plugin::ActivityStatus;
-use pi_plugin::ratatui::chrome::truncate_width;
-use pi_plugin::ratatui::style::Modifier;
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{ThemeToken, TuiHost};
+use pi_contract::ActivityStatus;
+use pi_tui_sdk::chrome::truncate_width;
+use pi_tui_sdk::style::Modifier;
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{ThemeToken, TuiHost};
 use unicode_width::UnicodeWidthStr;
 
-use pi_tui_support::format::format_elapsed_secs as format_elapsed;
+use pi_tui_kit::format::format_elapsed_secs as format_elapsed;
 
 use crate::config::StarlineSegment;
 use crate::context_breakdown::{

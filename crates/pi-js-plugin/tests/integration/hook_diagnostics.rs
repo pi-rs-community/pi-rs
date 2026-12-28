@@ -4,14 +4,14 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{
+    AgentActivityOutcome, BoundaryContextPreview, PluginContextHandle, PluginDriver,
+    RegistriesBuilder, SessionDispatchContext, SessionIdentity, ToolCallEvent, UserBashEvent,
+};
 use pi_core::{AbortHandle, AgentContext, AssistantMessage, RunId, ToolCall};
 use pi_js_plugin::{
     JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsGenerationManifest,
     JsHookSnapshot, JsInvocation, JsPluginGeneration,
-};
-use pi_plugin::{
-    AgentActivityOutcome, BoundaryContextPreview, PluginContextHandle, PluginDriver,
-    RegistriesBuilder, SessionDispatchContext, SessionIdentity, ToolCallEvent, UserBashEvent,
 };
 use serde_json::{Value, json};
 
@@ -76,6 +76,7 @@ fn driver(hook: &'static str, invalid: Option<Value>) -> (PluginDriver, Arc<Disp
         JsGenerationManifest {
             generation_id: "diagnostics".into(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "coordinator".into(),
                 tools: vec![],
@@ -206,7 +207,7 @@ async fn tool_call_failure_propagates_without_an_extra_extension_error() {
             &RunId::new("run"),
             &signal,
             ToolCallEvent {
-                assistant_message,
+                assistant_message: Arc::new(assistant_message),
                 tool_call: ToolCall::new("call", "tool", raw_json(json!({}))),
                 validated_args: raw_json(json!({})),
                 context: Arc::new(AgentContext {
@@ -221,7 +222,7 @@ async fn tool_call_failure_propagates_without_an_extra_extension_error() {
         .unwrap_err();
     assert_eq!(error.diagnostic_message(), "fixture boom");
     assert!(
-        matches!(error, pi_plugin::PluginError::Hook { ref plugin_id, source_path: Some(ref path), .. }
+        matches!(error, pi_contract::PluginError::Hook { ref plugin_id, source_path: Some(ref path), .. }
         if plugin_id.as_str() == "bad" && path == "/extensions/bad.ts")
     );
     assert_eq!(*dispatcher.calls.lock().unwrap(), ["bad"]);

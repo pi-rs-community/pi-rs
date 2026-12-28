@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
+use pi_contract::{Plugin, RegisterContext};
 use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
-use pi_plugin::{Plugin, RegisterContext};
-use pi_runtime::PiRuntime;
 use pi_test_support::ScriptedProviderPlugin;
 
 use super::*;
@@ -14,7 +14,7 @@ use crate::{
     SessionManager, SessionManagerError, SessionOptions, SessionPluginContext, SessionReplacement,
     SessionRepository,
 };
-use pi_plugin::PluginContextError;
+use pi_contract::PluginContextError;
 
 #[derive(Clone)]
 struct TestFactory {
@@ -239,7 +239,7 @@ impl PreparedSwitchProbe {
     }
 }
 
-impl pi_plugin::PreparedSessionSwitch for PreparedSwitchProbe {
+impl pi_contract::PreparedSessionSwitch for PreparedSwitchProbe {
     fn path(&self) -> &std::path::Path {
         &self.path
     }
@@ -324,13 +324,13 @@ impl SessionGenerationFactory for ActivationFactory {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for OverlayPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("session-overlay")
     }
 
-    fn register(&self, _context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, _context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         Ok(())
     }
 }
@@ -344,7 +344,7 @@ impl LifecyclePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for LifecyclePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("runtime-lifecycle")
@@ -641,7 +641,7 @@ async fn new_and_resume_publish_only_after_ordered_lifecycle_transition() {
         ))
         .await
         .unwrap();
-    let mut changes = session.subscribe();
+    let mut changes = session.subscribe_generations();
     let first = session.current();
     first.store().materialize().await.unwrap();
 
@@ -1367,13 +1367,13 @@ async fn reload_rebuilds_the_whole_session_and_manager_shutdown_is_idempotent() 
 
 #[tokio::test]
 async fn plugin_call_before_first_publication_waits_then_succeeds() {
-    use pi_plugin::{
+    use pi_contract::{
         IsolatedSessionOptions, IsolatedSessionRequest, PresentationMode, SessionContextAccess,
     };
     use pi_test_support::ScriptedTurn;
 
     type LaunchedChildHandle =
-        tokio::task::JoinHandle<Result<pi_plugin::IsolatedSessionId, PluginContextError>>;
+        tokio::task::JoinHandle<Result<pi_contract::IsolatedSessionId, PluginContextError>>;
 
     struct StartupLaunchPlugin {
         access: Arc<crate::PiPluginContext>,
@@ -1382,7 +1382,7 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
         launched: Arc<StdMutex<Option<LaunchedChildHandle>>>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for StartupLaunchPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("startup-launch")
@@ -1400,7 +1400,7 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
             let task = tokio::spawn(async move {
                 access
                     .launch_isolated_session(
-                        pi_plugin::PluginContextScope::Base,
+                        pi_contract::PluginContextScope::Base,
                         IsolatedSessionRequest {
                             input: pi_core::CustomMessageContent::Text("hello child".into()),
                             options: IsolatedSessionOptions::default(),
@@ -1445,7 +1445,7 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
                 let mut builder = request
                     .generation_overlay
                     .apply_to(PiRuntime::builder())
-                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
                     .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         "child answer".into(),
                     )]))
@@ -1455,7 +1455,7 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
                         ..AgentOptions::default()
                     });
                 if request.generation_overlay.execution_origin()
-                    == pi_plugin::SessionExecutionOrigin::User
+                    == pi_contract::SessionExecutionOrigin::User
                 {
                     builder = builder.plugin(StartupLaunchPlugin {
                         access: Arc::clone(&access),
@@ -1543,7 +1543,7 @@ async fn plugin_call_before_first_publication_waits_then_succeeds() {
 
 #[tokio::test]
 async fn owner_latch_drop_without_publish_unblocks_waiter() {
-    use pi_plugin::{
+    use pi_contract::{
         IsolatedSessionOptions, IsolatedSessionRequest, PresentationMode, SessionContextAccess,
     };
 
@@ -1552,7 +1552,7 @@ async fn owner_latch_drop_without_publish_unblocks_waiter() {
         crate::PluginContextBinding::new(),
     ));
     let runtime = PiRuntime::builder()
-        .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+        .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
         .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),
@@ -1572,7 +1572,7 @@ async fn owner_latch_drop_without_publish_unblocks_waiter() {
         async move {
             access
                 .launch_isolated_session(
-                    pi_plugin::PluginContextScope::Base,
+                    pi_contract::PluginContextScope::Base,
                     IsolatedSessionRequest {
                         input: pi_core::CustomMessageContent::Text("never runs".into()),
                         options: IsolatedSessionOptions::default(),
@@ -1599,7 +1599,7 @@ async fn owner_latch_drop_without_publish_unblocks_waiter() {
 
 #[tokio::test]
 async fn plugin_call_during_replacement_targets_published_generation() {
-    use pi_plugin::{
+    use pi_contract::{
         CustomEntryInput, IsolatedSessionOptions, IsolatedSessionRequest, PluginContextScope,
         PresentationMode, SessionContextAccess,
     };
@@ -1610,7 +1610,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
         release_reload_start: Arc<tokio::sync::Notify>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for PauseReloadStartPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("pause-reload-start")
@@ -1655,7 +1655,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
                 let mut builder = request
                     .generation_overlay
                     .apply_to(PiRuntime::builder())
-                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
                     .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         "isolated answer".into(),
                     )]))
@@ -1665,7 +1665,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
                         ..AgentOptions::default()
                     });
                 if request.generation_overlay.execution_origin()
-                    == pi_plugin::SessionExecutionOrigin::User
+                    == pi_contract::SessionExecutionOrigin::User
                 {
                     builder = builder.plugin(PauseReloadStartPlugin {
                         entered_reload_start,
@@ -1678,7 +1678,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
                 }
                 let runtime = builder.build()?;
                 let record_handle = request.generation_overlay.execution_origin()
-                    == pi_plugin::SessionExecutionOrigin::User;
+                    == pi_contract::SessionExecutionOrigin::User;
                 let prepared = PreparedSessionGeneration::new(runtime, SessionOptions::default())
                     .bind_plugin_context(access);
                 if record_handle {
@@ -1700,7 +1700,7 @@ async fn plugin_call_during_replacement_targets_published_generation() {
         .await
         .unwrap();
     let gen1_handle = session.current_generation();
-    let gen1_plugin_handle = pi_plugin::CommandContextParts::new(
+    let gen1_plugin_handle = pi_contract::CommandContextParts::new(
         session
             .current()
             .plugin_context(PluginContextScope::Command),
@@ -1941,19 +1941,17 @@ async fn generation_handle_exposes_read_only_identity_location_and_observers() {
     );
     assert!(weak.ptr_eq(&handle.downgrade()));
 
-    let seen = Arc::new(AtomicUsize::new(0));
-    struct CountObserver(Arc<AtomicUsize>);
-    impl crate::SessionEventObserver for CountObserver {
-        fn on_event(&self, _event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        }
-    }
-    let _guard = handle.observe_events(Arc::new(CountObserver(Arc::clone(&seen))));
+    let mut cursor = handle.subscribe(crate::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 256,
+    });
     session
         .current()
         .notify_plugin("ping".into(), crate::NoticeLevel::Info);
-    assert_eq!(seen.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        cursor.try_recv(),
+        Some(crate::SessionStreamUpdate::Event(ev))
+            if matches!(&ev.payload, crate::SessionStreamPayload::Event(crate::AgentSessionEvent::PluginNotice { message, .. }) if message == "ping")
+    ));
 
     manager.shutdown().await.unwrap();
     assert!(handle.is_closed());
@@ -1999,30 +1997,32 @@ async fn explicit_replacement_cancels_submission_waiting_on_activity_gate() {
         .await
         .unwrap();
     let gen1 = session.current_generation();
-    let started = Arc::new(tokio::sync::Notify::new());
-    struct AgentStartObserver(Arc<tokio::sync::Notify>);
-    impl crate::SessionEventObserver for AgentStartObserver {
-        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-            if matches!(
-                &event.event,
-                crate::AgentSessionEvent::Agent(agent)
-                    if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
-            ) {
-                self.0.notify_one();
-            }
-            Ok(())
-        }
-    }
-    let _observer = gen1.observe_events(Arc::new(AgentStartObserver(Arc::clone(&started))));
+    let mut cursor = gen1.subscribe(crate::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 256,
+    });
 
     let active_run = tokio::spawn({
         let session = session.clone();
         async move { session.prompt("hold gen1 busy").await }
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
-        .await
-        .expect("gen1 started active run");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(update) = cursor.recv().await {
+            if matches!(
+                update,
+                crate::SessionStreamUpdate::Event(ref ev)
+                    if matches!(
+                        &ev.payload,
+                        crate::SessionStreamPayload::Event(crate::AgentSessionEvent::Agent(agent))
+                            if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
+                    )
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("gen1 started active run");
 
     let waiting_submission = tokio::spawn({
         let session = session.clone();
@@ -2106,31 +2106,31 @@ async fn shutdown_cancels_submission_waiting_on_activity_gate() {
         .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
-    let started = Arc::new(tokio::sync::Notify::new());
-    struct AgentStartObserver(Arc<tokio::sync::Notify>);
-    impl crate::SessionEventObserver for AgentStartObserver {
-        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-            if matches!(
-                &event.event,
-                crate::AgentSessionEvent::Agent(agent)
-                    if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
-            ) {
-                self.0.notify_one();
-            }
-            Ok(())
-        }
-    }
-    let _observer = session
-        .current_generation()
-        .observe_events(Arc::new(AgentStartObserver(Arc::clone(&started))));
+    let mut cursor = session.subscribe(crate::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 256,
+    });
 
     let active_run = tokio::spawn({
         let session = session.clone();
         async move { session.prompt("hold busy until shutdown").await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
-        .await
-        .expect("active run started");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(update) = cursor.recv().await {
+            if matches!(
+                update,
+                crate::SessionStreamUpdate::Event(ref ev)
+                    if matches!(
+                        &ev.payload,
+                        crate::SessionStreamPayload::Event(crate::AgentSessionEvent::Agent(agent))
+                            if matches!(agent.as_ref(), pi_core::AgentEvent::AgentStart)
+                    )
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("active run started");
 
     let waiting_submission = tokio::spawn({
         let session = session.clone();
@@ -2166,7 +2166,7 @@ async fn shutdown_cancels_submission_waiting_on_activity_gate() {
 
 #[tokio::test]
 async fn command_switching_session_and_transforming_input_is_not_cancelled() {
-    use pi_plugin::{Command, CommandContext, CommandError, CommandOutcome, CommandSpec};
+    use pi_contract::{Command, CommandContext, CommandError, CommandOutcome, CommandSpec};
     use pi_test_support::ScriptedTurn;
 
     struct SwitchAndTransformCommand;
@@ -2195,13 +2195,16 @@ async fn command_switching_session_and_transforming_input_is_not_cancelled() {
 
     struct SwitchCommandPlugin;
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for SwitchCommandPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("switch-command-plugin")
         }
 
-        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(
+            &self,
+            context: &mut pi_contract::RegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             context.register_command(Arc::new(SwitchAndTransformCommand))?;
             Ok(())
         }
@@ -2218,13 +2221,13 @@ async fn command_switching_session_and_transforming_input_is_not_cancelled() {
             async move {
                 let build_index = builds.fetch_add(1, Ordering::AcqRel);
                 let access = Arc::new(crate::PiPluginContext::new(
-                    pi_plugin::PresentationMode::Print,
+                    pi_contract::PresentationMode::Print,
                     binding,
                 ));
                 let runtime = request
                     .generation_overlay
                     .apply_to(PiRuntime::builder())
-                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
                     .plugin(SwitchCommandPlugin)
                     .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         format!("reply-from-gen-{build_index}"),
@@ -2272,16 +2275,16 @@ async fn command_switching_session_and_transforming_input_is_not_cancelled() {
 
 #[tokio::test]
 async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_epoch() {
-    use pi_core::{CustomMessageContent, CustomMessageInput};
-    use pi_plugin::{
+    use pi_contract::{
         PluginContextScope, PresentationMode, SendMessageOptions, SendUserMessageOptions,
         SessionContextAccess,
     };
+    use pi_core::{CustomMessageContent, CustomMessageInput};
     use pi_test_support::ScriptedTurn;
 
     struct AgentEndNotifyPlugin(tokio::sync::watch::Sender<usize>);
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for AgentEndNotifyPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("agent-end-notify")
@@ -2289,27 +2292,10 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
 
         async fn agent_end(
             &self,
-            _context: pi_plugin::AgentPluginContext,
-            _event: pi_plugin::AgentEndEvent,
+            _context: pi_contract::AgentPluginContext,
+            _event: pi_contract::AgentEndEvent,
         ) -> Result<(), PluginError> {
             self.0.send_modify(|count| *count += 1);
-            Ok(())
-        }
-    }
-
-    struct ErrorNoticeObserver(tokio::sync::watch::Sender<usize>);
-
-    impl crate::SessionEventObserver for ErrorNoticeObserver {
-        fn on_event(&self, event: &crate::RevisionedAgentSessionEvent) -> Result<(), String> {
-            if matches!(
-                event.event,
-                crate::AgentSessionEvent::PluginNotice {
-                    level: crate::NoticeLevel::Error,
-                    ..
-                }
-            ) {
-                self.0.send_modify(|count| *count += 1);
-            }
             Ok(())
         }
     }
@@ -2321,7 +2307,6 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
     let release_refresh = Arc::new(tokio::sync::Notify::new());
     let (agent_end_tx, mut agent_end_rx) = tokio::sync::watch::channel(0usize);
     let (error_notice_tx, mut error_notice_rx) = tokio::sync::watch::channel(0usize);
-    let observer_guards = Arc::new(StdMutex::new(Vec::<crate::SessionEventObserverGuard>::new()));
     let contexts = Arc::new(StdMutex::new(Vec::<Arc<crate::PiPluginContext>>::new()));
     let binding = crate::PluginContextBinding::new();
 
@@ -2332,8 +2317,6 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
         let entered_refresh = Arc::clone(&entered_refresh);
         let release_refresh = Arc::clone(&release_refresh);
         let agent_end_tx = agent_end_tx.clone();
-        let error_notice_tx = error_notice_tx.clone();
-        let observer_guards = Arc::clone(&observer_guards);
         let contexts = Arc::clone(&contexts);
         let binding = binding.clone();
         move |request: SessionGenerationRequest| {
@@ -2343,8 +2326,6 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
             let entered_refresh = Arc::clone(&entered_refresh);
             let release_refresh = Arc::clone(&release_refresh);
             let agent_end_tx = agent_end_tx.clone();
-            let error_notice_tx = error_notice_tx.clone();
-            let observer_guards = Arc::clone(&observer_guards);
             let contexts = Arc::clone(&contexts);
             let binding = binding.clone();
             async move {
@@ -2361,7 +2342,7 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
                 let runtime = request
                     .generation_overlay
                     .apply_to(PiRuntime::builder())
-                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
                     .plugin(AgentEndNotifyPlugin(agent_end_tx))
                     .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         format!("delivered-rev-{baseline}"),
@@ -2382,15 +2363,7 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
                         Ok(revision.load(Ordering::Acquire) != baseline)
                     })),
                 )
-                .bind_plugin_context(access)
-                .bind_generation(move |handle| {
-                    let guard =
-                        handle.observe_events(Arc::new(ErrorNoticeObserver(error_notice_tx)));
-                    observer_guards
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(guard);
-                }))
+                .bind_plugin_context(access))
             }
         }
     });
@@ -2399,6 +2372,26 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
         .create_session(pi_session::CreateSessionOptions::ephemeral())
         .await
         .unwrap();
+    let mut error_cursor = session.subscribe(crate::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: 256,
+    });
+    tokio::spawn(async move {
+        while let Some(update) = error_cursor.recv().await {
+            if matches!(
+                update,
+                crate::SessionStreamUpdate::Event(ref ev)
+                    if matches!(
+                        ev.payload,
+                        crate::SessionStreamPayload::Event(crate::AgentSessionEvent::PluginNotice {
+                            level: crate::NoticeLevel::Error,
+                            ..
+                        })
+                    )
+            ) {
+                error_notice_tx.send_modify(|count| *count += 1);
+            }
+        }
+    });
     let ctx = || {
         Arc::clone(
             contexts
@@ -2522,7 +2515,7 @@ async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_e
 
 #[tokio::test]
 async fn plugin_abort_cancels_submission_waiting_on_stale_refresh() {
-    use pi_plugin::{PresentationMode, SessionContextAccess};
+    use pi_contract::{PresentationMode, SessionContextAccess};
     use pi_test_support::ScriptedTurn;
 
     let revision = Arc::new(AtomicUsize::new(0));
@@ -2563,7 +2556,7 @@ async fn plugin_abort_cancels_submission_waiting_on_stale_refresh() {
                 let runtime = request
                     .generation_overlay
                     .apply_to(PiRuntime::builder())
-                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
                     .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         format!("rev-{baseline}"),
                     )]))
@@ -2632,15 +2625,15 @@ async fn plugin_abort_cancels_submission_waiting_on_stale_refresh() {
 
 #[tokio::test]
 async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared_binding() {
-    use pi_core::CustomMessageContent;
-    use pi_plugin::{
+    use pi_contract::{
         CustomEntryInput, IsolatedSessionOptions, IsolatedSessionRequest, PluginContextScope,
         PresentationMode, SessionContextAccess,
     };
+    use pi_core::CustomMessageContent;
     use pi_test_support::ScriptedTurn;
 
     type LaunchedChildHandle =
-        tokio::task::JoinHandle<Result<pi_plugin::IsolatedSessionId, PluginContextError>>;
+        tokio::task::JoinHandle<Result<pi_contract::IsolatedSessionId, PluginContextError>>;
 
     struct StartupWaitLaunchPlugin {
         access: Arc<crate::PiPluginContext>,
@@ -2649,7 +2642,7 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
         launched: Arc<StdMutex<Option<LaunchedChildHandle>>>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for StartupWaitLaunchPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("startup-wait-launch-shared-binding")
@@ -2715,7 +2708,7 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
                 let mut builder = request
                     .generation_overlay
                     .apply_to(PiRuntime::builder())
-                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_plugin::PluginContext>)
+                    .plugin_context(Arc::clone(&access) as Arc<dyn pi_contract::PluginContext>)
                     .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
                         "ok".into(),
                     )]))
@@ -2725,7 +2718,7 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
                         ..AgentOptions::default()
                     });
                 if request.generation_overlay.execution_origin()
-                    == pi_plugin::SessionExecutionOrigin::User
+                    == pi_contract::SessionExecutionOrigin::User
                 {
                     let ordinal = user_session_count.fetch_add(1, Ordering::AcqRel);
                     contexts
@@ -2816,7 +2809,7 @@ async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared
         binding.clone(),
     ));
     let failed_runtime = PiRuntime::builder()
-        .plugin_context(Arc::clone(&failed_ctx) as Arc<dyn pi_plugin::PluginContext>)
+        .plugin_context(Arc::clone(&failed_ctx) as Arc<dyn pi_contract::PluginContext>)
         .provider(ScriptedProviderPlugin::scripted([]))
         .agent_options(AgentOptions {
             provider_id: ProviderId::new("scripted"),

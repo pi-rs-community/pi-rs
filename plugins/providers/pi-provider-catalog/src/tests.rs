@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_agent::{PiRuntime, RuntimeCompletionRequest};
 use pi_core::{AbortHandle, ModelSelection, ProviderId, ThinkingLevel};
-use pi_plugin_openai::CodexCredentials;
-use pi_provider::{
+use pi_provider_core::{
     CredentialRepository, CredentialStore, HttpResponse, HttpTransport, OAuthRefreshFuture,
     StoredCredential, TransportError, map_env_lookup, pkce_s256_challenge, process_env_lookup,
 };
-use pi_runtime::{PiRuntime, RuntimeCompletionRequest};
+use pi_wire_openai::CodexCredentials;
 use serde_json::{json, value::RawValue};
 
 use super::{BuiltinProviderSet, ProviderCatalogConfig};
@@ -264,7 +264,7 @@ async fn builtin_provider_factories_preserve_order_credentials_and_reload() {
             let mut expected: Vec<String> = expected.into_iter().map(str::to_owned).collect();
             expected.pop();
             expected.extend(
-                pi_plugin_gateways::gateway_definitions()
+                crate::gateways::gateway_definitions()
                     .iter()
                     .map(|definition| format!("{}-provider", definition.id)),
             );

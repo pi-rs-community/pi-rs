@@ -13,6 +13,7 @@ pub mod fs_guard;
 pub mod inbox_notes;
 pub mod plugin;
 pub mod prompts;
+pub mod security;
 pub mod store;
 pub mod transcripts;
 pub mod verify;
@@ -59,6 +60,7 @@ pub use plugin::{
     WikiNoteSaveTool,
 };
 pub use prompts::{build_analyzer_prompt, build_organizer_prompt, build_repair_prompt};
+pub use security::MemorySecurityScanner;
 pub use store::{CurrentRevisionPointer, RevisionManifest, WikiMemoryStore, WikiPathKind};
 pub use transcripts::{
     DiscoveredSessionWork, TranscriptChunk, discover_incremental_sessions,

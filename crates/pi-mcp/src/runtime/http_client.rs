@@ -11,9 +11,9 @@ pub(crate) use backend::{
     HttpStream as RawHttpStream, shared_tls_config,
 };
 pub(crate) use raw::{RawHttpClient, RawHttpError, RawPostResponse};
-pub(crate) use sse::SseError;
 #[cfg(test)]
 pub(crate) use sse::bounded_chunks as bounded_sse_chunks;
+pub(crate) use sse::{SseError, SseFrame};
 
 #[cfg(test)]
 mod tests;

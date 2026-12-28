@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_core::ThinkingLevel;
-use pi_utils::{
+use pi_core::{
     frontmatter::{FrontmatterStatus, parse_frontmatter},
     path::absolute_from_current_dir as absolute,
 };
@@ -352,7 +352,7 @@ struct AgentFrontmatter {
     model: Option<String>,
     thinking: Option<ThinkingSetting>,
     #[serde(default)]
-    default_context: pi_plugin::IsolatedContextMode,
+    default_context: pi_contract::IsolatedContextMode,
     #[serde(default)]
     inherit_skills: bool,
     #[serde(default)]

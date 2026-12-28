@@ -413,7 +413,7 @@ project/
 pi --cwd /path/to/project --approve curator run --scope project --dry-run
 ```
 
-Review 策略和安全边界详见[记忆系统架构](docs/architecture.md#memory-systems)。
+Review 策略和安全边界详见[记忆与插件架构](docs/architecture/plugins.md)。
 
 ## 定时 Prompt
 
@@ -570,7 +570,7 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 | `e2e`                                      | runtime acceptance、黑盒产品 E2E 与示例项目                                  |
 
 依赖保持向内：核心 contracts 不拥有终端、文件发现、会话存储或厂商路由策略。详细设计、
-hook 顺序和持久化不变量见 [docs/architecture.md](docs/architecture.md)。
+hook 顺序和持久化不变量见 [docs/architecture/README.md](docs/architecture/README.md)。
 
 ## 开发与验证
 

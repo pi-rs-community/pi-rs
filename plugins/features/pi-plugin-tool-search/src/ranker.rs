@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
+use pi_contract::ToolNamespace;
 use pi_core::ToolSpec;
-use pi_plugin::ToolNamespace;
 use regex::Regex;
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;

@@ -1,11 +1,11 @@
 use std::fmt::Display;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use pi_contract::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
@@ -109,6 +109,17 @@ pub fn parse_tool_args<Args: DeserializeOwned>(raw: &str) -> Result<Args, ToolEr
     serde_json::from_str(normalized).map_err(|error| ToolError::InvalidArguments(error.to_string()))
 }
 
+/// Validates a raw JSON argument payload against `Args` before tool hooks and execution run.
+pub fn validate_tool_args<Args: DeserializeOwned>(input: &RawValue) -> Result<(), ToolError> {
+    let raw = input.get().trim_start();
+    if !raw.is_empty() && !raw.starts_with('{') {
+        return Err(ToolError::InvalidArguments(
+            "arguments must be a JSON object".to_owned(),
+        ));
+    }
+    parse_tool_args::<Args>(raw).map(|_| ())
+}
+
 /// Closure-backed typed tool for stateful business services (e.g. capturing an `Arc<PgPool>`
 /// or HTTP client without defining a static `#[pi::tool]` item).
 pub struct ToolFn<Args, F> {
@@ -116,6 +127,7 @@ pub struct ToolFn<Args, F> {
     label: String,
     description: String,
     execution_mode: ToolExecutionMode,
+    spec_cache: Arc<OnceLock<ToolSpec>>,
     handler: Arc<F>,
     _args: PhantomData<fn() -> Args>,
 }
@@ -127,6 +139,7 @@ impl<Args, F> Clone for ToolFn<Args, F> {
             label: self.label.clone(),
             description: self.description.clone(),
             execution_mode: self.execution_mode,
+            spec_cache: Arc::clone(&self.spec_cache),
             handler: Arc::clone(&self.handler),
             _args: PhantomData,
         }
@@ -147,6 +160,7 @@ where
             name,
             description: description.into(),
             execution_mode: ToolExecutionMode::Parallel,
+            spec_cache: Arc::new(OnceLock::new()),
             handler: Arc::new(handler),
             _args: PhantomData,
         }
@@ -154,11 +168,13 @@ where
 
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
+        self.spec_cache = Arc::new(OnceLock::new());
         self
     }
 
     pub fn with_execution_mode(mut self, mode: ToolExecutionMode) -> Self {
         self.execution_mode = mode;
+        self.spec_cache = Arc::new(OnceLock::new());
         self
     }
 }
@@ -172,12 +188,20 @@ where
     Out: IntoToolOutput + 'static,
 {
     fn spec(&self) -> ToolSpec {
-        build_tool_spec::<Args>(
-            &self.name,
-            &self.label,
-            &self.description,
-            self.execution_mode,
-        )
+        self.spec_cache
+            .get_or_init(|| {
+                build_tool_spec::<Args>(
+                    &self.name,
+                    &self.label,
+                    &self.description,
+                    self.execution_mode,
+                )
+            })
+            .clone()
+    }
+
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        validate_tool_args::<Args>(input)
     }
 
     async fn execute(
@@ -223,13 +247,13 @@ impl ToolsetPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ToolsetPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-toolset")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for factory in &self.tools {
             context.register_tool(factory())?;
         }

@@ -8,7 +8,7 @@ use pi_coding::{
     AGENT_DIR_ENV_KEY, CodingContextExt, Config, CreateSessionOptionsWorkspaceExt, Features,
     PROJECT_TRUSTED_ENV_KEY, Pi, SessionHeaderWorkspaceExt,
 };
-use pi_plugin::{
+use pi_contract::{
     PresentationMode, UiCommand, UiInteraction, UiNode, UiNodeKind, UiSurfaceEvent, UiSurfaceFrame,
     UiSurfaceSnapshot,
 };

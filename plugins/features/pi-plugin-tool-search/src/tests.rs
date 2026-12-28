@@ -1,5 +1,5 @@
+use pi_contract::{ToolDiscovery, ToolExposure, ToolInfo, ToolNamespace};
 use pi_core::{AbortHandle, ContentBlock};
-use pi_plugin::{ToolDiscovery, ToolExposure, ToolInfo, ToolNamespace};
 
 use super::*;
 
@@ -37,7 +37,7 @@ fn deferred(name: &str, description: &str) -> ToolInfo {
             exposure: ToolExposure::Deferred,
             namespace: None,
         },
-        replay: pi_plugin::ToolReplay::Never,
+        replay: pi_contract::ToolReplay::Never,
     }
 }
 

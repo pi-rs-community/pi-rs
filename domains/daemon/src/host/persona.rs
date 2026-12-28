@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use pi_daemon_kernel::DaemonHomeMemory;
+use pi_daemon_store::DaemonHomeMemory;
 use regex::{Regex, RegexBuilder};
 use unicode_normalization::UnicodeNormalization;
 

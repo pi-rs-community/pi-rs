@@ -1,6 +1,19 @@
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{
+    AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BoundaryState,
+    CommandContext, CommandOutcome, InputEvent, InputPatch, InputSource, InputStreamingBehavior,
+    MessageEndEvent, MessageUpdateEvent, ModelsContextAccess, PluginContext, PluginContextEpoch,
+    PluginContextError, PluginContextHandle, PresentationMode, RegistriesBuilder,
+    SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
+};
+use pi_contract::{
+    SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
+    SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
+    SessionStartReason, SessionSwitchReason, TreePreparation,
+};
 use pi_core::{
     AbortHandle, AssistantMessage, AssistantStream, AssistantStreamId, AssistantStreamView,
     ContentBlock, CustomMessageContent, ImageContent, Message, ModelId, PluginId, ProviderId,
@@ -18,19 +31,7 @@ use pi_js_plugin::{
     JsProviderPluginManifest, JsSessionPluginManifest, JsStreamHookBatchInvocation,
     PluginContextScope, execute_context_query,
 };
-use pi_plugin::{
-    AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent,
-    BeforeProviderRequestEvent, BoundaryState, CommandContext, CommandOutcome, InputEvent,
-    InputPatch, InputSource, InputStreamingBehavior, MessageEndEvent, MessageUpdateEvent,
-    ModelsContextAccess, PluginContext, PluginContextEpoch, PluginContextError,
-    PluginContextHandle, PresentationMode, ProviderPluginContext, RegistriesBuilder,
-    SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
-};
-use pi_plugin::{
-    SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
-    SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
-    SessionStartReason, SessionSwitchReason, TreePreparation,
-};
+use pi_provider_core::{BeforeProviderRequestEvent, ProviderPluginContext};
 use serde_json::{Value, json};
 
 use crate::support::{raw_json, raw_option_text};
@@ -245,6 +246,7 @@ fn generation(dispatcher: Arc<LifecycleDispatcher>) -> JsPluginGeneration {
         JsGenerationManifest {
             generation_id: "js-lifecycle".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "extension".to_string(),
                 tools: Vec::new(),
@@ -370,6 +372,7 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
         JsGenerationManifest {
             generation_id: "dynamic-hooks".to_string(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "extension".to_string(),
                 tools: Vec::new(),
@@ -401,8 +404,8 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -414,7 +417,7 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
             .agent_end(
                 &RunId::new(run),
                 &signal,
-                pi_plugin::AgentEndEvent {
+                pi_contract::AgentEndEvent {
                     messages: Vec::new(),
                 },
             )
@@ -446,6 +449,7 @@ fn duplicate_logical_commands_register_by_unique_invocation_name() {
         JsGenerationManifest {
             generation_id: "duplicate-commands".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![
                 command("first", "first-command", "shared:1"),
                 command("second", "second-command", "shared:2"),
@@ -514,6 +518,7 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
         JsGenerationManifest {
             generation_id: "dynamic-cross-lifecycle".to_string(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![empty_agent("first"), empty_agent(owner)],
             provider_plugins: vec![empty_provider("first"), empty_provider(owner)],
             provider_registrations: Vec::new(),
@@ -529,7 +534,7 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
     assert!(
         generation.plugins()[0]
             .session_hook_interests()
-            .contains(pi_plugin::SessionHook::BeforeSwitch)
+            .contains(pi_contract::SessionHook::BeforeSwitch)
     );
     let (_, signal) = AbortHandle::new();
 
@@ -568,8 +573,8 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -691,8 +696,8 @@ async fn before_agent_start_exposes_pi_prompt_and_images_to_javascript() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -715,6 +720,7 @@ async fn before_agent_start_exposes_pi_prompt_and_images_to_javascript() {
                         }),
                     ],
                     timestamp_ms: 1,
+                    display_text: None,
                 })],
                 active_tools: vec!["read".to_string()],
                 provider_id: ProviderId::new("provider"),
@@ -920,8 +926,8 @@ async fn turn_metadata_and_message_end_replacement_match_pi() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1003,8 +1009,8 @@ async fn agent_settled_is_active_and_isolates_callback_failures() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1041,6 +1047,7 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
         JsGenerationManifest {
             generation_id: "js-observer-batch".to_string(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![
                 JsAgentPluginManifest {
                     id: "extension-first".to_string(),
@@ -1086,8 +1093,8 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1241,21 +1248,21 @@ impl JsCallbackDispatcher for BoundaryDispatcher {
 #[test]
 fn boundary_draft_constructors_keep_javascript_wire_objects() {
     let drafts = vec![
-        pi_plugin::SessionBoundaryDraft::custom(CustomEntry {
+        pi_contract::SessionBoundaryDraft::custom(CustomEntry {
             custom_type: "fixture".into(),
             data: Some(raw_json(json!({"answer": 42}))),
         }),
-        pi_plugin::SessionBoundaryDraft::custom_message(CustomMessageEntry {
+        pi_contract::SessionBoundaryDraft::custom_message(CustomMessageEntry {
             custom_type: "notice".into(),
             content: CustomMessageContent::Text("hello".into()),
             display: true,
             details: None,
         }),
-        pi_plugin::SessionBoundaryDraft::context_edit(ContextEditEntry {
+        pi_contract::SessionBoundaryDraft::context_edit(ContextEditEntry {
             target_id: "entry-1".into(),
             replacement: None,
         }),
-        pi_plugin::SessionBoundaryDraft::compaction(pi_plugin::BoundaryCompaction {
+        pi_contract::SessionBoundaryDraft::compaction(pi_contract::BoundaryCompaction {
             summary: "summary".into(),
             first_kept_entry_id: None,
             details: None,
@@ -1342,6 +1349,7 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         JsGenerationManifest {
             generation_id: "deep-lifecycle".into(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: vec![JsAgentPluginManifest {
                 id: "extension".into(),
                 tools: vec![],
@@ -1387,8 +1395,8 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         boundary: Some(BoundaryState {
             entries: Vec::new(),
             continue_run: false,
-            context: pi_plugin::BoundaryContextPreview::default(),
-            outcome: pi_plugin::AgentActivityOutcome::Completed,
+            context: pi_contract::BoundaryContextPreview::default(),
+            outcome: pi_contract::AgentActivityOutcome::Completed,
         }),
         message_entry_id: Some("message-entry".to_string()),
         tool_result_entry_ids: vec!["tool-entry".to_string()],
@@ -1440,8 +1448,8 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1505,6 +1513,7 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
         JsGenerationManifest {
             generation_id: "boundaries".into(),
             dynamic_hooks: true,
+            active_hook_mask: None,
             agent_plugins: vec![
                 JsAgentPluginManifest {
                     id: "one".into(),
@@ -1556,8 +1565,8 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_plugin::PluginContextEpoch::with_env(
-                Arc::new(pi_plugin::UnavailablePluginContext),
+            pi_contract::PluginContextEpoch::with_env(
+                Arc::new(pi_contract::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1568,17 +1577,17 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
             &RunId::new("run"),
             &signal,
             None,
-            pi_plugin::AgentActivityOutcome::Completed,
+            pi_contract::AgentActivityOutcome::Completed,
             |entries| {
                 if entries.iter().any(|entry| {
                     matches!(
                         entry.view(),
-                        pi_plugin::SessionBoundaryDraftView::ContextEdit(_)
+                        pi_contract::SessionBoundaryDraftView::ContextEdit(_)
                     )
                 }) {
                     return Err("unknown target".into());
                 }
-                Ok(pi_plugin::BoundaryContextPreview {
+                Ok(pi_contract::BoundaryContextPreview {
                     can_continue: !entries.is_empty(),
                     ..Default::default()
                 })
@@ -1592,5 +1601,153 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
             .diagnostics()
             .iter()
             .any(|error| error.message.contains("unknown target"))
+    );
+}
+
+#[derive(Default)]
+struct CountingDynamicStreamDispatcher {
+    active_mask: std::sync::atomic::AtomicU64,
+    revision: std::sync::atomic::AtomicU64,
+    snapshot_hooks_calls: std::sync::atomic::AtomicUsize,
+    stream_batch_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl JsCallbackDispatcher for CountingDynamicStreamDispatcher {
+    fn active_hook_mask(&self, _generation_id: &str) -> Option<u64> {
+        Some(self.active_mask.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn hook_revision(&self, _generation_id: &str) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn snapshot_hooks(
+        &self,
+        _generation_id: &str,
+        _hook: &str,
+    ) -> Result<Option<Vec<JsHookSnapshot>>, JsCallbackError> {
+        self.snapshot_hooks_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Some(vec![JsHookSnapshot {
+            source_path: None,
+            plugin_id: "extension".to_string(),
+            callback_id: "stream-observer".to_string(),
+        }]))
+    }
+
+    async fn invoke(
+        &self,
+        invocation: JsInvocation,
+        _context: PluginContextHandle,
+    ) -> Result<Value, JsCallbackError> {
+        panic!("unexpected callback invocation: {invocation:?}");
+    }
+
+    async fn invoke_stream_hook_batch(
+        &self,
+        _invocation: JsStreamHookBatchInvocation,
+        _context: PluginContextHandle,
+    ) -> Result<JsHookBatchResult, JsCallbackError> {
+        self.stream_batch_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(JsHookBatchResult::default())
+    }
+}
+
+#[tokio::test]
+async fn js_extension_without_message_update_hook_triggers_zero_host_calls_on_token_deltas() {
+    let dispatcher = Arc::new(CountingDynamicStreamDispatcher {
+        active_mask: std::sync::atomic::AtomicU64::new(0),
+        revision: std::sync::atomic::AtomicU64::new(1),
+        ..Default::default()
+    });
+    let manifest: JsGenerationManifest = serde_json::from_value(json!({
+        "generationId": "js-no-message-update",
+        "dynamicHooks": true,
+        "activeHookMask": 0,
+        "agentPlugins": [{
+            "id": "extension",
+            "tools": [],
+            "commands": [],
+            "hooks": [],
+        }],
+        "providerPlugins": [],
+    }))
+    .unwrap();
+    let generation = JsPluginGeneration::prepare(manifest, dispatcher.clone()).unwrap();
+    let (driver, _) = RegistriesBuilder::new()
+        .register_plugins(generation.plugins())
+        .unwrap();
+    let (_, signal) = AbortHandle::new();
+    let stream = assistant_stream(assistant("hello"));
+
+    for idx in 0..100 {
+        driver
+            .message_update(
+                &RunId::new("stream-run"),
+                &signal,
+                MessageUpdateEvent {
+                    stream: stream.clone(),
+                    update: Arc::new(StreamEvent::TextDelta {
+                        content_index: 0,
+                        delta: format!("tok-{idx} "),
+                    }),
+                },
+            )
+            .await;
+    }
+
+    assert_eq!(
+        dispatcher
+            .snapshot_hooks_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        dispatcher
+            .stream_batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    // Dynamically enabling `message_update` via atomic bitmask + revision caches `snapshot_hooks`
+    // once across all subsequent token deltas until `hook_revision` changes.
+    let message_update_bit = pi_js_plugin::js_hook_bit("message_update").unwrap();
+    dispatcher
+        .active_mask
+        .store(message_update_bit, std::sync::atomic::Ordering::SeqCst);
+    dispatcher
+        .revision
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+
+    for idx in 0..50 {
+        driver
+            .message_update(
+                &RunId::new("stream-run-active"),
+                &signal,
+                MessageUpdateEvent {
+                    stream: stream.clone(),
+                    update: Arc::new(StreamEvent::TextDelta {
+                        content_index: 0,
+                        delta: format!("active-{idx} "),
+                    }),
+                },
+            )
+            .await;
+    }
+
+    assert_eq!(
+        dispatcher
+            .snapshot_hooks_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "snapshot_hooks must be cached across all 50 token deltas at revision 2"
+    );
+    assert_eq!(
+        dispatcher
+            .stream_batch_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        50
     );
 }

@@ -22,6 +22,7 @@ fn public_open_fields_are_shared_raw_values() {
         description: "lookup".into(),
         parameters: Arc::clone(&raw),
         constrained_sampling: None,
+        unknown_fields: None,
     };
     assert_raw(&call.arguments);
     assert_raw(&declaration.parameters);

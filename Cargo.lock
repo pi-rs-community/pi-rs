@@ -172,6 +172,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "async-channel"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -233,28 +242,6 @@ name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
-
-[[package]]
-name = "aws-lc-rs"
-version = "1.20.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
-dependencies = [
- "aws-lc-sys",
- "zeroize",
-]
-
-[[package]]
-name = "aws-lc-sys"
-version = "0.48.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ec955e13eec806cd038e664fd67b891ed5df90d973b525ce6b61464f0e2563"
-dependencies = [
- "cc",
- "cmake",
- "dunce",
- "pkg-config",
-]
 
 [[package]]
 name = "axum"
@@ -496,8 +483,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
 dependencies = [
  "find-msvc-tools",
- "jobserver",
- "libc",
  "shlex",
 ]
 
@@ -595,15 +580,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b76efc7832e7f5d7c01ab24ca5cd8041a47dd58e2f6054bfb53a815a2b4bf6f"
 dependencies = [
  "error-code",
-]
-
-[[package]]
-name = "cmake"
-version = "0.1.58"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -1011,12 +987,6 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
-
-[[package]]
-name = "dunce"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dyn-clone"
@@ -1968,7 +1938,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "same-file",
- "walkdir 2.5.1",
+ "walkdir",
  "winapi-util",
 ]
 
@@ -2031,6 +2001,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76e7217d10630ccd0e2f599fb4093264334839c620648a103ac60b863438b05d"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "inotify"
+version = "0.11.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cc00ea907cab49550b7da656f80ebb97be1b997d931fbcd28d39734e17ce592"
+dependencies = [
+ "bitflags 2.13.2",
+ "inotify-sys",
+ "libc",
+]
+
+[[package]]
+name = "inotify-sys"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2226,16 +2216,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jobserver"
-version = "0.1.36"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
-dependencies = [
- "getrandom 0.4.4",
- "libc",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2255,6 +2235,26 @@ dependencies = [
  "hashbrown 0.17.2",
  "portable-atomic",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kqueue"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d763e5b24120b4ddf50de6c92308156765aabfbbccebf401da7cff2d70a41ea"
+dependencies = [
+ "kqueue-sys",
+ "libc",
+]
+
+[[package]]
+name = "kqueue-sys"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
 ]
 
 [[package]]
@@ -2621,6 +2621,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "notify"
+version = "8.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c41a04a5f59df9322cc657286dd2d79f90816119b22c5f847607c850110205ab"
+dependencies = [
+ "bitflags 2.13.2",
+ "inotify",
+ "kqueue",
+ "libc",
+ "log",
+ "mio",
+ "notify-types",
+ "objc2-core-foundation",
+ "objc2-core-services",
+ "walkdir",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "notify-types"
+version = "2.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2717,6 +2745,16 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-io-surface",
+]
+
+[[package]]
+name = "objc2-core-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b"
+dependencies = [
+ "libc",
+ "objc2-core-foundation",
 ]
 
 [[package]]
@@ -3019,24 +3057,23 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "axum",
+ "futures",
  "pi-agent",
+ "pi-contract",
  "pi-core",
  "pi-macros",
- "pi-plugin",
- "pi-plugin-anthropic",
- "pi-plugin-google",
- "pi-plugin-openai",
- "pi-plugin-openrouter",
+ "pi-media",
  "pi-plugin-prompts",
  "pi-plugin-skills",
  "pi-plugin-subagents",
- "pi-plugin-tool-images",
- "pi-provider",
  "pi-provider-catalog",
- "pi-runtime",
+ "pi-provider-core",
  "pi-session",
  "pi-telemetry",
  "pi-test-support",
+ "pi-wire-anthropic",
+ "pi-wire-cloud",
+ "pi-wire-openai",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -3052,13 +3089,11 @@ dependencies = [
  "agent-client-protocol",
  "axum",
  "pi-agent",
+ "pi-contract",
  "pi-core",
  "pi-mcp",
- "pi-plugin",
- "pi-runtime",
  "pi-session",
  "pi-test-support",
- "pi-utils",
  "rustix",
  "serde_json",
  "tempfile",
@@ -3072,17 +3107,25 @@ dependencies = [
 name = "pi-agent"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "futures",
+ "parking_lot",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
+ "pi-provider-core",
  "pi-telemetry",
  "pi-test-support",
- "pi-utils",
+ "pi-tui-sdk",
  "proptest",
+ "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "smallvec",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3091,14 +3134,12 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi-agent",
+ "pi-coding-tools",
+ "pi-contract",
  "pi-core",
  "pi-js-plugin",
- "pi-plugin",
- "pi-plugin-find",
- "pi-plugin-grep",
  "pi-plugin-skills",
  "pi-rpc",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
@@ -3110,79 +3151,129 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-channel-kit"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "pi-channel-sdk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "pi-contract",
+ "pi-core",
+ "pi-macros",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "pi-cli"
 version = "1.0.6"
 dependencies = [
- "arboard",
  "async-trait",
  "axum",
  "base64 0.23.1",
- "chrono",
  "clap",
  "crossterm",
  "dotenvy",
- "fs2",
  "futures",
- "image",
  "pi-acp",
  "pi-agent",
  "pi-bench",
+ "pi-channel-sdk",
  "pi-coding",
+ "pi-coding-tools",
+ "pi-contract",
  "pi-core",
  "pi-daemon",
+ "pi-daemon-cli",
  "pi-js-package-manager",
  "pi-js-plugin",
+ "pi-markdown",
  "pi-mcp",
  "pi-media",
- "pi-permissions",
- "pi-plugin",
- "pi-plugin-anthropic",
- "pi-plugin-bash",
- "pi-plugin-budget",
  "pi-plugin-codemode",
- "pi-plugin-copilot",
- "pi-plugin-edit",
- "pi-plugin-feishu",
- "pi-plugin-hashline-edit",
  "pi-plugin-manager",
- "pi-plugin-mcp",
  "pi-plugin-memory",
- "pi-plugin-models",
- "pi-plugin-openai",
- "pi-plugin-openrouter",
  "pi-plugin-session-transfer",
  "pi-plugin-skills",
  "pi-plugin-subagents",
  "pi-plugin-tidy",
- "pi-plugin-xai",
+ "pi-provider-core",
  "pi-rpc",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-settings",
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
- "pi-tool-support",
- "pulldown-cmark",
+ "pi-tui-kit",
+ "pi-tui-runtime",
+ "pi-tui-sdk",
  "ratatui",
- "ratatui-textarea",
- "regex",
  "reqwest",
  "rpassword",
  "rustix",
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
- "similar",
  "tempfile",
- "termina 0.4.0",
  "thiserror 2.0.21",
  "tokio",
- "unicode-width 0.2.3",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "pi-cli-integration-tests"
+version = "1.0.6"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "clap",
+ "crossterm",
+ "pi-agent",
+ "pi-channel-sdk",
+ "pi-cli",
+ "pi-coding",
+ "pi-coding-tools",
+ "pi-contract",
+ "pi-core",
+ "pi-daemon",
+ "pi-daemon-cli",
+ "pi-daemon-store",
+ "pi-js-plugin",
+ "pi-markdown",
+ "pi-media",
+ "pi-plugin-codemode",
+ "pi-plugin-manager",
+ "pi-plugin-memory",
+ "pi-plugin-skills",
+ "pi-plugin-starline",
+ "pi-plugin-subagents",
+ "pi-plugin-tidy",
+ "pi-provider-core",
+ "pi-rpc",
+ "pi-session",
+ "pi-session-jsonl",
+ "pi-settings",
+ "pi-test-support",
+ "pi-tui-kit",
+ "pi-tui-runtime",
+ "pi-tui-sdk",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -3193,56 +3284,49 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "fs2",
+ "futures",
  "pi",
  "pi-agent",
  "pi-bench",
+ "pi-coding-tools",
+ "pi-contract",
  "pi-core",
  "pi-js-package-manager",
  "pi-js-plugin",
  "pi-mcp",
  "pi-media",
- "pi-permissions",
- "pi-plugin",
- "pi-plugin-bash",
  "pi-plugin-budget",
  "pi-plugin-codemode",
- "pi-plugin-copilot",
- "pi-plugin-edit",
- "pi-plugin-find",
- "pi-plugin-gateways",
- "pi-plugin-grep",
- "pi-plugin-hashline-edit",
- "pi-plugin-ls",
  "pi-plugin-manager",
  "pi-plugin-mcp",
  "pi-plugin-memory",
  "pi-plugin-memory-hermes",
- "pi-plugin-models",
- "pi-plugin-openai",
- "pi-plugin-powershell",
- "pi-plugin-read",
  "pi-plugin-schedule",
+ "pi-plugin-session-search",
  "pi-plugin-session-transfer",
  "pi-plugin-starline",
  "pi-plugin-tidy",
  "pi-plugin-tool-search",
  "pi-plugin-workspace",
- "pi-plugin-write",
- "pi-runtime",
+ "pi-provider-catalog",
+ "pi-provider-core",
  "pi-session",
  "pi-session-jsonl",
+ "pi-session-sqlite",
  "pi-settings",
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
- "pi-tool-support",
- "pi-utils",
+ "pi-tui-sdk",
+ "pi-wire-openai",
  "pi-workspace",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -3252,11 +3336,55 @@ version = "1.0.6"
 dependencies = [
  "axum",
  "pi-coding",
+ "pi-contract",
  "pi-eval",
  "pi-js-plugin",
- "pi-plugin",
+ "pi-provider-core",
  "serde_json",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "pi-coding-tools"
+version = "1.0.6"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "globset",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "image",
+ "memchr",
+ "pi-contract",
+ "pi-core",
+ "pi-media",
+ "pi-shell",
+ "pi-workspace",
+ "regex",
+ "serde",
+ "serde_json",
+ "similar",
+ "tempfile",
+ "tokio",
+ "unicode-normalization",
+ "url",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "pi-contract"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "futures-core",
+ "pi-core",
+ "pi-macros",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -3264,6 +3392,7 @@ dependencies = [
 name = "pi-core"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "indexmap 2.15.0",
  "serde",
  "serde_json",
@@ -3280,40 +3409,39 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
+ "chrono",
  "fs2",
  "futures",
+ "notify",
  "pi",
+ "pi-agent",
+ "pi-channel-sdk",
  "pi-coding",
+ "pi-coding-tools",
+ "pi-contract",
  "pi-core",
- "pi-daemon-kernel",
+ "pi-daemon-store",
  "pi-js-plugin",
  "pi-mcp",
  "pi-media",
- "pi-permissions",
- "pi-plugin",
- "pi-plugin-bash",
  "pi-plugin-budget",
- "pi-plugin-edit",
- "pi-plugin-find",
- "pi-plugin-grep",
- "pi-plugin-hashline-edit",
- "pi-plugin-ls",
+ "pi-plugin-feishu",
+ "pi-plugin-manager",
  "pi-plugin-memory",
- "pi-plugin-powershell",
- "pi-plugin-read",
  "pi-plugin-schedule",
  "pi-plugin-session-transfer",
  "pi-plugin-workspace",
- "pi-plugin-write",
+ "pi-provider-core",
  "pi-rpc",
  "pi-session",
  "pi-session-jsonl",
+ "pi-session-sqlite",
  "pi-settings",
- "pi-utils",
  "pi-workspace",
  "regex",
  "reqwest",
  "ring",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -3321,29 +3449,43 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
- "tokio-tungstenite 0.29.0",
+ "tokio-tungstenite 0.30.0",
  "unicode-normalization",
  "uuid",
 ]
 
 [[package]]
-name = "pi-daemon-kernel"
+name = "pi-daemon-cli"
+version = "1.0.6"
+dependencies = [
+ "async-trait",
+ "clap",
+ "pi-contract",
+ "pi-daemon-store",
+ "pi-rpc",
+ "pi-tui-runtime",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "pi-daemon-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "axum",
  "chrono",
  "chrono-tz",
  "fs2",
  "pi-agent",
+ "pi-channel-sdk",
+ "pi-contract",
  "pi-core",
- "pi-permissions",
- "pi-plugin",
- "pi-runtime",
+ "pi-provider-core",
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
- "pi-utils",
  "regex",
  "rusqlite",
  "serde",
@@ -3361,11 +3503,11 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
+ "pi-provider-core",
  "pi-session",
  "pi-test-support",
- "pi-utils",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3385,10 +3527,11 @@ dependencies = [
  "dotenvy",
  "pi-coding",
  "pi-coding-eval",
+ "pi-contract",
  "pi-core",
  "pi-eval",
  "pi-js-plugin",
- "pi-plugin",
+ "pi-provider-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -3424,15 +3567,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-core",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-utils",
+ "pi-provider-core",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_stacker",
  "thiserror 2.0.21",
  "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -3442,6 +3585,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "pi-markdown"
+version = "1.0.6"
+dependencies = [
+ "pi-tui-sdk",
+ "proptest",
+ "pulldown-cmark",
+ "ratatui-core",
+ "regex",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -3455,9 +3610,10 @@ dependencies = [
  "futures",
  "http",
  "indexmap 2.15.0",
+ "memchr",
  "oauth2",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
  "pi-shell",
  "reqwest",
  "rmcp",
@@ -3466,7 +3622,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "sse-stream 0.3.0",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -3482,8 +3637,10 @@ version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
  "image",
+ "pi-contract",
  "pi-core",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -3496,9 +3653,9 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "pi-cli",
+ "pi-contract",
  "pi-core",
  "pi-js-plugin",
- "pi-plugin",
  "serde",
  "serde_json",
  "tokio",
@@ -3518,117 +3675,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-permissions"
-version = "1.0.6"
-dependencies = [
- "async-trait",
- "pi-agent",
- "pi-core",
- "pi-plugin",
- "pi-runtime",
- "pi-session",
- "pi-test-support",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "pi-plugin"
+name = "pi-plugin-abi"
 version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "futures-core",
- "pi-core",
- "pi-plugin-macros",
- "ratatui-core",
- "ratatui-widgets",
- "regex",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "unicode-width 0.2.3",
- "uuid",
-]
-
-[[package]]
-name = "pi-plugin-anthropic"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "base64 0.23.1",
- "futures",
- "pi-core",
- "pi-plugin",
- "pi-provider",
- "pi-utils",
- "rand 0.10.5",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-azure-openai"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "pi-core",
- "pi-plugin",
- "pi-plugin-openai",
- "pi-provider",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-bash"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-core",
- "pi-plugin",
- "pi-shell",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-bedrock"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "base64 0.23.1",
- "crc32fast",
- "flate2",
- "futures",
- "hex",
- "hmac",
- "percent-encoding",
- "pi-core",
- "pi-plugin",
- "pi-provider",
- "pi-utils",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "time",
- "tokio",
- "url",
-]
 
 [[package]]
 name = "pi-plugin-budget"
@@ -3638,9 +3686,9 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-runtime",
+ "pi-plugin-manager",
  "pi-session",
  "pi-test-support",
  "rusqlite",
@@ -3663,11 +3711,10 @@ dependencies = [
  "futures",
  "icu_collator",
  "icu_locale",
+ "pi-coding-tools",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
  "pi-plugin-tool-search",
- "pi-tool-support",
- "pi-utils",
  "ryu-js",
  "serde",
  "serde_json",
@@ -3678,51 +3725,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-copilot"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "pi-core",
- "pi-plugin",
- "pi-plugin-anthropic",
- "pi-plugin-openai",
- "pi-provider",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-edit"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-core",
- "pi-plugin",
- "pi-plugin-write",
- "pi-tool-support",
- "serde",
- "serde_json",
- "similar",
- "tempfile",
- "tokio",
- "unicode-normalization",
-]
-
-[[package]]
 name = "pi-plugin-feishu"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
  "futures",
+ "pi-channel-kit",
+ "pi-channel-sdk",
  "pi-coding",
+ "pi-contract",
  "pi-core",
  "pi-daemon",
  "pi-media",
- "pi-plugin",
+ "pi-plugin-manager",
  "reqwest",
  "rustls",
  "schemars 1.2.3",
@@ -3737,123 +3753,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-find"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "globset",
- "ignore",
- "pi-core",
- "pi-plugin",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-gateways"
-version = "1.0.6"
-dependencies = [
- "async-trait",
- "flate2",
- "pi-core",
- "pi-plugin",
- "pi-plugin-anthropic",
- "pi-plugin-google",
- "pi-plugin-openai",
- "pi-provider",
- "pi-utils",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-google"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "futures",
- "gcp_auth",
- "pi-core",
- "pi-plugin",
- "pi-provider",
- "pi-utils",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-grep"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "grep-regex",
- "grep-searcher",
- "ignore",
- "pi-core",
- "pi-plugin",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-hashline-edit"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-core",
- "pi-plugin",
- "pi-tool-support",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-ls"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "icu_collator",
- "icu_locale",
- "pi-core",
- "pi-plugin",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "pi-plugin-manager"
 version = "0.1.0"
 dependencies = [
  "fs2",
  "futures",
  "libloading",
+ "pi-agent",
+ "pi-channel-sdk",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-runtime",
+ "pi-macros",
+ "pi-plugin-abi",
+ "pi-provider-core",
  "reqwest",
  "rustls",
+ "schemars 1.2.3",
  "semver",
  "serde",
  "serde_json",
@@ -3875,13 +3790,11 @@ dependencies = [
  "futures",
  "http",
  "indexmap 2.15.0",
+ "pi-contract",
  "pi-core",
- "pi-js-plugin",
  "pi-mcp",
- "pi-plugin",
  "pi-plugin-tool-search",
- "pi-provider",
- "pi-provider-catalog",
+ "pi-provider-core",
  "pi-session",
  "reqwest",
  "rmcp",
@@ -3889,7 +3802,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "sse-stream 0.3.0",
  "tempfile",
  "time",
  "tokio",
@@ -3904,10 +3816,10 @@ dependencies = [
  "async-trait",
  "chrono",
  "fs2",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
  "pi-session",
- "pi-utils",
+ "regex",
  "rustix",
  "serde",
  "serde_json",
@@ -3916,6 +3828,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
  "uuid",
 ]
 
@@ -3927,23 +3840,15 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "fs2",
+ "futures",
  "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-plugin-read",
+ "pi-plugin-memory",
  "pi-plugin-skills",
- "pi-plugin-write",
- "pi-runtime",
+ "pi-provider-core",
  "pi-session",
- "pi-session-jsonl",
  "pi-test-support",
- "pi-tool-support",
- "pi-utils",
- "pi-workspace",
- "regex",
- "reqwest",
- "rusqlite",
- "rustls",
  "same-file",
  "serde",
  "serde_json",
@@ -3951,117 +3856,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "unicode-normalization",
  "uuid",
- "walkdir 3.1.1",
-]
-
-[[package]]
-name = "pi-plugin-mistral"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "futures",
- "pi-core",
- "pi-plugin",
- "pi-provider",
- "pi-utils",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-models"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "flate2",
- "futures",
- "garde",
- "pi-agent",
- "pi-core",
- "pi-plugin",
- "pi-plugin-anthropic",
- "pi-plugin-azure-openai",
- "pi-plugin-bedrock",
- "pi-plugin-google",
- "pi-plugin-mistral",
- "pi-plugin-openai",
- "pi-provider",
- "pi-runtime",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "url",
-]
-
-[[package]]
-name = "pi-plugin-openai"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
- "base64 0.23.1",
- "dotenvy",
- "fs2",
- "futures",
- "pi-agent",
- "pi-core",
- "pi-plugin",
- "pi-provider",
- "pi-runtime",
- "pi-utils",
- "rand 0.10.5",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "time",
- "tokio",
- "tokio-tungstenite 0.30.0",
- "uuid",
-]
-
-[[package]]
-name = "pi-plugin-openrouter"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "flate2",
- "pi-core",
- "pi-plugin",
- "pi-plugin-anthropic",
- "pi-plugin-openai",
- "pi-provider",
- "rand 0.10.5",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-powershell"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "pi-core",
- "pi-plugin",
- "pi-plugin-bash",
- "pi-shell",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -4069,29 +3864,11 @@ name = "pi-plugin-prompts"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-runtime",
  "pi-test-support",
- "pi-utils",
  "serde",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-read"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "image",
- "memchr",
- "pi-core",
- "pi-media",
- "pi-plugin",
- "pi-tool-support",
- "serde_json",
  "tempfile",
  "tokio",
 ]
@@ -4106,12 +3883,10 @@ dependencies = [
  "croner",
  "fs2",
  "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-runtime",
  "pi-session",
  "pi-test-support",
- "pi-utils",
  "pi-workspace",
  "serde",
  "serde_json",
@@ -4123,18 +3898,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-plugin-session-search"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "pi-contract",
+ "pi-core",
+ "pi-session-core",
+ "pi-session-sqlite",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "pi-plugin-session-transfer"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-runtime",
  "pi-session",
  "pi-session-jsonl",
  "pi-test-support",
- "pi-utils",
  "pi-workspace",
  "pulldown-cmark",
  "serde",
@@ -4150,11 +3941,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "ignore",
+ "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-runtime",
  "pi-test-support",
- "pi-utils",
  "serde",
  "serde_json",
  "serde_stacker",
@@ -4169,9 +3959,10 @@ name = "pi-plugin-starline"
 version = "1.0.6"
 dependencies = [
  "async-trait",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-tui-support",
+ "pi-tui-kit",
+ "pi-tui-sdk",
  "serde",
  "serde_json",
  "tempfile",
@@ -4186,17 +3977,13 @@ dependencies = [
  "async-trait",
  "futures",
  "pi-agent",
+ "pi-coding-tools",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-plugin-find",
- "pi-plugin-grep",
- "pi-plugin-ls",
- "pi-plugin-read",
  "pi-plugin-skills",
- "pi-runtime",
+ "pi-provider-core",
  "pi-session",
  "pi-test-support",
- "pi-utils",
  "pi-workspace",
  "serde",
  "serde_json",
@@ -4212,9 +3999,11 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "chrono",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-tui-support",
+ "pi-markdown",
+ "pi-tui-kit",
+ "pi-tui-sdk",
  "serde",
  "serde_json",
  "tempfile",
@@ -4223,23 +4012,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-tool-images"
-version = "1.0.6"
-dependencies = [
- "pi-core",
- "pi-media",
- "pi-plugin",
- "tokio",
-]
-
-[[package]]
 name = "pi-plugin-tool-search"
 version = "1.0.6"
 dependencies = [
  "async-trait",
  "icu_segmenter",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
  "regex",
  "serde_json",
  "tokio",
@@ -4252,17 +4031,11 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi",
+ "pi-coding-tools",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-plugin-bash",
- "pi-plugin-edit",
- "pi-plugin-find",
- "pi-plugin-grep",
- "pi-plugin-ls",
- "pi-plugin-read",
- "pi-plugin-write",
+ "pi-provider-core",
  "pi-test-support",
- "pi-tool-support",
  "pi-workspace",
  "serde",
  "serde_json",
@@ -4272,49 +4045,51 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-plugin-write"
-version = "0.1.0"
+name = "pi-provider-catalog"
+version = "1.0.6"
 dependencies = [
  "async-trait",
- "pi-core",
- "pi-plugin",
- "pi-tool-support",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-plugin-xai"
-version = "0.1.0"
-dependencies = [
- "async-stream",
- "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "flate2",
  "futures",
+ "garde",
+ "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-plugin-openai",
- "pi-provider",
- "pi-utils",
+ "pi-media",
+ "pi-provider-core",
+ "pi-session",
+ "pi-wire-anthropic",
+ "pi-wire-cloud",
+ "pi-wire-openai",
+ "rand 0.10.5",
  "reqwest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]
-name = "pi-provider"
+name = "pi-provider-core"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "async-stream",
  "async-trait",
  "bytes",
  "futures",
+ "futures-core",
  "httpdate",
  "memchr",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-utils",
+ "pi-macros",
  "proptest",
  "reqwest",
  "rustls",
@@ -4326,50 +4101,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-provider-catalog"
-version = "1.0.6"
-dependencies = [
- "async-trait",
- "axum",
- "pi-agent",
- "pi-core",
- "pi-plugin",
- "pi-plugin-anthropic",
- "pi-plugin-azure-openai",
- "pi-plugin-bedrock",
- "pi-plugin-copilot",
- "pi-plugin-gateways",
- "pi-plugin-google",
- "pi-plugin-mistral",
- "pi-plugin-models",
- "pi-plugin-openai",
- "pi-plugin-openrouter",
- "pi-plugin-tool-images",
- "pi-plugin-xai",
- "pi-provider",
- "pi-runtime",
- "pi-session",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "pi-rpc"
 version = "1.0.6"
 dependencies = [
  "async-trait",
+ "parking_lot",
  "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-permissions",
- "pi-plugin",
  "pi-plugin-prompts",
  "pi-plugin-skills",
- "pi-runtime",
+ "pi-provider-core",
  "pi-session",
  "pi-test-support",
  "rustix",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_stacker",
@@ -4380,45 +4126,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-runtime"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "pi-agent",
- "pi-core",
- "pi-plugin",
- "pi-test-support",
- "pi-utils",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "pi-session"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "globset",
+ "parking_lot",
  "pi-agent",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-plugin-macros",
- "pi-plugin-openai",
- "pi-runtime",
+ "pi-provider-core",
  "pi-session-core",
  "pi-shell",
  "pi-telemetry",
  "pi-test-support",
- "pi-utils",
+ "pi-wire-openai",
  "proptest",
  "serde",
  "serde_json",
  "serde_stacker",
+ "smallvec",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4431,10 +4159,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "pi-core",
- "pi-utils",
  "serde",
  "serde_json",
  "serde_stacker",
+ "smallvec",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -4446,8 +4174,25 @@ dependencies = [
  "async-trait",
  "pi-core",
  "pi-session-core",
- "pi-utils",
+ "proptest",
  "same-file",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "pi-session-sqlite"
+version = "1.0.6"
+dependencies = [
+ "async-trait",
+ "parking_lot",
+ "pi-core",
+ "pi-session-core",
+ "pi-session-jsonl",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -4494,59 +4239,181 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-utils",
+ "pi-provider-core",
  "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
-name = "pi-tool-support"
-version = "0.1.0"
+name = "pi-tui-kit"
+version = "1.0.6"
 dependencies = [
- "async-trait",
+ "crossterm",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-workspace",
+ "pi-markdown",
+ "pi-tui-sdk",
+ "ratatui",
+ "ratatui-core",
+ "ratatui-textarea",
+ "ratatui-widgets",
+ "serde",
  "serde_json",
  "similar",
  "tempfile",
- "tokio",
- "unicode-normalization",
- "url",
- "xxhash-rust",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
-name = "pi-tui-support"
+name = "pi-tui-runtime"
 version = "1.0.6"
 dependencies = [
+ "arboard",
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "crossterm",
+ "futures",
+ "image",
+ "pi-agent",
+ "pi-contract",
  "pi-core",
+ "pi-markdown",
+ "pi-media",
+ "pi-plugin-starline",
+ "pi-plugin-tidy",
+ "pi-provider-core",
+ "pi-rpc",
+ "pi-session",
+ "pi-session-jsonl",
+ "pi-settings",
+ "pi-shell",
+ "pi-test-support",
+ "pi-tui-kit",
+ "pi-tui-sdk",
+ "proptest",
+ "ratatui",
+ "ratatui-textarea",
+ "regex",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "similar",
  "tempfile",
+ "termina 0.4.0",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "unicode-width 0.2.3",
+ "url",
+ "uuid",
 ]
 
 [[package]]
-name = "pi-utils"
+name = "pi-tui-sdk"
 version = "0.1.0"
 dependencies = [
+ "futures",
+ "pi-contract",
+ "pi-core",
+ "ratatui-core",
+ "ratatui-widgets",
  "serde",
- "serde_yaml",
+ "serde_json",
+ "tokio",
+ "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "pi-wire-anthropic"
+version = "1.0.6"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.23.1",
+ "futures",
+ "pi-contract",
+ "pi-core",
+ "pi-provider-core",
+ "rand 0.10.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+]
+
+[[package]]
+name = "pi-wire-cloud"
+version = "1.0.6"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.23.1",
+ "crc32fast",
+ "flate2",
+ "futures",
+ "gcp_auth",
+ "hex",
+ "hmac",
+ "percent-encoding",
+ "pi-contract",
+ "pi-core",
+ "pi-provider-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "time",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "pi-wire-openai"
+version = "1.0.6"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "base64 0.23.1",
+ "dotenvy",
+ "fs2",
+ "futures",
+ "pi-agent",
+ "pi-contract",
+ "pi-core",
+ "pi-provider-core",
+ "rand 0.10.5",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "uuid",
 ]
 
 [[package]]
 name = "pi-workspace"
 version = "0.1.0"
 dependencies = [
+ "fs2",
+ "pi-contract",
  "pi-core",
- "pi-plugin",
- "pi-session",
+ "pi-provider-core",
+ "pi-session-core",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -4868,7 +4735,6 @@ dependencies = [
  "instability",
  "ratatui-core",
  "ratatui-crossterm",
- "ratatui-macros",
  "ratatui-termina",
  "ratatui-termwiz",
  "ratatui-widgets",
@@ -4907,16 +4773,6 @@ dependencies = [
  "crossterm",
  "instability",
  "ratatui-core",
-]
-
-[[package]]
-name = "ratatui-macros"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed7dc68daa7498a43e4d68e0eb078427e10c38fbcfbb1e42d955f1fa2140d814"
-dependencies = [
- "ratatui-core",
- "ratatui-widgets",
 ]
 
 [[package]]
@@ -5113,7 +4969,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
- "sse-stream 0.2.6",
+ "sse-stream",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -5217,7 +5073,6 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
- "aws-lc-rs",
  "log",
  "once_cell",
  "ring",
@@ -5281,7 +5136,6 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
- "aws-lc-rs",
  "ring",
  "rustls-pki-types",
  "untrusted",
@@ -5542,19 +5396,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_yaml"
-version = "0.9.34+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
-dependencies = [
- "indexmap 2.15.0",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml",
-]
-
-[[package]]
 name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5714,22 +5555,6 @@ dependencies = [
  "http-body",
  "http-body-util",
  "pin-project-lite",
-]
-
-[[package]]
-name = "sse-stream"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d385160fc0fba84f7b9cc8ef3263e410d0e3ca7ab4927f1356df33145ace69a4"
-dependencies = [
- "bytes",
- "futures-util",
- "http-body",
- "http-body-util",
- "memchr",
- "pin-project-lite",
- "simdutf8",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6413,12 +6238,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
-name = "unsafe-libyaml"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
-
-[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6522,18 +6341,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "walkdir"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
-dependencies = [
- "cc",
- "libc",
- "same-file",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

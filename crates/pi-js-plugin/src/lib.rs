@@ -2,6 +2,7 @@
 //! provider, command, and tool contracts over typed callback dispatchers.
 
 mod adapters;
+pub mod codegen;
 mod context;
 mod custom_provider;
 mod generation;
@@ -25,7 +26,7 @@ pub use manifest::{
     JsProjectTrustDecision, JsProjectTrustError, JsProjectTrustOutcome, JsProjectTrustRequest,
     JsProviderOAuthManifest, JsProviderPluginManifest, JsProviderRegistration,
     JsProviderStreamSink, JsResourceDiscoverReason, JsSessionPluginManifest,
-    JsStreamHookBatchInvocation, JsToolManifest,
+    JsStreamHookBatchInvocation, JsToolManifest, js_hook_bit,
 };
 pub use projection::{PROJECT_TRUSTED_ENV_KEY, WORKSPACE_METADATA_KEY};
 

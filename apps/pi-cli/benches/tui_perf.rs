@@ -5,22 +5,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_bench::{
-    BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, measure_with_setup,
-    parameter_map,
+    BenchConfig, BenchResult, BenchmarkReport, CountingAlloc, fixture_hash, measure,
+    measure_with_setup, parameter_map,
 };
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc::new();
 use pi_cli::bench_support::{
     TranscriptBenchHarness, discover_session_choices_count, latest_context_usage_tokens,
 };
+use pi_contract::PluginId;
 use pi_core::{
     AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason, TextContent,
     ToolCallId, ToolResultMessage, Usage, UserMessage,
 };
-use pi_plugin::PluginId;
-use pi_plugin::ratatui::{TuiOverlayLauncher, TuiRegistryBuilder};
 use pi_plugin_tidy::TidyPlugin;
 use pi_session::{
     AgentMessage, MAIN_LANE, SessionEntry, SessionHeader, SessionMutation, SessionRecord,
 };
+use pi_tui_sdk::{TuiOverlayLauncher, TuiRegistryBuilder};
 use tempfile::TempDir;
 
 const TIMESTAMP_MS: i64 = 1_793_001_600_123;
@@ -224,6 +227,27 @@ fn main() -> BenchResult {
             },
         )?);
     }
+
+    let mut large_tool_harness = TranscriptBenchHarness::new(16, false, 120, 40)?;
+    large_tool_harness.seed_large_tool_payload(5 * 1024 * 1024)?;
+    report.push(measure(
+        "tui_5mb_tool_payload_frame",
+        config,
+        fixture_hash("tui-5mb-tool-payload:v1:16:5242880:120x40"),
+        parameter_map(&[
+            ("history_pairs", "16"),
+            ("tool_payload_bytes", "5242880"),
+            ("viewport", "120x40"),
+        ]),
+        || {
+            let cells = large_tool_harness.draw_cached_frame()?;
+            if cells != 120 * 40 {
+                return Err(format!("expected 4800 cells, drew {cells}"));
+            }
+            black_box(cells);
+            Ok(())
+        },
+    )?);
 
     report.finish()
 }

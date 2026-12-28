@@ -7,16 +7,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
-use pi_plugin::SessionDispatchContext;
-use pi_runtime::PiRuntime;
+use pi_agent::PiRuntime;
+use pi_contract::SessionDispatchContext;
 
-use super::activity::{RecoveredQueue, SessionActivity};
 use super::configuration::clamp_thinking_for_model;
 use super::context::{ContextUpdates, restore_runtime_context_with_request};
 use super::options::SessionPersistenceConfig;
-use super::recovery::{PendingSessionRecovery, SessionRecoveryPlan, prepare_phase_one_recovery};
+use super::recovery::{SessionRecoveryPlan, prepare_phase_one_recovery};
 use super::selection_intent::ToolSelection;
 use super::{Generation, bridge};
+use crate::actor::{RecoveredQueue, SessionActorHandle};
 use crate::runtime::events::AgentSessionEventHub;
 use crate::{
     ActiveToolsEntry, GenericCompactionPolicy, ModelChangeEntry, SessionEntry, SessionError,
@@ -180,9 +180,8 @@ impl Generation {
                 SessionStore::deferred(header, journal, executor)?
             }
             SessionPersistenceConfig::Repository => {
-                return Err(SessionError::Storage(
-                    "SessionPersistenceConfig::Repository requires a session repository to allocate a journal"
-                        .to_string(),
+                return Err(SessionError::storage(
+                    "SessionPersistenceConfig::Repository requires a session repository to allocate a journal",
                 ));
             }
         };
@@ -212,6 +211,7 @@ impl Generation {
             log,
             options,
             RecoveredQueue::default(),
+            None,
             None,
             tool_selection,
         )?;
@@ -259,7 +259,7 @@ impl Generation {
     ) -> Result<PreparedGeneration, SessionError> {
         let header = log.header();
         default_configure_session_message_conversion(&runtime)?;
-        let (recovered_queue, pending_recovery) =
+        let (recovered_queue, pending_recovery, initial_lane_state) =
             prepare_phase_one_recovery(&log, &runtime, recovery).await?;
         let has_pending_recovery = pending_recovery.is_some();
         let tool_selection = Arc::new(ToolSelection::new(&runtime, &options));
@@ -268,10 +268,14 @@ impl Generation {
         let stored_model = context.model.clone();
         let stored_thinking_level = context.thinking_level.clone();
         let stored_active_tools = context.active_tool_names.clone();
-        context
+        let active_names = context
             .active_tool_names
-            .get_or_insert_with(|| runtime.active_tools())
-            .extend(std::mem::take(&mut options.additional_active_tools));
+            .get_or_insert_with(|| runtime.active_tools());
+        let removed_active_tools = std::mem::take(&mut options.removed_active_tools);
+        if !removed_active_tools.is_empty() {
+            active_names.retain(|name| !removed_active_tools.contains(name));
+        }
+        active_names.extend(std::mem::take(&mut options.additional_active_tools));
         options.initial_model_fallback_message = restore_runtime_context_with_request(
             &runtime,
             &context,
@@ -284,6 +288,7 @@ impl Generation {
             options,
             recovered_queue,
             pending_recovery,
+            initial_lane_state,
             tool_selection,
         )?;
         // Commit resolved configuration together after all initialization checks.
@@ -329,7 +334,8 @@ impl Generation {
         log: SessionStore,
         options: SessionOptions,
         recovered_queue: RecoveredQueue,
-        pending_recovery: Option<PendingSessionRecovery>,
+        pending_recovery: Option<crate::PendingRecoverySummary>,
+        initial_lane_state: Option<crate::LaneState>,
         tool_selection: Arc<ToolSelection>,
     ) -> Result<Arc<Self>, SessionError> {
         let queue_snapshot = recovered_queue.snapshot();
@@ -345,7 +351,7 @@ impl Generation {
             runtime.agent().state(),
             log.name(),
             queue_snapshot,
-            pending_recovery.as_ref().map(|p| p.summary.clone()),
+            pending_recovery,
             initial_suspended,
         );
         let diagnostic_events = Arc::downgrade(&events);
@@ -355,12 +361,13 @@ impl Generation {
                     events.publish_plugin_error(diagnostic.clone());
                 }
             }));
-        let activity = Arc::new(SessionActivity::new(
+        let activity = SessionActorHandle::spawn(
             log.clone(),
             Arc::clone(&events),
             recovered_queue,
+            initial_lane_state,
             Arc::clone(&tool_selection),
-        ));
+        );
         let plugin_driver = runtime.plugin_driver();
         let header = log.header();
         let session_dispatch_context = SessionDispatchContext {
@@ -415,16 +422,20 @@ impl Generation {
             lifecycle: SessionLifecycle::new(),
             usage_recording_open: Arc::new(AtomicBool::new(true)),
             events,
-            scope_activities: RwLock::new(None),
-            scope_context: RwLock::new(None),
+            scope_activities: arc_swap::ArcSwapOption::empty(),
+            scope_context: arc_swap::ArcSwapOption::empty(),
             activity,
-            initial_model_fallback_message: std::sync::Mutex::new(
-                options.initial_model_fallback_message,
+            initial_model_fallback_message: arc_swap::ArcSwapOption::new(
+                options.initial_model_fallback_message.map(Arc::new),
             ),
-            pending_recovery: std::sync::Mutex::new(pending_recovery),
-            cached_context_tokens: std::sync::Mutex::new(None),
+            cached_context_tokens: arc_swap::ArcSwapOption::empty(),
             cache_warmer: Arc::new(super::cache_warmer::CacheWarmer::new(options.cache_warming)),
         });
+        session
+            .events
+            .bind_generation(crate::WeakGenerationHandle::from_weak(Arc::downgrade(
+                &session,
+            )));
         Self::install_session_turn_control(&session)?;
         bridge::attach(&session);
         Ok(session)
@@ -456,6 +467,7 @@ pub(super) fn default_configure_session_message_conversion(
 
 pub(crate) struct GenerationTransitionGuard {
     lifecycle: SessionLifecycle,
+    operation: Option<super::activity::OwnedActivityGuard>,
 }
 
 struct GenerationShutdownGuard<'a>(&'a Generation);
@@ -468,24 +480,41 @@ impl Drop for GenerationShutdownGuard<'_> {
         for subscription in &self.0.diagnostic_subscriptions {
             subscription.close();
         }
-        self.0.events.close_observers();
+        self.0.events.close_if_standalone();
         self.0.runtime.retire_plugin_context();
         self.0.runtime.agent().set_live_target_resolver(None);
-        *self
-            .0
-            .scope_context
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self
-            .0
-            .scope_activities
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.0.scope_context.store(None);
+        self.0.scope_activities.store(None);
+    }
+}
+
+impl GenerationTransitionGuard {
+    pub(crate) async fn commit_shutdown(self, generation: &Generation) {
+        self.commit_shutdown_with(
+            generation,
+            SessionShutdownEvent {
+                reason: SessionShutdownReason::Quit,
+                target_session_file: None,
+            },
+        )
+        .await;
+    }
+
+    pub(crate) async fn commit_shutdown_with(
+        mut self,
+        generation: &Generation,
+        event: SessionShutdownEvent,
+    ) {
+        let operation = self.operation.take();
+        generation
+            .shutdown_holding_operation(operation, event)
+            .await;
     }
 }
 
 impl Drop for GenerationTransitionGuard {
     fn drop(&mut self) {
+        drop(self.operation.take());
         let _ = self
             .lifecycle
             .transition(LifecyclePhase::Transitioning, LifecyclePhase::Open);
@@ -493,6 +522,7 @@ impl Drop for GenerationTransitionGuard {
 }
 
 impl Generation {
+    #[cfg(test)]
     pub(crate) async fn shutdown(&self) {
         self.shutdown_with(SessionShutdownEvent {
             reason: SessionShutdownReason::Quit,
@@ -501,8 +531,18 @@ impl Generation {
         .await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn shutdown_with(&self, event: SessionShutdownEvent) {
-        let _operation = self.activity.begin(ActivityPhase::Updating).await;
+        let operation = self.activity.begin_owned(ActivityPhase::Updating).await;
+        self.shutdown_holding_operation(Some(operation), event)
+            .await;
+    }
+
+    async fn shutdown_holding_operation(
+        &self,
+        _operation: Option<super::activity::OwnedActivityGuard>,
+        event: SessionShutdownEvent,
+    ) {
         if self.is_closed() {
             return;
         }
@@ -522,7 +562,6 @@ impl Generation {
         // flush and holds no activity-state, journal or observer registry lock.
         // Cancellation still takes the nonblocking Drop cleanup path.
         self.runtime.retire_plugin_context();
-        let _ = self.events.retire_observers().await;
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -532,7 +571,7 @@ impl Generation {
     /// Automatic freshness replacement must never interrupt another admitted
     /// activity. Reserve lifecycle and admission together, without aborting runs.
     pub(crate) fn begin_idle_replacement(&self) -> Result<GenerationTransitionGuard, SessionError> {
-        let _operation = self.activity.try_begin()?;
+        let operation = self.activity.try_begin_owned()?;
         self.lifecycle
             .transition(LifecyclePhase::Open, LifecyclePhase::Transitioning)
             .map_err(|phase| {
@@ -544,6 +583,7 @@ impl Generation {
             })?;
         Ok(GenerationTransitionGuard {
             lifecycle: self.lifecycle.clone(),
+            operation: Some(operation),
         })
     }
 
@@ -559,14 +599,15 @@ impl Generation {
             Err(_) => return Err(SessionError::Busy),
         }
 
-        let transition = GenerationTransitionGuard {
+        let mut transition = GenerationTransitionGuard {
             lifecycle: self.lifecycle.clone(),
+            operation: None,
         };
 
         self.abort();
         self.abort_shell();
         self.wait_for_idle().await;
-        let _operation = self.activity.begin(ActivityPhase::Updating).await;
+        transition.operation = Some(self.activity.begin_owned(ActivityPhase::Updating).await);
         Ok(transition)
     }
 

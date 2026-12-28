@@ -7,15 +7,15 @@ use pi_settings::SettingsManager;
 
 use super::Cli;
 
-pub(crate) type AppConfig = pi_coding::Config;
+pub type AppConfig = pi_coding::Config;
 
-pub(crate) struct PreparedSessionLaunch {
-    pub(crate) startup_name: Option<String>,
-    pub(crate) create_session_id: Option<String>,
-    pub(crate) resumed_journal: Option<OpenedJournal>,
+pub struct PreparedSessionLaunch {
+    pub startup_name: Option<String>,
+    pub create_session_id: Option<String>,
+    pub resumed_journal: Option<OpenedJournal>,
 }
 
-pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
+pub fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
     let agent_dir = cli
         .agent_dir
         .clone()
@@ -130,7 +130,7 @@ pub(crate) fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
     Ok(config)
 }
 
-fn resolve_ephemeral_mcp_servers(
+pub fn resolve_ephemeral_mcp_servers(
     env_raw: Option<&str>,
     cli_specs: &[String],
 ) -> Result<Vec<pi_coding::EphemeralMcpServer>, String> {
@@ -146,7 +146,7 @@ fn resolve_ephemeral_mcp_servers(
     Ok(servers)
 }
 
-pub(crate) async fn prepare_session_launch(
+pub async fn prepare_session_launch(
     cli: &Cli,
     config: &mut AppConfig,
     session_dir_override: Option<&str>,
@@ -167,7 +167,7 @@ pub(crate) async fn prepare_session_launch(
     let continue_session = cli.continue_session;
     let acp = cli.acp;
     let has_explicit_session = cli.session.is_some();
-    let session_dir_override = session_dir_override.map(str::to_owned);
+    let owned_session_dir_override = session_dir_override.map(str::to_owned);
     let mut session_path = config.session_path.clone();
     let agent_dir = config.agent_dir.clone();
     let cwd = config.cwd.clone();
@@ -183,7 +183,7 @@ pub(crate) async fn prepare_session_launch(
                     .parent()
                     .map_or_else(|| agent_dir.join("sessions"), PathBuf::from);
                 let resolution = if let Some(preset) = workspace_preset.as_deref() {
-                    if session_dir_override
+                    if owned_session_dir_override
                         .as_deref()
                         .is_some_and(|path| !path.trim().is_empty())
                     {
@@ -211,7 +211,7 @@ pub(crate) async fn prepare_session_launch(
                     }
                 }
             } else if continue_session && !no_session {
-                let probe_target = if session_dir_override
+                let probe_target = if owned_session_dir_override
                     .as_deref()
                     .is_some_and(|path| !path.trim().is_empty())
                 {
@@ -230,7 +230,7 @@ pub(crate) async fn prepare_session_launch(
                     }
                     .map_err(|error| error.to_string())?
                 };
-                if let Some(recent_path) = crate::tui::most_recent_session_path(
+                if let Some(recent_path) = pi_tui_runtime::most_recent_session_path(
                     &probe_target.path,
                     &cwd,
                     workspace_preset.as_deref(),
@@ -243,7 +243,7 @@ pub(crate) async fn prepare_session_launch(
             } else if !acp
                 && !no_session
                 && !has_explicit_session
-                && session_dir_override
+                && owned_session_dir_override
                     .as_deref()
                     .is_none_or(|path| path.trim().is_empty())
             {
@@ -264,47 +264,217 @@ pub(crate) async fn prepare_session_launch(
         .await
         .map_err(|error| format!("session launch preparation task failed: {error}"))??;
 
+    let use_sqlite_default = !acp
+        && !no_session
+        && !has_explicit_session
+        && cli
+            .session_dir
+            .as_deref()
+            .or(session_dir_override)
+            .is_none_or(|path| path.trim().is_empty());
+
     config.session_path = session_path;
-    let resumed_journal = if session_exists {
+    let mut sqlite_resumed = None;
+    if !session_exists
+        && use_sqlite_default
+        && (cli.session_id.is_some() || cli.continue_session)
+        && (config.agent_dir.join("sessions.db").exists()
+            || config.agent_dir.join("sessions").exists())
+    {
+        use pi_session::SessionRepository;
+        let repo = pi_coding::SqliteSessionRepo::open_with_lease_owner(
+            config.agent_dir.join("sessions.db"),
+            Some(&config.agent_dir.join("sessions")),
+            pi_coding::LeaseHolderKind::Cli,
+            "cli",
+            60_000,
+        )
+        .map_err(|err| err.to_string())?;
+        if let Some(ref exact_id) = cli.session_id {
+            match repo.open(exact_id).await {
+                Ok(opened) => {
+                    sqlite_resumed = Some(opened);
+                }
+                Err(pi_session::HistoryError::NotFound(_)) => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        } else if cli.continue_session {
+            let summaries = repo.list().await.map_err(|err| err.to_string())?;
+            let target_cwd = comparable_cwd(&config.cwd);
+            let target_preset = config.workspace_preset.as_deref();
+            let matched = summaries.into_iter().find(|summary| {
+                let (preset, _) =
+                    pi_coding::parse_workspace_preset_metadata(summary.metadata.as_deref());
+                if target_preset.is_some() {
+                    preset.as_deref() == target_preset
+                } else {
+                    preset.is_none()
+                        && summary
+                            .wire_fields
+                            .get(pi_coding::WORKSPACE_WIRE_CWD_KEY)
+                            .and_then(|raw| serde_json::from_str::<PathBuf>(raw.get()).ok())
+                            .is_some_and(|saved_cwd: PathBuf| {
+                                comparable_cwd(saved_cwd.as_path()) == target_cwd
+                            })
+                }
+            });
+            if let Some(summary) = matched
+                && let Some(ref key) = summary.storage_key
+            {
+                let opened = repo.open(key).await.map_err(|err| err.to_string())?;
+                sqlite_resumed = Some(opened);
+            }
+        }
+    }
+
+    let resumed_journal = if let Some(opened) = sqlite_resumed {
+        adopt_resumed_opened_journal(opened, cli, config).await?
+    } else if session_exists {
         let opened = pi_session_jsonl::open_jsonl_journal_with_sync_policy(
             &config.session_path,
             config.session_sync_policy,
         )
         .await
         .map_err(|error| error.to_string())?;
-        use pi_coding::SessionHeaderWorkspaceExt;
-        let resumed_cwd = opened
-            .header()
-            .cwd()
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "resumed session header does not contain a cwd".to_string())?;
-        config.cwd = tokio::task::spawn_blocking(move || {
-            std::fs::canonicalize(&resumed_cwd).map_err(|error| {
-                format!(
-                    "cannot access resumed session cwd {}: {error}",
-                    resumed_cwd.display()
-                )
-            })
-        })
-        .await
-        .map_err(|error| format!("resumed cwd canonicalization task failed: {error}"))??;
-        if cli.workspace.is_none() {
-            let (saved_preset, _) =
-                pi_coding::parse_workspace_preset_metadata(opened.header().metadata.as_deref());
-            config.workspace_preset = saved_preset;
-        }
-        Some(opened)
+        adopt_resumed_opened_journal(opened, cli, config).await?
     } else {
         None
     };
     Ok(PreparedSessionLaunch {
         startup_name,
-        create_session_id,
+        create_session_id: if resumed_journal.is_some() {
+            None
+        } else {
+            create_session_id
+        },
         resumed_journal,
     })
 }
 
-pub(crate) fn ensure_javascript_host_available(
+fn comparable_cwd(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+async fn adopt_resumed_opened_journal(
+    opened: pi_session::OpenedJournal,
+    cli: &Cli,
+    config: &mut AppConfig,
+) -> Result<Option<pi_session::OpenedJournal>, String> {
+    use pi_coding::SessionHeaderWorkspaceExt;
+    let resumed_cwd = opened
+        .header()
+        .cwd()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "resumed session header does not contain a cwd".to_string())?;
+    config.cwd = tokio::task::spawn_blocking(move || {
+        std::fs::canonicalize(&resumed_cwd).map_err(|error| {
+            format!(
+                "cannot access resumed session cwd {}: {error}",
+                resumed_cwd.display()
+            )
+        })
+    })
+    .await
+    .map_err(|error| format!("resumed cwd canonicalization task failed: {error}"))??;
+    if cli.workspace.is_none() {
+        let (saved_preset, _) =
+            pi_coding::parse_workspace_preset_metadata(opened.header().metadata.as_deref());
+        config.workspace_preset = saved_preset;
+    }
+    Ok(Some(opened))
+}
+
+pub(crate) const JS_HOST_EXEC_GUARD_ENV: &str = "PI_RS_JS_HOST_EXEC";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsHostExecPlan {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub entrypoint: PathBuf,
+}
+
+fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit_entrypoint {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    for env_key in ["PI_JS_HOST_BIN", "PI_CLI_SCRIPT_ENTRYPOINT"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("packages/pi/dist/bin/pi.js");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_js_host_exec_plan(
+    config: &AppConfig,
+    project_trusted: bool,
+    host_available: bool,
+    settings: &SettingsManager,
+    explicit_entrypoint: Option<&std::path::Path>,
+    recursion_guarded: bool,
+) -> Option<JsHostExecPlan> {
+    if host_available
+        || recursion_guarded
+        || !javascript_host_required(config, project_trusted, settings)
+    {
+        return None;
+    }
+    let entrypoint = discover_js_host_entrypoint(explicit_entrypoint)?;
+    let program = std::env::var_os("PI_NODE_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("node"));
+    Some(JsHostExecPlan {
+        program,
+        args: vec![entrypoint.to_string_lossy().into_owned()],
+        entrypoint,
+    })
+}
+
+pub(crate) fn try_exec_js_host(plan: &JsHostExecPlan) -> Result<i32, String> {
+    let mut command = std::process::Command::new(&plan.program);
+    command
+        .args(&plan.args)
+        .args(std::env::args_os().skip(1))
+        .env(JS_HOST_EXEC_GUARD_ENV, "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = command.exec();
+        Err(format!(
+            "failed to exec JavaScript host `{}` with `{}`: {error}",
+            plan.program.display(),
+            plan.entrypoint.display()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().map_err(|error| {
+            format!(
+                "failed to launch JavaScript host `{}` with `{}`: {error}",
+                plan.program.display(),
+                plan.entrypoint.display()
+            )
+        })?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
+pub fn ensure_javascript_host_available(
     config: &AppConfig,
     project_trusted: bool,
     host_available: bool,
@@ -321,7 +491,7 @@ Pass `--no-extensions` to disable configured and automatic extensions; explicit 
     )
 }
 
-pub(crate) fn javascript_host_required(
+pub fn javascript_host_required(
     config: &AppConfig,
     project_trusted: bool,
     settings: &SettingsManager,
@@ -332,590 +502,4 @@ pub(crate) fn javascript_host_required(
         config.settings_context(project_trusted),
     )
     .requires_javascript_host()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::path::PathBuf;
-
-    use clap::Parser;
-    use pi_settings::SettingsManager;
-    use serde_json::json;
-
-    use super::{ensure_javascript_host_available, prepare_session_launch, resolve_app_config};
-    use crate::cli::Cli;
-
-    fn cli(arguments: &[&str]) -> Cli {
-        Cli::try_parse_pi_from(
-            arguments
-                .iter()
-                .map(|argument| (*argument).to_string())
-                .collect(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn explicit_skills_resolve_from_startup_cwd() {
-        let directory = tempfile::tempdir().unwrap();
-        let cwd = std::fs::canonicalize(directory.path()).unwrap();
-        let absolute = cwd.join("external/SKILL.md");
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--cwd",
-            cwd.to_str().unwrap(),
-            "--agent-dir",
-            cwd.to_str().unwrap(),
-            "--skill",
-            "library with spaces",
-            "--skill",
-            absolute.to_str().unwrap(),
-            "--skill",
-            "~/skills",
-        ])
-        .unwrap();
-        let config = resolve_app_config(&cli).unwrap();
-        let home_skill = std::env::var_os("HOME").map_or_else(
-            || cwd.join("~/skills"),
-            |home| PathBuf::from(home).join("skills"),
-        );
-        assert_eq!(
-            config.explicit_skill_paths,
-            [cwd.join("library with spaces"), absolute, home_skill]
-        );
-    }
-
-    #[test]
-    fn acp_session_directory_is_independent_of_model_and_skill_root() {
-        let directory = tempfile::tempdir().unwrap();
-        let sessions = directory.path().join("investigation-sessions");
-        let agent = directory.path().join("agent-resources");
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--acp",
-            "--session-dir",
-            sessions.to_str().unwrap(),
-            "--agent-dir",
-            agent.to_str().unwrap(),
-            "--cwd",
-            directory.path().to_str().unwrap(),
-        ])
-        .unwrap();
-        let config = resolve_app_config(&cli).unwrap();
-        assert_eq!(config.session_path.parent(), Some(sessions.as_path()));
-        assert_eq!(config.agent_dir, agent);
-        assert!(!sessions.exists());
-
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--session-dir",
-            sessions.to_str().unwrap(),
-            "--session",
-            "explicit.jsonl",
-            "--cwd",
-            directory.path().to_str().unwrap(),
-        ])
-        .unwrap();
-        assert_eq!(
-            resolve_app_config(&cli).unwrap().session_path,
-            PathBuf::from("explicit.jsonl")
-        );
-    }
-
-    #[test]
-    fn resolving_a_new_session_does_not_create_its_directory() {
-        let directory = tempfile::tempdir().unwrap();
-        let session_path = directory.path().join("agent/sessions/new.jsonl");
-        let parsed = cli(&[
-            "--cwd",
-            directory.path().to_str().unwrap(),
-            "--agent-dir",
-            directory.path().join("agent").to_str().unwrap(),
-            "--session",
-            session_path.to_str().unwrap(),
-            "--base-url",
-            "https://example.test/v1",
-        ]);
-
-        resolve_app_config(&parsed).unwrap();
-
-        assert!(!session_path.parent().unwrap().exists());
-    }
-
-    #[tokio::test]
-    async fn default_startup_allocates_a_deferred_project_session() {
-        let directory = tempfile::tempdir().unwrap();
-        let agent_dir = directory.path().join("agent");
-        let parsed = cli(&[
-            "--cwd",
-            directory.path().to_str().unwrap(),
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-        ]);
-        let mut config = resolve_app_config(&parsed).unwrap();
-        let target = pi_session_jsonl::JsonlSessionRepo::new(agent_dir.join("sessions"))
-            .allocate_new(&config.cwd)
-            .unwrap();
-
-        let launch = prepare_session_launch(&parsed, &mut config, None)
-            .await
-            .unwrap();
-
-        assert_eq!(config.session_path.parent(), target.path.parent());
-        let id = launch.create_session_id.expect("allocated session ID");
-        assert!(
-            config
-                .session_path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .ends_with(&format!("_{id}.jsonl"))
-        );
-        assert!(launch.resumed_journal.is_none());
-        assert!(!agent_dir.join("sessions").exists());
-    }
-
-    #[tokio::test]
-    async fn startup_keeps_the_custom_session_directory_without_adding_a_cwd_bucket() {
-        let directory = tempfile::tempdir().unwrap();
-        let agent_dir = directory.path().join("agent");
-        let sessions = directory.path().join("custom-sessions");
-        let parsed = cli(&[
-            "--cwd",
-            directory.path().to_str().unwrap(),
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-        ]);
-        let mut config = resolve_app_config(&parsed).unwrap();
-        let session_dir_override = sessions.to_str();
-        config.apply_session_dir_setting(session_dir_override, false);
-        let configured_path = config.session_path.clone();
-
-        let launch = prepare_session_launch(&parsed, &mut config, session_dir_override)
-            .await
-            .unwrap();
-
-        assert_eq!(config.session_path, configured_path);
-        assert_eq!(config.session_path.parent(), Some(sessions.as_path()));
-        assert!(launch.resumed_journal.is_none());
-        assert!(!sessions.exists());
-    }
-
-    #[test]
-    fn session_dir_setting_rehomes_only_implicit_new_sessions() {
-        let directory = tempfile::tempdir().unwrap();
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--cwd",
-            directory.path().to_str().unwrap(),
-            "--agent-dir",
-            directory.path().join("agent").to_str().unwrap(),
-        ])
-        .unwrap();
-        let mut config = resolve_app_config(&cli).unwrap();
-        let original_name = config.session_path.file_name().unwrap().to_owned();
-
-        config.apply_session_dir_setting(Some("custom-sessions"), false);
-
-        assert_eq!(
-            config.session_path,
-            PathBuf::from("custom-sessions").join(original_name)
-        );
-
-        let explicit = directory.path().join("explicit.jsonl");
-        config.session_path = explicit.clone();
-        config.apply_session_dir_setting(Some("ignored"), true);
-        assert_eq!(config.session_path, explicit);
-    }
-
-    #[test]
-    fn mcp_disable_flags_preserve_explicit_javascript_extensions() {
-        let no_mcp = Cli::try_parse_from(["pi", "--no-mcp", "-e", "explicit.ts"]).unwrap();
-        let config = resolve_app_config(&no_mcp).unwrap();
-        assert!(!config.load_mcp_config);
-        assert!(config.discover_extensions);
-        assert_eq!(config.extensions, ["explicit.ts"]);
-
-        let no_extensions =
-            Cli::try_parse_from(["pi", "--no-extensions", "-e", "explicit.ts"]).unwrap();
-        let config = resolve_app_config(&no_extensions).unwrap();
-        assert!(!config.load_mcp_config);
-        assert!(!config.discover_extensions);
-        assert_eq!(config.extensions, ["explicit.ts"]);
-    }
-
-    #[test]
-    fn tools_flag_parses_comma_separated_allowlist() {
-        let cli = Cli::try_parse_from(["pi", "--tools", "read,grep"]).unwrap();
-        let config = resolve_app_config(&cli).unwrap();
-        assert_eq!(
-            config.selected_tools,
-            Some(vec!["read".to_string(), "grep".to_string()])
-        );
-    }
-
-    #[test]
-    fn ephemeral_mcp_flag_and_env_merge_without_writing_disk() {
-        let cli = Cli::try_parse_from([
-            "pi",
-            "--no-mcp",
-            "--mcp-server",
-            r#"pie_browser={"url":"http://127.0.0.1:43123/mcp","exposure":"direct"}"#,
-        ])
-        .unwrap();
-        let config = resolve_app_config(&cli).unwrap();
-        assert!(!config.load_mcp_config);
-        assert_eq!(config.ephemeral_mcp_servers.len(), 1);
-        assert_eq!(config.ephemeral_mcp_servers[0].name, "pie_browser");
-
-        let merged = super::resolve_ephemeral_mcp_servers(
-            Some(
-                r#"{"pie_browser":{"url":"http://127.0.0.1:1/mcp"},"extra":{"url":"http://127.0.0.1:2/mcp"}}"#,
-            ),
-            &[r#"pie_browser={"url":"http://127.0.0.1:99/mcp"}"#.to_owned()],
-        )
-        .unwrap();
-        assert_eq!(merged.len(), 2);
-        let browser = merged.iter().find(|s| s.name == "pie_browser").unwrap();
-        assert!(browser.config_json.contains(":99/mcp"));
-    }
-
-    #[test]
-    fn native_adapter_rejects_active_javascript_configuration() {
-        let root = tempfile::tempdir().unwrap();
-        let cwd = root.path().join("project");
-        let agent_dir = root.path().join("agent");
-        fs::create_dir_all(&cwd).unwrap();
-        fs::create_dir_all(&agent_dir).unwrap();
-        fs::write(
-            agent_dir.join("settings.json"),
-            serde_json::to_vec(&json!({"packages": ["npm:todo-extension"]})).unwrap(),
-        )
-        .unwrap();
-        let config = resolve_app_config(&cli(&[
-            "--cwd",
-            cwd.to_str().unwrap(),
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-        ]))
-        .unwrap();
-        let settings = SettingsManager::new(&agent_dir);
-
-        let error = ensure_javascript_host_available(&config, true, false, &settings).unwrap_err();
-        assert!(error.contains("native-only Rust adapter"));
-        assert!(error.contains("./scripts/pi-dev"));
-        assert!(error.contains("--no-extensions"));
-        assert!(ensure_javascript_host_available(&config, true, true, &settings).is_ok());
-
-        let disabled = resolve_app_config(&cli(&[
-            "--cwd",
-            cwd.to_str().unwrap(),
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--no-extensions",
-        ]))
-        .unwrap();
-        assert!(ensure_javascript_host_available(&disabled, true, false, &settings).is_ok());
-    }
-
-    #[test]
-    fn workspace_and_add_dir_flags_resolve_preset_cwd_and_extra_roots() {
-        let root = tempfile::tempdir().unwrap();
-        let root_canonical = fs::canonicalize(root.path()).unwrap();
-        let agent_dir = root_canonical.join("agent");
-        let service_dir = root_canonical.join("service");
-        let extra_dir = root_canonical.join("extra");
-        fs::create_dir_all(&agent_dir).unwrap();
-        fs::create_dir_all(&service_dir).unwrap();
-        fs::create_dir_all(&extra_dir).unwrap();
-        fs::write(
-            agent_dir.join("workspaces.json"),
-            serde_json::to_vec(&json!([
-                {
-                    "name": "svc",
-                    "primaryRoot": service_dir,
-                    "roots": []
-                }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let parsed = cli(&[
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--workspace",
-            "svc",
-            "--add-dir",
-            "../extra",
-        ]);
-        let config = resolve_app_config(&parsed).unwrap();
-        assert_eq!(config.cwd, service_dir);
-        assert_eq!(config.workspace_preset.as_deref(), Some("svc"));
-        assert_eq!(config.additional_dirs, vec![extra_dir]);
-    }
-
-    #[test]
-    fn cwd_override_with_workspace_preset_isolates_primary_while_retaining_supplemental_roots() {
-        let root = tempfile::tempdir().unwrap();
-        let root_canonical = fs::canonicalize(root.path()).unwrap();
-        let agent_dir = root_canonical.join("agent");
-        let main_repo = root_canonical.join("main-repo");
-        let worktree_dir = root_canonical.join("worktree-branch");
-        let shared_repo = root_canonical.join("shared-repo");
-        fs::create_dir_all(&agent_dir).unwrap();
-        fs::create_dir_all(&main_repo).unwrap();
-        fs::create_dir_all(&worktree_dir).unwrap();
-        fs::create_dir_all(&shared_repo).unwrap();
-        fs::write(
-            agent_dir.join("workspaces.json"),
-            serde_json::to_vec(&json!([
-                {
-                    "name": "fullstack",
-                    "primaryRoot": main_repo,
-                    "roots": [
-                        { "name": "shared", "path": shared_repo }
-                    ]
-                }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let parsed = cli(&[
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--cwd",
-            worktree_dir.to_str().unwrap(),
-            "--workspace",
-            "fullstack",
-        ]);
-        let config = resolve_app_config(&parsed).unwrap();
-        assert_eq!(config.cwd, worktree_dir);
-        assert_eq!(config.workspace_preset.as_deref(), Some("fullstack"));
-
-        let resolved = pi_coding::load_coding_workspace(&config).unwrap();
-        assert_eq!(resolved.spec.cwd(), worktree_dir.as_path());
-        assert_eq!(resolved.spec.primary_root().path, worktree_dir);
-        let root_paths: Vec<_> = resolved
-            .spec
-            .roots()
-            .iter()
-            .map(|r| r.path.clone())
-            .collect();
-        assert_eq!(root_paths, vec![worktree_dir, shared_repo]);
-    }
-
-    #[test]
-    fn workspace_preset_settings_feed_config_and_tui_settings_state() {
-        let root = tempfile::tempdir().unwrap();
-        let root_canonical = fs::canonicalize(root.path()).unwrap();
-        let agent_dir = root_canonical.join("agent");
-        let service_dir = root_canonical.join("service");
-        fs::create_dir_all(&agent_dir).unwrap();
-        fs::create_dir_all(service_dir.join(".pi")).unwrap();
-        fs::write(
-            service_dir.join(".pi/settings.json"),
-            serde_json::to_vec(&json!({
-                "hideThinkingBlock": true,
-                "enabledModels": ["anthropic/claude-sonnet-4-5"]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            agent_dir.join("workspaces.json"),
-            serde_json::to_vec(&json!([
-                {
-                    "name": "svc-fast",
-                    "primaryRoot": service_dir,
-                    "settings": {
-                        "hideThinkingBlock": true,
-                        "enabledModels": ["anthropic/claude-haiku-4-5"],
-                        "packages": ["npm:todo-extension"]
-                    }
-                },
-                {
-                    "name": "svc-plain",
-                    "primaryRoot": service_dir
-                }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let parsed = cli(&[
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--workspace",
-            "svc-fast",
-        ]);
-        let config = resolve_app_config(&parsed).unwrap();
-        let settings = SettingsManager::new(&agent_dir);
-        assert!(super::javascript_host_required(&config, false, &settings));
-
-        let ui = crate::tui::settings_view::UiSettingsState::load_with_preset(
-            &agent_dir,
-            &service_dir,
-            true,
-            Some("svc-fast"),
-        );
-        assert!(ui.hide_thinking_block);
-        assert_eq!(
-            ui.enabled_models.as_deref(),
-            Some(&["anthropic/claude-haiku-4-5".to_string()][..])
-        );
-
-        // A preset without inline `settings` still skips `<cwd>/.pi/settings.json`.
-        let plain_ui = crate::tui::settings_view::UiSettingsState::load_with_preset(
-            &agent_dir,
-            &service_dir,
-            true,
-            Some("svc-plain"),
-        );
-        assert!(!plain_ui.hide_thinking_block);
-        assert_eq!(plain_ui.enabled_models, None);
-    }
-
-    #[tokio::test]
-    async fn workspace_startup_and_session_id_allocate_inside_workspace_bucket_and_expand_default()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let root_canonical = fs::canonicalize(root.path()).unwrap();
-        let agent_dir = root_canonical.join("agent");
-        let repo_dir = root_canonical.join("repo");
-        fs::create_dir_all(&agent_dir).unwrap();
-        fs::create_dir_all(&repo_dir).unwrap();
-        fs::write(
-            agent_dir.join("workspaces.json"),
-            serde_json::to_vec(&json!([
-                {
-                    "name": "review",
-                    "primaryRoot": repo_dir,
-                    "default": true
-                },
-                {
-                    "name": "impl",
-                    "primaryRoot": repo_dir
-                }
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-
-        // `--workspace default` canonicalizes to `review` and allocates inside `--workspace-review--`.
-        let default_cli = cli(&[
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--workspace",
-            "default",
-        ]);
-        let mut default_cfg = resolve_app_config(&default_cli).unwrap();
-        assert_eq!(default_cfg.workspace_preset.as_deref(), Some("review"));
-        let _ = prepare_session_launch(&default_cli, &mut default_cfg, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            default_cfg.session_path.parent(),
-            Some(agent_dir.join("sessions/--workspace-review--").as_path())
-        );
-
-        // Same `--session-id` across two same-repo presets resolves into separate workspace buckets.
-        let review_id_cli = cli(&[
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--workspace",
-            "review",
-            "--session-id",
-            "shared-id",
-        ]);
-        let mut review_id_cfg = resolve_app_config(&review_id_cli).unwrap();
-        let _ = prepare_session_launch(&review_id_cli, &mut review_id_cfg, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            review_id_cfg.session_path.parent(),
-            Some(agent_dir.join("sessions/--workspace-review--").as_path())
-        );
-
-        let impl_id_cli = cli(&[
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--workspace",
-            "impl",
-            "--session-id",
-            "shared-id",
-        ]);
-        let mut impl_id_cfg = resolve_app_config(&impl_id_cli).unwrap();
-        let _ = prepare_session_launch(&impl_id_cli, &mut impl_id_cfg, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            impl_id_cfg.session_path.parent(),
-            Some(agent_dir.join("sessions/--workspace-impl--").as_path())
-        );
-    }
-
-    #[test]
-    fn prompt_template_cli_flags_wire_into_app_config() {
-        let root = tempfile::tempdir().unwrap();
-        let root_canonical = fs::canonicalize(root.path()).unwrap();
-        let agent_dir = root_canonical.join("agent");
-        let project_dir = root_canonical.join("project");
-        fs::create_dir_all(&agent_dir).unwrap();
-        fs::create_dir_all(&project_dir).unwrap();
-
-        let parsed = cli(&[
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--cwd",
-            project_dir.to_str().unwrap(),
-            "-np",
-            "--prompt-template",
-            "prompts/custom.md",
-            "--prompt-template",
-            "extra-prompts",
-        ]);
-        let config = resolve_app_config(&parsed).unwrap();
-        assert!(!config.discover_prompt_templates);
-        assert_eq!(
-            config.explicit_prompt_paths,
-            vec![
-                project_dir.join("prompts/custom.md"),
-                project_dir.join("extra-prompts"),
-            ]
-        );
-    }
-
-    #[test]
-    fn skill_cli_flags_wire_into_app_config() {
-        let root = tempfile::tempdir().unwrap();
-        let root_canonical = fs::canonicalize(root.path()).unwrap();
-        let agent_dir = root_canonical.join("agent");
-        let project_dir = root_canonical.join("project");
-        fs::create_dir_all(&agent_dir).unwrap();
-        fs::create_dir_all(&project_dir).unwrap();
-
-        let parsed = cli(&[
-            "--agent-dir",
-            agent_dir.to_str().unwrap(),
-            "--cwd",
-            project_dir.to_str().unwrap(),
-            "-ns",
-            "--skill",
-            "skills/custom/SKILL.md",
-            "--skill",
-            "extra-skills",
-        ]);
-        let config = resolve_app_config(&parsed).unwrap();
-        assert!(!config.discover_skills);
-        assert_eq!(
-            config.explicit_skill_paths,
-            vec![
-                project_dir.join("skills/custom/SKILL.md"),
-                project_dir.join("extra-skills"),
-            ]
-        );
-    }
 }

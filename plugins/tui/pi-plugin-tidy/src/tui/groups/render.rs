@@ -17,20 +17,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::ratatui::style::{Modifier, Style};
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
-    AttachmentTransform, MarkdownOpts, RenderedBlock, ThemeToken, TranscriptEntry,
+use pi_contract::{ActivityStatus, PresentationIconSet};
+use pi_tui_sdk::style::Modifier;
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
+    AttachmentTransform, MarkdownOpts, RenderedBlock, SharedToolArgs, ThemeToken, TranscriptEntry,
     TranscriptEntryKind, TranscriptToolState, TuiHost, TuiHoverBand, TuiLayoutEnv, TuiSpot,
     TuiTheme,
 };
-use pi_plugin::{ActivityStatus, PresentationIconSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::bash_highlight::highlight_bash_spans;
 use crate::config::{TidyConfig, TidyStyle};
 use crate::icons::{THOUGHT_ICON, tool_kind_icon};
 use crate::nested_calls::nested_run_of;
+use crate::shell_highlight::highlight_shell_spans;
 
 use super::super::chrome::{
     ACTION_GROUP_HEADER, ACTION_GROUP_THOUGHT_ROW, ACTION_GROUP_TOOL_ROW, TidyFrameOptions,
@@ -65,13 +65,18 @@ fn compute_group_align(entries: &[TranscriptEntry], group: &ToolGroup) -> GroupA
             continue;
         };
         name = name.max(UnicodeWidthStr::width(tool_name.as_str()));
-        let mut n = summarize_result(tool_name, state, output.as_deref(), render_result.as_ref());
+        let mut n = summarize_result(
+            tool_name,
+            state,
+            output.as_deref(),
+            render_result.as_deref(),
+        );
         if n.is_empty()
             && !matches!(
                 state,
                 TranscriptToolState::Pending | TranscriptToolState::Running
             )
-            && let Some(run) = nested_run_of(render_result.as_ref())
+            && let Some(run) = nested_run_of(render_result.as_deref())
         {
             let ns = summarize_nested_run(&run);
             if ns.failed > 0 {
@@ -289,22 +294,7 @@ fn format_group_header_line(
 }
 
 fn highlight_bash_ratatui(cmd: &str, theme: &dyn TuiTheme) -> Vec<Span<'static>> {
-    highlight_bash_spans(cmd)
-        .into_iter()
-        .map(|span| {
-            let mut style = span
-                .style
-                .fg
-                .as_ref()
-                .and_then(|c| theme.resolve_style_color(c))
-                .map(|fg| Style::default().fg(fg))
-                .unwrap_or_else(|| theme.fg(ThemeToken::ToolOutput));
-            if span.style.modifiers.bold {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            Span::styled(span.text, style)
-        })
-        .collect()
+    highlight_shell_spans(cmd, theme)
 }
 
 fn slice_spans_by_col(
@@ -485,11 +475,11 @@ fn build_tool_row_lines(
     let is_error = !is_partial
         && (matches!(state, TranscriptToolState::Failed(_))
             || render_result
-                .as_ref()
+                .as_deref()
                 .and_then(|r| r.get("isError"))
                 .and_then(serde_json::Value::as_bool)
                 == Some(true));
-    let silent = is_silent_failure(state, output.as_deref(), render_result.as_ref());
+    let silent = is_silent_failure(state, output.as_deref(), render_result.as_deref());
     let dim_style = theme.fg(ThemeToken::Dim);
     let muted_style = theme.fg(ThemeToken::Muted);
     let body_text_style = if silent {
@@ -529,11 +519,9 @@ fn build_tool_row_lines(
     ];
     let head_w = spans_width(&head_spans);
 
-    let parsed_args = input
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let parsed_args = input.as_ref().map(SharedToolArgs::value);
     let nested = (!is_partial)
-        .then(|| nested_run_of(render_result.as_ref()))
+        .then(|| nested_run_of(render_result.as_deref()))
         .flatten()
         .map(|run| summarize_nested_run(&run));
     let parts = if let Some(ref ns) = nested
@@ -545,10 +533,10 @@ fn build_tool_row_lines(
             rest: Vec::new(),
         }
     } else {
-        arg_parts(parsed_args.as_ref(), detail.as_deref())
+        arg_parts(parsed_args, detail.as_deref())
     };
 
-    let note = summarize_result(name, state, output.as_deref(), render_result.as_ref());
+    let note = summarize_result(name, state, output.as_deref(), render_result.as_deref());
     let failed_note = nested
         .as_ref()
         .filter(|ns| ns.failed > 0)
@@ -849,7 +837,7 @@ pub(crate) fn render_tool_group_block(
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut spots: Vec<TuiSpot> = Vec::new();
-    let mut scroll_regions: Vec<pi_plugin::ratatui::TuiScrollRegion> = Vec::new();
+    let mut scroll_regions: Vec<pi_tui_sdk::TuiScrollRegion> = Vec::new();
     let mut attachment_parts: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
 
     let (header_line, header_spot) = format_group_header_line(

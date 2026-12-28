@@ -1,3 +1,5 @@
+mod plugin_macros;
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
@@ -264,12 +266,24 @@ fn expand_tool(attr: ToolAttrArgs, function: ItemFn) -> syn::Result<proc_macro2:
         #[::pi::__macro_support::async_trait]
         impl ::pi::__macro_support::Tool for #fn_ident {
             fn spec(&self) -> ::pi::__macro_support::ToolSpec {
-                ::pi::__macro_support::build_tool_spec::<#schema_ty>(
-                    #tool_name,
-                    #tool_label,
-                    #description,
-                    #execution_mode,
-                )
+                static SPEC: ::std::sync::OnceLock<::pi::__macro_support::ToolSpec> =
+                    ::std::sync::OnceLock::new();
+                SPEC.get_or_init(|| {
+                    ::pi::__macro_support::build_tool_spec::<#schema_ty>(
+                        #tool_name,
+                        #tool_label,
+                        #description,
+                        #execution_mode,
+                    )
+                })
+                .clone()
+            }
+
+            fn validate_arguments(
+                &self,
+                __pi_input: &::std::sync::Arc<::pi::__macro_support::RawValue>,
+            ) -> ::core::result::Result<(), ::pi::__macro_support::ToolError> {
+                ::pi::__macro_support::validate_tool_args::<#schema_ty>(__pi_input)
             }
 
             async fn execute(
@@ -321,4 +335,38 @@ fn is_tool_context_type(ty: &Type) -> bool {
         Type::Reference(reference) => is_tool_context_type(&reference.elem),
         _ => false,
     }
+}
+
+#[proc_macro_attribute]
+pub fn native_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::native_plugin_impl(args, item)
+}
+
+/// Prepares a statically linked `Plugin` by deriving hook interests and
+/// expanding async callback methods.
+#[proc_macro_attribute]
+pub fn plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::plugin_impl(args, item)
+}
+
+/// Expands async callbacks for a statically linked `ProviderPlugin`.
+#[proc_macro_attribute]
+pub fn provider_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::provider_plugin_impl(args, item)
+}
+
+#[proc_macro_attribute]
+pub fn provider(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::provider_impl(args, item)
+}
+
+/// Expands async callbacks for a statically linked `ChannelPlugin`.
+#[proc_macro_attribute]
+pub fn channel_plugin(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::channel_plugin_impl(args, item)
+}
+
+#[proc_macro_attribute]
+pub fn channel(args: TokenStream, item: TokenStream) -> TokenStream {
+    plugin_macros::channel_impl(args, item)
 }

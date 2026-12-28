@@ -67,7 +67,7 @@ async function fixture(t: TestContext, tool: FixtureTool = false, respond = stre
   if (process.env.PI_RS_NATIVE_BINDING) env.PI_RS_NATIVE_BINDING = resolve(process.env.PI_RS_NATIVE_BINDING);
 
   function start(extra: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) {
-    const child = spawn(process.execPath, [launcher, "--mode", "rpc", "--no-extensions", "--no-approve",
+    const child = spawn(process.execPath, [launcher, "--mode", "rpc", "--rpc-v1-compat", "--no-extensions", "--no-approve",
       "--cwd", root, "--agent-dir", agent, "--provider", "openai-compatible", "--model", "gpt-4o-mini", ...extra],
     { cwd: root, env: { ...env, ...extraEnv }, stdio: "pipe" });
     const records: RecordValue[] = [];

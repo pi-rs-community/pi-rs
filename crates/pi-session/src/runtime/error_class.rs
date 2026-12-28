@@ -2,8 +2,10 @@
 //!
 //! Session owns the recovery policy (compaction, bounded retry); the failure
 //! category comes from the provider that produced the message.
+use pi_contract::ProviderError;
 use pi_core::{AssistantMessage, StopReason};
-use pi_plugin::{ProviderError, ProviderErrorClass, classify_provider_error_message};
+use pi_provider_core::ProviderFrozenRegistriesExt;
+use pi_provider_core::{ProviderErrorClass, classify_provider_error_message};
 
 use super::Generation;
 

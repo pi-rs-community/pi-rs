@@ -1,11 +1,11 @@
 //! Automatic replacement must obey the same admission/queue/cancellation boundary
 //! as a normal run, without adopting explicit reload's permission to abort work.
 use pi_agent::AgentOptions;
-use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
-use pi_plugin::{
+use pi_agent::PiRuntime;
+use pi_contract::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
 };
-use pi_runtime::PiRuntime;
+use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
 use pi_session::{
     CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration, SessionError,
     SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,
@@ -48,7 +48,7 @@ struct Control {
     providers: Mutex<Vec<Arc<ScriptedProvider>>>,
 }
 struct PauseInput(Arc<Control>);
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PauseInput {
     fn id(&self) -> PluginId {
         PluginId::new("pause-input")

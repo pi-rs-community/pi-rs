@@ -26,21 +26,23 @@ use pi::session::{
     SessionPersistenceSnapshot, SessionRepository, SessionRuntimeInventory, SessionStartReason,
     default_allocate_new_session, validate_initial_model_scope,
 };
+use pi_contract::{PluginContext, PresentationMode};
 use pi_js_package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsResourceDiscoverReason,
 };
-use pi_plugin::{PluginContext, PresentationMode};
-use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
+use pi_plugin_manager::loader::NativePluginLoaderOptions;
 use pi_plugin_mcp::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
 use pi_session_jsonl::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
+use pi_session_sqlite::SqliteSessionRepo;
 use pi_settings::{SettingsContext, SettingsManager};
 use pi_workspace::SessionHeaderWorkspaceExt;
 
 use crate::auth::{CodingProviderAuthAccess, JsOAuthCredentialSource};
+use crate::cache::{BuiltinProvidersCacheKey, WorkspaceGenerationCache};
 use crate::host::disk_bridge::{
     CodingMcpInput, empty_prepared_mcp, load_coding_workspace_for_generation,
-    load_provider_catalog_config, persist_refreshed_catalog_caches, prepare_coding_mcp,
+    load_provider_catalog_config_with_codex, persist_refreshed_catalog_caches, prepare_coding_mcp,
 };
 use crate::host::settings::{
     CodingSessionSettings, GenerationSettings, initial_model_request, session_options,
@@ -60,46 +62,6 @@ type CachedHostTransport = (
     pi::provider::ReqwestTransportConfig,
     Arc<dyn pi::provider::HttpTransport>,
 );
-type CachedBuiltinProviders = (
-    BuiltinCatalogCacheKey,
-    BuiltinProviderSet,
-    Vec<pi::runtime::ResourceDiagnostic>,
-);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct BuiltinCatalogCacheKey {
-    agent_dir: PathBuf,
-    offline: bool,
-    models_stamp: Option<(u64, u128)>,
-    auth_stamp: Option<(u64, u128)>,
-    openrouter_stamp: Option<(u64, u128)>,
-    radius_stamp: Option<(u64, u128)>,
-}
-
-fn file_mtime_stamp(path: &Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    Some((meta.len(), mtime))
-}
-
-impl BuiltinCatalogCacheKey {
-    fn from_config(agent_dir: &Path, offline: bool) -> Self {
-        Self {
-            agent_dir: agent_dir.to_path_buf(),
-            offline,
-            models_stamp: file_mtime_stamp(&agent_dir.join("models.json")),
-            auth_stamp: file_mtime_stamp(&agent_dir.join("auth.json")),
-            openrouter_stamp: file_mtime_stamp(
-                &agent_dir.join("cache").join("openrouter-models.json"),
-            ),
-            radius_stamp: file_mtime_stamp(&agent_dir.join("cache").join("radius-models.json")),
-        }
-    }
-}
 
 fn subagent_overlay_excludes_mcp(
     overlay: &SessionGenerationOverlay,
@@ -111,17 +73,7 @@ fn subagent_overlay_excludes_mcp(
     let Some(allowed) = overlay.allowed_tools() else {
         return false;
     };
-    const NON_MCP_FIRST_PARTY_TOOLS: &[&str] = &[
-        "read",
-        "write",
-        "edit",
-        "bash",
-        "powershell",
-        "bg_task",
-        "grep",
-        "find",
-        "ls",
-        "hashline_edit",
+    const NON_MCP_FEATURE_TOOLS: &[&str] = &[
         "spawn_agent",
         "send_message",
         "followup_task",
@@ -131,7 +83,6 @@ fn subagent_overlay_excludes_mcp(
         "interrupt_agent",
         "list_agents",
         "memory",
-        "memory_search",
         "session_search",
         "skill_view",
         "skills_list",
@@ -139,9 +90,10 @@ fn subagent_overlay_excludes_mcp(
         "wiki_note_save",
         "schedule",
     ];
-    allowed
-        .iter()
-        .all(|name| NON_MCP_FIRST_PARTY_TOOLS.contains(&name.as_str()))
+    allowed.iter().all(|name| {
+        pi_coding_tools::is_first_party_coding_tool(name.as_str())
+            || NON_MCP_FEATURE_TOOLS.contains(&name.as_str())
+    })
 }
 
 #[derive(Clone)]
@@ -161,16 +113,17 @@ pub struct ProductSessionFactory {
     dynamic_mcp: DynamicMcpRegistry,
     base_tool_scopes: BaseToolSelectionScopes,
     subagents: SubagentRuntime,
-    background_tasks: Arc<pi_tool_support::background::BackgroundTaskRegistry>,
+    background_tasks: Arc<pi_coding_tools::support::background::BackgroundTaskRegistry>,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     budget_origin_override: Option<String>,
-    permission_controller: Option<Arc<pi_permissions::InteractivePermissionController>>,
+    permission_controller: Option<Arc<pi_agent::permissions::InteractivePermissionController>>,
     daemon_native_only: bool,
     js_fallback_warned: Arc<AtomicBool>,
     shared_transport: Arc<Mutex<Option<CachedHostTransport>>>,
-    cached_builtin_providers: Arc<Mutex<Option<CachedBuiltinProviders>>>,
+    workspace_cache: Arc<WorkspaceGenerationCache>,
+    sqlite_repo: Arc<Mutex<Option<Arc<SqliteSessionRepo>>>>,
     #[cfg(feature = "ratatui")]
-    tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher,
+    tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher,
 }
 
 impl ProductSessionFactory {
@@ -197,17 +150,51 @@ impl ProductSessionFactory {
             dynamic_mcp: DynamicMcpRegistry::default(),
             base_tool_scopes: BaseToolSelectionScopes::default(),
             subagents: SubagentRuntime::default(),
-            background_tasks: Arc::new(pi_tool_support::background::BackgroundTaskRegistry::new()),
+            background_tasks: Arc::new(
+                pi_coding_tools::support::background::BackgroundTaskRegistry::new(),
+            ),
             budget_service,
             budget_origin_override: None,
             permission_controller: None,
             daemon_native_only: false,
             js_fallback_warned: Arc::new(AtomicBool::new(false)),
             shared_transport: Arc::new(Mutex::new(None)),
-            cached_builtin_providers: Arc::new(Mutex::new(None)),
+            workspace_cache: Arc::new(WorkspaceGenerationCache::new()),
+            sqlite_repo: Arc::new(Mutex::new(None)),
             #[cfg(feature = "ratatui")]
-            tui_overlay_launcher: pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         }
+    }
+
+    /// Opens (or reuses) the factory's primary WAL-backed `<agent_dir>/sessions.db` repository,
+    /// performing lazy one-time auto-import of legacy `<agent_dir>/sessions/**/*.jsonl` files.
+    pub fn sqlite_session_repository(&self) -> Result<Arc<SqliteSessionRepo>, pi::HistoryError> {
+        let mut guard = self
+            .sqlite_repo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let db_path = self.config.agent_dir.join("sessions.db");
+        let legacy_root = self.config.agent_dir.join("sessions");
+        let holder_kind = if self.daemon_native_only {
+            pi_session_sqlite::LeaseHolderKind::Daemon
+        } else if self.presentation_mode == PresentationMode::Rpc {
+            pi_session_sqlite::LeaseHolderKind::Rpc
+        } else {
+            pi_session_sqlite::LeaseHolderKind::Cli
+        };
+        let holder_id = holder_kind.as_str().to_owned();
+        let repo = SqliteSessionRepo::open_with_lease_owner(
+            &db_path,
+            Some(&legacy_root),
+            holder_kind,
+            holder_id,
+            60_000,
+        )?;
+        *guard = Some(Arc::clone(&repo));
+        Ok(repo)
     }
 
     /// Configures this factory for native-only daemon hosting: when JavaScript extensions
@@ -222,7 +209,7 @@ impl ProductSessionFactory {
     /// and every spawned subagent generation.
     pub fn with_permission_controller(
         mut self,
-        controller: Arc<pi_permissions::InteractivePermissionController>,
+        controller: Arc<pi_agent::permissions::InteractivePermissionController>,
     ) -> Self {
         self.permission_controller = Some(controller);
         self
@@ -275,10 +262,7 @@ impl ProductSessionFactory {
     }
 
     #[cfg(feature = "ratatui")]
-    pub fn with_tui_overlay_launcher(
-        mut self,
-        launcher: pi_plugin::ratatui::TuiOverlayLauncher,
-    ) -> Self {
+    pub fn with_tui_overlay_launcher(mut self, launcher: pi_tui_sdk::TuiOverlayLauncher) -> Self {
         self.tui_overlay_launcher = launcher;
         self
     }
@@ -301,10 +285,40 @@ impl SessionGenerationFactory for ProductSessionFactory {
     }
 
     fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
-        Some(Arc::new(
-            JsonlSessionRepo::new(self.config.agent_dir.join("sessions"))
-                .with_sync_policy(self.config.session_sync_policy),
-        ))
+        match self.sqlite_session_repository() {
+            Ok(repo) => Some(repo),
+            Err(err) => {
+                eprintln!(
+                    "pi: failed to open SQLite session repository {}: {err}",
+                    self.config.agent_dir.join("sessions.db").display()
+                );
+                None
+            }
+        }
+    }
+
+    async fn open_session_store(
+        &self,
+        locator: &str,
+    ) -> Result<pi::session::SessionStore, SessionError> {
+        let path = Path::new(locator);
+        if path.extension() == Some(std::ffi::OsStr::new("jsonl")) {
+            let opened = pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+                path,
+                self.config.session_sync_policy,
+            )
+            .await?;
+            return Ok(pi::session::SessionStore::from_opened(
+                opened,
+                tokio::runtime::Handle::current(),
+            )?);
+        }
+        let repo = self.sqlite_session_repository()?;
+        let opened = repo.open(locator).await?;
+        Ok(pi::session::SessionStore::from_opened(
+            opened,
+            tokio::runtime::Handle::current(),
+        )?)
     }
 
     async fn allocate_new_session(
@@ -370,7 +384,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                 })
                 .await
                 .map_err(|error| {
-                    SessionError::Storage(format!("session allocation task failed: {error}"))
+                    SessionError::storage(format!("session allocation task failed: {error}"))
                 })??;
                 (
                     SessionPersistenceConfig::Journal(Box::new(journal)),
@@ -453,7 +467,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
         }
 
         let execution_origin = generation_overlay.execution_origin();
-        let is_subagent = execution_origin == pi_plugin::SessionExecutionOrigin::Subagent;
+        let is_subagent = execution_origin == pi_contract::SessionExecutionOrigin::Subagent;
         let project_trusted = self
             .project_trust
             .resolve(&config.cwd)
@@ -473,8 +487,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
         config.cwd = resolved_cwd.clone();
         config.workspace = Some(resolved_workspace.spec.clone().into());
         let settings_context = resolved_workspace.settings_context(project_trusted);
-        let mut settings =
-            GenerationSettings::load_with_context(&self.settings, &config, &settings_context);
+        let settings_snapshot = self.workspace_cache.load_settings(
+            &self.settings,
+            &config.agent_dir,
+            &settings_context,
+        );
+        let mut settings = GenerationSettings::from_snapshot(&config, &settings_snapshot);
         settings
             .diagnostics
             .extend(resolved_workspace.diagnostics.clone());
@@ -555,6 +573,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             project_trusted,
             Some(&self.project_trust),
             auto_dream_enabled,
+            Some(&self.workspace_cache),
         )
         .map_err(SessionError::Runtime)?;
         let native_plugins = if config.discover_native_plugins || !config.native_plugins.is_empty()
@@ -562,10 +581,12 @@ impl SessionGenerationFactory for ProductSessionFactory {
             let mut native_options = NativePluginLoaderOptions::new(&config.cwd, &config.agent_dir);
             native_options.project_trusted = project_trusted && config.discover_native_plugins;
             native_options.explicit_paths = config.native_plugins.clone();
-            let discovery = NativePluginLoader::new(native_options).discover_with_diagnostics();
+            let (plugins, diagnostics) = self
+                .workspace_cache
+                .discover_native_plugins(&native_options);
             let explicit_paths: HashSet<&Path> =
                 config.native_plugins.iter().map(PathBuf::as_path).collect();
-            for diag in discovery.diagnostics {
+            for diag in diagnostics {
                 if explicit_paths.contains(diag.path.as_path()) {
                     return Err(SessionError::Runtime(diag.message));
                 }
@@ -576,7 +597,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
                     source: Some("native_plugin".to_string()),
                 });
             }
-            discovery.plugins
+            plugins
         } else {
             pi_plugin_manager::NativePlugins::default()
         };
@@ -605,73 +626,110 @@ impl SessionGenerationFactory for ProductSessionFactory {
             budget_service: Some(&self.budget_service),
             budget_origin_override: self.budget_origin_override.as_deref(),
             permission_controller: self.permission_controller.as_ref(),
+            workspace_cache: Some(&self.workspace_cache),
             is_subagent,
         };
         let (telemetry_override, telemetry_gate, telemetry_context) = prepare_telemetry(&config);
 
         let dynamic_provider_candidate = js_phase.dynamic_provider_candidate;
-        let cached_transport = self.reuse_or_build_transport(&settings.values);
-        let catalog_config =
-            load_provider_catalog_config(&config, &settings.values, cached_transport);
         let base_tool_lease = self.base_tool_scopes.lease(runtime_scope);
-        let provider_cache_key = (dynamic_provider_candidate.is_none() && !reloading)
-            .then(|| BuiltinCatalogCacheKey::from_config(&config.agent_dir, config.offline));
-        let prepared_providers = if is_subagent
-            && let Some(ref key) = provider_cache_key
-            && let Some(cached) = self
-                .cached_builtin_providers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .filter(|(cached_key, _, _)| cached_key == key)
-                .map(|(_, set, diags)| (set.clone(), diags.clone()))
-        {
-            Ok(cached)
-        } else {
-            let res = BuiltinProviderSet::prepare_with_catalog(
-                &catalog_config,
-                dynamic_provider_candidate.as_ref(),
-            )
-            .await;
-            if let Ok((ref builtin_providers, ref catalog_diagnostics)) = res
-                && let Some(key) = provider_cache_key
-            {
-                *self
-                    .cached_builtin_providers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some((key, builtin_providers.clone(), catalog_diagnostics.clone()));
+        let provider_cache_key = (dynamic_provider_candidate.is_none() && !reloading).then(|| {
+            BuiltinProvidersCacheKey {
+                agent_dir: config.agent_dir.clone(),
+                offline: config.offline,
+                primary_provider: config.provider.clone(),
+                primary_base_url: config.base_url.clone(),
+                primary_api_key: config.api_key.clone(),
             }
-            res
+        });
+        let can_cache_model_runtime = provider_cache_key.is_some()
+            && dynamic_provider_candidate.is_none()
+            && native_plugins.is_empty()
+            && js_phase.generation.is_none();
+        let cached_hit = provider_cache_key
+            .as_ref()
+            .and_then(|key| self.workspace_cache.get_builtin_providers(key));
+        let (catalog_config, prepared_providers) = match (can_cache_model_runtime, cached_hit) {
+            (true, Some((set, diags, Some(model_runtime)))) => {
+                (None, Ok((set, diags, Some(model_runtime))))
+            }
+            (_, cached_hit) => {
+                let cached_transport = self.reuse_or_build_transport(&settings.values);
+                let codex_credentials = self.workspace_cache.load_codex_credentials();
+                let catalog_config = load_provider_catalog_config_with_codex(
+                    &config,
+                    &settings.values,
+                    cached_transport,
+                    codex_credentials,
+                )
+                .with_runtime_scope(runtime_scope);
+                let prepared = if let Some((set, diags, model_runtime)) = cached_hit {
+                    Ok((set, diags, model_runtime))
+                } else {
+                    let res = BuiltinProviderSet::prepare_with_catalog(
+                        &catalog_config,
+                        dynamic_provider_candidate.as_ref(),
+                    )
+                    .await;
+                    if let Ok((ref builtin_providers, ref catalog_diagnostics)) = res
+                        && let Some(key) = provider_cache_key.clone()
+                    {
+                        self.workspace_cache.put_builtin_providers(
+                            key,
+                            builtin_providers.clone(),
+                            catalog_diagnostics.clone(),
+                        );
+                    }
+                    res.map(|(set, diags)| (set, diags, None))
+                };
+                (Some(catalog_config), prepared)
+            }
         };
         let built_runtime = match prepared_providers
-            .and_then(|(builtin_providers, catalog_diagnostics)| {
-                persist_refreshed_catalog_caches(&config.agent_dir, &builtin_providers);
-                settings.diagnostics.extend(catalog_diagnostics);
-                components.build_runtime(RuntimeBuildInput {
-                    config: &config,
-                    settings: &settings,
-                    catalog_config: &catalog_config,
-                    project_trusted,
-                    context: context_access,
-                    overlay: &generation_overlay,
-                    dynamic_providers: dynamic_provider_candidate.as_ref(),
-                    builtin_providers,
-                    telemetry: telemetry_context,
-                    base_tool_lease: Some(base_tool_lease),
-                    #[cfg(feature = "ratatui")]
-                    tui_overlay_launcher: match execution_origin {
-                        pi_plugin::SessionExecutionOrigin::User => {
-                            self.tui_overlay_launcher.clone()
-                        }
-                        pi_plugin::SessionExecutionOrigin::Subagent => {
-                            pi_plugin::ratatui::TuiOverlayLauncher::unavailable()
-                        }
-                    },
-                })
-            })
+            .and_then(
+                |(builtin_providers, catalog_diagnostics, cached_model_runtime)| {
+                    persist_refreshed_catalog_caches(&config.agent_dir, &builtin_providers);
+                    settings.diagnostics.extend(catalog_diagnostics);
+                    components.build_runtime(RuntimeBuildInput {
+                        config: &config,
+                        settings: &settings,
+                        catalog_config: catalog_config.as_ref(),
+                        runtime_scope: Some(runtime_scope.as_u64()),
+                        project_trusted,
+                        context: context_access,
+                        overlay: &generation_overlay,
+                        dynamic_providers: dynamic_provider_candidate.as_ref(),
+                        builtin_providers,
+                        cached_model_runtime: can_cache_model_runtime
+                            .then_some(cached_model_runtime)
+                            .flatten(),
+                        telemetry: telemetry_context,
+                        base_tool_lease: Some(base_tool_lease),
+                        #[cfg(feature = "ratatui")]
+                        tui_overlay_launcher: match execution_origin {
+                            pi_contract::SessionExecutionOrigin::User => {
+                                self.tui_overlay_launcher.clone()
+                            }
+                            pi_contract::SessionExecutionOrigin::Subagent => {
+                                pi_tui_sdk::TuiOverlayLauncher::unavailable()
+                            }
+                        },
+                    })
+                },
+            )
             .map_err(SessionError::from)
             .and_then(|built| {
+                if can_cache_model_runtime
+                    && let Some(ref key) = provider_cache_key
+                    && let Some(mr) = built
+                        .runtime
+                        .registries()
+                        .extension_for_slot::<pi_provider_core::ModelRuntime>(
+                            pi_provider_core::MODEL_RUNTIME_SLOT,
+                        )
+                {
+                    self.workspace_cache.put_model_runtime(key, mr);
+                }
                 if let Some(initial_state) = &initial_state {
                     validate_initial_model_scope(
                         &initial_state.model,
@@ -700,20 +758,34 @@ impl SessionGenerationFactory for ProductSessionFactory {
             prompts,
             diagnostics,
         } = built_runtime;
-        let base_tool_candidate = self
-            .base_tool_scopes
-            .candidate(runtime_scope, resolved_base_tools);
-        let reload_added_base_tools = base_tool_candidate.added_on_reload(reloading);
-        let theme_paths = settings
-            .theme_paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>();
         let effective_features = config.effective_features(&settings.values);
         let memory_flags = memory
             .as_ref()
             .map(composition::ActiveMemoryPlugin::flags)
             .unwrap_or_default();
+        let mut activated_feature_tools = Vec::new();
+        if effective_features.memory {
+            activated_feature_tools.push("session_search".to_string());
+            if effective_features.skills {
+                activated_feature_tools.extend([
+                    "skill_view".to_string(),
+                    "skills_list".to_string(),
+                    "skill_manage".to_string(),
+                ]);
+            }
+        }
+        let base_tool_candidate = self.base_tool_scopes.candidate(
+            runtime_scope,
+            resolved_base_tools,
+            activated_feature_tools,
+        );
+        let reload_added_base_tools = base_tool_candidate.added_on_reload(reloading);
+        let reload_removed_feature_tools = base_tool_candidate.removed_on_reload(reloading);
+        let theme_paths = settings
+            .theme_paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
         let mut session_options = session_options(
             &settings.values,
             initial_model_request(
@@ -733,6 +805,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
             reload_registered_tools.as_deref(),
             &reload_added_base_tools,
         ))
+        .removed_active_tools(reload_removed_feature_tools)
         .tool_selection_availability(mcp_phase.tool_selection)
         .runtime_inventory(
             SessionRuntimeInventory::new(js_phase.extension_labels, configured_native_plugins)
@@ -829,7 +902,7 @@ impl ProductSessionFactory {
             })
             .await
             .map_err(|error| {
-                SessionError::Storage(format!("session allocation task failed: {error}"))
+                SessionError::storage(format!("session allocation task failed: {error}"))
             })??;
             allocated.persistence = SessionPersistenceConfig::Journal(Box::new(journal));
             allocated.session_id = Some(session_id);
@@ -846,7 +919,7 @@ impl ProductSessionFactory {
         project_trusted: bool,
         reloading: bool,
         runtime_scope: LiveRuntimeScopeId,
-        execution_origin: pi_plugin::SessionExecutionOrigin,
+        execution_origin: pi_contract::SessionExecutionOrigin,
     ) -> Result<PreparedJavaScriptPhase, SessionError> {
         let js_packages = JsPackageManager::with_settings_context(
             config.javascript_resolve_request(project_trusted),
@@ -958,15 +1031,38 @@ impl ProductSessionFactory {
                 output_pad: settings.values.output_pad,
                 show_images: settings.values.terminal.show_images,
                 mode: match execution_origin {
-                    pi_plugin::SessionExecutionOrigin::User => self.presentation_mode,
-                    pi_plugin::SessionExecutionOrigin::Subagent => PresentationMode::Print,
+                    pi_contract::SessionExecutionOrigin::User => self.presentation_mode,
+                    pi_contract::SessionExecutionOrigin::Subagent => PresentationMode::Print,
                 },
                 cwd: config.cwd.display().to_string(),
                 workspace: workspace_json,
                 flag_values: config.extension_flag_values.clone(),
                 mcp_server_mutations: dynamic_mcp_candidate
                     .as_ref()
-                    .map(|candidate| candidate.mutations().to_vec())
+                    .map(|candidate| {
+                        candidate
+                            .mutations()
+                            .iter()
+                            .map(|mutation| match mutation {
+                                pi_plugin_mcp::McpServerOverlayMutation::Register {
+                                    extension_path,
+                                    name,
+                                    config,
+                                } => pi_js_plugin::JsMcpServerMutation::Register {
+                                    extension_path: extension_path.clone(),
+                                    name: name.clone(),
+                                    config: config.clone(),
+                                },
+                                pi_plugin_mcp::McpServerOverlayMutation::Unregister {
+                                    extension_path,
+                                    name,
+                                } => pi_js_plugin::JsMcpServerMutation::Unregister {
+                                    extension_path: extension_path.clone(),
+                                    name: name.clone(),
+                                },
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 mcp_servers_changed: dynamic_mcp_candidate
                     .as_ref()
@@ -1125,7 +1221,7 @@ impl ProductSessionFactory {
         config: &Config,
         settings: &GenerationSettings,
         runtime_scope: LiveRuntimeScopeId,
-        execution_origin: pi_plugin::SessionExecutionOrigin,
+        execution_origin: pi_contract::SessionExecutionOrigin,
         oauth_sources: BTreeMap<pi_core::ProviderId, Arc<JsOAuthCredentialSource>>,
         explicit_api_keys: BTreeMap<pi_core::ProviderId, String>,
     ) -> Arc<PiPluginContext> {
@@ -1134,8 +1230,8 @@ impl ProductSessionFactory {
         let mcp_mutation_access: Arc<dyn PluginMcpMutationAccess> =
             self.dynamic_mcp.scoped_access(runtime_scope);
         let presentation_mode = match execution_origin {
-            pi_plugin::SessionExecutionOrigin::User => self.presentation_mode,
-            pi_plugin::SessionExecutionOrigin::Subagent => PresentationMode::Print,
+            pi_contract::SessionExecutionOrigin::User => self.presentation_mode,
+            pi_contract::SessionExecutionOrigin::Subagent => PresentationMode::Print,
         };
         let plugin_context =
             PiPluginContext::new(presentation_mode, self.plugin_context_binding.clone())
@@ -1148,7 +1244,7 @@ impl ProductSessionFactory {
                 }))
                 .with_mcp_mutations(mcp_mutation_access);
         let plugin_context = match (execution_origin, &self.plugin_ui_bridge) {
-            (pi_plugin::SessionExecutionOrigin::User, Some(bridge)) => {
+            (pi_contract::SessionExecutionOrigin::User, Some(bridge)) => {
                 plugin_context.with_ui_bridge(Arc::clone(bridge))
             }
             _ => plugin_context,

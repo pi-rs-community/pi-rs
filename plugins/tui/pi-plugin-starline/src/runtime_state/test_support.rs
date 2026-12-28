@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use pi_core::{ContextBudget, ModelSpec, ThinkingLevel, ToolSpec, Usage};
-use pi_plugin::{
+use pi_contract::{
     ContextUsage, ModelsContextAccess, PluginContextEpoch, PluginContextError, PluginContextResult,
     ScopedModel, SessionContextAccess, UiContextAccess,
 };
+use pi_core::{ContextBudget, ModelSpec, ThinkingLevel, ToolSpec, Usage};
 use serde_json::value::RawValue;
 
 use super::StarlineRuntimeState;
@@ -62,7 +62,7 @@ impl FakeSessionHost {
     pub(crate) fn bind_to(&self, runtime: &StarlineRuntimeState) {
         let epoch = PluginContextEpoch::new(Arc::new(self.clone()));
         let parts = epoch.context();
-        runtime.on_session_start(parts.session, parts.models, false, false);
+        runtime.on_session_start(parts.session, parts.models, None, false, false);
     }
 }
 

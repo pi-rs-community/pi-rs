@@ -1,0 +1,1704 @@
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use pi_coding::Features;
+use pi_daemon::remote::workspace_api::folder_workspace_id;
+use pi_daemon::{
+    DaemonStore, InteractiveSessionManager, PrivateDaemonDir, RemoteAuthService,
+    RemoteDevicePlatform, RemoteDeviceRole, RemoteGateway, RemoteGatewayConfig, RemoteScope,
+};
+use pi_workspace::SessionHeaderWorkspaceExt;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
+
+use crate::common::{
+    MockOpenAiServer, ScriptedTurn, base_coding_config, init_git_repo_with_files, write_models_json,
+};
+
+fn test_http_client() -> reqwest::Client {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::new()
+}
+
+async fn pair_device_http(
+    http: &reqwest::Client,
+    base_url: &str,
+    auth: &RemoteAuthService,
+    role: RemoteDeviceRole,
+    name: &str,
+    platform: RemoteDevicePlatform,
+) -> (String, String) {
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let issued = auth.issue_pairing_code(role, now_ms).expect("issue code");
+    let resp = http
+        .post(format!("{base_url}/v1/auth/pair/redeem"))
+        .json(&json!({
+            "code": issued.code,
+            "deviceName": name,
+            "platform": platform,
+        }))
+        .send()
+        .await
+        .expect("redeem request");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.expect("redeem json");
+    let device_id = body["device"]["deviceId"].as_str().unwrap().to_owned();
+    let token = body["deviceToken"].as_str().unwrap().to_owned();
+    (device_id, token)
+}
+
+async fn mint_ticket(http: &reqwest::Client, base_url: &str, token: &str) -> String {
+    let resp = http
+        .post(format!("{base_url}/v1/auth/ws-ticket"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("ws-ticket request");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.expect("ws-ticket json");
+    body["ticket"].as_str().unwrap().to_owned()
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_ws_first_frame_auth(ws_url: &str, ticket: &str) -> (WsStream, Value) {
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_url)
+        .await
+        .expect("connect ws");
+    ws.send(TungsteniteMsg::Text(
+        json!({ "type": "auth", "ticket": ticket })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("send auth frame");
+    let auth_ok = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(
+        auth_ok["type"], "auth_ok",
+        "unexpected auth frame: {auth_ok}"
+    );
+    (ws, auth_ok)
+}
+
+async fn try_recv_ws_json(ws: &mut WsStream, timeout: Duration) -> Option<Value> {
+    tokio::time::timeout(timeout, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(TungsteniteMsg::Text(text))) => {
+                    return serde_json::from_str::<Value>(&text).expect("valid ws json");
+                }
+                Some(Ok(TungsteniteMsg::Ping(_) | TungsteniteMsg::Pong(_))) => continue,
+                other => panic!("unexpected ws message: {other:?}"),
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+async fn recv_ws_json(ws: &mut WsStream, timeout: Duration) -> Value {
+    try_recv_ws_json(ws, timeout)
+        .await
+        .expect("timed out waiting for ws json frame")
+}
+
+#[tokio::test]
+async fn approver_cannot_execute_bash_or_mutating_rpc_via_rpc_raw() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let pwn_marker = sandbox.path().join("pwned_by_approver.txt");
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store.clone());
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    // Owner creates an active interactive session (even in bypass mode, Approver must never
+    // be able to tunnel commands or forged interaction responses via `rpc_raw`).
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "cwd": repo_dir, "permissionMode": "bypass" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    // Pair an Approver device and narrow its scopes strictly to `ApprovalDecide` only.
+    let (approver_id, approver_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Approver,
+        "Approver Watch",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+    assert!(
+        auth.set_device_scopes(&approver_id, &[RemoteScope::ApprovalDecide])
+            .unwrap()
+    );
+
+    let approver_ticket = mint_ticket(&http, &base_url, &approver_token).await;
+    let (mut approver_ws, _) = connect_ws_first_frame_auth(&ws_url, &approver_ticket).await;
+
+    // 1. Approver attempts to smuggle `{"type":"bash","command":...}` via `WsClientFrame::RpcRaw`.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "bash",
+                    "command": format!("echo pwned > {}", pwn_marker.display()),
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let bash_reply = try_recv_ws_json(&mut approver_ws, Duration::from_millis(1500)).await;
+    // Give any rogue async task a brief window to prove zero shell execution occurred.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !pwn_marker.exists(),
+        "Approver executed arbitrary shell command via rpc_raw!"
+    );
+    let bash_err = bash_reply.expect("expected WsServerFrame::Error for rpc_raw bash");
+    assert_eq!(bash_err["type"], "error", "unexpected frame: {bash_err}");
+    let bash_code = bash_err["code"].as_str().unwrap_or("");
+    assert!(
+        matches!(bash_code, "forbidden" | "invalid_interaction"),
+        "expected code `forbidden` or `invalid_interaction`, got `{bash_code}` ({bash_err})"
+    );
+
+    // 2. Approver attempts to send a forged `permission_response` with no matching pending interaction.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "permission_response",
+                    "id": "forged",
+                    "decision": "allow_always",
+                    "rule": "Bash(*)"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let forged_err = try_recv_ws_json(&mut approver_ws, Duration::from_millis(1500))
+        .await
+        .expect("expected WsServerFrame::Error for forged permission_response");
+    assert_eq!(
+        forged_err["type"], "error",
+        "unexpected frame: {forged_err}"
+    );
+    let forged_code = forged_err["code"].as_str().unwrap_or("");
+    assert!(
+        matches!(forged_code, "forbidden" | "invalid_interaction"),
+        "expected code `forbidden` or `invalid_interaction`, got `{forged_code}` ({forged_err})"
+    );
+
+    // 3. Forged `extension_ui_response` is also rejected.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "extension_ui_response",
+                    "id": "forged-dialog",
+                    "confirmed": true
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let forged_ui_err = recv_ws_json(&mut approver_ws, Duration::from_millis(1500)).await;
+    assert_eq!(forged_ui_err["type"], "error");
+    assert!(matches!(
+        forged_ui_err["code"].as_str().unwrap_or(""),
+        "forbidden" | "invalid_interaction"
+    ));
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn allowed_roots_blocks_historical_sessions_additional_dirs_and_unpermitted_bypass_mode() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let safe_dir = sandbox.path().join("safe_dir");
+    let secret_dir = sandbox.path().join("secret_dir");
+    let preset_secret_dir = sandbox.path().join("preset_secret_dir");
+    let unallowed_base_cwd = sandbox.path().join("unallowed_base_cwd");
+    for dir in [
+        &agent_dir,
+        &safe_dir,
+        &secret_dir,
+        &preset_secret_dir,
+        &unallowed_base_cwd,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(secret_dir.join("credentials.txt"), "TOP_SECRET_TOKEN=xyz\n").unwrap();
+
+    // Seed `<agent_dir>/workspaces.json` with a preset pointing outside `allowed_roots`.
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "workspaces": [
+                {
+                    "name": "SecretPreset",
+                    "roots": [{ "path": preset_secret_dir }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed a historical v4 `.jsonl` session whose `cwd` points to `secret_dir`.
+    let sessions_dir = agent_dir.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let hist_jsonl = sessions_dir.join("historical-secret.jsonl");
+    pi_session_jsonl::create_jsonl_journal(
+        &hist_jsonl,
+        pi_session::SessionHeader::new("hist-secret-1")
+            .with_cwd(&secret_dir)
+            .unwrap(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret_dir, safe_dir.join("symlink_to_secret")).unwrap();
+    }
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store.clone());
+    // Note: even `base_config.cwd` is outside `allowed_roots` (`unallowed_base_cwd`).
+    let cfg = base_coding_config(
+        &unallowed_base_cwd,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner iPhone",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+
+    // 1. Assert `GET /v1/projects` ONLY lists `safe_dir`, excluding historical `secret_dir`,
+    //    `workspaces.json` `preset_secret_dir`, and `unallowed_base_cwd`.
+    let canonical_safe = fs::canonicalize(&safe_dir).unwrap();
+    let canonical_secret = fs::canonicalize(&secret_dir).unwrap();
+    let projects_resp = http
+        .get(format!("{base_url}/v1/projects"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(projects_resp.status(), reqwest::StatusCode::OK);
+    let projects_body: Value = projects_resp.json().await.unwrap();
+    let project_roots: Vec<String> = projects_body["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["rootPath"].as_str().map(ToOwned::to_owned))
+        .collect();
+    assert_eq!(
+        project_roots,
+        vec![canonical_safe.to_string_lossy().into_owned()],
+        "GET /v1/projects leaked roots outside allowed_roots: {projects_body}"
+    );
+
+    // Direct workspace file access via computed `folder_workspace_id(&canonical_secret)` must fail.
+    let secret_ws_id = folder_workspace_id(&canonical_secret);
+    let leak_attempt = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{secret_ws_id}/files/content?path=credentials.txt"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        leak_attempt.status(),
+        reqwest::StatusCode::OK,
+        "historical session root outside allowed_roots must not be readable via /v1/workspaces"
+    );
+
+    // 2. Assert `POST /v1/sessions` with `additionalDirectories: [secret_dir]` returns 403.
+    let add_dir_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": safe_dir,
+            "additionalDirectories": [secret_dir],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        add_dir_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "additionalDirectories outside allowed_roots must return 403"
+    );
+
+    #[cfg(unix)]
+    {
+        let symlink_dir_resp = http
+            .post(format!("{base_url}/v1/sessions"))
+            .bearer_auth(&owner_token)
+            .json(&json!({
+                "cwd": safe_dir,
+                "additionalDirectories": [safe_dir.join("symlink_to_secret")],
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            symlink_dir_resp.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "symlinked additionalDirectories escaping allowed_roots must return 403"
+        );
+    }
+
+    // 3. Assert `POST /v1/sessions` with `permissionMode: "bypass"` by a `SessionWrite`-only token returns 403.
+    let (writer_id, writer_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Restricted Writer",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+    assert!(
+        auth.set_device_scopes(
+            &writer_id,
+            &[RemoteScope::SessionRead, RemoteScope::SessionWrite],
+        )
+        .unwrap()
+    );
+
+    let bypass_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&writer_token)
+        .json(&json!({
+            "cwd": safe_dir,
+            "permissionMode": "bypass",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bypass_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "SessionWrite-only token requesting permissionMode=bypass must return 403"
+    );
+
+    // Same `SessionWrite`-only token creating a session with default permissionMode succeeds.
+    let default_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&writer_token)
+        .json(&json!({
+            "cwd": safe_dir,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(default_resp.status(), reqwest::StatusCode::OK);
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confinement_and_bash_permissions()
+ {
+    let mock = MockOpenAiServer::start(vec![ScriptedTurn::Reply("Materialized turn")]).await;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let safe_dir = sandbox.path().join("safe_dir");
+    let secret_dir = sandbox.path().join("secret_dir");
+    fs::create_dir_all(&safe_dir).unwrap();
+    fs::create_dir_all(&secret_dir).unwrap();
+    write_models_json(&agent_dir, &mock.base_url);
+
+    // Create a `.jsonl` session file OUTSIDE `sessions_dir`.
+    let outside_jsonl = secret_dir.join("outside.jsonl");
+    pi_session_jsonl::create_jsonl_journal(
+        &outside_jsonl,
+        pi_session::SessionHeader::new("outside-sess")
+            .with_cwd(&secret_dir)
+            .unwrap(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret_dir, safe_dir.join("escape_out")).unwrap();
+    }
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &safe_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "cwd": safe_dir, "permissionMode": "plan" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    let ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+    ws.send(TungsteniteMsg::Text(
+        json!({ "type": "subscribe", "reqId": "sub-1", "sessionId": session_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+
+    // Run one prompt so session history is materialized on disk.
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "p1",
+            "sessionId": session_id,
+            "command": { "type": "prompt", "message": "hello" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+            break;
+        }
+    }
+
+    // 1. `RpcCommand::Bash` in `plan` mode MUST be denied by `InteractivePermissionController`.
+    let plan_marker = safe_dir.join("plan_bash_should_not_run.txt");
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "bash-plan",
+            "sessionId": session_id,
+            "command": {
+                "type": "bash",
+                "command": format!("touch {}", plan_marker.display())
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let bash_plan_resp = loop {
+        let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+        if frame["reqId"] == "bash-plan" {
+            break frame;
+        }
+    };
+    assert!(
+        !plan_marker.exists(),
+        "RpcCommand::Bash bypassed Plan permission mode and executed mutating shell command!"
+    );
+    assert_eq!(bash_plan_resp["type"], "rpc_response");
+    assert_eq!(bash_plan_resp["response"]["success"], false);
+
+    // 2. `ExportHtml` outside `allowed_roots` (direct path and symlink escape) MUST be rejected.
+    let outside_html = secret_dir.join("exfil.html");
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "exp-outside",
+            "sessionId": session_id,
+            "command": {
+                "type": "export_html",
+                "outputPath": outside_html,
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let exp_err = loop {
+        let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+        if frame["reqId"] == "exp-outside" {
+            break frame;
+        }
+    };
+    assert!(
+        !outside_html.exists(),
+        "ExportHtml wrote outside allowed_roots!"
+    );
+    assert!(
+        exp_err["type"] == "error" || exp_err["response"]["success"] == false,
+        "expected ExportHtml outside allowed_roots to fail, got: {exp_err}"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_html = safe_dir.join("escape_out").join("sym_exfil.html");
+        ws.send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": "exp-sym",
+                "sessionId": session_id,
+                "command": {
+                    "type": "export_html",
+                    "outputPath": sym_html,
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let sym_err = loop {
+            let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+            if frame["reqId"] == "exp-sym" {
+                break frame;
+            }
+        };
+        assert!(
+            !secret_dir.join("sym_exfil.html").exists(),
+            "ExportHtml wrote through symlink outside allowed_roots!"
+        );
+        assert!(
+            sym_err["type"] == "error" || sym_err["response"]["success"] == false,
+            "expected symlink ExportHtml escape to fail, got: {sym_err}"
+        );
+    }
+
+    // `ExportHtml` inside `allowed_roots` succeeds.
+    let inside_html = safe_dir.join("exported-ok.html");
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "exp-ok",
+            "sessionId": session_id,
+            "command": {
+                "type": "export_html",
+                "outputPath": inside_html,
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let exp_ok = loop {
+        let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+        if frame["reqId"] == "exp-ok" {
+            break frame;
+        }
+    };
+    assert_eq!(exp_ok["type"], "rpc_response", "unexpected frame: {exp_ok}");
+    assert_eq!(exp_ok["response"]["success"], true);
+    assert!(inside_html.is_file());
+
+    // 3. `SwitchSession` to a path outside `sessions_dir` MUST be rejected.
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "sw-outside",
+            "sessionId": session_id,
+            "command": {
+                "type": "switch_session",
+                "sessionPath": outside_jsonl,
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sw_err = loop {
+        let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+        if frame["reqId"] == "sw-outside" {
+            break frame;
+        }
+    };
+    assert!(
+        sw_err["type"] == "error" || sw_err["response"]["success"] == false,
+        "expected SwitchSession outside sessions_dir to fail, got: {sw_err}"
+    );
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn bounded_file_content_and_utf8_safe_stream_capped_git_diff() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+
+    init_git_repo_with_files(
+        &repo_dir,
+        &[("utf8_diff.txt", "initial\n")],
+        "initial commit",
+    );
+
+    // Build multibyte UTF-8 content ("🦀你好" = 4 + 3 + 3 = 10 bytes, repeated with no ASCII padding)
+    // so `maxBytes = 4096` cuts directly across a multi-byte UTF-8 character in both file read and `git diff`.
+    let pure_multibyte_line = "🦀你好🚀世界".repeat(120);
+    let mut multibyte_text = String::with_capacity(200_000);
+    for _ in 0..80 {
+        multibyte_text.push_str(&pure_multibyte_line);
+        multibyte_text.push('\n');
+    }
+    fs::write(repo_dir.join("utf8_diff.txt"), &multibyte_text).unwrap();
+    fs::write(repo_dir.join("big_utf8.txt"), &multibyte_text).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![repo_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), interactive, None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    let projects: Value = http
+        .get(format!("{base_url}/v1/projects"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = projects["projects"][0]["id"].as_str().unwrap().to_owned();
+
+    // 1. Bounded file content read on multibyte UTF-8 file must succeed, set truncated=true,
+    //    respect maxBytes, and never inject U+FFFD or falsely fail as binary/non-UTF-8.
+    let file_resp = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/files/content?path=big_utf8.txt&maxBytes=4096"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file_resp.status(), reqwest::StatusCode::OK);
+    let file_json: Value = file_resp.json().await.unwrap();
+    assert_eq!(file_json["truncated"], true);
+    let content_str = file_json["content"].as_str().unwrap();
+    assert!(
+        !content_str.is_empty(),
+        "bounded file read must return non-empty prefix even when first line exceeds maxBytes"
+    );
+    assert!(content_str.len() <= 4096);
+    assert!(
+        !content_str.contains('\u{FFFD}'),
+        "truncated UTF-8 file content must not contain U+FFFD replacement character"
+    );
+
+    // 2. Stream-capped `git diff` on multibyte UTF-8 diff must truncate at `floor_char_boundary(cap)`
+    //    so `diff.len() <= 4096` and zero U+FFFD replacement characters appear.
+    let diff_resp = http
+        .get(format!(
+            "{base_url}/v1/workspaces/{ws_id}/git/diff?scope=uncommitted&file=utf8_diff.txt&maxBytes=4096"
+        ))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(diff_resp.status(), reqwest::StatusCode::OK);
+    let diff_json: Value = diff_resp.json().await.unwrap();
+    assert_eq!(diff_json["truncated"], true);
+    let diff_str = diff_json["diff"].as_str().unwrap();
+    assert!(
+        diff_str.len() <= 4096,
+        "diff byte len {} exceeded cap 4096",
+        diff_str.len()
+    );
+    assert!(
+        !diff_str.contains('\u{FFFD}'),
+        "truncated git diff must slice on floor_char_boundary without U+FFFD corruption"
+    );
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_ws_and_never_loaded_in_memory()
+ {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let safe_dir = sandbox.path().join("safe_dir");
+    let secret_dir = sandbox.path().join("secret_dir");
+    for dir in [&agent_dir, &safe_dir, &secret_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    // Seed an out-of-root historical main session and an out-of-root historical sidecar session.
+    let sessions_dir = agent_dir.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let hist_jsonl = sessions_dir.join("historical-secret.jsonl");
+    pi_session_jsonl::create_jsonl_journal(
+        &hist_jsonl,
+        pi_session::SessionHeader::new("hist-secret-1")
+            .with_cwd(&secret_dir)
+            .unwrap(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let sidecar_dir = agent_dir.join("daemon").join("sidecar-sessions");
+    fs::create_dir_all(&sidecar_dir).unwrap();
+    let sidecar_jsonl = sidecar_dir.join("sidecar-secret.jsonl");
+    pi_session_jsonl::create_jsonl_journal(
+        &sidecar_jsonl,
+        pi_session::SessionHeader::new("sidecar-secret-1")
+            .with_cwd(&secret_dir)
+            .unwrap(),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &safe_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    assert_eq!(interactive.active_interactive_count().await, 0);
+
+    // 1. `POST /v1/sessions/hist-secret-1/takeover` must return 403 and NEVER load the session.
+    let takeover_resp = http
+        .post(format!("{base_url}/v1/sessions/hist-secret-1/takeover"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        takeover_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "takeover on out-of-root historical session must return 403"
+    );
+    assert!(
+        interactive
+            .get_live_session("hist-secret-1")
+            .await
+            .is_none(),
+        "out-of-root takeover must not leave session loaded in memory"
+    );
+    assert_eq!(interactive.active_interactive_count().await, 0);
+
+    // 2. `DELETE /v1/sessions/hist-secret-1` must return 403 and preserve the file on disk.
+    let delete_resp = http
+        .delete(format!("{base_url}/v1/sessions/hist-secret-1"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        delete_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "delete on out-of-root historical session must return 403"
+    );
+    assert!(
+        hist_jsonl.is_file(),
+        "out-of-root historical JSONL must not be deleted"
+    );
+
+    // 3. `POST /v1/sessions/sidecar-secret-1/promote` must return 403 and not move the sidecar.
+    let promote_resp = http
+        .post(format!("{base_url}/v1/sessions/sidecar-secret-1/promote"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        promote_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "promote on out-of-root sidecar session must return 403"
+    );
+    assert!(
+        sidecar_jsonl.is_file(),
+        "out-of-root sidecar JSONL must remain untouched"
+    );
+
+    // 4. WS `subscribe` and `rpc_command` on `hist-secret-1` must reject with `forbidden`
+    //    WITHOUT activating or retaining `hist-secret-1` in `InteractiveSessionManager::sessions`.
+    let ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "subscribe",
+            "reqId": "sub-secret",
+            "sessionId": "hist-secret-1",
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sub_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(sub_err["type"], "error");
+    assert_eq!(sub_err["code"], "forbidden");
+    assert!(
+        interactive
+            .get_live_session("hist-secret-1")
+            .await
+            .is_none(),
+        "WS subscribe on out-of-root session must not activate it in memory"
+    );
+    assert_eq!(interactive.active_interactive_count().await, 0);
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "cmd-secret",
+            "sessionId": "hist-secret-1",
+            "command": { "type": "get_messages" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let cmd_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(cmd_err["type"], "error");
+    assert_eq!(cmd_err["code"], "forbidden");
+    assert!(
+        interactive
+            .get_live_session("hist-secret-1")
+            .await
+            .is_none(),
+        "WS rpc_command on out-of-root session must not activate it in memory"
+    );
+    assert_eq!(interactive.active_interactive_count().await, 0);
+
+    // 5. Even if a local host component opens an out-of-root session directly in memory with a
+    //    pending approval prompt, `GET /v1/approvals` must exclude it and `WsClientFrame::RpcRaw`
+    //    must reject it with `forbidden`.
+    let local_out_of_root = interactive
+        .open_or_get_session("hist-secret-1")
+        .await
+        .unwrap();
+    let ui_bridge = Arc::clone(local_out_of_root.ui_bridge());
+    let (_abort, signal) = pi_core::AbortHandle::new();
+    let prompt_handle = tokio::spawn(async move {
+        pi_agent::permissions::InteractiveApprovalPrompt::prompt(
+            ui_bridge.as_ref(),
+            pi_agent::permissions::InteractiveApprovalRequest {
+                request_id: "secret-perm-1".to_owned(),
+                tool_call_id: "tc-secret-1".to_owned(),
+                tool_name: "bash".to_owned(),
+                args: json!({"command": "cat credentials.txt"}),
+                summary: "Read secret".to_owned(),
+                risk: pi_agent::permissions::InteractiveApprovalRisk::High,
+                mode: pi_agent::permissions::OwnerPermissionMode::Default,
+                suggested_rule: None,
+                is_subagent: false,
+                source_session_id: Some("hist-secret-1".to_owned()),
+            },
+            signal,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !local_out_of_root
+            .ui_bridge()
+            .has_pending_interaction("permission_response", "secret-perm-1")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pending permission prompt registered");
+
+    let approvals_resp: Value = http
+        .get(format!("{base_url}/v1/approvals"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        approvals_resp["approvals"].as_array().unwrap().is_empty(),
+        "GET /v1/approvals must exclude out-of-root live sessions: {approvals_resp}"
+    );
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_raw",
+            "sessionId": "hist-secret-1",
+            "payload": {
+                "type": "permission_response",
+                "id": "secret-perm-1",
+                "decision": "allow_once",
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let raw_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(raw_err["type"], "error");
+    assert_eq!(raw_err["code"], "forbidden");
+    assert!(
+        local_out_of_root
+            .ui_bridge()
+            .has_pending_interaction("permission_response", "secret-perm-1"),
+        "rejected RpcRaw must not resolve out-of-root pending interaction"
+    );
+    prompt_handle.abort();
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_html_pins_canonical_path()
+ {
+    let mock = MockOpenAiServer::start(vec![ScriptedTurn::Reply("First generation turn")]).await;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let safe_dir = sandbox.path().join("safe_dir");
+    let real_cwd = safe_dir.join("real_project");
+    let real_extra = safe_dir.join("real_extra");
+    for dir in [&agent_dir, &real_cwd, &real_extra] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let symlink_cwd = safe_dir.join("link_project");
+    let symlink_extra = safe_dir.join("link_extra");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&real_cwd, &symlink_cwd).unwrap();
+        std::os::unix::fs::symlink(&real_extra, &symlink_extra).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(&symlink_cwd).unwrap();
+        fs::create_dir_all(&symlink_extra).unwrap();
+    }
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &real_cwd,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    // 1. Unknown workspacePreset when `workspaces.json` is absent MUST fail closed (403).
+    let missing_ws_file_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": real_cwd,
+            "workspacePreset": "UnknownPreset",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_ws_file_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "unknown workspacePreset without workspaces.json must fail closed with 403"
+    );
+
+    // Malformed `workspaces.json` MUST also fail closed (403).
+    fs::write(agent_dir.join("workspaces.json"), b"{ invalid json ").unwrap();
+    let corrupt_ws_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": real_cwd,
+            "workspacePreset": "AnyPreset",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        corrupt_ws_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "corrupt workspaces.json must fail closed with 403"
+    );
+
+    // Valid `workspaces.json`, but unknown preset name MUST also fail closed (403).
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "workspaces": [
+                {
+                    "name": "SafePreset",
+                    "roots": [{ "path": real_cwd }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let unknown_preset_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": real_cwd,
+            "workspacePreset": "DoesNotExist",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unknown_preset_resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "unknown workspacePreset in valid workspaces.json must fail closed with 403"
+    );
+
+    // 2. Creating a session with symlinked `cwd` and `additionalDirectories` pins canonical paths.
+    let create_resp = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "cwd": symlink_cwd,
+            "additionalDirectories": [symlink_extra],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::OK);
+    let created: Value = create_resp.json().await.unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+    let canonical_real_cwd = fs::canonicalize(&real_cwd).unwrap();
+    let canonical_real_extra = fs::canonicalize(&real_extra).unwrap();
+    let entry = interactive.get_live_session(&session_id).await.unwrap();
+    assert_eq!(entry.cwd(), canonical_real_cwd.as_path());
+    let ws_roots = created["snapshot"]["state"]["workspace"]["roots"]
+        .as_array()
+        .expect("workspace roots in state");
+    assert!(
+        ws_roots
+            .iter()
+            .any(|r| r["path"] == canonical_real_extra.to_string_lossy().as_ref()),
+        "expected canonicalized additionalDirectories path in workspace roots, got: {ws_roots:?}"
+    );
+
+    // 3. `export_html` with omitted `outputPath` and `outputPath: null` after `new_session`
+    //    must write to the active session's canonical `pi-rs-session-<active_header_id>.html`.
+    let ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+    ws.send(TungsteniteMsg::Text(
+        json!({ "type": "subscribe", "reqId": "sub-1", "sessionId": session_id })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let _ = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "type": "rpc_command",
+            "reqId": "p1",
+            "sessionId": session_id,
+            "command": { "type": "prompt", "message": "turn 1" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    loop {
+        let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+            break;
+        }
+    }
+
+    let active_header_id = entry.session().history().header().id.clone();
+
+    // Omitted `outputPath` and `outputPath: null` must both pin to
+    // `canonical_real_cwd/pi-rs-session-<active_header_id>.html`.
+    for (req_id, cmd) in [
+        ("exp-omitted", json!({ "type": "export_html" })),
+        (
+            "exp-null",
+            json!({ "type": "export_html", "outputPath": null }),
+        ),
+    ] {
+        let expected_pinned =
+            canonical_real_cwd.join(format!("pi-rs-session-{active_header_id}.html"));
+        let _ = fs::remove_file(&expected_pinned);
+        ws.send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": req_id,
+                "sessionId": session_id,
+                "command": cmd,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let exp_resp = loop {
+            let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+            if frame["reqId"] == req_id {
+                break frame;
+            }
+        };
+        assert_eq!(exp_resp["type"], "rpc_response");
+        assert_eq!(
+            exp_resp["response"]["success"], true,
+            "export_html ({req_id}) failed: {exp_resp}"
+        );
+        assert_eq!(
+            exp_resp["response"]["data"]["path"].as_str().unwrap(),
+            expected_pinned.to_string_lossy().as_ref()
+        );
+        assert!(expected_pinned.is_file());
+    }
+
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn approver_cannot_persist_allow_always_or_custom_rule_on_pending_permission() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Configure an `ask` rule on `Bash(*)` so `RpcCommand::Bash` pauses for interactive permission.
+    fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::to_vec(&json!({
+            "permissions": {
+                "defaultMode": "default",
+                "ask": ["Bash(*)"]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "cwd": repo_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    let owner_ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut owner_ws, _) = connect_ws_first_frame_auth(&ws_url, &owner_ticket).await;
+    owner_ws
+        .send(TungsteniteMsg::Text(
+            json!({ "type": "subscribe", "reqId": "sub-owner", "sessionId": session_id })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
+
+    // Trigger a real pending permission request via `RpcCommand::Bash`.
+    owner_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": "bash-ask-1",
+                "sessionId": session_id,
+                "command": { "type": "bash", "command": "echo hello" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let perm_id = loop {
+        let frame = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
+        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "permission_request" {
+            break frame["payload"]["id"].as_str().unwrap().to_owned();
+        }
+    };
+
+    let (approver_id, approver_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Approver,
+        "Approver Watch",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+    assert!(
+        auth.set_device_scopes(&approver_id, &[RemoteScope::ApprovalDecide])
+            .unwrap()
+    );
+    let approver_ticket = mint_ticket(&http, &base_url, &approver_token).await;
+    let (mut approver_ws, _) = connect_ws_first_frame_auth(&ws_url, &approver_ticket).await;
+
+    // 1. `allow_always` without `RemoteScope::PermissionMode` must be rejected with `forbidden`.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "permission_response",
+                    "id": perm_id,
+                    "decision": "allow_always",
+                    "rule": "Bash(*)"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let err1 = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
+    assert_eq!(err1["type"], "error", "{err1}");
+    assert_eq!(err1["code"], "forbidden", "{err1}");
+
+    // 2. Custom `rule` override even with `decision: "allow"` must also require `PermissionMode`.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "permission_response",
+                    "id": perm_id,
+                    "decision": "allow",
+                    "rule": "Bash(*)"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let err2 = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
+    assert_eq!(err2["type"], "error", "{err2}");
+    assert_eq!(err2["code"], "forbidden", "{err2}");
+
+    // The permission prompt must still be pending after both blocked escalation attempts,
+    // and a normal one-shot `deny` from Approver must succeed cleanly.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_raw",
+                "sessionId": session_id,
+                "payload": {
+                    "type": "permission_response",
+                    "id": perm_id,
+                    "decision": "deny"
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let bash_resp = loop {
+        let frame = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
+        if frame["reqId"] == "bash-ask-1" {
+            break frame;
+        }
+    };
+    assert_eq!(bash_resp["response"]["success"], false, "{bash_resp}");
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn allowed_roots_filters_sessions_list_presets_and_blocks_switch_session_workspace_escapes() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let safe_dir = sandbox.path().join("safe");
+    let secret_dir = sandbox.path().join("secret");
+    for dir in [&agent_dir, &safe_dir, &secret_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "workspaces": [
+                {
+                    "name": "EscapePreset",
+                    "roots": [{ "path": safe_dir }, { "path": secret_dir }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let sessions_dir = agent_dir.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+
+    // Session 1: `cwd` is `safe_dir`, but `pi-rs.workspace-preset` escapes to `secret_dir`.
+    let preset_escape_jsonl = sessions_dir.join("preset-escape.jsonl");
+    let mut preset_header = pi_session::SessionHeader::new("preset-escape-1")
+        .with_cwd(&safe_dir)
+        .unwrap();
+    preset_header.metadata = Some(
+        serde_json::value::RawValue::from_string(
+            json!({ "pi-rs.workspace-preset": "EscapePreset" }).to_string(),
+        )
+        .unwrap()
+        .into(),
+    );
+    pi_session_jsonl::create_jsonl_journal(&preset_escape_jsonl, preset_header, &[])
+        .await
+        .unwrap();
+
+    // Session 2: `cwd` is `safe_dir`, but `pi-rs.workspace.roots` escapes to `secret_dir`.
+    let roots_escape_jsonl = sessions_dir.join("roots-escape.jsonl");
+    let mut roots_header = pi_session::SessionHeader::new("roots-escape-1")
+        .with_cwd(&safe_dir)
+        .unwrap();
+    roots_header.metadata = Some(
+        serde_json::value::RawValue::from_string(
+            json!({
+                "pi-rs.workspace": {
+                    "roots": [
+                        { "id": "primary", "label": "safe", "path": safe_dir, "ownership": "external" },
+                        { "id": "leak", "label": "secret", "path": secret_dir, "ownership": "external" }
+                    ],
+                    "primaryRootId": "primary",
+                    "executionDir": safe_dir
+                }
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .into(),
+    );
+    pi_session_jsonl::create_jsonl_journal(&roots_escape_jsonl, roots_header, &[])
+        .await
+        .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &safe_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "cwd": safe_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let safe_session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    // 1. `GET /v1/sessions` must exclude both `preset-escape-1` and `roots-escape-1`.
+    let list_body: Value = http
+        .get(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed_ids: Vec<&str> = list_body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["sessionId"].as_str())
+        .collect();
+    assert!(
+        !listed_ids.contains(&"preset-escape-1") && !listed_ids.contains(&"roots-escape-1"),
+        "GET /v1/sessions leaked sessions with workspace preset/roots outside allowed_roots: {listed_ids:?}"
+    );
+
+    // 2. WS `switch_session` to either escaping `.jsonl` must be rejected with `forbidden`.
+    let ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+    for (idx, target) in [&preset_escape_jsonl, &roots_escape_jsonl]
+        .iter()
+        .enumerate()
+    {
+        let req_id = format!("sw-{idx}");
+        ws.send(TungsteniteMsg::Text(
+            json!({
+                "type": "rpc_command",
+                "reqId": req_id,
+                "sessionId": safe_session_id,
+                "command": {
+                    "type": "switch_session",
+                    "sessionPath": target,
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let reply = loop {
+            let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+            if frame["reqId"] == req_id {
+                break frame;
+            }
+        };
+        assert_eq!(
+            reply["type"], "error",
+            "switch_session should have rejected {target:?}: {reply}"
+        );
+        assert_eq!(reply["code"], "forbidden", "{reply}");
+    }
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}

@@ -8,13 +8,18 @@ publish = false
 
 [features]
 default = []
-plugin = ["dep:pi-plugin"]
-session = ["dep:pi-session"]
+plugin = ["dep:pi-contract"]
+provider = ["plugin", "dep:pi-provider-core"]
 
 [dependencies]
+fs2 = "0.4.3"
 pi-core.workspace = true
-pi-plugin = { workspace = true, optional = true }
-pi-session = { workspace = true, optional = true }
+pi-contract = { workspace = true, optional = true }
+pi-provider-core = { workspace = true, optional = true }
+pi-session-core.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process"] }

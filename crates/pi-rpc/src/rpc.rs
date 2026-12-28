@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 use pi_agent::QueueMode;
+use pi_agent::permissions::{
+    InteractivePermissionController, OwnerPermissionMode, PermissionRuleBucket,
+};
 use pi_core::{ContentBlock, ImageContent, Message, ModelSpec, StopReason, ThinkingLevel};
-use pi_permissions::{InteractivePermissionController, OwnerPermissionMode, PermissionRuleBucket};
 use pi_session::{
     ForkPosition, PromptDisposition, Session, SessionDocument, SessionEntry, SessionInput,
     SessionManagerError, SessionRecord, SessionReplacement, ShellExecutionOptions,
@@ -247,6 +249,9 @@ impl RpcCommand {
 
 pub type HtmlExporter = fn(&Session, Option<&str>) -> Result<PathBuf, String>;
 
+/// Maximum concurrent in-flight RPC commands per connection.
+pub const MAX_CONCURRENT_RPC_COMMANDS: usize = 32;
+
 pub async fn run(session: Session, export_html: HtmlExporter) -> Result<(), String> {
     run_connection(session, export_html, crate::ui::RpcConnection::stdio()).await
 }
@@ -273,6 +278,9 @@ pub async fn run_connection_with_shutdown(
 
 /// Runs the RPC connection with an optional live [`InteractivePermissionController`]
 /// exposed through `get_state`, `get_permission_mode`, `set_permission_mode`, and rule commands.
+///
+/// Automatically dispatches to [`run_connection_v2`] when `connection.protocol_mode()` is
+/// [`crate::v1_compat::RpcProtocolMode::V2`].
 pub async fn run_connection_with_options(
     session: Session,
     export_html: HtmlExporter,
@@ -280,10 +288,15 @@ pub async fn run_connection_with_options(
     shutdown: impl Future<Output = ()>,
     permissions: Option<Arc<InteractivePermissionController>>,
 ) -> Result<(), String> {
+    if connection.protocol_mode() == crate::v1_compat::RpcProtocolMode::V2 {
+        return run_connection_v2(session, export_html, connection, shutdown, permissions).await;
+    }
     let output = connection.bridge.output.clone();
+    connection.bridge.set_session_id(session.id());
     connection
         .bridge
         .bind_generation(&session.current_generation());
+    let command_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RPC_COMMANDS));
     let mut commands = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     let mut shutdown_requested = false;
@@ -316,10 +329,18 @@ pub async fn run_connection_with_options(
                 () = session.wait_for_idle(), if shutdown_requested && commands.is_empty() => break,
             };
             let input = line?;
+            let permit = tokio::select! {
+                biased;
+                () = output.closed() => return Err("RPC output closed".to_string()),
+                permit = Arc::clone(&command_permits).acquire_owned() => {
+                    permit.map_err(|_| "RPC command semaphore closed".to_string())?
+                }
+            };
             let command_session = session.clone();
             let command_bridge = connection.bridge.clone();
             let command_permissions = permissions.clone();
             let mut command = Box::pin(async move {
+                let _permit = permit;
                 handle_line(
                     command_session,
                     command_bridge,
@@ -354,6 +375,148 @@ pub async fn run_connection_with_options(
     result.and(flushed)
 }
 
+/// Runs a native `pi-rpc` v2 connection over `connection` backed by [`crate::queue::BoundedCoalescingQueue`]
+/// and [`MAX_CONCURRENT_RPC_COMMANDS`] admission control.
+pub async fn run_connection_v2(
+    session: Session,
+    export_html: HtmlExporter,
+    mut connection: crate::ui::RpcConnection,
+    shutdown: impl Future<Output = ()>,
+    permissions: Option<Arc<InteractivePermissionController>>,
+) -> Result<(), String> {
+    let output = connection.bridge.output.clone();
+    connection.bridge.set_session_id(session.id());
+    connection
+        .bridge
+        .bind_generation(&session.current_generation());
+    let command_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RPC_COMMANDS));
+    let mut commands = tokio::task::JoinSet::new();
+    tokio::pin!(shutdown);
+    let mut shutdown_requested = false;
+    let result = async {
+        loop {
+            while let Some(result) = commands.try_join_next() {
+                result.map_err(|error| error.to_string())??;
+            }
+            connection
+                .bridge
+                .bind_generation(&session.current_generation());
+            let line = tokio::select! {
+                biased;
+                line = connection.commands.recv() => match line {
+                    Some(line) => line,
+                    None => break,
+                },
+                () = output.closed() => return Err("RPC output closed".to_string()),
+                result = commands.join_next(), if !commands.is_empty() => {
+                    if let Some(result) = result {
+                        result.map_err(|error| error.to_string())??;
+                    }
+                    continue;
+                },
+                () = &mut shutdown, if !shutdown_requested => {
+                    shutdown_requested = true;
+                    continue;
+                },
+                () = session.wait_for_idle(), if shutdown_requested && commands.is_empty() => break,
+            };
+            let input = line?;
+            let permit = tokio::select! {
+                biased;
+                () = output.closed() => return Err("RPC output closed".to_string()),
+                permit = Arc::clone(&command_permits).acquire_owned() => {
+                    permit.map_err(|_| "RPC command semaphore closed".to_string())?
+                }
+            };
+            let command_session = session.clone();
+            let command_bridge = connection.bridge.clone();
+            let command_permissions = permissions.clone();
+            let mut command = Box::pin(async move {
+                let _permit = permit;
+                handle_line_v2(
+                    command_session,
+                    command_bridge,
+                    input,
+                    export_html,
+                    command_permissions,
+                )
+                .await
+            });
+            match poll_fn(|cx| Poll::Ready(command.as_mut().poll(cx))).await {
+                Poll::Ready(result) => result?,
+                Poll::Pending => {
+                    commands.spawn(command);
+                }
+            }
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+
+    connection.bridge.close_events();
+    connection.bridge.cancel_pending();
+    session.abort();
+    session.abort_shell();
+    commands.abort_all();
+    while commands.join_next().await.is_some() {}
+    let flushed = output.flush().await;
+    result.and(flushed)
+}
+
+async fn handle_line_v2(
+    session: Session,
+    bridge: Arc<crate::ui::RpcUiBridge>,
+    input: crate::ui::RpcInput,
+    export_html: HtmlExporter,
+    permissions: Option<Arc<InteractivePermissionController>>,
+) -> Result<(), String> {
+    use crate::schema::{RpcErrorCode, RpcResponse, RpcWireError};
+
+    let output = &bridge.output;
+    let request = match input {
+        crate::ui::RpcInput::V2Request(req) => req,
+        crate::ui::RpcInput::Invalid(error) => {
+            let resp = RpcResponse {
+                id: Arc::from(""),
+                session_id: None,
+                result: Err(RpcWireError::new(RpcErrorCode::ParseError, error)),
+            };
+            return output.emit_v2_response(&resp).await;
+        }
+        crate::ui::RpcInput::Frame(frame) => {
+            let sid: Arc<str> = Arc::from(session.id());
+            match crate::v1_compat::v1_frame_to_v2_request(frame.frame().as_bytes(), Some(&sid)) {
+                Ok(req) => req,
+                Err(err) => {
+                    let resp = RpcResponse {
+                        id: Arc::from(""),
+                        session_id: Some(sid),
+                        result: Err(err),
+                    };
+                    return output.emit_v2_response(&resp).await;
+                }
+            }
+        }
+    };
+
+    if let Some(response) = dispatch_v2_with_output(
+        &session,
+        request,
+        export_html,
+        permissions.as_deref(),
+        Some(output.clone()),
+        Some(bridge.as_ref()),
+    )
+    .await
+    {
+        bridge
+            .publication_barrier(&session.current_generation())
+            .await?;
+        output.emit_v2_response(&response).await?;
+    }
+    Ok(())
+}
+
 async fn handle_line(
     session: Session,
     bridge: Arc<crate::ui::RpcUiBridge>,
@@ -364,6 +527,24 @@ async fn handle_line(
     let output = &bridge.output;
     let frame = match input {
         crate::ui::RpcInput::Frame(frame) => frame,
+        crate::ui::RpcInput::V2Request(req) => {
+            if let Some(resp) = dispatch_v2_with_output(
+                &session,
+                req,
+                export_html,
+                permissions.as_deref(),
+                Some(output.clone()),
+                Some(bridge.as_ref()),
+            )
+            .await
+            {
+                bridge
+                    .publication_barrier(&session.current_generation())
+                    .await?;
+                output.emit_v2_response(&resp).await?;
+            }
+            return Ok(());
+        }
         crate::ui::RpcInput::Invalid(error) => {
             return output
                 .emit(error_response(
@@ -406,6 +587,7 @@ async fn handle_line(
                 Some(output.clone()),
                 request_id.clone(),
                 permissions.as_deref(),
+                Some(bridge.as_ref()),
             )
             .await
         }
@@ -426,6 +608,268 @@ async fn handle_line(
         output.emit_prepared(response).await?;
     }
     Ok(())
+}
+
+/// Dispatches a strongly-typed `pi-rpc` v2 [`crate::schema::RpcRequest`] against an
+/// in-process managed [`Session`] and returns a strongly-typed [`crate::schema::RpcResponse`].
+pub async fn dispatch_v2(
+    session: &Session,
+    request: crate::schema::RpcRequest,
+    export_html: HtmlExporter,
+    permissions: Option<&InteractivePermissionController>,
+) -> crate::schema::RpcResponse {
+    dispatch_v2_with_output(session, request, export_html, permissions, None, None)
+        .await
+        .expect("dispatch_v2 without prompt receipt always returns a response")
+}
+
+async fn dispatch_v2_with_output(
+    session: &Session,
+    request: crate::schema::RpcRequest,
+    export_html: HtmlExporter,
+    permissions: Option<&InteractivePermissionController>,
+    prompt_output: Option<RpcOutput>,
+    ui_bridge: Option<&crate::ui::RpcUiBridge>,
+) -> Option<crate::schema::RpcResponse> {
+    use crate::schema::{RpcCommand as V2Cmd, RpcData, RpcErrorCode, RpcResponse, RpcWireError};
+
+    let req_id = request.id;
+    let sid = request
+        .session_id
+        .unwrap_or_else(|| Arc::from(session.id()));
+
+    let mapped: Result<RpcCommand, RpcResponse> = match request.command {
+        V2Cmd::SubscribeSession { .. } => {
+            // Capture `(epoch, seq)` before taking the state snapshot so any event
+            // published concurrently with snapshotting is still observable from `seq`.
+            let cursor = session.subscribe(pi_session::CursorDeliveryMode::LossyUiReset);
+            let epoch = cursor.ring().epoch();
+            let seq = cursor.ring().head_seq();
+            let snap = state_json(session, permissions).unwrap_or(Value::Null);
+            return Some(RpcResponse {
+                id: req_id,
+                session_id: Some(Arc::clone(&sid)),
+                result: Ok(RpcData::SessionSubscribed {
+                    session_id: sid,
+                    epoch,
+                    seq,
+                    snapshot: snap,
+                }),
+            });
+        }
+        V2Cmd::UnsubscribeSession {} => {
+            return Some(RpcResponse {
+                id: req_id,
+                session_id: Some(sid),
+                result: Ok(RpcData::Empty),
+            });
+        }
+        V2Cmd::ListSessions {}
+        | V2Cmd::CreateSession { .. }
+        | V2Cmd::ReleaseSessionLease {}
+        | V2Cmd::UiResponse { .. }
+        | V2Cmd::PermissionResponse { .. } => {
+            return Some(RpcResponse {
+                id: req_id,
+                session_id: Some(sid),
+                result: Err(RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "multiplexed daemon lifecycle command requires DaemonRuntime SessionPool",
+                )),
+            });
+        }
+        V2Cmd::Prompt {
+            message,
+            images,
+            streaming_behavior,
+        } => Ok(RpcCommand::Prompt {
+            message,
+            images: images.into_iter().map(Into::into).collect(),
+            streaming_behavior: streaming_behavior.map(|b| match b {
+                crate::schema::RpcStreamingBehavior::Steer => StreamingBehavior::Steer,
+                crate::schema::RpcStreamingBehavior::FollowUp => StreamingBehavior::FollowUp,
+            }),
+        }),
+        V2Cmd::Steer { message, images } => Ok(RpcCommand::Steer {
+            message,
+            images: images.into_iter().map(Into::into).collect(),
+        }),
+        V2Cmd::FollowUp { message, images } => Ok(RpcCommand::FollowUp {
+            message,
+            images: images.into_iter().map(Into::into).collect(),
+        }),
+        V2Cmd::Abort {} => Ok(RpcCommand::Abort {}),
+        V2Cmd::Suspend { reason } => Ok(RpcCommand::Suspend { reason }),
+        V2Cmd::ContinueSuspended {} => Ok(RpcCommand::ContinueSuspended {}),
+        V2Cmd::ContinueStopped {} => Ok(RpcCommand::ContinueStopped {}),
+        V2Cmd::ClearQueue {} => Ok(RpcCommand::ClearQueue {}),
+        V2Cmd::NewSession { parent_session } => Ok(RpcCommand::NewSession { parent_session }),
+        V2Cmd::GetState {} => Ok(RpcCommand::GetState {}),
+        V2Cmd::SetModel { provider, model_id } => Ok(RpcCommand::SetModel { provider, model_id }),
+        V2Cmd::CycleModel {} => Ok(RpcCommand::CycleModel {}),
+        V2Cmd::GetAvailableModels {} => Ok(RpcCommand::GetAvailableModels {}),
+        V2Cmd::SetThinkingLevel { level } => Ok(RpcCommand::SetThinkingLevel {
+            level: level.into(),
+        }),
+        V2Cmd::CycleThinkingLevel {} => Ok(RpcCommand::CycleThinkingLevel {}),
+        V2Cmd::GetAvailableThinkingLevels {} => Ok(RpcCommand::GetAvailableThinkingLevels {}),
+        V2Cmd::SetSteeringMode { mode } => Ok(RpcCommand::SetSteeringMode {
+            mode: match mode {
+                crate::schema::RpcQueueMode::All => RpcQueueMode::All,
+                crate::schema::RpcQueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+            },
+        }),
+        V2Cmd::SetFollowUpMode { mode } => Ok(RpcCommand::SetFollowUpMode {
+            mode: match mode {
+                crate::schema::RpcQueueMode::All => RpcQueueMode::All,
+                crate::schema::RpcQueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+            },
+        }),
+        V2Cmd::Compact {
+            custom_instructions,
+        } => Ok(RpcCommand::Compact {
+            custom_instructions,
+        }),
+        V2Cmd::SetAutoCompaction { enabled } => Ok(RpcCommand::SetAutoCompaction { enabled }),
+        V2Cmd::SetAutoRetry { enabled } => Ok(RpcCommand::SetAutoRetry { enabled }),
+        V2Cmd::AbortRetry {} => Ok(RpcCommand::AbortRetry {}),
+        V2Cmd::Bash {
+            id,
+            command,
+            exclude_from_context,
+        } => Ok(RpcCommand::Bash {
+            id: id.or_else(|| Some(req_id.to_string())),
+            command,
+            exclude_from_context,
+        }),
+        V2Cmd::AbortBash {} => Ok(RpcCommand::AbortBash {}),
+        V2Cmd::GetSessionStats {} => Ok(RpcCommand::GetSessionStats {}),
+        V2Cmd::GetSessionInspect {} => Ok(RpcCommand::GetSessionInspect {}),
+        V2Cmd::ExportHtml { output_path } => Ok(RpcCommand::ExportHtml { output_path }),
+        V2Cmd::SwitchSession { session_path } => Ok(RpcCommand::SwitchSession { session_path }),
+        V2Cmd::Fork { entry_id } => Ok(RpcCommand::Fork { entry_id }),
+        V2Cmd::CloneSession {} => Ok(RpcCommand::CloneSession {}),
+        V2Cmd::GetForkMessages {} => Ok(RpcCommand::GetForkMessages {}),
+        V2Cmd::GetEntries { since } => Ok(RpcCommand::GetEntries { since }),
+        V2Cmd::GetRuns { since } => Ok(RpcCommand::GetRuns { since }),
+        V2Cmd::GetTree {} => Ok(RpcCommand::GetTree {}),
+        V2Cmd::NavigateTree {
+            entry_id,
+            summarize,
+            custom_instructions,
+            replace_instructions,
+            label,
+        } => Ok(RpcCommand::NavigateTree {
+            entry_id,
+            summarize,
+            custom_instructions,
+            replace_instructions,
+            label,
+        }),
+        V2Cmd::SetLabel { entry_id, label } => Ok(RpcCommand::SetLabel { entry_id, label }),
+        V2Cmd::GetLastAssistantText {} => Ok(RpcCommand::GetLastAssistantText {}),
+        V2Cmd::SetSessionName { name } => Ok(RpcCommand::SetSessionName { name }),
+        V2Cmd::GetMessages {} => Ok(RpcCommand::GetMessages {}),
+        V2Cmd::GetCommands {} => Ok(RpcCommand::GetCommands {}),
+        V2Cmd::ResumeInterrupted { restart_limit } => {
+            Ok(RpcCommand::ResumeInterrupted { restart_limit })
+        }
+        V2Cmd::AbandonInterrupted {} => Ok(RpcCommand::AbandonInterrupted {}),
+        V2Cmd::GetPermissionMode {} => Ok(RpcCommand::GetPermissionMode {}),
+        V2Cmd::SetPermissionMode { mode } => {
+            Ok(RpcCommand::SetPermissionMode { mode: mode.into() })
+        }
+        V2Cmd::GetPermissionRules {} => Ok(RpcCommand::GetPermissionRules {}),
+        V2Cmd::AddPermissionRule {
+            bucket,
+            rule,
+            persist,
+        } => Ok(RpcCommand::AddPermissionRule {
+            bucket: bucket.into(),
+            rule,
+            persist,
+        }),
+        V2Cmd::RemovePermissionRule {
+            bucket,
+            rule,
+            persist,
+        } => Ok(RpcCommand::RemovePermissionRule {
+            bucket: bucket.into(),
+            rule,
+            persist,
+        }),
+    };
+
+    let internal_cmd = match mapped {
+        Ok(cmd) => cmd,
+        Err(resp) => return Some(resp),
+    };
+
+    let command_name = internal_cmd.name();
+    let sent = Arc::new(AtomicBool::new(false));
+    let event_output = prompt_output.clone();
+    let receipt: Option<PromptReceipt> = if matches!(
+        &internal_cmd,
+        RpcCommand::Prompt { .. }
+            | RpcCommand::ContinueSuspended { .. }
+            | RpcCommand::ContinueStopped { .. }
+    ) {
+        prompt_output.map(|output| {
+            let sent = Arc::clone(&sent);
+            let req_id = Arc::clone(&req_id);
+            let sid = Arc::clone(&sid);
+            if let Some(b) = ui_bridge {
+                let _ = b.drain_pending_events();
+            }
+            Box::new(move |disposition| {
+                let payload = if command_name == "prompt" {
+                    disposition_json(disposition)
+                } else {
+                    json!({"status": "started"})
+                };
+                let _ = output.enqueue_v2_response_nowait(&RpcResponse {
+                    id: req_id,
+                    session_id: Some(sid),
+                    result: Ok(RpcData::Payload { value: payload }),
+                });
+                sent.store(true, Ordering::Release);
+            }) as PromptReceipt
+        })
+    } else {
+        None
+    };
+
+    let outcome = handle_command(
+        session,
+        internal_cmd,
+        export_html,
+        receipt,
+        permissions,
+        event_output.as_ref(),
+        ui_bridge,
+    )
+    .await;
+    if sent.load(Ordering::Acquire) {
+        return None;
+    }
+
+    Some(match outcome {
+        Ok(Some(value)) => RpcResponse {
+            id: req_id,
+            session_id: Some(sid),
+            result: Ok(RpcData::Payload { value }),
+        },
+        Ok(None) => RpcResponse {
+            id: req_id,
+            session_id: Some(sid),
+            result: Ok(RpcData::Empty),
+        },
+        Err(message) => RpcResponse {
+            id: req_id,
+            session_id: Some(sid),
+            result: Err(RpcWireError::new(RpcErrorCode::Internal, message)),
+        },
+    })
 }
 
 /// Dispatch a Pi wire request against an in-process managed session.
@@ -473,9 +917,20 @@ pub async fn dispatch(
     if let RpcCommand::Bash { id, .. } = &mut command {
         *id = fallback_id.clone();
     }
-    dispatch_command(session, command, fallback_id, export_html, None, None, None).await
+    dispatch_command(
+        session,
+        command,
+        fallback_id,
+        export_html,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_command(
     session: &Session,
     command: RpcCommand,
@@ -484,6 +939,7 @@ async fn dispatch_command(
     prompt_output: Option<RpcOutput>,
     raw_id: Option<RpcRequestId>,
     permissions: Option<&InteractivePermissionController>,
+    ui_bridge: Option<&crate::ui::RpcUiBridge>,
 ) -> Option<Value> {
     let name = command.name();
     let sent = Arc::new(AtomicBool::new(false));
@@ -495,10 +951,19 @@ async fn dispatch_command(
             | RpcCommand::ContinueStopped { .. }
     ) {
         let command_name = name;
+        let bridge_for_receipt = ui_bridge;
+        let drain_before_receipt =
+            bridge_for_receipt.map(|b| b as *const crate::ui::RpcUiBridge as usize);
         prompt_output.map(|output| {
             let sent = sent.clone();
             let id = id.clone();
             let raw_id = raw_id.clone();
+            let _ = drain_before_receipt;
+            // Drain any pre-prompt ring events synchronously before creating the receipt
+            // so startup/prior events always precede the preflight response.
+            if let Some(b) = bridge_for_receipt {
+                let _ = b.drain_pending_events();
+            }
             Box::new(move |disposition| {
                 // The runtime invokes this before agent_start; enqueue here rather
                 // than after waking a separate command task. The writer owns I/O.
@@ -524,6 +989,7 @@ async fn dispatch_command(
         receipt,
         permissions,
         event_output.as_ref(),
+        ui_bridge,
     )
     .await;
     if sent.load(Ordering::Acquire) {
@@ -542,6 +1008,7 @@ async fn handle_command(
     receipt: Option<PromptReceipt>,
     permissions: Option<&InteractivePermissionController>,
     event_output: Option<&RpcOutput>,
+    ui_bridge: Option<&crate::ui::RpcUiBridge>,
 ) -> Result<Option<Value>, String> {
     match command {
         RpcCommand::Unknown => Err("Unknown command".into()),
@@ -624,7 +1091,7 @@ async fn handle_command(
                     map
                 });
             let replacement = session
-                .new_session(pi_plugin::NewSessionOptions {
+                .new_session(pi_contract::NewSessionOptions {
                     parent_session: None,
                     metadata,
                 })
@@ -764,6 +1231,9 @@ async fn handle_command(
             command,
             exclude_from_context,
         } => {
+            if let Some(ctrl) = permissions {
+                authorize_rpc_bash(session, &command, id.as_deref(), ctrl, ui_bridge).await?;
+            }
             let result = session
                 .execute_shell(
                     command,
@@ -964,9 +1434,9 @@ async fn handle_command(
         RpcCommand::GetCommands { .. } => {
             let mut catalog = session.catalog().command_catalog();
             catalog.sort_by_key(|command| match command.metadata.source {
-                pi_plugin::CommandSource::Extension => 0,
-                pi_plugin::CommandSource::Prompt => 1,
-                pi_plugin::CommandSource::Skill => 2,
+                pi_contract::CommandSource::Extension => 0,
+                pi_contract::CommandSource::Prompt => 1,
+                pi_contract::CommandSource::Skill => 2,
             });
             let commands = catalog
                 .into_iter()
@@ -1092,6 +1562,93 @@ async fn handle_command(
     }
 }
 
+async fn authorize_rpc_bash(
+    session: &Session,
+    command: &str,
+    request_wire_id: Option<&str>,
+    permissions: &InteractivePermissionController,
+    ui_bridge: Option<&crate::ui::RpcUiBridge>,
+) -> Result<(), String> {
+    let mode = permissions.mode();
+    let rules = permissions.rules();
+    if mode == OwnerPermissionMode::Bypass && rules.deny.is_empty() {
+        return Ok(());
+    }
+
+    let canonical_args = json!({ "command": command });
+    let (decision, is_high_risk) = pi_agent::permissions::InteractivePolicyEvaluator::new()
+        .evaluate(mode, &rules, "bash", &canonical_args);
+
+    match decision {
+        pi_agent::permissions::PolicyDecision::Allow => Ok(()),
+        pi_agent::permissions::PolicyDecision::Deny { reason } => Err(reason),
+        pi_agent::permissions::PolicyDecision::DeferForApproval { summary } => {
+            if !is_high_risk && permissions.has_session_grant("bash") {
+                return Ok(());
+            }
+            let Some(bridge) = ui_bridge else {
+                return Err(format!(
+                    "Approval required in non-interactive mode (fail-closed): {summary}"
+                ));
+            };
+            let suggested_rule = pi_agent::permissions::suggest_allow_rule("bash", &canonical_args);
+            let request = pi_agent::permissions::InteractiveApprovalRequest {
+                request_id: uuid::Uuid::now_v7().to_string(),
+                tool_call_id: request_wire_id
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("rpc-bash-{}", uuid::Uuid::now_v7())),
+                tool_name: "bash".to_owned(),
+                args: canonical_args,
+                summary,
+                risk: if is_high_risk {
+                    pi_agent::permissions::InteractiveApprovalRisk::High
+                } else {
+                    pi_agent::permissions::InteractiveApprovalRisk::Medium
+                },
+                mode,
+                suggested_rule: suggested_rule.clone(),
+                is_subagent: false,
+                source_session_id: Some(session.id().to_string()),
+            };
+            let (_abort_handle, signal) = pi_core::AbortHandle::new();
+            let response =
+                pi_agent::permissions::InteractiveApprovalPrompt::prompt(bridge, request, signal)
+                    .await;
+            match response {
+                pi_agent::permissions::InteractiveApprovalDecision::AllowOnce => Ok(()),
+                pi_agent::permissions::InteractiveApprovalDecision::AllowSession => {
+                    if !is_high_risk {
+                        permissions.grant_session_tool("bash");
+                    }
+                    Ok(())
+                }
+                pi_agent::permissions::InteractiveApprovalDecision::AllowAlways { rule } => {
+                    let chosen_rule = rule
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(ToOwned::to_owned)
+                        .or(suggested_rule);
+                    if let Some(rule_to_save) = chosen_rule {
+                        let _ =
+                            permissions.add_rule(PermissionRuleBucket::Allow, &rule_to_save, true);
+                    }
+                    Ok(())
+                }
+                pi_agent::permissions::InteractiveApprovalDecision::Reject { reason } => {
+                    let msg = reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .map(|r| format!("Tool `bash` rejected by user: {r}"))
+                        .unwrap_or_else(|| "Tool `bash` rejected by user.".to_owned());
+                    Err(msg)
+                }
+            }
+        }
+    }
+}
+
 async fn start_prompt(
     session: Session,
     message: String,
@@ -1107,8 +1664,8 @@ async fn start_prompt(
             .prompt_with_streaming_behavior_and_receipt(
                 session_input(message, images),
                 streaming_behavior.map(|behavior| match behavior {
-                    StreamingBehavior::Steer => pi_plugin::InputStreamingBehavior::Steer,
-                    StreamingBehavior::FollowUp => pi_plugin::InputStreamingBehavior::FollowUp,
+                    StreamingBehavior::Steer => pi_contract::InputStreamingBehavior::Steer,
+                    StreamingBehavior::FollowUp => pi_contract::InputStreamingBehavior::FollowUp,
                 }),
                 move |disposition| {
                     admitted.store(true, Ordering::Release);
@@ -1216,8 +1773,8 @@ async fn queue_message(
         .queue_user_input(
             input,
             match behavior {
-                StreamingBehavior::Steer => pi_plugin::InputStreamingBehavior::Steer,
-                StreamingBehavior::FollowUp => pi_plugin::InputStreamingBehavior::FollowUp,
+                StreamingBehavior::Steer => pi_contract::InputStreamingBehavior::Steer,
+                StreamingBehavior::FollowUp => pi_contract::InputStreamingBehavior::FollowUp,
             },
         )
         .await
@@ -1234,7 +1791,7 @@ fn session_error_message(error: pi_session::SessionError) -> String {
 }
 
 fn session_input(text: String, images: Vec<ImageContent>) -> SessionInput {
-    let input = SessionInput::new(text).with_source(pi_plugin::InputSource::Rpc);
+    let input = SessionInput::new(text).with_source(pi_contract::InputSource::Rpc);
     if images.is_empty() {
         input
     } else {
@@ -1479,8 +2036,8 @@ fn estimate_bytes_tokens(bytes: usize) -> u64 {
 
 fn tool_schema_estimated_tokens(spec: &pi_core::ToolSpec) -> u64 {
     let name_len = serde_json::to_string(&spec.name).map_or(spec.name.len() + 2, |s| s.len());
-    let desc_len = serde_json::to_string(&spec.description)
-        .map_or(spec.description.len() + 2, |s| s.len());
+    let desc_len =
+        serde_json::to_string(&spec.description).map_or(spec.description.len() + 2, |s| s.len());
     let schema_bytes = b"{\"name\":,\"description\":,\"parameters\":}".len()
         + name_len
         + desc_len
@@ -1533,12 +2090,12 @@ fn session_inspect_json(session: &Session) -> Result<Value, String> {
         .into_iter()
         .map(|info| {
             let origin = match info.discovery.origin {
-                pi_plugin::ToolOrigin::Local => "local",
-                pi_plugin::ToolOrigin::Mcp => "mcp",
+                pi_contract::ToolOrigin::Local => "local",
+                pi_contract::ToolOrigin::Mcp => "mcp",
             };
             let exposure = match info.discovery.exposure {
-                pi_plugin::ToolExposure::Direct => "direct",
-                pi_plugin::ToolExposure::Deferred => "deferred",
+                pi_contract::ToolExposure::Direct => "direct",
+                pi_contract::ToolExposure::Deferred => "deferred",
             };
             let is_active = active_set.contains(info.spec.name.as_str());
             let is_hidden = hidden_set.contains(info.spec.name.as_str());
@@ -1749,9 +2306,9 @@ fn user_entry_text(record: &SessionRecord) -> Option<String> {
 
 fn fork_error(error: SessionManagerError) -> String {
     match error {
-        SessionManagerError::Session(pi_session::SessionError::InvalidForkTarget(_)) => {
-            "Invalid entry ID for forking".to_string()
-        }
+        SessionManagerError::Session(pi_session::SessionError::History(
+            pi_session::HistoryError::InvalidForkTarget(_),
+        )) => "Invalid entry ID for forking".to_string(),
         error => error.to_string(),
     }
 }

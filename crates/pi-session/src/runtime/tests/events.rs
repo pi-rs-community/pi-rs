@@ -148,7 +148,7 @@ async fn prompt_emits_typed_product_run_and_provider_request_spans() {
     session.prompt("trace me").await.unwrap();
 
     let records = sink.records();
-    assert_eq!(records.len(), 4);
+    assert_eq!(records.len(), 8, "{records:?}");
     assert!(matches!(
         &records[0],
         pi_telemetry::TelemetryRecord::Start { name, attributes, .. }
@@ -158,14 +158,30 @@ async fn prompt_emits_typed_product_run_and_provider_request_spans() {
     ));
     assert!(matches!(
         &records[1],
-        pi_telemetry::TelemetryRecord::Start { name, .. } if name == "pi.ai.request"
+        pi_telemetry::TelemetryRecord::Start { name, .. } if name == "pi.harness.turn"
     ));
     assert!(matches!(
         &records[2],
-        pi_telemetry::TelemetryRecord::End { name, .. } if name == "pi.ai.request"
+        pi_telemetry::TelemetryRecord::Start { name, .. } if name == "pi.harness.step"
     ));
     assert!(matches!(
         &records[3],
+        pi_telemetry::TelemetryRecord::Start { name, .. } if name == "pi.ai.request"
+    ));
+    assert!(matches!(
+        &records[4],
+        pi_telemetry::TelemetryRecord::End { name, .. } if name == "pi.ai.request"
+    ));
+    assert!(matches!(
+        &records[5],
+        pi_telemetry::TelemetryRecord::End { name, .. } if name == "pi.harness.step"
+    ));
+    assert!(matches!(
+        &records[6],
+        pi_telemetry::TelemetryRecord::End { name, .. } if name == "pi.harness.turn"
+    ));
+    assert!(matches!(
+        &records[7],
         pi_telemetry::TelemetryRecord::End { name, attributes, status, .. }
             if name == "pi.harness.run"
                 && attributes["pi.operation.outcome"] == "completed"

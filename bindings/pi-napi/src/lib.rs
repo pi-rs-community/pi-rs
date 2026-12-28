@@ -2,7 +2,8 @@
 
 mod pending_requests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
@@ -10,6 +11,7 @@ use napi::Status;
 use napi::bindgen_prelude::{Buffer, FnArgs, Promise};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
+use pi_contract::ToolUpdateSink;
 use pi_core::ToolUpdate;
 use pi_js_plugin::{
     ExtensionContextNotification, ExtensionContextQuery, ExtensionContextRequest,
@@ -20,7 +22,6 @@ use pi_js_plugin::{
     execute_context_notification, execute_context_query, execute_context_request,
     try_execute_sync_context_notification,
 };
-use pi_plugin::ToolUpdateSink;
 use serde_json::Value;
 
 #[derive(serde::Deserialize)]
@@ -28,9 +29,72 @@ struct HookSnapshotResponse {
     callbacks: Vec<JsHookSnapshot>,
 }
 
+struct GenerationHookAtomics {
+    active_hook_mask: AtomicU64,
+    hook_revision: AtomicU64,
+}
+
+impl GenerationHookAtomics {
+    fn new(active_hook_mask: u64, hook_revision: u64) -> Self {
+        Self {
+            active_hook_mask: AtomicU64::new(active_hook_mask),
+            hook_revision: AtomicU64::new(hook_revision.max(1)),
+        }
+    }
+}
+
+type SharedHookStates = Arc<RwLock<HashMap<String, Arc<GenerationHookAtomics>>>>;
+
+/// Synchronous atomic bridge allowing JS `GenerationHookRegistry` to update a
+/// generation's active hook bitmask and revision in Rust without an async NAPI
+/// round-trip.
+#[napi]
+pub struct NativeHookBridge {
+    hook_states: SharedHookStates,
+}
+
+#[napi]
+impl NativeHookBridge {
+    #[napi]
+    pub fn update_generation_hooks(
+        &self,
+        generation_id: String,
+        active_hook_mask: f64,
+        hook_revision: f64,
+    ) {
+        let mask = if active_hook_mask.is_finite() && active_hook_mask >= 0.0 {
+            active_hook_mask as u64
+        } else {
+            u64::MAX
+        };
+        let revision = if hook_revision.is_finite() && hook_revision >= 1.0 {
+            hook_revision as u64
+        } else {
+            1
+        };
+        if let Some(entry) = self
+            .hook_states
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&generation_id)
+        {
+            entry.active_hook_mask.store(mask, Ordering::Release);
+            entry.hook_revision.store(revision, Ordering::Release);
+            return;
+        }
+        self.hook_states
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                generation_id,
+                Arc::new(GenerationHookAtomics::new(mask, revision)),
+            );
+    }
+}
+
 // A weak TSFN lets Node exit after `runPi()` resolves. The pending `runPi`
 // promise itself keeps the process alive while Rust still needs callbacks.
-type DispatchArguments = FnArgs<(String, Option<NativeExtensionContext>)>;
+type DispatchArguments = FnArgs<(String, Option<NativeExtensionContext>, NativeHookBridge)>;
 type DispatchFunction =
     ThreadsafeFunction<DispatchArguments, Promise<String>, DispatchArguments, Status, false, true>;
 
@@ -42,7 +106,7 @@ type DispatchFunction =
 pub struct NativeExtensionContext {
     handle: RwLock<PluginContextHandle>,
     updates: Option<ToolUpdateSink>,
-    bash_output: Option<pi_plugin::BashOutputSink>,
+    bash_output: Option<pi_contract::BashOutputSink>,
     provider_stream: Option<JsProviderStreamSink>,
     pending_requests: pending_requests::PendingRequests,
 }
@@ -190,7 +254,7 @@ impl NativeExtensionContext {
                 "provider stream sink is unavailable for this callback".to_string(),
             )
         })?;
-        sink(Err(pi_plugin::ProviderError::Failure(message)));
+        sink(Err(pi_contract::ProviderError::Failure(message)));
         Ok(())
     }
 }
@@ -241,9 +305,15 @@ fn context_error(error: pi_js_plugin::PluginContextError) -> napi::Error {
 struct NativePiHost {
     dispatch: Arc<DispatchFunction>,
     generations: Mutex<BTreeSet<String>>,
+    hook_states: SharedHookStates,
 }
 
 impl NativePiHost {
+    fn hook_bridge(&self) -> NativeHookBridge {
+        NativeHookBridge {
+            hook_states: Arc::clone(&self.hook_states),
+        }
+    }
     fn encode(&self, operation: &JsHostOperation) -> Result<String, JsCallbackError> {
         match operation {
             JsHostOperation::InvokeContextHookBatch { invocation } => {
@@ -271,7 +341,7 @@ impl NativePiHost {
         operation: JsHostOperation,
         context: Option<PluginContextHandle>,
         updates: Option<ToolUpdateSink>,
-        bash_output: Option<pi_plugin::BashOutputSink>,
+        bash_output: Option<pi_contract::BashOutputSink>,
         provider_stream: Option<JsProviderStreamSink>,
     ) -> Result<String, JsCallbackError> {
         let operation = self.encode(&operation)?;
@@ -286,6 +356,7 @@ impl NativePiHost {
                     provider_stream,
                     pending_requests: Default::default(),
                 }),
+                self.hook_bridge(),
             )))
             .await
             .map_err(napi_callback_error)?;
@@ -323,7 +394,7 @@ impl NativePiHost {
         operation: JsHostOperation,
         context: Option<PluginContextHandle>,
         updates: Option<ToolUpdateSink>,
-        bash_output: Option<pi_plugin::BashOutputSink>,
+        bash_output: Option<pi_contract::BashOutputSink>,
         provider_stream: Option<JsProviderStreamSink>,
     ) -> Result<Value, JsCallbackError> {
         let response = self
@@ -339,7 +410,7 @@ impl NativePiHost {
             return;
         };
         let _ = self.dispatch.call(
-            FnArgs::from((operation, None)),
+            FnArgs::from((operation, None, self.hook_bridge())),
             ThreadsafeFunctionCallMode::NonBlocking,
         );
     }
@@ -353,6 +424,10 @@ impl NativePiHost {
             std::mem::take(&mut *generations)
         };
         for generation_id in generation_ids {
+            self.hook_states
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&generation_id);
             self.request(
                 JsHostOperation::RetireGeneration { generation_id },
                 None,
@@ -370,6 +445,22 @@ fn napi_callback_error(error: napi::Error) -> JsCallbackError {
 
 #[async_trait]
 impl JsCallbackDispatcher for NativePiHost {
+    fn active_hook_mask(&self, generation_id: &str) -> Option<u64> {
+        self.hook_states
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(generation_id)
+            .map(|state| state.active_hook_mask.load(Ordering::Acquire))
+    }
+
+    fn hook_revision(&self, generation_id: &str) -> u64 {
+        self.hook_states
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(generation_id)
+            .map_or(0, |state| state.hook_revision.load(Ordering::Acquire))
+    }
+
     async fn snapshot_hooks(
         &self,
         generation_id: &str,
@@ -415,7 +506,7 @@ impl JsCallbackDispatcher for NativePiHost {
         &self,
         invocation: JsInvocation,
         context: PluginContextHandle,
-        output: pi_plugin::BashOutputSink,
+        output: pi_contract::BashOutputSink,
     ) -> Result<Value, JsCallbackError> {
         self.request_with_channels(
             JsHostOperation::Invoke { invocation },
@@ -496,6 +587,10 @@ impl JsCallbackDispatcher for NativePiHost {
     }
 
     fn retire_generation(&self, generation_id: &str) {
+        self.hook_states
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(generation_id);
         self.generations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -519,6 +614,13 @@ impl JsPluginHost for NativePiHost {
                 "manifest",
             )
             .await?;
+        if let Some(mask) = manifest.active_hook_mask {
+            self.hook_states
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(manifest.generation_id.clone())
+                .or_insert_with(|| Arc::new(GenerationHookAtomics::new(mask, 1)));
+        }
         self.generations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -575,6 +677,19 @@ pub async fn run_pi(arguments: Vec<String>, dispatch: DispatchFunction) -> napi:
     finish_native_run(result, host.flush_retirements().await)
 }
 
+/// Delegates a compat coding tool call (`read`, `write`, `edit`, `bash`, `powershell`, `grep`,
+/// `find`, `ls`) directly to Rust `pi-coding-tools` so `packages/pi` avoids duplicating tool logic.
+#[napi]
+pub async fn execute_coding_tool(
+    cwd: String,
+    tool_name: String,
+    input_json: String,
+) -> napi::Result<String> {
+    pi_cli::execute_compat_tool(std::path::Path::new(&cwd), &tool_name, &input_json)
+        .await
+        .map_err(|message| napi::Error::new(Status::GenericFailure, message))
+}
+
 fn finish_native_run<T>(
     result: Result<T, String>,
     cleanup: Result<(), JsCallbackError>,
@@ -594,5 +709,6 @@ fn native_host(dispatch: DispatchFunction) -> Arc<NativePiHost> {
     Arc::new(NativePiHost {
         dispatch: Arc::new(dispatch),
         generations: Mutex::new(BTreeSet::new()),
+        hook_states: Arc::new(RwLock::new(HashMap::new())),
     })
 }

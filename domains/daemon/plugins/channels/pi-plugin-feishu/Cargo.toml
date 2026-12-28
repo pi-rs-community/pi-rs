@@ -17,12 +17,15 @@ required-features = ["native"]
 
 [features]
 default = []
-native = ["pi-plugin/native"]
+native = ["dep:pi-plugin-manager"]
 
 [dependencies]
-base64 = "0.23.1"
+base64.workspace = true
 futures.workspace = true
-pi-plugin = { workspace = true, features = ["channel"] }
+pi-channel-kit.workspace = true
+pi-channel-sdk.workspace = true
+pi-contract.workspace = true
+pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["channel-abi"] }
 reqwest = { workspace = true, features = ["multipart"] }
 rustls.workspace = true
 schemars.workspace = true
@@ -30,9 +33,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time", "macros"] }
-tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
+tokio-tungstenite.workspace = true
 url.workspace = true
-uuid = { version = "1.18.1", features = ["v7"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -40,4 +43,4 @@ pi-coding.workspace = true
 pi-core.workspace = true
 pi-daemon.workspace = true
 pi-media.workspace = true
-tempfile = "3.21.0"
+tempfile.workspace = true

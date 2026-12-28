@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use pi_core::{PluginId, RunId};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, BoundaryResult, InputContext, InputEvent, InputPatch, MessageEndEvent,
     MessageEndPatch, Plugin, PluginError, PrepareContext, PrepareResult, RegisterContext,
     SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionBeforeTreeEvent,
     SessionBeforeTreeResult, SessionCompactEvent, SessionPluginContext, SessionStartEvent,
     SessionTreeEvent, TurnEndEvent, TurnStartEvent,
 };
+use pi_core::{PluginId, RunId};
 use serde::{Deserialize, Serialize};
 
 use crate::BUDGET_PLUGIN_ID;
@@ -49,7 +49,7 @@ impl BudgetPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BudgetPlugin {
     type Options = BudgetPluginOptions;
 
@@ -84,7 +84,7 @@ impl Plugin for BudgetPlugin {
         PluginId::new(BUDGET_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command(Arc::new(crate::command::BudgetCommand::new(Arc::clone(
             &self.service,
         ))))
@@ -97,15 +97,17 @@ impl Plugin for BudgetPlugin {
     ) -> std::result::Result<(), PluginError> {
         if matches!(
             context.ui.mode(),
-            Ok(pi_plugin::PresentationMode::Tui | pi_plugin::PresentationMode::Rpc)
+            Ok(pi_contract::PresentationMode::Tui | pi_contract::PresentationMode::Rpc)
         ) {
             let active_provider = active_provider_from_models(&context.models);
             let text = self.service.footer_status_text(active_provider.as_deref());
-            if text.is_some() || event.reason == pi_plugin::SessionStartReason::Reload {
-                let _ = context.ui.notification(pi_plugin::UiNotification::Status {
-                    key: "budget".into(),
-                    text,
-                });
+            if text.is_some() || event.reason == pi_contract::SessionStartReason::Reload {
+                let _ = context
+                    .ui
+                    .notification(pi_contract::UiNotification::Status {
+                        key: "budget".into(),
+                        text,
+                    });
             }
         }
         Ok(())
@@ -120,7 +122,7 @@ impl Plugin for BudgetPlugin {
         if trimmed.starts_with('/') || trimmed.starts_with('!') {
             return Ok(InputPatch::Continue);
         }
-        if !matches!(context.ui.mode(), Ok(pi_plugin::PresentationMode::Tui)) {
+        if !matches!(context.ui.mode(), Ok(pi_contract::PresentationMode::Tui)) {
             return Ok(InputPatch::Continue);
         }
         let req = check_request_from_models(&context.models);
@@ -128,7 +130,7 @@ impl Plugin for BudgetPlugin {
             Ok(Some(stale_warn)) => {
                 let _ = context
                     .ui
-                    .notify(pi_plugin::NoticeLevel::Warning, stale_warn);
+                    .notify(pi_contract::NoticeLevel::Warning, stale_warn);
                 Ok(InputPatch::Continue)
             }
             Ok(None) => Ok(InputPatch::Continue),
@@ -136,11 +138,11 @@ impl Plugin for BudgetPlugin {
                 if let Some(stale_warn) = rejection.stale_config_warning {
                     let _ = context
                         .ui
-                        .notify(pi_plugin::NoticeLevel::Warning, stale_warn);
+                        .notify(pi_contract::NoticeLevel::Warning, stale_warn);
                 }
                 let _ = context
                     .ui
-                    .notify(pi_plugin::NoticeLevel::Error, rejection.reason);
+                    .notify(pi_contract::NoticeLevel::Error, rejection.reason);
                 self.push_tui_status(&context.ui, Some(&req.provider_id));
                 Ok(InputPatch::Handled)
             }
@@ -157,14 +159,14 @@ impl Plugin for BudgetPlugin {
             Ok(Some(stale_warn)) => {
                 let _ = context
                     .ui
-                    .notify(pi_plugin::NoticeLevel::Warning, stale_warn);
+                    .notify(pi_contract::NoticeLevel::Warning, stale_warn);
             }
             Ok(None) => {}
             Err(rejection) => {
                 if let Some(stale_warn) = rejection.stale_config_warning {
                     let _ = context
                         .ui
-                        .notify(pi_plugin::NoticeLevel::Warning, stale_warn);
+                        .notify(pi_contract::NoticeLevel::Warning, stale_warn);
                 }
                 self.aborted_runs
                     .lock()
@@ -172,7 +174,7 @@ impl Plugin for BudgetPlugin {
                     .insert(context.run_id().clone(), rejection.reason.clone());
                 let _ = context
                     .ui
-                    .notify(pi_plugin::NoticeLevel::Error, rejection.reason);
+                    .notify(pi_contract::NoticeLevel::Error, rejection.reason);
                 self.push_tui_status(&context.ui, Some(&req.provider_id));
                 let _ = context.session.abort();
             }
@@ -236,7 +238,9 @@ impl Plugin for BudgetPlugin {
                         &assistant.usage,
                     );
                     for warning in outcome.warnings {
-                        let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, warning);
+                        let _ = context
+                            .ui
+                            .notify(pi_contract::NoticeLevel::Warning, warning);
                     }
                     self.push_raw_tui_status(&context.ui, outcome.footer_status);
                 }
@@ -257,7 +261,9 @@ impl Plugin for BudgetPlugin {
                         usage,
                     );
                     for warning in outcome.warnings {
-                        let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, warning);
+                        let _ = context
+                            .ui
+                            .notify(pi_contract::NoticeLevel::Warning, warning);
                     }
                     self.push_raw_tui_status(&context.ui, outcome.footer_status);
                 }
@@ -276,7 +282,7 @@ impl Plugin for BudgetPlugin {
         if let Err(rejection) = self.service.check_pre_flight(&req) {
             let _ = context
                 .ui
-                .notify(pi_plugin::NoticeLevel::Error, rejection.reason);
+                .notify(pi_contract::NoticeLevel::Error, rejection.reason);
             self.push_tui_status(&context.ui, Some(&req.provider_id));
             return Ok(Some(SessionBeforeCompactResult {
                 cancel: true,
@@ -304,7 +310,9 @@ impl Plugin for BudgetPlugin {
                 usage,
             );
             for warning in outcome.warnings {
-                let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, warning);
+                let _ = context
+                    .ui
+                    .notify(pi_contract::NoticeLevel::Warning, warning);
             }
             self.push_raw_tui_status(&context.ui, outcome.footer_status);
         }
@@ -323,7 +331,7 @@ impl Plugin for BudgetPlugin {
         if let Err(rejection) = self.service.check_pre_flight(&req) {
             let _ = context
                 .ui
-                .notify(pi_plugin::NoticeLevel::Error, rejection.reason);
+                .notify(pi_contract::NoticeLevel::Error, rejection.reason);
             self.push_tui_status(&context.ui, Some(&req.provider_id));
             return Ok(Some(SessionBeforeTreeResult {
                 cancel: true,
@@ -351,7 +359,9 @@ impl Plugin for BudgetPlugin {
                 usage,
             );
             for warning in outcome.warnings {
-                let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, warning);
+                let _ = context
+                    .ui
+                    .notify(pi_contract::NoticeLevel::Warning, warning);
             }
             self.push_raw_tui_status(&context.ui, outcome.footer_status);
         }
@@ -360,35 +370,35 @@ impl Plugin for BudgetPlugin {
 }
 
 impl BudgetPlugin {
-    fn resolve_origin(&self, session: &pi_plugin::SessionContext) -> String {
+    fn resolve_origin(&self, session: &pi_contract::SessionContext) -> String {
         if let Some(override_origin) = &self.origin_override {
             return override_origin.clone();
         }
         match session.execution_origin() {
-            Ok(pi_plugin::SessionExecutionOrigin::Subagent) => "subagent".into(),
+            Ok(pi_contract::SessionExecutionOrigin::Subagent) => "subagent".into(),
             _ => "user".into(),
         }
     }
 
-    fn push_tui_status(&self, ui: &pi_plugin::UiContext, active_provider: Option<&str>) {
+    fn push_tui_status(&self, ui: &pi_contract::UiContext, active_provider: Option<&str>) {
         if matches!(
             ui.mode(),
-            Ok(pi_plugin::PresentationMode::Tui | pi_plugin::PresentationMode::Rpc)
+            Ok(pi_contract::PresentationMode::Tui | pi_contract::PresentationMode::Rpc)
         ) {
             let text = self.service.footer_status_text(active_provider);
-            let _ = ui.notification(pi_plugin::UiNotification::Status {
+            let _ = ui.notification(pi_contract::UiNotification::Status {
                 key: "budget".into(),
                 text,
             });
         }
     }
 
-    fn push_raw_tui_status(&self, ui: &pi_plugin::UiContext, text: Option<String>) {
+    fn push_raw_tui_status(&self, ui: &pi_contract::UiContext, text: Option<String>) {
         if matches!(
             ui.mode(),
-            Ok(pi_plugin::PresentationMode::Tui | pi_plugin::PresentationMode::Rpc)
+            Ok(pi_contract::PresentationMode::Tui | pi_contract::PresentationMode::Rpc)
         ) {
-            let _ = ui.notification(pi_plugin::UiNotification::Status {
+            let _ = ui.notification(pi_contract::UiNotification::Status {
                 key: "budget".into(),
                 text,
             });
@@ -396,7 +406,7 @@ impl BudgetPlugin {
     }
 }
 
-fn active_provider_from_models(models: &pi_plugin::ModelsContext) -> Option<String> {
+fn active_provider_from_models(models: &pi_contract::ModelsContext) -> Option<String> {
     if let Ok(Some(spec)) = models.current() {
         return Some(spec.provider.to_string());
     }
@@ -408,7 +418,7 @@ fn active_provider_from_models(models: &pi_plugin::ModelsContext) -> Option<Stri
 }
 
 fn check_request_from_models(
-    models: &pi_plugin::ModelsContext,
+    models: &pi_contract::ModelsContext,
 ) -> crate::service::BudgetCheckRequest {
     if let Ok(Some(spec)) = models.current() {
         return crate::service::BudgetCheckRequest {
@@ -434,12 +444,12 @@ fn check_request_from_models(
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
+    use pi_agent::PiRuntime;
+    use pi_contract::{NoticeLevel, PresentationMode, UiNotification};
     use pi_core::{
         ContentBlock, Message, ResponseMetadata, StopReason, StreamEvent, ToolCallId, Usage,
         UsageCost,
     };
-    use pi_plugin::{NoticeLevel, PresentationMode, UiNotification};
-    use pi_runtime::PiRuntime;
     use pi_session::{
         PiPluginContext, PluginContextBinding, PluginUiBridge, PromptOutcome, Session,
         SessionIdentity, SessionOptions,
@@ -482,7 +492,7 @@ mod tests {
                 _ => Ok(false),
             }
         }
-        fn ui_command(&self, _: String, _: pi_plugin::UiCommand) -> Result<(), String> {
+        fn ui_command(&self, _: String, _: pi_contract::UiCommand) -> Result<(), String> {
             Ok(())
         }
     }
@@ -577,12 +587,12 @@ mod tests {
                     passthrough.into(),
                     passthrough.into(),
                     None,
-                    pi_plugin::InputSource::Interactive,
+                    pi_contract::InputSource::Interactive,
                 )
                 .await
                 .unwrap();
             assert!(
-                matches!(prep, pi_runtime::PreparedTextSubmission::Agent(_)),
+                matches!(prep, pi_agent::PreparedTextSubmission::Agent(_)),
                 "expected InputPatch::Continue for {passthrough}"
             );
         }
@@ -798,7 +808,7 @@ mod tests {
             .session_before_tree(
                 &session_ctx,
                 &SessionBeforeTreeEvent {
-                    preparation: pi_plugin::TreePreparation {
+                    preparation: pi_contract::TreePreparation {
                         target_id: Some("e1".into()),
                         old_leaf_id: Some("e2".into()),
                         common_ancestor_id: None,
@@ -819,7 +829,7 @@ mod tests {
             .session_before_tree(
                 &session_ctx,
                 &SessionBeforeTreeEvent {
-                    preparation: pi_plugin::TreePreparation {
+                    preparation: pi_contract::TreePreparation {
                         target_id: Some("e1".into()),
                         old_leaf_id: Some("e2".into()),
                         common_ancestor_id: None,

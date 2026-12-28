@@ -5,8 +5,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use pi_agent::PiRuntime;
 use pi_core::{ContentBlock, Message, ModelSpec, PluginId, StopReason, ToolCall};
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, AutoRetrySettings, CompactionEntry, ForkOptions, JsonlTailRepair, MAIN_LANE,
     Session, SessionEntry, SessionHeader, SessionOptions, SessionStore, decode_jsonl_bytes,
@@ -295,16 +295,16 @@ proptest! {
 
 struct Catalog;
 
-#[pi_plugin::provider_plugin]
-impl pi_plugin::ProviderPlugin for Catalog {
+#[pi_provider_core::provider_plugin]
+impl pi_provider_core::ProviderPlugin for Catalog {
     fn id(&self) -> PluginId {
         PluginId::new("prop-catalog")
     }
 
     fn register(
         &self,
-        context: &mut pi_plugin::ProviderRegisterContext<'_>,
-    ) -> pi_plugin::Result<()> {
+        context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+    ) -> pi_contract::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.context_window = 100_000;
         model.max_tokens = 256;

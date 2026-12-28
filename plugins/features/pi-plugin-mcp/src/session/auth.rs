@@ -4,36 +4,36 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pi_mcp::{McpClientAuth, McpOAuthCredentialStore, McpProviderTokenResolver};
-use pi_provider::{CredentialPrecedence, CredentialRepository, EnvLookup};
-use pi_provider_catalog::builtin_credential_source_with_precedence;
+use pi_provider_core::{
+    AuthCredentialSource, CredentialPrecedence, CredentialRepository, CredentialSource,
+};
 
-pub type RadiusGatewayLookup = Arc<dyn Fn() -> BTreeMap<String, String> + Send + Sync>;
+pub type McpProviderCredentialSourceFactory =
+    Arc<dyn Fn(&str) -> Arc<dyn CredentialSource> + Send + Sync>;
 
 /// Builds an [`McpClientAuth`] backed by pure credential and OAuth stores without local files.
 pub fn programmatic_mcp_client_auth(credentials: Arc<dyn CredentialRepository>) -> McpClientAuth {
     build_mcp_client_auth(
-        credentials,
         McpOAuthCredentialStore::memory(),
-        Arc::new(BTreeMap::new),
-        None,
+        Arc::new(move |provider| {
+            Arc::new(
+                AuthCredentialSource::new(credentials.clone(), provider)
+                    .with_precedence(CredentialPrecedence::StoredFirst),
+            )
+        }),
     )
 }
 
-/// Builds an [`McpClientAuth`] over caller-supplied [`CredentialRepository`],
-/// [`McpOAuthCredentialStore`], optional Radius gateway table, and optional [`EnvLookup`].
+/// Builds an [`McpClientAuth`] over a caller-supplied [`McpOAuthCredentialStore`] and
+/// provider [`CredentialSource`] factory (keeping `pi-plugin-mcp` completely decoupled from
+/// provider catalog crates).
 pub fn build_mcp_client_auth(
-    credentials: Arc<dyn CredentialRepository>,
     oauth_store: McpOAuthCredentialStore,
-    radius_gateways: RadiusGatewayLookup,
-    env_lookup: Option<EnvLookup>,
+    source_factory: McpProviderCredentialSourceFactory,
 ) -> McpClientAuth {
     McpClientAuth::default()
         .with_oauth_store(oauth_store)
-        .with_provider_tokens(Arc::new(RepositoryProviderTokens {
-            credentials,
-            radius_gateways,
-            env_lookup,
-        }))
+        .with_provider_tokens(Arc::new(RepositoryProviderTokens { source_factory }))
 }
 
 #[derive(PartialEq, Eq)]
@@ -108,23 +108,13 @@ fn opaque_revision<T: serde::Serialize, E>(value: Result<T, E>) -> [u8; 32] {
 }
 
 struct RepositoryProviderTokens {
-    credentials: Arc<dyn CredentialRepository>,
-    radius_gateways: RadiusGatewayLookup,
-    env_lookup: Option<EnvLookup>,
+    source_factory: McpProviderCredentialSourceFactory,
 }
 
 #[async_trait::async_trait]
 impl McpProviderTokenResolver for RepositoryProviderTokens {
     async fn token(&self, provider: &str) -> Result<Option<String>, String> {
-        let gateways = (self.radius_gateways)();
-        let source = builtin_credential_source_with_precedence(
-            self.credentials.clone(),
-            &gateways,
-            self.env_lookup.clone(),
-            provider,
-            None,
-            CredentialPrecedence::StoredFirst,
-        );
+        let source = (self.source_factory)(provider);
         let (_, signal) = pi_core::AbortHandle::new();
         source
             .resolve(&signal)
@@ -142,17 +132,21 @@ impl McpProviderTokenResolver for RepositoryProviderTokens {
 mod tests {
     use std::collections::BTreeMap;
 
-    use pi_provider::{CredentialStore, StoredCredential};
+    use pi_provider_core::{CredentialStore, StoredCredential};
 
     use super::*;
 
     #[tokio::test]
     async fn provider_tokens_reread_repository_updates_without_a_generation() {
         let store = CredentialStore::new();
+        let repo = store.clone().into_repository();
         let resolver = RepositoryProviderTokens {
-            credentials: store.clone().into_repository(),
-            radius_gateways: Arc::new(BTreeMap::new),
-            env_lookup: None,
+            source_factory: Arc::new(move |provider| {
+                Arc::new(
+                    AuthCredentialSource::new(repo.clone(), provider)
+                        .with_precedence(CredentialPrecedence::StoredFirst),
+                )
+            }),
         };
         assert_eq!(resolver.token("fixture-provider").await.unwrap(), None);
         for key in ["first-fixture-key", "replacement-fixture-key"] {
@@ -177,10 +171,14 @@ mod tests {
                 extra: BTreeMap::new(),
             },
         );
+        let repo = store.into_repository();
         let resolver = RepositoryProviderTokens {
-            credentials: store.into_repository(),
-            radius_gateways: Arc::new(BTreeMap::new),
-            env_lookup: None,
+            source_factory: Arc::new(move |provider| {
+                Arc::new(
+                    AuthCredentialSource::new(repo.clone(), provider)
+                        .with_precedence(CredentialPrecedence::StoredFirst),
+                )
+            }),
         };
         assert_eq!(
             resolver.token("fixture-provider").await.unwrap_err(),

@@ -3,8 +3,8 @@ use std::sync::Mutex as StdMutex;
 use agent_client_protocol::v1::Responder;
 use agent_client_protocol::{ByteStreams, on_receive_notification, on_receive_request};
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
 use pi_core::{ModelId, ProviderId, ToolCall};
-use pi_runtime::PiRuntime;
 use pi_session::{
     PreparedSessionGeneration, SessionGenerationRequest, SessionManager, SessionOptions,
 };
@@ -19,7 +19,7 @@ use crate::{AcpOptions, AcpServer, internal_error};
 
 struct PatchArguments;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PatchArguments {
     fn id(&self) -> PluginId {
         PluginId::new("patch-arguments")

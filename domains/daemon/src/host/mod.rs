@@ -8,7 +8,6 @@ mod timer_source;
 mod tool_fence;
 mod wakeup_prompt;
 mod workspace_tool;
-mod worktrees;
 
 #[cfg(test)]
 mod tests;
@@ -26,26 +25,27 @@ use pi::session::{
     CreateSessionOptions, OpenSessionOptions, PluginContextBinding, Session,
     SessionGenerationOverlay, SessionRepository,
 };
+use pi_channel_sdk::{
+    ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
+};
+use pi_coding::CreateSessionOptionsWorkspaceExt;
 use pi_coding::{
     Config, Features, ProductSessionFactory, ProjectTrustService, expand_tilde_path,
     jsonl_session_options,
 };
-use pi_daemon_kernel::{
+use pi_coding_tools::bash::BashToolOptions;
+use pi_contract::PresentationMode;
+use pi_contract::SessionExecutionOrigin;
+use pi_daemon_store::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, AutoClassifierConfig,
     DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, DREAM_SESSION_FILENAME, DaemonError, DaemonHomeMemory,
     DaemonStore, DreamingConfig, DreamingScheduler, DurableInbox, DurableOutbox,
-    FinalizeRunOutcome, GlobalTimerTicker, LiveEventSink, MidRunPromptMode, OutboxEnqueueRequest,
-    OutboxTarget, OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet,
-    RulePersister, RunOutboxContext, SignalCardHandoff, SignalExecutionPolicy, SignalRouter,
-    SignalRuleStore, UnattendedPolicy, is_dream_thread,
+    FinalizeRunOutcome, GlobalTimerTicker, MidRunPromptMode, OutboxEnqueueRequest, OutboxTarget,
+    OwnerPermissionMode, PairingService, PermissionConfig, PermissionRuleSet, RulePersister,
+    RunOutboxContext, SignalCardHandoff, SignalExecutionPolicy, SignalRouter, SignalRuleStore,
+    UnattendedPolicy, is_dream_thread,
 };
 use pi_js_plugin::JsPluginHost;
-use pi_plugin::PresentationMode;
-use pi_plugin::SessionExecutionOrigin;
-use pi_plugin::channel::{
-    ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, OutboundLevel, ThreadKey,
-};
-use pi_plugin_bash::BashToolOptions;
 use pi_plugin_memory::{DreamService, WikiMemoryConfig, WikiMemoryStore, load_wiki_memory_config};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
@@ -53,8 +53,12 @@ use pi_plugin_workspace::{
 };
 use pi_session_jsonl::JsonlSessionRepo;
 use pi_settings::SettingsManager;
-use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec};
+use pi_workspace::WorkspaceSpec;
+pub use pi_workspace::worktrees::{ManagedWorktree, ManagedWorktreeService};
+use pi_workspace::worktrees::{ensure_private_dir, short_hex_hash};
 use serde::{Deserialize, Serialize};
+
+use crate::runtime::LiveEventSink;
 
 pub use dreaming_runner::{
     DreamRunRequest, WikiDreamActionResult, WikiDreamStatusSnapshot, apply_staging_run_in_store,
@@ -62,7 +66,6 @@ pub use dreaming_runner::{
 };
 pub use timer_source::CodingTimerSource;
 pub use workspace_tool::{WORKSPACE_ENTER_TOOL_NAME, WorkspaceEnterMode, WorkspaceEnterTool};
-pub use worktrees::{ManagedWorktree, ManagedWorktreeService};
 
 use guest_sandbox::{
     CHANNEL_THREAD_CONTEXT_TOOL_NAME, ESCALATE_TO_OWNER_TOOL_NAME, GuestRunState,
@@ -74,7 +77,6 @@ use workspace_tool::{
     DaemonSessionState, DaemonWorkspaceState, PersistedDaemonWorkspaceState,
     merge_allowlisted_commands, read_persisted_workspace_state, write_persisted_workspace_state,
 };
-use worktrees::{ensure_private_dir, short_hex_hash};
 
 /// Default idle eviction TTL for daemon-managed [`Session`]s (5 minutes).
 pub const DEFAULT_DAEMON_SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
@@ -94,7 +96,7 @@ pub struct ActiveDaemonSessionInfo {
     pub idle_for_ms: u64,
 }
 
-/// Summary returned after [`DaemonSessionRunner::execute_claim`] completes one [`pi_daemon_kernel::InboxClaim`].
+/// Summary returned after [`DaemonSessionRunner::execute_claim`] completes one [`pi_daemon_store::InboxClaim`].
 #[derive(Debug, Clone)]
 pub struct DaemonClaimOutcome {
     pub claim_id: String,
@@ -135,6 +137,7 @@ struct CachedDaemonSession {
     thread: ThreadKey,
     session: Session,
     kind: CachedSessionKind,
+    sqlite_lease: Option<Arc<Mutex<Option<pi_coding::SessionLease>>>>,
     use_subagent_origin: bool,
     last_target: OutboxTarget,
     last_active_at: Instant,
@@ -208,7 +211,7 @@ impl ThreadBindingFileStamp {
     }
 }
 
-/// Coding-domain daemon session runner executing [`pi_daemon_kernel::InboxClaim`]s against
+/// Coding-domain daemon session runner executing [`pi_daemon_store::InboxClaim`]s against
 /// `idle_ttl`-cached [`Session`]s with lazy `workspace_enter` worktrees and native-only
 /// JavaScript extension fallback.
 pub struct DaemonSessionRunner {
@@ -228,6 +231,7 @@ pub struct DaemonSessionRunner {
     approvals: ApprovalService,
     worktrees: ManagedWorktreeService,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
+    sqlite_lease_repo: Option<Arc<pi_coding::SqliteSessionRepo>>,
     owner_manager: SessionManager,
     guest_manager: SessionManager,
     idle_ttl: Duration,
@@ -354,7 +358,7 @@ impl DaemonSessionRunner {
         let outbox_for_budget = outbox.clone();
         let budget_service = pi_plugin_budget::BudgetService::from_agent_dir(&config.agent_dir)
             .with_alert_sink(Arc::new(move |alert: pi_plugin_budget::BudgetAlert| {
-                let now_ms = pi_utils::time::unix_timestamp_ms();
+                let now_ms = pi_core::time::unix_timestamp_ms();
                 let mut req = OutboxEnqueueRequest::to_default_owner(
                     OutboundLevel::Digest,
                     alert.owner_message,
@@ -394,7 +398,7 @@ impl DaemonSessionRunner {
         let initial_wiki_store = WikiMemoryStore::open(initial_wiki_cfg.clone())
             .map_err(|err| DaemonError::InsecurePath(err.to_string()))?;
         let _ = initial_wiki_store
-            .migrate_legacy_markdown_dir(&home_dir, pi_utils::time::unix_timestamp_ms());
+            .migrate_legacy_markdown_dir(&home_dir, pi_core::time::unix_timestamp_ms());
         let initial_dreaming_cfg = DreamingConfig {
             enabled: initial_wiki_cfg.dreaming.enabled,
             interval_ms: initial_wiki_cfg.dreaming.interval_ms,
@@ -461,6 +465,23 @@ impl DaemonSessionRunner {
             .prompt_debounce_ms
             .unwrap_or(0);
 
+        let sqlite_lease_repo = match pi_coding::SqliteSessionRepo::open_with_lease_owner(
+            config.agent_dir.join("sessions.db"),
+            Some(&config.agent_dir.join("sessions")),
+            pi_coding::LeaseHolderKind::Daemon,
+            "daemon",
+            60_000,
+        ) {
+            Ok(repo) => Some(repo),
+            Err(err) => {
+                eprintln!(
+                    "pi-daemon: could not open {} for cross-process session leases: {err}",
+                    config.agent_dir.join("sessions.db").display()
+                );
+                None
+            }
+        };
+
         Ok(Self {
             base_config: config,
             owner_config,
@@ -478,6 +499,7 @@ impl DaemonSessionRunner {
             approvals,
             worktrees,
             budget_service,
+            sqlite_lease_repo,
             owner_manager,
             guest_manager,
             idle_ttl: DEFAULT_DAEMON_SESSION_IDLE_TTL,
@@ -736,7 +758,7 @@ impl DaemonSessionRunner {
         let next_store = WikiMemoryStore::open(fresh_wiki_cfg)
             .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
         let _ = next_store
-            .migrate_legacy_markdown_dir(&self.home_dir, pi_utils::time::unix_timestamp_ms());
+            .migrate_legacy_markdown_dir(&self.home_dir, pi_core::time::unix_timestamp_ms());
         *self
             .wiki_store
             .write()
@@ -833,7 +855,7 @@ impl DaemonSessionRunner {
             .clone();
         if let Ok(next_store) = WikiMemoryStore::open(current_cfg) {
             let _ = next_store
-                .migrate_legacy_markdown_dir(&self.home_dir, pi_utils::time::unix_timestamp_ms());
+                .migrate_legacy_markdown_dir(&self.home_dir, pi_core::time::unix_timestamp_ms());
             *self
                 .wiki_store
                 .write()
@@ -945,6 +967,10 @@ impl DaemonSessionRunner {
         &self.store
     }
 
+    pub fn owner_active_session_count(&self) -> usize {
+        self.owner_manager.sessions().len()
+    }
+
     pub fn pairing(&self) -> &PairingService {
         &self.pairing
     }
@@ -1025,6 +1051,20 @@ impl DaemonSessionRunner {
             let _ = self.guest_manager.close_session(&entry.session).await;
         } else {
             let _ = self.owner_manager.close_session(&entry.session).await;
+        }
+        if let (Some(repo), Some(jsonl_path)) =
+            (&self.sqlite_lease_repo, entry.standard_jsonl_path())
+            && jsonl_path.exists()
+        {
+            let _ = repo.sync_jsonl_file(jsonl_path);
+        }
+        if let Some(ref lease_slot) = entry.sqlite_lease
+            && let Some(lease) = lease_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = lease.release();
         }
     }
 
@@ -1135,12 +1175,31 @@ impl DaemonSessionRunner {
 
     /// Gracefully closes all cached daemon sessions.
     pub async fn shutdown(&self) -> Result<(), DaemonError> {
-        self.cache
+        let cached_entries: Vec<CachedDaemonSession> = self
+            .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
         let owner_res = self.owner_manager.shutdown().await;
         let guest_res = self.guest_manager.shutdown().await;
+        for entry in &cached_entries {
+            if let (Some(repo), Some(jsonl_path)) =
+                (&self.sqlite_lease_repo, entry.standard_jsonl_path())
+                && jsonl_path.exists()
+            {
+                let _ = repo.sync_jsonl_file(jsonl_path);
+            }
+            if let Some(ref lease_slot) = entry.sqlite_lease
+                && let Some(lease) = lease_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+            {
+                let _ = lease.release();
+            }
+        }
         owner_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
         guest_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
         Ok(())
@@ -1370,6 +1429,7 @@ impl DaemonSessionRunner {
             thread: thread.clone(),
             session,
             kind: CachedSessionKind::Guest { state: guest_state },
+            sqlite_lease: None,
             use_subagent_origin: true,
             last_target: run_ctx.target().clone(),
             last_active_at: Instant::now(),
@@ -1377,14 +1437,25 @@ impl DaemonSessionRunner {
             applied_signal_model: policy.model.clone(),
             manual_model_override,
         };
-        let mut guard = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard
-            .entry(thread.clone())
-            .or_insert_with(|| entry.clone())
-            .clone())
+        let (winner, loser) = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.entry(thread.clone()) {
+                std::collections::hash_map::Entry::Occupied(occupied) => {
+                    (occupied.get().clone(), Some(entry))
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(entry.clone());
+                    (entry, None)
+                }
+            }
+        };
+        if let Some(loser) = loser {
+            self.close_cached_session(&loser).await;
+        }
+        Ok(winner)
     }
 
     async fn acquire_session_for_thread(
@@ -1404,6 +1475,13 @@ impl DaemonSessionRunner {
             if let Some(existing) = guard.get_mut(thread) {
                 if !existing.is_guest() && existing.use_subagent_origin == use_subagent_origin {
                     existing.last_active_at = Instant::now();
+                    if let Some(ref slot) = existing.sqlite_lease
+                        && let Some(ref mut lease) = *slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    {
+                        let _ = lease.renew(60_000);
+                    }
                     return Ok(existing.clone());
                 }
                 guard.remove(thread)
@@ -1575,6 +1653,27 @@ impl DaemonSessionRunner {
         }
 
         let session_id = session.id();
+        let sqlite_lease = if let Some(ref repo) = self.sqlite_lease_repo {
+            match repo.acquire_lease(
+                &session_id,
+                pi_coding::LeaseHolderKind::Daemon,
+                "daemon",
+                60_000,
+            ) {
+                Ok(lease) => {
+                    if jsonl_path.exists() {
+                        let _ = repo.sync_jsonl_file(&jsonl_path);
+                    }
+                    Some(Arc::new(Mutex::new(Some(lease))))
+                }
+                Err(err) => {
+                    let _ = self.owner_manager.close_session(&session).await;
+                    return Err(DaemonError::TransientStorage(err.to_string()));
+                }
+            }
+        } else {
+            None
+        };
         state.set_session_id_hint(session_id.clone());
         self.record_thread_binding_with_manual(
             thread,
@@ -1587,6 +1686,7 @@ impl DaemonSessionRunner {
             thread: thread.clone(),
             session,
             kind: CachedSessionKind::Standard { state, jsonl_path },
+            sqlite_lease,
             use_subagent_origin,
             last_target: run_ctx.target().clone(),
             last_active_at: Instant::now(),
@@ -1595,14 +1695,25 @@ impl DaemonSessionRunner {
             applied_signal_model,
             manual_model_override,
         };
-        let mut guard = self
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard
-            .entry(thread.clone())
-            .or_insert_with(|| entry.clone())
-            .clone())
+        let (winner, loser) = {
+            let mut guard = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.entry(thread.clone()) {
+                std::collections::hash_map::Entry::Occupied(occupied) => {
+                    (occupied.get().clone(), Some(entry))
+                }
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(entry.clone());
+                    (entry, None)
+                }
+            }
+        };
+        if let Some(loser) = loser {
+            self.close_cached_session(&loser).await;
+        }
+        Ok(winner)
     }
 
     pub(super) fn list_workspace_presets(&self) -> BTreeMap<String, NamedWorkspacePreset> {
@@ -1963,13 +2074,17 @@ impl DaemonSessionRunner {
     /// Callers running concurrently with active turns MUST serialize on
     /// `self.thread_turn_gate(&handoff.signal_thread)` first and drop that guard before acquiring
     /// `self.thread_turn_gate(dm_thread)`.
-    pub fn transfer_signal_handoff_to_dm_thread(
+    pub async fn transfer_signal_handoff_to_dm_thread(
         &self,
         dm_thread: &ThreadKey,
         handoff: &SignalCardHandoff,
         now_ms: i64,
     ) -> Result<(), DaemonError> {
-        let _ = self.transfer_signal_handoff_to_dm_thread_inner(dm_thread, handoff, now_ms)?;
+        if let Some(displaced) =
+            self.transfer_signal_handoff_to_dm_thread_inner(dm_thread, handoff, now_ms)?
+        {
+            self.close_cached_session(&displaced).await;
+        }
         Ok(())
     }
 

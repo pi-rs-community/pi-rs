@@ -94,7 +94,7 @@ async fn scaffold_build_verify_install_and_construct_all_plugin_kinds() {
             .discover()
             .unwrap();
         assert_eq!(plugins.descriptors().len(), 1);
-        let prepare_context = pi_plugin::PrepareContext::default();
+        let prepare_context = pi_contract::PrepareContext::default();
         let actual = match kind {
             PluginKind::Plugin => plugins.plugin_factories()[0]
                 .create(&prepare_context)

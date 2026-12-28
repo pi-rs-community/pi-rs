@@ -11,13 +11,13 @@ use crate::{json_value, raw_json};
 use async_trait::async_trait;
 use axum::response::IntoResponse;
 use pi_coding::{Config, Features, Pi};
+use pi_contract::{
+    AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock, ToolCallEvent,
+    ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
+};
 use pi_core::{
     ContentBlock, Message, PluginId, TextContent, ToolCallId, ToolExecutionMode, ToolResult,
     ToolResultMessage, ToolSpec,
-};
-use pi_plugin::{
-    AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock, ToolCallEvent,
-    ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
 };
 use pi_session::{PromptOutcome, Session, SessionEntry, SessionGenerationOverlay};
 use serde_json::{Value, json, value::RawValue};
@@ -135,13 +135,13 @@ impl Tool for CleanupTool {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for HookProbe {
     fn id(&self) -> PluginId {
         PluginId::new("codemode-hook-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for pending in [true, false] {
             context.register_tool(Arc::new(CleanupTool {
                 probe: Arc::clone(&self.1),

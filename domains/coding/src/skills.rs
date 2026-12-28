@@ -201,8 +201,8 @@ pub fn desktop_skill_library(
     settings.js_skill_resources.extend(installed_resources);
     let hermes =
         HermesMemoryPlugin::configured_enabled(agent_dir).map_err(|error| match error {
-            pi_plugin::PrepareError::InvalidOptions(message)
-            | pi_plugin::PrepareError::Initialization(message) => message,
+            pi_contract::PrepareError::InvalidOptions(message)
+            | pi_contract::PrepareError::Initialization(message) => message,
         })?;
     let options = runtime_skill_options(&config, &settings, trusted, hermes);
     let destination = match cwd {

@@ -7,14 +7,13 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-trait.workspace = true
 pi-core.workspace = true
-pi-utils = { workspace = true, features = ["frontmatter"] }
 serde.workspace = true
 
 [dev-dependencies]
-pi-runtime.workspace = true
+pi-agent.workspace = true
 pi-test-support.workspace = true
 tempfile = "3.21.0"
 tokio.workspace = true

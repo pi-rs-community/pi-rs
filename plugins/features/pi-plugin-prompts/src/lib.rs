@@ -1,21 +1,24 @@
 #![forbid(unsafe_code)]
 
-mod patterns;
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_core::PluginId;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, RegisterContext,
 };
-use pi_utils::{frontmatter::parse_frontmatter, path::absolute_from_current_dir as absolute};
+use pi_core::{
+    PluginId,
+    frontmatter::parse_frontmatter,
+    glob_overrides::{GlobOverrideMatcher, normalize_lexical},
+    path::absolute_from_current_dir as absolute,
+};
 use serde::{Deserialize, Serialize};
 
-pub use patterns::{has_glob_pattern, is_override_pattern, is_pattern, split_patterns};
-use patterns::{is_enabled_by_overrides, is_enabled_by_patterns, normalize_lexical};
+pub use pi_core::glob_overrides::{
+    has_glob_pattern, is_override_pattern, is_pattern, split_patterns,
+};
 
 const CONFIG_DIR_NAME: &str = ".pi";
 
@@ -38,7 +41,7 @@ pub struct PromptPathEntry {
     pub path: PathBuf,
     pub kind: PromptTemplateSourceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_info: Option<pi_plugin::CommandSourceInfo>,
+    pub source_info: Option<pi_contract::CommandSourceInfo>,
     #[serde(default)]
     pub report_missing: bool,
     #[serde(default)]
@@ -65,7 +68,7 @@ impl PromptPathEntry {
         }
     }
 
-    pub fn with_source_info(mut self, source_info: pi_plugin::CommandSourceInfo) -> Self {
+    pub fn with_source_info(mut self, source_info: pi_contract::CommandSourceInfo) -> Self {
         self.source_info = Some(source_info);
         self
     }
@@ -92,7 +95,7 @@ impl PromptPathEntry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptTemplateLoaderOptions {
     pub cwd: PathBuf,
@@ -182,7 +185,7 @@ pub struct PromptTemplate {
     pub content: String,
     pub origin: PromptTemplateOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_info: Option<pi_plugin::CommandSourceInfo>,
+    pub source_info: Option<pi_contract::CommandSourceInfo>,
 }
 
 impl PromptTemplate {
@@ -228,7 +231,7 @@ impl PromptTemplate {
         self
     }
 
-    pub fn with_source_info(mut self, source_info: pi_plugin::CommandSourceInfo) -> Self {
+    pub fn with_source_info(mut self, source_info: pi_contract::CommandSourceInfo) -> Self {
         self.source_info = Some(source_info);
         self
     }
@@ -327,6 +330,7 @@ pub fn load_sourced_prompt_templates<T: Clone>(
 }
 
 /// Generation-local prompt-template catalog and slash-command owner.
+#[derive(Clone)]
 pub struct PromptTemplatesPlugin {
     templates: Vec<PromptTemplate>,
     diagnostics: Vec<PromptTemplateDiagnostic>,
@@ -465,40 +469,40 @@ impl Command for PromptTemplateCommand {
         }
     }
 
-    fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
+    fn metadata(&self) -> Option<pi_contract::CommandMetadata> {
         if let Some(source_info) = &self.template.source_info {
-            return Some(pi_plugin::CommandMetadata {
-                source: pi_plugin::CommandSource::Prompt,
+            return Some(pi_contract::CommandMetadata {
+                source: pi_contract::CommandSource::Prompt,
                 source_info: source_info.clone(),
             });
         }
         let source_info = match &self.template.origin {
-            PromptTemplateOrigin::Inline => pi_plugin::CommandSourceInfo {
+            PromptTemplateOrigin::Inline => pi_contract::CommandSourceInfo {
                 path: String::new(),
                 source: "inline".to_string(),
-                scope: pi_plugin::CommandSourceScope::Temporary,
-                origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                scope: pi_contract::CommandSourceScope::Temporary,
+                origin: pi_contract::CommandSourceOrigin::TopLevel,
                 base_dir: None,
                 changelog_path: None,
             },
-            PromptTemplateOrigin::File { path, source } => pi_plugin::CommandSourceInfo {
+            PromptTemplateOrigin::File { path, source } => pi_contract::CommandSourceInfo {
                 path: path.to_string_lossy().into_owned(),
                 source: "local".to_string(),
                 scope: match source.kind {
-                    PromptTemplateSourceKind::Project => pi_plugin::CommandSourceScope::Project,
-                    PromptTemplateSourceKind::User => pi_plugin::CommandSourceScope::User,
+                    PromptTemplateSourceKind::Project => pi_contract::CommandSourceScope::Project,
+                    PromptTemplateSourceKind::User => pi_contract::CommandSourceScope::User,
                     PromptTemplateSourceKind::Additional => {
-                        pi_plugin::CommandSourceScope::Temporary
+                        pi_contract::CommandSourceScope::Temporary
                     }
                 },
-                origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                origin: pi_contract::CommandSourceOrigin::TopLevel,
                 base_dir: (!source.root.as_os_str().is_empty())
                     .then(|| base_dir_for_root(&source.root)),
                 changelog_path: None,
             },
         };
-        Some(pi_plugin::CommandMetadata {
-            source: pi_plugin::CommandSource::Prompt,
+        Some(pi_contract::CommandMetadata {
+            source: pi_contract::CommandSource::Prompt,
             source_info,
         })
     }
@@ -517,13 +521,13 @@ impl Command for PromptTemplateCommand {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PromptTemplatesPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("prompt-templates")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for template in &self.templates {
             context.register_command(Arc::new(PromptTemplateCommand {
                 template: template.clone(),
@@ -628,6 +632,9 @@ fn load_entry(
         path.as_path()
     };
     let pattern_base = entry.pattern_base_dir.as_deref().unwrap_or(default_base);
+    let compiled_matcher = (!entry.patterns.is_empty())
+        .then(|| GlobOverrideMatcher::compile(&entry.patterns).ok())
+        .flatten();
 
     let mut templates = Vec::new();
     for candidate in candidates {
@@ -635,10 +642,12 @@ fn load_entry(
             continue;
         }
         if !entry.patterns.is_empty() {
-            let enabled = if entry.overrides_only {
-                is_enabled_by_overrides(&candidate, &entry.patterns, pattern_base)
-            } else {
-                is_enabled_by_patterns(&candidate, &entry.patterns, pattern_base)
+            let enabled = match &compiled_matcher {
+                Some(matcher) if entry.overrides_only => {
+                    matcher.is_enabled_by_overrides(&candidate, pattern_base, false)
+                }
+                Some(matcher) => matcher.is_enabled_by_patterns(&candidate, pattern_base, false),
+                None => entry.overrides_only,
             };
             if !enabled {
                 if !entry.overrides_only {
@@ -756,7 +765,7 @@ fn load_template(
 fn load_template_with_source_info(
     path: &Path,
     source: &PromptTemplateSource,
-    source_info_template: Option<&pi_plugin::CommandSourceInfo>,
+    source_info_template: Option<&pi_contract::CommandSourceInfo>,
 ) -> Result<PromptTemplate, PromptTemplateDiagnostic> {
     let raw = std::fs::read_to_string(path).map_err(|error| {
         diagnostic(
@@ -1344,7 +1353,7 @@ mod tests {
             },
             "Review $2. Focus: ${1:-correctness}.",
         );
-        let runtime = pi_runtime::PiRuntime::builder()
+        let runtime = pi_agent::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::from_templates([template]))
             .build()
@@ -1372,7 +1381,7 @@ mod tests {
             "Review $1 with ${@:2}",
         )
         .with_argument_hint("<file> [focus]");
-        let runtime = pi_runtime::PiRuntime::builder()
+        let runtime = pi_agent::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::from_templates([template]))
             .build()
@@ -1455,28 +1464,28 @@ mod tests {
         let mut opts = options(root.path());
         opts.sourced_paths = vec![
             PromptPathEntry::new(&pkg_file, PromptTemplateSourceKind::User).with_source_info(
-                pi_plugin::CommandSourceInfo {
+                pi_contract::CommandSourceInfo {
                     path: String::new(),
                     source: "npm:@acme/prompts".to_string(),
-                    scope: pi_plugin::CommandSourceScope::User,
-                    origin: pi_plugin::CommandSourceOrigin::Package,
+                    scope: pi_contract::CommandSourceScope::User,
+                    origin: pi_contract::CommandSourceOrigin::Package,
                     base_dir: Some(root.path().join("pkg").to_string_lossy().into_owned()),
                     changelog_path: None,
                 },
             ),
             PromptPathEntry::new(&cli_file, PromptTemplateSourceKind::Additional).with_source_info(
-                pi_plugin::CommandSourceInfo {
+                pi_contract::CommandSourceInfo {
                     path: String::new(),
                     source: "cli".to_string(),
-                    scope: pi_plugin::CommandSourceScope::Temporary,
-                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
+                    scope: pi_contract::CommandSourceScope::Temporary,
+                    origin: pi_contract::CommandSourceOrigin::TopLevel,
                     base_dir: None,
                     changelog_path: None,
                 },
             ),
         ];
 
-        let runtime = pi_runtime::PiRuntime::builder()
+        let runtime = pi_agent::PiRuntime::builder()
             .provider(ScriptedProviderPlugin::scripted([]))
             .plugin(PromptTemplatesPlugin::load(opts))
             .build()
@@ -1484,15 +1493,15 @@ mod tests {
 
         let catalog = runtime.command_catalog();
         let release = catalog.iter().find(|e| e.spec.name == "release").unwrap();
-        assert_eq!(release.metadata.source, pi_plugin::CommandSource::Prompt);
+        assert_eq!(release.metadata.source, pi_contract::CommandSource::Prompt);
         assert_eq!(release.metadata.source_info.source, "npm:@acme/prompts");
         assert_eq!(
             release.metadata.source_info.scope,
-            pi_plugin::CommandSourceScope::User
+            pi_contract::CommandSourceScope::User
         );
         assert_eq!(
             release.metadata.source_info.origin,
-            pi_plugin::CommandSourceOrigin::Package
+            pi_contract::CommandSourceOrigin::Package
         );
         assert_eq!(
             release.metadata.source_info.path,
@@ -1507,11 +1516,11 @@ mod tests {
         assert_eq!(cli.metadata.source_info.source, "cli");
         assert_eq!(
             cli.metadata.source_info.scope,
-            pi_plugin::CommandSourceScope::Temporary
+            pi_contract::CommandSourceScope::Temporary
         );
         assert_eq!(
             cli.metadata.source_info.origin,
-            pi_plugin::CommandSourceOrigin::TopLevel
+            pi_contract::CommandSourceOrigin::TopLevel
         );
         assert_eq!(cli.metadata.source_info.path, cli_file.to_string_lossy());
         assert_eq!(

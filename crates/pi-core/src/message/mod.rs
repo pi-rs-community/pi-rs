@@ -108,10 +108,246 @@ impl Message {
                 Self::user(UserMessage {
                     content,
                     timestamp_ms,
+                    display_text: None,
                 })
             }
             message => message,
         }
+    }
+
+    pub(crate) fn serialize_fields<M: serde::ser::SerializeMap>(
+        &self,
+        map: &mut M,
+    ) -> Result<(), M::Error> {
+        self.serialize_fields_with_content_override(map, None)
+    }
+
+    pub(crate) fn serialize_fields_with_content_override<M: serde::ser::SerializeMap>(
+        &self,
+        map: &mut M,
+        raw_content: Option<&RawValue>,
+    ) -> Result<(), M::Error> {
+        self.serialize_fields_with_wire_flags(map, raw_content, false, false)
+    }
+
+    pub(crate) fn serialize_fields_with_wire_flags<M: serde::ser::SerializeMap>(
+        &self,
+        map: &mut M,
+        raw_content: Option<&RawValue>,
+        user_string_content: bool,
+        js_integer_zero_cost: bool,
+    ) -> Result<(), M::Error> {
+        struct SystemContent<'a>(&'a [ContentBlock]);
+        impl Serialize for SystemContent<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serialize_system_content(self.0, serializer)
+            }
+        }
+
+        struct OrderedSections<'a>(&'a Vec<(String, Option<String>)>);
+        impl Serialize for OrderedSections<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                crate::serde_support::ordered_sections::serialize(self.0, serializer)
+            }
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PiRsDisplay<'a> {
+            display_text: &'a str,
+        }
+
+        struct JsNumber(f64);
+        impl Serialize for JsNumber {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if self.0 == 0.0 {
+                    serializer.serialize_u64(0)
+                } else {
+                    serializer.serialize_f64(self.0)
+                }
+            }
+        }
+
+        struct JsCompatibleUsage<'a>(&'a Usage, bool);
+        impl Serialize for JsCompatibleUsage<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if !self.1 {
+                    return self.0.serialize(serializer);
+                }
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct JsUsageCost {
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    total_from_provider: Option<bool>,
+                    input: JsNumber,
+                    output: JsNumber,
+                    cache_read: JsNumber,
+                    cache_write: JsNumber,
+                    total: JsNumber,
+                }
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct JsUsage<'u> {
+                    input: u64,
+                    output: u64,
+                    cache_read: u64,
+                    cache_write: u64,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    cache_write_1h: &'u Option<u64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    reasoning: &'u Option<u64>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    image_output: &'u Option<u64>,
+                    total_tokens: u64,
+                    cost: JsUsageCost,
+                }
+                let u = self.0;
+                JsUsage {
+                    input: u.input,
+                    output: u.output,
+                    cache_read: u.cache_read,
+                    cache_write: u.cache_write,
+                    cache_write_1h: &u.cache_write_1h,
+                    reasoning: &u.reasoning,
+                    image_output: &u.image_output,
+                    total_tokens: u.total_tokens,
+                    cost: JsUsageCost {
+                        total_from_provider: u.cost.total_from_provider,
+                        input: JsNumber(u.cost.input),
+                        output: JsNumber(u.cost.output),
+                        cache_read: JsNumber(u.cost.cache_read),
+                        cache_write: JsNumber(u.cost.cache_write),
+                        total: JsNumber(u.cost.total),
+                    },
+                }
+                .serialize(serializer)
+            }
+        }
+
+        match self {
+            Self::System(msg) => {
+                map.serialize_entry("role", "system")?;
+                if let Some(raw) = raw_content {
+                    map.serialize_entry("content", raw)?;
+                } else {
+                    map.serialize_entry("content", &SystemContent(&msg.content))?;
+                }
+                if !msg.sections.is_empty() {
+                    map.serialize_entry("sections", &OrderedSections(&msg.sections))?;
+                }
+                if let Some(tools_added) = &msg.tools_added {
+                    map.serialize_entry("toolsAdded", tools_added)?;
+                }
+                if let Some(tools_removed) = &msg.tools_removed {
+                    map.serialize_entry("toolsRemoved", tools_removed)?;
+                }
+                map.serialize_entry("timestamp", &msg.timestamp_ms)?;
+            }
+            Self::User(msg) => {
+                map.serialize_entry("role", "user")?;
+                if let Some(raw) = raw_content {
+                    map.serialize_entry("content", raw)?;
+                } else if user_string_content
+                    && let [ContentBlock::Text(text)] = msg.content.as_slice()
+                    && text.text_signature.is_none()
+                    && text.phase.is_none()
+                {
+                    map.serialize_entry("content", &text.text)?;
+                } else {
+                    map.serialize_entry("content", &msg.content)?;
+                }
+                map.serialize_entry("timestamp", &msg.timestamp_ms)?;
+                if let Some(display_text) = msg.display_text.as_deref() {
+                    map.serialize_entry("piRs", &PiRsDisplay { display_text })?;
+                }
+            }
+            Self::Assistant(msg) => {
+                map.serialize_entry("role", "assistant")?;
+                if let Some(duration_ms) = &msg.duration_ms {
+                    map.serialize_entry("durationMs", duration_ms)?;
+                }
+                if let Some(thinking_level) = &msg.thinking_level {
+                    map.serialize_entry("thinkingLevel", thinking_level)?;
+                }
+                if let Some(provider_thinking_level) = &msg.provider_thinking_level {
+                    map.serialize_entry("providerThinkingLevel", provider_thinking_level)?;
+                }
+                if let Some(raw) = raw_content {
+                    map.serialize_entry("content", raw)?;
+                } else {
+                    map.serialize_entry("content", &msg.content)?;
+                }
+                map.serialize_entry("api", &msg.api)?;
+                map.serialize_entry("provider", &msg.provider)?;
+                map.serialize_entry("model", &msg.model)?;
+                if let Some(response_model) = &msg.response_model {
+                    map.serialize_entry("responseModel", response_model)?;
+                }
+                if let Some(response_id) = &msg.response_id {
+                    map.serialize_entry("responseId", response_id)?;
+                }
+                if let Some(diagnostics) = &msg.diagnostics {
+                    map.serialize_entry("diagnostics", diagnostics)?;
+                }
+                map.serialize_entry(
+                    "usage",
+                    &JsCompatibleUsage(&msg.usage, js_integer_zero_cost),
+                )?;
+                map.serialize_entry("stopReason", &msg.stop_reason)?;
+                if let Some(error_message) = &msg.error_message {
+                    map.serialize_entry("errorMessage", error_message)?;
+                }
+                if let Some(deferred) = &msg.deferred {
+                    map.serialize_entry("deferred", deferred)?;
+                }
+                if let Some(raw_stop_reason) = &msg.raw_stop_reason {
+                    map.serialize_entry("rawStopReason", raw_stop_reason)?;
+                }
+                if let Some(end_turn) = &msg.end_turn {
+                    map.serialize_entry("endTurn", end_turn)?;
+                }
+                map.serialize_entry("timestamp", &msg.timestamp_ms)?;
+            }
+            Self::ToolResult(msg) => {
+                map.serialize_entry("role", "toolResult")?;
+                if let Some(duration_ms) = &msg.duration_ms {
+                    map.serialize_entry("durationMs", duration_ms)?;
+                }
+                map.serialize_entry("toolCallId", &msg.tool_call_id)?;
+                map.serialize_entry("toolName", &msg.tool_name)?;
+                if let Some(raw) = raw_content {
+                    map.serialize_entry("content", raw)?;
+                } else {
+                    map.serialize_entry("content", &msg.content)?;
+                }
+                if let Some(details) = &msg.details {
+                    map.serialize_entry("details", details)?;
+                }
+                if let Some(usage) = &msg.usage {
+                    map.serialize_entry("usage", usage)?;
+                }
+                if let Some(added_tool_names) = &msg.added_tool_names {
+                    map.serialize_entry("addedToolNames", added_tool_names)?;
+                }
+                map.serialize_entry("isError", &msg.is_error)?;
+                map.serialize_entry("timestamp", &msg.timestamp_ms)?;
+            }
+            Self::Custom(msg) => {
+                map.serialize_entry("role", "custom")?;
+                map.serialize_entry("customType", &msg.custom_type)?;
+                if let Some(raw) = raw_content {
+                    map.serialize_entry("content", raw)?;
+                } else {
+                    map.serialize_entry("content", &msg.content)?;
+                }
+                map.serialize_entry("display", &msg.display)?;
+                if let Some(details) = &msg.details {
+                    map.serialize_entry("details", details)?;
+                }
+                map.serialize_entry("timestamp", &msg.timestamp_ms)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -235,13 +471,11 @@ fn serialize_system_content<S: serde::Serializer>(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UserMessage {
-    #[serde(deserialize_with = "deserialize_user_content")]
     pub content: Vec<ContentBlock>,
-    #[serde(rename = "timestamp")]
     pub timestamp_ms: i64,
+    pub display_text: Option<Box<str>>,
 }
 
 impl UserMessage {
@@ -249,7 +483,161 @@ impl UserMessage {
         Self {
             content: vec![ContentBlock::Text(TextContent::new(text))],
             timestamp_ms,
+            display_text: None,
         }
+    }
+
+    pub fn with_display_text(mut self, display_text: impl Into<Box<str>>) -> Self {
+        self.display_text = Some(display_text.into());
+        self
+    }
+}
+
+impl Serialize for UserMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PiRsDisplay<'a> {
+            display_text: &'a str,
+        }
+
+        let len = 2 + usize::from(self.display_text.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("content", &self.content)?;
+        map.serialize_entry("timestamp", &self.timestamp_ms)?;
+        if let Some(display_text) = self.display_text.as_deref() {
+            map.serialize_entry("piRs", &PiRsDisplay { display_text })?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for UserMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use std::borrow::Cow;
+
+        struct UserContentField(Vec<ContentBlock>);
+        impl<'de> Deserialize<'de> for UserContentField {
+            fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                deserialize_user_content(d).map(Self)
+            }
+        }
+
+        struct PiRsField(Option<Box<str>>);
+        impl<'de> Deserialize<'de> for PiRsField {
+            fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct PiRsVisitor;
+                impl<'de> serde::de::Visitor<'de> for PiRsVisitor {
+                    type Value = PiRsField;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut display_text: Option<Box<str>> = None;
+                        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                            if key.as_ref() == "displayText" {
+                                if let Ok(value) = map.next_value::<Option<String>>() {
+                                    display_text = value.map(String::into_boxed_str);
+                                }
+                            } else {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        }
+                        Ok(PiRsField(display_text))
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(PiRsField(None))
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(PiRsField(None))
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(PiRsField(None))
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(PiRsField(None))
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(PiRsField(None))
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(PiRsField(None))
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(PiRsField(None))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        Ok(PiRsField(None))
+                    }
+                }
+                d.deserialize_any(PiRsVisitor)
+            }
+        }
+
+        struct UserMessageVisitor;
+        impl<'de> serde::de::Visitor<'de> for UserMessageVisitor {
+            type Value = UserMessage;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a user message object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut content: Option<Vec<ContentBlock>> = None;
+                let mut timestamp_ms: Option<i64> = None;
+                let mut display_text: Option<Box<str>> = None;
+
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "content" => {
+                            if content.is_some() {
+                                return Err(serde::de::Error::duplicate_field("content"));
+                            }
+                            content = Some(map.next_value::<UserContentField>()?.0);
+                        }
+                        "timestamp" => {
+                            if timestamp_ms.is_some() {
+                                return Err(serde::de::Error::duplicate_field("timestamp"));
+                            }
+                            timestamp_ms = Some(map.next_value()?);
+                        }
+                        "displayText" => {
+                            display_text = map
+                                .next_value::<Option<String>>()?
+                                .map(String::into_boxed_str);
+                        }
+                        "piRs" => {
+                            if let Some(found) = map.next_value::<PiRsField>()?.0 {
+                                display_text = Some(found);
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(UserMessage {
+                    content: content.ok_or_else(|| serde::de::Error::missing_field("content"))?,
+                    timestamp_ms: timestamp_ms.unwrap_or(0),
+                    display_text,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(UserMessageVisitor)
     }
 }
 

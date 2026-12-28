@@ -15,13 +15,13 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+use pi_contract::{ActivityLookup, ActivitySnapshot, ActivityStatus};
 use pi_core::ToolCallId;
-use pi_plugin::ratatui::style::Style;
-use pi_plugin::ratatui::{
+use pi_tui_sdk::style::Style;
+use pi_tui_sdk::{
     ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
     TranscriptToolState, TuiLayoutEnv, TuiTheme,
 };
-use pi_plugin::{ActivityLookup, ActivitySnapshot, ActivityStatus};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::TidyConfig;
@@ -970,7 +970,7 @@ pub(crate) fn build_group_summary(
                 let kind = tool_kind_name(name).to_string();
                 *counts.entry(kind.clone()).or_insert(0) += 1;
 
-                if !is_partial && let Some(run) = nested_run_of(render_result.as_ref()) {
+                if !is_partial && let Some(run) = nested_run_of(render_result.as_deref()) {
                     let ns = summarize_nested_run(&run);
                     nested_failed += ns.failed;
                     if !ns.breakdown.is_empty() {

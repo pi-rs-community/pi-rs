@@ -1,15 +1,16 @@
 //! Shared built-in declaration contracts from legacy builtin-tool-strict-mode.
 //! Test the native Tool/registry/provider boundary rather than JS wrapper identity.
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::{process::Command, sync::Arc};
 
 use async_trait::async_trait;
 use pi_agent::{Agent, AgentOptions, AgentRuntime};
+use pi_contract::{
+    Plugin, RegisterContext, RegistriesBuilder, Tool, ToolContext, ToolError, ToolUpdateSink,
+};
 use pi_core::{
     AbortHandle, ConstrainedSampling, PluginId, ToolCallId, ToolDeclaration, ToolResult,
     ToolSchemaStrict, ToolSpec,
-};
-use pi_plugin::{
-    Plugin, RegisterContext, RegistriesBuilder, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json, value::RawValue};
@@ -20,11 +21,11 @@ fn json_value(raw: &RawValue) -> Value {
 
 fn strict_tools() -> Vec<Arc<dyn Tool>> {
     vec![
-        Arc::new(pi_plugin_read::ReadTool),
-        Arc::new(pi_plugin_bash::BashTool),
-        Arc::new(pi_plugin_powershell::PowerShellTool),
-        Arc::new(pi_plugin_edit::EditTool),
-        Arc::new(pi_plugin_write::WriteTool),
+        Arc::new(pi_coding_tools::read::ReadTool),
+        Arc::new(pi_coding_tools::bash::BashTool),
+        Arc::new(pi_coding_tools::powershell::PowerShellTool),
+        Arc::new(pi_coding_tools::edit::EditTool),
+        Arc::new(pi_coding_tools::write::WriteTool),
     ]
 }
 
@@ -68,18 +69,18 @@ fn builtin_strict_sampling_is_independent_of_the_experimental_environment() {
         );
     }
     for spec in [
-        pi_plugin_grep::GrepTool.spec(),
-        pi_plugin_find::FindTool.spec(),
-        pi_plugin_ls::LsTool.spec(),
+        pi_coding_tools::grep::GrepTool.spec(),
+        pi_coding_tools::find::FindTool.spec(),
+        pi_coding_tools::ls::LsTool.spec(),
     ] {
         assert_eq!(spec.constrained_sampling, None, "{}", spec.name);
     }
     assert_eq!(
-        json_value(&pi_plugin_read::ReadTool.spec().parameters)["required"],
+        json_value(&pi_coding_tools::read::ReadTool.spec().parameters)["required"],
         json!(["path"])
     );
     assert_eq!(
-        json_value(&pi_plugin_bash::BashTool.spec().parameters)["required"],
+        json_value(&pi_coding_tools::bash::BashTool.spec().parameters)["required"],
         json!(["command"])
     );
 }
@@ -119,13 +120,13 @@ impl Tool for NonStrictTool {
 
 struct NonStrictPlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for NonStrictPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("non-strict-builtins")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for tool in strict_tools() {
             context.register_tool(Arc::new(NonStrictTool(tool)))?;
         }
@@ -151,7 +152,7 @@ async fn explicit_sampling_opt_out_preserves_tool_contract_and_execution() {
     std::fs::write(directory.path().join("sample.txt"), "still works").unwrap();
     let (_, signal) = AbortHandle::new();
     let context = pi_workspace::standalone_tool_context(directory.path(), signal);
-    let edit = NonStrictTool(Arc::new(pi_plugin_edit::EditTool));
+    let edit = NonStrictTool(Arc::new(pi_coding_tools::edit::EditTool));
     let arguments = edit
         .prepare_arguments(
             &context,
@@ -169,7 +170,7 @@ async fn explicit_sampling_opt_out_preserves_tool_contract_and_execution() {
         .await
         .unwrap();
     let (updates, _) = ToolUpdateSink::channel();
-    let result = NonStrictTool(Arc::new(pi_plugin_read::ReadTool))
+    let result = NonStrictTool(Arc::new(pi_coding_tools::read::ReadTool))
         .execute(
             context,
             ToolCallId::new("read"),
@@ -236,23 +237,41 @@ async fn builtin_coding_tools_declare_expected_replay_policy() {
     use pi_session::CreateSessionOptions;
 
     // 1. Direct built-in tool contracts.
-    assert_eq!(pi_plugin_read::ReadTool.replay_policy(), ToolReplay::Safe);
-    assert_eq!(pi_plugin_grep::GrepTool.replay_policy(), ToolReplay::Safe);
-    assert_eq!(pi_plugin_find::FindTool.replay_policy(), ToolReplay::Safe);
-    assert_eq!(pi_plugin_ls::LsTool.replay_policy(), ToolReplay::Safe);
+    assert_eq!(
+        pi_coding_tools::read::ReadTool.replay_policy(),
+        ToolReplay::Safe
+    );
+    assert_eq!(
+        pi_coding_tools::grep::GrepTool.replay_policy(),
+        ToolReplay::Safe
+    );
+    assert_eq!(
+        pi_coding_tools::find::FindTool.replay_policy(),
+        ToolReplay::Safe
+    );
+    assert_eq!(
+        pi_coding_tools::ls::LsTool.replay_policy(),
+        ToolReplay::Safe
+    );
     assert_eq!(
         pi_plugin_tool_search::tool_search_tool().replay_policy(),
         ToolReplay::Safe
     );
 
     assert_eq!(
-        pi_plugin_write::WriteTool.replay_policy(),
+        pi_coding_tools::write::WriteTool.replay_policy(),
         ToolReplay::Never
     );
-    assert_eq!(pi_plugin_edit::EditTool.replay_policy(), ToolReplay::Never);
-    assert_eq!(pi_plugin_bash::BashTool.replay_policy(), ToolReplay::Never);
     assert_eq!(
-        pi_plugin_powershell::PowerShellTool.replay_policy(),
+        pi_coding_tools::edit::EditTool.replay_policy(),
+        ToolReplay::Never
+    );
+    assert_eq!(
+        pi_coding_tools::bash::BashTool.replay_policy(),
+        ToolReplay::Never
+    );
+    assert_eq!(
+        pi_coding_tools::powershell::PowerShellTool.replay_policy(),
         ToolReplay::Never
     );
 

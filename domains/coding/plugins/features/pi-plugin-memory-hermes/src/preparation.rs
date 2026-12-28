@@ -1,4 +1,4 @@
-//! Plugin-owned construction and compatibility with the existing `memory.json` profile.
+//! Plugin-owned construction and `memory.json` profile selection for Hermes.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -6,29 +6,27 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use pi_plugin::{PrepareContext, PrepareError};
-use pi_workspace::CodingContextExt;
+use pi_contract::{PrepareContext, PrepareError};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::HermesMemoryPlugin;
+use crate::config::HermesMemoryConfig;
 use crate::core_memory::CoreMemoryStore;
-use crate::index::SearchIndex;
+use crate::env;
 use crate::providers::{ExternalMemoryProvider, MemoryCoordinator};
 use crate::review::{ReviewScheduler, execution::HermesRuns};
-use crate::skills::SkillLibraryStore;
-use crate::{HermesMemoryPlugin, config::HermesMemoryConfig, sync_markdown_memories};
 
 const PROVIDER_ID: &str = "hermes";
 const WIKI_PROVIDER_ID: &str = "wiki";
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
-/// User configuration overrides. Hermes reads its own profile when an override is
-/// absent; `PrepareContext` supplies host environment and resolved project trust.
+/// User configuration overrides. Hermes reads its own profile when an override is absent.
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct HermesMemoryOptions {
-    /// Overrides configured historical-session roots, beyond `<agent_dir>/sessions`.
-    /// Relative paths resolve from the agent directory. `Some([])` clears extra roots.
+    /// Legacy option retained for JSON compatibility (session search is now provided
+    /// orthogonally by `pi-plugin-session-search` over `pi-session-sqlite`).
     pub session_roots: Option<Vec<PathBuf>>,
     /// Optional programmatically injected external memory provider (takes precedence
     /// over JSON `externalProvider` HTTP configuration).
@@ -55,13 +53,12 @@ pub(super) fn prepare(
     context: &PrepareContext,
     options: HermesMemoryOptions,
 ) -> Result<Option<HermesMemoryPlugin>, PrepareError> {
-    let agent_dir = context.agent_dir().ok_or_else(|| {
+    let agent_dir = env::agent_dir(context.env()).ok_or_else(|| {
         PrepareError::initialization(
             "Hermes memory requires a Coding host agent_dir in PrepareContext environment",
         )
     })?;
-    let cwd = context
-        .require_cwd()
+    let _cwd = env::require_cwd(context.env())
         .map_err(|error| PrepareError::initialization(error.to_string()))?;
     let document = read_document(&agent_dir)?;
     if !document.enabled || document.provider == WIKI_PROVIDER_ID {
@@ -73,13 +70,27 @@ pub(super) fn prepare(
             document.provider
         )));
     }
+    if let Some(raw_hermes) = document.providers.get(PROVIDER_ID) {
+        let Some(obj) = raw_hermes.as_object() else {
+            return Err(PrepareError::InvalidOptions(
+                "memory.json providers.hermes must be a JSON object".into(),
+            ));
+        };
+        if let Some(roots) = obj.get("sessionRoots").and_then(Value::as_array)
+            && roots
+                .iter()
+                .any(|v| v.as_str().map(str::trim).unwrap_or("").is_empty())
+        {
+            return Err(PrepareError::InvalidOptions(
+                "memory.json providers.hermes.sessionRoots entries must be non-empty paths".into(),
+            ));
+        }
+    }
     let provider_document =
         HermesMemoryConfig::load_document(&agent_dir, document.providers.get(PROVIDER_ID));
     let config = HermesMemoryConfig::from_document(&agent_dir, provider_document.as_ref());
-    let external_provider = options.external_provider.clone();
-    let session_roots = session_roots(&agent_dir, options, provider_document.as_ref())?;
     let coordinator = MemoryCoordinator::from_options_and_config(
-        external_provider,
+        options.external_provider,
         config.external_provider.as_ref(),
     )
     .map_err(|error| {
@@ -92,88 +103,26 @@ pub(super) fn prepare(
             "memory provider {PROVIDER_ID} failed to initialize: {error}"
         ))
     })?;
-    let index = SearchIndex::new(core_memory.global_dir().join("sessions.db"), session_roots)
-        .map_err(|error| {
-            PrepareError::initialization(format!(
-                "memory provider {PROVIDER_ID} failed to initialize: {error}"
-            ))
-        })?;
-    sync_markdown_memories(&core_memory, &index).map_err(|error| {
-        PrepareError::initialization(format!(
-            "memory provider {PROVIDER_ID} failed to initialize: {error}"
-        ))
-    })?;
-    let skills = SkillLibraryStore::load(
-        &agent_dir,
-        core_memory.global_dir(),
-        &cwd,
-        context.project_trusted(),
-    )
-    .map_err(|error| {
-        PrepareError::initialization(format!(
-            "memory provider {PROVIDER_ID} failed to initialize: {error}"
-        ))
-    })?;
     Ok(Some(HermesMemoryPlugin {
         core_memory: Arc::new(core_memory),
-        index: Arc::new(index),
-        skills: Arc::new(skills),
         coordinator: Arc::new(coordinator),
         review: Arc::new(ReviewScheduler::default()),
         config,
         runs: Arc::new(HermesRuns::default()),
         foreground_runs: Mutex::new(Default::default()),
-        live_index: Mutex::new(None),
-        backfill: Mutex::new(None),
         external_sync: Mutex::new(None),
         config_warning_emitted: AtomicBool::new(false),
-        curator_worker: Mutex::new(None),
     }))
 }
 
-fn session_roots(
-    agent_dir: &Path,
-    options: HermesMemoryOptions,
-    document: Option<&Value>,
-) -> Result<Vec<PathBuf>, PrepareError> {
-    let configured = match options.session_roots {
-        Some(roots) => roots,
-        None => document
-            .and_then(|value| value.get("sessionRoots"))
-            .map(|value| serde_json::from_value::<Option<Vec<PathBuf>>>(value.clone()))
-            .transpose()
-            .map_err(|error| {
-                PrepareError::InvalidOptions(format!("invalid Hermes sessionRoots: {error}"))
-            })?
-            .flatten()
-            .unwrap_or_default(),
-    };
-    let mut roots = vec![agent_dir.join("sessions")];
-    for path in configured {
-        if path.as_os_str().is_empty() {
-            return Err(PrepareError::InvalidOptions(
-                "invalid Hermes sessionRoots: paths must not be empty".to_string(),
-            ));
-        }
-        let path = agent_dir.join(path);
-        if !roots.contains(&path) {
-            roots.push(path);
-        }
-    }
-    Ok(roots)
-}
-
 impl HermesMemoryPlugin {
-    /// Reads only profile selection for skill management. It never opens stores,
-    /// migrates files or starts background work. Unknown providers are not selected.
+    /// Reads only profile selection without opening stores or starting background work.
     pub fn configured_enabled(agent_dir: &Path) -> Result<bool, PrepareError> {
         let document = read_document(agent_dir)?;
         Ok(document.enabled && document.provider == PROVIDER_ID)
     }
 }
 
-// Retain the old document's validation without a provider registry or unused
-// runtime recall options. Hermes has never consumed these legacy recall budgets.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct MemoryRecallDocument {

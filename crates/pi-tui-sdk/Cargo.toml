@@ -1,0 +1,23 @@
+[package]
+name = "pi-tui-sdk"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pi-core.workspace = true
+pi-contract.workspace = true
+futures.workspace = true
+# Native Ratatui plugins share `ratatui_core::{Buffer, Cell, Style, Line, Span}` with their host
+# across the Rust ABI. `ratatui` enables `underline-color` and `layout-cache` on `ratatui-core`,
+# which changes `Cell` and `Style` struct layouts, so every artifact pins them to keep layouts equal.
+ratatui-core = { workspace = true, features = ["std", "layout-cache", "underline-color"] }
+ratatui-widgets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+unicode-width = "0.2"
+
+[dev-dependencies]
+tokio.workspace = true

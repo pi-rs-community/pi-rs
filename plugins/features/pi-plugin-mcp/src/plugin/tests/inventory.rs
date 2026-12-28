@@ -57,7 +57,7 @@ async fn hidden_remote_tool_selection_and_cancel_are_read_only() {
         );
         command.execute(context, String::new()).await.unwrap();
         let dialogs = access.dialogs.lock().unwrap();
-        let pi_plugin::UiDialogRequest::Select { title, options } = &dialogs[2] else {
+        let pi_contract::UiDialogRequest::Select { title, options } = &dialogs[2] else {
             panic!("tool selector expected")
         };
         assert!(title.contains("read-only"));

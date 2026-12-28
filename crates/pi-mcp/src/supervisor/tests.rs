@@ -499,3 +499,84 @@ async fn manual_reconnect_invalidates_pending_attempt_and_closed_owner_cannot_re
         Err(SupervisorError::Closed)
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconfigured_stdio_server_awaits_retired_slot_drain_before_respawning() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock_file = dir.path().join("stdio.lock");
+    let script = dir.path().join("server.py");
+    std::fs::write(
+        &script,
+        r#"import json, os, signal, sys, time
+lock_path = sys.argv[1]
+tag = sys.argv[2]
+if os.path.exists(lock_path):
+    sys.stderr.write("LOCK_HELD_BY_PRIOR_STDIO_CHILD\n")
+    sys.exit(42)
+open(lock_path, "w").write(tag)
+def cleanup(*_):
+    time.sleep(0.08)
+    try: os.remove(lock_path)
+    except OSError: pass
+    sys.exit(0)
+signal.signal(signal.SIGTERM, cleanup)
+try:
+    for line in sys.stdin:
+        msg = json.loads(line)
+        mid = msg.get("id")
+        if mid is None:
+            continue
+        method = msg.get("method")
+        if method == "server/discover":
+            out = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}}
+        elif method == "initialize":
+            out = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}, "serverInfo": {"name": "stdio-lock", "version": "1"}}}
+        elif method == "tools/list":
+            out = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": f"tool_{tag}", "inputSchema": {"type": "object"}}]}}
+        else:
+            out = {"jsonrpc": "2.0", "id": mid, "result": {}}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+finally:
+    time.sleep(0.08)
+    try: os.remove(lock_path)
+    except OSError: pass
+"#,
+    )
+    .unwrap();
+
+    let make_input = |tag: &str| {
+        let cfg = McpServerConfig::stdio("exclusive-stdio", "python3").args([
+            script.display().to_string(),
+            lock_file.display().to_string(),
+            tag.to_string(),
+        ]);
+        ConnectionInput::new(
+            cfg,
+            (&crate::policy::McpServerPolicy::direct()).into(),
+            McpClientAuth::default(),
+            [0; 32],
+        )
+        .unwrap()
+    };
+
+    let supervisor = McpSupervisor::new();
+    reconcile(&supervisor, vec![make_input("v1")]);
+    let inv1 = ready(&supervisor, "exclusive-stdio").await;
+    assert_eq!(inv1.tools[0].name.as_str(), "tool_v1");
+    drop(inv1);
+
+    // Reconfiguring the same unpinned stdio server must wait for v1 to drain and release `stdio.lock`!
+    reconcile(&supervisor, vec![make_input("v2")]);
+    let inv2 = ready(&supervisor, "exclusive-stdio").await;
+    assert_eq!(inv2.tools[0].name.as_str(), "tool_v2");
+
+    // Manual reconnect on a live stdio server must also drain v2 before respawning!
+    drop(inv2);
+    supervisor.reconnect("exclusive-stdio").unwrap();
+    let inv3 = ready(&supervisor, "exclusive-stdio").await;
+    assert_eq!(inv3.tools[0].name.as_str(), "tool_v2");
+    drop(inv3);
+    supervisor.close().await.unwrap();
+}

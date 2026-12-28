@@ -10,27 +10,27 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::PresentationIconSet;
-use pi_plugin::ratatui::style::{Modifier, Style};
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
-    AttachmentTransform, DiffRenderRequest, MarkdownOpts, NextToolWidget, RenderedView, ThemeToken,
-    ToolWidgetRenderer, TranscriptEntry, TranscriptEntryKind, TranscriptToolState, TuiHost,
-    TuiHoverBand, TuiLayoutEnv, TuiSpot, TuiTheme,
+use pi_contract::PresentationIconSet;
+use pi_tui_sdk::style::{Modifier, Style};
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
+    AttachmentTransform, DiffRenderRequest, MarkdownOpts, NextToolWidget, RenderedView,
+    SharedToolArgs, ThemeToken, ToolWidgetRenderer, TranscriptEntry, TranscriptEntryKind,
+    TranscriptToolState, TuiHost, TuiHoverBand, TuiLayoutEnv, TuiSpot, TuiTheme,
 };
 use serde_json::Value;
 
-use crate::bash_highlight::{
-    COLLAPSED_COMMAND_CHARS, collapse_bash_command, highlight_bash_lines, highlight_bash_spans,
-};
 use crate::colors::{tool_border_color, tool_identity_color};
 use crate::config::TidyConfig;
 use crate::diff_context::trim_diff_context;
 use crate::icons::{
-    file_icon, is_path_arg_tool, shorten_display_path, shorten_path, tool_kind_icon,
+    file_icon, is_latex_path, is_markdown_path, is_path_arg_tool, shorten_display_path,
+    shorten_path, tool_kind_icon,
 };
 use crate::nested_calls::{NestedCall, NestedRun, NestedStatus, nested_run_of};
-use crate::presenter::{is_latex_path, is_markdown_path};
+use crate::shell_highlight::{
+    COLLAPSED_COMMAND_CHARS, collapse_bash_command, highlight_shell_lines, highlight_shell_spans,
+};
 
 use super::super::chrome::{
     ACTION_NESTED_FOLD_ROW, TidyFrameOptions, clip_spans_to_width, make_spot,
@@ -83,6 +83,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
             state,
             started_elapsed_ms,
             preview_diff,
+            has_extension_override,
             ..
         } = &entry.kind
         else {
@@ -102,17 +103,15 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
             available.saturating_sub(chrome_w).max(1)
         };
 
-        let parsed_args = input
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
+        let empty_args = Value::Object(serde_json::Map::new());
+        let parsed_args = input.as_ref().map_or(&empty_args, SharedToolArgs::value);
         let is_partial = matches!(
             state,
             TranscriptToolState::Pending | TranscriptToolState::Running
         );
         let is_error = matches!(state, TranscriptToolState::Failed(_))
             || render_result
-                .as_ref()
+                .as_deref()
                 .and_then(|r| r.get("isError"))
                 .and_then(Value::as_bool)
                 == Some(true);
@@ -121,7 +120,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
             _ => None,
         };
         let duration_ms = render_result
-            .as_ref()
+            .as_deref()
             .and_then(|r| r.get("durationMs"))
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -134,16 +133,17 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
                     .and_then(|(s, e)| (e >= s).then_some((e - s) as f64))
             })
             .or_else(|| started_elapsed_ms.map(|ms| ms as f64));
-        let result_text = extract_result_text(output.as_deref(), render_result.as_ref());
+        let result_text = extract_result_text(output.as_deref(), render_result.as_deref());
 
         // 1. Nested program tools (`codemode`, `fabric_exec`, etc.)
-        if let Some(run) = nested_run_of(render_result.as_ref())
+        if !*has_extension_override
+            && let Some(run) = nested_run_of(render_result.as_deref())
             && (!run.calls.is_empty() || run.omitted > 0)
         {
             return Some(self.render_nested_tool_view(
                 entry.index,
                 name,
-                &parsed_args,
+                parsed_args,
                 &run,
                 &result_text,
                 is_partial,
@@ -162,11 +162,18 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
             ));
         }
 
-        // 2. Compute tidy-enhanced body lines & attachments.
-        let mut body_view = match name.as_str() {
-            "bash" | "powershell" => render_tidy_bash_body(
+        // 2. Wrap tool-owned presenters (`next`) inside tidy chrome; apply tidy body
+        // enhancements only by payload capability (diff, shell command, markdown/latex file)
+        // when no extension override owns the tool presentation.
+        let enhanced_body = if *has_extension_override {
+            None
+        } else {
+            render_tidy_payload_enhancement(
                 name,
-                &parsed_args,
+                parsed_args,
+                detail.as_deref(),
+                render_result.as_deref(),
+                preview_diff.as_deref(),
                 &result_text,
                 is_error,
                 error_message,
@@ -175,58 +182,15 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
                 content_w,
                 ascii,
                 env,
-                theme,
-            ),
-            "edit" | "hashline_edit" => render_tidy_edit_body(
-                name,
-                &parsed_args,
-                render_result.as_ref(),
-                preview_diff.as_deref(),
-                &result_text,
-                is_error,
-                error_message,
-                expanded,
-                &cfg,
-                content_w,
-                env,
                 host,
             )
+        };
+        let mut body_view = enhanced_body
+            .or_else(|| next(entry, content_w, expanded, true, env, host))
             .unwrap_or_else(|| {
-                next(entry, content_w, expanded, true, env, host).unwrap_or_default()
-            }),
-            "write" => render_tidy_write_body(
-                &parsed_args,
-                detail.as_deref(),
-                &result_text,
-                is_error,
-                error_message,
-                expanded,
-                &cfg,
-                content_w,
-                env,
-                host,
-            )
-            .unwrap_or_else(|| {
-                next(entry, content_w, expanded, true, env, host).unwrap_or_default()
-            }),
-            "read" => render_tidy_read_body(
-                &parsed_args,
-                detail.as_deref(),
-                &result_text,
-                is_error,
-                expanded,
-                &cfg,
-                content_w,
-                env,
-                host,
-            )
-            .unwrap_or_else(|| {
-                next(entry, content_w, expanded, true, env, host).unwrap_or_default()
-            }),
-            _ => next(entry, content_w, expanded, true, env, host).unwrap_or_else(|| {
                 fallback_tool_body(
                     name,
-                    &parsed_args,
+                    parsed_args,
                     detail.as_deref(),
                     &result_text,
                     is_error,
@@ -235,8 +199,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
                     content_w,
                     theme,
                 )
-            }),
-        };
+            });
 
         let (trimmed_lines, leading_blank) = trim_blank_line_edges_with_offset(body_view.lines);
         let body_len = trimmed_lines.len();
@@ -284,7 +247,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
         let cwd = env.cwd();
         let (title_spans, copy_text) = build_tool_title_spans(
             name,
-            &parsed_args,
+            parsed_args,
             is_partial,
             duration_ms,
             &cfg,
@@ -695,7 +658,7 @@ pub(super) fn plural(n: usize, one: &str) -> String {
     }
 }
 
-use pi_tui_support::format::format_compact_duration;
+use pi_tui_kit::format::format_compact_duration;
 
 fn format_nested_duration(ms: Option<f64>) -> Option<String> {
     let ms = ms.filter(|v| v.is_finite() && *v >= 0.0)?;
@@ -743,7 +706,7 @@ fn build_tool_title_spans(
             ));
             if let Some(entry) = file_icon(raw_path) {
                 spans.push(Span::styled(
-                    format!("{} ", entry.icon),
+                    format!("{} ", entry.glyph),
                     Style::default().fg(theme.rgb(entry.rgb.0, entry.rgb.1, entry.rgb.2)),
                 ));
             }
@@ -805,6 +768,97 @@ fn extract_result_text(output: Option<&str>, render_result: Option<&Value>) -> S
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_tidy_payload_enhancement(
+    tool_name: &str,
+    args: &Value,
+    detail: Option<&str>,
+    render_result: Option<&Value>,
+    preview_diff: Option<&str>,
+    result_text: &str,
+    is_error: bool,
+    error_message: Option<&str>,
+    expanded: bool,
+    cfg: &TidyConfig,
+    width: usize,
+    ascii: bool,
+    env: &TuiLayoutEnv<'_>,
+    host: &dyn TuiHost,
+) -> Option<RenderedView> {
+    // 1. Any tool yielding a unified/numbered diff (edit, hashline_edit, or custom diff tools).
+    if let Some(diff_view) = render_tidy_edit_body(
+        tool_name,
+        args,
+        render_result,
+        preview_diff,
+        result_text,
+        is_error,
+        error_message,
+        expanded,
+        cfg,
+        width,
+        env,
+        host,
+    ) {
+        return Some(diff_view);
+    }
+
+    // 2. Shell command execution payload (`args.command` on bash/powershell).
+    if args
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| !cmd.trim().is_empty())
+        && matches!(tool_name, "bash" | "powershell")
+    {
+        return Some(render_tidy_bash_body(
+            tool_name,
+            args,
+            result_text,
+            is_error,
+            error_message,
+            expanded,
+            cfg,
+            width,
+            ascii,
+            env,
+            host.theme(),
+        ));
+    }
+
+    // 3. File-content write payload (`args.content` + path).
+    if args.get("content").and_then(Value::as_str).is_some() && tool_path_arg(args).is_some() {
+        return render_tidy_write_body(
+            args,
+            detail,
+            result_text,
+            is_error,
+            error_message,
+            expanded,
+            cfg,
+            width,
+            env,
+            host,
+        );
+    }
+
+    // 4. Expanded Markdown / LaTeX file read rendering.
+    if expanded && tool_path_arg(args).or(detail).is_some() {
+        return render_tidy_read_body(
+            args,
+            detail,
+            result_text,
+            is_error,
+            expanded,
+            cfg,
+            width,
+            env,
+            host,
+        );
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_tidy_bash_body(
     tool_name: &str,
     args: &Value,
@@ -838,33 +892,25 @@ fn render_tidy_bash_body(
     {
         if cfg.highlight_bash {
             if expanded {
-                let mut cmd_lines = highlight_bash_lines(&command);
+                let mut cmd_lines = highlight_shell_lines(&command, theme);
                 let first = if cmd_lines.is_empty() {
                     Vec::new()
                 } else {
                     cmd_lines.remove(0)
                 };
                 let mut head = vec![Span::styled(prompt.to_string(), prompt_style)];
-                for s in first {
-                    head.push(Span::styled(s.text, theme.resolve_view_style(&s.style)));
-                }
+                head.extend(first);
                 if let Some(ref t) = timeout_suffix {
                     head.push(Span::styled(t.clone(), theme.fg(ThemeToken::Muted)));
                 }
                 lines.push(Line::from(head));
                 for extra in cmd_lines {
-                    let row = extra
-                        .into_iter()
-                        .map(|s| Span::styled(s.text, theme.resolve_view_style(&s.style)))
-                        .collect::<Vec<_>>();
-                    lines.push(Line::from(row));
+                    lines.push(Line::from(extra));
                 }
             } else {
                 let collapsed = collapse_bash_command(&command, COLLAPSED_COMMAND_CHARS);
                 let mut head = vec![Span::styled(prompt.to_string(), prompt_style)];
-                for s in highlight_bash_spans(&collapsed.head) {
-                    head.push(Span::styled(s.text, theme.resolve_view_style(&s.style)));
-                }
+                head.extend(highlight_shell_spans(&collapsed.head, theme));
                 if collapsed.hidden_lines > 0 || collapsed.truncated_chars {
                     let mut parts = Vec::new();
                     if collapsed.hidden_lines > 0 {

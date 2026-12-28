@@ -74,12 +74,13 @@ impl CodingContextExt for Environment {
 mod plugin_support {
     use std::path::PathBuf;
 
-    use pi_core::{AbortSignal, Environment};
-    use pi_plugin::{
+    use pi_contract::{
         AgentPluginContext, CommandContext, CommandSessionContext, InputContext,
-        PluginContextHandle, PrepareContext, ProviderCallContext, ProviderPluginContext,
-        SessionContext, SessionPluginContext, ToolContext,
+        PluginContextHandle, PrepareContext, SessionContext, SessionPluginContext, ToolContext,
     };
+    use pi_core::{AbortSignal, Environment};
+    #[cfg(feature = "provider")]
+    use pi_provider_core::{ProviderCallContext, ProviderPluginContext};
 
     use crate::{
         CodingContextExt, CodingHostContext, WorkspaceSnapshot, WorkspaceSpec, coding_environment,
@@ -105,12 +106,13 @@ mod plugin_support {
         AgentPluginContext,
         InputContext,
         SessionPluginContext,
-        ProviderPluginContext,
-        ProviderCallContext,
         PluginContextHandle,
         SessionContext,
         CommandSessionContext,
     );
+
+    #[cfg(feature = "provider")]
+    impl_coding_context!(ProviderPluginContext, ProviderCallContext);
 
     /// Constructs a standalone [`ToolContext`] bound to a single-root Coding workspace.
     pub fn standalone_tool_context(

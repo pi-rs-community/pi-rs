@@ -9,9 +9,8 @@ publish = false
 [features]
 default = []
 ratatui = [
-  "pi-plugin/ratatui",
-  "pi-plugin-manager/ratatui",
-  "pi-runtime/ratatui",
+  "dep:pi-tui-sdk",
+  "pi-agent/ratatui",
   "dep:pi-plugin-tidy",
   "dep:pi-plugin-starline",
   "pi-plugin-tidy?/ratatui",
@@ -22,62 +21,56 @@ ratatui = [
 async-trait.workspace = true
 fs2 = "0.4.3"
 pi.workspace = true
+pi-agent.workspace = true
 pi-core.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
 pi-media.workspace = true
-pi-permissions.workspace = true
-pi-plugin.workspace = true
-pi-plugin-bash.workspace = true
+pi-contract.workspace = true
+pi-provider-core.workspace = true
+pi-tui-sdk = { workspace = true, optional = true }
+pi-coding-tools.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
 pi-plugin-codemode.workspace = true
-pi-plugin-edit.workspace = true
-pi-plugin-find.workspace = true
-pi-plugin-gateways.workspace = true
-pi-plugin-grep.workspace = true
-pi-plugin-hashline-edit.workspace = true
-pi-plugin-ls.workspace = true
+pi-provider-catalog.workspace = true
 pi-plugin-manager.workspace = true
 pi-mcp.workspace = true
 pi-plugin-mcp.workspace = true
 pi-plugin-memory-hermes.workspace = true
 pi-plugin-memory.workspace = true
-pi-plugin-models.workspace = true
-pi-plugin-openai.workspace = true
-pi-plugin-powershell.workspace = true
-pi-plugin-read.workspace = true
+pi-plugin-session-search.workspace = true
+pi-wire-openai.workspace = true
 pi-plugin-schedule.workspace = true
 pi-plugin-session-transfer.workspace = true
 pi-plugin-starline = { workspace = true, optional = true }
 pi-plugin-tidy = { workspace = true, optional = true }
 pi-plugin-tool-search.workspace = true
 pi-plugin-workspace.workspace = true
-pi-plugin-write.workspace = true
-pi-runtime.workspace = true
 pi-session-jsonl.workspace = true
+pi-session-sqlite.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry = { workspace = true, features = ["flight-recorder"] }
-pi-tool-support.workspace = true
-pi-utils.workspace = true
-pi-workspace = { workspace = true, features = ["plugin", "session"] }
+pi-workspace = { workspace = true, features = ["plugin"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.21.0"
 thiserror.workspace = true
-tokio.workspace = true
-uuid = { version = "1.18.1", features = ["v7"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
+url.workspace = true
+uuid = { version = "1.18.1", features = ["v4", "v7"] }
 
 [dev-dependencies]
 axum = "0.8"
-base64 = "0.23.1"
+base64.workspace = true
+futures.workspace = true
 pi-agent.workspace = true
 pi-bench = { path = "../../crates/pi-bench" }
-pi-plugin-copilot.workspace = true
-pi-runtime.workspace = true
+pi-provider-catalog.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true
-tempfile = "3.21.0"
+reqwest.workspace = true
+tempfile.workspace = true
 
 [[bench]]
 name = "coding_startup"

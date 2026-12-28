@@ -9,14 +9,14 @@ mod tests;
 
 use std::sync::Arc;
 
-use pi_plugin::ratatui::{TuiPlugin, TuiRegisterContext};
+use pi_tui_sdk::{TuiPlugin, TuiRegisterContext};
 
 use crate::StarlinePlugin;
 
 use self::footer::{StarlineEditorHint, StarlineFooterRegion};
 
 impl TuiPlugin for StarlinePlugin {
-    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
         let launcher = ctx.overlay_launcher();
         let repaint = ctx.repaint_handle();
         if launcher.is_available() {

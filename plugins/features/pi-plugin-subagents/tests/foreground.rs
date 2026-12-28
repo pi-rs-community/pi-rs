@@ -4,21 +4,44 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
+use pi_coding_tools::find::FindPlugin;
+use pi_coding_tools::grep::GrepPlugin;
+use pi_coding_tools::ls::LsPlugin;
+use pi_coding_tools::read::ReadPlugin;
+use pi_contract::{PluginContext, PresentationMode};
 use pi_core::{ContentBlock, ModelId, ModelSpec, PluginId, ProviderId, ToolCallId, ToolResult};
-use pi_plugin::{PluginContext, PresentationMode, ProviderPlugin, ProviderRegisterContext};
-use pi_plugin_find::FindPlugin;
-use pi_plugin_grep::GrepPlugin;
-use pi_plugin_ls::LsPlugin;
-use pi_plugin_read::ReadPlugin;
 use pi_plugin_subagents::{SubagentLoaderOptions, SubagentRuntime, SubagentsPlugin};
-use pi_runtime::PiRuntime;
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_session::{
     InMemorySessionRepository, PiPluginContext, PluginContextBinding, PreparedSessionGeneration,
     RepositorySessionFactory, Session, SessionError, SessionGenerationFactory,
     SessionGenerationRequest, SessionManager, SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
-use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
+use pi_workspace::{WorkspaceSpec, workspace_environment};
+
+trait TestCreateSessionOptionsWorkspaceExt: Sized {
+    fn with_cwd(self, cwd: impl Into<std::path::PathBuf>)
+    -> Result<Self, pi_session::HistoryError>;
+}
+
+impl TestCreateSessionOptionsWorkspaceExt for pi_session::CreateSessionOptions {
+    fn with_cwd(
+        mut self,
+        cwd: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, pi_session::HistoryError> {
+        let cwd = cwd.into();
+        let encoded_cwd = pi_workspace::encode_wire_cwd(&cwd)
+            .map_err(|e| pi_session::HistoryError::InvalidPayload(e.to_string()))?;
+        self.wire_fields.insert(
+            pi_workspace::WORKSPACE_WIRE_CWD_KEY.to_string(),
+            encoded_cwd,
+        );
+        Ok(self)
+    }
+}
+
 use serde_json::{Value, json};
 
 type RecordedRuntimes = Arc<Mutex<std::collections::HashMap<String, PiRuntime>>>;
@@ -40,13 +63,13 @@ type RecordedProviders = Arc<Mutex<Vec<(usize, Arc<ScriptedProvider>)>>>;
 
 struct TestModelCatalogPlugin;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for TestModelCatalogPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("test-model-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.reasoning = true;
         context.register_model(model)
@@ -60,17 +83,17 @@ struct AbortSettlementGate {
     release: Arc<tokio::sync::Notify>,
 }
 
-#[pi_plugin::plugin]
-impl pi_plugin::Plugin for AbortSettlementGate {
+#[pi_contract::plugin]
+impl pi_contract::Plugin for AbortSettlementGate {
     fn id(&self) -> PluginId {
         PluginId::new("abort-settlement-gate")
     }
 
     async fn agent_settled(
         &self,
-        _context: pi_plugin::AgentPluginContext,
-        event: pi_plugin::AgentSettledEvent,
-    ) -> Result<(), pi_plugin::PluginError> {
+        _context: pi_contract::AgentPluginContext,
+        event: pi_contract::AgentSettledEvent,
+    ) -> Result<(), pi_contract::PluginError> {
         if event.aborted && !self.used.swap(true, Ordering::AcqRel) {
             self.entered.notify_one();
             self.release.notified().await;
@@ -241,7 +264,7 @@ async fn try_invoke(
     root: &TestSession,
     name: &str,
     input: Value,
-) -> Result<pi_core::ToolResult, pi_plugin::ToolError> {
+) -> Result<pi_core::ToolResult, pi_contract::ToolError> {
     // The fixture retains its composed runtime; production Session exposes no mutable owner.
     let runtime = root
         .runtimes
@@ -257,9 +280,9 @@ async fn try_invoke(
         .tool(name)
         .unwrap_or_else(|| panic!("missing tool {name}"));
     let (_, signal) = pi_core::AbortHandle::new();
-    let context = pi_plugin::ToolContext::with_plugin_context(
+    let context = pi_contract::ToolContext::with_plugin_context(
         signal,
-        pi_plugin::ContextParts::new(root.plugin_context(pi_plugin::PluginContextScope::Base)),
+        pi_contract::ContextParts::new(root.plugin_context(pi_contract::PluginContextScope::Base)),
     );
     tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -267,7 +290,7 @@ async fn try_invoke(
             context,
             ToolCallId::new(format!("test-{name}")),
             raw_json_value(&input),
-            pi_plugin::ToolUpdateSink::channel().0,
+            pi_contract::ToolUpdateSink::channel().0,
         ),
     )
     .await
@@ -1500,7 +1523,7 @@ async fn followup_task_preserves_narrowed_child_skills_across_turns_and_restart(
                 .plugin(subagents)
                 .plugin(ReadPlugin)
                 .plugin(GrepPlugin)
-                .system_prompt(pi_runtime::SystemPrompt::Final(
+                .system_prompt(pi_agent::SystemPrompt::Final(
                     "You are a coding assistant.\n\n<cwd>\n/repo\n</cwd>".into(),
                 ))
                 .agent_options(AgentOptions {
@@ -1876,7 +1899,10 @@ async fn pause_and_resume_agent_covers_queued_and_running_safepoint_and_interrup
         .into_iter()
         .find(|a| a.id.as_str() == queued_id)
         .expect("paused activity published");
-    assert_eq!(paused_activity.status, pi_plugin::ActivityStatus::Suspended);
+    assert_eq!(
+        paused_activity.status,
+        pi_contract::ActivityStatus::Suspended
+    );
     assert!(paused_activity.status.is_in_flight());
     assert!(!paused_activity.status.is_spinning());
 
@@ -1915,7 +1941,7 @@ async fn pause_and_resume_agent_covers_queued_and_running_safepoint_and_interrup
             .into_iter()
             .find(|a| a.id.as_str() == agent_id);
         if active.as_ref().is_some_and(|a| {
-            a.status == pi_plugin::ActivityStatus::Running
+            a.status == pi_contract::ActivityStatus::Running
                 && a.status_bar_label
                     .as_deref()
                     .is_some_and(|label| label.contains("wait_agent"))
@@ -3001,18 +3027,18 @@ async fn detached_report_dispatch_cannot_start_a_parent_turn_after_stop() {
     let providers = factory.providers.clone();
     let (manager, root) = root(factory, &directory).await;
     let context =
-        pi_plugin::ContextParts::new(root.plugin_context(pi_plugin::PluginContextScope::Base));
+        pi_contract::ContextParts::new(root.plugin_context(pi_contract::PluginContextScope::Base));
     // On this current-thread runtime the spawned dispatcher cannot run until we yield.
     context
         .session
         .send_message(
-            pi_plugin::CustomMessageInput {
+            pi_contract::CustomMessageInput {
                 custom_type: "agent_settled".into(),
                 content: pi_core::CustomMessageContent::Text("stale report".into()),
                 display: true,
                 details: None,
             },
-            pi_plugin::SendMessageOptions {
+            pi_contract::SendMessageOptions {
                 trigger_turn: Some(true),
                 deliver_as: None,
             },

@@ -336,7 +336,7 @@ The recommended setup is to register models in `<agent-dir>/models.json`:
 Environment variables in `apiKey`, headers, and other string settings are resolved only when a
 request is sent. Shell-command values prefixed with `!` run afresh on each resolution, without
 caching credentials or failures across requests. Credentials are never copied into the public
-model catalog. See the [command-backed credentials guide](plugins/providers/pi-plugin-models/README.md)
+model catalog. See the [engine & provider architecture](docs/architecture/engine.md)
 for external credential helpers, timeout behavior, and configuration guidance.
 
 Custom routes support eight wire APIs: `openai-completions`, `openai-responses`,
@@ -533,7 +533,7 @@ project explicitly from the CLI:
 pi --cwd /path/to/project --approve curator run --scope project --dry-run
 ```
 
-See [the memory architecture](docs/architecture.md#memory-systems) for review policy and safeguards.
+See [the memory & plugins architecture](docs/architecture/plugins.md) for review policy and safeguards.
 
 ## Scheduled prompts
 
@@ -552,7 +552,7 @@ idle with no queued input and run in fresh isolated sessions without the parent 
 Global storage is the default; project storage requires trust. Both scopes run only jobs matching
 the open cwd. Closing all matching sessions stops execution; this is not an OS background service.
 Missed intervals coalesce rather than replaying a backlog, and uncertain interrupted attempts are
-not automatically retried. See [the scheduling guide](plugins/features/pi-plugin-schedule/README.md)
+not automatically retried. See [the scheduling guide](domains/coding/plugins/features/pi-plugin-schedule/README.md)
 for time zones, limits, storage, and recovery behavior.
 
 ## Computer Use
@@ -723,7 +723,7 @@ Notes:
 | `e2e`                                      | In-process runtime acceptance and example projects                                             |
 
 Dependencies point inward: core contracts do not own terminal behavior, filesystem discovery,
-session storage, or vendor routing policy. See [docs/architecture.md](docs/architecture.md) for hook
+session storage, or vendor routing policy. See [docs/architecture/README.md](docs/architecture/README.md) for hook
 ordering, persistence invariants, and the detailed design.
 
 ## Development and validation

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use pi_coding::ProjectTrustService;
-use pi_daemon_kernel::{AccessProfile, DaemonHomeMemory, RunOutboxContext};
+use pi_daemon_store::{AccessProfile, DaemonHomeMemory, RunOutboxContext};
 use pi_settings::DefaultProjectTrust;
 use pi_workspace::{WorkspaceRoot, WorkspaceRootId, WorkspaceSpec};
 
@@ -11,7 +11,7 @@ use super::workspace_tool::{
     DaemonSessionState, DaemonWorkspaceState, PersistedDaemonWorkspaceState, WorkspaceEnterMode,
     build_isolated_worktree_spec,
 };
-use super::worktrees::{ManagedWorktree, ManagedWorktreeService};
+use pi_workspace::worktrees::{ManagedWorktree, ManagedWorktreeService};
 
 fn run_git_test(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -233,7 +233,7 @@ fn effective_run_context_updates_allowed_attachment_roots_for_owner() {
         Vec::new(),
         None,
     );
-    let thread = pi_plugin::channel::ThreadKey::new("local-webhook", "dm-owner");
+    let thread = pi_channel_sdk::ThreadKey::new("local-webhook", "dm-owner");
     owner_state.set_run_context(Some(RunOutboxContext::conversational(thread.clone())), 0);
 
     let before = owner_state.effective_run_context().unwrap();
@@ -291,13 +291,11 @@ fn effective_run_context_updates_allowed_attachment_roots_for_owner() {
 async fn personal_notes_allow_writes_inside_readonly_repo_while_blocking_symlink_escape_and_plan_mode()
  {
     use axum::response::IntoResponse;
+    use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey};
     use pi_coding::{Config, Features};
-    use pi_daemon_kernel::{
+    use pi_daemon_store::{
         DaemonHomeMemory, DaemonStore, DurableInbox, OwnerPermissionMode, PairingService,
         PrivateDaemonDir,
-    };
-    use pi_plugin::channel::{
-        ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
     };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -434,7 +432,7 @@ async fn personal_notes_allow_writes_inside_readonly_repo_while_blocking_symlink
     std::os::unix::fs::symlink(repo.join("src/lib.rs"), &escape_note).unwrap();
     assert_eq!(
         home.classify_candidate_path(&repo, &escape_note.to_string_lossy()),
-        pi_daemon_kernel::DaemonHomePathKind::Outside
+        pi_daemon_store::DaemonHomePathKind::Outside
     );
 
     let store = DaemonStore::open(&daemon_dir).unwrap();
@@ -535,12 +533,10 @@ async fn personal_notes_allow_writes_inside_readonly_repo_while_blocking_symlink
 async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainworms_and_disables_hermes_tools()
  {
     use axum::response::IntoResponse;
+    use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey};
     use pi_coding::{Config, Features};
-    use pi_daemon_kernel::{
+    use pi_daemon_store::{
         DaemonHomeMemory, DaemonStore, DurableInbox, PairingService, PrivateDaemonDir,
-    };
-    use pi_plugin::channel::{
-        ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
     };
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -859,7 +855,7 @@ async fn daemon_prefix_loads_readonly_soul_user_and_instructions_blocks_brainwor
 
 #[test]
 fn persona_blocks_threat_or_invisible_payloads_even_when_prefixed_with_blocked_marker() {
-    use pi_daemon_kernel::{DaemonHomeMemory, PrivateDaemonDir};
+    use pi_daemon_store::{DaemonHomeMemory, PrivateDaemonDir};
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -939,12 +935,10 @@ async fn poll_idle_dream_revalidates_predicates_after_acquiring_dream_lock() {
     use std::sync::{Arc, RwLock};
     use std::time::{Duration, UNIX_EPOCH};
 
+    use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey};
     use pi_coding::{Config, Features};
-    use pi_daemon_kernel::{
+    use pi_daemon_store::{
         DaemonStore, DreamingConfig, DurableInbox, PairingService, PrivateDaemonDir,
-    };
-    use pi_plugin::channel::{
-        ChannelPrincipal, InboundEnvelope, InboundKind, ReplyPolicy, ThreadKey,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -1312,12 +1306,12 @@ fn signal_playbook_validation_rejects_traversal_symlinks_loose_perms_and_oversiz
 
 #[test]
 fn signal_wake_prompt_escapes_fence_attributes_and_enforces_8k_item_and_24k_batch_utf8_bounds() {
-    use pi_daemon_kernel::{
+    use pi_channel_sdk::{
+        ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
+    };
+    use pi_daemon_store::{
         OwnerPermissionMode, SignalDispatch, SignalExecutionPolicy, SignalOutputTarget,
         SignalPlaybook, SignalReplyPolicy, SignalWorkspaceAccess,
-    };
-    use pi_plugin::channel::{
-        ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -1339,7 +1333,7 @@ fn signal_wake_prompt_escapes_fence_attributes_and_enforces_8k_item_and_24k_batc
         extra_deny: Vec::new(),
         extra_ask: Vec::new(),
         allow_read_only: Vec::new(),
-        isolation: pi_daemon_kernel::SignalIsolation::Standard,
+        isolation: pi_daemon_store::SignalIsolation::Standard,
         model: None,
         escalate_to_rule: None,
         reply_policy: SignalReplyPolicy::SilentUnlessActionable,
@@ -1464,15 +1458,15 @@ async fn workspace_enter_and_thread_context_enforce_signal_ceilings_and_restore_
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use pi_daemon_kernel::{
-        OwnerPermissionMode, PermissionConfig, SignalDispatch, SignalExecutionPolicy,
-        SignalOutputTarget, SignalReplyPolicy, SignalWorkspaceAccess,
-    };
-    use pi_plugin::channel::{
+    use pi_channel_sdk::{
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal,
         OutboundDelivery, OutboundReceipt, ThreadContextMessage, ThreadKey,
     };
-    use pi_plugin::{AbortHandle, AbortSignal, Tool, ToolCallId, ToolContext, ToolUpdateSink};
+    use pi_contract::{AbortHandle, AbortSignal, Tool, ToolCallId, ToolContext, ToolUpdateSink};
+    use pi_daemon_store::{
+        OwnerPermissionMode, PermissionConfig, SignalDispatch, SignalExecutionPolicy,
+        SignalOutputTarget, SignalReplyPolicy, SignalWorkspaceAccess,
+    };
     use pi_plugin_workspace::WorkspaceSpec;
 
     struct TestChannel(Mutex<HashMap<ThreadKey, Vec<ThreadContextMessage>>>);
@@ -1579,14 +1573,14 @@ async fn workspace_enter_and_thread_context_enforce_signal_ceilings_and_restore_
         source_label: None,
         source_thread: src_thread.clone(),
         dispatch: SignalDispatch::Wake,
-        forward_level: pi_plugin::channel::OutboundLevel::Digest,
+        forward_level: pi_channel_sdk::OutboundLevel::Digest,
         permission_mode: OwnerPermissionMode::Default,
         workspace_access: SignalWorkspaceAccess::None,
         allowed_workspace: Some("repo-a".to_owned()),
         extra_deny: Vec::new(),
         extra_ask: Vec::new(),
         allow_read_only: Vec::new(),
-        isolation: pi_daemon_kernel::SignalIsolation::Standard,
+        isolation: pi_daemon_store::SignalIsolation::Standard,
         model: None,
         escalate_to_rule: None,
         reply_policy: SignalReplyPolicy::SilentUnlessActionable,
@@ -1941,8 +1935,8 @@ fn test_daemon_wakeup_injects_wiki_index_and_migrates_legacy_daemon_home() {
     )
     .unwrap();
 
-    let priv_dir = pi_daemon_kernel::PrivateDaemonDir::open(&agent_dir).unwrap();
-    let store = pi_daemon_kernel::DaemonStore::open(&priv_dir).unwrap();
+    let priv_dir = pi_daemon_store::PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = pi_daemon_store::DaemonStore::open(&priv_dir).unwrap();
     let config = pi_coding::Config::new(dir.path().to_path_buf(), agent_dir);
     let runner = super::DaemonSessionRunner::new(config, store).unwrap();
 

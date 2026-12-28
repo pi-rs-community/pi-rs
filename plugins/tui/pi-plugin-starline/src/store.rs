@@ -1,13 +1,13 @@
 //! Optional, domain-neutral settings persistence port for [`crate::StarlinePlugin`], backed by the
-//! shared layered JSON settings store in [`pi_tui_support::store`].
+//! shared layered JSON settings store in [`pi_tui_kit::store`].
 
 use std::path::PathBuf;
 
 use pi_core::Environment;
-use pi_tui_support::store::{FileScopedJsonStore, InMemoryScopedJsonStore};
+use pi_tui_kit::store::{FileScopedJsonStore, InMemoryScopedJsonStore};
 use serde_json::Value;
 
-pub use pi_tui_support::store::{
+pub use pi_tui_kit::store::{
     ScopedSettingsStore as StarlineSettingsStore, SettingsScopeInfo as StarlineSettingsScopeInfo,
 };
 
@@ -15,7 +15,7 @@ pub(crate) fn merge_settings_values(
     base: Option<&Value>,
     overlay: Option<&Value>,
 ) -> Option<Value> {
-    pi_tui_support::store::merge_json_values(base, overlay)
+    pi_tui_kit::store::merge_json_values(base, overlay)
 }
 
 /// Thread-safe in-memory [`StarlineSettingsStore`] for programmable embedders and tests.

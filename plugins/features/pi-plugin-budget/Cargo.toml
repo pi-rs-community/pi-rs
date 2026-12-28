@@ -18,14 +18,15 @@ required-features = ["native"]
 [features]
 default = []
 sqlite = ["dep:rusqlite"]
-native = ["pi-plugin/native", "sqlite"]
+native = ["dep:pi-plugin-manager", "sqlite"]
 
 [dependencies]
 async-trait.workspace = true
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 pi-core.workspace = true
-pi-plugin.workspace = true
+pi-contract.workspace = true
+pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["abi"] }
 rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
 schemars.workspace = true
 serde.workspace = true
@@ -34,7 +35,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 pi-agent.workspace = true
-pi-runtime.workspace = true
 pi-session.workspace = true
 pi-test-support = { path = "../../../crates/pi-test-support" }
 tempfile = "3.21.0"

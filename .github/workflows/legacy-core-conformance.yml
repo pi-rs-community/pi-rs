@@ -37,12 +37,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout pi-rs candidate commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
       - name: Checkout pinned Legacy Pi oracle
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ env.LEGACY_ORACLE_REPO }}
           ref: ${{ env.LEGACY_ORACLE_COMMIT }}
@@ -52,11 +52,15 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.22.3
+
+      - name: Install pinned pyte for Unix PTY conformance
+        if: matrix.platform != 'windows'
+        run: python3 -m pip install --break-system-packages pyte==0.8.2
 
       - name: Install and build pinned Legacy Pi offline
         working-directory: legacy/pi
@@ -89,12 +93,13 @@ jobs:
           env -u PI_RS_NATIVE_BINDING node --test --test-concurrency=1 \
             conformance/legacy-pi-core/test/{C01-launch-trust,C02-01,C02-agent-turn,C03-tools,C04-persistence,C04-navigation-recovery,C05-model-routing,C05-provider-auth,C05-provider-families,C06-prompts,C06-resources,C07-load-hooks,C07-patches-provider,C07-extension-ui,C07-reload-retirement,C07-exit-cleanup,C08-configured,C08-http-recovery,C08-oauth,C08-dynamic,C09-print-ndjson,C09-rpc,C09-acp,C11-lifecycle,C12-host-selection,C12-release}.test.mjs
           if [ "${{ matrix.platform }}" != "windows" ]; then
+            python3 -c "import pyte"
             env -u PI_RS_NATIVE_BINDING python3 -m unittest -v \
               conformance/legacy-pi-core/test/C10_tui_test.py
           fi
 
       - name: Upload immutable platform shard receipts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: legacy-core-shard-${{ matrix.platform }}
           path: .eval/project-checks/legacy-pi-core/shards/shard-${{ matrix.platform }}
@@ -105,15 +110,15 @@ jobs:
     needs: shard
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.22.3
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: legacy-core-shard-*
           path: .eval/project-checks/legacy-pi-core/shards

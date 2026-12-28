@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use pi_channel_sdk::{
+    ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ReplyPolicy, ThreadKey,
+};
 use pi_coding::{Config, Features, ProductSessionFactory, ProjectTrustService};
 use pi_daemon::{
     DaemonSessionRunner, DaemonStore, DurableInbox, DurableOutbox, ManagedWorktreeService,
     PairingService, PrivateDaemonDir,
 };
 use pi_mcp::{McpOAuthCredentialStore, McpOAuthTokens};
-use pi_plugin::channel::{
-    ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ReplyPolicy, ThreadKey,
-};
 use pi_session::SessionManager;
 use pi_settings::{DefaultProjectTrust, SettingsManager};
 use serde_json::{Value, json};
@@ -580,8 +580,8 @@ async fn daemon_session_skips_configured_js_extensions_with_warning_instead_of_f
 #[tokio::test]
 async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_owner_approval_decision()
  {
+    use pi_channel_sdk::ApprovalAction;
     use pi_daemon::GlobalTimerTicker;
-    use pi_plugin::channel::ApprovalAction;
     use std::time::Duration;
 
     let temp = tempfile::tempdir().unwrap();
@@ -685,7 +685,7 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
     )
     .unwrap();
 
-    let t0 = pi_utils::time::unix_timestamp_ms();
+    let t0 = pi_core::time::unix_timestamp_ms();
 
     // 1. Owner prompt schedules a `follow_up`.
     inbox
@@ -708,7 +708,7 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
     runner.execute_claim(claim1).await.unwrap();
 
     // 2. Fast-forward 35s: `CodingTimerSource` claims the due `follow_up` job and holds its OS flock lease.
-    let t1 = pi_utils::time::unix_timestamp_ms() + 35_000;
+    let t1 = pi_core::time::unix_timestamp_ms() + 35_000;
     let tick_report = ticker.tick_once(t1).unwrap();
     assert_eq!(tick_report.claimed_from_source, 1);
     assert_eq!(tick_report.enqueued, 1);
@@ -786,8 +786,8 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
 
 #[tokio::test]
 async fn warm_cached_session_refreshes_approval_clock_and_workspace_across_wakes_and_promotion() {
+    use pi_channel_sdk::ApprovalAction;
     use pi_daemon::DEFAULT_PENDING_APPROVAL_TTL_MS;
-    use pi_plugin::channel::ApprovalAction;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -878,7 +878,7 @@ async fn warm_cached_session_refreshes_approval_clock_and_workspace_across_wakes
         .unwrap()
         .with_permission_mode(pi_daemon::OwnerPermissionMode::Default);
 
-    let t1 = pi_utils::time::unix_timestamp_ms();
+    let t1 = pi_core::time::unix_timestamp_ms();
     inbox
         .admit(
             InboundEnvelope::new(
@@ -1715,7 +1715,7 @@ async fn warm_cached_thread_denies_background_cron_creation_then_reopens_as_user
 #[tokio::test]
 async fn inbound_image_attachments_reach_multimodal_provider_and_retain_owner_file_hints() {
     use base64::Engine as _;
-    use pi_plugin::channel::InboundAttachment;
+    use pi_channel_sdk::InboundAttachment;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -1797,7 +1797,8 @@ async fn inbound_image_attachments_reach_multimodal_provider_and_retain_owner_fi
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
 
-    let live_events: Arc<Mutex<Vec<pi_daemon::DaemonLiveEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let live_events: Arc<Mutex<Vec<Arc<pi_rpc::schema::RpcEventFrame>>>> =
+        Arc::new(Mutex::new(Vec::new()));
     let live_events_sink = Arc::clone(&live_events);
 
     let runner = DaemonSessionRunner::new(cfg, store.clone()).unwrap();
@@ -1872,12 +1873,17 @@ async fn inbound_image_attachments_reach_multimodal_provider_and_retain_owner_fi
     // Check `RunStarted` live event carried thread + reply_to_message_id.
     {
         let recorded = live_events.lock().unwrap();
-        let started = recorded.iter().find_map(|ev| match ev {
-            pi_daemon::DaemonLiveEvent::RunStarted {
+        let started = recorded.iter().find_map(|ev| match &ev.event {
+            pi_rpc::schema::RpcStreamEvent::RunStarted {
                 thread,
                 reply_to_message_id,
                 ..
-            } => Some((thread.clone(), reply_to_message_id.clone())),
+            } => {
+                let parsed = thread
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value::<ThreadKey>(v.clone()).ok());
+                Some((parsed, reply_to_message_id.clone()))
+            }
             _ => None,
         });
         assert_eq!(
@@ -2141,7 +2147,7 @@ async fn owner_outbox_attachments_include_active_workspace_after_workspace_enter
 
 #[tokio::test]
 async fn settings_permissions_rules_and_remember_rule_button_persist_to_settings_json() {
-    use pi_plugin::channel::ApprovalAction;
+    use pi_channel_sdk::ApprovalAction;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
@@ -2662,4 +2668,315 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
         "expected circuit-breaker digest mentioning restart limit, got: {}",
         latest_outbox.body
     );
+}
+
+struct ShutdownCountingJsHost {
+    shutdown_count: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl pi_js_plugin::JsCallbackDispatcher for ShutdownCountingJsHost {
+    async fn invoke(
+        &self,
+        invocation: pi_js_plugin::JsInvocation,
+        _context: pi_contract::PluginContextHandle,
+    ) -> Result<Value, pi_js_plugin::JsCallbackError> {
+        if invocation.callback_id == "cb-session-shutdown" {
+            self.shutdown_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(Value::Null)
+    }
+}
+
+#[async_trait::async_trait]
+impl pi_js_plugin::JsPluginHost for ShutdownCountingJsHost {
+    async fn prepare_generation(
+        &self,
+        _request: pi_js_plugin::JsGenerationRequest,
+    ) -> Result<pi_js_plugin::JsGenerationManifest, pi_js_plugin::JsCallbackError> {
+        Ok(serde_json::from_value(json!({
+            "generationId": format!("gen-{}", uuid::Uuid::now_v7()),
+            "dynamicHooks": false,
+            "sessionPlugins": [{
+                "id": "shutdown-tracker",
+                "hooks": [{
+                    "name": "session_shutdown",
+                    "callbackId": "cb-session-shutdown"
+                }]
+            }]
+        }))
+        .unwrap())
+    }
+}
+
+#[tokio::test]
+async fn interactive_gateway_session_supports_reload_fork_and_runs_shutdown_hooks() {
+    use pi_daemon::{CreateInteractiveSessionRequest, InteractiveSessionManager, SessionKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let agent_dir = tmp.path().join("agent");
+    init_git_repo_with_files(&repo_dir, &[("README.md", "# test\n")], "init");
+    fs::create_dir_all(&agent_dir).unwrap();
+
+    let provider = MockOpenAiServer::start(vec![ScriptedTurn::Reply("hello back")]).await;
+    write_models_json(&agent_dir, &provider.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let js_host = Arc::new(ShutdownCountingJsHost {
+        shutdown_count: AtomicUsize::new(0),
+    });
+    let runner = Arc::new(
+        DaemonSessionRunner::new(cfg, store)
+            .unwrap()
+            .with_js_plugin_host(Arc::clone(&js_host) as Arc<dyn pi_js_plugin::JsPluginHost>),
+    );
+    let interactive = InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner));
+
+    let entry = interactive
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_dir.clone(),
+            workspace_preset: None,
+            model: None,
+            permission_mode: None,
+            additional_directories: Vec::new(),
+            session_kind: SessionKind::Main,
+            parent_session_id: None,
+        })
+        .await
+        .expect("create interactive session");
+
+    let prompt_resp = entry
+        .send_rpc_command(
+            json!({"type": "prompt", "message": "hello"}),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("prompt command");
+    assert_eq!(
+        prompt_resp.get("success").and_then(Value::as_bool),
+        Some(true),
+        "prompt failed: {prompt_resp}"
+    );
+    for _ in 0..100 {
+        if entry.is_idle() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(entry.is_idle(), "interactive session should settle to idle");
+
+    // 1. Reload must succeed (requires live SessionManagerInner backing Weak<SessionManagerInner>).
+    entry
+        .session()
+        .reload()
+        .await
+        .expect("managed interactive session must support reload");
+
+    // 2. Fork via RPC must succeed.
+    let fork_msgs = entry
+        .send_rpc_command(json!({"type": "get_fork_messages"}), Duration::from_secs(5))
+        .await
+        .expect("get_fork_messages");
+    let first_entry_id = fork_msgs["data"]["messages"][0]["entryId"]
+        .as_str()
+        .expect("forkable user entryId")
+        .to_owned();
+    let fork_resp = entry
+        .send_rpc_command(
+            json!({"type": "fork", "entryId": first_entry_id}),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("fork command");
+    assert_eq!(
+        fork_resp.get("success").and_then(Value::as_bool),
+        Some(true),
+        "fork failed on interactive session: {fork_resp}"
+    );
+
+    // 3. Closing/deleting the session must run `close_session` and fire `session_shutdown`.
+    let before_delete = js_host.shutdown_count.load(Ordering::SeqCst);
+    let deleted = interactive
+        .delete_session(entry.session_id())
+        .await
+        .expect("delete session");
+    assert!(deleted);
+    assert_eq!(
+        js_host.shutdown_count.load(Ordering::SeqCst),
+        before_delete + 1,
+        "deleting interactive session must invoke close_session and run session_shutdown hook"
+    );
+    runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn displaced_signal_handoff_closes_session_in_owner_manager() {
+    use pi_channel_sdk::{
+        ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundReceipt,
+    };
+    use pi_contract::{AbortSignal, Environment, PrepareContext};
+    use pi_daemon::{OutboxDispatcher, OutboxEnqueueRequest, OutboxTarget, SignalHandoffMetadata};
+
+    struct FixedReceiptChannel;
+    #[async_trait::async_trait]
+    impl ChannelPlugin for FixedReceiptChannel {
+        type Options = ();
+        fn channel_id(&self) -> &str {
+            "feishu"
+        }
+        async fn start(
+            &self,
+            _ctx: pi_channel_sdk::ChannelRuntimeContext,
+            _signal: AbortSignal,
+        ) -> Result<(), pi_contract::PluginError> {
+            Ok(())
+        }
+        async fn deliver(
+            &self,
+            _item: OutboundDelivery,
+            _signal: AbortSignal,
+        ) -> Result<OutboundReceipt, ChannelDeliveryError> {
+            Ok(OutboundReceipt::with_message_id("om_handoff_card_1"))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let agent_dir = tmp.path().join("agent");
+    init_git_repo_with_files(&repo_dir, &[("README.md", "# test\n")], "init");
+    fs::create_dir_all(&agent_dir).unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("dm reply"),
+        ScriptedTurn::Reply("signal reply"),
+    ])
+    .await;
+    write_models_json(&agent_dir, &provider.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let dm_thread = ThreadKey::thread("feishu", "oc_owner_dm", "om_handoff_card_1");
+    let signal_thread = ThreadKey::thread("feishu", "oc_sig_group", "bucket_sig_1");
+    pairing
+        .bind_owner("feishu", "owner-alice", &dm_thread, true, 1_000)
+        .unwrap();
+
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing);
+
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
+
+    // Populate an active cached session on `dm_thread`.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                dm_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "existing dm session".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("dm-init"),
+            1_100,
+        )
+        .unwrap();
+    let dm_claim = inbox.claim_next_ready(1_100, 4).unwrap().unwrap();
+    let _dm_out = runner.execute_claim(dm_claim).await.unwrap();
+
+    // Populate a second active cached session on `signal_thread`.
+    inbox
+        .admit(
+            InboundEnvelope::new(
+                signal_thread.clone(),
+                ChannelPrincipal::new("owner-alice"),
+                InboundKind::Prompt {
+                    text: "signal wake".to_owned(),
+                    attachments: Vec::new(),
+                    workspace_hint: None,
+                    reply_policy: ReplyPolicy::Conversational,
+                },
+            )
+            .with_dedupe_key("sig-init"),
+            1_200,
+        )
+        .unwrap();
+    let sig_claim = inbox.claim_next_ready(1_200, 4).unwrap().unwrap();
+    let sig_out = runner.execute_claim(sig_claim).await.unwrap();
+    assert_eq!(runner.owner_active_session_count(), 2);
+
+    // Dispatch outbox handoff card on `feishu:oc_owner_dm` with message id `om_handoff_card_1`.
+    outbox
+        .enqueue(
+            OutboxEnqueueRequest {
+                delivery_id: None,
+                target: OutboxTarget::thread(ThreadKey::new("feishu", "oc_owner_dm")),
+                level: OutboundLevel::Urgent,
+                title: None,
+                body: "signal card".to_owned(),
+                reply_to_message_id: None,
+                approval_id: None,
+                actions: Vec::new(),
+                attachments: Vec::new(),
+                control_panel: None,
+                topic_key: None,
+                workspace: None,
+                source_session_id: Some(sig_out.session_id.clone()),
+                signal_handoff: Some(SignalHandoffMetadata {
+                    rule_id: "rule-1".to_owned(),
+                    signal_thread: signal_thread.clone(),
+                    coalesce_key: None,
+                }),
+            },
+            1_300,
+        )
+        .unwrap();
+    let prep = PrepareContext::new(Environment::empty());
+    let driver = ChannelPluginDriver::prepare(
+        &prep,
+        vec![pi_channel_sdk::ChannelPluginFactory::pinned(Arc::new(
+            FixedReceiptChannel,
+        ))],
+    )
+    .unwrap();
+    OutboxDispatcher::new(outbox.clone())
+        .dispatch_due(&driver, 1_310)
+        .await
+        .unwrap();
+
+    let handoff = runner
+        .signal_rule_store()
+        .lookup_handoff("feishu", "oc_owner_dm", "om_handoff_card_1")
+        .unwrap()
+        .expect("persisted handoff");
+
+    runner
+        .transfer_signal_handoff_to_dm_thread(&dm_thread, &handoff, 1_400)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        runner.owner_active_session_count(),
+        1,
+        "displaced dm_thread session must be closed in owner_manager rather than leaked"
+    );
+    runner.shutdown().await.unwrap();
 }

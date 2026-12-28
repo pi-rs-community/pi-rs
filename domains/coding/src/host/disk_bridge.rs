@@ -2,6 +2,8 @@
 //! `auth.json`, `workspaces.json`, and `.pi/mcp.json` from disk and feeds
 //! pure values/traits into the SDK.
 
+use pi_provider_core::ProviderFrozenRegistriesExt;
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,7 +20,6 @@ use pi_plugin_mcp::{
     McpSessionCache, McpToolSelectionBinding, PreparedMcpSessionGeneration, build_mcp_client_auth,
     filtered_restored_mcp_selection, supervise_mcp_library,
 };
-use pi_plugin_openai::CodexCredentials;
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WORKSPACES_SCHEMA_FILE_NAME, WorkspaceConfig,
     WorkspaceContextFile, WorkspacePlugin, WorkspaceRootEntry, WorkspacesDocument,
@@ -26,6 +27,7 @@ use pi_plugin_workspace::{
     workspace_preset_metadata, workspaces_json_schema,
 };
 use pi_settings::SettingsValues;
+use pi_wire_openai::CodexCredentials;
 
 use crate::auth::FileCredentialRepository;
 use crate::host::settings::{codex_transport_options, provider_transport_config};
@@ -38,6 +40,20 @@ pub(crate) fn load_provider_catalog_config(
     settings: &SettingsValues,
     shared_transport: Option<Arc<dyn pi::provider::HttpTransport>>,
 ) -> ProviderCatalogConfig {
+    load_provider_catalog_config_with_codex(
+        config,
+        settings,
+        shared_transport,
+        CodexCredentials::discover(),
+    )
+}
+
+pub(crate) fn load_provider_catalog_config_with_codex(
+    config: &Config,
+    settings: &SettingsValues,
+    shared_transport: Option<Arc<dyn pi::provider::HttpTransport>>,
+    codex_credentials: CodexCredentials,
+) -> ProviderCatalogConfig {
     let env_lookup = process_env_lookup();
     let transport_config = provider_transport_config(settings).with_env_overrides(&env_lookup);
     let mut catalog = ProviderCatalogConfig::new(FileCredentialRepository::new(&config.agent_dir))
@@ -45,7 +61,7 @@ pub(crate) fn load_provider_catalog_config(
         .with_primary_provider(config.provider.clone())
         .with_primary_base_url(config.base_url.clone())
         .with_primary_api_key(config.api_key.clone())
-        .with_codex_credentials(CodexCredentials::discover())
+        .with_codex_credentials(codex_credentials)
         .with_transport_config(transport_config)
         .with_codex_transport_options(codex_transport_options(settings))
         .with_http_proxy(settings.http_proxy.clone())
@@ -60,14 +76,14 @@ pub(crate) fn load_provider_catalog_config(
         let dir = writer_dir.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+                let _ = pi_provider_catalog::gateways::radius::write_models_store_all_models(
                     &dir,
                     &provider_id,
                     &models,
                 );
             });
         } else {
-            let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+            let _ = pi_provider_catalog::gateways::radius::write_models_store_all_models(
                 &dir,
                 &provider_id,
                 &models,
@@ -96,7 +112,7 @@ pub(crate) fn load_provider_catalog_config(
 pub(crate) fn persist_refreshed_catalog_caches(agent_dir: &Path, builtins: &BuiltinProviderSet) {
     if !builtins.refreshed_radius_all_models().is_empty() {
         for (provider_id, models) in builtins.refreshed_radius_all_models() {
-            let _ = pi_plugin_gateways::radius::write_models_store_all_models(
+            let _ = pi_provider_catalog::gateways::radius::write_models_store_all_models(
                 agent_dir,
                 provider_id,
                 models,
@@ -105,7 +121,7 @@ pub(crate) fn persist_refreshed_catalog_caches(agent_dir: &Path, builtins: &Buil
         return;
     }
     for (provider_id, models) in builtins.refreshed_radius_models() {
-        let _ = pi_plugin_gateways::radius::write_models_store_chat_models(
+        let _ = pi_provider_catalog::gateways::radius::write_models_store_chat_models(
             agent_dir,
             provider_id,
             models,
@@ -169,7 +185,7 @@ pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<S
         .map(|meta| ModelsJsonStamp::from_metadata(&meta));
     let mut gateways = BTreeMap::from([(
         "radius".to_owned(),
-        pi_plugin_gateways::radius::radius_gateway_url(),
+        pi_provider_catalog::gateways::radius::radius_gateway_url(),
     )]);
     let Some(stamp) = stamp else {
         return gateways;
@@ -187,14 +203,14 @@ pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<S
         }
     }
     let mut extra = BTreeMap::new();
-    if let Ok(models) = pi_plugin_models::ModelsPlugin::load_with_transport(
-        pi_plugin_models::ModelsPluginOptions::for_agent_dir(agent_dir),
+    if let Ok(models) = pi_provider_catalog::models::ModelsPlugin::load_with_transport(
+        pi_provider_catalog::models::ModelsPluginOptions::for_agent_dir(agent_dir),
         Arc::new(OfflineNoopTransport),
     ) {
         for (id, _, base_url) in models.radius_oauth_providers() {
             extra.insert(
                 id.to_string(),
-                pi_plugin_gateways::radius::gateway_from_base_url(&base_url),
+                pi_provider_catalog::gateways::radius::gateway_from_base_url(&base_url),
             );
         }
     }
@@ -212,18 +228,28 @@ pub(crate) fn configured_radius_gateways_on_disk(agent_dir: &Path) -> BTreeMap<S
 }
 
 fn load_radius_models_cache(agent_dir: &Path) -> BTreeMap<String, Vec<pi_core::AnyModelSpec>> {
-    pi_plugin_gateways::radius::read_all_models_store_all_models(agent_dir)
+    pi_provider_catalog::gateways::radius::read_all_models_store_all_models(agent_dir)
 }
 
 /// Supplies Coding's durable `<agent_dir>/mcp-auth.json` store and `<agent_dir>/auth.json`
 /// provider credentials to MCP generations and CLI management commands.
 pub fn mcp_client_auth(agent_dir: &Path) -> McpClientAuth {
     let dir = agent_dir.to_path_buf();
+    let credentials: Arc<dyn CredentialRepository> = FileCredentialRepository::new(agent_dir);
+    let env_lookup = process_env_lookup();
     build_mcp_client_auth(
-        FileCredentialRepository::new(agent_dir),
         McpOAuthCredentialStore::new(agent_dir.join("mcp-auth.json")),
-        Arc::new(move || configured_radius_gateways_on_disk(&dir)),
-        Some(process_env_lookup()),
+        Arc::new(move |provider| {
+            let gateways = configured_radius_gateways_on_disk(&dir);
+            pi_provider_catalog::builtin_credential_source_with_precedence(
+                credentials.clone(),
+                &gateways,
+                Some(env_lookup.clone()),
+                provider,
+                None,
+                pi_provider_core::CredentialPrecedence::StoredFirst,
+            )
+        }),
     )
 }
 
@@ -785,7 +811,7 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         }
     };
 
-    let models_plugin = match pi_plugin_models::ModelsPlugin::load_with_transport(
+    let models_plugin = match pi_provider_catalog::models::ModelsPlugin::load_with_transport(
         providers.model_options(&catalog_config),
         offline_transport,
     ) {
@@ -796,13 +822,13 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         }
     };
 
-    struct OfflineProviderSink(Vec<Arc<dyn pi_plugin::ProviderPlugin>>);
+    struct OfflineProviderSink(Vec<Arc<dyn pi_provider_core::ProviderPlugin>>);
 
     impl pi::providers::catalog::ProviderPluginSink for OfflineProviderSink {
         fn register_provider<F, P>(mut self, factory: F) -> Self
         where
             F: Fn() -> P + Send + Sync + 'static,
-            P: pi_plugin::ProviderPlugin + 'static,
+            P: pi_provider_core::ProviderPlugin + 'static,
         {
             self.0.push(Arc::new(factory()));
             self
@@ -811,7 +837,7 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         fn try_register_provider<F, P, E>(mut self, factory: F) -> Self
         where
             F: Fn() -> Result<P, E> + Send + Sync + 'static,
-            P: pi_plugin::ProviderPlugin + 'static,
+            P: pi_provider_core::ProviderPlugin + 'static,
             E: std::fmt::Display,
         {
             if let Ok(plugin) = factory() {
@@ -826,19 +852,19 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         sink.0.push(Arc::new(models_plugin));
     }
 
-    let frozen = match pi_plugin::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0)
-    {
-        Ok((_, _, frozen)) => frozen,
-        Err(error) => {
-            diagnostics.push(error.to_string());
-            return OfflineModelCatalogSnapshot {
-                default_provider: settings.values.default_provider.clone(),
-                default_model: settings.values.default_model.clone(),
-                diagnostics,
-                ..OfflineModelCatalogSnapshot::default()
-            };
-        }
-    };
+    let frozen =
+        match pi_contract::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0) {
+            Ok((_, _, frozen)) => frozen,
+            Err(error) => {
+                diagnostics.push(error.to_string());
+                return OfflineModelCatalogSnapshot {
+                    default_provider: settings.values.default_provider.clone(),
+                    default_model: settings.values.default_model.clone(),
+                    diagnostics,
+                    ..OfflineModelCatalogSnapshot::default()
+                };
+            }
+        };
 
     let available = frozen.model_runtime().available_models();
     let entries: Vec<OfflineModelCatalogEntry> = available

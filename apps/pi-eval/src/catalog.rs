@@ -9,6 +9,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_coding_eval::{CodingEvalCase, CodingEvalSystemPrompt, CodingEvalVariant};
+use pi_contract::{
+    DirectCompletionRequest, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
+};
 use pi_core::{
     ContentBlock, Message, ModelId, ModelInput, ModelSelection, PluginId, ProviderId, StopReason,
     ThinkingLevel, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec, UserMessage,
@@ -16,9 +19,6 @@ use pi_core::{
 use pi_eval::{
     EvalCase, EvalComparisonDefinition, EvalGrade, EvalGrader, EvalLimits, EvalObservation,
     EvalStep, EvalTranscriptEvent, ExactOutputGrader, JsonSubmissionGrader, JsonSubmissionPlugin,
-};
-use pi_plugin::{
-    DirectCompletionRequest, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use serde_json::value::RawValue;
 
@@ -236,10 +236,10 @@ fn native_plugin_case() -> EvalCase {
 Before implementing, read these authoritative local guides completely:\n\
 - {}\n\
 - {}\n\n\
-Use the pi-plugin from this exact checkout at `{}`. Do not install the plugin globally and do not modify files outside `.pi/plugins/native-hello`.",
-        root.join("crates/pi-plugin/docs/native.md").display(),
+Use the pi-contract and pi-plugin-manager crates from this exact checkout at `{}`. Do not install the plugin globally and do not modify files outside `.pi/plugins/native-hello`.",
+        root.join("crates/pi-plugin-manager/docs/native.md").display(),
         root.join("crates/pi-plugin-manager/docs/authoring.md").display(),
-        root.join("crates/pi-plugin").display(),
+        root.join("crates/pi-contract").display(),
     )))
     .step(EvalStep::Reload)
     .step(EvalStep::Prompt(
@@ -252,7 +252,7 @@ Use the pi-plugin from this exact checkout at `{}`. Do not install the plugin gl
             "native_hello",
             "Native hello, Bob!",
         )
-        .required_source("pi_plugin"),
+        .required_source("pi_contract"),
     )
     .active_tools(["read", "write", "edit", "bash", "grep", "find", "ls"])
     .limits(EvalLimits {
@@ -430,13 +430,13 @@ fn expected_model_probe() -> serde_json::Value {
 #[derive(Debug, Clone, Default)]
 struct ModelProbePlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ModelProbePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-model-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(ModelProbeTool))
     }
 }
@@ -522,13 +522,13 @@ impl Tool for ModelProbeTool {
 #[derive(Debug, Clone, Default)]
 struct NativeProviderProbePlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for NativeProviderProbePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-native-provider-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(NativeProviderProbeTool))
     }
 }
@@ -679,13 +679,13 @@ struct ProviderProbePlugin {
     fixture: AcmeFixtureServer,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ProviderProbePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-provider-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(ProviderProbeTool {
             fixture: self.fixture.clone(),
         }))

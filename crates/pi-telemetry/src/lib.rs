@@ -13,9 +13,10 @@ use serde_json::Value;
 
 #[cfg(feature = "flight-recorder")]
 pub use recorder::{
-    DEFAULT_MAX_LOG_FILE_BYTES, DEFAULT_RING_CAPACITY, FlightRecorderConfig, FlightRecorderEntry,
-    FlightRecorderSink, GatedTelemetrySink, TELEMETRY_LOG_ENV, env_telemetry_log_override,
-    read_recent_error_spans, read_recent_telemetry, scrub_sensitive_json,
+    DEFAULT_MAX_LOG_FILE_BYTES, DEFAULT_RING_CAPACITY, FLIGHT_RECORDER_QUEUE_CAPACITY,
+    FlightRecorderConfig, FlightRecorderEntry, FlightRecorderSink, GatedTelemetrySink,
+    TELEMETRY_LOG_ENV, env_telemetry_log_override, read_recent_error_spans, read_recent_telemetry,
+    scrub_sensitive_json,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -61,24 +62,6 @@ pub const HARNESS_TELEMETRY_SCHEMA: TelemetrySchema = TelemetrySchema {
             parents: &[],
         },
         SpanDefinition {
-            name: "pi.harness.compaction",
-            description: "One admitted in-process manual compaction invocation",
-            parent_kind: ParentKind::RootOrExternal,
-            parents: &[],
-        },
-        SpanDefinition {
-            name: "pi.harness.navigation",
-            description: "One admitted in-process navigation invocation",
-            parent_kind: ParentKind::RootOrExternal,
-            parents: &[],
-        },
-        SpanDefinition {
-            name: "pi.harness.checkpoint",
-            description: "One run checkpoint",
-            parent_kind: ParentKind::Spans,
-            parents: &["pi.harness.run"],
-        },
-        SpanDefinition {
             name: "pi.harness.turn",
             description: "One assistant response and its tool batch",
             parent_kind: ParentKind::Spans,
@@ -86,42 +69,19 @@ pub const HARNESS_TELEMETRY_SCHEMA: TelemetrySchema = TelemetrySchema {
         },
         SpanDefinition {
             name: "pi.harness.step",
-            description: "One durable retry attempt",
+            description: "One durable assistant or summarization attempt",
             parent_kind: ParentKind::Spans,
-            parents: &[
-                "pi.harness.turn",
-                "pi.harness.checkpoint",
-                "pi.harness.compaction",
-                "pi.harness.navigation",
-            ],
+            parents: &["pi.harness.turn", "pi.harness.run"],
         },
         SpanDefinition {
             name: "pi.harness.tool",
-            description: "One raw phase-2 tool execution",
+            description: "One tool execution",
             parent_kind: ParentKind::Spans,
             parents: &["pi.harness.turn", "pi.harness.run"],
         },
         SpanDefinition {
             name: "pi.harness.hook",
             description: "One registered hook handler invocation",
-            parent_kind: ParentKind::Any,
-            parents: &[],
-        },
-        SpanDefinition {
-            name: "pi.harness.sleep",
-            description: "One retry delay",
-            parent_kind: ParentKind::Spans,
-            parents: &["pi.harness.step", "pi.harness.run"],
-        },
-        SpanDefinition {
-            name: "pi.harness.event_handler",
-            description: "One passive event listener invocation",
-            parent_kind: ParentKind::Any,
-            parents: &[],
-        },
-        SpanDefinition {
-            name: "pi.session.write",
-            description: "One committed session mutation",
             parent_kind: ParentKind::Any,
             parents: &[],
         },
@@ -137,6 +97,7 @@ pub enum AiOperation {
     Stream,
     FetchDeferred,
     CancelDeferred,
+    Classify,
     GenerateImages,
 }
 
@@ -255,24 +216,11 @@ macro_rules! string_enum {
 }
 
 string_enum!(RunOperationKind { Run => "run" });
-string_enum!(CompactionOperationKind { Compaction => "compaction" });
-string_enum!(NavigationOperationKind { Navigation => "navigation" });
 string_enum!(RunOutcome {
     Completed => "completed",
     Aborted => "aborted",
     Failed => "failed",
     Suspended => "suspended"
-});
-string_enum!(OperationOutcome {
-    Completed => "completed",
-    Declined => "declined",
-    Aborted => "aborted",
-    Failed => "failed"
-});
-string_enum!(CheckpointKind {
-    Normal => "normal",
-    FailureDrain => "failure_drain",
-    AbortReconcile => "abort_reconcile"
 });
 string_enum!(StepKind {
     Assistant => "assistant",
@@ -299,13 +247,6 @@ string_enum!(HookOutcome {
     Blocked => "blocked",
     Failed => "failed"
 });
-string_enum!(SleepOutcome { Elapsed => "elapsed", Aborted => "aborted" });
-string_enum!(SessionMutation {
-    Entry => "entry",
-    Record => "record",
-    Lane => "lane",
-    Fact => "fact"
-});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunStart {
@@ -326,45 +267,6 @@ pub struct RunEnd {
     pub error_code: Option<String>,
     #[serde(rename = "pi.error.type", skip_serializing_if = "Option::is_none")]
     pub error_type: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CompactionStart {
-    #[serde(flatten)]
-    pub operation: OperationStartAttributes,
-    #[serde(rename = "pi.operation.kind")]
-    pub kind: CompactionOperationKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NavigationStart {
-    #[serde(flatten)]
-    pub operation: OperationStartAttributes,
-    #[serde(rename = "pi.operation.kind")]
-    pub kind: NavigationOperationKind,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct OperationEnd {
-    #[serde(
-        rename = "pi.operation.outcome",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub outcome: Option<OperationOutcome>,
-    #[serde(rename = "pi.error.code", skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
-    #[serde(rename = "pi.error.type", skip_serializing_if = "Option::is_none")]
-    pub error_type: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CheckpointStart {
-    #[serde(rename = "pi.lane.name")]
-    pub lane_name: String,
-    #[serde(rename = "pi.operation.id")]
-    pub operation_id: String,
-    #[serde(rename = "pi.checkpoint.kind")]
-    pub kind: CheckpointKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -424,20 +326,6 @@ pub struct ToolEnd {
     pub is_error: Option<bool>,
 }
 
-string_enum!(HookName {
-    BeforeRun => "before_run",
-    BeforeResume => "before_resume",
-    BeforeRunEnd => "before_run_end",
-    TransformContext => "transform_context",
-    BeforeRequest => "before_request",
-    BeforePayload => "before_payload",
-    AfterResponse => "after_response",
-    BeforeTool => "before_tool",
-    AfterTool => "after_tool",
-    BeforeCompaction => "before_compaction",
-    BeforeNavigation => "before_navigation"
-});
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HookStart {
     #[serde(rename = "pi.lane.name")]
@@ -445,7 +333,7 @@ pub struct HookStart {
     #[serde(rename = "pi.operation.id", skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
     #[serde(rename = "pi.hook.name")]
-    pub name: HookName,
+    pub name: String,
     #[serde(
         rename = "pi.hook.registration_id",
         skip_serializing_if = "Option::is_none"
@@ -457,81 +345,6 @@ pub struct HookStart {
 pub struct HookEnd {
     #[serde(rename = "pi.hook.outcome", skip_serializing_if = "Option::is_none")]
     pub outcome: Option<HookOutcome>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SleepStart {
-    #[serde(rename = "pi.operation.id")]
-    pub operation_id: String,
-    #[serde(rename = "pi.sleep.delay_ms")]
-    pub delay_ms: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct SleepEnd {
-    #[serde(rename = "pi.sleep.outcome", skip_serializing_if = "Option::is_none")]
-    pub outcome: Option<SleepOutcome>,
-}
-
-string_enum!(HarnessEventType {
-    RunStart => "run_start",
-    RunResume => "run_resume",
-    RunSuspend => "run_suspend",
-    RunAbort => "run_abort",
-    RunEnd => "run_end",
-    Fault => "fault",
-    HandlerError => "handler_error",
-    TurnStart => "turn_start",
-    TurnEnd => "turn_end",
-    RetryScheduled => "retry_scheduled",
-    RetryStart => "retry_start",
-    RetryEnd => "retry_end",
-    MessageStart => "message_start",
-    MessageUpdate => "message_update",
-    MessageEnd => "message_end",
-    ToolStart => "tool_start",
-    ToolUpdate => "tool_update",
-    ToolEnd => "tool_end",
-    EntryAdded => "entry_added",
-    WritePending => "write_pending",
-    QueueUpdate => "queue_update",
-    FactUpdate => "fact_update",
-    ConfigUpdate => "config_update",
-    CompactionStart => "compaction_start",
-    CompactionEnd => "compaction_end",
-    NavigationStart => "navigation_start",
-    NavigationEnd => "navigation_end",
-    LaneCreated => "lane_created",
-    Usage => "usage"
-});
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct EventHandlerStart {
-    #[serde(rename = "pi.event.type")]
-    pub event_type: HarnessEventType,
-    #[serde(rename = "pi.lane.name", skip_serializing_if = "Option::is_none")]
-    pub lane_name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SessionWriteStart {
-    #[serde(rename = "pi.lane.name")]
-    pub lane_name: String,
-    #[serde(rename = "pi.operation.id", skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
-    #[serde(rename = "pi.session.mutation")]
-    pub mutation: SessionMutation,
-    #[serde(
-        rename = "pi.session.item_type",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub item_type: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct SessionWriteEnd {
-    #[serde(rename = "pi.session.seq", skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -561,41 +374,10 @@ macro_rules! define_span {
 
 define_span!(AiRequestSpan, AiRequestStart, AiRequestEnd, "pi.ai.request");
 define_span!(RunSpan, RunStart, RunEnd, "pi.harness.run");
-define_span!(
-    CompactionSpan,
-    CompactionStart,
-    OperationEnd,
-    "pi.harness.compaction"
-);
-define_span!(
-    NavigationSpan,
-    NavigationStart,
-    OperationEnd,
-    "pi.harness.navigation"
-);
-define_span!(
-    CheckpointSpan,
-    CheckpointStart,
-    EmptyEnd,
-    "pi.harness.checkpoint"
-);
 define_span!(TurnSpan, TurnStart, EmptyEnd, "pi.harness.turn");
 define_span!(StepSpan, StepStart, StepEnd, "pi.harness.step");
 define_span!(ToolSpan, ToolStart, ToolEnd, "pi.harness.tool");
 define_span!(HookSpan, HookStart, HookEnd, "pi.harness.hook");
-define_span!(SleepSpan, SleepStart, SleepEnd, "pi.harness.sleep");
-define_span!(
-    EventHandlerSpan,
-    EventHandlerStart,
-    EmptyEnd,
-    "pi.harness.event_handler"
-);
-define_span!(
-    SessionWriteSpan,
-    SessionWriteStart,
-    SessionWriteEnd,
-    "pi.session.write"
-);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -622,12 +404,22 @@ pub enum TelemetryRecord {
 }
 
 pub trait TelemetrySink: Send + Sync {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
     fn record(&self, record: TelemetryRecord);
+
+    fn flush(&self) {}
 }
 
 struct NoopTelemetrySink;
 
 impl TelemetrySink for NoopTelemetrySink {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
     fn record(&self, _record: TelemetryRecord) {}
 }
 
@@ -680,7 +472,20 @@ impl TelemetryContext {
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.sink.is_enabled()
+    }
+
+    pub fn flush(&self) {
+        self.sink.flush();
+    }
+
     pub fn start_span<K: SpanSpec>(&self, start: K::Start) -> ActiveSpan<K> {
+        if !self.sink.is_enabled() {
+            return ActiveSpan {
+                inner: ActiveSpanInner::Disabled(self.clone()),
+            };
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.sink.record(TelemetryRecord::Start {
             id,
@@ -689,13 +494,15 @@ impl TelemetryContext {
             attributes: serde_json::to_value(start).expect("typed telemetry attributes serialize"),
         });
         ActiveSpan {
-            id,
-            sink: Arc::clone(&self.sink),
-            next_id: Arc::clone(&self.next_id),
-            end: Mutex::new(K::End::default()),
-            status: Mutex::new(SpanStatus::Ok),
-            finished: AtomicBool::new(false),
-            marker: PhantomData,
+            inner: ActiveSpanInner::Live(Box::new(LiveSpan {
+                id,
+                sink: Arc::clone(&self.sink),
+                next_id: Arc::clone(&self.next_id),
+                end: Mutex::new(K::End::default()),
+                status: Mutex::new(SpanStatus::Ok),
+                finished: AtomicBool::new(false),
+                marker: PhantomData,
+            })),
         }
     }
 
@@ -710,7 +517,7 @@ impl TelemetryContext {
     }
 }
 
-pub struct ActiveSpan<K: SpanSpec> {
+struct LiveSpan<K: SpanSpec> {
     id: u64,
     sink: Arc<dyn TelemetrySink>,
     next_id: Arc<AtomicU64>,
@@ -720,50 +527,76 @@ pub struct ActiveSpan<K: SpanSpec> {
     marker: PhantomData<K>,
 }
 
+enum ActiveSpanInner<K: SpanSpec> {
+    Disabled(TelemetryContext),
+    Live(Box<LiveSpan<K>>),
+}
+
+pub struct ActiveSpan<K: SpanSpec> {
+    inner: ActiveSpanInner<K>,
+}
+
 impl<K: SpanSpec> ActiveSpan<K> {
     pub fn id(&self) -> u64 {
-        self.id
+        match &self.inner {
+            ActiveSpanInner::Disabled(_) => 0,
+            ActiveSpanInner::Live(live) => live.id,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        matches!(self.inner, ActiveSpanInner::Live(_))
     }
 
     pub fn set_end_attributes(&self, attributes: K::End) {
-        *self
-            .end
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = attributes;
+        if let ActiveSpanInner::Live(live) = &self.inner {
+            *live
+                .end
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = attributes;
+        }
     }
 
     pub fn set_status(&self, status: SpanStatus) {
-        *self
-            .status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        if let ActiveSpanInner::Live(live) = &self.inner {
+            *live
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = status;
+        }
     }
 
     pub fn child_context(&self) -> TelemetryContext {
-        TelemetryContext {
-            sink: Arc::clone(&self.sink),
-            next_id: Arc::clone(&self.next_id),
-            parent_id: Some(self.id),
+        match &self.inner {
+            ActiveSpanInner::Disabled(ctx) => ctx.clone(),
+            ActiveSpanInner::Live(live) => TelemetryContext {
+                sink: Arc::clone(&live.sink),
+                next_id: Arc::clone(&live.next_id),
+                parent_id: Some(live.id),
+            },
         }
     }
 
     pub fn finish(&self) {
-        if self.finished.swap(true, Ordering::AcqRel) {
+        let ActiveSpanInner::Live(live) = &self.inner else {
+            return;
+        };
+        if live.finished.swap(true, Ordering::AcqRel) {
             return;
         }
         let attributes = {
-            let attributes = self
+            let attributes = live
                 .end
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             serde_json::to_value(&*attributes).expect("typed telemetry attributes serialize")
         };
-        let status = *self
+        let status = *live
             .status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.sink.record(TelemetryRecord::End {
-            id: self.id,
+        live.sink.record(TelemetryRecord::End {
+            id: live.id,
             name: K::NAME.to_string(),
             attributes,
             status,
@@ -791,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn schemas_serialize_and_preserve_the_pi_span_vocabulary() {
+    fn schemas_serialize_and_preserve_the_active_pi_span_vocabulary() {
         serde_json::to_string(AGENT_TELEMETRY_SCHEMAS).unwrap();
         assert_eq!(
             HARNESS_TELEMETRY_SCHEMA
@@ -801,16 +634,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 "pi.harness.run",
-                "pi.harness.compaction",
-                "pi.harness.navigation",
-                "pi.harness.checkpoint",
                 "pi.harness.turn",
                 "pi.harness.step",
                 "pi.harness.tool",
                 "pi.harness.hook",
-                "pi.harness.sleep",
-                "pi.harness.event_handler",
-                "pi.session.write",
             ]
         );
     }
@@ -899,15 +726,32 @@ mod tests {
 
     #[tokio::test]
     async fn noop_context_executes_callbacks_without_recording_requirements() {
-        let value = TelemetryContext::noop()
-            .in_span::<CheckpointSpan, _, _, _>(
-                CheckpointStart {
-                    lane_name: "main".to_string(),
-                    operation_id: "operation".to_string(),
-                    kind: CheckpointKind::Normal,
-                },
-                |_| async { 42 },
-            )
+        let ctx = TelemetryContext::noop();
+        assert!(!ctx.is_enabled());
+
+        #[derive(Default)]
+        struct PanickingSerialize;
+        impl Serialize for PanickingSerialize {
+            fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+                panic!("disabled telemetry span must not invoke serde_json::to_value");
+            }
+        }
+        struct PanickingSpan;
+        impl sealed::Sealed for PanickingSpan {}
+        impl SpanSpec for PanickingSpan {
+            const NAME: &'static str = "pi.test.panicking";
+            type Start = PanickingSerialize;
+            type End = PanickingSerialize;
+        }
+
+        let value = ctx
+            .in_span::<PanickingSpan, _, _, _>(PanickingSerialize, |span| {
+                assert_eq!(span.id(), 0);
+                assert!(!span.is_enabled());
+                span.set_end_attributes(PanickingSerialize);
+                span.set_status(SpanStatus::Error);
+                async { 42 }
+            })
             .await;
         assert_eq!(value, 42);
     }

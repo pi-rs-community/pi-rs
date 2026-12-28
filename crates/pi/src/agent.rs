@@ -1,14 +1,23 @@
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 
+use futures::Stream;
+use pi_agent::{AgentLoopStop, SystemPrompt};
+use pi_contract::{Plugin, Tool};
 use pi_core::{
-    ContentBlock, Environment, Message, ModelSelection, ProviderId, ThinkingLevel, Usage,
+    AbortHandle, AbortSignal, AgentEvent, ContentBlock, Environment, Message, ModelSelection,
+    ProviderId, StreamEvent, SuspendReason, ThinkingLevel, ToolCallId, Usage,
 };
-use pi_plugin::{Plugin, ProviderPlugin, Tool};
-use pi_runtime::SystemPrompt;
+use pi_provider_core::ProviderPlugin;
 use pi_session::{
-    CreateSessionOptions, Session, SessionInput, SessionJournal, SessionOptions, SessionRepository,
+    AgentSessionEvent, CreateSessionOptions, PromptOutcome, Session, SessionInput, SessionJournal,
+    SessionOptions, SessionRepository,
 };
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use tokio::sync::mpsc;
 
 use crate::error::PiError;
 use crate::harness::{AgentHarness, AgentHarnessBuilder};
@@ -303,8 +312,7 @@ impl AgentBuilder {
         }
         #[cfg(feature = "tool-images")]
         if self.normalize_tool_images {
-            builder =
-                builder.plugin_factory(pi_plugin_tool_images::ToolResultImageNormalizer::default);
+            builder = builder.plugin_factory(pi_media::plugin::ToolResultImageNormalizer::default);
         }
         for transform in self.harness_transforms {
             builder = transform(builder);
@@ -330,16 +338,77 @@ impl Agent {
     /// Executes a stateless one-shot prompt on a pathless ephemeral session and returns the
     /// assistant's response, closing the ephemeral session before returning.
     pub async fn prompt(&self, input: impl Into<SessionInput>) -> Result<PromptResponse, PiError> {
+        let (_abort, signal) = AbortHandle::new();
+        self.prompt_with_signal(input, signal).await
+    }
+
+    /// Executes a stateless one-shot prompt honoring a caller-owned [`AbortSignal`],
+    /// guaranteeing ephemeral session closure on completion or cancellation.
+    pub async fn prompt_with_signal(
+        &self,
+        input: impl Into<SessionInput>,
+        signal: AbortSignal,
+    ) -> Result<PromptResponse, PiError> {
+        if signal.is_aborted() {
+            return Err(PiError::Aborted);
+        }
         let session = self
             .harness
             .sessions()
             .create_session(CreateSessionOptions::ephemeral())
             .await?;
-        let run_result = run_prompt_on_session(&session, input.into()).await;
+        let run_result = run_prompt_on_session_with_signal(&session, input.into(), signal).await;
         let close_result = self.harness.sessions().close_session(&session).await;
         let response = run_result?;
         close_result?;
         Ok(response)
+    }
+
+    /// Streams incremental assistant deltas and tool events for a stateless one-shot prompt.
+    ///
+    /// Dropping [`PromptStream`] early immediately cancels the in-flight run and closes the
+    /// ephemeral session asynchronously without leaking active sessions.
+    pub async fn prompt_stream(
+        &self,
+        input: impl Into<SessionInput>,
+    ) -> Result<PromptStream, PiError> {
+        let session = self
+            .harness
+            .sessions()
+            .create_session(CreateSessionOptions::ephemeral())
+            .await?;
+        Ok(spawn_prompt_stream(
+            Some(self.harness.sessions().clone()),
+            session,
+            input.into(),
+        ))
+    }
+
+    /// Executes a stateless prompt and validates/deserializes the final response against `T`'s
+    /// [`JsonSchema`] and [`DeserializeOwned`] contract.
+    pub async fn prompt_structured<T>(&self, input: impl Into<SessionInput>) -> Result<T, PiError>
+    where
+        T: DeserializeOwned + JsonSchema,
+    {
+        let (_abort, signal) = AbortHandle::new();
+        self.prompt_structured_with_signal::<T>(input, signal).await
+    }
+
+    /// Executes a schema-validated structured prompt honoring a caller-owned [`AbortSignal`].
+    pub async fn prompt_structured_with_signal<T>(
+        &self,
+        input: impl Into<SessionInput>,
+        signal: AbortSignal,
+    ) -> Result<T, PiError>
+    where
+        T: DeserializeOwned + JsonSchema,
+    {
+        let schema = schemars::schema_for!(T);
+        let schema_value = serde_json::to_value(&schema)
+            .map_err(|err| PiError::StructuredOutput(format!("invalid JSON schema: {err}")))?;
+        let augmented = augment_input_with_schema(input.into(), &schema_value)?;
+        let response = self.prompt_with_signal(augmented, signal).await?;
+        parse_and_validate_structured_output::<T>(response.text(), &schema_value)
     }
 
     /// Configures and opens a multi-turn [`AgentSessionHandle`] (ephemeral in-memory by default,
@@ -443,7 +512,32 @@ impl AgentSessionHandle {
     }
 
     pub async fn prompt(&self, input: impl Into<SessionInput>) -> Result<PromptResponse, PiError> {
-        run_prompt_on_session(&self.session, input.into()).await
+        let (_abort, signal) = AbortHandle::new();
+        self.prompt_with_signal(input, signal).await
+    }
+
+    pub async fn prompt_with_signal(
+        &self,
+        input: impl Into<SessionInput>,
+        signal: AbortSignal,
+    ) -> Result<PromptResponse, PiError> {
+        run_prompt_on_session_with_signal(&self.session, input.into(), signal).await
+    }
+
+    pub fn prompt_stream(&self, input: impl Into<SessionInput>) -> PromptStream {
+        spawn_prompt_stream(None, self.session.clone(), input.into())
+    }
+
+    pub async fn prompt_structured<T>(&self, input: impl Into<SessionInput>) -> Result<T, PiError>
+    where
+        T: DeserializeOwned + JsonSchema,
+    {
+        let schema = schemars::schema_for!(T);
+        let schema_value = serde_json::to_value(&schema)
+            .map_err(|err| PiError::StructuredOutput(format!("invalid JSON schema: {err}")))?;
+        let augmented = augment_input_with_schema(input.into(), &schema_value)?;
+        let response = self.prompt(augmented).await?;
+        parse_and_validate_structured_output::<T>(response.text(), &schema_value)
     }
 
     pub async fn reload(&self) -> Result<(), PiError> {
@@ -492,38 +586,109 @@ impl fmt::Display for PromptResponse {
     }
 }
 
-async fn run_prompt_on_session(
+async fn run_prompt_on_session_with_signal(
     session: &Session,
     input: SessionInput,
+    signal: AbortSignal,
 ) -> Result<PromptResponse, PiError> {
-    let baseline_len = session.snapshot().agent.messages.len();
-    session.prompt(input).await?;
-    let snapshot = session.snapshot();
-    let messages = (*snapshot.agent.messages).clone();
-    let new_messages = messages.get(baseline_len..).unwrap_or(&messages);
-    let text = new_messages
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            Message::Assistant(assistant) => Some(extract_assistant_text(&assistant.content)),
-            _ => None,
-        })
-        .unwrap_or_default();
-    let mut usage = Usage::default();
-    for message in new_messages {
-        if let Message::Assistant(assistant) = message {
-            usage.input += assistant.usage.input;
-            usage.output += assistant.usage.output;
-            usage.cache_read += assistant.usage.cache_read;
-            usage.cache_write += assistant.usage.cache_write;
-            usage.total_tokens += assistant.usage.total_tokens;
-        }
+    if signal.is_aborted() {
+        return Err(PiError::Aborted);
     }
-    Ok(PromptResponse {
-        text,
-        messages,
-        usage,
-    })
+    let outcome = tokio::select! {
+        biased;
+        () = signal.wait() => {
+            session.abort();
+            return Err(PiError::Aborted);
+        }
+        res = session.prompt(input) => res?,
+    };
+    if signal.is_aborted() {
+        return Err(PiError::Aborted);
+    }
+    match outcome {
+        PromptOutcome::Agent(agent_outcome) => match agent_outcome.stop {
+            AgentLoopStop::Completed | AgentLoopStop::TerminatedByTools => {
+                let text = agent_outcome
+                    .new_messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        Message::Assistant(assistant) => {
+                            Some(extract_assistant_text(&assistant.content))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let mut usage = Usage::default();
+                for message in &agent_outcome.new_messages {
+                    match message {
+                        Message::Assistant(assistant) => {
+                            usage.saturating_add_assign(&assistant.usage);
+                        }
+                        Message::ToolResult(tool_result) => {
+                            if let Some(tool_usage) = &tool_result.usage {
+                                usage.saturating_add_assign(tool_usage);
+                            }
+                        }
+                        Message::System(_) | Message::User(_) | Message::Custom(_) => {}
+                    }
+                }
+                let messages = (*session.snapshot().agent.messages).clone();
+                Ok(PromptResponse {
+                    text,
+                    messages,
+                    usage,
+                })
+            }
+            AgentLoopStop::ProviderError => {
+                let error_message = agent_outcome
+                    .new_messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        Message::Assistant(assistant) => assistant.error_message.clone(),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "provider request failed".to_string());
+                Err(PiError::ProviderFailure(error_message))
+            }
+            AgentLoopStop::Aborted => Err(PiError::Aborted),
+            AgentLoopStop::MaxToolIterations => {
+                let iterations = agent_outcome
+                    .new_messages
+                    .iter()
+                    .filter(|message| {
+                        matches!(
+                            message,
+                            Message::Assistant(assistant) if !assistant.tool_calls().is_empty()
+                        )
+                    })
+                    .count()
+                    .saturating_sub(1);
+                Err(PiError::MaxToolIterations { iterations })
+            }
+            AgentLoopStop::Suspended => {
+                let reason = agent_outcome
+                    .suspend_reason
+                    .unwrap_or_else(|| SuspendReason::awaiting_external("prompt suspended"));
+                Err(PiError::Suspended(reason))
+            }
+        },
+        PromptOutcome::Handled => {
+            let messages = (*session.snapshot().agent.messages).clone();
+            Ok(PromptResponse {
+                text: String::new(),
+                messages,
+                usage: Usage::default(),
+            })
+        }
+        PromptOutcome::Queued { kind, entry_id } => Err(PiError::Configuration(format!(
+            "prompt was queued ({kind:?}, entry `{entry_id}`) on an active session instead of executing synchronously"
+        ))),
+        other => Err(PiError::Configuration(format!(
+            "unexpected session prompt outcome: {other:?}"
+        ))),
+    }
 }
 
 fn extract_assistant_text(blocks: &[ContentBlock]) -> String {
@@ -536,4 +701,294 @@ fn extract_assistant_text(blocks: &[ContentBlock]) -> String {
         }
     }
     parts.join("\n")
+}
+
+/// Incremental event yielded by [`Agent::prompt_stream`] and [`AgentSessionHandle::prompt_stream`].
+#[derive(Debug, Clone)]
+pub enum PromptStreamEvent {
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolStart {
+        tool_call_id: ToolCallId,
+        tool_name: String,
+    },
+    ToolEnd {
+        tool_call_id: ToolCallId,
+        tool_name: String,
+        is_error: bool,
+    },
+    Done(PromptResponse),
+}
+
+/// Cancel-safe async [`Stream`] of [`PromptStreamEvent`]s.
+pub struct PromptStream {
+    rx: mpsc::Receiver<Result<PromptStreamEvent, PiError>>,
+    cancel_on_drop: AbortHandle,
+}
+
+impl Stream for PromptStream {
+    type Item = Result<PromptStreamEvent, PiError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+impl Drop for PromptStream {
+    fn drop(&mut self) {
+        self.cancel_on_drop.abort();
+    }
+}
+
+const PROMPT_STREAM_HIGH_WATERMARK: usize = 256;
+
+fn map_prompt_stream_event(session_event: AgentSessionEvent) -> Option<PromptStreamEvent> {
+    let AgentSessionEvent::Agent(event) = session_event else {
+        return None;
+    };
+    match *event {
+        AgentEvent::MessageUpdate { update, .. } => match update.as_ref() {
+            StreamEvent::TextDelta { delta, .. } if !delta.is_empty() => {
+                Some(PromptStreamEvent::TextDelta(delta.clone()))
+            }
+            StreamEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
+                Some(PromptStreamEvent::ThinkingDelta(delta.clone()))
+            }
+            _ => None,
+        },
+        AgentEvent::ToolExecutionStart {
+            tool_call_id,
+            tool_name,
+            ..
+        } => Some(PromptStreamEvent::ToolStart {
+            tool_call_id,
+            tool_name,
+        }),
+        AgentEvent::ToolExecutionEnd {
+            tool_call_id,
+            tool_name,
+            is_error,
+            ..
+        } => Some(PromptStreamEvent::ToolEnd {
+            tool_call_id,
+            tool_name,
+            is_error,
+        }),
+        _ => None,
+    }
+}
+
+fn spawn_prompt_stream(
+    ephemeral_manager: Option<pi_session::SessionManager>,
+    session: Session,
+    input: SessionInput,
+) -> PromptStream {
+    let (tx, rx) = mpsc::channel(PROMPT_STREAM_HIGH_WATERMARK);
+    let (cancel_on_drop, signal) = AbortHandle::new();
+    let mut cursor = session.subscribe(pi_session::CursorDeliveryMode::LosslessBackpressured {
+        high_watermark: PROMPT_STREAM_HIGH_WATERMARK,
+    });
+
+    tokio::spawn(async move {
+        let result = {
+            let mut prompt_fut = std::pin::pin!(run_prompt_on_session_with_signal(
+                &session,
+                input,
+                signal.clone()
+            ));
+            let mut cursor_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    update = cursor.recv(), if cursor_open => {
+                        match update {
+                            Some(pi_session::SessionStreamUpdate::Event(ev)) => {
+                                if let pi_session::SessionStreamPayload::Event(ref payload) = ev.payload
+                                    && let Some(mapped) = map_prompt_stream_event(payload.clone())
+                                    && tx.send(Ok(mapped)).await.is_err()
+                                {
+                                    break Err(PiError::Aborted);
+                                }
+                            }
+                            Some(pi_session::SessionStreamUpdate::Reset { .. }) => {}
+                            None => {
+                                cursor_open = false;
+                            }
+                        }
+                    }
+                    res = &mut prompt_fut => {
+                        while let Some(update) = cursor.try_recv() {
+                            if let pi_session::SessionStreamUpdate::Event(ev) = update
+                                && let pi_session::SessionStreamPayload::Event(ref payload) = ev.payload
+                                && let Some(mapped) = map_prompt_stream_event(payload.clone())
+                                && tx.send(Ok(mapped)).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        break res;
+                    }
+                }
+            }
+        };
+        if let Some(manager) = ephemeral_manager {
+            let _ = manager.close_session(&session).await;
+        }
+        if !signal.is_aborted() {
+            match result {
+                Ok(response) => {
+                    let _ = tx.send(Ok(PromptStreamEvent::Done(response))).await;
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                }
+            }
+        }
+    });
+
+    PromptStream { rx, cancel_on_drop }
+}
+
+fn augment_input_with_schema(
+    input: SessionInput,
+    schema: &serde_json::Value,
+) -> Result<SessionInput, PiError> {
+    let schema_str = serde_json::to_string(schema)
+        .map_err(|err| PiError::StructuredOutput(format!("failed to serialize schema: {err}")))?;
+    let suffix = format!(
+        "\n\nRespond ONLY with a valid JSON value conforming strictly to this JSON Schema:\n{schema_str}"
+    );
+    let augmented_text = format!("{}{suffix}", input.text());
+    let images = input.images().to_vec();
+    let mut next = SessionInput::new(augmented_text);
+    if !images.is_empty() {
+        next = next.with_images(images);
+    }
+    Ok(next)
+}
+
+fn parse_and_validate_structured_output<T: DeserializeOwned>(
+    raw_text: &str,
+    schema: &serde_json::Value,
+) -> Result<T, PiError> {
+    let candidate = strip_json_code_fence(raw_text.trim());
+    let value: serde_json::Value = serde_json::from_str(candidate).map_err(|err| {
+        PiError::StructuredOutput(format!(
+            "assistant response is not valid JSON ({err}): {raw_text}"
+        ))
+    })?;
+    validate_json_against_schema(&value, schema, schema, "$")?;
+    serde_json::from_value::<T>(value).map_err(|err| {
+        PiError::StructuredOutput(format!("JSON failed typed deserialization ({err})"))
+    })
+}
+
+fn strip_json_code_fence(trimmed: &str) -> &str {
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..]).unwrap_or(rest);
+        if let Some(body) = after_lang.strip_suffix("```") {
+            return body.trim();
+        }
+    }
+    trimmed
+}
+
+fn validate_json_against_schema(
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+    root_schema: &serde_json::Value,
+    path: &str,
+) -> Result<(), PiError> {
+    if let Some(b) = schema.as_bool() {
+        return if b {
+            Ok(())
+        } else {
+            Err(PiError::StructuredOutput(format!(
+                "schema `false` rejected value at `{path}`"
+            )))
+        };
+    }
+    let Some(obj) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(ref_path) = obj.get("$ref").and_then(serde_json::Value::as_str)
+        && let Some(target) = resolve_schema_ref(root_schema, ref_path)
+    {
+        validate_json_against_schema(value, target, root_schema, path)?;
+    }
+    if let Some(enum_vals) = obj.get("enum").and_then(serde_json::Value::as_array)
+        && !enum_vals.iter().any(|candidate| candidate == value)
+    {
+        return Err(PiError::StructuredOutput(format!(
+            "value at `{path}` does not match schema `enum`"
+        )));
+    }
+    if let Some(type_val) = obj.get("type") {
+        let allowed_types: Vec<&str> = match type_val {
+            serde_json::Value::String(s) => vec![s.as_str()],
+            serde_json::Value::Array(arr) => {
+                arr.iter().filter_map(serde_json::Value::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        if !allowed_types.is_empty()
+            && !allowed_types
+                .iter()
+                .any(|expected| json_value_matches_type(value, expected))
+        {
+            return Err(PiError::StructuredOutput(format!(
+                "expected type {:?} at `{path}`, got {}",
+                allowed_types, value
+            )));
+        }
+    }
+    if let Some(val_obj) = value.as_object() {
+        if let Some(required) = obj.get("required").and_then(serde_json::Value::as_array) {
+            for req in required.iter().filter_map(serde_json::Value::as_str) {
+                if !val_obj.contains_key(req) {
+                    return Err(PiError::StructuredOutput(format!(
+                        "missing required property `{req}` at `{path}`"
+                    )));
+                }
+            }
+        }
+        if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
+            for (prop_key, prop_val) in val_obj {
+                if let Some(prop_schema) = props.get(prop_key) {
+                    let child_path = format!("{path}.{prop_key}");
+                    validate_json_against_schema(prop_val, prop_schema, root_schema, &child_path)?;
+                }
+            }
+        }
+    }
+    if let Some(val_arr) = value.as_array()
+        && let Some(items_schema) = obj.get("items")
+    {
+        for (idx, item) in val_arr.iter().enumerate() {
+            let child_path = format!("{path}[{idx}]");
+            validate_json_against_schema(item, items_schema, root_schema, &child_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_schema_ref<'a>(
+    root: &'a serde_json::Value,
+    ref_path: &str,
+) -> Option<&'a serde_json::Value> {
+    let pointer = ref_path.strip_prefix('#')?;
+    root.pointer(pointer)
+}
+
+fn json_value_matches_type(value: &serde_json::Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        _ => true,
+    }
 }

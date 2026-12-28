@@ -1,5 +1,4 @@
-//! Shared domain value objects and errors used across Hermes storage, indexing,
-//! and provider modules. Pure data, zero I/O.
+//! Shared domain value objects and errors used across Hermes storage and provider modules.
 
 use std::ffi::OsString;
 use std::fs;
@@ -12,16 +11,10 @@ use crate::core_memory::standing::StandingError;
 
 #[derive(Debug, Error)]
 pub(crate) enum StoreError {
-    #[error("memory operation aborted")]
-    Aborted,
-    #[error("invalid memory target {0}; use memory, user, project, or failure")]
+    #[error("invalid memory target {0}; use memory or user")]
     InvalidTarget(String),
-    #[error("Project memory is not available (no project detected).")]
-    ProjectUnavailable,
     #[error("memory storage error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("memory index error: {0}")]
-    Database(#[from] rusqlite::Error),
     #[error("standing instruction error: {0}")]
     Standing(#[from] StandingError),
 }
@@ -31,19 +24,15 @@ pub(crate) enum StoreError {
 pub(crate) enum MemoryTarget {
     Memory,
     User,
-    Project,
-    Failure,
 }
 
 impl MemoryTarget {
-    pub(crate) const ALL: [Self; 4] = [Self::Memory, Self::User, Self::Failure, Self::Project];
+    pub(crate) const ALL: [Self; 2] = [Self::Memory, Self::User];
 
     pub(crate) fn parse(value: &str) -> Result<Self, StoreError> {
         match value {
             "memory" => Ok(Self::Memory),
             "user" => Ok(Self::User),
-            "project" => Ok(Self::Project),
-            "failure" => Ok(Self::Failure),
             other => Err(StoreError::InvalidTarget(other.to_string())),
         }
     }
@@ -52,93 +41,12 @@ impl MemoryTarget {
         match self {
             Self::Memory => "memory",
             Self::User => "user",
-            Self::Project => "project",
-            Self::Failure => "failure",
-        }
-    }
-
-    pub(crate) const fn index_target(self) -> &'static str {
-        match self {
-            Self::Project => "memory",
-            other => other.as_str(),
-        }
-    }
-
-    pub(crate) fn from_index_target(value: &str, project: bool) -> Option<Self> {
-        match (value, project) {
-            ("memory", true) => Some(Self::Project),
-            ("memory", false) => Some(Self::Memory),
-            ("user", _) => Some(Self::User),
-            ("failure", _) => Some(Self::Failure),
-            _ => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum MemoryCategory {
-    Failure,
-    Correction,
-    Insight,
-    Preference,
-    Convention,
-    ToolQuirk,
-}
-
-impl MemoryCategory {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "failure" => Some(Self::Failure),
-            "correction" => Some(Self::Correction),
-            "insight" => Some(Self::Insight),
-            "preference" => Some(Self::Preference),
-            "convention" => Some(Self::Convention),
-            "tool-quirk" => Some(Self::ToolQuirk),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Failure => "failure",
-            Self::Correction => "correction",
-            Self::Insight => "insight",
-            Self::Preference => "preference",
-            Self::Convention => "convention",
-            Self::ToolQuirk => "tool-quirk",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct MemoryIndexRecord {
-    pub(crate) project: Option<String>,
-    pub(crate) target: MemoryTarget,
-    pub(crate) category: Option<MemoryCategory>,
-    pub(crate) content: String,
-    pub(crate) failure_reason: Option<String>,
-    pub(crate) tool_state: Option<String>,
-    pub(crate) corrected_to: Option<String>,
-    pub(crate) created: String,
-    pub(crate) last_referenced: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct MarkdownSyncResult {
-    pub(crate) files_scanned: usize,
-    pub(crate) entries_scanned: usize,
-    pub(crate) imported: usize,
-    pub(crate) skipped: usize,
-    pub(crate) removed: usize,
-    pub(crate) project_count: usize,
-    pub(crate) warnings: Vec<String>,
-}
-
-/// Resolve every existing symbolic-link component while still returning a
-/// stable target for a not-yet-created or dangling-link destination. Mutations
-/// and locks use this identity so publishing Markdown or SQLite files never
-/// replaces the link itself and aliases serialize on the same backing file.
+/// Resolve every existing symbolic-link component while still returning a stable target
+/// for a not-yet-created or dangling-link destination.
 pub(crate) fn canonical_storage_path(path: &Path) -> Result<PathBuf, std::io::Error> {
     const MAX_SYMLINK_DEPTH: usize = 40;
 

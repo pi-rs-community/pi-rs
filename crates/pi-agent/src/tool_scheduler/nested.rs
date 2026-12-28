@@ -3,13 +3,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi_contract::{
+    ContextParts, DetachedNestedGuard, FrozenRegistries, LazyToolCatalog, NestedToolExecutor,
+    NestedToolResult, PluginDriver, ToolError,
+};
 use pi_core::{
     AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachSignal,
     Environment, RunId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, Usage,
-};
-use pi_plugin::{
-    ContextParts, DetachedNestedGuard, FrozenRegistries, LazyToolCatalog, NestedToolExecutor,
-    NestedToolResult, PluginDriver, ToolError,
 };
 use serde_json::value::RawValue;
 use tokio::sync::{oneshot, watch};
@@ -170,6 +170,7 @@ pub(super) struct InvocationNestedExecutor {
     max_parallel_tools: usize,
     nested_gate: Arc<tokio::sync::RwLock<()>>,
     sequential_nested: bool,
+    terminal_permission_gate: Option<Arc<dyn pi_contract::TerminalPermissionGate>>,
     pinned_env: Environment,
     run_id: RunId,
     assistant: Arc<AssistantMessage>,
@@ -181,6 +182,8 @@ pub(super) struct InvocationNestedExecutor {
     events_muted: Arc<AtomicBool>,
     allowed: Arc<RwLock<LazyToolCatalog>>,
     next_id: Arc<AtomicU64>,
+    telemetry: pi_telemetry::TelemetryContext,
+    turn_id: Option<String>,
 }
 
 impl InvocationNestedExecutor {
@@ -207,6 +210,7 @@ impl InvocationNestedExecutor {
             max_parallel_tools: scheduler.max_parallel_tools,
             nested_gate: Arc::clone(&scheduler.nested_gate),
             sequential_nested: scheduler.sequential_nested,
+            terminal_permission_gate: scheduler.terminal_permission_gate.clone(),
             pinned_env,
             run_id,
             assistant,
@@ -218,6 +222,8 @@ impl InvocationNestedExecutor {
             events_muted: Arc::new(AtomicBool::new(false)),
             allowed: Arc::new(RwLock::new(allowed)),
             next_id: Arc::new(AtomicU64::new(1)),
+            telemetry: scheduler.telemetry.clone(),
+            turn_id: scheduler.turn_id.clone(),
         }
     }
 
@@ -246,7 +252,7 @@ impl InvocationNestedExecutor {
             Arc<FrozenRegistries>,
             Arc<PluginDriver>,
             Option<ContextParts>,
-            Arc<dyn pi_plugin::Tool>,
+            Arc<dyn pi_contract::Tool>,
         ),
         ToolError,
     > {
@@ -333,6 +339,10 @@ impl InvocationNestedExecutor {
         if signal.is_aborted() {
             return Err(ToolError::Aborted);
         }
+        let terminal_permission_gate = self
+            .terminal_permission_gate
+            .clone()
+            .or_else(|| registries.terminal_permission_gate().cloned());
         let scheduler = ToolScheduler {
             registries,
             plugins,
@@ -345,8 +355,11 @@ impl InvocationNestedExecutor {
             intent_sink: None,
             active_detach: None,
             live_target_resolver: None,
+            terminal_permission_gate,
             context_parts_override,
             env_override: Some(self.pinned_env.clone()),
+            telemetry: self.telemetry.clone(),
+            turn_id: self.turn_id.clone(),
         };
         scheduler
             .emit_start(&call, &signal, Arc::clone(&events))
@@ -383,7 +396,7 @@ impl InvocationNestedExecutor {
         let structured_content = tool.structured_output(&finalized.result);
         Ok(NestedToolResult {
             call_id: finalized.call.id,
-            result: finalized.result,
+            result: Arc::unwrap_or_clone(finalized.result),
             structured_content,
         })
     }
@@ -576,28 +589,9 @@ fn add_usage(total: &mut Option<Usage>, next: Option<&Usage>) {
     let Some(next) = next else {
         return;
     };
-    let total = total.get_or_insert_with(Usage::default);
-    total.input = total.input.saturating_add(next.input);
-    total.output = total.output.saturating_add(next.output);
-    total.cache_read = total.cache_read.saturating_add(next.cache_read);
-    total.cache_write = total.cache_write.saturating_add(next.cache_write);
-    total.total_tokens = total.total_tokens.saturating_add(next.total_tokens);
-    if let Some(value) = next.cache_write_1h {
-        total.cache_write_1h = Some(
-            total
-                .cache_write_1h
-                .unwrap_or_default()
-                .saturating_add(value),
-        );
-    }
-    if let Some(value) = next.reasoning {
-        total.reasoning = Some(total.reasoning.unwrap_or_default().saturating_add(value));
-    }
-    total.cost.input += next.cost.input;
-    total.cost.output += next.cost.output;
-    total.cost.cache_read += next.cost.cache_read;
-    total.cost.cache_write += next.cost.cache_write;
-    total.cost.total += next.cost.total;
+    total
+        .get_or_insert_with(Usage::default)
+        .saturating_add_assign(next);
 }
 
 /// Nested progress belongs to its model-issued parent. Mapping it to an update
@@ -657,7 +651,7 @@ impl AgentEventSink for NestedEvents {
                     tool_call_id: self.parent.id.clone(),
                     tool_name: self.parent.name.clone(),
                     args: self.parent.arguments.clone(),
-                    partial_result: Box::new(ToolResult {
+                    partial_result: Arc::new(ToolResult {
                         structured_content: None,
                         content: Vec::new(),
                         details: Some(details),

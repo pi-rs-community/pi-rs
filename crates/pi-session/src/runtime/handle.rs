@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 
 use super::Generation;
 use crate::{
-    SessionCatalog, SessionError, SessionEventObserver, SessionEventObserverGuard, SessionHistory,
+    CursorDeliveryMode, SessionCatalog, SessionError, SessionEventCursor, SessionHistory,
     SessionLocation,
 };
 
@@ -68,11 +68,8 @@ impl GenerationHandle {
         self.0.is_closed()
     }
 
-    pub fn observe_events(
-        &self,
-        observer: Arc<dyn SessionEventObserver>,
-    ) -> SessionEventObserverGuard {
-        self.0.observe_events(observer)
+    pub fn subscribe(&self, mode: CursorDeliveryMode) -> SessionEventCursor {
+        self.0.subscribe_cursor(mode)
     }
 
     pub fn downgrade(&self) -> WeakGenerationHandle {
@@ -85,6 +82,10 @@ impl GenerationHandle {
 }
 
 impl WeakGenerationHandle {
+    pub(crate) fn from_weak(weak: Weak<Generation>) -> Self {
+        Self(weak)
+    }
+
     pub fn upgrade(&self) -> Option<GenerationHandle> {
         self.0.upgrade().map(GenerationHandle)
     }

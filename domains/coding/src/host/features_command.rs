@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_core::PluginId;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin,
     PluginContextError, PluginContextResult, PresentationMode, RegisterContext, UiComponent,
     UiComponentUpdate, UiInteraction, UiNode, UiNodeKind, UiOverlayOptions, UiRegion,
     UiRegionPlacement, UiShortcut, UiSurfaceEvent, UiSurfaceFrame, UiTone,
 };
+use pi_core::PluginId;
 use pi_settings::{
     FeatureSettings, FeatureSettingsPatch, SettingsContext, SettingsManager, SettingsScope,
 };
@@ -37,13 +37,13 @@ impl FeaturesPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for FeaturesPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("features")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command(Arc::new(self.clone()))
     }
 }

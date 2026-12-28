@@ -10,20 +10,20 @@ use pi::session::{
     AgentSessionEvent, PromptOutcome, ReplayOptions, ResumeOutcome, SessionInput,
     SessionObservation, SessionUpdate,
 };
-use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, StopReason, StreamEvent};
-use pi_daemon_kernel::{
-    AccessProfile, DREAM_SESSION_FILENAME, DaemonControlContext, DaemonDreamActionReport,
-    DaemonDreamReport, DaemonDreamStatusReport, DaemonError, DaemonHandoffReport, DaemonLiveEvent,
-    DaemonSessionHost, DaemonSessionSnapshot, DaemonSessionSummary, DaemonWikiRevisionSummary,
-    DaemonWorktreeInfo, DreamingState, FinalizeRunOutcome, HostClaimOutcome, InboxClaim,
-    LiveEventSink, MidRunPromptMode, OutboxEnqueueRequest, OutboxTarget, RunOutboxContext,
-    SessionLeaseRelease, SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget,
-    SignalReplyPolicy, TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome,
-    effective_chain_depth_for_claim, is_dream_thread, resume_prompt_for_approval_resolution,
-};
-use pi_plugin::channel::{
+use pi_channel_sdk::{
     ControlAction, ControlReply, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
 };
+use pi_core::{AgentEvent, ContentBlock, ImageContent, Message, StopReason, StreamEvent};
+use pi_daemon_store::{
+    AccessProfile, DREAM_SESSION_FILENAME, DaemonError, DreamingState, FinalizeRunOutcome,
+    InboxClaim, MidRunPromptMode, OutboxEnqueueRequest, OutboxTarget, RunOutboxContext,
+    SignalExecutionPolicy, SignalHandoffMetadata, SignalOutputTarget, SignalReplyPolicy,
+    TIMER_CHANNEL_ID, TaskCheckpoint, TimerRunOutcome, effective_chain_depth_for_claim,
+    is_dream_thread, resume_prompt_for_approval_resolution,
+};
+use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
+use pi_workspace::ManagedWorktree;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::guest_sandbox::{GuestTurnGuard, GuestTurnSnapshot, render_guest_user_prompt};
@@ -32,8 +32,13 @@ use super::wakeup_prompt::{
     render_coalesced_prompts, render_inbound_envelope, render_signal_wake_prompt,
 };
 use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
-use super::worktrees::ManagedWorktree;
 use super::{CachedSessionKind, DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest};
+use crate::runtime::ipc::{
+    DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
+    DaemonSessionSummary, DaemonWikiRevisionSummary, DaemonWorktreeInfo, SessionLeaseRelease,
+    UnifiedSessionSnapshotV2,
+};
+use crate::runtime::{DaemonControlContext, DaemonSessionHost, HostClaimOutcome, LiveEventSink};
 
 const SYNTHETIC_CLOCK_CEILING_MS: i64 = 1_000_000_000_000;
 
@@ -80,56 +85,91 @@ fn spawn_live_event_forwarder(
     }
 }
 
+fn emit_rpc_event(sink: &LiveEventSink, session_id: &str, event: RpcStreamEvent) {
+    sink(Arc::new(RpcEventFrame {
+        session_id: Arc::from(session_id),
+        epoch: 0,
+        seq: 0,
+        event,
+    }));
+}
+
 fn forward_session_event(session_id: &str, event: AgentSessionEvent, sink: &LiveEventSink) {
     let AgentSessionEvent::Agent(agent_event) = event else {
         return;
     };
     match *agent_event {
         AgentEvent::MessageUpdate { update, .. } => match update.as_ref() {
-            StreamEvent::TextDelta { delta, .. } if !delta.is_empty() => {
-                sink(DaemonLiveEvent::TextDelta {
-                    session_id: session_id.to_owned(),
-                    delta: delta.clone(),
-                });
+            StreamEvent::TextDelta {
+                content_index,
+                delta,
+            } if !delta.is_empty() => {
+                emit_rpc_event(
+                    sink,
+                    session_id,
+                    RpcStreamEvent::TextDelta {
+                        stream_id: Arc::from("bg"),
+                        content_index: *content_index,
+                        delta: delta.clone(),
+                    },
+                );
             }
-            StreamEvent::ThinkingStart { .. } => {
-                sink(DaemonLiveEvent::ThinkingDelta {
-                    session_id: session_id.to_owned(),
-                    delta: String::new(),
-                });
+            StreamEvent::ThinkingStart { content_index } => {
+                emit_rpc_event(
+                    sink,
+                    session_id,
+                    RpcStreamEvent::ThinkingStart {
+                        stream_id: Arc::from("bg"),
+                        content_index: *content_index,
+                    },
+                );
             }
-            StreamEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
-                sink(DaemonLiveEvent::ThinkingDelta {
-                    session_id: session_id.to_owned(),
-                    delta: delta.clone(),
-                });
+            StreamEvent::ThinkingDelta {
+                content_index,
+                delta,
+            } if !delta.is_empty() => {
+                emit_rpc_event(
+                    sink,
+                    session_id,
+                    RpcStreamEvent::ThinkingDelta {
+                        stream_id: Arc::from("bg"),
+                        content_index: *content_index,
+                        delta: delta.clone(),
+                    },
+                );
             }
             _ => {}
         },
         AgentEvent::MessageEnd { message } => {
-            sink(DaemonLiveEvent::MessageAdded {
-                session_id: session_id.to_owned(),
-                message: Box::new(message),
-            });
+            emit_rpc_event(
+                sink,
+                session_id,
+                RpcStreamEvent::MessageEnd {
+                    message: serde_json::to_value(&message).unwrap_or(Value::Null),
+                },
+            );
         }
         AgentEvent::ToolExecutionStart {
             tool_call_id,
             tool_name,
             args,
         } => {
-            sink(DaemonLiveEvent::ToolStart {
-                session_id: session_id.to_owned(),
-                tool_call_id: tool_call_id.to_string(),
-                tool_name,
-                args_json: args.get().to_owned(),
-            });
+            emit_rpc_event(
+                sink,
+                session_id,
+                RpcStreamEvent::ToolExecutionStart {
+                    tool_call_id: tool_call_id.to_string(),
+                    tool_name,
+                    args: serde_json::from_str(args.get()).unwrap_or(Value::Null),
+                },
+            );
         }
         AgentEvent::ToolExecutionEnd {
             tool_call_id,
             tool_name,
             result,
             is_error,
-            ..
+            duration_ms,
         } => {
             let mut preview = String::new();
             for block in &result.content {
@@ -143,13 +183,17 @@ fn forward_session_event(session_id: &str, event: AgentSessionEvent, sink: &Live
             if preview.chars().count() > 400 {
                 preview = format!("{}...", preview.chars().take(400).collect::<String>());
             }
-            sink(DaemonLiveEvent::ToolEnd {
-                session_id: session_id.to_owned(),
-                tool_call_id: tool_call_id.to_string(),
-                tool_name,
-                output_preview: preview,
-                is_error,
-            });
+            emit_rpc_event(
+                sink,
+                session_id,
+                RpcStreamEvent::ToolExecutionEnd {
+                    tool_call_id: tool_call_id.to_string(),
+                    tool_name,
+                    result: json!({ "outputPreview": preview }),
+                    is_error,
+                    duration_ms,
+                },
+            );
         }
         _ => {}
     }
@@ -235,7 +279,7 @@ fn resolve_claim_now_ms(claim_ts_ms: i64) -> i64 {
     if claim_ts_ms > 0 && claim_ts_ms < SYNTHETIC_CLOCK_CEILING_MS {
         claim_ts_ms
     } else {
-        pi_utils::time::unix_timestamp_ms().max(claim_ts_ms)
+        pi_core::time::unix_timestamp_ms().max(claim_ts_ms)
     }
 }
 
@@ -243,7 +287,7 @@ fn advance_claim_now_ms(start_now_ms: i64) -> i64 {
     if start_now_ms > 0 && start_now_ms < SYNTHETIC_CLOCK_CEILING_MS {
         start_now_ms
     } else {
-        pi_utils::time::unix_timestamp_ms().max(start_now_ms)
+        pi_core::time::unix_timestamp_ms().max(start_now_ms)
     }
 }
 
@@ -377,7 +421,7 @@ impl DaemonSessionRunner {
         if let Err(ref error) = result
             && let Some(ref ticker) = self.timer_ticker
         {
-            let now_ms = pi_utils::time::unix_timestamp_ms();
+            let now_ms = pi_core::time::unix_timestamp_ms();
             let _ = ticker.settle_claim(
                 &claim,
                 TimerRunOutcome::failed(now_ms, None, error.to_string()),
@@ -816,12 +860,15 @@ impl DaemonSessionRunner {
 
         let run_reply_to_message_id = run_ctx.reply_to_message_id().map(str::to_owned);
         let observer_guard = active_live_sink.as_ref().map(|sink| {
-            sink(DaemonLiveEvent::RunStarted {
-                session_id: session_id.clone(),
-                claim_id: Some(claim.claim_id.clone()),
-                thread: Some(target_thread.clone()),
-                reply_to_message_id: run_reply_to_message_id.clone(),
-            });
+            emit_rpc_event(
+                sink,
+                &session_id,
+                RpcStreamEvent::RunStarted {
+                    claim_id: Some(claim.claim_id.clone()),
+                    thread: serde_json::to_value(&target_thread).ok(),
+                    reply_to_message_id: run_reply_to_message_id.clone(),
+                },
+            );
             spawn_live_event_forwarder(
                 cached.session.observe(),
                 session_id.clone(),
@@ -909,12 +956,15 @@ impl DaemonSessionRunner {
             Err(err) => {
                 let err_msg = format!("session run failed: {err}");
                 if let Some(ref sink) = active_live_sink {
-                    sink(DaemonLiveEvent::RunFinished {
-                        session_id: session_id.clone(),
-                        claim_id: Some(claim.claim_id.clone()),
-                        deferred_for_approval: false,
-                        error: Some(err_msg.clone()),
-                    });
+                    emit_rpc_event(
+                        sink,
+                        &session_id,
+                        RpcStreamEvent::RunFinished {
+                            claim_id: Some(claim.claim_id.clone()),
+                            deferred_for_approval: false,
+                            error: Some(err_msg.clone()),
+                        },
+                    );
                 }
                 return Err(DaemonError::TransientStorage(err_msg));
             }
@@ -924,12 +974,15 @@ impl DaemonSessionRunner {
             Ok(approvals) => approvals,
             Err(err) => {
                 if let Some(ref sink) = active_live_sink {
-                    sink(DaemonLiveEvent::RunFinished {
-                        session_id: session_id.clone(),
-                        claim_id: Some(claim.claim_id.clone()),
-                        deferred_for_approval: false,
-                        error: Some(err.to_string()),
-                    });
+                    emit_rpc_event(
+                        sink,
+                        &session_id,
+                        RpcStreamEvent::RunFinished {
+                            claim_id: Some(claim.claim_id.clone()),
+                            deferred_for_approval: false,
+                            error: Some(err.to_string()),
+                        },
+                    );
                 }
                 return Err(err);
             }
@@ -942,17 +995,23 @@ impl DaemonSessionRunner {
         };
         if let Some(ref sink) = active_live_sink {
             for approval in all_approvals_after.iter().skip(approvals_before) {
-                sink(DaemonLiveEvent::ApprovalRequested {
-                    session_id: session_id.clone(),
-                    approval: Box::new(approval.clone()),
-                });
+                emit_rpc_event(
+                    sink,
+                    &session_id,
+                    RpcStreamEvent::ApprovalRequested {
+                        approval: serde_json::to_value(approval).unwrap_or(Value::Null),
+                    },
+                );
             }
-            sink(DaemonLiveEvent::RunFinished {
-                session_id: session_id.clone(),
-                claim_id: Some(claim.claim_id.clone()),
-                deferred_for_approval,
-                error: finish_error,
-            });
+            emit_rpc_event(
+                sink,
+                &session_id,
+                RpcStreamEvent::RunFinished {
+                    claim_id: Some(claim.claim_id.clone()),
+                    deferred_for_approval,
+                    error: finish_error,
+                },
+            );
         }
         if deferred_for_approval {
             // Ensure `finalize_run_output` sees the `ApprovalRequest` Outbox card even when
@@ -1389,11 +1448,11 @@ impl DaemonSessionHost for DaemonSessionRunner {
         self.collect_known_sessions(now_ms)
     }
 
-    async fn session_snapshot(
+    async fn session_snapshot_v2(
         &self,
         target: &str,
         now_ms: i64,
-    ) -> Result<DaemonSessionSnapshot, DaemonError> {
+    ) -> Result<UnifiedSessionSnapshotV2, DaemonError> {
         let summary = self.resolve_target_summary(target, now_ms)?;
         let maybe_cached = self
             .cache
@@ -1416,7 +1475,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
             .await
             .map_err(|err| {
                 DaemonError::TransientStorage(format!(
-                    "session_snapshot blocking task failed: {err}"
+                    "session_snapshot_v2 blocking task failed: {err}"
                 ))
             })??
         } else {
@@ -1427,8 +1486,10 @@ impl DaemonSessionHost for DaemonSessionRunner {
             .approvals
             .list_pending_approvals(Some(&summary.session_id), now_ms)?;
 
-        Ok(DaemonSessionSnapshot {
+        Ok(UnifiedSessionSnapshotV2 {
             session_id: summary.session_id,
+            epoch: 0,
+            seq: 0,
             thread: summary.thread,
             workspace: summary.workspace,
             cwd: summary.cwd,
@@ -1447,7 +1508,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
         target: &str,
         text: &str,
     ) -> Result<(String, ThreadKey, bool), DaemonError> {
-        let summary = self.resolve_target_summary(target, pi_utils::time::unix_timestamp_ms())?;
+        let summary = self.resolve_target_summary(target, pi_core::time::unix_timestamp_ms())?;
         let maybe_cached = self
             .cache
             .lock()
@@ -1550,7 +1611,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
             }
         }
 
-        let summary = self.resolve_target_summary(target, pi_utils::time::unix_timestamp_ms())?;
+        let summary = self.resolve_target_summary(target, pi_core::time::unix_timestamp_ms())?;
         let maybe_cached = self
             .cache
             .lock()
@@ -1570,7 +1631,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
         &self,
         target: &str,
     ) -> Result<SessionLeaseRelease, DaemonError> {
-        let summary = self.resolve_target_summary(target, pi_utils::time::unix_timestamp_ms())?;
+        let summary = self.resolve_target_summary(target, pi_core::time::unix_timestamp_ms())?;
         let maybe_cached = self
             .cache
             .lock()
@@ -1755,6 +1816,14 @@ impl DaemonSessionHost for DaemonSessionRunner {
             active_runs,
             last_ordinary_activity_ms,
         )
+    }
+
+    fn next_idle_dream_at_ms(
+        &self,
+        now_ms: i64,
+        last_ordinary_activity_ms: i64,
+    ) -> Result<Option<i64>, DaemonError> {
+        DaemonSessionRunner::next_idle_dream_at_ms(self, now_ms, last_ordinary_activity_ms)
     }
 
     async fn poll_idle_dream(

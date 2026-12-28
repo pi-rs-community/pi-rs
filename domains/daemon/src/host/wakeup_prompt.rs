@@ -3,38 +3,31 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use pi_channel_sdk::{
+    ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
+};
+use pi_coding_tools::CodingToolset;
+use pi_coding_tools::bash::BashToolOptions;
+use pi_contract::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+    RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
+    ToolCallBlock, ToolCallEvent, ToolCallPatch,
+};
 use pi_core::{ImageContent, PluginId};
-use pi_daemon_kernel::{
+use pi_daemon_store::{
     ApprovalGatePlugin, CheckpointSaveTool, DaemonError, DurableOutbox, InboxClaim,
     NOTIFICATION_LEDGER_WINDOW_MS, OutboxSendTool, RunOutboxContext, SignalExecutionPolicy,
     SignalOutputTarget, SignalReplyPolicy, read_private_file_bounded,
 };
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
-use pi_plugin::channel::{
-    ChannelPluginDriver, ControlAction, InboundAttachment, InboundEnvelope, InboundKind, ThreadKey,
-};
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
-    ToolCallBlock, ToolCallEvent, ToolCallPatch,
-};
-use pi_plugin_bash::{BashToolOptions, ConfiguredBashPlugin};
-use pi_plugin_edit::EditPlugin;
-use pi_plugin_find::FindPlugin;
-use pi_plugin_grep::ConfiguredGrepPlugin;
-use pi_plugin_hashline_edit::HashlineEditPlugin;
-use pi_plugin_ls::LsPlugin;
-use pi_plugin_powershell::PowerShellPlugin;
-use pi_plugin_read::ConfiguredReadPlugin;
 use pi_plugin_workspace::NamedWorkspacePreset;
-use pi_plugin_write::WritePlugin;
 
 use super::tool_fence::{
     DaemonBoundTool, DaemonDynamicScheduleTool, DaemonDynamicThreadContextTool, PathArgMode,
     check_daemon_tool_confinement,
 };
 use super::workspace_tool::{DaemonSessionState, WorkspaceEnterMode, WorkspaceEnterTool};
-use super::worktrees::ManagedWorktreeService;
+use pi_workspace::worktrees::ManagedWorktreeService;
 
 const DAEMON_SESSION_PLUGIN_ID: &str = "pi-coding-daemon-session";
 const MAX_INBOUND_IMAGE_READ_BYTES: u64 = 20 * 1024 * 1024;
@@ -145,14 +138,14 @@ pub(super) struct DaemonSessionPlugin {
     pub(super) bash_options: BashToolOptions,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for DaemonSessionPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(DAEMON_SESSION_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
-        let is_dream = pi_daemon_kernel::is_dream_thread(&self.bound_thread);
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        let is_dream = pi_daemon_store::is_dream_thread(&self.bound_thread);
 
         if !is_dream {
             // 1. Register `outbox_send` and `checkpoint_save` bound to the live `RunOutboxContext`.
@@ -208,21 +201,13 @@ impl Plugin for DaemonSessionPlugin {
         // 4. Override builtin filesystem & shell tools with `DaemonBoundTool` wrappers so mid-turn
         //    `workspace_enter` promotions immediately rebind `cwd` / `WorkspaceSnapshot`, enforce
         //    symlink-safe `confine_to_roots`, and propagate `RunOutboxContext` + `chain_depth`.
-        let mut builtin_plugins: Vec<Arc<dyn Plugin>> = vec![
-            Arc::new(
-                ConfiguredReadPlugin::new(self.auto_resize_images).with_hashline(self.has_hashline),
-            ),
-            Arc::new(ConfiguredGrepPlugin::new(self.has_hashline)),
-            Arc::new(FindPlugin),
-            Arc::new(LsPlugin),
-            Arc::new(WritePlugin),
-            Arc::new(EditPlugin),
-            Arc::new(ConfiguredBashPlugin::new(self.bash_options.clone())),
-            Arc::new(PowerShellPlugin),
-        ];
-        if self.has_hashline {
-            builtin_plugins.push(Arc::new(HashlineEditPlugin));
-        }
+        let builtin_plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(
+            CodingToolset::new()
+                .with_auto_resize_images(self.auto_resize_images)
+                .with_hashline(self.has_hashline)
+                .with_powershell(true)
+                .with_bash_options(self.bash_options.clone()),
+        )];
         let (_driver, builtin_registries) =
             RegistriesBuilder::new().register_plugins(builtin_plugins)?;
 
@@ -275,11 +260,11 @@ impl Plugin for DaemonSessionPlugin {
             .clone();
         let run_ctx = self.state.current_run_context();
         let now_ms = run_ctx.as_ref().map_or_else(
-            pi_utils::time::unix_timestamp_ms,
+            pi_core::time::unix_timestamp_ms,
             RunOutboxContext::now_ms_or_wall_clock,
         );
 
-        let is_dream = pi_daemon_kernel::is_dream_thread(&self.bound_thread);
+        let is_dream = pi_daemon_store::is_dream_thread(&self.bound_thread);
         let is_background_wake = self.state.is_background_wake();
         let active_signal_policy = self.state.current_signal_policy();
         let mut sections = Vec::new();
@@ -508,7 +493,7 @@ impl DaemonLiveApprovalGatePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for DaemonLiveApprovalGatePlugin {
     fn id(&self) -> PluginId {
         self.inner.id()

@@ -267,7 +267,7 @@ fn deep_context_edit_preserves_unknown_message_extensions() {
             };
 
             let edited = edit.apply(&message).unwrap().unwrap();
-            assert!(!edited.shares_replay_source_with(&message));
+            assert!(!edited.has_raw_backing());
 
             let edited = serde_json::to_string(&edited).unwrap();
             assert!(edited.contains(r#""content":[{"type":"text","text":"after"}]"#));

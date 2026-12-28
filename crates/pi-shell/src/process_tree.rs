@@ -86,9 +86,41 @@ impl ProcessTree {
         Self(pid)
     }
 
+    pub(super) fn request_terminate(&self) -> bool {
+        let Some(pid) = self.0 else { return false };
+        #[cfg(unix)]
+        {
+            request_terminate_unix(pid);
+            true
+        }
+        #[cfg(not(unix))]
+        {
+            terminate(pid);
+            false
+        }
+    }
+
     pub(super) fn terminate(&self) {
         let Some(pid) = self.0 else { return };
         terminate(pid);
+    }
+
+    pub(super) fn has_live_members(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(pid) = self.0 else { return false };
+            let Ok(pid) = i32::try_from(pid) else {
+                return false;
+            };
+            matches!(
+                nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), None),
+                Ok(()) | Err(nix::errno::Errno::EPERM)
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub(super) fn release(&mut self) {
@@ -115,6 +147,43 @@ impl Drop for ProcessTree {
 enum UnixSignalTarget {
     Group(i32),
     Process(i32),
+}
+
+#[cfg(unix)]
+fn request_terminate_unix_with(
+    pid: i32,
+    stop_group_first: bool,
+    mut send: impl FnMut(UnixSignalTarget, nix::sys::signal::Signal) -> Result<(), ()>,
+) {
+    use nix::sys::signal::Signal;
+
+    // On macOS, `killpg` signals younger children before the group-leader shell,
+    // which can wake `/bin/bash` from `wait4()` before `SIGTERM` reaches `/bin/bash`
+    // (causing it to emit `Terminated: 15` and advance `cmd1; cmd2` to `cmd2`).
+    // Freezing the group first queues `SIGTERM` onto every member simultaneously
+    // before `SIGCONT` resumes them to run `SIGTERM` traps or exit cleanly.
+    let stopped = stop_group_first && send(UnixSignalTarget::Group(pid), Signal::SIGSTOP).is_ok();
+    if send(UnixSignalTarget::Group(pid), Signal::SIGTERM).is_err() {
+        let _ = send(UnixSignalTarget::Process(pid), Signal::SIGTERM);
+    }
+    if stopped && send(UnixSignalTarget::Group(pid), Signal::SIGCONT).is_err() {
+        let _ = send(UnixSignalTarget::Process(pid), Signal::SIGCONT);
+    }
+}
+
+#[cfg(unix)]
+fn request_terminate_unix(pid: u32) {
+    use nix::sys::signal::{kill, killpg};
+    use nix::unistd::Pid;
+
+    let Ok(pid) = i32::try_from(pid) else { return };
+    request_terminate_unix_with(pid, cfg!(target_os = "macos"), |target, signal| {
+        let result = match target {
+            UnixSignalTarget::Group(pid) => killpg(Pid::from_raw(pid), signal),
+            UnixSignalTarget::Process(pid) => kill(Pid::from_raw(pid), signal),
+        };
+        result.map_err(|_| ())
+    });
 }
 
 #[cfg(unix)]
@@ -218,6 +287,33 @@ impl Drop for PipeReaders {
 mod tests {
     use super::*;
     use nix::sys::signal::Signal;
+
+    #[test]
+    fn macos_graceful_terminate_stops_queues_sigterm_and_resumes_the_group() {
+        let mut calls = Vec::new();
+        request_terminate_unix_with(1234, true, |target, signal| {
+            calls.push((target, signal));
+            Ok(())
+        });
+        assert_eq!(
+            calls,
+            [
+                (UnixSignalTarget::Group(1234), Signal::SIGSTOP),
+                (UnixSignalTarget::Group(1234), Signal::SIGTERM),
+                (UnixSignalTarget::Group(1234), Signal::SIGCONT),
+            ]
+        );
+    }
+
+    #[test]
+    fn linux_graceful_terminate_sends_sigterm_without_a_stop() {
+        let mut calls = Vec::new();
+        request_terminate_unix_with(1234, false, |target, signal| {
+            calls.push((target, signal));
+            Ok(())
+        });
+        assert_eq!(calls, [(UnixSignalTarget::Group(1234), Signal::SIGTERM)]);
+    }
 
     #[test]
     fn macos_stops_the_group_before_killing_it() {

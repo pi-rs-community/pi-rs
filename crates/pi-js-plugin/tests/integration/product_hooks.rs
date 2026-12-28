@@ -4,15 +4,15 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{
+    BashOutputSink, ModelSelectEvent, ModelSelectSource, PluginContextHandle, PluginDriver,
+    RegistriesBuilder, SessionDispatchContext, SessionIdentity, ThinkingLevelSelectEvent,
+    UserBashEvent, UserBashOverride, UserBashRequest,
+};
 use pi_core::{AbortHandle, ModelSpec};
 use pi_js_plugin::{
     JsCallbackDispatcher, JsCallbackError, JsGenerationManifest, JsHookManifest, JsInvocation,
     JsInvocationKind, JsPluginGeneration, JsSessionPluginManifest,
-};
-use pi_plugin::{
-    BashOutputSink, ModelSelectEvent, ModelSelectSource, PluginContextHandle, PluginDriver,
-    RegistriesBuilder, SessionDispatchContext, SessionIdentity, ThinkingLevelSelectEvent,
-    UserBashEvent, UserBashOverride, UserBashRequest,
 };
 use serde_json::{Value, json};
 
@@ -70,6 +70,7 @@ fn driver(hooks: &[&str], dispatcher: Arc<Dispatcher>) -> PluginDriver {
         JsGenerationManifest {
             generation_id: "product-hooks".into(),
             dynamic_hooks: false,
+            active_hook_mask: None,
             agent_plugins: Vec::new(),
             provider_plugins: Vec::new(),
             provider_registrations: Vec::new(),

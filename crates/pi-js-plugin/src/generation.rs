@@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_contract::{Command, Plugin, PluginContextHandle, ToolUpdateSink};
 use pi_core::{AbortSignal, AssistantMessage, AssistantStreamId, Message, PluginId, StreamEvent};
-use pi_plugin::{Command, Plugin, PluginContextHandle, Provider, ProviderPlugin, ToolUpdateSink};
+use pi_provider_core::{Provider, ProviderPlugin};
 use serde_json::{Value, json};
 
 use crate::adapters::{JsAgentHook, JsCommand, JsContextHooks, JsPlugin, JsProviderPlugin, JsTool};
@@ -25,9 +26,9 @@ pub trait JsProviderCredentialResolver: Send + Sync {
     async fn resolve_api_key(
         &self,
         signal: &AbortSignal,
-    ) -> Result<Option<String>, pi_plugin::ProviderError>;
+    ) -> Result<Option<String>, pi_contract::ProviderError>;
 
-    async fn is_available(&self, signal: &AbortSignal) -> Result<bool, pi_plugin::ProviderError> {
+    async fn is_available(&self, signal: &AbortSignal) -> Result<bool, pi_contract::ProviderError> {
         Ok(self.resolve_api_key(signal).await?.is_some())
     }
 }
@@ -48,6 +49,21 @@ impl JsCallbackError {
 
 #[async_trait]
 pub trait JsCallbackDispatcher: Send + Sync {
+    /// Returns the live bitmask of subscribed JS hooks for `generation_id`, if
+    /// tracked atomically by the host. When `Some(mask)` is returned and
+    /// `(mask & js_hook_bit(hook)) == 0`, Rust short-circuits synchronously
+    /// without crossing NAPI or spawning an async snapshot call.
+    fn active_hook_mask(&self, _generation_id: &str) -> Option<u64> {
+        None
+    }
+
+    /// Monotonically increasing revision (> 0 when host-tracked) incremented
+    /// whenever JS `pi.on(...)` or its unsubscribe handle mutates hook
+    /// subscriptions in `generation_id`.
+    fn hook_revision(&self, _generation_id: &str) -> u64 {
+        0
+    }
+
     async fn snapshot_hooks(
         &self,
         _generation_id: &str,
@@ -75,7 +91,7 @@ pub trait JsCallbackDispatcher: Send + Sync {
         &self,
         invocation: JsInvocation,
         context: PluginContextHandle,
-        _output: pi_plugin::BashOutputSink,
+        _output: pi_contract::BashOutputSink,
     ) -> Result<Value, JsCallbackError> {
         self.invoke(invocation, context).await
     }
@@ -249,6 +265,7 @@ impl JsPluginGeneration {
         let JsGenerationManifest {
             generation_id,
             dynamic_hooks,
+            active_hook_mask,
             agent_plugins,
             provider_plugins,
             provider_registrations,
@@ -260,6 +277,8 @@ impl JsPluginGeneration {
         let lease = Arc::new(JsGenerationLease {
             generation_id,
             dispatcher,
+            initial_active_hook_mask: active_hook_mask,
+            snapshot_cache: Mutex::new(HashMap::new()),
         });
         validate_manifest(
             &lease.generation_id,
@@ -659,8 +678,8 @@ impl JsProviderCallbackClient {
                 callback_id,
                 kind,
                 payload,
-                pi_plugin::PluginContextEpoch::unavailable()
-                    .handle(pi_plugin::PluginContextScope::Base),
+                pi_contract::PluginContextEpoch::unavailable()
+                    .handle(pi_contract::PluginContextScope::Base),
                 None,
             )
             .await
@@ -677,6 +696,14 @@ struct HostCallbackDispatcher {
 
 #[async_trait]
 impl JsCallbackDispatcher for HostCallbackDispatcher {
+    fn active_hook_mask(&self, generation_id: &str) -> Option<u64> {
+        self.host.active_hook_mask(generation_id)
+    }
+
+    fn hook_revision(&self, generation_id: &str) -> u64 {
+        self.host.hook_revision(generation_id)
+    }
+
     async fn snapshot_hooks(
         &self,
         generation_id: &str,
@@ -708,7 +735,7 @@ impl JsCallbackDispatcher for HostCallbackDispatcher {
         &self,
         invocation: JsInvocation,
         context: PluginContextHandle,
-        output: pi_plugin::BashOutputSink,
+        output: pi_contract::BashOutputSink,
     ) -> Result<Value, JsCallbackError> {
         self.host
             .invoke_with_bash_output(invocation, context, output)
@@ -767,9 +794,13 @@ impl JsCallbackDispatcher for HostCallbackDispatcher {
     }
 }
 
+type CachedHookSnapshots = HashMap<&'static str, (u64, Arc<[JsHookSnapshot]>)>;
+
 pub(crate) struct JsGenerationLease {
     pub(crate) generation_id: String,
     pub(crate) dispatcher: Arc<dyn JsCallbackDispatcher>,
+    pub(crate) initial_active_hook_mask: Option<u64>,
+    pub(crate) snapshot_cache: Mutex<CachedHookSnapshots>,
 }
 
 pub(crate) enum JsInvokeError {
@@ -778,13 +809,54 @@ pub(crate) enum JsInvokeError {
 }
 
 impl JsGenerationLease {
+    #[inline]
+    pub(crate) fn is_hook_active(&self, hook: &'static str) -> bool {
+        let Some(mask) = self
+            .dispatcher
+            .active_hook_mask(&self.generation_id)
+            .or(self.initial_active_hook_mask)
+        else {
+            return true;
+        };
+        let Some(bit) = crate::manifest::js_hook_bit(hook) else {
+            return true;
+        };
+        (mask & bit) != 0
+    }
+
     pub(crate) async fn snapshot_hooks(
         &self,
-        hook: &str,
-    ) -> Result<Option<Vec<JsHookSnapshot>>, JsCallbackError> {
-        self.dispatcher
+        hook: &'static str,
+    ) -> Result<Option<Arc<[JsHookSnapshot]>>, JsCallbackError> {
+        if !self.is_hook_active(hook) {
+            return Ok(Some(Arc::default()));
+        }
+        let revision = self.dispatcher.hook_revision(&self.generation_id);
+        if revision > 0
+            && let Some((cached_revision, cached)) = self
+                .snapshot_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(hook)
+            && *cached_revision == revision
+        {
+            return Ok(Some(Arc::clone(cached)));
+        }
+        let fetched = self
+            .dispatcher
             .snapshot_hooks(&self.generation_id, hook)
-            .await
+            .await?;
+        let Some(snapshot) = fetched else {
+            return Ok(None);
+        };
+        let shared: Arc<[JsHookSnapshot]> = Arc::from(snapshot);
+        if revision > 0 && self.dispatcher.hook_revision(&self.generation_id) == revision {
+            self.snapshot_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(hook, (revision, Arc::clone(&shared)));
+        }
+        Ok(Some(shared))
     }
 
     pub(crate) async fn invoke(

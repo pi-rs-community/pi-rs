@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{
+use pi_contract::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel,
     RegisterContext,
 };
@@ -26,7 +26,7 @@ struct SubagentCommand {
 pub(crate) fn register_commands(
     context: &mut RegisterContext<'_>,
     runtime: &SubagentRuntime,
-) -> pi_plugin::Result<()> {
+) -> pi_contract::Result<()> {
     for action in [
         Action::Interrupt,
         Action::FollowUp,

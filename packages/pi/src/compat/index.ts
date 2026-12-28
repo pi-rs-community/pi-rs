@@ -78,13 +78,11 @@ export function isPowerShellToolResult(event: { toolName?: string } | null | und
   return event?.toolName === "powershell";
 }
 
-export * from "./truncate.js";
-export * from "./diff-and-text.js";
-export * from "./messages-and-ai.js";
+export * from "./helpers.js";
 export * from "./ui-and-system.js";
 export * from "./extension-components.js";
 export * from "./agent-session.js";
-export * from "./tools/index.js";
+export * from "./tools.js";
 export * from "../ui/themes.js";
 
 export type { AutocompleteProviderFactory, WorkingIndicatorOptions } from "../protocol/ui-types.js";

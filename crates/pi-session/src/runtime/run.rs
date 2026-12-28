@@ -5,10 +5,11 @@ use super::{
     SessionSubmission,
 };
 use crate::{MAIN_LANE, QueueKind, QueueSnapshot, SessionError};
+use pi_agent::PreparedTextSubmission;
 use pi_agent::{AgentLoopOutcome, AgentLoopStop};
+use pi_contract::{CommandOutcome, InputStreamingBehavior};
 use pi_core::{AbortHandle, AssistantMessage, Message, StopReason};
-use pi_plugin::{CommandOutcome, InputStreamingBehavior, ProviderErrorClass};
-use pi_runtime::PreparedTextSubmission;
+use pi_provider_core::ProviderErrorClass;
 use pi_telemetry::{
     OperationStartAttributes, RunEnd, RunOperationKind, RunOutcome as TelemetryRunOutcome, RunSpan,
     RunStart, SpanStatus,
@@ -149,7 +150,7 @@ impl Generation {
                 streaming_behavior,
             )
             .await?;
-        if matches!(prepared, pi_runtime::QueuedTextOutcome::Handled) {
+        if matches!(prepared, pi_agent::QueuedTextOutcome::Handled) {
             return Ok(PromptOutcome::Handled);
         }
         let kind = match streaming_behavior {
@@ -402,7 +403,7 @@ impl Generation {
         }
         self.emit_agent_settled(run_id, effective_suspended.clone())
             .await;
-        self.cache_warmer.on_agent_settled(self.log.leaf_id());
+        self.cache_warmer.on_agent_settled(self, self.log.leaf_id());
         let (telemetry_outcome, telemetry_error) = match (&result, &finish_result) {
             (Ok(outcome), Ok(())) if outcome.stop == AgentLoopStop::Aborted => {
                 (TelemetryRunOutcome::Aborted, None)
@@ -478,7 +479,7 @@ impl Generation {
             .and_then(|text| text.split_whitespace().next())
             && self.runtime.command_catalog().iter().any(|entry| {
                 entry.spec.name == name
-                    && entry.metadata.source == pi_plugin::CommandSource::Extension
+                    && entry.metadata.source == pi_contract::CommandSource::Extension
             })
         {
             return Err(SessionError::Runtime(format!(
@@ -501,7 +502,7 @@ impl Generation {
                 streaming_behavior,
             )
             .await?;
-        if let pi_runtime::QueuedTextOutcome::Message {
+        if let pi_agent::QueuedTextOutcome::Message {
             display_text, text, ..
         } = &mut prepared
         {
@@ -761,7 +762,7 @@ impl Generation {
             QueueKind::Steer => InputStreamingBehavior::Steer,
             QueueKind::FollowUp => InputStreamingBehavior::FollowUp,
             QueueKind::NextRun => {
-                return Err(SessionError::InvalidEntry(
+                return Err(SessionError::invalid_entry(
                     "next-run queue cannot target an active run".to_string(),
                 ));
             }
@@ -943,9 +944,9 @@ impl Generation {
                     .register_cancellation(CancellationStage::Boundary, abort);
                 let activity = match outcome.stop {
                     AgentLoopStop::ProviderError | AgentLoopStop::MaxToolIterations => {
-                        pi_plugin::AgentActivityOutcome::Error
+                        pi_contract::AgentActivityOutcome::Error
                     }
-                    _ => pi_plugin::AgentActivityOutcome::Completed,
+                    _ => pi_contract::AgentActivityOutcome::Completed,
                 };
                 let run_id = pi_core::RunId::new(
                     self.activity
@@ -978,7 +979,7 @@ impl Generation {
 
     async fn continue_activity_with_cancellation(
         &self,
-    ) -> Result<AgentLoopOutcome, pi_runtime::RuntimeError> {
+    ) -> Result<AgentLoopOutcome, pi_agent::RuntimeError> {
         let (abort, _agent_cancel) = self.activity.begin_agent_cancellation();
         self.runtime.continue_activity_with_abort(abort).await
     }

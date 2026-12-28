@@ -2,13 +2,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use pi_channel_sdk::{ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey};
 use pi_coding::{Config, Features};
 use pi_daemon::{
     DaemonSessionRunner, DaemonStore, DurableInbox, DurableOutbox, PairingService,
     PrivateDaemonDir, TIMER_CHANNEL_ID, TIMER_PRINCIPAL_ID,
-};
-use pi_plugin::channel::{
-    ChannelPrincipal, InboundEnvelope, InboundKind, OutboundLevel, ThreadKey,
 };
 use pi_plugin_budget::BudgetService;
 use serde_json::Value;

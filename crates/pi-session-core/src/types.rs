@@ -904,6 +904,19 @@ pub enum LaneRecordEntry {
         run_id: String,
         target: ProvisionedEntry,
     },
+    RecoveryAttempt {
+        run_id: pi_core::RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor_seq: Option<u64>,
+        attempt: u32,
+    },
+    CacheWarm {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<pi_core::ProviderId>,
+        model: pi_core::ModelId,
+        saved_usd: f64,
+        usage: Usage,
+    },
     Usage(UsageRecord),
 }
 
@@ -1027,6 +1040,41 @@ impl PartialEq for LaneRecordEntry {
                     target: right_target,
                 },
             ) => left_run == right_run && left_target == right_target,
+            (
+                Self::RecoveryAttempt {
+                    run_id: left_run,
+                    anchor_seq: left_anchor,
+                    attempt: left_attempt,
+                },
+                Self::RecoveryAttempt {
+                    run_id: right_run,
+                    anchor_seq: right_anchor,
+                    attempt: right_attempt,
+                },
+            ) => {
+                left_run == right_run
+                    && left_anchor == right_anchor
+                    && left_attempt == right_attempt
+            }
+            (
+                Self::CacheWarm {
+                    provider: left_provider,
+                    model: left_model,
+                    saved_usd: left_saved,
+                    usage: left_usage,
+                },
+                Self::CacheWarm {
+                    provider: right_provider,
+                    model: right_model,
+                    saved_usd: right_saved,
+                    usage: right_usage,
+                },
+            ) => {
+                left_provider == right_provider
+                    && left_model == right_model
+                    && left_saved == right_saved
+                    && left_usage == right_usage
+            }
             (Self::Usage(left), Self::Usage(right)) => left == right,
             _ => false,
         }
@@ -1080,13 +1128,16 @@ impl LaneRecordEntry {
             Self::QueueEnqueued { .. } => LaneRecordType::QueueEnqueued,
             Self::QueueCancelled { .. } => LaneRecordType::QueueCancelled,
             Self::WriteDeferred { .. } => LaneRecordType::WriteDeferred,
+            Self::RecoveryAttempt { .. } => LaneRecordType::RecoveryAttempt,
+            Self::CacheWarm { .. } => LaneRecordType::CacheWarm,
             Self::Usage(_) => LaneRecordType::Usage,
         }
     }
 
     pub fn run_id(&self) -> Option<&str> {
         match self {
-            Self::OperationStarted { .. } => None,
+            Self::OperationStarted { .. } | Self::CacheWarm { .. } => None,
+            Self::RecoveryAttempt { run_id, .. } => Some(run_id.as_str()),
             Self::AbortRequested { run_id }
             | Self::OperationFinished { run_id, .. }
             | Self::StepAttempt { run_id, .. }
@@ -1119,6 +1170,8 @@ pub enum LaneRecordType {
     QueueEnqueued,
     QueueCancelled,
     WriteDeferred,
+    RecoveryAttempt,
+    CacheWarm,
     Usage,
 }
 
@@ -1595,7 +1648,9 @@ mod tests {
         });
         let decoded = decode(&future_standard);
         assert!(matches!(decoded.as_standard(), Some(Message::User(_))));
-        assert_eq!(serde_json::to_value(decoded).unwrap(), future_standard);
+        assert!(!decoded.has_raw_backing());
+        let reencoded = serde_json::to_value(decoded).unwrap();
+        assert_eq!(reencoded, future_standard);
     }
 
     #[test]

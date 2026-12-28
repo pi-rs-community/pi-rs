@@ -1,17 +1,22 @@
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use pi_utils::time::unix_timestamp_ms as now_ms;
+use pi_core::time::unix_timestamp_ms as now_ms;
 
 use futures::stream::{FuturesUnordered, StreamExt};
+use pi_contract::{
+    AgentHook, ContextParts, FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent,
+    ToolContext, ToolResultEvent, ToolUpdateSink,
+};
 use pi_core::{
     AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachHandle, DetachSignal,
     Environment, Message, RunId, SuspendReason, ToolCall, ToolCallId, ToolExecutionMode,
     ToolReplay, ToolResult, ToolResultMessage,
 };
-use pi_plugin::{
-    ContextParts, FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent,
-    ToolContext, ToolResultEvent, ToolUpdateSink,
+use pi_telemetry::{
+    HookEnd, HookOutcome, HookSpan, HookStart, SpanStatus, TelemetryContext, ToolEnd,
+    ToolReplay as TelemetryToolReplay, ToolSpan, ToolStart,
 };
 
 use crate::AgentEventSink;
@@ -135,8 +140,9 @@ pub struct ExecutedToolBatch {
     pub suspended: Option<SuspendReason>,
 }
 
+/// Unified tool execution plan driving both fresh turns and crash-recovery replays.
 #[derive(Debug, Clone)]
-pub enum ToolCallRecoveryPlan {
+pub enum ToolCallPlan {
     AlreadySettled {
         message: ToolResultMessage,
         terminate: bool,
@@ -155,6 +161,8 @@ pub enum ToolCallRecoveryPlan {
     },
 }
 
+pub type ToolCallRecoveryPlan = ToolCallPlan;
+
 pub struct ExecutedRecoveryToolBatch {
     pub messages: Vec<ToolResultMessage>,
     pub new_messages: Vec<ToolResultMessage>,
@@ -171,6 +179,7 @@ enum PreparedToolCall {
         args: Arc<serde_json::value::RawValue>,
         lifetime: InvocationLifetime,
         intent_recorded: bool,
+        recovery: bool,
     },
     Immediate {
         source_index: usize,
@@ -194,7 +203,7 @@ enum PreparedToolCall {
 struct FinalizedToolCall {
     source_index: usize,
     call: ToolCall,
-    result: ToolResult,
+    result: Arc<ToolResult>,
     duration_ms: Option<u64>,
     finished_at_ms: i64,
     suspend: Option<SuspendReason>,
@@ -213,8 +222,11 @@ pub struct ToolScheduler {
     intent_sink: Option<Arc<dyn ToolIntentSink>>,
     active_detach: Option<Arc<Mutex<Option<DetachHandle>>>>,
     live_target_resolver: Option<Arc<dyn LiveTargetResolver>>,
+    terminal_permission_gate: Option<Arc<dyn pi_contract::TerminalPermissionGate>>,
     context_parts_override: Option<ContextParts>,
     env_override: Option<Environment>,
+    telemetry: TelemetryContext,
+    turn_id: Option<String>,
 }
 
 impl ToolScheduler {
@@ -232,11 +244,13 @@ impl ToolScheduler {
         let active: Arc<[String]> = Arc::from(active_tools);
         LazyToolCatalog::lazy(move || registries.discoverable_tools(&active))
     }
+
     pub fn new(
         registries: Arc<FrozenRegistries>,
         plugins: Arc<PluginDriver>,
         max_parallel_tools: usize,
     ) -> Self {
+        let terminal_permission_gate = registries.terminal_permission_gate().cloned();
         Self {
             registries,
             plugins,
@@ -252,9 +266,36 @@ impl ToolScheduler {
             intent_sink: None,
             active_detach: None,
             live_target_resolver: None,
+            terminal_permission_gate,
             context_parts_override: None,
             env_override: None,
+            telemetry: TelemetryContext::noop(),
+            turn_id: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_telemetry(mut self, telemetry: TelemetryContext, turn_id: Option<String>) -> Self {
+        self.telemetry = telemetry;
+        self.turn_id = turn_id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_terminal_permission_gate(
+        mut self,
+        gate: Option<Arc<dyn pi_contract::TerminalPermissionGate>>,
+    ) -> Self {
+        self.terminal_permission_gate = gate;
+        self
+    }
+
+    fn active_terminal_permission_gate(
+        &self,
+    ) -> Option<&Arc<dyn pi_contract::TerminalPermissionGate>> {
+        self.terminal_permission_gate
+            .as_ref()
+            .or_else(|| self.registries.terminal_permission_gate())
     }
 
     #[must_use]
@@ -281,6 +322,300 @@ impl ToolScheduler {
         self
     }
 
+    /// Unified scheduler engine executing both fresh and recovery tool plans with bounded
+    /// `concurrency`, sharing `Arc<AssistantMessage>` and `Arc<ToolResult>` by reference
+    /// across hooks and events without deep-cloning payloads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_plans(
+        &self,
+        run_id: &RunId,
+        assistant: Arc<AssistantMessage>,
+        context: Arc<AgentContext>,
+        plans: Vec<ToolCallPlan>,
+        concurrency: NonZeroUsize,
+        signal: AbortSignal,
+        events: Arc<dyn AgentEventSink>,
+    ) -> Result<ExecutedRecoveryToolBatch, SchedulerError> {
+        let has_sequential_tool = plans.iter().any(|plan| match plan {
+            ToolCallPlan::AlreadySettled { .. } => false,
+            ToolCallPlan::ReplaySafe { call, .. }
+            | ToolCallPlan::FailInterrupted { call, .. }
+            | ToolCallPlan::ExecuteFresh { call } => {
+                self.registries.tool_execution_mode(&call.name)
+                    == Some(ToolExecutionMode::Sequential)
+            }
+        });
+        let effective_concurrency = if concurrency.get() == 1 || has_sequential_tool {
+            1
+        } else {
+            concurrency.get()
+        };
+
+        let mut scheduler = self.clone();
+        scheduler.max_parallel_tools = effective_concurrency;
+        scheduler.sequential_nested = concurrency.get() == 1;
+        scheduler.nested_catalog = Some(self.lazy_nested_catalog(&context.active_tools));
+        scheduler.nested_assistant = Some(Arc::clone(&assistant));
+
+        if effective_concurrency == 1 {
+            let (_detach_guard, detach_signal) =
+                BatchDetachGuard::install(self.active_detach.clone());
+            let mut messages = Vec::with_capacity(plans.len());
+            let mut new_messages = Vec::new();
+            let mut all_terminate = !plans.is_empty();
+            let mut suspended: Option<SuspendReason> = None;
+            let mut discovery_active = context.active_tools.clone();
+
+            for (source_index, plan) in plans.into_iter().enumerate() {
+                match plan {
+                    ToolCallPlan::AlreadySettled { message, terminate } => {
+                        all_terminate &= terminate;
+                        if !message.is_error
+                            && let Some(names) = &message.added_tool_names
+                        {
+                            discovery_active.extend(
+                                scheduler
+                                    .registries
+                                    .tool_additions(names, &discovery_active),
+                            );
+                        }
+                        messages.push(message);
+                    }
+                    executable => {
+                        let prepared = scheduler
+                            .prepare_executable_plan(
+                                run_id,
+                                &assistant,
+                                &context,
+                                &discovery_active,
+                                source_index,
+                                executable,
+                                true,
+                                &signal,
+                                &detach_signal,
+                                Arc::clone(&events),
+                            )
+                            .await?;
+                        let finalized = scheduler
+                            .execute_prepared(
+                                run_id,
+                                &assistant,
+                                &context,
+                                prepared,
+                                &signal,
+                                Arc::clone(&events),
+                            )
+                            .await;
+                        scheduler
+                            .emit_end(&finalized, &signal, Arc::clone(&events))
+                            .await?;
+                        all_terminate &= finalized.result.terminate;
+                        if suspended.is_none() {
+                            suspended = finalized.suspend.clone();
+                        }
+                        let message = scheduler
+                            .emit_result_message(&finalized, &signal, Arc::clone(&events))
+                            .await?;
+                        if !message.is_error
+                            && let Some(names) = &message.added_tool_names
+                        {
+                            discovery_active.extend(
+                                scheduler
+                                    .registries
+                                    .tool_additions(names, &discovery_active),
+                            );
+                        }
+                        new_messages.push(message.clone());
+                        messages.push(message);
+                        if signal.is_aborted() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Ok(ExecutedRecoveryToolBatch {
+                terminate: !messages.is_empty() && all_terminate,
+                suspended,
+                messages,
+                new_messages,
+            })
+        } else {
+            enum SlotOutcome {
+                Settled {
+                    message: ToolResultMessage,
+                    terminate: bool,
+                },
+                Finalized(FinalizedToolCall),
+            }
+
+            let (detach_handle, detach_signal) = DetachHandle::new();
+            let plan_count = plans.len();
+            let mut outcomes: Vec<Option<SlotOutcome>> = (0..plan_count).map(|_| None).collect();
+            let mut prepared_ready = Vec::with_capacity(plan_count);
+            let mut discovery_active = context.active_tools.clone();
+            for plan in &plans {
+                if let ToolCallPlan::AlreadySettled { message, .. } = plan
+                    && !message.is_error
+                    && let Some(names) = &message.added_tool_names
+                {
+                    discovery_active.extend(
+                        scheduler
+                            .registries
+                            .tool_additions(names, &discovery_active),
+                    );
+                }
+            }
+
+            for (source_index, plan) in plans.into_iter().enumerate() {
+                match plan {
+                    ToolCallPlan::AlreadySettled { message, terminate } => {
+                        outcomes[source_index] = Some(SlotOutcome::Settled { message, terminate });
+                    }
+                    executable => {
+                        let prepared = scheduler
+                            .prepare_executable_plan(
+                                run_id,
+                                &assistant,
+                                &context,
+                                &discovery_active,
+                                source_index,
+                                executable,
+                                false,
+                                &signal,
+                                &detach_signal,
+                                Arc::clone(&events),
+                            )
+                            .await?;
+                        match prepared {
+                            immediate @ (PreparedToolCall::Immediate { .. }
+                            | PreparedToolCall::SuspendedImmediate { .. }
+                            | PreparedToolCall::InterruptedResult { .. }) => {
+                                let finalized = scheduler
+                                    .execute_prepared(
+                                        run_id,
+                                        &assistant,
+                                        &context,
+                                        immediate,
+                                        &signal,
+                                        Arc::clone(&events),
+                                    )
+                                    .await;
+                                scheduler
+                                    .emit_end(&finalized, &signal, Arc::clone(&events))
+                                    .await?;
+                                let index = finalized.source_index;
+                                outcomes[index] = Some(SlotOutcome::Finalized(finalized));
+                            }
+                            ready @ PreparedToolCall::Ready { .. } => prepared_ready.push(ready),
+                        }
+                        if signal.is_aborted() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for finalized in scheduler
+                .record_initial_wave_intents(&mut prepared_ready, &signal)
+                .await
+            {
+                scheduler
+                    .emit_end(&finalized, &signal, Arc::clone(&events))
+                    .await?;
+                let index = finalized.source_index;
+                outcomes[index] = Some(SlotOutcome::Finalized(finalized));
+            }
+
+            let _detach_guard =
+                BatchDetachGuard::install_handle(self.active_detach.clone(), detach_handle);
+            let mut ready = FuturesUnordered::new();
+            for prepared in prepared_ready {
+                if detach_signal.was_acknowledged()
+                    && let PreparedToolCall::Ready {
+                        source_index,
+                        call,
+                        lifetime,
+                        ..
+                    } = prepared
+                {
+                    lifetime.settle().await;
+                    let finalized = FinalizedToolCall {
+                        source_index,
+                        call,
+                        result: Arc::new(skipped_detached_tool_result()),
+                        duration_ms: None,
+                        finished_at_ms: now_ms(),
+                        suspend: None,
+                    };
+                    scheduler
+                        .emit_end(&finalized, &signal, Arc::clone(&events))
+                        .await?;
+                    let index = finalized.source_index;
+                    outcomes[index] = Some(SlotOutcome::Finalized(finalized));
+                    continue;
+                }
+                ready.push(scheduler.execute_prepared(
+                    run_id,
+                    &assistant,
+                    &context,
+                    prepared,
+                    &signal,
+                    Arc::clone(&events),
+                ));
+                if ready.len() >= effective_concurrency
+                    && let Some(finalized) = ready.next().await
+                {
+                    scheduler
+                        .emit_end(&finalized, &signal, Arc::clone(&events))
+                        .await?;
+                    let index = finalized.source_index;
+                    outcomes[index] = Some(SlotOutcome::Finalized(finalized));
+                }
+            }
+            while let Some(finalized) = ready.next().await {
+                scheduler
+                    .emit_end(&finalized, &signal, Arc::clone(&events))
+                    .await?;
+                let index = finalized.source_index;
+                outcomes[index] = Some(SlotOutcome::Finalized(finalized));
+            }
+
+            let mut settled_count = 0usize;
+            let mut messages = Vec::with_capacity(plan_count);
+            let mut new_messages = Vec::new();
+            let mut all_terminate = true;
+            let mut suspended: Option<SuspendReason> = None;
+            for outcome in outcomes.into_iter().flatten() {
+                settled_count += 1;
+                match outcome {
+                    SlotOutcome::Settled { message, terminate } => {
+                        all_terminate &= terminate;
+                        messages.push(message);
+                    }
+                    SlotOutcome::Finalized(finalized) => {
+                        all_terminate &= finalized.result.terminate;
+                        if suspended.is_none() {
+                            suspended = finalized.suspend.clone();
+                        }
+                        let message = scheduler
+                            .emit_result_message(&finalized, &signal, Arc::clone(&events))
+                            .await?;
+                        new_messages.push(message.clone());
+                        messages.push(message);
+                    }
+                }
+            }
+
+            Ok(ExecutedRecoveryToolBatch {
+                terminate: settled_count > 0 && all_terminate,
+                suspended,
+                messages,
+                new_messages,
+            })
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn execute_batch(
         &self,
@@ -292,48 +627,32 @@ impl ToolScheduler {
         signal: AbortSignal,
         events: Arc<dyn AgentEventSink>,
     ) -> Result<ExecutedToolBatch, SchedulerError> {
-        let force_sequential = mode == ToolExecutionMode::Sequential
-            || calls.iter().any(|call| {
-                self.registries.tool_execution_mode(&call.name)
-                    == Some(ToolExecutionMode::Sequential)
-            });
-
-        let scheduler = Self {
-            sequential_nested: mode == ToolExecutionMode::Sequential,
-            nested_catalog: Some(self.lazy_nested_catalog(&context.active_tools)),
-            nested_assistant: Some(Arc::new(assistant.clone())),
-            ..self.clone()
+        let concurrency = match mode {
+            ToolExecutionMode::Sequential => NonZeroUsize::MIN,
+            ToolExecutionMode::Parallel => {
+                NonZeroUsize::new(self.max_parallel_tools.max(1)).unwrap()
+            }
         };
-
-        if force_sequential {
-            let (_detach_guard, detach_signal) =
-                BatchDetachGuard::install(self.active_detach.clone());
-            scheduler
-                .execute_sequential(
-                    run_id,
-                    assistant,
-                    &context,
-                    calls,
-                    signal,
-                    detach_signal,
-                    events,
-                )
-                .await
-        } else {
-            let (detach_handle, detach_signal) = DetachHandle::new();
-            scheduler
-                .execute_parallel(
-                    run_id,
-                    assistant,
-                    &context,
-                    calls,
-                    signal,
-                    detach_handle,
-                    detach_signal,
-                    events,
-                )
-                .await
-        }
+        let plans = calls
+            .into_iter()
+            .map(|call| ToolCallPlan::ExecuteFresh { call })
+            .collect();
+        let batch = self
+            .execute_plans(
+                run_id,
+                Arc::new(assistant.clone()),
+                context,
+                plans,
+                concurrency,
+                signal,
+                events,
+            )
+            .await?;
+        Ok(ExecutedToolBatch {
+            messages: batch.messages,
+            terminate: batch.terminate,
+            suspended: batch.suspended,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -347,409 +666,113 @@ impl ToolScheduler {
         signal: AbortSignal,
         events: Arc<dyn AgentEventSink>,
     ) -> Result<ExecutedRecoveryToolBatch, SchedulerError> {
-        let force_sequential = mode == ToolExecutionMode::Sequential
-            || plans.iter().any(|plan| match plan {
-                ToolCallRecoveryPlan::AlreadySettled { .. } => false,
-                ToolCallRecoveryPlan::ReplaySafe { call, .. }
-                | ToolCallRecoveryPlan::FailInterrupted { call, .. }
-                | ToolCallRecoveryPlan::ExecuteFresh { call } => {
-                    self.registries.tool_execution_mode(&call.name)
-                        == Some(ToolExecutionMode::Sequential)
-                }
-            });
-
-        let scheduler = Self {
-            sequential_nested: mode == ToolExecutionMode::Sequential,
-            nested_catalog: Some(self.lazy_nested_catalog(&context.active_tools)),
-            nested_assistant: Some(Arc::new(assistant.clone())),
-            ..self.clone()
+        let concurrency = match mode {
+            ToolExecutionMode::Sequential => NonZeroUsize::MIN,
+            ToolExecutionMode::Parallel => {
+                NonZeroUsize::new(self.max_parallel_tools.max(1)).unwrap()
+            }
         };
-
-        if force_sequential {
-            let (_detach_guard, detach_signal) =
-                BatchDetachGuard::install(self.active_detach.clone());
-            scheduler
-                .execute_recovery_sequential(
-                    run_id,
-                    assistant,
-                    &context,
-                    plans,
-                    signal,
-                    detach_signal,
-                    events,
-                )
-                .await
-        } else {
-            let (detach_handle, detach_signal) = DetachHandle::new();
-            scheduler
-                .execute_recovery_parallel(
-                    run_id,
-                    assistant,
-                    &context,
-                    plans,
-                    signal,
-                    detach_handle,
-                    detach_signal,
-                    events,
-                )
-                .await
-        }
+        self.execute_plans(
+            run_id,
+            Arc::new(assistant.clone()),
+            context,
+            plans,
+            concurrency,
+            signal,
+            events,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn execute_recovery_sequential(
+    async fn prepare_executable_plan(
         &self,
         run_id: &RunId,
-        assistant: &AssistantMessage,
+        assistant: &Arc<AssistantMessage>,
         context: &Arc<AgentContext>,
-        plans: Vec<ToolCallRecoveryPlan>,
-        signal: AbortSignal,
-        detach_signal: DetachSignal,
+        discovery_active: &[String],
+        source_index: usize,
+        plan: ToolCallPlan,
+        check_detach_before_prepare: bool,
+        signal: &AbortSignal,
+        detach_signal: &DetachSignal,
         events: Arc<dyn AgentEventSink>,
-    ) -> Result<ExecutedRecoveryToolBatch, SchedulerError> {
-        let mut messages = Vec::with_capacity(plans.len());
-        let mut new_messages = Vec::new();
-        let mut all_terminate = !plans.is_empty();
-        let mut suspended: Option<SuspendReason> = None;
-        let mut discovery_active = context.active_tools.clone();
-
-        for (source_index, plan) in plans.into_iter().enumerate() {
-            match plan {
-                ToolCallRecoveryPlan::AlreadySettled { message, terminate } => {
-                    all_terminate &= terminate;
-                    if !message.is_error
-                        && let Some(names) = &message.added_tool_names
-                    {
-                        discovery_active
-                            .extend(self.registries.tool_additions(names, &discovery_active));
-                    }
-                    messages.push(message);
-                }
-                plan => {
-                    let prepared = match plan {
-                        ToolCallRecoveryPlan::ReplaySafe {
-                            call,
-                            effective_args,
-                        } => {
-                            self.emit_start(&call, &signal, Arc::clone(&events)).await?;
-                            if detach_signal.was_acknowledged() {
-                                PreparedToolCall::Immediate {
-                                    source_index,
-                                    call,
-                                    result: skipped_detached_tool_result(),
-                                }
-                            } else {
-                                self.prepare_replay_safe_call(
-                                    run_id,
-                                    assistant,
-                                    context,
-                                    &discovery_active,
-                                    source_index,
-                                    call,
-                                    effective_args,
-                                    &signal,
-                                    &detach_signal,
-                                    Arc::clone(&events),
-                                )
-                                .await
-                            }
-                        }
-                        ToolCallRecoveryPlan::FailInterrupted {
-                            call,
-                            effective_args,
-                            reason,
-                        } => {
-                            self.emit_start(&call, &signal, Arc::clone(&events)).await?;
-                            PreparedToolCall::InterruptedResult {
-                                source_index,
-                                call,
-                                args: effective_args,
-                                result: failed_tool_result(reason),
-                            }
-                        }
-                        ToolCallRecoveryPlan::ExecuteFresh { call } => {
-                            self.emit_start(&call, &signal, Arc::clone(&events)).await?;
-                            if detach_signal.was_acknowledged() {
-                                PreparedToolCall::Immediate {
-                                    source_index,
-                                    call,
-                                    result: skipped_detached_tool_result(),
-                                }
-                            } else {
-                                self.prepare_call(
-                                    run_id,
-                                    assistant,
-                                    context,
-                                    &discovery_active,
-                                    source_index,
-                                    call,
-                                    &signal,
-                                    &detach_signal,
-                                    Arc::clone(&events),
-                                )
-                                .await
-                            }
-                        }
-                        ToolCallRecoveryPlan::AlreadySettled { .. } => unreachable!(),
-                    };
-                    let finalized = self
-                        .execute_prepared(
+    ) -> Result<PreparedToolCall, SchedulerError> {
+        match plan {
+            ToolCallPlan::ReplaySafe {
+                call,
+                effective_args,
+            } => {
+                self.emit_start(&call, signal, Arc::clone(&events)).await?;
+                if check_detach_before_prepare && detach_signal.was_acknowledged() {
+                    Ok(PreparedToolCall::Immediate {
+                        source_index,
+                        call,
+                        result: skipped_detached_tool_result(),
+                    })
+                } else {
+                    Ok(self
+                        .prepare_replay_safe_call(
                             run_id,
                             assistant,
                             context,
-                            prepared,
-                            &signal,
-                            Arc::clone(&events),
+                            discovery_active,
+                            source_index,
+                            call,
+                            effective_args,
+                            signal,
+                            detach_signal,
+                            events,
                         )
-                        .await;
-                    self.emit_end(&finalized, &signal, Arc::clone(&events))
-                        .await?;
-                    all_terminate &= finalized.result.terminate;
-                    if suspended.is_none() {
-                        suspended = finalized.suspend.clone();
-                    }
-                    let message = self
-                        .emit_result_message(&finalized, &signal, Arc::clone(&events))
-                        .await?;
-                    if !message.is_error
-                        && let Some(names) = &message.added_tool_names
-                    {
-                        discovery_active
-                            .extend(self.registries.tool_additions(names, &discovery_active));
-                    }
-                    new_messages.push(message.clone());
-                    messages.push(message);
-
-                    if signal.is_aborted() {
-                        break;
-                    }
+                        .await)
                 }
             }
-        }
-
-        Ok(ExecutedRecoveryToolBatch {
-            terminate: !messages.is_empty() && all_terminate,
-            suspended,
-            messages,
-            new_messages,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_recovery_parallel(
-        &self,
-        run_id: &RunId,
-        assistant: &AssistantMessage,
-        context: &Arc<AgentContext>,
-        plans: Vec<ToolCallRecoveryPlan>,
-        signal: AbortSignal,
-        detach_handle: DetachHandle,
-        detach_signal: DetachSignal,
-        events: Arc<dyn AgentEventSink>,
-    ) -> Result<ExecutedRecoveryToolBatch, SchedulerError> {
-        enum SlotOutcome {
-            Settled {
-                message: ToolResultMessage,
-                terminate: bool,
-            },
-            Finalized(FinalizedToolCall),
-        }
-
-        let plan_count = plans.len();
-        let mut outcomes: Vec<Option<SlotOutcome>> = (0..plan_count).map(|_| None).collect();
-        let mut prepared_ready = Vec::with_capacity(plan_count);
-        let mut discovery_active = context.active_tools.clone();
-        for plan in &plans {
-            if let ToolCallRecoveryPlan::AlreadySettled { message, .. } = plan
-                && !message.is_error
-                && let Some(names) = &message.added_tool_names
-            {
-                discovery_active.extend(self.registries.tool_additions(names, &discovery_active));
-            }
-        }
-
-        for (source_index, plan) in plans.into_iter().enumerate() {
-            match plan {
-                ToolCallRecoveryPlan::AlreadySettled { message, terminate } => {
-                    outcomes[source_index] = Some(SlotOutcome::Settled { message, terminate });
-                }
-                plan => {
-                    let prepared = match plan {
-                        ToolCallRecoveryPlan::ReplaySafe {
-                            call,
-                            effective_args,
-                        } => {
-                            self.emit_start(&call, &signal, Arc::clone(&events)).await?;
-                            self.prepare_replay_safe_call(
-                                run_id,
-                                assistant,
-                                context,
-                                &discovery_active,
-                                source_index,
-                                call,
-                                effective_args,
-                                &signal,
-                                &detach_signal,
-                                Arc::clone(&events),
-                            )
-                            .await
-                        }
-                        ToolCallRecoveryPlan::FailInterrupted {
-                            call,
-                            effective_args,
-                            reason,
-                        } => {
-                            self.emit_start(&call, &signal, Arc::clone(&events)).await?;
-                            PreparedToolCall::InterruptedResult {
-                                source_index,
-                                call,
-                                args: effective_args,
-                                result: failed_tool_result(reason),
-                            }
-                        }
-                        ToolCallRecoveryPlan::ExecuteFresh { call } => {
-                            self.emit_start(&call, &signal, Arc::clone(&events)).await?;
-                            self.prepare_call(
-                                run_id,
-                                assistant,
-                                context,
-                                &discovery_active,
-                                source_index,
-                                call,
-                                &signal,
-                                &detach_signal,
-                                Arc::clone(&events),
-                            )
-                            .await
-                        }
-                        ToolCallRecoveryPlan::AlreadySettled { .. } => unreachable!(),
-                    };
-                    match prepared {
-                        immediate @ (PreparedToolCall::Immediate { .. }
-                        | PreparedToolCall::SuspendedImmediate { .. }
-                        | PreparedToolCall::InterruptedResult { .. }) => {
-                            let finalized = self
-                                .execute_prepared(
-                                    run_id,
-                                    assistant,
-                                    context,
-                                    immediate,
-                                    &signal,
-                                    Arc::clone(&events),
-                                )
-                                .await;
-                            self.emit_end(&finalized, &signal, Arc::clone(&events))
-                                .await?;
-                            let index = finalized.source_index;
-                            outcomes[index] = Some(SlotOutcome::Finalized(finalized));
-                        }
-                        ready @ PreparedToolCall::Ready { .. } => prepared_ready.push(ready),
-                    }
-                    if signal.is_aborted() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        for finalized in self
-            .record_initial_wave_intents(&mut prepared_ready, &signal)
-            .await
-        {
-            self.emit_end(&finalized, &signal, Arc::clone(&events))
-                .await?;
-            let index = finalized.source_index;
-            outcomes[index] = Some(SlotOutcome::Finalized(finalized));
-        }
-
-        let _detach_guard =
-            BatchDetachGuard::install_handle(self.active_detach.clone(), detach_handle);
-        let mut ready = FuturesUnordered::new();
-        for prepared in prepared_ready {
-            if detach_signal.was_acknowledged()
-                && let PreparedToolCall::Ready {
+            ToolCallPlan::FailInterrupted {
+                call,
+                effective_args,
+                reason,
+            } => {
+                self.emit_start(&call, signal, events).await?;
+                Ok(PreparedToolCall::InterruptedResult {
                     source_index,
                     call,
-                    lifetime,
-                    ..
-                } = prepared
-            {
-                lifetime.settle().await;
-                let finalized = FinalizedToolCall {
-                    source_index,
-                    call,
-                    result: skipped_detached_tool_result(),
-                    duration_ms: None,
-                    finished_at_ms: now_ms(),
-                    suspend: None,
-                };
-                self.emit_end(&finalized, &signal, Arc::clone(&events))
-                    .await?;
-                let index = finalized.source_index;
-                outcomes[index] = Some(SlotOutcome::Finalized(finalized));
-                continue;
+                    args: effective_args,
+                    result: failed_tool_result(reason),
+                })
             }
-            ready.push(self.execute_prepared(
-                run_id,
-                assistant,
-                context,
-                prepared,
-                &signal,
-                Arc::clone(&events),
-            ));
-            if ready.len() >= self.max_parallel_tools
-                && let Some(finalized) = ready.next().await
-            {
-                self.emit_end(&finalized, &signal, Arc::clone(&events))
-                    .await?;
-                let index = finalized.source_index;
-                outcomes[index] = Some(SlotOutcome::Finalized(finalized));
-            }
-        }
-        while let Some(finalized) = ready.next().await {
-            self.emit_end(&finalized, &signal, Arc::clone(&events))
-                .await?;
-            let index = finalized.source_index;
-            outcomes[index] = Some(SlotOutcome::Finalized(finalized));
-        }
-
-        let mut messages = Vec::with_capacity(plan_count);
-        let mut new_messages = Vec::new();
-        let mut all_terminate = plan_count > 0;
-        let mut suspended: Option<SuspendReason> = None;
-        for outcome in outcomes.into_iter().flatten() {
-            match outcome {
-                SlotOutcome::Settled { message, terminate } => {
-                    all_terminate &= terminate;
-                    messages.push(message);
-                }
-                SlotOutcome::Finalized(finalized) => {
-                    all_terminate &= finalized.result.terminate;
-                    if suspended.is_none() {
-                        suspended = finalized.suspend.clone();
-                    }
-                    let message = self
-                        .emit_result_message(&finalized, &signal, Arc::clone(&events))
-                        .await?;
-                    new_messages.push(message.clone());
-                    messages.push(message);
+            ToolCallPlan::ExecuteFresh { call } => {
+                self.emit_start(&call, signal, Arc::clone(&events)).await?;
+                if check_detach_before_prepare && detach_signal.was_acknowledged() {
+                    Ok(PreparedToolCall::Immediate {
+                        source_index,
+                        call,
+                        result: skipped_detached_tool_result(),
+                    })
+                } else {
+                    Ok(self
+                        .prepare_call(
+                            run_id,
+                            assistant,
+                            context,
+                            discovery_active,
+                            source_index,
+                            call,
+                            signal,
+                            detach_signal,
+                            events,
+                        )
+                        .await)
                 }
             }
+            ToolCallPlan::AlreadySettled { .. } => unreachable!("AlreadySettled handled by caller"),
         }
-
-        Ok(ExecutedRecoveryToolBatch {
-            terminate: plan_count > 0 && all_terminate,
-            suspended,
-            messages,
-            new_messages,
-        })
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn prepare_replay_safe_call(
         &self,
         run_id: &RunId,
-        assistant: &AssistantMessage,
+        assistant: &Arc<AssistantMessage>,
         context: &Arc<AgentContext>,
         discovery_active: &[String],
         source_index: usize,
@@ -776,6 +799,140 @@ impl ToolScheduler {
             };
         };
 
+        let (lifetime, tool_context) = self.build_tool_context(
+            run_id,
+            assistant,
+            context,
+            discovery_active,
+            &call,
+            signal,
+            detach_signal,
+            events,
+        );
+
+        let event = ToolCallEvent {
+            assistant_message: Arc::clone(assistant),
+            tool_call: call.clone(),
+            validated_args: Arc::clone(&effective_args),
+            context: Arc::clone(context),
+            parent_tool_call_id: self.parent_call_id.clone(),
+        };
+        let hook_span = self.start_hook_span(run_id, AgentHook::ToolCall);
+        let hook = tokio::select! {
+            biased;
+            () = signal.wait() => {
+                self.finish_hook_span(hook_span, HookOutcome::Failed, true);
+                lifetime.settle().await;
+                return PreparedToolCall::Immediate {
+                    source_index,
+                    call,
+                    result: failed_tool_result("Operation aborted"),
+                };
+            }
+            hook = self.plugins.tool_call(run_id, signal, event) => hook,
+        };
+        match hook {
+            Ok(patch) => {
+                if let Some(block) = patch.block {
+                    self.finish_hook_span(hook_span, HookOutcome::Blocked, false);
+                    let mut result = failed_tool_result(block.reason);
+                    result.terminate = block.terminate;
+                    lifetime.settle().await;
+                    PreparedToolCall::Immediate {
+                        source_index,
+                        call,
+                        result,
+                    }
+                } else {
+                    self.finish_hook_span(hook_span, HookOutcome::Completed, false);
+                    if let Some(gate) = self.active_terminal_permission_gate() {
+                        let gate_outcome = tokio::select! {
+                            biased;
+                            () = signal.wait() => {
+                                lifetime.settle().await;
+                                return PreparedToolCall::Immediate {
+                                    source_index,
+                                    call,
+                                    result: failed_tool_result("Operation aborted"),
+                                };
+                            }
+                            res = gate.check(&call.name, &effective_args, &tool_context) => res,
+                        };
+                        match gate_outcome {
+                            Ok(Some(gate_patch)) => {
+                                if let Some(call_suspend) = gate_patch.suspend {
+                                    let mut result = failed_tool_result(call_suspend.result_reason);
+                                    result.is_error = call_suspend.is_error;
+                                    lifetime.settle().await;
+                                    return PreparedToolCall::SuspendedImmediate {
+                                        source_index,
+                                        call,
+                                        result,
+                                        reason: call_suspend.reason,
+                                    };
+                                }
+                                if let Some(block) = gate_patch.block {
+                                    let mut result = failed_tool_result(block.reason);
+                                    result.terminate = block.terminate;
+                                    lifetime.settle().await;
+                                    return PreparedToolCall::Immediate {
+                                        source_index,
+                                        call,
+                                        result,
+                                    };
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                lifetime.settle().await;
+                                return PreparedToolCall::Immediate {
+                                    source_index,
+                                    call,
+                                    result: failed_tool_result(format!(
+                                        "Permission gate failed, blocking execution: {error}"
+                                    )),
+                                };
+                            }
+                        }
+                    }
+                    PreparedToolCall::Ready {
+                        source_index,
+                        call,
+                        tool,
+                        context: tool_context,
+                        args: effective_args,
+                        lifetime,
+                        intent_recorded: false,
+                        recovery: true,
+                    }
+                }
+            }
+            Err(error) => {
+                self.finish_hook_span(hook_span, HookOutcome::Failed, true);
+                lifetime.settle().await;
+                PreparedToolCall::Immediate {
+                    source_index,
+                    call,
+                    result: failed_tool_result(format!(
+                        "Extension failed, blocking execution: {error}"
+                    )),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_tool_context(
+        &self,
+        run_id: &RunId,
+        assistant: &Arc<AssistantMessage>,
+        context: &Arc<AgentContext>,
+        discovery_active: &[String],
+        call: &ToolCall,
+        signal: &AbortSignal,
+        detach_signal: &DetachSignal,
+        events: Arc<dyn AgentEventSink>,
+    ) -> (InvocationLifetime, ToolContext) {
         let lifetime = InvocationLifetime::new();
         let is_nested = self.parent_call_id.is_some();
         let context_parts = self
@@ -790,6 +947,7 @@ impl ToolScheduler {
             })
             .with_nested(is_nested)
             .with_run_id(run_id.clone())
+            .with_tool_call_id(call.id.clone())
             .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
         if let Some(env) = &self.env_override {
             tool_context = tool_context.with_env(env.clone());
@@ -802,7 +960,7 @@ impl ToolScheduler {
                 run_id.clone(),
                 self.nested_assistant
                     .clone()
-                    .unwrap_or_else(|| Arc::new(assistant.clone())),
+                    .unwrap_or_else(|| Arc::clone(assistant)),
                 Arc::clone(context),
                 call.clone(),
                 signal.clone(),
@@ -812,283 +970,7 @@ impl ToolScheduler {
             );
             tool_context = tool_context.with_lazy_nested_executor(nested_tools, Arc::new(executor));
         }
-
-        // Read-only policy recheck: honor `block`/`terminate` (e.g. permissions, signal fence,
-        // budget ceiling) while keeping the frozen `effective_args` from `ToolStarted`.
-        let event = ToolCallEvent {
-            assistant_message: assistant.clone(),
-            tool_call: call.clone(),
-            validated_args: Arc::clone(&effective_args),
-            context: Arc::clone(context),
-            parent_tool_call_id: self.parent_call_id.clone(),
-        };
-        let hook = tokio::select! {
-            biased;
-            () = signal.wait() => {
-                lifetime.settle().await;
-                return PreparedToolCall::Immediate {
-                    source_index,
-                    call,
-                    result: failed_tool_result("Operation aborted"),
-                };
-            }
-            hook = self.plugins.tool_call(run_id, signal, event) => hook,
-        };
-        match hook {
-            Ok(patch) => {
-                if let Some(block) = patch.block {
-                    let mut result = failed_tool_result(block.reason);
-                    result.terminate = block.terminate;
-                    lifetime.settle().await;
-                    PreparedToolCall::Immediate {
-                        source_index,
-                        call,
-                        result,
-                    }
-                } else {
-                    PreparedToolCall::Ready {
-                        source_index,
-                        call,
-                        tool,
-                        context: tool_context,
-                        args: effective_args,
-                        lifetime,
-                        intent_recorded: false,
-                    }
-                }
-            }
-            Err(error) => {
-                lifetime.settle().await;
-                PreparedToolCall::Immediate {
-                    source_index,
-                    call,
-                    result: failed_tool_result(format!(
-                        "Extension failed, blocking execution: {error}"
-                    )),
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_sequential(
-        &self,
-        run_id: &RunId,
-        assistant: &AssistantMessage,
-        context: &Arc<AgentContext>,
-        calls: Vec<ToolCall>,
-        signal: AbortSignal,
-        detach_signal: DetachSignal,
-        events: Arc<dyn AgentEventSink>,
-    ) -> Result<ExecutedToolBatch, SchedulerError> {
-        let mut messages = Vec::with_capacity(calls.len());
-        let mut all_terminate = !calls.is_empty();
-        let mut suspended: Option<SuspendReason> = None;
-        let mut discovery_active = context.active_tools.clone();
-
-        for (source_index, call) in calls.into_iter().enumerate() {
-            self.emit_start(&call, &signal, Arc::clone(&events)).await?;
-            let prepared = if detach_signal.was_acknowledged() {
-                PreparedToolCall::Immediate {
-                    source_index,
-                    call,
-                    result: skipped_detached_tool_result(),
-                }
-            } else {
-                self.prepare_call(
-                    run_id,
-                    assistant,
-                    context,
-                    &discovery_active,
-                    source_index,
-                    call,
-                    &signal,
-                    &detach_signal,
-                    Arc::clone(&events),
-                )
-                .await
-            };
-            let finalized = self
-                .execute_prepared(
-                    run_id,
-                    assistant,
-                    context,
-                    prepared,
-                    &signal,
-                    Arc::clone(&events),
-                )
-                .await;
-            self.emit_end(&finalized, &signal, Arc::clone(&events))
-                .await?;
-            all_terminate &= finalized.result.terminate;
-            if suspended.is_none() {
-                suspended = finalized.suspend.clone();
-            }
-            let message = self
-                .emit_result_message(&finalized, &signal, Arc::clone(&events))
-                .await?;
-            if !message.is_error
-                && let Some(names) = &message.added_tool_names
-            {
-                discovery_active.extend(self.registries.tool_additions(names, &discovery_active));
-            }
-            messages.push(message);
-
-            if signal.is_aborted() {
-                break;
-            }
-        }
-
-        Ok(ExecutedToolBatch {
-            terminate: !messages.is_empty() && all_terminate,
-            suspended,
-            messages,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_parallel(
-        &self,
-        run_id: &RunId,
-        assistant: &AssistantMessage,
-        context: &Arc<AgentContext>,
-        calls: Vec<ToolCall>,
-        signal: AbortSignal,
-        detach_handle: DetachHandle,
-        detach_signal: DetachSignal,
-        events: Arc<dyn AgentEventSink>,
-    ) -> Result<ExecutedToolBatch, SchedulerError> {
-        let call_count = calls.len();
-        let mut outcomes: Vec<Option<FinalizedToolCall>> = (0..call_count).map(|_| None).collect();
-        let mut prepared_ready = Vec::with_capacity(call_count);
-
-        // Pi prepares calls in source order. Immediate outcomes are finalized
-        // during that pass, while executable calls do not start until every
-        // preceding call has finished preparation.
-        for (source_index, call) in calls.into_iter().enumerate() {
-            self.emit_start(&call, &signal, Arc::clone(&events)).await?;
-            let prepared = self
-                .prepare_call(
-                    run_id,
-                    assistant,
-                    context,
-                    &context.active_tools,
-                    source_index,
-                    call,
-                    &signal,
-                    &detach_signal,
-                    Arc::clone(&events),
-                )
-                .await;
-            match prepared {
-                immediate @ (PreparedToolCall::Immediate { .. }
-                | PreparedToolCall::SuspendedImmediate { .. }
-                | PreparedToolCall::InterruptedResult { .. }) => {
-                    let finalized = self
-                        .execute_prepared(
-                            run_id,
-                            assistant,
-                            context,
-                            immediate,
-                            &signal,
-                            Arc::clone(&events),
-                        )
-                        .await;
-                    self.emit_end(&finalized, &signal, Arc::clone(&events))
-                        .await?;
-                    let index = finalized.source_index;
-                    outcomes[index] = Some(finalized);
-                }
-                ready @ PreparedToolCall::Ready { .. } => prepared_ready.push(ready),
-            }
-
-            if signal.is_aborted() {
-                break;
-            }
-        }
-
-        for finalized in self
-            .record_initial_wave_intents(&mut prepared_ready, &signal)
-            .await
-        {
-            self.emit_end(&finalized, &signal, Arc::clone(&events))
-                .await?;
-            let index = finalized.source_index;
-            outcomes[index] = Some(finalized);
-        }
-
-        // FuturesUnordered preserves completion-order end events. The indexed
-        // outcome slots below restore source order for transcript messages.
-        let _detach_guard =
-            BatchDetachGuard::install_handle(self.active_detach.clone(), detach_handle);
-        let mut ready = FuturesUnordered::new();
-        for prepared in prepared_ready {
-            if detach_signal.was_acknowledged()
-                && let PreparedToolCall::Ready {
-                    source_index,
-                    call,
-                    lifetime,
-                    ..
-                } = prepared
-            {
-                lifetime.settle().await;
-                let finalized = FinalizedToolCall {
-                    source_index,
-                    call,
-                    result: skipped_detached_tool_result(),
-                    duration_ms: None,
-                    finished_at_ms: now_ms(),
-                    suspend: None,
-                };
-                self.emit_end(&finalized, &signal, Arc::clone(&events))
-                    .await?;
-                let index = finalized.source_index;
-                outcomes[index] = Some(finalized);
-                continue;
-            }
-            ready.push(self.execute_prepared(
-                run_id,
-                assistant,
-                context,
-                prepared,
-                &signal,
-                Arc::clone(&events),
-            ));
-            if ready.len() >= self.max_parallel_tools
-                && let Some(finalized) = ready.next().await
-            {
-                self.emit_end(&finalized, &signal, Arc::clone(&events))
-                    .await?;
-                let index = finalized.source_index;
-                outcomes[index] = Some(finalized);
-            }
-        }
-        while let Some(finalized) = ready.next().await {
-            self.emit_end(&finalized, &signal, Arc::clone(&events))
-                .await?;
-            let index = finalized.source_index;
-            outcomes[index] = Some(finalized);
-        }
-
-        let mut messages = Vec::with_capacity(outcomes.len());
-        let mut all_terminate = !outcomes.is_empty();
-        let mut suspended: Option<SuspendReason> = None;
-        for finalized in outcomes.into_iter().flatten() {
-            all_terminate &= finalized.result.terminate;
-            if suspended.is_none() {
-                suspended = finalized.suspend.clone();
-            }
-            messages.push(
-                self.emit_result_message(&finalized, &signal, Arc::clone(&events))
-                    .await?,
-            );
-        }
-
-        Ok(ExecutedToolBatch {
-            messages,
-            terminate: !call_count.eq(&0) && all_terminate,
-            suspended,
-        })
+        (lifetime, tool_context)
     }
 
     async fn emit_start(
@@ -1165,7 +1047,7 @@ impl ToolScheduler {
     async fn prepare_call(
         &self,
         run_id: &RunId,
-        assistant: &AssistantMessage,
+        assistant: &Arc<AssistantMessage>,
         context: &Arc<AgentContext>,
         discovery_active: &[String],
         source_index: usize,
@@ -1191,53 +1073,25 @@ impl ToolScheduler {
             };
         };
 
-        let lifetime = InvocationLifetime::new();
-        let is_nested = self.parent_call_id.is_some();
-        let context_parts = self
-            .context_parts_override
-            .clone()
-            .unwrap_or_else(|| self.plugins.context_parts());
-        let mut tool_context = ToolContext::with_plugin_context(lifetime.signal(), context_parts)
-            .with_detach_signal(if is_nested {
-                DetachSignal::none()
-            } else {
-                detach_signal.clone()
-            })
-            .with_nested(is_nested)
-            .with_run_id(run_id.clone())
-            .with_lazy_discoverable_tools(self.lazy_discoverable_catalog(discovery_active));
-        if let Some(env) = &self.env_override {
-            tool_context = tool_context.with_env(env.clone());
-        }
-        // The first slice supports a model-issued compositor calling ordinary
-        // tools. Further nesting needs an explicit reentrant scheduling model;
-        // it must never silently bypass a sequential tool's exclusive lease.
-        if self.parent_call_id.is_none() {
-            let nested_tools = self.nested_catalog.clone().unwrap_or_default();
-            let executor = InvocationNestedExecutor::new(
-                self,
-                tool_context.env().clone(),
-                run_id.clone(),
-                self.nested_assistant
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(assistant.clone())),
-                Arc::clone(context),
-                call.clone(),
-                signal.clone(),
-                &lifetime,
-                events,
-                nested_tools.clone(),
-            );
-            tool_context = tool_context.with_lazy_nested_executor(nested_tools, Arc::new(executor));
-        }
+        let (lifetime, tool_context) = self.build_tool_context(
+            run_id,
+            assistant,
+            context,
+            discovery_active,
+            &call,
+            signal,
+            detach_signal,
+            events,
+        );
+
         let raw_args = call.arguments.clone();
         let prepared = tokio::select! {
             biased;
-            () = signal.wait() => Err(pi_plugin::ToolError::Aborted),
-            outcome = pi_plugin::catch_async_unwind(|| tool.prepare_arguments(&tool_context, raw_args)) => {
+            () = signal.wait() => Err(pi_contract::ToolError::Aborted),
+            outcome = pi_contract::catch_async_unwind(|| tool.prepare_arguments(&tool_context, raw_args)) => {
                 match outcome {
                     Ok(args) => args,
-                    Err(panic_msg) => Err(pi_plugin::ToolError::Execution(format!(
+                    Err(panic_msg) => Err(pi_contract::ToolError::Execution(format!(
                         "Tool {} panicked during argument preparation: {panic_msg}",
                         call.name
                     ))),
@@ -1255,9 +1109,9 @@ impl ToolScheduler {
                 };
             }
         };
-        let validation = pi_plugin::catch_sync_unwind(|| tool.validate_arguments(&args))
+        let validation = pi_contract::catch_sync_unwind(|| tool.validate_arguments(&args))
             .map_err(|panic_msg| {
-                pi_plugin::ToolError::Execution(format!(
+                pi_contract::ToolError::Execution(format!(
                     "Tool {} panicked during argument validation: {panic_msg}",
                     call.name
                 ))
@@ -1273,15 +1127,17 @@ impl ToolScheduler {
         }
 
         let event = ToolCallEvent {
-            assistant_message: assistant.clone(),
+            assistant_message: Arc::clone(assistant),
             tool_call: call.clone(),
-            validated_args: args.clone(),
+            validated_args: Arc::clone(&args),
             context: Arc::clone(context),
             parent_tool_call_id: self.parent_call_id.clone(),
         };
+        let hook_span = self.start_hook_span(run_id, AgentHook::ToolCall);
         let hook = tokio::select! {
             biased;
             () = signal.wait() => {
+                self.finish_hook_span(hook_span, HookOutcome::Failed, true);
                 lifetime.settle().await;
                 return PreparedToolCall::Immediate {
                     source_index,
@@ -1293,10 +1149,14 @@ impl ToolScheduler {
         };
         match hook {
             Ok(patch) => {
-                // Pi validates prepared provider arguments once, before the
-                // hook. Hook-owned replacements go directly to execution.
-                let patched_args = patch.arguments.unwrap_or(args);
+                let mut final_args = match patch.arguments {
+                    Some(patched) => patched,
+                    None => Arc::clone(&args),
+                };
+                let args_mutated =
+                    !Arc::ptr_eq(&final_args, &args) && final_args.get() != args.get();
                 if let Some(call_suspend) = patch.suspend {
+                    self.finish_hook_span(hook_span, HookOutcome::Blocked, false);
                     let mut result = failed_tool_result(call_suspend.result_reason);
                     result.is_error = call_suspend.is_error;
                     lifetime.settle().await;
@@ -1307,6 +1167,7 @@ impl ToolScheduler {
                         reason: call_suspend.reason,
                     }
                 } else if let Some(block) = patch.block {
+                    self.finish_hook_span(hook_span, HookOutcome::Blocked, false);
                     let mut result = failed_tool_result(block.reason);
                     result.terminate = block.terminate;
                     lifetime.settle().await;
@@ -1316,18 +1177,112 @@ impl ToolScheduler {
                         result,
                     }
                 } else {
+                    self.finish_hook_span(hook_span, HookOutcome::Completed, false);
+                    if args_mutated {
+                        let revalidation = pi_contract::catch_sync_unwind(|| {
+                            tool.validate_arguments(&final_args)
+                        })
+                        .map_err(|panic_msg| {
+                            pi_contract::ToolError::Execution(format!(
+                                "Tool {} panicked during post-hook argument validation: {panic_msg}",
+                                call.name
+                            ))
+                        })
+                        .and_then(|res| res);
+                        if let Err(error) = revalidation {
+                            lifetime.settle().await;
+                            return PreparedToolCall::Immediate {
+                                source_index,
+                                call,
+                                result: failed_tool_result(error.to_string()),
+                            };
+                        }
+                    }
+                    if let Some(gate) = self.active_terminal_permission_gate() {
+                        let gate_outcome = tokio::select! {
+                            biased;
+                            () = signal.wait() => {
+                                lifetime.settle().await;
+                                return PreparedToolCall::Immediate {
+                                    source_index,
+                                    call,
+                                    result: failed_tool_result("Operation aborted"),
+                                };
+                            },
+                            res = gate.check(&call.name, &final_args, &tool_context) => res,
+                        };
+                        match gate_outcome {
+                            Ok(Some(gate_patch)) => {
+                                if let Some(updated_args) = gate_patch.arguments {
+                                    let revalidation = pi_contract::catch_sync_unwind(|| {
+                                        tool.validate_arguments(&updated_args)
+                                    })
+                                    .map_err(|panic_msg| {
+                                        pi_contract::ToolError::Execution(format!(
+                                            "Tool {} panicked during permission-gate argument validation: {panic_msg}",
+                                            call.name
+                                        ))
+                                    })
+                                    .and_then(|res| res);
+                                    if let Err(error) = revalidation {
+                                        lifetime.settle().await;
+                                        return PreparedToolCall::Immediate {
+                                            source_index,
+                                            call,
+                                            result: failed_tool_result(error.to_string()),
+                                        };
+                                    }
+                                    final_args = updated_args;
+                                }
+                                if let Some(call_suspend) = gate_patch.suspend {
+                                    let mut result = failed_tool_result(call_suspend.result_reason);
+                                    result.is_error = call_suspend.is_error;
+                                    lifetime.settle().await;
+                                    return PreparedToolCall::SuspendedImmediate {
+                                        source_index,
+                                        call,
+                                        result,
+                                        reason: call_suspend.reason,
+                                    };
+                                }
+                                if let Some(block) = gate_patch.block {
+                                    let mut result = failed_tool_result(block.reason);
+                                    result.terminate = block.terminate;
+                                    lifetime.settle().await;
+                                    return PreparedToolCall::Immediate {
+                                        source_index,
+                                        call,
+                                        result,
+                                    };
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                lifetime.settle().await;
+                                return PreparedToolCall::Immediate {
+                                    source_index,
+                                    call,
+                                    result: failed_tool_result(format!(
+                                        "Permission gate failed, blocking execution: {error}"
+                                    )),
+                                };
+                            }
+                        }
+                    }
                     PreparedToolCall::Ready {
                         source_index,
                         call,
                         tool,
                         context: tool_context,
-                        args: patched_args,
+                        args: final_args,
                         lifetime,
                         intent_recorded: false,
+                        recovery: false,
                     }
                 }
             }
             Err(error) => {
+                self.finish_hook_span(hook_span, HookOutcome::Failed, true);
                 lifetime.settle().await;
                 PreparedToolCall::Immediate {
                     source_index,
@@ -1400,9 +1355,9 @@ impl ToolScheduler {
                         failed.push(FinalizedToolCall {
                             source_index,
                             call,
-                            result: failed_tool_result(format!(
+                            result: Arc::new(failed_tool_result(format!(
                                 "Failed to persist tool start intent: {error}"
-                            )),
+                            ))),
                             duration_ms: None,
                             finished_at_ms: now_ms(),
                             suspend: None,
@@ -1417,7 +1372,7 @@ impl ToolScheduler {
     async fn execute_prepared(
         &self,
         run_id: &RunId,
-        assistant: &AssistantMessage,
+        assistant: &Arc<AssistantMessage>,
         context: &Arc<AgentContext>,
         prepared: PreparedToolCall,
         signal: &AbortSignal,
@@ -1427,7 +1382,7 @@ impl ToolScheduler {
             source_index,
             call,
             args,
-            mut result,
+            result,
             run_after_hook,
             interrupted,
             execution_timing,
@@ -1441,7 +1396,7 @@ impl ToolScheduler {
                 source_index,
                 call,
                 pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid"),
-                result,
+                Arc::new(result),
                 false,
                 false,
                 None,
@@ -1456,7 +1411,7 @@ impl ToolScheduler {
                 source_index,
                 call,
                 pi_core::json::parse_raw_value(b"{}").expect("static JSON is valid"),
-                result,
+                Arc::new(result),
                 false,
                 false,
                 None,
@@ -1467,7 +1422,16 @@ impl ToolScheduler {
                 call,
                 args,
                 result,
-            } => (source_index, call, args, result, true, true, None, None),
+            } => (
+                source_index,
+                call,
+                args,
+                Arc::new(result),
+                true,
+                true,
+                None,
+                None,
+            ),
             PreparedToolCall::Ready {
                 source_index,
                 call,
@@ -1476,6 +1440,7 @@ impl ToolScheduler {
                 args,
                 lifetime,
                 intent_recorded,
+                recovery,
             } => {
                 if signal.is_aborted() {
                     lifetime.close();
@@ -1486,7 +1451,7 @@ impl ToolScheduler {
                         source_index,
                         call,
                         args,
-                        aborted_result,
+                        Arc::new(aborted_result),
                         true,
                         true,
                         Some((0, now_ms())),
@@ -1509,20 +1474,33 @@ impl ToolScheduler {
                     return FinalizedToolCall {
                         source_index,
                         call,
-                        result: failed_tool_result(format!(
+                        result: Arc::new(failed_tool_result(format!(
                             "Failed to persist tool start intent: {error}"
-                        )),
+                        ))),
                         duration_ms: None,
                         finished_at_ms: now_ms(),
                         suspend: None,
                     };
                 } else {
+                    let replay_attr = match tool.replay_policy() {
+                        ToolReplay::Safe => TelemetryToolReplay::Safe,
+                        ToolReplay::Never => TelemetryToolReplay::Never,
+                    };
+                    let tool_span = self.telemetry.start_span::<ToolSpan>(ToolStart {
+                        lane_name: "main".to_string(),
+                        operation_id: run_id.to_string(),
+                        turn_id: self.turn_id.clone(),
+                        tool_name: call.name.clone(),
+                        tool_call_id: call.id.to_string(),
+                        replay: replay_attr,
+                        recovery,
+                    });
                     let (updates, mut update_receiver) = ToolUpdateSink::channel();
                     let started_at = Instant::now();
                     let call_id = call.id.clone();
-                    let exec_args = args.clone();
+                    let exec_args = Arc::clone(&args);
                     let tool_ref = &tool;
-                    let mut execution = Box::pin(pi_plugin::catch_async_unwind(move || {
+                    let mut execution = Box::pin(pi_contract::catch_async_unwind(move || {
                         tool_ref.execute(context, call_id, exec_args, updates)
                     }));
                     let mut updates_open = true;
@@ -1539,8 +1517,6 @@ impl ToolScheduler {
                                 if let Some(update) = update {
                                     Self::emit_update(&events, signal, &call, update).await;
                                 } else {
-                                    // A tool may move/drop its sink before returning. A closed
-                                    // biased branch must not starve the execution future.
                                     updates_open = false;
                                 }
                             }
@@ -1556,17 +1532,10 @@ impl ToolScheduler {
                             }
                         }
                     };
-                    // Match Pi's rounded execution-only duration: preparation and result
-                    // hooks are outside it, as are updates drained after the tool settles.
                     let finished_at_ms = now_ms();
                     let duration_ms =
                         u64::try_from((started_at.elapsed().as_nanos() + 500_000) / 1_000_000)
                             .unwrap_or(u64::MAX);
-                    // A cancelled compositor may own futures awaiting nested
-                    // calls. Drop it first, then finish those tracked pipelines
-                    // before the parent's result hook and terminal end event.
-                    // When the compositor transferred ownership to a background
-                    // task via `detach_nested_lifetime`, leave the lifetime open.
                     let detached = lifetime.is_detached();
                     if !detached {
                         lifetime.close();
@@ -1578,20 +1547,22 @@ impl ToolScheduler {
                             result.usage = nested_usage.map(Box::new);
                         }
                     }
-                    // Dropping the execution future closes its update sink. Drain
-                    // updates accepted before settlement; sends after settlement fail
-                    // and are ignored by ToolUpdateSink.
                     while let Ok(update) = update_receiver.try_recv() {
                         Self::emit_update(&events, signal, &call, update).await;
                     }
-                    // Retained contexts and unawaited nested calls lose their
-                    // capability as soon as the owning tool settles unless detached.
                     drop(lifetime);
+                    tool_span.set_end_attributes(ToolEnd {
+                        is_error: Some(result.is_error),
+                    });
+                    if result.is_error {
+                        tool_span.set_status(SpanStatus::Error);
+                    }
+                    tool_span.finish();
                     (
                         source_index,
                         call,
                         args,
-                        result,
+                        Arc::new(result),
                         true,
                         interrupted,
                         Some((duration_ms, finished_at_ms)),
@@ -1606,29 +1577,39 @@ impl ToolScheduler {
             |(duration_ms, finished_at_ms)| (Some(duration_ms), finished_at_ms),
         );
 
-        if run_after_hook {
-            result = self
+        let result = if run_after_hook && self.plugins.has_hooks(AgentHook::ToolResult) {
+            let hook_span = self.start_hook_span(run_id, AgentHook::ToolResult);
+            match self
                 .plugins
                 .tool_result(
                     run_id,
                     signal,
                     ToolResultEvent {
-                        assistant_message: assistant.clone(),
+                        assistant_message: Arc::clone(assistant),
                         tool_call: call.clone(),
                         validated_args: args,
-                        result,
+                        result: Arc::clone(&result),
                         context: Arc::clone(context),
                         interrupted,
                         parent_tool_call_id: self.parent_call_id.clone(),
                     },
                 )
                 .await
-                .unwrap_or_else(|error| {
-                    failed_tool_result(format!(
+            {
+                Ok(patched) => {
+                    self.finish_hook_span(hook_span, HookOutcome::Completed, false);
+                    patched
+                }
+                Err(error) => {
+                    self.finish_hook_span(hook_span, HookOutcome::Failed, true);
+                    Arc::new(failed_tool_result(format!(
                         "Extension failed while finalizing tool result: {error}"
-                    ))
-                });
-        }
+                    )))
+                }
+            }
+        } else {
+            result
+        };
 
         FinalizedToolCall {
             source_index,
@@ -1640,13 +1621,46 @@ impl ToolScheduler {
         }
     }
 
+    fn start_hook_span(
+        &self,
+        run_id: &RunId,
+        hook: AgentHook,
+    ) -> Option<pi_telemetry::ActiveSpan<HookSpan>> {
+        if !self.plugins.has_hooks(hook) {
+            return None;
+        }
+        Some(self.telemetry.start_span::<HookSpan>(HookStart {
+            lane_name: "main".to_string(),
+            operation_id: Some(run_id.to_string()),
+            name: hook.as_str().to_string(),
+            registration_id: None,
+        }))
+    }
+
+    fn finish_hook_span(
+        &self,
+        span: Option<pi_telemetry::ActiveSpan<HookSpan>>,
+        outcome: HookOutcome,
+        is_error: bool,
+    ) {
+        if let Some(span) = span {
+            span.set_end_attributes(HookEnd {
+                outcome: Some(outcome),
+            });
+            if is_error {
+                span.set_status(SpanStatus::Error);
+            }
+            span.finish();
+        }
+    }
+
     async fn emit_update(
         events: &Arc<dyn AgentEventSink>,
         signal: &AbortSignal,
         call: &ToolCall,
         update: pi_core::ToolUpdate,
     ) {
-        let partial_result = ToolResult {
+        let partial_result = Arc::new(ToolResult {
             structured_content: None,
             content: update.content,
             details: update.details,
@@ -1654,14 +1668,14 @@ impl ToolScheduler {
             added_tool_names: None,
             is_error: false,
             terminate: false,
-        };
+        });
         let _ = events
             .emit(
                 AgentEvent::ToolExecutionUpdate {
                     tool_call_id: call.id.clone(),
                     tool_name: call.name.clone(),
                     args: call.arguments.clone(),
-                    partial_result: Box::new(partial_result),
+                    partial_result,
                 },
                 signal.clone(),
             )
@@ -1679,7 +1693,7 @@ impl ToolScheduler {
                 AgentEvent::ToolExecutionEnd {
                     tool_call_id: finalized.call.id.clone(),
                     tool_name: finalized.call.name.clone(),
-                    result: Box::new(finalized.result.clone()),
+                    result: Arc::clone(&finalized.result),
                     is_error: finalized.result.is_error,
                     duration_ms: finalized.duration_ms,
                 },
@@ -1697,11 +1711,11 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use pi_core::{AbortHandle, ModelId, PluginId, ProviderId, StopReason, ToolSpec, Usage};
-    use pi_plugin::{
+    use pi_contract::{
         AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, ToolCallEvent,
         ToolError, ToolResultEvent, ToolResultPatch,
     };
+    use pi_core::{AbortHandle, ModelId, PluginId, ProviderId, StopReason, ToolSpec, Usage};
     use pi_test_support::{RawValueExt, raw_json};
     use serde_json::value::RawValue;
 
@@ -1802,13 +1816,13 @@ mod tests {
         }
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for RecordingPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("recording")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             for tool in &self.tools {
                 context.register_tool(Arc::clone(tool))?;
             }
@@ -1819,7 +1833,7 @@ mod tests {
             &self,
             _context: AgentPluginContext,
             event: ToolCallEvent,
-        ) -> Result<pi_plugin::ToolCallPatch, PluginError> {
+        ) -> Result<pi_contract::ToolCallPatch, PluginError> {
             if let Some(observed) = &self.observed_contexts {
                 observed.lock().unwrap().push(Arc::clone(&event.context));
             }
@@ -1827,7 +1841,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("prepare:{}", event.tool_call.id));
-            Ok(pi_plugin::ToolCallPatch::default())
+            Ok(pi_contract::ToolCallPatch::default())
         }
 
         async fn tool_result(
@@ -1945,7 +1959,7 @@ mod tests {
     #[tokio::test]
     async fn only_executed_tools_have_a_duration_in_result_messages() {
         struct Blocker;
-        #[pi_plugin::plugin]
+        #[pi_contract::plugin]
         impl Plugin for Blocker {
             fn id(&self) -> PluginId {
                 PluginId::new("duration-blocker")
@@ -1954,10 +1968,10 @@ mod tests {
                 &self,
                 _: AgentPluginContext,
                 event: ToolCallEvent,
-            ) -> Result<pi_plugin::ToolCallPatch, PluginError> {
-                Ok(pi_plugin::ToolCallPatch {
+            ) -> Result<pi_contract::ToolCallPatch, PluginError> {
+                Ok(pi_contract::ToolCallPatch {
                     block: (event.tool_call.id.as_str() == "blocked").then(|| {
-                        pi_plugin::ToolCallBlock {
+                        pi_contract::ToolCallBlock {
                             reason: "blocked by fixture".into(),
                             terminate: false,
                         }
@@ -2096,7 +2110,7 @@ mod tests {
                     self.0
                         .lock()
                         .unwrap()
-                        .push((tool_call_id.clone(), pi_utils::time::unix_timestamp_ms()));
+                        .push((tool_call_id.clone(), pi_core::time::unix_timestamp_ms()));
                     // The next immediate tool future won't be polled until this
                     // callback returns. Separate the two completions on the wall clock.
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2108,7 +2122,7 @@ mod tests {
         let scheduler = scheduler(Arc::default());
         let (_abort, signal) = AbortHandle::new();
         let events = Arc::new(EndEvents::default());
-        let before = pi_utils::time::unix_timestamp_ms();
+        let before = pi_core::time::unix_timestamp_ms();
         let result = scheduler
             .execute_batch(
                 &RunId::new("tool-timestamps"),
@@ -2350,13 +2364,13 @@ mod tests {
         seen: Arc<Mutex<Vec<(String, bool)>>>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for InterruptProbe {
         fn id(&self) -> PluginId {
             PluginId::new("interrupt-probe")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_tool(Arc::clone(&self.tool))
         }
 
@@ -2541,7 +2555,7 @@ mod tests {
             }
         }
 
-        let mut builder = pi_plugin::RegistriesBuilder::default();
+        let mut builder = pi_contract::RegistriesBuilder::default();
         let owner = pi_core::PluginId::new("test");
         for (name, stage) in [
             ("panic-prepare", "prepare"),

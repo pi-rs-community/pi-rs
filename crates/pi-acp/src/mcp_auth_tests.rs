@@ -5,9 +5,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json};
+use pi_contract::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{AbortHandle, TextContent, ToolResult};
 use pi_mcp::McpOAuthTokens;
-use pi_plugin::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
 use pi_test_support::raw_json_value as raw_fixture;
 use serde_json::{Value, json};
 

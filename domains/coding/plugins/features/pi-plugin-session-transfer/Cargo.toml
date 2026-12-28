@@ -7,13 +7,12 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-plugin.workspace = true
+pi-contract.workspace = true
 async-trait.workspace = true
 pi-core.workspace = true
 pi-session.workspace = true
 pi-session-jsonl.workspace = true
-pi-utils.workspace = true
-pi-workspace = { workspace = true, features = ["plugin", "session"] }
+pi-workspace = { workspace = true, features = ["plugin"] }
 pulldown-cmark = "0.13"
 serde.workspace = true
 serde_json.workspace = true
@@ -23,5 +22,4 @@ uuid = { version = "1.18.1", features = ["v7"] }
 
 [dev-dependencies]
 pi-agent.workspace = true
-pi-runtime.workspace = true
 pi-test-support.workspace = true

@@ -4,7 +4,7 @@
 
 本轮以本地 `legacy/pi` 的 `05fd3fbda`（当前 Pi 1.5.2）为行为 oracle，修复
 [原始 prompt 比较](research/prompt-legacy-comparison.md)和
-[原始工具比较](tool-prompt-comparison-notes.md)中识别出的差异。原比较是修改前的历史证据，
+[原始工具比较](archive/tool-prompt-comparison-notes.md)中识别出的差异。原比较是修改前的历史证据，
 不再作为当前缺口清单。
 
 默认 Coding 行为跟随 Pi。hashline、memory、subagents、schedule 是显式可选 Rust 扩展，

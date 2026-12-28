@@ -13,32 +13,34 @@ pub mod ws;
 pub use bonjour::BonjourAdvertisement;
 pub use tls_auto::{ensure_self_signed_tls, generate_self_signed_p256_pem};
 
-use std::fmt::Write as _;
+use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
+use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use base64::Engine as _;
 use pi_coding::load_offline_model_catalog;
-use pi_daemon_kernel::{
-    AuthenticatedRemoteDevice, DaemonError, DaemonLiveEvent, RemoteAuthService,
+use pi_daemon_store::{
+    AuthenticatedRemoteDevice, DaemonError, OwnerPermissionMode, RemoteAuthService,
     RemoteGatewayRuntimeInfo, RemoteScope, build_remote_pairing_uri,
 };
+use pi_rpc::schema::RpcEventFrame;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
@@ -54,16 +56,74 @@ use crate::remote::protocol::{
     RedeemPairRequest, RedeemPairResponse, SessionsResponse, UnifiedApprovalItem, WsTicketResponse,
 };
 use crate::remote::workspace_api::{
-    discover_projects, git_apply_hunk, git_branch_changes, git_branches, git_commit, git_diff,
-    git_status, git_worktrees, list_file_tree, load_blob, read_file_content,
-    resolve_allowed_workspace_root, save_blob, search_files,
+    canonicalize_allowed_roots, discover_projects, git_apply_hunk, git_branch_changes,
+    git_branches, git_commit, git_diff, git_status, git_worktrees, is_canonical_path_allowed,
+    list_file_tree, load_blob, prune_expired_blobs, read_file_content,
+    resolve_allowed_workspace_root, resolve_prospective_target_canonical, save_blob, search_files,
+    validate_workspace_preset_allowed,
 };
 use crate::remote::ws::{ActiveWsRegistry, ws_handler};
 
 /// Wire protocol version advertised by `/v1/host/info`.
-pub const REMOTE_PROTOCOL_VERSION: u32 = 1;
+pub const REMOTE_PROTOCOL_VERSION: u32 = 2;
 
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+/// 28 MiB body limit on `/v1/blobs` (covers 20 MiB raw payload base64-encoded to ~27 MiB).
+const BLOB_UPLOAD_BODY_LIMIT_BYTES: usize = 28 * 1024 * 1024;
+/// Retention window for uploaded remote attachment blobs (24 hours).
+const REMOTE_BLOB_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Maximum concurrent in-flight TLS handshakes accepted by [`RustlsTcpListener`].
+const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 64;
+/// Per-IP token bucket parameters for `POST /v1/auth/pair/redeem`.
+const PAIR_REDEEM_BUCKET_CAPACITY: f64 = 10.0;
+const PAIR_REDEEM_REFILL_PER_SEC: f64 = 10.0 / 60.0;
+const PAIR_REDEEM_MAX_TRACKED_IPS: usize = 4_096;
+
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Per-IP token-bucket rate limiter protecting `POST /v1/auth/pair/redeem` from brute-force floods.
+#[derive(Debug, Default)]
+pub struct PairRedeemRateLimiter {
+    buckets: Mutex<HashMap<IpAddr, TokenBucket>>,
+}
+
+impl PairRedeemRateLimiter {
+    pub fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= PAIR_REDEEM_MAX_TRACKED_IPS && !map.contains_key(&ip) {
+            map.retain(|_, bucket| {
+                now.duration_since(bucket.last_refill) < Duration::from_secs(300)
+            });
+            if map.len() >= PAIR_REDEEM_MAX_TRACKED_IPS {
+                // Fail closed for untracked IPs while saturated so IP-spray attacks
+                // can never reset active rate-limit buckets.
+                return false;
+            }
+        }
+        let bucket = map.entry(ip).or_insert_with(|| TokenBucket {
+            tokens: PAIR_REDEEM_BUCKET_CAPACITY,
+            last_refill: now,
+        });
+        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens =
+            (bucket.tokens + elapsed * PAIR_REDEEM_REFILL_PER_SEC).min(PAIR_REDEEM_BUCKET_CAPACITY);
+        bucket.last_refill = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Optional TLS certificate/key pair for serving native HTTPS/WSS directly.
 #[derive(Debug, Clone)]
@@ -104,7 +164,8 @@ pub struct RemoteGatewayState {
     pub blobs_dir: PathBuf,
     pub allowed_roots: Vec<PathBuf>,
     pub runtime_info: RemoteGatewayRuntimeInfo,
-    pub daemon_live_events_tx: Option<broadcast::Sender<DaemonLiveEvent>>,
+    pub daemon_live_events_tx: Option<broadcast::Sender<Arc<RpcEventFrame>>>,
+    pub pair_rate_limiter: Arc<PairRedeemRateLimiter>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -114,8 +175,9 @@ pub struct RemoteGatewayHandle {
     active_ws: Arc<ActiveWsRegistry>,
     interactive: Arc<InteractiveSessionManager>,
     shutdown_tx: watch::Sender<bool>,
-    server_task: tokio::task::JoinHandle<()>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
     evict_task: tokio::task::JoinHandle<()>,
+    cache_invalidation_task: Option<tokio::task::JoinHandle<()>>,
     bonjour: Option<BonjourAdvertisement>,
 }
 
@@ -141,8 +203,17 @@ impl RemoteGatewayHandle {
         self.active_ws.revoke_device(device_id)
     }
 
+    /// Awaits unexpected exit or panic of the underlying HTTP/WS server task so supervisors
+    /// can monitor gateway liveness alongside the main daemon engine loop.
+    pub async fn wait_server_exit(&mut self) -> Result<(), tokio::task::JoinError> {
+        match self.server_task.take() {
+            Some(task) => task.await,
+            None => std::future::pending().await,
+        }
+    }
+
     /// Signals graceful gateway shutdown and closes all active interactive sessions & sockets.
-    pub async fn shutdown(self) {
+    pub async fn shutdown(mut self) {
         if let Some(bonjour) = self.bonjour {
             bonjour.stop();
         }
@@ -150,7 +221,12 @@ impl RemoteGatewayHandle {
         self.active_ws.shutdown_all();
         self.interactive.shutdown_all().await;
         self.evict_task.abort();
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.server_task).await;
+        if let Some(task) = self.cache_invalidation_task {
+            task.abort();
+        }
+        if let Some(server_task) = self.server_task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+        }
     }
 }
 
@@ -163,7 +239,7 @@ impl RemoteGateway {
         config: RemoteGatewayConfig,
         auth: RemoteAuthService,
         interactive: Arc<InteractiveSessionManager>,
-        daemon_live_events_tx: Option<broadcast::Sender<DaemonLiveEvent>>,
+        daemon_live_events_tx: Option<broadcast::Sender<Arc<RpcEventFrame>>>,
     ) -> Result<RemoteGatewayHandle, DaemonError> {
         fs::create_dir_all(&config.blobs_dir)?;
         #[cfg(unix)]
@@ -179,7 +255,11 @@ impl RemoteGateway {
 
         let tcp_listener = TcpListener::bind(config.bind_addr).await?;
         let local_addr = tcp_listener.local_addr()?;
-        let scheme = if tls_bundle.is_some() { "https" } else { "http" };
+        let scheme = if tls_bundle.is_some() {
+            "https"
+        } else {
+            "http"
+        };
         let cert_spki_fingerprint = tls_bundle.as_ref().map(|(_, fp)| fp.clone());
         let routes = if config.advertised_routes.is_empty() {
             vec![format!("{scheme}://{local_addr}")]
@@ -198,7 +278,7 @@ impl RemoteGateway {
             let service_name = std::env::var("HOSTNAME")
                 .or_else(|_| std::env::var("COMPUTERNAME"))
                 .unwrap_or_else(|_| "pi-daemon".to_owned());
-            let host_id = auth.ensure_host_id(pi_utils::time::unix_timestamp_ms())?;
+            let host_id = auth.ensure_host_id(pi_core::time::unix_timestamp_ms())?;
             BonjourAdvertisement::start(
                 &service_name,
                 local_addr.port(),
@@ -212,6 +292,7 @@ impl RemoteGateway {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let active_ws = Arc::new(ActiveWsRegistry::default());
+        let blobs_dir_for_gc = config.blobs_dir.clone();
         let state = Arc::new(RemoteGatewayState {
             auth,
             interactive: Arc::clone(&interactive),
@@ -219,7 +300,8 @@ impl RemoteGateway {
             blobs_dir: config.blobs_dir,
             allowed_roots: config.allowed_roots,
             runtime_info: runtime_info.clone(),
-            daemon_live_events_tx,
+            daemon_live_events_tx: daemon_live_events_tx.clone(),
+            pair_rate_limiter: Arc::new(PairRedeemRateLimiter::default()),
             shutdown_rx: shutdown_rx.clone(),
         });
 
@@ -238,32 +320,94 @@ impl RemoteGateway {
             Some((acceptor, _)) => {
                 let tls_listener = RustlsTcpListener::new(tcp_listener, acceptor, local_addr);
                 tokio::spawn(async move {
-                    let _ = axum::serve(tls_listener, router)
-                        .with_graceful_shutdown(graceful)
-                        .await;
+                    let _ = axum::serve(
+                        tls_listener,
+                        router.into_make_service_with_connect_info::<PeerSocketAddr>(),
+                    )
+                    .with_graceful_shutdown(graceful)
+                    .await;
                 })
             }
             None => tokio::spawn(async move {
-                let _ = axum::serve(tcp_listener, router)
-                    .with_graceful_shutdown(graceful)
-                    .await;
+                let _ = axum::serve(
+                    tcp_listener,
+                    router.into_make_service_with_connect_info::<PeerSocketAddr>(),
+                )
+                .with_graceful_shutdown(graceful)
+                .await;
             }),
         };
 
+        let cache_invalidation_task = daemon_live_events_tx.as_ref().map(|live_tx| {
+            let mut live_rx = live_tx.subscribe();
+            let mut inv_shutdown = shutdown_rx.clone();
+            let inv_interactive = Arc::clone(&interactive);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = inv_shutdown.changed() => {
+                            if *inv_shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        ev = live_rx.recv() => {
+                            match ev {
+                                Ok(frame) => {
+                                    inv_interactive.publish_background_event(&frame).await;
+                                    if matches!(
+                                        frame.event,
+                                        pi_rpc::schema::RpcStreamEvent::RunStarted { .. }
+                                            | pi_rpc::schema::RpcStreamEvent::RunFinished { .. }
+                                            | pi_rpc::schema::RpcStreamEvent::AgentEnd { .. }
+                                            | pi_rpc::schema::RpcStreamEvent::AgentSettled { .. }
+                                            | pi_rpc::schema::RpcStreamEvent::SessionInfoChanged { .. }
+                                    ) {
+                                        inv_interactive.invalidate_discovered_projects_cache().await;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    inv_interactive.invalidate_discovered_projects_cache().await;
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
         let evict_interactive = Arc::clone(&interactive);
+        let active_notify = interactive.active_session_notify();
         let mut evict_shutdown = shutdown_rx;
         let evict_task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(IDLE_SWEEP_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut next_blob_gc = tokio::time::Instant::now() + REMOTE_BLOB_TTL;
             loop {
+                let has_sessions = evict_interactive.active_session_count().await > 0;
+                let next_evict =
+                    has_sessions.then(|| tokio::time::Instant::now() + IDLE_SWEEP_INTERVAL);
+                let wake_at = match next_evict {
+                    Some(ev) => ev.min(next_blob_gc),
+                    None => next_blob_gc,
+                };
                 tokio::select! {
                     _ = evict_shutdown.changed() => {
                         if *evict_shutdown.borrow() {
                             break;
                         }
                     }
-                    _ = ticker.tick() => {
-                        let _ = evict_interactive.evict_idle_sessions().await;
+                    () = active_notify.notified(), if !has_sessions => {}
+                    () = tokio::time::sleep_until(wake_at) => {
+                        if evict_interactive.active_session_count().await > 0 {
+                            let _ = evict_interactive.evict_idle_sessions().await;
+                        }
+                        if tokio::time::Instant::now() >= next_blob_gc {
+                            let dir = blobs_dir_for_gc.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                prune_expired_blobs(&dir, SystemTime::now(), REMOTE_BLOB_TTL)
+                            })
+                            .await;
+                            next_blob_gc = tokio::time::Instant::now() + REMOTE_BLOB_TTL;
+                        }
                     }
                 }
             }
@@ -274,8 +418,9 @@ impl RemoteGateway {
             active_ws,
             interactive,
             shutdown_tx,
-            server_task,
+            server_task: Some(server_task),
             evict_task,
+            cache_invalidation_task,
             bonjour,
         })
     }
@@ -290,9 +435,15 @@ pub fn build_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/v1/auth/pair/issue", post(pair_issue_handler))
         .route("/v1/auth/ws-ticket", post(ws_ticket_handler))
         .route("/v1/auth/devices", get(devices_list_handler))
-        .route("/v1/auth/devices/{device_id}", delete(device_revoke_handler))
+        .route(
+            "/v1/auth/devices/{device_id}",
+            delete(device_revoke_handler),
+        )
         .route("/v1/projects", get(projects_list_handler))
-        .route("/v1/sessions", get(sessions_list_handler).post(sessions_create_handler))
+        .route(
+            "/v1/sessions",
+            get(sessions_list_handler).post(sessions_create_handler),
+        )
         .route("/v1/sessions/{session_id}", delete(session_delete_handler))
         .route(
             "/v1/sessions/{session_id}/takeover",
@@ -342,7 +493,10 @@ pub fn build_router(state: Arc<RemoteGatewayState>) -> Router {
             "/v1/workspaces/{workspace_id}/files/search",
             get(files_search_handler),
         )
-        .route("/v1/blobs", post(blob_upload_handler))
+        .route(
+            "/v1/blobs",
+            post(blob_upload_handler).layer(DefaultBodyLimit::max(BLOB_UPLOAD_BODY_LIMIT_BYTES)),
+        )
         .route("/v1/blobs/{blob_id}", get(blob_download_handler))
         .route("/v1/approvals", get(approvals_list_handler))
         .route("/v1/models", get(models_list_handler))
@@ -368,6 +522,7 @@ fn daemon_err_to_api(err: DaemonError) -> (StatusCode, Json<ApiErrorBody>) {
     match err {
         DaemonError::InvalidInput(msg) => api_error(StatusCode::BAD_REQUEST, "invalid_input", msg),
         DaemonError::InsecurePath(msg) => api_error(StatusCode::FORBIDDEN, "insecure_path", msg),
+        DaemonError::PermissionDenied(msg) => api_error(StatusCode::FORBIDDEN, "forbidden", msg),
         other => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -392,7 +547,7 @@ fn require_bearer(
                 "missing Bearer authorization header",
             )
         })?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let auth = state
         .auth
         .authenticate_bearer(raw, now_ms)
@@ -417,7 +572,7 @@ fn require_bearer(
 }
 
 fn build_host_info(state: &RemoteGatewayState) -> Result<HostInfoResponse, DaemonError> {
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let host_id = state.auth.ensure_host_id(now_ms)?;
     let hostname = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
@@ -468,10 +623,27 @@ async fn host_info_handler(
 }
 
 async fn pair_redeem_handler(
+    extensions: Extensions,
     State(state): State<Arc<RemoteGatewayState>>,
     Json(req): Json<RedeemPairRequest>,
 ) -> ApiResult<Json<RedeemPairResponse>> {
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let peer_ip = extensions
+        .get::<ConnectInfo<PeerSocketAddr>>()
+        .map(|ConnectInfo(PeerSocketAddr(addr))| addr.ip())
+        .or_else(|| {
+            extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip())
+        })
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    if !state.pair_rate_limiter.allow(peer_ip) {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many pairing redemption attempts; try again shortly",
+        ));
+    }
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let paired = state
         .auth
         .redeem_pairing_code(&req.code, &req.device_name, req.platform, now_ms)
@@ -498,7 +670,7 @@ async fn pair_issue_handler(
     Json(req): Json<IssuePairRequest>,
 ) -> ApiResult<Json<Value>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::AdminPair))?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let issued = state
         .auth
         .issue_pairing_code(req.role, now_ms)
@@ -524,7 +696,7 @@ async fn ws_ticket_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<WsTicketResponse>> {
     let auth = require_bearer(&headers, &state, None)?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let grant = state.auth.mint_ws_ticket(&auth, now_ms);
     Ok(Json(WsTicketResponse {
         ticket: grant.ticket,
@@ -566,7 +738,7 @@ async fn device_revoke_handler(
             "revoking another device requires `admin:pair` scope",
         ));
     }
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let revoked = state
         .auth
         .revoke_device(&device_id, now_ms)
@@ -597,41 +769,170 @@ async fn sessions_list_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<SessionsResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
-    let sessions = state
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let mut sessions = state
         .interactive
         .list_unified_sessions(now_ms)
         .await
         .map_err(daemon_err_to_api)?;
+    if !state.allowed_roots.is_empty() {
+        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+        let agent_dir = &state.interactive.base_config().agent_dir;
+        let mut allowed_sessions = Vec::with_capacity(sessions.len());
+        for summary in sessions {
+            let cwd_allowed = fs::canonicalize(&summary.cwd).is_ok_and(|canonical_cwd| {
+                is_canonical_path_allowed(&canonical_cwd, &state.allowed_roots, &canonical_allowed)
+            });
+            if !cwd_allowed {
+                continue;
+            }
+            if let Some(preset) = summary
+                .workspace_preset
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && workspace_api::validate_workspace_preset_allowed(
+                    agent_dir,
+                    preset,
+                    &state.allowed_roots,
+                    &canonical_allowed,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(ref jsonl_path) = summary.jsonl_path
+                && let Ok(meta) = pi_session_jsonl::jsonl_metadata(jsonl_path)
+                && state
+                    .interactive
+                    .validate_jsonl_meta_allowed(&meta, &state.allowed_roots, &canonical_allowed)
+                    .is_err()
+            {
+                continue;
+            }
+            if summary.in_memory
+                && let Some(live) = state
+                    .interactive
+                    .get_live_session(&summary.session_id)
+                    .await
+                && state
+                    .interactive
+                    .validate_live_entry_allowed(&live, &state.allowed_roots, &canonical_allowed)
+                    .is_err()
+            {
+                continue;
+            }
+            allowed_sessions.push(summary);
+        }
+        sessions = allowed_sessions;
+    }
     Ok(Json(SessionsResponse { sessions }))
 }
 
 async fn sessions_create_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
-    Json(req): Json<CreateInteractiveSessionRequest>,
+    Json(mut req): Json<CreateInteractiveSessionRequest>,
 ) -> ApiResult<Json<OpenSessionResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    if req
+        .permission_mode
+        .is_some_and(|mode| mode != OwnerPermissionMode::Default)
+        && !auth.has_scope(RemoteScope::PermissionMode)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "non-default permissionMode requires scope `permission:mode`",
+        ));
+    }
+
     if !state.allowed_roots.is_empty() {
-        let canonical = fs::canonicalize(&req.cwd).map_err(|err| {
+        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+        let canonical_cwd = fs::canonicalize(&req.cwd).map_err(|err| {
             api_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_cwd",
                 format!("project directory unavailable: {err}"),
             )
         })?;
-        let allowed = state.allowed_roots.iter().any(|root| {
-            fs::canonicalize(root)
-                .map(|r| canonical.starts_with(&r))
-                .unwrap_or(false)
-        });
-        if !allowed {
+        if !canonical_cwd.is_dir() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_cwd",
+                "requested cwd is not a directory",
+            ));
+        }
+        if !is_canonical_path_allowed(&canonical_cwd, &state.allowed_roots, &canonical_allowed) {
             return Err(api_error(
                 StatusCode::FORBIDDEN,
                 "root_not_allowed",
                 "requested cwd is outside the host's configured allowed_roots",
             ));
         }
+
+        let mut canonical_extras = Vec::with_capacity(req.additional_directories.len());
+        for extra_dir in &req.additional_directories {
+            let abs_extra = if extra_dir.is_absolute() {
+                extra_dir.clone()
+            } else {
+                canonical_cwd.join(extra_dir)
+            };
+            let prospective =
+                resolve_prospective_target_canonical(&abs_extra).map_err(daemon_err_to_api)?;
+            if !is_canonical_path_allowed(&prospective, &state.allowed_roots, &canonical_allowed) {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "root_not_allowed",
+                    "additional_directories entry is outside the host's configured allowed_roots",
+                ));
+            }
+            let canonical_extra = fs::canonicalize(&abs_extra).map_err(|err| {
+                api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_additional_directory",
+                    format!("additional directory unavailable: {err}"),
+                )
+            })?;
+            if !canonical_extra.is_dir() {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_additional_directory",
+                    "additional directory is not a directory",
+                ));
+            }
+            if !is_canonical_path_allowed(
+                &canonical_extra,
+                &state.allowed_roots,
+                &canonical_allowed,
+            ) {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "root_not_allowed",
+                    "additional_directories entry is outside the host's configured allowed_roots",
+                ));
+            }
+            canonical_extras.push(canonical_extra);
+        }
+
+        if let Some(ref preset_name) = req.workspace_preset {
+            validate_workspace_preset_allowed(
+                &state.interactive.base_config().agent_dir,
+                preset_name,
+                &state.allowed_roots,
+                &canonical_allowed,
+            )
+            .map_err(|err| match err {
+                DaemonError::PermissionDenied(msg) => {
+                    api_error(StatusCode::FORBIDDEN, "root_not_allowed", msg)
+                }
+                other => daemon_err_to_api(other),
+            })?;
+        }
+
+        // Pin validated canonical paths so symlink swaps cannot redirect `create_session`.
+        req.cwd = canonical_cwd;
+        req.additional_directories = canonical_extras;
     }
     let entry = state
         .interactive
@@ -653,6 +954,11 @@ async fn session_delete_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<DeleteSessionResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    state
+        .interactive
+        .ensure_session_allowed(&session_id, &state.allowed_roots, true)
+        .await
+        .map_err(daemon_err_to_api)?;
     let deleted = state
         .interactive
         .delete_session(&session_id)
@@ -672,7 +978,7 @@ async fn session_takeover_handler(
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
     let entry = state
         .interactive
-        .takeover_background_session(&session_id)
+        .takeover_background_session_confined(&session_id, &state.allowed_roots)
         .await
         .map_err(daemon_err_to_api)?;
     let (epoch, seq, snapshot) = entry.snapshot().await.map_err(daemon_err_to_api)?;
@@ -690,6 +996,11 @@ async fn session_promote_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<PromoteSessionResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    state
+        .interactive
+        .ensure_session_allowed(&session_id, &state.allowed_roots, false)
+        .await
+        .map_err(daemon_err_to_api)?;
     let promoted = state
         .interactive
         .promote_sidecar_session(&session_id)
@@ -865,6 +1176,7 @@ async fn files_content_handler(
         query.end_line,
         query.max_bytes,
     )
+    .await
     .map_err(daemon_err_to_api)?;
     Ok(Json(content))
 }
@@ -880,8 +1192,8 @@ async fn files_search_handler(
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
             .map_err(daemon_err_to_api)?;
-    let matches = search_files(&root, &query.q, query.limit.unwrap_or(50))
-        .map_err(daemon_err_to_api)?;
+    let matches =
+        search_files(&root, &query.q, query.limit.unwrap_or(50)).map_err(daemon_err_to_api)?;
     Ok(Json(FileSearchResponse {
         workspace_id,
         query: query.q,
@@ -898,7 +1210,8 @@ async fn blob_upload_handler(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(req.data_base64.trim())
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_base64", err.to_string()))?;
-    let uploaded = save_blob(&state.blobs_dir, &bytes, &req.mime_type).map_err(daemon_err_to_api)?;
+    let uploaded =
+        save_blob(&state.blobs_dir, &bytes, &req.mime_type).map_err(daemon_err_to_api)?;
     Ok(Json(uploaded))
 }
 
@@ -928,7 +1241,7 @@ async fn approvals_list_handler(
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<ApprovalsListResponse>> {
     let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
-    let now_ms = pi_utils::time::unix_timestamp_ms();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     let mut approvals = Vec::new();
 
     // 1. Background Always-On daemon pending approvals.
@@ -936,6 +1249,15 @@ async fn approvals_list_handler(
         && let Ok(bg_list) = runner.approvals().list_pending_approvals(None, now_ms)
     {
         for item in bg_list {
+            if !state.allowed_roots.is_empty()
+                && state
+                    .interactive
+                    .ensure_session_allowed(&item.session_id, &state.allowed_roots, false)
+                    .await
+                    .is_err()
+            {
+                continue;
+            }
             approvals.push(UnifiedApprovalItem {
                 id: item.approval_id.clone(),
                 session_id: item.session_id.clone(),
@@ -956,7 +1278,20 @@ async fn approvals_list_handler(
         if summary.profile != SessionProfile::Interactive || !summary.in_memory {
             continue;
         }
-        if let Some(entry) = state.interactive.get_live_session(&summary.session_id).await {
+        if !state.allowed_roots.is_empty()
+            && state
+                .interactive
+                .ensure_session_allowed(&summary.session_id, &state.allowed_roots, false)
+                .await
+                .is_err()
+        {
+            continue;
+        }
+        if let Some(entry) = state
+            .interactive
+            .get_live_session(&summary.session_id)
+            .await
+        {
             let pending = entry.ui_bridge().pending_requests_snapshot();
             for perm in pending.permissions {
                 let id = perm["id"].as_str().unwrap_or_default().to_owned();
@@ -1017,12 +1352,17 @@ struct RustlsTcpListener {
 
 impl RustlsTcpListener {
     fn new(listener: TcpListener, acceptor: TlsAcceptor, local_addr: SocketAddr) -> Self {
-        let (ready_tx, ready_rx) = mpsc::channel(64);
+        let (ready_tx, ready_rx) = mpsc::channel(MAX_CONCURRENT_TLS_HANDSHAKES);
+        let handshake_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TLS_HANDSHAKES));
         let accept_task = tokio::spawn(async move {
             loop {
+                let Ok(permit) = Arc::clone(&handshake_permits).acquire_owned().await else {
+                    break;
+                };
                 let (tcp_stream, addr) = match listener.accept().await {
                     Ok(pair) => pair,
                     Err(_) => {
+                        drop(permit);
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
@@ -1030,9 +1370,10 @@ impl RustlsTcpListener {
                 let _ = tcp_stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let ready_tx = ready_tx.clone();
-                // Perform TLS handshakes concurrently so one slow/stalled mobile
-                // connection never stalls accepting other requests.
+                // Perform bounded concurrent TLS handshakes so slow/stalled clients
+                // cannot exhaust file descriptors or spawn unbounded tasks.
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(Ok(tls_stream)) =
                         tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp_stream))
                             .await
@@ -1072,6 +1413,21 @@ impl axum::serve::Listener for RustlsTcpListener {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PeerSocketAddr(SocketAddr);
+
+impl Connected<IncomingStream<'_, RustlsTcpListener>> for PeerSocketAddr {
+    fn connect_info(target: IncomingStream<'_, RustlsTcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
+impl Connected<IncomingStream<'_, TcpListener>> for PeerSocketAddr {
+    fn connect_info(target: IncomingStream<'_, TcpListener>) -> Self {
+        Self(*target.remote_addr())
+    }
+}
+
 fn load_tls_acceptor(cfg: &RemoteTlsConfig) -> Result<(TlsAcceptor, String), DaemonError> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cfg.cert_pem_path)
         .map_err(|err| {
@@ -1085,11 +1441,7 @@ fn load_tls_acceptor(cfg: &RemoteTlsConfig) -> Result<(TlsAcceptor, String), Dae
     let leaf = certs.first().ok_or_else(|| {
         DaemonError::InvalidInput("TLS certificate file contained no certificates".to_owned())
     })?;
-    let digest = Sha256::digest(leaf.as_ref());
-    let mut fp = String::from("sha256:");
-    for byte in digest {
-        let _ = write!(fp, "{byte:02x}");
-    }
+    let fp = tls_auto::extract_spki_sha256_fingerprint(leaf.as_ref())?;
 
     let key = PrivateKeyDer::from_pem_file(&cfg.key_pem_path).map_err(|err| {
         DaemonError::InvalidInput(format!(
@@ -1101,11 +1453,11 @@ fn load_tls_acceptor(cfg: &RemoteTlsConfig) -> Result<(TlsAcceptor, String), Dae
     #[allow(deprecated)]
     let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_config = rustls::ServerConfig::builder_with_provider(crypto_provider)
-    .with_safe_default_protocol_versions()
-    .map_err(|err| DaemonError::InvalidInput(format!("TLS protocol setup failed: {err}")))?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|err| DaemonError::InvalidInput(format!("TLS cert/key mismatch: {err}")))?;
+        .with_safe_default_protocol_versions()
+        .map_err(|err| DaemonError::InvalidInput(format!("TLS protocol setup failed: {err}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|err| DaemonError::InvalidInput(format!("TLS cert/key mismatch: {err}")))?;
 
     Ok((TlsAcceptor::from(Arc::new(server_config)), fp))
 }

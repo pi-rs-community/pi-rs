@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pi_contract::{BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, Tool, ToolError};
+#[cfg(test)]
+use pi_contract::{ToolContext, ToolUpdateSink};
 #[cfg(test)]
 use pi_core::{ContentBlock, TextContent, ToolExecutionMode};
-use pi_plugin::{BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, Tool, ToolError};
-#[cfg(test)]
-use pi_plugin::{ToolContext, ToolUpdateSink};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;
@@ -1503,7 +1503,7 @@ mod tests {
             vec![ContentBlock::Text(TextContent::new("hello"))]
         );
 
-        let (driver, registry) = pi_plugin::RegistriesBuilder::new()
+        let (driver, registry) = pi_contract::RegistriesBuilder::new()
             .register_plugins(vec![pool.plugin()])
             .unwrap();
         let tool_infos = registry.tool_infos();

@@ -8,9 +8,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::ratatui::style::Style;
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_tui_sdk::style::Style;
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     DiffRenderRequest, MarkdownContext, MarkdownMiddleware, RenderedView, ThemeToken, TuiHost,
     TuiHoverBand, TuiTheme,
 };
@@ -24,7 +24,7 @@ use super::state::TidyUiState;
 /// Swatch dot glyph (1 cell wide across monospace fonts).
 pub(crate) const SWATCH_GLYPH: &str = "●";
 
-use pi_plugin::ratatui::chrome::DISPLAY_MATH_ENVIRONMENTS;
+use pi_tui_sdk::chrome::DISPLAY_MATH_ENVIRONMENTS;
 
 /// Composable [`MarkdownMiddleware`] powering tidy's LaTeX, color swatch, code-block rule,
 /// split-diff, and blockquote copy-chip transforms.
@@ -836,8 +836,8 @@ pub(crate) fn expand_hex_swatches(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::ratatui::DefaultTuiTheme;
-    use pi_plugin::ratatui::style::Color;
+    use pi_tui_sdk::DefaultTuiTheme;
+    use pi_tui_sdk::style::Color;
 
     #[test]
     fn hex_swatches_prepends_dot_and_skips_pr_numbers_and_urls() {

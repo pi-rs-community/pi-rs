@@ -306,6 +306,25 @@ struct WriteDeferredFields {
     target: Arc<RawValue>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryAttemptFields {
+    run_id: pi_core::RunId,
+    #[serde(default)]
+    anchor_seq: Option<u64>,
+    attempt: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheWarmFields {
+    #[serde(default)]
+    provider: Option<pi_core::ProviderId>,
+    model: pi_core::ModelId,
+    saved_usd: f64,
+    usage: pi_core::Usage,
+}
+
 fn deserialize_raw<T>(raw: &RawValue) -> Result<T, serde_json::Error>
 where
     T: serde::de::DeserializeOwned,
@@ -550,6 +569,23 @@ fn decode_lane_record_entry(raw: &RawValue) -> Result<LaneRecordEntry, serde_jso
             Ok(LaneRecordEntry::WriteDeferred {
                 run_id: fields.run_id,
                 target: decode_provisioned_entry(&fields.target)?,
+            })
+        }
+        crate::LaneRecordType::RecoveryAttempt => {
+            let fields: RecoveryAttemptFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::RecoveryAttempt {
+                run_id: fields.run_id,
+                anchor_seq: fields.anchor_seq,
+                attempt: fields.attempt,
+            })
+        }
+        crate::LaneRecordType::CacheWarm => {
+            let fields: CacheWarmFields = deserialize_raw(raw)?;
+            Ok(LaneRecordEntry::CacheWarm {
+                provider: fields.provider,
+                model: fields.model,
+                saved_usd: fields.saved_usd,
+                usage: fields.usage,
             })
         }
         crate::LaneRecordType::Usage => decode_usage_record(raw).map(LaneRecordEntry::Usage),
@@ -898,6 +934,8 @@ fn try_decode_fast_record(line: &[u8]) -> Option<SessionMutation> {
                             ty,
                             crate::LaneRecordType::QueueEnqueued
                                 | crate::LaneRecordType::WriteDeferred
+                                | crate::LaneRecordType::RecoveryAttempt
+                                | crate::LaneRecordType::CacheWarm
                                 | crate::LaneRecordType::Usage
                         ) {
                             return Ok(None);
@@ -1128,6 +1166,8 @@ fn try_decode_fast_record(line: &[u8]) -> Option<SessionMutation> {
                 }
                 crate::LaneRecordType::QueueEnqueued
                 | crate::LaneRecordType::WriteDeferred
+                | crate::LaneRecordType::RecoveryAttempt
+                | crate::LaneRecordType::CacheWarm
                 | crate::LaneRecordType::Usage => return Ok(None),
             };
             Ok(Some(SessionMutation::Record {

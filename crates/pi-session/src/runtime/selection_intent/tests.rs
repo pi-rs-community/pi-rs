@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use pi_agent::PiRuntime;
 use pi_agent::{AgentOptions, EventError};
+use pi_contract::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{AgentEvent, PluginId, ToolCallId, ToolResult, ToolSpec};
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
-use pi_runtime::PiRuntime;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn};
 use serde_json::{json, value::RawValue};
 
@@ -23,13 +23,13 @@ use crate::{
 struct Tools(bool);
 struct NamedTool(&'static str);
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for Tools {
     fn id(&self) -> PluginId {
         PluginId::new("selection-tools")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(NamedTool("known")))?;
         context.register_tool(Arc::new(NamedTool("extra")))?;
         if self.0 {
@@ -407,9 +407,9 @@ async fn plugin_setter_and_live_desired_reader_preserve_exact_intent_and_current
         .await
         .unwrap();
     let session = managed.current();
-    use pi_plugin::SessionContextAccess;
+    use pi_contract::SessionContextAccess;
     let context = crate::PiPluginContext::new(
-        pi_plugin::PresentationMode::Print,
+        pi_contract::PresentationMode::Print,
         crate::PluginContextBinding::new(),
     );
     context.bind_generation(session.clone(), None);

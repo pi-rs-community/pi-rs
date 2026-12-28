@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
+use pi_contract::{Plugin, PluginError, SessionPluginContext};
 use pi_core::PluginId;
-use pi_plugin::{Plugin, PluginError, SessionPluginContext};
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentSessionEvent, CreateSessionOptions, InMemorySessionRepository, NoticeLevel,
     PreparedSessionGeneration, SessionBeforeSwitchEvent, SessionBeforeSwitchResult, SessionError,
@@ -51,7 +51,7 @@ impl SessionGenerationFactory for Factory {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for Lifecycle {
     fn id(&self) -> PluginId {
         PluginId::new("observation-lifecycle")
@@ -233,7 +233,7 @@ async fn lag_resets_state_and_then_resumes_after_the_snapshot_revision() {
         .await
         .unwrap();
     let mut observation = handle.observe();
-    for index in 0..1024 {
+    for index in 0..(pi_session::EVENT_RING_CAPACITY + 64) {
         handle.notify_plugin(format!("notice {index}"), NoticeLevel::Info);
     }
     handle

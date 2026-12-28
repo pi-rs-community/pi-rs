@@ -1,199 +1,101 @@
 import { z } from "zod";
 
 import { getAgentDir } from "../shared/agent-dir.js";
-import { isRecord, parseJson, parseWithSchema } from "../shared/validation.js";
+import { isRecord, parseJson } from "../shared/validation.js";
+import type {
+  AgentPluginManifest,
+  CommandManifest,
+  ContextHookBatchInvocation,
+  ExtensionDiagnostic,
+  GenerationManifest,
+  GenerationRequest as GeneratedGenerationRequest,
+  HookManifest,
+  HostMode,
+  HostOperation as GeneratedHostOperation,
+  Invocation,
+  InvocationKind,
+  McpServerRegistrationManifest,
+  ProjectTrustOutcome,
+  ProjectTrustRequest,
+  ProviderPluginManifest,
+  ProviderRegistrationManifest,
+  SessionPluginManifest,
+  StreamHookBatchInvocation as GeneratedStreamHookBatchInvocation,
+  ToolExecutionMode,
+  ToolManifest,
+  HookBatchInvocation,
+} from "./generated.js";
 
-const jsonObjectSchema = z.looseObject({});
-const hostModeSchema = z.enum(["tui", "print", "json", "rpc"]);
-const invocationKindSchema = z.enum([
-  "tool",
-  "toolPrepareArguments",
-  "command",
-  "agentHook",
-  "providerHook",
-  "providerStream",
-  "providerRefreshModels",
-  "providerOAuth",
-  "sessionHook",
-  "userBash",
-]);
+export type GenerationRequest = Omit<GeneratedGenerationRequest, "outputPad" | "flagValues"> & {
+  outputPad: 0 | 1;
+  flagValues: Record<string, boolean | string>;
+};
+
+export type {
+  AgentPluginManifest,
+  CommandManifest,
+  ContextHookBatchInvocation,
+  ExtensionDiagnostic,
+  GenerationManifest,
+  HookBatchInvocation,
+  HookManifest,
+  HostMode,
+  Invocation,
+  InvocationKind,
+  McpServerRegistrationManifest,
+  ProjectTrustOutcome,
+  ProjectTrustRequest,
+  ProviderPluginManifest,
+  ProviderRegistrationManifest,
+  SessionPluginManifest,
+  ToolExecutionMode,
+  ToolManifest,
+};
+
+export type StreamUpdate =
+  | { type: "start"; metadata: Record<string, unknown> }
+  | {
+      type: "metadata";
+      patch: {
+        usage?: Record<string, unknown> | null;
+        responseModel: string | null;
+        responseId: string | null;
+        diagnostics: unknown[] | null;
+        deferred: Record<string, unknown> | null;
+        rawStopReason: string | null;
+        endTurn: boolean | null;
+      };
+    }
+  | {
+      type: "contentMetadata";
+      contentIndex: number;
+      metadata: { type: "thinking"; redacted: boolean | null } | { type: "toolCall"; namespace: string | null };
+    }
+  | { type: "textStart"; contentIndex: number }
+  | { type: "textDelta"; contentIndex: number; delta: string }
+  | { type: "textEnd"; contentIndex: number; textSignature: string | null }
+  | { type: "thinkingStart"; contentIndex: number }
+  | { type: "thinkingDelta"; contentIndex: number; delta: string }
+  | { type: "thinkingEnd"; contentIndex: number; thinkingSignature: string | null }
+  | { type: "toolCallStart"; contentIndex: number; id: string; name: string }
+  | { type: "toolCallDelta"; contentIndex: number; argumentsDelta: string }
+  | { type: "toolCallEnd"; contentIndex: number; thoughtSignature: string | null }
+  | {
+      type: "done";
+      reason: "stop" | "pending" | "length" | "toolUse" | "error" | "aborted" | "deferred";
+      usage: Record<string, unknown>;
+    };
+
+export type StreamHookBatchInvocation = Omit<GeneratedStreamHookBatchInvocation, "update"> & {
+  update: StreamUpdate;
+};
+
+export type HostOperation =
+  | Exclude<GeneratedHostOperation, { type: "invokeStreamHookBatch" } | { type: "prepareGeneration" }>
+  | { type: "prepareGeneration"; request: GenerationRequest }
+  | { type: "invokeStreamHookBatch"; invocation: StreamHookBatchInvocation };
+
 export const toolExecutionModeSchema = z.enum(["parallel", "sequential"]);
-
-const mcpServerMutationSchema = z.discriminatedUnion("type", [
-  z.strictObject({
-    type: z.literal("register"),
-    extensionPath: z.string(),
-    name: z.string(),
-    config: jsonObjectSchema,
-  }),
-  z.strictObject({
-    type: z.literal("unregister"),
-    extensionPath: z.string(),
-    name: z.string(),
-  }),
-]);
-
-const resourceDiscoverReasonSchema = z.enum(["startup", "reload"]);
-
-const projectTrustRequestSchema = z.strictObject({
-  agentDir: z.string().default(() => getAgentDir()),
-  cwd: z.string().default(() => process.cwd()),
-  extensionPaths: z.array(z.string()),
-  mode: hostModeSchema.default("print"),
-});
-
-const projectTrustErrorSchema = z.strictObject({
-  path: z.string(),
-  message: z.string(),
-});
-
-const projectTrustOutcomeSchema = z.strictObject({
-  decision: z.enum(["yes", "no"]).optional(),
-  remember: z.boolean().default(false),
-  errors: z.array(projectTrustErrorSchema).default([]),
-});
-
-const generationRequestSchema = z.strictObject({
-  projectTrusted: z.boolean(),
-  agentDir: z.string().default(() => getAgentDir()),
-  extensionPaths: z.array(z.string()),
-  outputPad: z.union([z.literal(0), z.literal(1)]).default(1),
-  showImages: z.boolean().default(true),
-  mode: hostModeSchema,
-  cwd: z.string().default(() => process.cwd()),
-  workspace: z.unknown().optional(),
-  flagValues: z.record(z.string(), z.union([z.boolean(), z.string()])).default({}),
-  mcpServerMutations: z.array(mcpServerMutationSchema).default([]),
-  mcpServersChanged: z.boolean().default(false),
-  reason: resourceDiscoverReasonSchema.default("startup"),
-  offline: z.boolean().default(false),
-  settings: z.record(z.string(), z.unknown()).default({}),
-});
-
-const invocationSchema = z.strictObject({
-  invocationId: z.string(),
-  generationId: z.string(),
-  callbackId: z.string(),
-  kind: invocationKindSchema,
-  payload: jsonObjectSchema,
-});
-
-const hookBatchInvocationSchema = z.strictObject({
-  invocationId: z.string(),
-  generationId: z.string(),
-  hook: z.string(),
-  callbacks: z.array(z.strictObject({
-    callbackId: z.string(),
-    context: jsonObjectSchema,
-  })),
-  event: jsonObjectSchema,
-});
-
-const contextHookBatchInvocationSchema = z.strictObject({
-  invocationId: z.string(),
-  generationId: z.string(),
-  callbacks: z.array(z.strictObject({ callbackId: z.string(), context: jsonObjectSchema })),
-  messages: z.array(jsonObjectSchema),
-});
-
-const responseMetadataPatchSchema = z.strictObject({
-  usage: jsonObjectSchema.nullish(),
-  responseModel: z.string().nullable(),
-  responseId: z.string().nullable(),
-  diagnostics: z.array(z.unknown()).nullable(),
-  deferred: jsonObjectSchema.nullable(),
-  rawStopReason: z.string().nullable(),
-  endTurn: z.boolean().nullable(),
-});
-
-const contentMetadataSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("thinking"), redacted: z.boolean().nullable() }),
-  z.strictObject({ type: z.literal("toolCall"), namespace: z.string().nullable() }),
-]);
-
-const streamUpdateSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("start"), metadata: jsonObjectSchema }),
-  z.strictObject({ type: z.literal("metadata"), patch: responseMetadataPatchSchema }),
-  z.strictObject({
-    type: z.literal("contentMetadata"),
-    contentIndex: z.number().int().nonnegative(),
-    metadata: contentMetadataSchema,
-  }),
-  z.strictObject({ type: z.literal("textStart"), contentIndex: z.number().int().nonnegative() }),
-  z.strictObject({
-    type: z.literal("textDelta"),
-    contentIndex: z.number().int().nonnegative(),
-    delta: z.string(),
-  }),
-  z.strictObject({
-    type: z.literal("textEnd"),
-    contentIndex: z.number().int().nonnegative(),
-    textSignature: z.string().nullable(),
-  }),
-  z.strictObject({ type: z.literal("thinkingStart"), contentIndex: z.number().int().nonnegative() }),
-  z.strictObject({
-    type: z.literal("thinkingDelta"),
-    contentIndex: z.number().int().nonnegative(),
-    delta: z.string(),
-  }),
-  z.strictObject({
-    type: z.literal("thinkingEnd"),
-    contentIndex: z.number().int().nonnegative(),
-    thinkingSignature: z.string().nullable(),
-  }),
-  z.strictObject({
-    type: z.literal("toolCallStart"),
-    contentIndex: z.number().int().nonnegative(),
-    id: z.string(),
-    name: z.string(),
-  }),
-  z.strictObject({
-    type: z.literal("toolCallDelta"),
-    contentIndex: z.number().int().nonnegative(),
-    argumentsDelta: z.string(),
-  }),
-  z.strictObject({
-    type: z.literal("toolCallEnd"),
-    contentIndex: z.number().int().nonnegative(),
-    thoughtSignature: z.string().nullable(),
-  }),
-  z.strictObject({
-    type: z.literal("done"),
-    reason: z.enum(["stop", "pending", "length", "toolUse", "error", "aborted", "deferred"]),
-    usage: jsonObjectSchema,
-  }),
-]);
-
-const streamHookBatchInvocationSchema = z.strictObject({
-  invocationId: z.string(),
-  generationId: z.string(),
-  callbacks: z.array(z.strictObject({
-    callbackId: z.string(),
-    context: jsonObjectSchema,
-  })),
-  streamId: z.string(),
-  initialMessage: jsonObjectSchema.optional(),
-  update: streamUpdateSchema,
-});
-
-const hostOperationSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("prepareGeneration"), request: generationRequestSchema }),
-  z.strictObject({ type: z.literal("evaluateProjectTrust"), request: projectTrustRequestSchema }),
-  z.strictObject({ type: z.literal("snapshotHooks"), generationId: z.string(), hook: z.string() }),
-  z.strictObject({ type: z.literal("invoke"), invocation: invocationSchema }),
-  z.strictObject({ type: z.literal("invokeHookBatch"), invocation: hookBatchInvocationSchema }),
-  z.strictObject({ type: z.literal("invokeContextHookBatch"), invocation: contextHookBatchInvocationSchema }),
-  z.strictObject({ type: z.literal("invokeStreamHookBatch"), invocation: streamHookBatchInvocationSchema }),
-  z.strictObject({ type: z.literal("releaseStream"), generationId: z.string(), streamId: z.string() }),
-  z.strictObject({ type: z.literal("cancel"), invocationId: z.string() }),
-  z.strictObject({ type: z.literal("retireGeneration"), generationId: z.string() }),
-]);
-
-const hookManifestSchema = z.strictObject({
-  name: z.string(),
-  callbackId: z.string(),
-});
-
 export const toolNamespaceSchema = z.strictObject({
   name: z.string(),
   aliases: z.array(z.string()).optional(),
@@ -201,146 +103,137 @@ export const toolNamespaceSchema = z.strictObject({
   instructions: z.string().optional(),
 });
 
-const toolManifestSchema = z.strictObject({
-  callbackId: z.string(),
-  prepareCallbackId: z.string().optional(),
-  name: z.string(),
-  label: z.string(),
-  description: z.string(),
-  parameters: jsonObjectSchema,
-  promptSnippet: z.string().optional(),
-  promptGuidelines: z.array(z.string()),
-  namespace: toolNamespaceSchema.optional(),
-  executionMode: toolExecutionModeSchema,
-});
-
-const commandManifestSchema = z.strictObject({
-  callbackId: z.string(),
-  name: z.string(),
-  invocationName: z.string(),
-  description: z.string(),
-  argumentHint: z.string().optional(),
-  sourceInfo: z.strictObject({
-    path: z.string(),
-    source: z.string(),
-    scope: z.enum(["user", "project", "temporary"]),
-    origin: z.enum(["package", "top-level"]),
-    baseDir: z.string().optional(),
-    changelogPath: z.string().optional(),
-  }).optional(),
-});
-
-const providerOAuthManifestSchema = z.strictObject({
-  displayName: z.string().optional(),
-  loginCallbackId: z.string().optional(),
-  refreshTokenCallbackId: z.string().optional(),
-  getApiKeyCallbackId: z.string().optional(),
-  modifyModelsCallbackId: z.string().optional(),
-  isSubscription: z.boolean().optional(),
-  usesCallbackServer: z.boolean().optional(),
-});
-
-const providerRegistrationManifestSchema = z.strictObject({
-  pluginId: z.string(),
-  path: z.string(),
-  name: z.string(),
-  config: jsonObjectSchema,
-  streamSimpleCallbackId: z.string().optional(),
-  refreshModelsCallbackId: z.string().optional(),
-  oauth: providerOAuthManifestSchema.optional(),
-});
-
-const mcpServerRegistrationManifestSchema = z.strictObject({
-  pluginId: z.string(),
-  path: z.string(),
-  name: z.string(),
-  config: jsonObjectSchema,
-});
-
-const discoveredResourcesSchema = z.strictObject({
-  skillPaths: z.array(z.string()).default([]),
-  promptPaths: z.array(z.string()).default([]),
-  themePaths: z.array(z.string()).default([]),
-});
-
-const generationManifestSchema = z.strictObject({
-  generationId: z.string(),
-  dynamicHooks: z.boolean().default(false),
-  agentPlugins: z.array(
-    z.strictObject({
-      id: z.string(),
-      tools: z.array(toolManifestSchema),
-      commands: z.array(commandManifestSchema),
-      hooks: z.array(hookManifestSchema),
-    }),
-  ),
-  providerPlugins: z.array(
-    z.strictObject({
-      id: z.string(),
-      hooks: z.array(hookManifestSchema),
-    }),
-  ),
-  providerRegistrations: z.array(providerRegistrationManifestSchema).default([]),
-  mcpServerRegistrations: z.array(mcpServerRegistrationManifestSchema).default([]),
-  sessionPlugins: z.array(
-    z.strictObject({
-      id: z.string(),
-      hooks: z.array(hookManifestSchema),
-    }),
-  ),
-  discoveredResources: discoveredResourcesSchema.default({
-    skillPaths: [],
-    promptPaths: [],
-    themePaths: [],
-  }),
-  diagnostics: z.array(
-    z.strictObject({
-      pluginId: z.string(),
-      path: z.string(),
-      feature: z.string(),
-      status: z.enum(["inactive", "error"]),
-      message: z.string(),
-    }),
-  ).default([]),
-});
-
-export type HostMode = z.infer<typeof hostModeSchema>;
-export type InvocationKind = z.infer<typeof invocationKindSchema>;
-export type ToolExecutionMode = z.infer<typeof toolExecutionModeSchema>;
-export type ProjectTrustRequest = z.infer<typeof projectTrustRequestSchema>;
-export type ProjectTrustOutcome = z.infer<typeof projectTrustOutcomeSchema>;
-export type GenerationRequest = z.infer<typeof generationRequestSchema>;
-export type Invocation = z.infer<typeof invocationSchema>;
-export type HookBatchInvocation = z.infer<typeof hookBatchInvocationSchema>;
-export type ContextHookBatchInvocation = z.infer<typeof contextHookBatchInvocationSchema>;
-export type StreamUpdate = z.infer<typeof streamUpdateSchema>;
-export type StreamHookBatchInvocation = z.infer<typeof streamHookBatchInvocationSchema>;
-export type HostOperation = z.infer<typeof hostOperationSchema>;
-export type HookManifest = z.infer<typeof hookManifestSchema>;
-export type ToolManifest = z.infer<typeof toolManifestSchema>;
-export type CommandManifest = z.infer<typeof commandManifestSchema>;
-export type AgentPluginManifest = z.infer<typeof generationManifestSchema>["agentPlugins"][number];
-export type ProviderPluginManifest = z.infer<typeof generationManifestSchema>["providerPlugins"][number];
-export type ProviderRegistrationManifest = z.infer<typeof providerRegistrationManifestSchema>;
-export type McpServerRegistrationManifest = z.infer<typeof mcpServerRegistrationManifestSchema>;
-export type SessionPluginManifest = z.infer<typeof generationManifestSchema>["sessionPlugins"][number];
-export type ExtensionDiagnostic = z.infer<typeof generationManifestSchema>["diagnostics"][number];
-export type GenerationManifest = z.infer<typeof generationManifestSchema>;
-
 export { isRecord, parseJson };
 
+const VALID_MODES = new Set<string>(["tui", "print", "json", "rpc"]);
+const VALID_INVOCATION_KINDS = new Set<string>([
+  "tool", "toolPrepareArguments", "command", "agentHook", "providerHook",
+  "providerStream", "providerRefreshModels", "providerOAuth", "sessionHook", "userBash",
+]);
+const ALLOWED_GEN_REQ_KEYS = new Set<string>([
+  "projectTrusted", "agentDir", "extensionPaths", "outputPad", "showImages",
+  "mode", "cwd", "workspace", "flagValues", "mcpServerMutations",
+  "mcpServersChanged", "reason", "offline", "settings",
+]);
+const VALID_OPS = new Set<string>([
+  "prepareGeneration",
+  "evaluateProjectTrust",
+  "snapshotHooks",
+  "invoke",
+  "invokeHookBatch",
+  "invokeContextHookBatch",
+  "invokeStreamHookBatch",
+  "releaseStream",
+  "cancel",
+  "retireGeneration",
+]);
+
+function expectObject(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) throw new Error(`Invalid pi-rs host operation: expected object at ${label}`);
+  return value;
+}
+
+function expectString(value: unknown, label: string): string {
+  if (typeof value !== "string") throw new Error(`Invalid pi-rs host operation: expected string at ${label}`);
+  return value;
+}
+
 export function parseGenerationManifest(rawManifest: string): GenerationManifest {
-  return parseWithSchema(
-    generationManifestSchema,
-    parseJson(rawManifest, "generation manifest"),
-    "generation manifest",
-  );
+  const obj = expectObject(parseJson(rawManifest, "generation manifest"), "generation manifest");
+  expectString(obj.generationId, "generationId");
+  const res = isRecord(obj.discoveredResources) ? obj.discoveredResources : {};
+  return {
+    generationId: obj.generationId as string,
+    dynamicHooks: typeof obj.dynamicHooks === "boolean" ? obj.dynamicHooks : false,
+    ...(typeof obj.activeHookMask === "number" ? { activeHookMask: obj.activeHookMask } : {}),
+    agentPlugins: Array.isArray(obj.agentPlugins) ? (obj.agentPlugins as AgentPluginManifest[]) : [],
+    providerPlugins: Array.isArray(obj.providerPlugins) ? (obj.providerPlugins as ProviderPluginManifest[]) : [],
+    providerRegistrations: Array.isArray(obj.providerRegistrations)
+      ? (obj.providerRegistrations as ProviderRegistrationManifest[])
+      : [],
+    mcpServerRegistrations: Array.isArray(obj.mcpServerRegistrations)
+      ? (obj.mcpServerRegistrations as McpServerRegistrationManifest[])
+      : [],
+    sessionPlugins: Array.isArray(obj.sessionPlugins) ? (obj.sessionPlugins as SessionPluginManifest[]) : [],
+    discoveredResources: {
+      skillPaths: Array.isArray(res.skillPaths) ? (res.skillPaths as string[]) : [],
+      promptPaths: Array.isArray(res.promptPaths) ? (res.promptPaths as string[]) : [],
+      themePaths: Array.isArray(res.themePaths) ? (res.themePaths as string[]) : [],
+    },
+    diagnostics: Array.isArray(obj.diagnostics) ? (obj.diagnostics as ExtensionDiagnostic[]) : [],
+  };
 }
 
 export function parseHostOperation(rawOperation: string): HostOperation {
-  return parseWithSchema(
-    hostOperationSchema,
-    parseJson(rawOperation, "pi-rs host operation"),
-    "pi-rs host operation",
-  );
+  const obj = expectObject(parseJson(rawOperation, "pi-rs host operation"), "root");
+  const type = expectString(obj.type, "type");
+  if (!VALID_OPS.has(type)) throw new Error(`Invalid pi-rs host operation: unknown type "${type}"`);
+  if (type === "prepareGeneration") {
+    const req = expectObject(obj.request, "request");
+    for (const key of Object.keys(req)) {
+      if (!ALLOWED_GEN_REQ_KEYS.has(key)) throw new Error(`Invalid pi-rs host operation: Unrecognized key: "${key}" at request`);
+    }
+    if (typeof req.projectTrusted !== "boolean" || !Array.isArray(req.extensionPaths) || !VALID_MODES.has(String(req.mode))) {
+      throw new Error("Invalid pi-rs host operation: malformed prepareGeneration request");
+    }
+    return {
+      type: "prepareGeneration",
+      request: {
+        projectTrusted: req.projectTrusted,
+        agentDir: typeof req.agentDir === "string" ? req.agentDir : getAgentDir(),
+        extensionPaths: req.extensionPaths as string[],
+        outputPad: req.outputPad === 0 ? 0 : 1,
+        showImages: typeof req.showImages === "boolean" ? req.showImages : true,
+        mode: req.mode as HostMode,
+        cwd: typeof req.cwd === "string" ? req.cwd : process.cwd(),
+        ...(req.workspace !== undefined ? { workspace: req.workspace } : {}),
+        flagValues: isRecord(req.flagValues) ? (req.flagValues as Record<string, boolean | string>) : {},
+        mcpServerMutations: Array.isArray(req.mcpServerMutations)
+          ? (req.mcpServerMutations as GenerationRequest["mcpServerMutations"])
+          : [],
+        mcpServersChanged: typeof req.mcpServersChanged === "boolean" ? req.mcpServersChanged : false,
+        reason: req.reason === "reload" ? "reload" : "startup",
+        offline: typeof req.offline === "boolean" ? req.offline : false,
+        settings: isRecord(req.settings) ? req.settings : {},
+      },
+    };
+  }
+  if (type === "evaluateProjectTrust") {
+    const req = expectObject(obj.request, "request");
+    if (!Array.isArray(req.extensionPaths)) {
+      throw new Error("Invalid pi-rs host operation: malformed evaluateProjectTrust request");
+    }
+    const mode = req.mode === undefined ? "print" : String(req.mode);
+    if (!VALID_MODES.has(mode)) throw new Error(`Invalid pi-rs host operation: invalid mode "${mode}"`);
+    return {
+      type: "evaluateProjectTrust",
+      request: {
+        agentDir: typeof req.agentDir === "string" ? req.agentDir : getAgentDir(),
+        cwd: typeof req.cwd === "string" ? req.cwd : process.cwd(),
+        extensionPaths: req.extensionPaths as string[],
+        mode: mode as HostMode,
+      },
+    };
+  }
+  if (type === "retireGeneration" || type === "snapshotHooks" || type === "releaseStream") {
+    expectString(obj.generationId, "generationId");
+    if (type === "snapshotHooks") expectString(obj.hook, "hook");
+    if (type === "releaseStream") expectString(obj.streamId, "streamId");
+  } else if (type === "cancel") {
+    expectString(obj.invocationId, "invocationId");
+  } else if (type === "invoke") {
+    const inv = expectObject(obj.invocation, "invocation");
+    if (typeof inv.kind !== "string" || !VALID_INVOCATION_KINDS.has(inv.kind)) {
+      throw new Error("Invalid pi-rs host operation: invalid value at invocation.kind");
+    }
+    expectString(inv.invocationId, "invocation.invocationId");
+    expectString(inv.generationId, "invocation.generationId");
+    expectString(inv.callbackId, "invocation.callbackId");
+    expectObject(inv.payload, "invocation.payload");
+  } else if (type === "invokeHookBatch" || type === "invokeContextHookBatch" || type === "invokeStreamHookBatch") {
+    const inv = expectObject(obj.invocation, "invocation");
+    expectString(inv.invocationId, "invocation.invocationId");
+    expectString(inv.generationId, "invocation.generationId");
+  }
+  return obj as unknown as HostOperation;
 }

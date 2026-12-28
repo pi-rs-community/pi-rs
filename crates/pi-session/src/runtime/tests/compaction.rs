@@ -86,16 +86,16 @@ async fn manual_compaction_uses_an_isolated_tool_free_completion() {
 async fn manual_compaction_uses_active_model_reasoning_without_a_reserve_based_output_cap() {
     struct LimitedCatalog;
 
-    #[pi_plugin::provider_plugin]
-    impl pi_plugin::ProviderPlugin for LimitedCatalog {
+    #[pi_provider_core::provider_plugin]
+    impl pi_provider_core::ProviderPlugin for LimitedCatalog {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("limited-catalog")
         }
 
         fn register(
             &self,
-            context: &mut pi_plugin::ProviderRegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+            context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
             let mut model = pi_core::ModelSpec::new("scripted", "limited", "Limited", "test");
             model.reasoning = false;
             model.max_tokens = 32;

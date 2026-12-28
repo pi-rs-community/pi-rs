@@ -1,4 +1,5 @@
-use pi_plugin::prelude::*;
+use pi_contract::prelude::*;
+use pi_provider_core::ProviderPlugin;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -14,7 +15,7 @@ pub struct FixtureProviderPlugin {
     _marker: Option<String>,
 }
 
-#[pi_plugin::native_provider(factory)]
+#[pi_plugin_manager::native_provider(factory)]
 impl ProviderPlugin for FixtureProviderPlugin {
     type Options = FixtureOptions;
 

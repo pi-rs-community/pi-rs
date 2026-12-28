@@ -2,22 +2,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi::{AgentHarness, CreateSessionOptions, ModelSelection, SubagentProfile, SubagentRuntime};
+use pi_agent::PiRuntime;
 use pi_core::{ModelSpec, PluginId, ToolCall, ToolCallId, ToolResult};
-use pi_plugin::{ProviderPlugin, ProviderRegisterContext};
 use pi_plugin_subagents::SubagentsPlugin;
-use pi_runtime::PiRuntime;
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde_json::{Value, json};
 
 struct TestModelCatalogPlugin;
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for TestModelCatalogPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("test-model-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.reasoning = true;
         context.register_model(model)
@@ -87,11 +87,11 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let probe_reg = agent_runtime.registries();
     let spawn_tool = probe_reg.tool("spawn_agent").unwrap().clone();
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
-    let context = pi_plugin::ToolContext::with_plugin_context(
+    let context = pi_contract::ToolContext::with_plugin_context(
         pi_core::AbortHandle::new().1,
-        pi_plugin::ContextParts::new(root.plugin_context(pi_plugin::PluginContextScope::Base)),
+        pi_contract::ContextParts::new(root.plugin_context(pi_contract::PluginContextScope::Base)),
     );
-    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
+    let (sink, _) = pi_contract::ToolUpdateSink::channel();
     let spawned = spawn_tool
         .execute(
             context.clone(),
@@ -106,16 +106,32 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         .unwrap()
         .to_string();
 
-    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
-    let settled_wait = wait_tool
+    let (sink, _) = pi_contract::ToolUpdateSink::channel();
+    let mut settled_wait = wait_tool
         .execute(
-            context,
+            context.clone(),
             ToolCallId::new("sdk-wait-1"),
             raw_json_value(&json!({"targets": [agent_id], "mode": "all", "timeoutMs": 2000})),
             sink,
         )
         .await
         .unwrap();
+    if tool_details(&settled_wait)["agents"][0]["lastReport"].is_null() {
+        assert_eq!(
+            tool_details(&settled_wait)["messages"][0]["message"],
+            "SDK_CHILD_PING"
+        );
+        let (sink, _) = pi_contract::ToolUpdateSink::channel();
+        settled_wait = wait_tool
+            .execute(
+                context,
+                ToolCallId::new("sdk-wait-2"),
+                raw_json_value(&json!({"targets": [agent_id], "mode": "all", "timeoutMs": 2000})),
+                sink,
+            )
+            .await
+            .unwrap();
+    }
     assert_eq!(
         tool_details(&settled_wait)["agents"][0]["lastReport"]["summary"],
         "sdk turn one done"
@@ -158,11 +174,13 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let probe_reg = agent_runtime.registries();
     let followup_tool = probe_reg.tool("followup_task").unwrap().clone();
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
-    let context = pi_plugin::ToolContext::with_plugin_context(
+    let context = pi_contract::ToolContext::with_plugin_context(
         pi_core::AbortHandle::new().1,
-        pi_plugin::ContextParts::new(reopened.plugin_context(pi_plugin::PluginContextScope::Base)),
+        pi_contract::ContextParts::new(
+            reopened.plugin_context(pi_contract::PluginContextScope::Base),
+        ),
     );
-    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
+    let (sink, _) = pi_contract::ToolUpdateSink::channel();
     followup_tool
         .execute(
             context.clone(),
@@ -172,7 +190,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         )
         .await
         .unwrap();
-    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
+    let (sink, _) = pi_contract::ToolUpdateSink::channel();
     let completed = wait_tool
         .execute(
             context,

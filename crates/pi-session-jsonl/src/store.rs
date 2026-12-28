@@ -70,13 +70,13 @@ fn optional_raw_eq(left: &Option<Arc<RawValue>>, right: &Option<Arc<RawValue>>) 
 }
 
 /// Creates and immediately materializes a Pi v4 `.jsonl` session file on disk
-/// with `header` and optional initial `backlog` mutations (defaulting to [`SyncPolicy::Strict`]).
+/// with `header` and optional initial `backlog` mutations (defaulting to [`SyncPolicy::Boundary`]).
 pub async fn create_jsonl_journal(
     path: impl Into<PathBuf>,
     header: SessionHeader,
     backlog: &[SessionMutation],
 ) -> Result<OpenedJournal, HistoryError> {
-    create_jsonl_journal_with_sync_policy(path, header, backlog, SyncPolicy::Strict).await
+    create_jsonl_journal_with_sync_policy(path, header, backlog, SyncPolicy::Boundary).await
 }
 
 /// Creates and immediately materializes a Pi v4 `.jsonl` session file on disk
@@ -100,9 +100,9 @@ pub async fn create_jsonl_journal_with_sync_policy(
 
 /// Opens and repairs (if needed) a persisted `.jsonl` session log, returning an
 /// [`OpenedJournal`] whose writer acquires write access lazily on first append
-/// (defaulting to [`SyncPolicy::Strict`]).
+/// (defaulting to [`SyncPolicy::Boundary`]).
 pub async fn open_jsonl_journal(path: impl Into<PathBuf>) -> Result<OpenedJournal, HistoryError> {
-    open_jsonl_journal_with_sync_policy(path, SyncPolicy::Strict).await
+    open_jsonl_journal_with_sync_policy(path, SyncPolicy::Boundary).await
 }
 
 /// Opens and repairs (if needed) a persisted `.jsonl` session log configured with
@@ -133,7 +133,7 @@ pub async fn stage_jsonl_fork(
 ) -> Result<StagedJournal, HistoryError> {
     let target_path = target_path.into();
     tokio::task::spawn_blocking(move || {
-        stage_fork_to_path_sync(target_path, fork, SyncPolicy::Strict)
+        stage_fork_to_path_sync(target_path, fork, SyncPolicy::Boundary)
     })
     .await
     .map_err(|error| HistoryError::Storage(format!("JSONL fork task failed: {error}")))?
@@ -176,7 +176,7 @@ pub(crate) fn create_jsonl_journal_parts(
     header: SessionHeader,
     backlog: &[SessionMutation],
 ) -> Result<(LoadedSessionJournal, JsonlJournal), HistoryError> {
-    create_jsonl_journal_parts_with_policy(path, header, backlog, SyncPolicy::Strict)
+    create_jsonl_journal_parts_with_policy(path, header, backlog, SyncPolicy::Boundary)
 }
 
 pub(crate) fn create_jsonl_journal_parts_with_policy(
@@ -276,7 +276,7 @@ pub(crate) fn open_jsonl_journal_parts(
     path: PathBuf,
     defer_tail_repair: bool,
 ) -> Result<(DecodedJsonl, f64, JsonlJournal), HistoryError> {
-    open_jsonl_journal_parts_with_policy(path, defer_tail_repair, SyncPolicy::Strict)
+    open_jsonl_journal_parts_with_policy(path, defer_tail_repair, SyncPolicy::Boundary)
 }
 
 pub(crate) fn open_jsonl_journal_parts_with_policy(
@@ -590,7 +590,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_sync_keeps_live_state_unchanged_and_requires_replaying_written_records() {
+    async fn failed_sync_rolls_back_partial_append_and_allows_live_retry_without_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
         let (loaded, mut journal) =
@@ -617,15 +617,14 @@ mod tests {
         );
         assert_eq!(state.stats().message_count, 1);
         assert!(!shared_writer_state(&shared).0);
-        assert!(
-            append_message_write_ahead(
-                &mut journal,
-                &mut state,
-                Message::user(UserMessage::text("retry", 3)),
-            )
-            .await
-            .is_err()
-        );
+        append_message_write_ahead(
+            &mut journal,
+            &mut state,
+            Message::user(UserMessage::text("retry", 3)),
+        )
+        .await
+        .expect("live journal writer must recover after rolling back failed sync");
+        assert_eq!(state.stats().message_count, 2);
 
         let recovered = open_jsonl_journal(&path).await.unwrap();
         assert!(recovered.is_prevalidated());
@@ -762,7 +761,7 @@ mod tests {
             let SessionEntry::Message(copied) = actual.entries[0].entry.as_ref() else {
                 panic!()
             };
-            assert!(!copied.message.shares_replay_source_with(&original.message));
+            assert!(!copied.message.has_raw_backing());
             assert_eq!(
                 serde_json::to_value(&copied.message).unwrap(),
                 serde_json::to_value(&original.message).unwrap()

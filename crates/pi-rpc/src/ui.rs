@@ -5,10 +5,10 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_permissions::{
+use pi_agent::permissions::{
     InteractiveApprovalDecision, InteractiveApprovalPrompt, InteractiveApprovalRequest,
 };
-use pi_plugin::{AbortSignal, NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
+use pi_contract::{AbortSignal, NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
 use pi_session::{GenerationHandle, PluginUiBridge};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -16,7 +16,12 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::output::RpcOutput;
+use crate::queue::DEFAULT_RPC_QUEUE_MAX_BYTES;
 use crate::raw_frame::{DecodedRpcFrame, RawRpcCodec, RawRpcReader};
+use crate::schema::{
+    RpcCommand, RpcEventFrame, RpcPermissionDecision, RpcRequest, RpcStreamEvent, RpcWireEnvelope,
+};
+use crate::v1_compat::RpcProtocolMode;
 
 enum AnswerKind {
     Confirmation,
@@ -61,16 +66,35 @@ pub struct RpcUiBridge {
 
 impl RpcUiBridge {
     fn new(output: RpcOutput) -> Self {
+        Self::with_high_watermark(output, crate::events::RPC_EVENT_HIGH_WATERMARK)
+    }
+
+    pub(crate) fn with_high_watermark(output: RpcOutput, high_watermark: usize) -> Self {
         Self {
             state: Arc::default(),
-            events: crate::events::RpcEventStream::new(output.clone()),
+            events: crate::events::RpcEventStream::with_high_watermark(
+                output.clone(),
+                high_watermark,
+            ),
             output,
         }
     }
 
-    /// Install the event observer before this generation's startup hooks run.
+    /// Install the cross-generation event ring cursor before startup hooks run.
     pub fn bind_generation(&self, generation: &GenerationHandle) {
         self.events.bind(generation);
+    }
+
+    pub(crate) fn set_session_id(&self, session_id: impl Into<Arc<str>>) {
+        self.events.set_session_id(session_id);
+    }
+
+    pub(crate) fn protocol_mode(&self) -> RpcProtocolMode {
+        self.output.protocol_mode()
+    }
+
+    pub(crate) fn drain_pending_events(&self) -> Result<(), String> {
+        self.events.drain_pending()
     }
 
     pub(crate) async fn publication_barrier(
@@ -115,6 +139,26 @@ impl RpcUiBridge {
         }
     }
 
+    /// Returns `true` when `msg_type` is `"permission_response"` or `"extension_ui_response"`
+    /// and `id` matches a currently unanswered interactive prompt held by this bridge.
+    pub fn has_pending_interaction(&self, msg_type: &str, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return false;
+        }
+        match msg_type {
+            "permission_response" => state.pending_permissions.contains_key(id),
+            "extension_ui_response" => state.pending.contains_key(id),
+            _ => false,
+        }
+    }
+
     /// Routes only UI responses. Unknown IDs are deliberately ignored, as in Pi.
     fn response(&self, value: &Value) -> bool {
         if value["type"] != "extension_ui_response" {
@@ -155,27 +199,70 @@ impl RpcUiBridge {
         let Some(id) = value["id"].as_str() else {
             return true;
         };
-        let Some(pending) = self
+        let decision = match value["decision"].as_str() {
+            Some("allow_once" | "allowOnce") => RpcPermissionDecision::AllowOnce,
+            Some("allow_session" | "allowSession") => RpcPermissionDecision::AllowSession,
+            Some("allow_always" | "allowAlways") => RpcPermissionDecision::AllowAlways {
+                rule: value["rule"].as_str().map(ToOwned::to_owned),
+            },
+            Some("dismiss") => RpcPermissionDecision::Dismiss {
+                reason: value["reason"].as_str().map(ToOwned::to_owned),
+            },
+            Some("revise") => RpcPermissionDecision::Revise {
+                instruction: value["instruction"]
+                    .as_str()
+                    .or_else(|| value["reason"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
+            _ => RpcPermissionDecision::Deny {
+                reason: value["reason"].as_str().map(ToOwned::to_owned),
+            },
+        };
+        self.answer_v2_permission_response(id, decision);
+        true
+    }
+
+    pub(crate) fn answer_v2_ui_response(&self, request_id: &str, value: &Value) {
+        if let Some(pending) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .remove(request_id)
+        {
+            let answer = if value["cancelled"] == true {
+                UiDialogResponse::Cancelled
+            } else {
+                match pending.kind {
+                    AnswerKind::Confirmation => {
+                        UiDialogResponse::Confirmed(value["confirmed"] == true)
+                    }
+                    AnswerKind::Text => value["value"]
+                        .as_str()
+                        .map_or(UiDialogResponse::Cancelled, |value| {
+                            UiDialogResponse::Value(value.to_owned())
+                        }),
+                }
+            };
+            let _ = pending.answer.send(answer);
+        }
+    }
+
+    pub(crate) fn answer_v2_permission_response(
+        &self,
+        request_id: &str,
+        decision: RpcPermissionDecision,
+    ) {
+        if let Some(pending) = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pending_permissions
-            .remove(id)
-        else {
-            return true;
-        };
-        let decision = match value["decision"].as_str() {
-            Some("allow_once" | "allowOnce") => InteractiveApprovalDecision::AllowOnce,
-            Some("allow_session" | "allowSession") => InteractiveApprovalDecision::AllowSession,
-            Some("allow_always" | "allowAlways") => InteractiveApprovalDecision::AllowAlways {
-                rule: value["rule"].as_str().map(ToOwned::to_owned),
-            },
-            _ => InteractiveApprovalDecision::Reject {
-                reason: value["reason"].as_str().map(ToOwned::to_owned),
-            },
-        };
-        let _ = pending.answer.send(decision);
-        true
+            .remove(request_id)
+        {
+            let _ = pending.answer.send(decision.into());
+        }
     }
 
     pub(crate) fn cancel_pending(&self) {
@@ -262,6 +349,30 @@ impl InteractiveApprovalPrompt for RpcUiBridge {
             id: id.clone(),
             state: self.state.clone(),
         };
+        let _ = self.events.drain_pending();
+
+        let emit_fut = async {
+            if self.output.protocol_mode() == RpcProtocolMode::V2 {
+                let (session_id, epoch) = self.events.current_session_identity();
+                let seq = self.events.next_seq();
+                self.output
+                    .enqueue_v2_event(RpcEventFrame {
+                        session_id,
+                        epoch,
+                        seq,
+                        event: RpcStreamEvent::PermissionRequest {
+                            request_id: Arc::from(id.as_str()),
+                            tool_name: request.tool_name.clone(),
+                            summary: request.summary.clone(),
+                            payload,
+                        },
+                    })
+                    .await?;
+                self.output.flush().await
+            } else {
+                self.output.emit(payload).await
+            }
+        };
 
         tokio::select! {
             biased;
@@ -271,7 +382,7 @@ impl InteractiveApprovalPrompt for RpcUiBridge {
             answer = &mut answer_rx => answer.unwrap_or_else(|_| InteractiveApprovalDecision::Reject {
                 reason: Some("Tool permission request cancelled.".to_owned()),
             }),
-            written = self.output.emit(payload) => {
+            written = emit_fut => {
                 if written.is_err() {
                     self.close();
                     InteractiveApprovalDecision::Reject {
@@ -366,6 +477,29 @@ impl PluginUiBridge for RpcUiBridge {
             id: id.clone(),
             state: self.state.clone(),
         };
+        let _ = self.events.drain_pending();
+        let emit_dialog = async {
+            if self.output.protocol_mode() == RpcProtocolMode::V2 {
+                let (session_id, epoch) = self.events.current_session_identity();
+                let seq = self.events.next_seq();
+                let method = request["method"].as_str().unwrap_or("dialog").to_owned();
+                self.output
+                    .enqueue_v2_event(RpcEventFrame {
+                        session_id,
+                        epoch,
+                        seq,
+                        event: RpcStreamEvent::UiRequest {
+                            request_id: Arc::from(id.as_str()),
+                            method,
+                            payload: request,
+                        },
+                    })
+                    .await?;
+                self.output.flush().await
+            } else {
+                self.output.emit(request).await
+            }
+        };
         let answer = async {
             let mut result = result;
             tokio::select! {
@@ -374,7 +508,7 @@ impl PluginUiBridge for RpcUiBridge {
                 // the writer is backpressured; dropping emit does not remove its
                 // already enqueued frame from the connection's output queue.
                 answer = &mut result => answer.unwrap_or(UiDialogResponse::Cancelled),
-                written = self.output.emit(request) => {
+                written = emit_dialog => {
                     if written.is_err() {
                         self.close();
                         UiDialogResponse::Cancelled
@@ -402,6 +536,35 @@ impl PluginUiBridge for RpcUiBridge {
     }
 
     fn notification(&self, notification: UiNotification) -> Result<bool, String> {
+        if self.output.protocol_mode() == RpcProtocolMode::V2 {
+            self.events.drain_pending()?;
+            let (session_id, epoch) = self.events.current_session_identity();
+            let seq = self.events.next_seq();
+            let event = match notification {
+                UiNotification::Notify { message, level } => RpcStreamEvent::Notice {
+                    level: level
+                        .and_then(|l| serde_json::to_value(l).ok())
+                        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                        .unwrap_or_else(|| "info".to_owned()),
+                    message,
+                },
+                other => {
+                    let payload = serde_json::to_value(&other).unwrap_or(Value::Null);
+                    RpcStreamEvent::UiRequest {
+                        request_id: Arc::from(uuid::Uuid::now_v7().to_string()),
+                        method: "notification".to_owned(),
+                        payload,
+                    }
+                }
+            };
+            self.output.enqueue_v2_event_nowait(RpcEventFrame {
+                session_id,
+                epoch,
+                seq,
+                event,
+            })?;
+            return Ok(true);
+        }
         let mut request = match notification {
             UiNotification::Notify { message, level } => {
                 let mut request = json!({"method":"notify", "message":message});
@@ -438,6 +601,7 @@ impl PluginUiBridge for RpcUiBridge {
         };
         request["type"] = json!("extension_ui_request");
         request["id"] = json!(uuid::Uuid::now_v7().to_string());
+        self.events.drain_pending()?;
         self.output.enqueue(request)?;
         Ok(true)
     }
@@ -453,6 +617,7 @@ pub struct RpcConnection {
 
 pub(crate) enum RpcInput {
     Frame(DecodedRpcFrame),
+    V2Request(RpcRequest),
     Invalid(String),
 }
 
@@ -506,19 +671,54 @@ impl RpcChannelReceiver {
 }
 
 impl RpcConnection {
+    /// Opens a native `pi-rpc` v2 stdio connection (default for `pi --mode rpc`).
     pub fn stdio() -> Self {
+        Self::stdio_with_mode(RpcProtocolMode::V2)
+    }
+
+    /// Opens an opt-in `--rpc-v1-compat` stdio connection translating legacy v1 frames.
+    pub fn stdio_v1_compat() -> Self {
+        Self::stdio_with_mode(RpcProtocolMode::V1Compat)
+    }
+
+    /// Opens a stdio connection with the specified [`RpcProtocolMode`].
+    pub fn stdio_with_mode(mode: RpcProtocolMode) -> Self {
         Self::with_reader(
             tokio::io::BufReader::new(tokio::io::stdin()),
-            RpcOutput::new(),
+            RpcOutput::new_with_mode(mode),
         )
     }
 
-    /// Creates an RPC connection over arbitrary async byte streams.
+    /// Creates an RPC connection over arbitrary async byte streams (legacy v1 compat mode).
     pub fn from_io(
         reader: impl AsyncBufRead + Unpin + Send + 'static,
         writer: impl AsyncWrite + Unpin + Send + 'static,
     ) -> Self {
         Self::with_reader(reader, RpcOutput::with_writer(writer))
+    }
+
+    /// Creates a native `pi-rpc` v2 connection over arbitrary async byte streams.
+    pub fn from_io_v2(
+        reader: impl AsyncBufRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
+        Self::from_io_v2_with_budget(reader, writer, DEFAULT_RPC_QUEUE_MAX_BYTES)
+    }
+
+    /// Creates a native `pi-rpc` v2 connection with an explicit outbound queue byte budget.
+    pub fn from_io_v2_with_budget(
+        reader: impl AsyncBufRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+        max_bytes: usize,
+    ) -> Self {
+        Self::with_reader(
+            reader,
+            RpcOutput::with_writer_and_budget(writer, max_bytes, RpcProtocolMode::V2),
+        )
+    }
+
+    pub fn protocol_mode(&self) -> RpcProtocolMode {
+        self.bridge.protocol_mode()
     }
 
     /// Creates an in-process channel-backed RPC connection for hosts such as `pi-daemon`.
@@ -549,11 +749,23 @@ impl RpcConnection {
     }
 
     fn with_reader(reader: impl AsyncBufRead + Unpin + Send + 'static, output: RpcOutput) -> Self {
-        let bridge = Arc::new(RpcUiBridge::new(output));
+        Self::with_reader_and_watermark(reader, output, crate::events::RPC_EVENT_HIGH_WATERMARK)
+    }
+
+    pub(crate) fn with_reader_and_watermark(
+        reader: impl AsyncBufRead + Unpin + Send + 'static,
+        output: RpcOutput,
+        high_watermark: usize,
+    ) -> Self {
+        let mode = output.protocol_mode();
+        let bridge = Arc::new(RpcUiBridge::with_high_watermark(output, high_watermark));
         let (sender, commands) = mpsc::unbounded_channel();
         let reading = bridge.clone();
         let reader = tokio::spawn(async move {
-            read_input(reader, &reading, sender).await;
+            match mode {
+                RpcProtocolMode::V2 => read_input_v2(reader, &reading, sender).await,
+                RpcProtocolMode::V1Compat => read_input(reader, &reading, sender).await,
+            }
             reading.close();
         });
         Self {
@@ -573,6 +785,111 @@ impl Drop for RpcConnection {
         self.bridge.close_events();
         self.bridge.close();
         self.reader.abort();
+    }
+}
+
+async fn read_bounded_line(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(buf));
+        }
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let take_len = newline_pos + 1;
+            if buf.len().saturating_add(take_len) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("RPC frame exceeds maximum size ({max_bytes} bytes)"),
+                ));
+            }
+            buf.extend_from_slice(&available[..newline_pos]);
+            reader.consume(take_len);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(buf));
+        }
+        let chunk_len = available.len();
+        if buf.len().saturating_add(chunk_len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("RPC frame exceeds maximum size ({max_bytes} bytes)"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(chunk_len);
+    }
+}
+
+async fn read_input_v2(
+    mut reader: impl AsyncBufRead + Unpin,
+    bridge: &RpcUiBridge,
+    commands: mpsc::UnboundedSender<Result<RpcInput, String>>,
+) {
+    loop {
+        let line = match read_bounded_line(&mut reader, DEFAULT_RPC_QUEUE_MAX_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
+            Err(error) => {
+                let _ = commands.send(Err(error.to_string()));
+                return;
+            }
+        };
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        match serde_json::from_slice::<RpcWireEnvelope>(&line) {
+            Ok(RpcWireEnvelope::Request(req)) => {
+                match &req.command {
+                    RpcCommand::UiResponse { request_id, value } => {
+                        bridge.answer_v2_ui_response(request_id.as_ref(), value);
+                        continue;
+                    }
+                    RpcCommand::PermissionResponse {
+                        request_id,
+                        decision,
+                    } => {
+                        bridge.answer_v2_permission_response(request_id.as_ref(), decision.clone());
+                        continue;
+                    }
+                    RpcCommand::Abort {} => {
+                        bridge.cancel_pending();
+                    }
+                    _ => {}
+                }
+                if commands.send(Ok(RpcInput::V2Request(req))).is_err() {
+                    return;
+                }
+            }
+            Ok(_) => {
+                if commands
+                    .send(Ok(RpcInput::Invalid(
+                        "expected pi-rpc v2 request envelope (`{\"frame\":\"request\",...}`)"
+                            .to_owned(),
+                    )))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(error) => {
+                if commands
+                    .send(Ok(RpcInput::Invalid(format!(
+                        "failed to parse pi-rpc v2 frame: {error}"
+                    ))))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -624,7 +941,9 @@ fn dispatch_inbound_line(
         Ok(Some(frame)) => frame,
         Ok(None) => return true,
         Err(error) => {
-            return commands.send(Ok(RpcInput::Invalid(error.to_string()))).is_ok();
+            return commands
+                .send(Ok(RpcInput::Invalid(error.to_string())))
+                .is_ok();
         }
     };
     if frame.command_type() == "extension_ui_response" {
@@ -632,7 +951,9 @@ fn dispatch_inbound_line(
             Ok(value) if bridge.response(&value) => return true,
             Ok(_) => {}
             Err(error) => {
-                return commands.send(Ok(RpcInput::Invalid(error.to_string()))).is_ok();
+                return commands
+                    .send(Ok(RpcInput::Invalid(error.to_string())))
+                    .is_ok();
             }
         }
     }
@@ -641,7 +962,9 @@ fn dispatch_inbound_line(
             Ok(value) if bridge.permission_response(&value) => return true,
             Ok(_) => {}
             Err(error) => {
-                return commands.send(Ok(RpcInput::Invalid(error.to_string()))).is_ok();
+                return commands
+                    .send(Ok(RpcInput::Invalid(error.to_string())))
+                    .is_ok();
             }
         }
     }
@@ -658,7 +981,9 @@ mod connection_tests;
 mod tests {
     use super::*;
 
-    use pi_plugin::{PluginContextEpoch, PluginContextError, PresentationMode, UiWidgetPlacement};
+    use pi_contract::{
+        PluginContextEpoch, PluginContextError, PresentationMode, UiWidgetPlacement,
+    };
     use pi_session::{PiPluginContext, PluginContextBinding};
     use tokio::io::AsyncWriteExt;
 
@@ -1073,9 +1398,9 @@ mod tests {
                             tool_name: "bash".into(),
                             args: json!({"command": "cargo test"}),
                             summary: "Run `cargo test`".into(),
-                            risk: pi_permissions::InteractiveApprovalRisk::Medium,
+                            risk: pi_agent::permissions::InteractiveApprovalRisk::Medium,
                             suggested_rule: Some("Bash(cargo test:*)".into()),
-                            mode: pi_permissions::OwnerPermissionMode::Default,
+                            mode: pi_agent::permissions::OwnerPermissionMode::Default,
                             is_subagent: true,
                             source_session_id: Some("child-1".into()),
                         },
@@ -1121,9 +1446,9 @@ mod tests {
                         tool_name: "bash".into(),
                         args: json!({"command": "rm -rf /tmp/x"}),
                         summary: "Run rm".into(),
-                        risk: pi_permissions::InteractiveApprovalRisk::High,
+                        risk: pi_agent::permissions::InteractiveApprovalRisk::High,
                         suggested_rule: None,
-                        mode: pi_permissions::OwnerPermissionMode::Default,
+                        mode: pi_agent::permissions::OwnerPermissionMode::Default,
                         is_subagent: false,
                         source_session_id: None,
                     },
@@ -1151,9 +1476,9 @@ mod tests {
                         tool_name: "write".into(),
                         args: json!({"path": "a.rs"}),
                         summary: "Write a.rs".into(),
-                        risk: pi_permissions::InteractiveApprovalRisk::Medium,
+                        risk: pi_agent::permissions::InteractiveApprovalRisk::Medium,
                         suggested_rule: None,
-                        mode: pi_permissions::OwnerPermissionMode::Default,
+                        mode: pi_agent::permissions::OwnerPermissionMode::Default,
                         is_subagent: false,
                         source_session_id: None,
                     },
@@ -1208,9 +1533,9 @@ mod tests {
                         tool_name: "bash".into(),
                         args: json!({"command": "git status"}),
                         summary: "Run git status".into(),
-                        risk: pi_permissions::InteractiveApprovalRisk::Low,
+                        risk: pi_agent::permissions::InteractiveApprovalRisk::Low,
                         suggested_rule: None,
-                        mode: pi_permissions::OwnerPermissionMode::Default,
+                        mode: pi_agent::permissions::OwnerPermissionMode::Default,
                         is_subagent: false,
                         source_session_id: None,
                     },
@@ -1229,6 +1554,15 @@ mod tests {
         assert_eq!(snapshot.permissions.len(), 1);
         assert_eq!(snapshot.permissions[0]["id"], "perm-snap-1");
 
+        // `has_pending_interaction` must match only the exact `(msg_type, id)` pair.
+        assert!(bridge.has_pending_interaction("extension_ui_response", &dialog_id));
+        assert!(!bridge.has_pending_interaction("permission_response", &dialog_id));
+        assert!(bridge.has_pending_interaction("permission_response", "perm-snap-1"));
+        assert!(!bridge.has_pending_interaction("extension_ui_response", "perm-snap-1"));
+        assert!(!bridge.has_pending_interaction("permission_response", "forged"));
+        assert!(!bridge.has_pending_interaction("permission_response", ""));
+        assert!(!bridge.has_pending_interaction("bash", "perm-snap-1"));
+
         // Regular commands pass through to `connection.commands`.
         sender
             .send_json(&json!({"id": "cmd-1", "type": "get_state"}))
@@ -1236,6 +1570,7 @@ mod tests {
         let inbound = connection.commands.recv().await.unwrap().unwrap();
         match inbound {
             RpcInput::Frame(frame) => assert_eq!(frame.command_type(), "get_state"),
+            RpcInput::V2Request(req) => panic!("unexpected v2 request on v1 channel: {req:?}"),
             RpcInput::Invalid(err) => panic!("unexpected invalid frame: {err}"),
         }
 
@@ -1267,5 +1602,7 @@ mod tests {
             bridge.pending_requests_snapshot(),
             PendingRpcUiSnapshot::default()
         );
+        assert!(!bridge.has_pending_interaction("extension_ui_response", &dialog_id));
+        assert!(!bridge.has_pending_interaction("permission_response", "perm-snap-1"));
     }
 }

@@ -7,7 +7,7 @@
 //!   session/model/thinking/compaction/usage/TPS state tracking via standard [`Plugin`] lifecycle
 //!   hooks ([`runtime_state`]), non-blocking background probes ([`probes::ProbeManager`]), and
 //!   the `/starline` slash command.
-//! - **TUI build (`features = ["ratatui"]`):** implements [`pi_plugin::ratatui::TuiPlugin`],
+//! - **TUI build (`features = ["ratatui"]`):** implements [`pi_tui_sdk::TuiPlugin`],
 //!   registering an interactive Starship-style clickable pill `Footer` (`TuiRegionWidget`),
 //!   anchored detail popovers (`TuiOverlayPlacement::Popover`), optional top-border composer hints
 //!   (`TuiEditorHint`), and the interactive `/starline` settings overlay — with zero Starline-
@@ -25,7 +25,7 @@ pub(crate) mod tui;
 
 use std::sync::Arc;
 
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, MessageEndEvent, MessageEndPatch,
     ModelSelectEvent, Plugin, PluginError, PluginId, PrepareContext, PrepareResult,
     RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent,
@@ -136,7 +136,7 @@ impl StarlinePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for StarlinePlugin {
     type Options = serde_json::Value;
 
@@ -152,7 +152,7 @@ impl Plugin for StarlinePlugin {
         if let Some(store) = FileStarlineSettingsStore::from_env(context.env()) {
             let stored = store
                 .get_effective()
-                .map_err(pi_plugin::PrepareError::initialization)?;
+                .map_err(pi_contract::PrepareError::initialization)?;
             let merged = store::merge_settings_values(stored.as_ref(), options_overlay.as_ref());
             let mut config = StarlineConfig::from_settings(merged.as_ref());
             let explicit_enabled = merged
@@ -175,7 +175,7 @@ impl Plugin for StarlinePlugin {
         Ok(Some(Self::new(config)))
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command_with_completions(
             Arc::new(command::StarlineCommand::new(
                 Arc::clone(&self.runtime_state),
@@ -195,9 +195,23 @@ impl Plugin for StarlinePlugin {
     ) -> std::result::Result<(), PluginError> {
         let cfg = self.active_config();
         let allow_probes = self.probes_allowed(context.session.execution_origin().ok());
+        let env_workspace_preset = context
+            .env()
+            .metadata::<serde_json::Value>("pi-rs.workspace")
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                v.get("preset")
+                    .or_else(|| v.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
         self.runtime_state.on_session_start(
             context.session.clone(),
             context.models.clone(),
+            env_workspace_preset,
             allow_probes && cfg.git_probe_enabled(),
             allow_probes && cfg.runtime_probe_enabled(),
         );
@@ -311,7 +325,7 @@ impl Plugin for StarlinePlugin {
                         .saturating_add(assistant.usage.cache_read)
                         .saturating_add(assistant.usage.cache_write)
                 };
-                (tokens > 0).then_some(pi_plugin::ContextUsage {
+                (tokens > 0).then_some(pi_contract::ContextUsage {
                     tokens: Some(tokens),
                     context_window: 0,
                     percent: None,
@@ -371,9 +385,6 @@ impl Plugin for StarlinePlugin {
 mod tests {
     use super::*;
     use crate::probes::{detect_runtime_marker, parse_git_porcelain_v2, parse_runtime_version};
-    use crate::runtime_state::{
-        aggregate_entries_usage, parse_workspace_preset_from_header, read_fast_git_branch,
-    };
 
     #[test]
     fn config_decodes_both_settings_and_legacy_starline_json_shapes() {
@@ -484,45 +495,13 @@ mod tests {
     }
 
     #[test]
-    fn runtime_state_parses_workspace_preset_aggregates_usage_and_reads_git_head() {
-        let header_json = serde_json::json!({
-            "type": "session",
-            "metadata": { "pi-rs.workspace-preset": "order-fullstack" }
-        });
-        let raw_header = serde_json::value::to_raw_value(&header_json).unwrap();
-        assert_eq!(
-            parse_workspace_preset_from_header(&raw_header).as_deref(),
-            Some("order-fullstack")
-        );
-
-        let e1 = serde_json::value::to_raw_value(&serde_json::json!({
-            "type": "message",
-            "message": {
-                "role": "assistant",
-                "usage": {
-                    "input": 600,
-                    "output": 200,
-                    "cacheRead": 400,
-                    "cacheWrite": 0,
-                    "totalTokens": 1200,
-                    "cost": { "input": 0.01, "output": 0.02, "cacheRead": 0.001, "cacheWrite": 0.0, "total": 0.031 }
-                }
-            }
-        }))
-        .unwrap();
-        let (usage, cache_rate) = aggregate_entries_usage(&[Arc::from(e1)]);
-        assert_eq!(usage.input, 600);
-        assert_eq!(usage.output, 200);
-        assert_eq!(usage.cache_read, 400);
-        assert!((usage.cost.total - 0.031).abs() < 1e-6);
-        assert!((cache_rate.unwrap() - 40.0).abs() < 0.01);
-
+    fn fast_git_branch_uses_pi_tui_kit_git_head_reader() {
         let dir = tempfile::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         std::fs::create_dir_all(&git_dir).unwrap();
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/clean-hooks\n").unwrap();
         assert_eq!(
-            read_fast_git_branch(dir.path()).as_deref(),
+            pi_tui_kit::detect_git_branch(dir.path()).as_deref(),
             Some("feat/clean-hooks")
         );
     }

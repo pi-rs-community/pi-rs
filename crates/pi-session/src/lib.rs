@@ -12,10 +12,12 @@ extern crate self as pi_session;
 #[doc(hidden)]
 pub use async_trait::async_trait as __plugin_async_trait;
 
+pub(crate) mod actor;
 mod error;
 mod history;
 mod management;
 mod raw_json;
+mod ring_buffer;
 mod runtime;
 mod store;
 pub use error::SessionError;
@@ -23,10 +25,11 @@ pub use history::*;
 pub use store::{CommitReceipt, SessionStore};
 pub mod plugin;
 
-pub use runtime::{
-    GenerationHandle, SessionCatalog, SessionEventObserver, SessionEventObserverGuard,
-    SessionHistory, WeakGenerationHandle,
+pub use ring_buffer::{
+    CursorDeliveryMode, EVENT_RING_CAPACITY, EventRingBuffer, SessionEventCursor,
+    SessionStreamEvent, SessionStreamPayload, SessionStreamUpdate,
 };
+pub use runtime::{GenerationHandle, SessionCatalog, SessionHistory, WeakGenerationHandle};
 
 pub use management::{
     AllocatedSessionTarget, LiveRuntimeScopeId, NewSessionAllocationRequest,
@@ -50,8 +53,9 @@ pub use management::{IsolatedSessionObservation, IsolatedSessionUsageSnapshot};
 pub use management::{SessionObservation, SessionResetReason, SessionUpdate, SessionVersion};
 pub use runtime::events::{
     AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, AutoRetrySnapshot,
-    BashExecutionSnapshot, CompactionSnapshot, EntryAppendOrigin, QueueSnapshot, QueueUpdateOrigin,
-    QueuedMessageSnapshot, RevisionedAgentSessionEvent, SummarizationSource,
+    BashExecutionSnapshot, CompactionSnapshot, EntryAppendOrigin, GenerationEventReceiver,
+    QueueSnapshot, QueueUpdateOrigin, QueuedMessageSnapshot, RevisionedAgentSessionEvent,
+    SummarizationSource,
 };
 
 pub use management::{
@@ -60,7 +64,7 @@ pub use management::{
     SessionPersistenceConfig, SessionQueue, SessionSource, WeakSession,
 };
 pub use pi_agent::SystemPromptInspection;
-pub use pi_plugin::{ForkPosition, NoticeLevel};
+pub use pi_contract::{ForkPosition, NoticeLevel};
 pub use plugin::{
     PiPluginContext, PluginContextBinding, PluginMcpMutation, PluginMcpMutationAccess,
     PluginProviderAuthAccess, PluginProviderMutation, PluginProviderMutationAccess, PluginUiBridge,
@@ -89,7 +93,7 @@ pub use runtime::{
     is_cache_warming_replayable, resolve_model_scope, validate_initial_model_scope,
 };
 
-pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;
+pub(crate) use pi_core::time::unix_timestamp_ms as now_ms;
 
 pub(crate) fn next_unique_id(_kind: &str) -> String {
     uuid::Uuid::now_v7().to_string()

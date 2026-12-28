@@ -3,8 +3,8 @@
 //! Build with:
 //! `cargo check -p pi-plugin-budget --features native --example budget-cdylib`
 
-use pi_plugin::prelude::*;
-use pi_plugin::{
+use pi_contract::prelude::*;
+use pi_contract::{
     BoundaryResult, InputContext, InputEvent, InputPatch, MessageEndEvent, MessageEndPatch,
     SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionBeforeTreeEvent,
     SessionBeforeTreeResult, SessionCompactEvent, SessionPluginContext, SessionStartEvent,
@@ -14,7 +14,7 @@ use pi_plugin_budget::{BudgetPlugin, BudgetPluginOptions};
 
 struct NativeBudgetPlugin(BudgetPlugin);
 
-#[pi_plugin::native_plugin(factory, id = "pi-plugin-budget")]
+#[pi_plugin_manager::native_plugin(factory, id = "pi-plugin-budget")]
 impl Plugin for NativeBudgetPlugin {
     type Options = BudgetPluginOptions;
 

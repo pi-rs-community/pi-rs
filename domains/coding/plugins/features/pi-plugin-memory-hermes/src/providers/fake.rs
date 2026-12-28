@@ -40,6 +40,7 @@ impl Default for FakeExternalProvider {
 }
 
 impl FakeExternalProvider {
+    #[allow(dead_code)]
     pub(crate) fn calls(&self) -> Vec<String> {
         self.calls
             .lock()

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pi_plugin::{PluginContextError, ToolContext, ToolError};
+use pi_contract::{PluginContextError, ToolContext, ToolError};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -76,7 +76,7 @@ pub(crate) async fn persist(context: &ToolContext, writes: StoreWrites) -> Resul
 }
 
 pub(crate) async fn persist_with_session(
-    session: &pi_plugin::SessionContext,
+    session: &pi_contract::SessionContext,
     writes: StoreWrites,
 ) -> Result<(), ToolError> {
     if writes.is_empty() {

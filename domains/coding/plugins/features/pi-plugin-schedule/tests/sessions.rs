@@ -7,17 +7,39 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
+use pi_agent::PiRuntime;
+use pi_contract::{PluginContext, PresentationMode};
 use pi_core::{ModelId, ProviderId};
-use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
-use pi_runtime::PiRuntime;
 use pi_session::{
     InMemorySessionRepository, PiPluginContext, PluginContextBinding, PreparedSessionGeneration,
     Session, SessionError, SessionGenerationFactory, SessionGenerationRequest, SessionManager,
     SessionOptions, SessionRepository,
 };
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
-use pi_workspace::{CreateSessionOptionsWorkspaceExt, WorkspaceSpec, workspace_environment};
+use pi_workspace::{WorkspaceSpec, workspace_environment};
+
+trait TestCreateSessionOptionsWorkspaceExt: Sized {
+    fn with_cwd(self, cwd: impl Into<std::path::PathBuf>)
+    -> Result<Self, pi_session::HistoryError>;
+}
+
+impl TestCreateSessionOptionsWorkspaceExt for pi_session::CreateSessionOptions {
+    fn with_cwd(
+        mut self,
+        cwd: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, pi_session::HistoryError> {
+        let cwd = cwd.into();
+        let encoded_cwd = pi_workspace::encode_wire_cwd(&cwd)
+            .map_err(|e| pi_session::HistoryError::InvalidPayload(e.to_string()))?;
+        self.wire_fields.insert(
+            pi_workspace::WORKSPACE_WIRE_CWD_KEY.to_string(),
+            encoded_cwd,
+        );
+        Ok(self)
+    }
+}
+
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -96,9 +118,7 @@ impl SessionGenerationFactory for Factory {
             .env(workspace_environment(workspace))
             .plugin_context(access)
             .provider(provider)
-            .system_prompt(pi_runtime::SystemPrompt::Final(
-                "Test assistant".to_string(),
-            ))
+            .system_prompt(pi_agent::SystemPrompt::Final("Test assistant".to_string()))
             .plugin_factory({
                 let options = options.clone();
                 move || SchedulePlugin::new(options.clone())
@@ -380,7 +400,7 @@ struct BackgroundFactory {
     providers: Arc<Mutex<Vec<Arc<ScriptedProvider>>>>,
     tool_calls: Vec<pi_core::ToolCall>,
     chain_depth: Option<u32>,
-    origin: pi_plugin::SessionExecutionOrigin,
+    origin: pi_contract::SessionExecutionOrigin,
 }
 
 #[async_trait]
@@ -426,7 +446,7 @@ impl SessionGenerationFactory for BackgroundFactory {
             .env(env)
             .plugin_context(access)
             .provider(provider)
-            .system_prompt(pi_runtime::SystemPrompt::Final(
+            .system_prompt(pi_agent::SystemPrompt::Final(
                 "Background daemon assistant".to_string(),
             ))
             .plugin_factory(move || SchedulePlugin::new(options.clone()))
@@ -468,14 +488,14 @@ async fn run_background_schedule_calls(
         providers: providers.clone(),
         tool_calls,
         chain_depth,
-        origin: pi_plugin::SessionExecutionOrigin::Subagent,
+        origin: pi_contract::SessionExecutionOrigin::Subagent,
     };
     let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             deferred_options(cwd).overlay(
                 pi_session::SessionGenerationOverlay::new()
-                    .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
+                    .with_execution_origin(pi_contract::SessionExecutionOrigin::Subagent),
             ),
         )
         .await
@@ -653,7 +673,7 @@ async fn background_session_allows_bounded_one_shot_follow_up_but_rejects_recurr
     );
 
     // 4. `claim_due_jobs` claims all 8 due follow-up jobs once, holds per-job OS locks, and records completion.
-    let future_ms = pi_utils::time::unix_timestamp_ms() + 120_000;
+    let future_ms = pi_core::time::unix_timestamp_ms() + 120_000;
     let claims = pi_plugin_schedule::claim_due_jobs(&agent_dir.join("schedule"), future_ms)
         .expect("claim due follow-up jobs");
     assert_eq!(claims.len(), 8);

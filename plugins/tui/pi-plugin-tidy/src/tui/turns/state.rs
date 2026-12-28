@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use pi_plugin::ratatui::{
+use pi_tui_sdk::{
     TranscriptEntry, TranscriptEntryKind, TranscriptRunOutcome, TranscriptRunSummary,
 };
 

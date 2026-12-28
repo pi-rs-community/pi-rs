@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex};
 
-use pi_js_plugin::{ExtensionContextNotification, execute_context_notification};
-use pi_plugin::{
+use pi_contract::{
     ModelsContextAccess, PluginContextEpoch, PluginContextError, PluginContextResult,
     PluginContextScope, SessionContextAccess, UiCommand, UiContextAccess,
 };
+use pi_js_plugin::{ExtensionContextNotification, execute_context_notification};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -22,7 +22,7 @@ impl UiContextAccess for RecordingUi {
 #[tokio::test]
 async fn javascript_notifications_preserve_commands_and_reject_retired_generations() {
     let fixtures: Value = serde_json::from_str(include_str!(
-        "../../../pi-plugin/tests/fixtures/ui-commands.json"
+        "../../../pi-contract/tests/fixtures/ui-commands.json"
     ))
     .unwrap();
     let access = Arc::new(RecordingUi::default());

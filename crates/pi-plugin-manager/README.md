@@ -24,6 +24,6 @@ use pi_plugin_manager::authoring::{NewOptions, PackageOptions, new_plugin, packa
 ```
 
 Read the [installation guide](docs/install.md), [authoring guide](docs/authoring.md), and
-[native plugin API](../pi-plugin/docs/native.md). Loading retains the existing generation factory
+[native plugin API](docs/native.md). Loading retains the existing generation factory
 seam, compatibility checks and process-long library lifetime. Installation and packaging preserve
 their existing intent, lock, manifest, trust and transactional activation rules.

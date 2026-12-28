@@ -8,6 +8,14 @@ mod utf8;
 use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use utf8::LossyUtf8;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SseFrame {
+    pub(crate) event: Option<String>,
+    pub(crate) data: Option<String>,
+    pub(crate) id: Option<String>,
+    pub(crate) retry: Option<u64>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SseError {
     #[error("MCP SSE response failed")]
@@ -27,14 +35,14 @@ impl SseError {
 pub(super) fn bounded(
     response: reqwest::Response,
     max: usize,
-) -> BoxStream<'static, Result<sse_stream::Sse, SseError>> {
+) -> BoxStream<'static, Result<SseFrame, SseError>> {
     bounded_chunks(response.bytes_stream().map_err(SseError::Network), max)
 }
 
 pub(crate) fn bounded_chunks<S, B>(
     source: S,
     max: usize,
-) -> BoxStream<'static, Result<sse_stream::Sse, SseError>>
+) -> BoxStream<'static, Result<SseFrame, SseError>>
 where
     S: Stream<Item = Result<B, SseError>> + Send + 'static,
     B: AsRef<[u8]> + Send + 'static,
@@ -150,14 +158,10 @@ impl Parser {
         self.eof_dispatched = true;
     }
 
-    fn next_item(&mut self) -> Result<Option<sse_stream::Sse>, SseError> {
+    fn next_item(&mut self) -> Result<Option<SseFrame>, SseError> {
         loop {
             let remaining = &self.text[self.offset..];
-            if let Some(relative) = remaining
-                .as_bytes()
-                .iter()
-                .position(|byte| matches!(byte, b'\r' | b'\n'))
-            {
+            if let Some(relative) = memchr::memchr2(b'\r', b'\n', remaining.as_bytes()) {
                 let end = self.offset + relative;
                 let segment = &self.text[self.offset..end];
                 self.pending_line.push_str(segment);
@@ -216,7 +220,7 @@ impl Parser {
         }
     }
 
-    fn process_line(&mut self, line: String) -> Result<Option<sse_stream::Sse>, SseError> {
+    fn process_line(&mut self, line: String) -> Result<Option<SseFrame>, SseError> {
         if line.is_empty() {
             return Ok(self.dispatch());
         }
@@ -247,7 +251,7 @@ impl Parser {
             }
             "id" if !value.contains('\0') => {
                 self.event_id = Some(value.to_owned());
-                Ok(Some(sse_stream::Sse {
+                Ok(Some(SseFrame {
                     id: Some(value.to_owned()),
                     ..Default::default()
                 }))
@@ -256,7 +260,7 @@ impl Parser {
                 let Ok(retry) = value.parse::<u64>() else {
                     return Ok(None);
                 };
-                Ok(Some(sse_stream::Sse {
+                Ok(Some(SseFrame {
                     retry: Some(retry),
                     ..Default::default()
                 }))
@@ -265,7 +269,7 @@ impl Parser {
         }
     }
 
-    fn dispatch(&mut self) -> Option<sse_stream::Sse> {
+    fn dispatch(&mut self) -> Option<SseFrame> {
         if self.data_lines.is_empty() {
             self.event_name = None;
             self.event_id = None;
@@ -274,7 +278,7 @@ impl Parser {
         }
         let data = std::mem::take(&mut self.data_lines).join("\n");
         self.data_bytes = 0;
-        Some(sse_stream::Sse {
+        Some(SseFrame {
             event: self.event_name.take().filter(|value| !value.is_empty()),
             data: Some(data),
             id: self.event_id.take().filter(|value| !value.is_empty()),

@@ -6,18 +6,18 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures::FutureExt;
-use pi_core::{
-    AbortHandle, AbortSignal, ContentBlock, CustomMessageContent, CustomMessageInput, Message,
-    SuspendReason, ToolCallId, ToolResult, Usage,
-};
-use pi_plugin::session::SharedSessionRecord;
-use pi_plugin::{
+use pi_contract::session::SharedSessionRecord;
+use pi_contract::{
     ActivityId, ActivitySnapshot, ActivityStatus, IsolatedMessageDelivery, IsolatedSessionHandle,
     IsolatedSessionOutcome, IsolatedSessionProgressEvent, IsolatedSessionRequest,
     IsolatedSessionStop, IsolatedSessionTurnHandle, IsolatedToolProgressStatus,
     IsolatedToolProgressStep, MessageDelivery, SendMessageOptions, SessionContext, SessionSnapshot,
 };
-use pi_utils::time::unix_timestamp_ms_u64 as now_ms;
+use pi_core::time::unix_timestamp_ms_u64 as now_ms;
+use pi_core::{
+    AbortHandle, AbortSignal, ContentBlock, CustomMessageContent, CustomMessageInput, Message,
+    SuspendReason, ToolCallId, ToolResult, Usage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -4104,7 +4104,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_begin_launch_during_checkpoint_releases_budget_and_writes_tombstone() {
         use async_trait::async_trait;
-        use pi_plugin::{
+        use pi_contract::{
             CustomEntryInput, ModelsContextAccess, PluginContextEpoch, PluginContextResult,
             SessionContextAccess, UiContextAccess,
         };
@@ -4212,7 +4212,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use async_trait::async_trait;
-        use pi_plugin::{
+        use pi_contract::{
             CustomEntryInput, IsolatedSessionId, ModelsContextAccess, PluginContextEpoch,
             PluginContextResult, PluginContextScope, SessionContextAccess, UiContextAccess,
         };
@@ -4396,7 +4396,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use async_trait::async_trait;
-        use pi_plugin::{
+        use pi_contract::{
             CustomEntryInput, IsolatedSessionId, ModelsContextAccess, PluginContextEpoch,
             PluginContextResult, PluginContextScope, SessionContextAccess, UiContextAccess,
         };
@@ -4543,7 +4543,7 @@ mod tests {
     #[tokio::test]
     async fn close_owner_and_drain_monitors_allows_aborted_turn_to_record_usage() {
         use async_trait::async_trait;
-        use pi_plugin::{
+        use pi_contract::{
             CustomEntryInput, IsolatedSessionId, IsolatedSessionTurnId, ModelsContextAccess,
             PluginContextEpoch, PluginContextResult, PluginContextScope, SessionContextAccess,
             UiContextAccess,
@@ -4704,12 +4704,12 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use async_trait::async_trait;
-        use pi_core::AbortHandle;
-        use pi_plugin::{
+        use pi_contract::{
             CustomEntryInput, CustomEntryReceipt, IsolatedSessionId, IsolatedSessionTurnId,
             ModelsContextAccess, PluginContextEpoch, PluginContextResult, PluginContextScope,
             SessionContextAccess, UiContextAccess,
         };
+        use pi_core::AbortHandle;
         use tokio::sync::Notify;
 
         #[derive(Default)]

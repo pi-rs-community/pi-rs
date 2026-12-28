@@ -74,7 +74,7 @@ async fn prepare(fixture: &OAuthSseFixture) -> Runtime {
 struct Call {
     abort: pi_core::AbortHandle,
     task: tokio::task::JoinHandle<Result<ToolResult, ToolError>>,
-    updates: tokio::sync::mpsc::UnboundedReceiver<pi_plugin::ToolUpdate>,
+    updates: tokio::sync::mpsc::UnboundedReceiver<pi_contract::ToolUpdate>,
 }
 
 impl Drop for Call {
@@ -362,8 +362,8 @@ async fn rust_ownership_resumed_auth_abort_keeps_shared_refresh_and_common_strea
     echo_posts(&snapshot, "resumed", 2);
     response_attempts(&snapshot, "resumed", &[1]); // No late GET auth replay after cancellation.
     assert_eq!(snapshot.executions, ["resumed"]);
-    let id = posts(&snapshot, "resumed")[0].id.as_ref().unwrap();
-    assert!(snapshot.cancellations.contains(id));
+    let id = posts(&snapshot, "resumed")[0].id.clone().unwrap();
+    observe(&fixture, |s| s.cancellations.contains(&id)).await;
     runtime.owner.close().await.unwrap();
 }
 

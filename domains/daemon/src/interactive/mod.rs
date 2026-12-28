@@ -17,23 +17,29 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use pi::SessionManager;
 use pi::session::{OpenSessionOptions, PluginContextBinding, Session};
+use pi_agent::permissions::{InteractivePermissionController, PermissionRuleSet};
+use pi_coding::CreateSessionOptionsWorkspaceExt;
 use pi_coding::{
     Config, ProjectTrustService, jsonl_session_options, load_coding_workspace,
     resolve_configured_session_dir,
 };
+use pi_contract::{PresentationMode, SessionExecutionOrigin};
 use pi_core::{ContentBlock, Message};
-use pi_daemon_kernel::{DaemonError, DaemonSessionHost, OwnerPermissionMode};
+use pi_daemon_store::{DaemonError, OwnerPermissionMode};
 use pi_js_plugin::JsPluginHost;
-use pi_permissions::{InteractivePermissionController, PermissionRuleSet};
-use pi_plugin::{PresentationMode, SessionExecutionOrigin};
+use pi_rpc::schema::RpcEventFrame;
 use pi_rpc::ui::{RpcChannelReceiver, RpcChannelSender, RpcConnection, RpcUiBridge};
 use pi_session_jsonl::{JsonlSessionRepo, jsonl_metadata};
+use pi_session_sqlite::{LeaseHolderKind, SessionLease, SqliteSessionRepo};
 use pi_settings::SettingsManager;
-use pi_workspace::CreateSessionOptionsWorkspaceExt;
+use pi_workspace::CodingContextExt as _;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, oneshot, watch};
+use tokio::sync::{Notify, RwLock, oneshot, watch};
 use uuid::Uuid;
+
+use crate::DaemonSessionHost;
 
 use crate::host::DaemonSessionRunner;
 pub use hub::{
@@ -156,6 +162,8 @@ impl Drop for SubscriberGuard {
     }
 }
 
+type PendingRpcResponses = Arc<Mutex<HashMap<String, oneshot::Sender<(Value, u64)>>>>;
+
 /// One live interactive coding session hosted in-memory inside `pi-daemon`.
 pub struct InteractiveSessionEntry {
     session_id: String,
@@ -164,17 +172,19 @@ pub struct InteractiveSessionEntry {
     cwd: PathBuf,
     workspace_preset: Option<String>,
     jsonl_path: Option<PathBuf>,
+    owner_manager: SessionManager,
     session: Session,
     rpc_sender: RpcChannelSender,
     rpc_ui: Arc<RpcUiBridge>,
     permissions: Arc<InteractivePermissionController>,
     hub: Arc<SessionBroadcastHub>,
-    pending_responses: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
+    pending_responses: PendingRpcResponses,
     shutdown_tx: watch::Sender<bool>,
     rpc_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pump_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     active_subscribers: Arc<AtomicUsize>,
     last_active_at: Arc<Mutex<Instant>>,
+    _sqlite_lease: Option<SessionLease>,
 }
 
 impl InteractiveSessionEntry {
@@ -252,9 +262,21 @@ impl InteractiveSessionEntry {
     /// Sends one standard `pi-rpc` JSON command and awaits its correlated response frame.
     pub async fn send_rpc_command(
         &self,
-        mut command: Value,
+        command: Value,
         timeout: Duration,
     ) -> Result<Value, DaemonError> {
+        let (response, _seq) = self.send_rpc_command_with_seq(command, timeout).await?;
+        Ok(response)
+    }
+
+    /// Sends one standard `pi-rpc` JSON command and returns both the response AND the exact
+    /// linearizable [`SessionBroadcastHub`] `seq` at the moment the response passed through
+    /// the ordered FIFO RPC output pump.
+    pub async fn send_rpc_command_with_seq(
+        &self,
+        mut command: Value,
+        timeout: Duration,
+    ) -> Result<(Value, u64), DaemonError> {
         self.touch();
         let Some(obj) = command.as_object_mut() else {
             return Err(DaemonError::InvalidInput(
@@ -284,12 +306,12 @@ impl InteractiveSessionEntry {
         }
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(mut response)) => {
+            Ok(Ok((mut response, hub_seq))) => {
                 if let Some(map) = response.as_object_mut() {
                     map.remove("id");
                 }
                 self.touch();
-                Ok(response)
+                Ok((response, hub_seq))
             }
             Ok(Err(_)) => Err(DaemonError::TransientStorage(format!(
                 "interactive session {} closed before answering RPC command",
@@ -309,20 +331,33 @@ impl InteractiveSessionEntry {
         }
     }
 
-    /// Sends a fire-and-forget raw RPC frame (e.g. `permission_response`, `extension_ui_response`)
-    /// and notifies sibling subscribers when an interactive prompt has been resolved.
+    /// Sends a fire-and-forget raw RPC frame (`permission_response` or `extension_ui_response`)
+    /// only when it matches a live pending interaction on [`RpcUiBridge`], and notifies sibling
+    /// subscribers that the prompt has been resolved.
     pub fn send_rpc_raw(&self, payload: Value, actor_device: &str) -> Result<(), DaemonError> {
         self.touch();
         let msg_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-        let interaction_id = if matches!(msg_type, "permission_response" | "extension_ui_response")
-        {
-            payload
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        } else {
-            None
-        };
+        if !matches!(msg_type, "permission_response" | "extension_ui_response") {
+            return Err(DaemonError::PermissionDenied(format!(
+                "raw RPC frames only allow `permission_response` or `extension_ui_response` (got `{msg_type}`)"
+            )));
+        }
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                DaemonError::PermissionDenied(format!(
+                    "`{msg_type}` requires a non-empty pending interaction `id`"
+                ))
+            })?;
+        if !self.rpc_ui.has_pending_interaction(msg_type, id) {
+            return Err(DaemonError::PermissionDenied(format!(
+                "no pending `{msg_type}` interaction with id `{id}` on session {}",
+                self.session_id
+            )));
+        }
+        let interaction_id = id.to_owned();
 
         self.rpc_sender.send_json(&payload).map_err(|err| {
             DaemonError::TransientStorage(format!(
@@ -331,24 +366,23 @@ impl InteractiveSessionEntry {
             ))
         })?;
 
-        if let Some(id) = interaction_id {
-            self.hub
-                .publish_interaction_resolved(id, actor_device.to_owned());
-        }
+        self.hub
+            .publish_interaction_resolved(interaction_id, actor_device.to_owned());
         Ok(())
     }
 
-    /// Captures a complete `pi-rpc`-compatible snapshot together with any live unanswered prompts.
+    /// Captures a linearizable `pi-rpc`-compatible snapshot whose `(epoch, seq)` is recorded
+    /// atomically in FIFO order inside the session's RPC output pump at the exact moment
+    /// `get_messages` passes through (zero skipped or duplicated events across `(seq, live]`).
     pub async fn snapshot(&self) -> Result<(u64, u64, InteractiveSessionSnapshot), DaemonError> {
-        let state_resp = self
-            .send_rpc_command(json!({"type": "get_state"}), INTERNAL_RPC_TIMEOUT)
+        let (state_resp, _) = self
+            .send_rpc_command_with_seq(json!({"type": "get_state"}), INTERNAL_RPC_TIMEOUT)
             .await?;
-        let messages_resp = self
-            .send_rpc_command(json!({"type": "get_messages"}), INTERNAL_RPC_TIMEOUT)
+        let (messages_resp, seq) = self
+            .send_rpc_command_with_seq(json!({"type": "get_messages"}), INTERNAL_RPC_TIMEOUT)
             .await?;
         let pending = self.rpc_ui.pending_requests_snapshot();
         let epoch = self.hub.epoch();
-        let seq = self.hub.current_seq();
 
         Ok((
             epoch,
@@ -373,8 +407,9 @@ impl InteractiveSessionEntry {
         ))
     }
 
-    /// Gracefully terminates the hosted RPC loop and fails any waiting callers.
-    pub fn shutdown(&self, reason: &str) {
+    /// Gracefully terminates the hosted RPC loop, closes the managed session (running
+    /// `session_shutdown` hooks and releasing the manager slot), and fails any waiting callers.
+    pub async fn shutdown(&self, reason: &str) {
         let _ = self.shutdown_tx.send(true);
         self.session.abort();
         self.session.abort_shell();
@@ -394,11 +429,14 @@ impl InteractiveSessionEntry {
         {
             handle.abort();
         }
-        let mut pending = self
-            .pending_responses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.clear();
+        {
+            let mut pending = self
+                .pending_responses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.clear();
+        }
+        let _ = self.owner_manager.close_session(&self.session).await;
         self.hub.publish_closed(reason);
     }
 }
@@ -439,6 +477,14 @@ struct CachedJsonlPreview {
     preview: JsonlSummaryPreview,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CachedDiscoveredProjects {
+    pub(crate) generation: u64,
+    pub(crate) captured_at: Instant,
+    pub(crate) workspaces_mtime_ms: Option<i64>,
+    pub(crate) projects: Vec<crate::remote::protocol::ProjectSummary>,
+}
+
 /// Manages daemon-hosted interactive coding sessions and coordinates leases with [`DaemonSessionRunner`].
 pub struct InteractiveSessionManager {
     base_config: Config,
@@ -453,8 +499,26 @@ pub struct InteractiveSessionManager {
     idle_ttl: Duration,
     epoch_counter: AtomicU64,
     sessions: RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>,
+    background_hubs: RwLock<HashMap<String, Arc<SessionBroadcastHub>>>,
+    active_session_notify: Arc<Notify>,
+    lease_repo: Option<Arc<SqliteSessionRepo>>,
     preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
+    projects_cache_gen: AtomicU64,
+    projects_cache: RwLock<HashMap<Vec<PathBuf>, CachedDiscoveredProjects>>,
     open_lock: tokio::sync::Mutex<()>,
+}
+
+const INTERACTIVE_SQLITE_LEASE_TTL_MS: i64 = 30 * 60 * 1_000;
+
+fn open_pool_lease_repo(agent_dir: &Path, sessions_dir: &Path) -> Option<Arc<SqliteSessionRepo>> {
+    SqliteSessionRepo::open_with_lease_owner(
+        agent_dir.join("sessions.db"),
+        Some(sessions_dir),
+        pi_coding::LeaseHolderKind::Daemon,
+        "daemon",
+        60_000,
+    )
+    .ok()
 }
 
 impl InteractiveSessionManager {
@@ -463,13 +527,18 @@ impl InteractiveSessionManager {
         let base_config = runner.base_config().clone();
         let settings = runner.settings().clone();
         let initial_settings = settings.load(&base_config.settings_context(false));
-        let sessions_dir = resolve_configured_session_dir(&initial_settings, &base_config.agent_dir)
-            .unwrap_or_else(|| base_config.agent_dir.join("sessions"));
-        let sidecar_sessions_dir = base_config.agent_dir.join("daemon").join("sidecar-sessions");
+        let sessions_dir =
+            resolve_configured_session_dir(&initial_settings, &base_config.agent_dir)
+                .unwrap_or_else(|| base_config.agent_dir.join("sessions"));
+        let sidecar_sessions_dir = base_config
+            .agent_dir
+            .join("daemon")
+            .join("sidecar-sessions");
         let project_trust = runner.project_trust().clone();
         let budget_service = Some(Arc::clone(runner.budget_service()));
         let js_plugin_host = runner.js_plugin_host().cloned();
         let mcp_oauth_host = runner.mcp_oauth_host().cloned();
+        let lease_repo = open_pool_lease_repo(&base_config.agent_dir, &sessions_dir);
         Self {
             base_config,
             sessions_dir,
@@ -483,7 +552,12 @@ impl InteractiveSessionManager {
             idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
             epoch_counter: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            background_hubs: RwLock::new(HashMap::new()),
+            active_session_notify: Arc::new(Notify::new()),
+            lease_repo,
             preview_cache: Mutex::new(HashMap::new()),
+            projects_cache_gen: AtomicU64::new(1),
+            projects_cache: RwLock::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -503,6 +577,7 @@ impl InteractiveSessionManager {
             default_trust,
         )
         .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let lease_repo = open_pool_lease_repo(&config.agent_dir, &sessions_dir);
         Ok(Self {
             base_config: config,
             sessions_dir,
@@ -516,7 +591,12 @@ impl InteractiveSessionManager {
             idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
             epoch_counter: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
+            background_hubs: RwLock::new(HashMap::new()),
+            active_session_notify: Arc::new(Notify::new()),
+            lease_repo,
             preview_cache: Mutex::new(HashMap::new()),
+            projects_cache_gen: AtomicU64::new(1),
+            projects_cache: RwLock::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -544,6 +624,54 @@ impl InteractiveSessionManager {
 
     pub fn daemon_runner(&self) -> Option<&Arc<DaemonSessionRunner>> {
         self.daemon_runner.as_ref()
+    }
+
+    pub fn active_session_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.active_session_notify)
+    }
+
+    pub async fn active_session_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
+    /// Returns (or lazily initializes) the unified `pi-rpc` v2 [`SessionBroadcastHub`]
+    /// for a background daemon session so `daemon.sock` and `WSS /v1/ws` share one ring buffer.
+    pub async fn background_hub_for_session(&self, session_id: &str) -> Arc<SessionBroadcastHub> {
+        if let Some(existing) = self.background_hubs.read().await.get(session_id).cloned() {
+            return existing;
+        }
+        let mut hubs = self.background_hubs.write().await;
+        Arc::clone(hubs.entry(session_id.to_owned()).or_insert_with(|| {
+            let epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel);
+            Arc::new(SessionBroadcastHub::new(session_id, epoch))
+        }))
+    }
+
+    /// Publishes one background daemon [`RpcEventFrame`] into its unified `SessionBroadcastHub`.
+    pub async fn publish_background_event(&self, frame: &RpcEventFrame) -> u64 {
+        let hub = self.background_hub_for_session(&frame.session_id).await;
+        hub.publish_rpc_v2_event(frame.event.clone())
+    }
+
+    pub(crate) fn projects_cache_generation(&self) -> u64 {
+        self.projects_cache_gen.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn projects_cache_generation_for_test(&self) -> u64 {
+        self.projects_cache_generation()
+    }
+
+    pub(crate) fn projects_cache(
+        &self,
+    ) -> &RwLock<HashMap<Vec<PathBuf>, CachedDiscoveredProjects>> {
+        &self.projects_cache
+    }
+
+    /// Invalidates the cached workspace/project discovery snapshot immediately on session changes.
+    pub async fn invalidate_discovered_projects_cache(&self) {
+        self.projects_cache_gen.fetch_add(1, Ordering::AcqRel);
+        self.projects_cache.write().await.clear();
     }
 
     /// Returns a currently loaded interactive session without triggering disk open.
@@ -619,6 +747,7 @@ impl InteractiveSessionManager {
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
         let entry = self.spawn_hosted_entry(
+            manager,
             session,
             session_kind,
             parent_session_id,
@@ -635,7 +764,159 @@ impl InteractiveSessionManager {
             .write()
             .await
             .insert(entry.session_id.clone(), Arc::clone(&entry));
+        self.invalidate_discovered_projects_cache().await;
         Ok(entry)
+    }
+
+    /// Validates that `session_id_or_path` (whether live in-memory, leased by the background
+    /// daemon runner, or persisted as a `.jsonl` on disk) has all of its roots inside
+    /// `allowed_roots` *before* activating, taking over, promoting, or deleting it.
+    pub async fn ensure_session_allowed(
+        &self,
+        session_id_or_path: &str,
+        allowed_roots: &[PathBuf],
+        allow_missing: bool,
+    ) -> Result<(), DaemonError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let trimmed = session_id_or_path.trim();
+        if trimmed.is_empty() {
+            return Err(DaemonError::InvalidInput(
+                "session id must not be empty".to_owned(),
+            ));
+        }
+        let canonical_allowed =
+            crate::remote::workspace_api::canonicalize_allowed_roots(allowed_roots);
+
+        if let Some(entry) = self.get_live_session(trimmed).await {
+            return self.validate_live_entry_allowed(&entry, allowed_roots, &canonical_allowed);
+        }
+
+        if let Some(ref runner) = self.daemon_runner {
+            let now_ms = pi_core::time::unix_timestamp_ms();
+            if let Ok(bg_list) = runner.list_sessions(now_ms).await
+                && let Some(bg) = bg_list.into_iter().find(|s| s.session_id == trimmed)
+            {
+                crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+                    &bg.cwd,
+                    allowed_roots,
+                    &canonical_allowed,
+                )?;
+                if let Some(ref wt) = bg.worktree_path {
+                    crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+                        wt,
+                        allowed_roots,
+                        &canonical_allowed,
+                    )?;
+                }
+                if let Some(ref preset) = bg.workspace {
+                    crate::remote::workspace_api::validate_workspace_preset_allowed(
+                        &self.base_config.agent_dir,
+                        preset,
+                        allowed_roots,
+                        &canonical_allowed,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+
+        let jsonl_path = match self.resolve_session_jsonl_path(trimmed) {
+            Ok(path) => path,
+            Err(_) if allow_missing => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let meta = jsonl_metadata(&jsonl_path)
+            .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        self.validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)
+    }
+
+    pub(crate) fn validate_live_entry_allowed(
+        &self,
+        entry: &InteractiveSessionEntry,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), DaemonError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+            entry.cwd(),
+            allowed_roots,
+            canonical_allowed,
+        )?;
+        if let Ok(active_cwd) = entry.session().catalog().env().require_cwd() {
+            crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+                &active_cwd,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        if let Some(preset) = entry.workspace_preset() {
+            crate::remote::workspace_api::validate_workspace_preset_allowed(
+                &self.base_config.agent_dir,
+                preset,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_jsonl_meta_allowed(
+        &self,
+        meta: &pi_session_jsonl::JsonlSessionMetadata,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), DaemonError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let target_cwd = meta
+            .cwd
+            .as_deref()
+            .unwrap_or(self.base_config.cwd.as_path());
+        crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+            target_cwd,
+            allowed_roots,
+            canonical_allowed,
+        )?;
+        let parsed_meta = meta
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        if let Some(ref meta_val) = parsed_meta {
+            if let Some(preset) = meta_val
+                .get("pi-rs.workspace-preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                crate::remote::workspace_api::validate_workspace_preset_allowed(
+                    &self.base_config.agent_dir,
+                    preset,
+                    allowed_roots,
+                    canonical_allowed,
+                )?;
+            }
+            if let Some(roots) = meta_val
+                .get("pi-rs.workspace")
+                .and_then(|ws| ws.get("roots"))
+                .and_then(Value::as_array)
+            {
+                for root in roots {
+                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
+                        crate::remote::workspace_api::ensure_dir_within_allowed_roots(
+                            Path::new(path_str),
+                            allowed_roots,
+                            canonical_allowed,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns an already-live interactive session or opens its persisted v4 JSONL from disk.
@@ -646,19 +927,37 @@ impl InteractiveSessionManager {
         &self,
         session_id_or_path: &str,
     ) -> Result<Arc<InteractiveSessionEntry>, DaemonError> {
+        self.open_or_get_session_confined(session_id_or_path, &[])
+            .await
+    }
+
+    /// Same as [`Self::open_or_get_session`], but enforces `allowed_roots` containment
+    /// *before* loading or instantiating any hosted session runtime in memory.
+    pub async fn open_or_get_session_confined(
+        &self,
+        session_id_or_path: &str,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Arc<InteractiveSessionEntry>, DaemonError> {
         let trimmed = session_id_or_path.trim();
         if trimmed.is_empty() {
             return Err(DaemonError::InvalidInput(
                 "session id must not be empty".to_owned(),
             ));
         }
+        let canonical_allowed = if allowed_roots.is_empty() {
+            Vec::new()
+        } else {
+            crate::remote::workspace_api::canonicalize_allowed_roots(allowed_roots)
+        };
         if let Some(existing) = self.get_live_session(trimmed).await {
+            self.validate_live_entry_allowed(&existing, allowed_roots, &canonical_allowed)?;
             existing.touch();
             return Ok(existing);
         }
 
         let _guard = self.open_lock.lock().await;
         if let Some(existing) = self.sessions.read().await.get(trimmed).cloned() {
+            self.validate_live_entry_allowed(&existing, allowed_roots, &canonical_allowed)?;
             existing.touch();
             return Ok(existing);
         }
@@ -678,6 +977,7 @@ impl InteractiveSessionManager {
         let jsonl_path = self.resolve_session_jsonl_path(trimmed)?;
         let meta = jsonl_metadata(&jsonl_path)
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
+        self.validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)?;
         let cwd = meta
             .cwd
             .clone()
@@ -696,8 +996,7 @@ impl InteractiveSessionManager {
             .map(ToOwned::to_owned);
         let canonical_sidecar_root = fs::canonicalize(&self.sidecar_sessions_dir)
             .unwrap_or_else(|_| self.sidecar_sessions_dir.clone());
-        let canonical_jsonl =
-            fs::canonicalize(&jsonl_path).unwrap_or_else(|_| jsonl_path.clone());
+        let canonical_jsonl = fs::canonicalize(&jsonl_path).unwrap_or_else(|_| jsonl_path.clone());
         let session_kind = match parsed_meta
             .as_ref()
             .and_then(|v| v.get("pi-rs.session-kind"))
@@ -729,11 +1028,8 @@ impl InteractiveSessionManager {
         let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
         let rpc_ui = connection.ui_bridge();
         let permissions = self.build_permission_controller(&config, None, Arc::clone(&rpc_ui));
-        let manager = self.build_session_manager(
-            config,
-            Arc::clone(&rpc_ui),
-            Arc::clone(&permissions),
-        );
+        let manager =
+            self.build_session_manager(config, Arc::clone(&rpc_ui), Arc::clone(&permissions));
 
         let session = manager
             .open_session(&jsonl_path, OpenSessionOptions::default())
@@ -741,6 +1037,7 @@ impl InteractiveSessionManager {
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
         let entry = self.spawn_hosted_entry(
+            manager,
             session,
             session_kind,
             parent_session_id,
@@ -757,6 +1054,7 @@ impl InteractiveSessionManager {
             .write()
             .await
             .insert(entry.session_id.clone(), Arc::clone(&entry));
+        self.invalidate_discovered_projects_cache().await;
         Ok(entry)
     }
 
@@ -766,23 +1064,42 @@ impl InteractiveSessionManager {
         &self,
         session_id: &str,
     ) -> Result<Arc<InteractiveSessionEntry>, DaemonError> {
+        self.takeover_background_session_confined(session_id, &[])
+            .await
+    }
+
+    /// Same as [`Self::takeover_background_session`], enforcing `allowed_roots` containment
+    /// *before* releasing any background lease or loading the session into memory.
+    pub async fn takeover_background_session_confined(
+        &self,
+        session_id: &str,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Arc<InteractiveSessionEntry>, DaemonError> {
         let trimmed = session_id.trim();
+        self.ensure_session_allowed(trimmed, allowed_roots, false)
+            .await?;
         if let Some(existing) = self.get_live_session(trimmed).await {
             return Ok(existing);
         }
         let Some(ref runner) = self.daemon_runner else {
-            return self.open_or_get_session(trimmed).await;
+            return self
+                .open_or_get_session_confined(trimmed, allowed_roots)
+                .await;
         };
         let release = DaemonSessionHost::release_session_lease(runner.as_ref(), trimmed).await?;
-        self.open_or_get_session(&release.session_jsonl_path.to_string_lossy())
-            .await
+        self.invalidate_discovered_projects_cache().await;
+        self.open_or_get_session_confined(
+            &release.session_jsonl_path.to_string_lossy(),
+            allowed_roots,
+        )
+        .await
     }
 
     /// Unloads an interactive session from memory without deleting its JSONL file on disk.
     pub async fn release_session(&self, session_id: &str) -> bool {
         let removed = self.sessions.write().await.remove(session_id);
         if let Some(entry) = removed {
-            entry.shutdown("lease_released");
+            entry.shutdown("lease_released").await;
             true
         } else {
             false
@@ -827,7 +1144,7 @@ impl InteractiveSessionManager {
         // Now that the journal is verified on disk, cleanly stop any live sidecar handle
         // before moving/rewriting the file so no concurrent appends race the rename.
         if let Some(entry) = self.sessions.write().await.remove(trimmed) {
-            entry.shutdown("session_promoted");
+            entry.shutdown("session_promoted").await;
         }
 
         let canonical_main_root =
@@ -835,6 +1152,7 @@ impl InteractiveSessionManager {
         let canonical_src = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
         if canonical_src.starts_with(&canonical_main_root) {
             rewrite_session_kind_metadata(&canonical_src, SessionKind::Main)?;
+            self.invalidate_discovered_projects_cache().await;
             return Ok(PromoteSessionResult {
                 session_id: trimmed.to_owned(),
                 session_kind: SessionKind::Main,
@@ -851,14 +1169,11 @@ impl InteractiveSessionManager {
         let target_template = JsonlSessionRepo::new(&self.sessions_dir)
             .allocate_new(&cwd)
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
-        let dest_dir = target_template
-            .path
-            .parent()
-            .unwrap_or(&self.sessions_dir);
+        let dest_dir = target_template.path.parent().unwrap_or(&self.sessions_dir);
         fs::create_dir_all(dest_dir)?;
-        let file_name = src_path
-            .file_name()
-            .ok_or_else(|| DaemonError::InvalidInput("invalid sidecar jsonl filename".to_owned()))?;
+        let file_name = src_path.file_name().ok_or_else(|| {
+            DaemonError::InvalidInput("invalid sidecar jsonl filename".to_owned())
+        })?;
         let mut dest_path = dest_dir.join(file_name);
         if dest_path.exists() {
             let stem = src_path
@@ -878,6 +1193,7 @@ impl InteractiveSessionManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&src_path);
+        self.invalidate_discovered_projects_cache().await;
 
         Ok(PromoteSessionResult {
             session_id: trimmed.to_owned(),
@@ -896,7 +1212,7 @@ impl InteractiveSessionManager {
         if let Some(entry) = self.sessions.write().await.remove(trimmed) {
             had_live_entry = true;
             path_to_remove = entry.jsonl_path.clone();
-            entry.shutdown("session_deleted");
+            entry.shutdown("session_deleted").await;
         }
         if let Some(ref runner) = self.daemon_runner
             && let Ok(release) =
@@ -911,11 +1227,22 @@ impl InteractiveSessionManager {
             path_to_remove = Some(found);
         }
 
+        if let Some(ref path) = path_to_remove {
+            self.preview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(path);
+        }
+
         if let Some(path) = path_to_remove
             && path.exists()
         {
             fs::remove_file(&path)?;
+            self.invalidate_discovered_projects_cache().await;
             return Ok(true);
+        }
+        if had_live_entry {
+            self.invalidate_discovered_projects_cache().await;
         }
         Ok(had_live_entry)
     }
@@ -934,7 +1261,7 @@ impl InteractiveSessionManager {
                 }
             }
         }
-        let mut count = 0;
+        let mut evicted = Vec::new();
         if !to_evict.is_empty() {
             let mut map = self.sessions.write().await;
             for id in to_evict {
@@ -944,20 +1271,28 @@ impl InteractiveSessionManager {
                         && entry.idle_for() >= self.idle_ttl
                 });
                 if should_evict && let Some(removed) = map.remove(&id) {
-                    removed.shutdown("idle_evicted");
-                    count += 1;
+                    evicted.push(removed);
                 }
             }
+        }
+        let count = evicted.len();
+        for removed in evicted {
+            removed.shutdown("idle_evicted").await;
         }
         count
     }
 
     /// Shuts down every active interactive session (called when the daemon stops).
     pub async fn shutdown_all(&self) {
-        let entries: Vec<Arc<InteractiveSessionEntry>> =
-            self.sessions.write().await.drain().map(|(_, v)| v).collect();
+        let entries: Vec<Arc<InteractiveSessionEntry>> = self
+            .sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
         for entry in entries {
-            entry.shutdown("daemon_stopping");
+            entry.shutdown("daemon_stopping").await;
         }
     }
 
@@ -1207,6 +1542,7 @@ impl InteractiveSessionManager {
     #[allow(clippy::too_many_arguments)]
     fn spawn_hosted_entry(
         &self,
+        owner_manager: SessionManager,
         session: Session,
         session_kind: SessionKind,
         parent_session_id: Option<String>,
@@ -1222,8 +1558,7 @@ impl InteractiveSessionManager {
         let session_id = session.id().to_string();
         let epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel);
         let hub = Arc::new(SessionBroadcastHub::new(session_id.clone(), epoch));
-        let pending_responses: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_responses: PendingRpcResponses = Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let rpc_session = session.clone();
@@ -1251,26 +1586,38 @@ impl InteractiveSessionManager {
         let pump_last_active = Arc::new(Mutex::new(Instant::now()));
         let pump_touch = Arc::clone(&pump_last_active);
         let pump_task = tokio::spawn(async move {
+            #[derive(Deserialize)]
+            struct ShallowHead<'a> {
+                #[serde(default, rename = "type")]
+                kind: Option<&'a str>,
+                #[serde(default)]
+                id: Option<&'a str>,
+            }
             while let Some(raw_frame) = rpc_receiver.recv_raw().await {
                 *pump_touch
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
-                let Ok(value) = serde_json::from_slice::<Value>(&raw_frame) else {
+                let Ok(raw_str) = String::from_utf8(raw_frame) else {
                     continue;
                 };
-                if value.get("type").and_then(Value::as_str) == Some("response")
-                    && let Some(id) = value.get("id").and_then(Value::as_str)
+                if let Ok(head) = serde_json::from_str::<ShallowHead<'_>>(&raw_str)
+                    && head.kind == Some("response")
+                    && let Some(id) = head.id
                 {
                     let waiter = pump_pending
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(id);
                     if let Some(tx) = waiter {
-                        let _ = tx.send(value);
+                        if let Ok(value) = serde_json::from_str::<Value>(&raw_str) {
+                            let _ = tx.send((value, pump_hub.current_seq()));
+                        }
                         continue;
                     }
                 }
-                pump_hub.publish_rpc_event(value);
+                if let Ok(raw_val) = RawValue::from_string(raw_str) {
+                    pump_hub.publish_raw_json(Arc::from(raw_val));
+                }
             }
             pump_pending
                 .lock()
@@ -1279,6 +1626,18 @@ impl InteractiveSessionManager {
             pump_hub.publish_closed("rpc_ended");
         });
 
+        let holder_id = format!("daemon-pool-{}", std::process::id());
+        let sqlite_lease = self.lease_repo.as_ref().and_then(|repo| {
+            repo.acquire_lease(
+                &session_id,
+                LeaseHolderKind::Daemon,
+                &holder_id,
+                INTERACTIVE_SQLITE_LEASE_TTL_MS,
+            )
+            .ok()
+        });
+        self.active_session_notify.notify_waiters();
+
         Arc::new(InteractiveSessionEntry {
             session_id,
             session_kind,
@@ -1286,6 +1645,7 @@ impl InteractiveSessionManager {
             cwd,
             workspace_preset,
             jsonl_path,
+            owner_manager,
             session,
             rpc_sender,
             rpc_ui,
@@ -1297,6 +1657,7 @@ impl InteractiveSessionManager {
             pump_task: Mutex::new(Some(pump_task)),
             active_subscribers: Arc::new(AtomicUsize::new(0)),
             last_active_at: pump_last_active,
+            _sqlite_lease: sqlite_lease,
         })
     }
 
@@ -1405,7 +1766,7 @@ pub(crate) fn discover_jsonl_files(root: &Path) -> Vec<PathBuf> {
             } else if meta.is_file()
                 && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
                 && path.file_name().and_then(|n| n.to_str())
-                    != Some(pi_daemon_kernel::DREAM_SESSION_FILENAME)
+                    != Some(pi_daemon_store::DREAM_SESSION_FILENAME)
             {
                 out.push(path);
             }
@@ -1791,7 +2152,10 @@ mod preview_tests {
         fs::write(&path, lines).unwrap();
 
         let preview = scan_jsonl_summary_preview(&path);
-        assert_eq!(preview.first_user_message.as_deref(), Some("/review PR #42"));
+        assert_eq!(
+            preview.first_user_message.as_deref(),
+            Some("/review PR #42")
+        );
         assert_eq!(preview.name, None);
     }
 

@@ -1,13 +1,10 @@
-//! One subscription follows a managed handle across generations and broadcast lag.
+//! Cross-generation session observation over [`crate::EventRingBuffer`].
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use tokio::sync::{broadcast, watch};
-
-use super::replacement::SessionSlotState;
+use crate::ring_buffer::{SessionEventCursor, SessionStreamPayload, SessionStreamUpdate};
 use crate::runtime::Generation;
-use crate::{AgentSessionEvent, AgentSessionSnapshot, AgentSessionSubscription, GenerationHandle};
+use crate::{AgentSessionEvent, AgentSessionSnapshot, GenerationHandle};
 
 /// A cursor belongs to a managed handle. Revisions are comparable only within an epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +17,7 @@ pub struct SessionVersion {
 pub enum SessionResetReason {
     /// New, resume, fork or reload published a different runtime generation.
     Replacement,
-    /// The broadcast buffer overflowed. State is restored; missed transient events are not replayed.
+    /// The UI ring cursor fell more than [`crate::EVENT_RING_CAPACITY`] events behind.
     Lagged { missed_events: u64 },
 }
 
@@ -38,175 +35,105 @@ pub enum SessionUpdate {
     },
 }
 
-/// An initial snapshot followed by events and explicit state resets.
-///
-/// The observer owns generation switching, revision filtering and lag recovery.
-/// It does not reduce transcript or presentation state. `recv` is cancellation-safe
-/// and drains final events before returning `None` after the managed handle closes.
+/// An initial snapshot followed by events and explicit state resets, backed by
+/// [`crate::EventRingBuffer`].
 pub struct SessionObservation {
-    replacements: watch::Receiver<Arc<Generation>>,
-    state: Arc<SessionSlotState>,
-    current: Arc<Generation>,
-    subscription: AgentSessionSubscription,
+    cursor: SessionEventCursor,
+    fallback_generation: GenerationHandle,
     version: SessionVersion,
-    closed: bool,
 }
 
 impl SessionObservation {
-    pub(super) fn new(
-        mut replacements: watch::Receiver<Arc<Generation>>,
-        state: Arc<SessionSlotState>,
+    pub(super) fn from_cursor(
+        cursor: SessionEventCursor,
+        initial_generation: Arc<Generation>,
     ) -> Self {
-        let (current, epoch, closed) = {
-            // The epoch and close flag are published under the watch write lock.
-            let current = replacements.borrow_and_update();
-            (
-                Arc::clone(&current),
-                state.epoch.load(Ordering::Acquire),
-                state.closed.load(Ordering::Acquire),
-            )
-        };
-        let subscription = current.subscribe();
         let version = SessionVersion {
-            epoch,
-            revision: subscription.snapshot.revision,
+            epoch: cursor.epoch(),
+            revision: cursor.snapshot().revision,
         };
         Self {
-            replacements,
-            state,
-            current,
-            subscription,
+            cursor,
+            fallback_generation: GenerationHandle::new(initial_generation),
             version,
-            closed,
         }
     }
 
     /// Read-only handle to the generation associated with the last returned update.
     pub fn current_generation(&self) -> GenerationHandle {
-        GenerationHandle::new(Arc::clone(&self.current))
+        self.cursor
+            .current_generation()
+            .unwrap_or_else(|| self.fallback_generation.clone())
     }
 
     /// State captured when subscribing or at the most recent reset.
-    ///
-    /// Apply subsequent `Event` updates to this baseline.
     pub fn snapshot(&self) -> &AgentSessionSnapshot {
-        &self.subscription.snapshot
+        self.cursor.snapshot()
     }
 
     pub fn version(&self) -> SessionVersion {
         self.version
     }
 
-    /// Non-blocking drain of the next immediately buffered update (event or reset).
-    /// Returns `None` when no update is immediately ready (call [`Self::recv`] to
-    /// await further updates or observe channel termination).
     pub fn try_recv(&mut self) -> Option<SessionUpdate> {
-        loop {
-            if let Some(reset) = self.synchronize() {
-                return Some(reset);
-            }
-            match self.subscription.events.try_recv() {
-                Ok(event) => {
-                    if let Some(reset) = self.synchronize() {
-                        return Some(reset);
-                    }
-                    if event.revision > self.version.revision {
-                        self.version.revision = event.revision;
-                        return Some(SessionUpdate::Event {
-                            version: self.version,
-                            run_id: event.run_id,
-                            event: event.event,
-                        });
-                    }
-                }
-                Err(broadcast::error::TryRecvError::Lagged(missed_events)) => {
-                    if let Some(reset) = self.synchronize() {
-                        return Some(reset);
-                    }
-                    return Some(self.reset(SessionResetReason::Lagged { missed_events }));
-                }
-                Err(
-                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
-                ) => return None,
-            }
-        }
+        let update = self.cursor.try_recv()?;
+        Some(self.project_update(update))
     }
 
     pub async fn recv(&mut self) -> Option<SessionUpdate> {
-        loop {
-            if let Some(reset) = self.synchronize() {
-                return Some(reset);
-            }
-            let event = if self.closed {
-                match self.subscription.events.try_recv() {
-                    Ok(event) => Ok(event),
-                    Err(broadcast::error::TryRecvError::Lagged(count)) => {
-                        Err(broadcast::error::RecvError::Lagged(count))
-                    }
-                    Err(
-                        broadcast::error::TryRecvError::Empty
-                        | broadcast::error::TryRecvError::Closed,
-                    ) => return None,
+        let update = self.cursor.recv().await?;
+        Some(self.project_update(update))
+    }
+
+    fn project_update(&mut self, update: SessionStreamUpdate) -> SessionUpdate {
+        match update {
+            SessionStreamUpdate::Event(ev) => {
+                if let Some(g) = ev.generation.as_ref().and_then(|w| w.upgrade()) {
+                    self.fallback_generation = g;
                 }
-            } else {
-                tokio::select! {
-                    biased;
-                    changed = self.replacements.changed() => {
-                        if changed.is_err() {
-                            self.closed = true;
+                match &ev.payload {
+                    SessionStreamPayload::Event(event) => {
+                        self.version = SessionVersion {
+                            epoch: ev.epoch,
+                            revision: ev.revision,
+                        };
+                        SessionUpdate::Event {
+                            version: self.version,
+                            run_id: ev.run_id.clone(),
+                            event: event.clone(),
                         }
-                        continue;
                     }
-                    event = self.subscription.events.recv() => event,
+                    SessionStreamPayload::GenerationChanged { snapshot } => {
+                        self.version = SessionVersion {
+                            epoch: ev.epoch,
+                            revision: snapshot.revision,
+                        };
+                        SessionUpdate::Reset {
+                            version: self.version,
+                            reason: SessionResetReason::Replacement,
+                            snapshot: Box::new((**snapshot).clone()),
+                        }
+                    }
                 }
-            };
-            // A replacement may have raced with receipt of an old-generation event.
-            if let Some(reset) = self.synchronize() {
-                return Some(reset);
             }
-            match event {
-                Ok(event) if event.revision > self.version.revision => {
-                    self.version.revision = event.revision;
-                    return Some(SessionUpdate::Event {
-                        version: self.version,
-                        run_id: event.run_id,
-                        event: event.event,
-                    });
+            SessionStreamUpdate::Reset {
+                epoch,
+                revision,
+                reason,
+                snapshot,
+                generation,
+                ..
+            } => {
+                if let Some(g) = generation.and_then(|w| w.upgrade()) {
+                    self.fallback_generation = g;
                 }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(missed_events)) => {
-                    return Some(self.reset(SessionResetReason::Lagged { missed_events }));
+                self.version = SessionVersion { epoch, revision };
+                SessionUpdate::Reset {
+                    version: self.version,
+                    reason,
+                    snapshot: Box::new((*snapshot).clone()),
                 }
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    }
-
-    fn synchronize(&mut self) -> Option<SessionUpdate> {
-        let (current, epoch, closed) = {
-            let current = self.replacements.borrow_and_update();
-            (
-                Arc::clone(&current),
-                self.state.epoch.load(Ordering::Acquire),
-                self.state.closed.load(Ordering::Acquire),
-            )
-        };
-        self.closed |= closed || self.replacements.has_changed().is_err();
-        if epoch == self.version.epoch {
-            return None;
-        }
-        self.current = current;
-        self.version.epoch = epoch;
-        Some(self.reset(SessionResetReason::Replacement))
-    }
-
-    fn reset(&mut self, reason: SessionResetReason) -> SessionUpdate {
-        self.subscription = self.current.subscribe();
-        self.version.revision = self.subscription.snapshot.revision;
-        SessionUpdate::Reset {
-            version: self.version,
-            reason,
-            snapshot: Box::new(self.subscription.snapshot.clone()),
         }
     }
 }

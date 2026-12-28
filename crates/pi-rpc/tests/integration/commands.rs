@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
-use pi_core::{ModelSpec, PluginId, ThinkingLevel};
-use pi_plugin::{
-    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, ProviderPlugin,
-    ProviderRegisterContext, RegisterContext,
+use pi_agent::PiRuntime;
+use pi_contract::{
+    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, RegisterContext,
 };
+use pi_core::{ModelSpec, PluginId, ThinkingLevel};
 use pi_plugin_prompts::{PromptTemplateLoaderOptions, PromptTemplatesPlugin};
 use pi_plugin_skills::{SkillLoaderOptions, SkillsPlugin};
+use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_rpc::rpc::dispatch;
-use pi_runtime::PiRuntime;
 use pi_session::{
     AgentMessage, CompactionSettings, CreateSessionOptions, InMemorySessionRepository,
     ModelSwitchPolicy, OpenSessionOptions, PreparedSessionGeneration, RepositorySessionFactory,
@@ -25,12 +25,12 @@ use serde_json::{Value, json};
 #[derive(Clone)]
 struct Models(Vec<ModelSpec>);
 
-#[pi_plugin::provider_plugin]
+#[pi_provider_core::provider_plugin]
 impl ProviderPlugin for Models {
     fn id(&self) -> PluginId {
         PluginId::new("rpc-catalog")
     }
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
         for model in &self.0 {
             context.register_model(model.clone())?;
         }
@@ -50,13 +50,13 @@ impl SessionSettingsWriter for Preferences {
 #[derive(Default)]
 struct CatalogCommands;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for CatalogCommands {
     fn id(&self) -> PluginId {
         PluginId::new("rpc-commands")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_command(Arc::new(NamedCommand("zeta")))?;
         context.register_command(Arc::new(NamedCommand("alpha")))?;
         Ok(())
@@ -190,7 +190,7 @@ struct SessionControls {
 
 struct TreeSummary;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for TreeSummary {
     fn id(&self) -> PluginId {
         PluginId::new("rpc-tree-summary")
@@ -198,9 +198,9 @@ impl Plugin for TreeSummary {
 
     async fn session_before_tree(
         &self,
-        _: &pi_plugin::SessionPluginContext,
-        event: &pi_plugin::SessionBeforeTreeEvent,
-    ) -> Result<Option<pi_plugin::SessionBeforeTreeResult>, pi_plugin::PluginError> {
+        _: &pi_contract::SessionPluginContext,
+        event: &pi_contract::SessionBeforeTreeEvent,
+    ) -> Result<Option<pi_contract::SessionBeforeTreeResult>, pi_contract::PluginError> {
         if !event.preparation.user_wants_summary {
             return Ok(None);
         }
@@ -208,8 +208,8 @@ impl Plugin for TreeSummary {
             event.preparation.custom_instructions.as_deref(),
             Some("Return the durable branch checkpoint.")
         );
-        Ok(Some(pi_plugin::SessionBeforeTreeResult {
-            summary: Some(pi_plugin::SessionTreeSummary {
+        Ok(Some(pi_contract::SessionBeforeTreeResult {
+            summary: Some(pi_contract::SessionTreeSummary {
                 summary: "generated branch checkpoint".into(),
                 details: Some(Arc::from(
                     serde_json::value::to_raw_value(&json!({"source":"rpc-test"})).unwrap(),
@@ -226,7 +226,7 @@ struct NameObserver {
     release: Arc<tokio::sync::Notify>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for NameObserver {
     fn id(&self) -> PluginId {
         PluginId::new("rpc-name-observer")
@@ -234,9 +234,9 @@ impl Plugin for NameObserver {
 
     async fn session_info_changed(
         &self,
-        _: &pi_plugin::SessionPluginContext,
-        _: &pi_plugin::SessionInfoChangedEvent,
-    ) -> Result<(), pi_plugin::PluginError> {
+        _: &pi_contract::SessionPluginContext,
+        _: &pi_contract::SessionInfoChangedEvent,
+    ) -> Result<(), pi_contract::PluginError> {
         self.started.notify_one();
         self.release.notified().await;
         Ok(())
@@ -279,7 +279,7 @@ async fn session_name_response_does_not_wait_for_extension_observers() {
     manager.shutdown().await.unwrap();
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for SessionControls {
     fn id(&self) -> PluginId {
         PluginId::new("rpc-session-controls")
@@ -287,20 +287,20 @@ impl Plugin for SessionControls {
 
     async fn session_before_switch(
         &self,
-        _: &pi_plugin::SessionPluginContext,
-        _: &pi_plugin::SessionBeforeSwitchEvent,
-    ) -> Result<Option<pi_plugin::SessionBeforeSwitchResult>, pi_plugin::PluginError> {
-        Ok(Some(pi_plugin::SessionBeforeSwitchResult {
+        _: &pi_contract::SessionPluginContext,
+        _: &pi_contract::SessionBeforeSwitchEvent,
+    ) -> Result<Option<pi_contract::SessionBeforeSwitchResult>, pi_contract::PluginError> {
+        Ok(Some(pi_contract::SessionBeforeSwitchResult {
             cancel: self.cancel,
         }))
     }
 
     async fn session_before_fork(
         &self,
-        _: &pi_plugin::SessionPluginContext,
-        _: &pi_plugin::SessionBeforeForkEvent,
-    ) -> Result<Option<pi_plugin::SessionBeforeForkResult>, pi_plugin::PluginError> {
-        Ok(Some(pi_plugin::SessionBeforeForkResult {
+        _: &pi_contract::SessionPluginContext,
+        _: &pi_contract::SessionBeforeForkEvent,
+    ) -> Result<Option<pi_contract::SessionBeforeForkResult>, pi_contract::PluginError> {
+        Ok(Some(pi_contract::SessionBeforeForkResult {
             cancel: self.cancel,
             skip_conversation_restore: false,
         }))
@@ -308,10 +308,10 @@ impl Plugin for SessionControls {
 
     async fn session_before_compact(
         &self,
-        _: &pi_plugin::SessionPluginContext,
-        event: &pi_plugin::SessionBeforeCompactEvent,
-    ) -> Result<Option<pi_plugin::SessionBeforeCompactResult>, pi_plugin::PluginError> {
-        Ok(Some(pi_plugin::SessionBeforeCompactResult {
+        _: &pi_contract::SessionPluginContext,
+        event: &pi_contract::SessionBeforeCompactEvent,
+    ) -> Result<Option<pi_contract::SessionBeforeCompactResult>, pi_contract::PluginError> {
+        Ok(Some(pi_contract::SessionBeforeCompactResult {
             cancel: self.cancel,
             compaction: (!self.cancel).then(|| pi_session::CompactionEntry {
                 first_kept_entry_id: None,
@@ -1153,18 +1153,18 @@ async fn custom_message_provenance_keeps_history_and_emits_only_message_lifecycl
 #[tokio::test]
 async fn shell_message_provenance_keeps_history_without_an_extra_entry_notification() {
     struct Shell;
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for Shell {
         fn id(&self) -> PluginId {
             PluginId::new("shell-fixture")
         }
         async fn user_bash(
             &self,
-            _: &pi_plugin::SessionPluginContext,
-            _: &pi_plugin::UserBashEvent,
-        ) -> Result<Option<pi_plugin::UserBashOverride>, pi_plugin::PluginError> {
-            Ok(Some(pi_plugin::UserBashOverride::Result(
-                pi_plugin::UserBashResult {
+            _: &pi_contract::SessionPluginContext,
+            _: &pi_contract::UserBashEvent,
+        ) -> Result<Option<pi_contract::UserBashOverride>, pi_contract::PluginError> {
+            Ok(Some(pi_contract::UserBashOverride::Result(
+                pi_contract::UserBashResult {
                     output: "fixture output".into(),
                     exit_code: Some(0),
                     cancelled: false,
@@ -1219,17 +1219,17 @@ async fn shell_message_provenance_keeps_history_without_an_extra_entry_notificat
 #[tokio::test]
 async fn bash_hook_error_response_uses_the_raw_typed_message() {
     struct FailingShell;
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for FailingShell {
         fn id(&self) -> PluginId {
             PluginId::new("js-adapter")
         }
         async fn user_bash(
             &self,
-            _: &pi_plugin::SessionPluginContext,
-            _: &pi_plugin::UserBashEvent,
-        ) -> Result<Option<pi_plugin::UserBashOverride>, pi_plugin::PluginError> {
-            Err(pi_plugin::PluginError::Hook {
+            _: &pi_contract::SessionPluginContext,
+            _: &pi_contract::UserBashEvent,
+        ) -> Result<Option<pi_contract::UserBashOverride>, pi_contract::PluginError> {
+            Err(pi_contract::PluginError::Hook {
                 plugin_id: PluginId::new("fixture"),
                 hook: "user_bash",
                 source_path: Some("fixture.mjs".into()),
@@ -1261,7 +1261,7 @@ struct HeldRun {
     entered: Arc<tokio::sync::Notify>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for HeldRun {
     fn id(&self) -> PluginId {
         PluginId::new("rpc-held-run")
@@ -1269,9 +1269,9 @@ impl Plugin for HeldRun {
 
     async fn agent_start(
         &self,
-        context: pi_plugin::AgentPluginContext,
-        _: pi_plugin::AgentStartEvent,
-    ) -> Result<(), pi_plugin::PluginError> {
+        context: pi_contract::AgentPluginContext,
+        _: pi_contract::AgentStartEvent,
+    ) -> Result<(), pi_contract::PluginError> {
         self.entered.notify_one();
         context.signal().wait().await;
         Ok(())
@@ -1390,8 +1390,8 @@ async fn last_assistant_text_matches_executed_legacy_oracle() {
 
 #[tokio::test]
 async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_completion() {
+    use pi_contract::{Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink};
     use pi_core::{ToolCallId, ToolReplay, ToolResult};
-    use pi_plugin::{Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink};
     use pi_session::{
         LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent, ProvisionedEntry, StepKind,
     };
@@ -1439,12 +1439,12 @@ async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_c
     }
 
     struct RpcRecoveryTools(Arc<AtomicUsize>);
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for RpcRecoveryTools {
         fn id(&self) -> PluginId {
             PluginId::new("rpc-recovery-tools")
         }
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             context.register_tool(Arc::new(RpcSafeEcho(Arc::clone(&self.0))))?;
             Ok(())
         }
@@ -1919,8 +1919,11 @@ async fn get_runs_and_persisted_messages_expose_run_boundaries_and_normalized_ph
 async fn suspend_and_continue_suspended_round_trip_over_rpc_and_get_state() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use pi_contract::{
+        Plugin, PluginId, RegisterContext, Tool, ToolContext, ToolError, ToolResult, ToolSpec,
+        ToolUpdateSink,
+    };
     use pi_core::{ToolCall, ToolCallId, ToolExecutionMode};
-    use pi_plugin::{Plugin, PluginId, RegisterContext, Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -1973,12 +1976,12 @@ async fn suspend_and_continue_suspended_round_trip_over_rpc_and_get_state() {
         runs: Arc<AtomicUsize>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for PausePlugin {
         fn id(&self) -> PluginId {
             PluginId::new("rpc-pause-plugin")
         }
-        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             ctx.register_tool(Arc::new(PauseableTool {
                 entered: Arc::clone(&self.entered),
                 release: Arc::clone(&self.release),
@@ -2112,7 +2115,7 @@ async fn suspend_and_continue_suspended_round_trip_over_rpc_and_get_state() {
 
 #[tokio::test]
 async fn get_state_reports_is_streaming_during_slow_before_agent_start_and_allows_abort() {
-    use pi_plugin::{
+    use pi_contract::{
         AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
         PluginId,
     };
@@ -2126,7 +2129,7 @@ async fn get_state_reports_is_streaming_during_slow_before_agent_start_and_allow
         release: Arc<tokio::sync::Notify>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for SlowBeforeAgentStartPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("slow-before-agent-start-rpc")

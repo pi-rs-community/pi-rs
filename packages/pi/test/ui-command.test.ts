@@ -7,7 +7,7 @@ import { uiCommandSchema } from "../src/protocol/ui-frame.js";
 test("commands match the shared Rust/JavaScript wire corpus", () => {
   const entry = z.object({ name: z.string(), value: z.unknown() });
   const fixtures = z.object({ valid: z.array(entry), invalid: z.array(entry) }).parse(JSON.parse(
-    readFileSync(new URL("../../../crates/pi-plugin/tests/fixtures/ui-commands.json", import.meta.url), "utf8"),
+    readFileSync(new URL("../../../crates/pi-contract/tests/fixtures/ui-commands.json", import.meta.url), "utf8"),
   ));
   for (const { name, value } of fixtures.valid) {
     assert.deepEqual(uiCommandSchema.parse(value), value, name);

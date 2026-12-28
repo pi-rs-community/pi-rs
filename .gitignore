@@ -33,17 +33,23 @@ docs/
 !/packages/pi/docs/
 !/packages/pi/docs/**
 
-# Versioned prompt/tools delivery evidence; keep other local docs ignored.
+# Versioned architecture, ADRs, archive, and conformance docs; keep other local scratch docs ignored.
 !/docs/
 /docs/*
+!/docs/architecture/
+!/docs/architecture/**
+!/docs/adr/
+!/docs/adr/**
+!/docs/archive/
+!/docs/archive/**
+!/docs/js-extension-compatibility.md
+!/docs/pi-core-test-matrix.md
 !/docs/prompt-conformance.md
 !/docs/tool-test-conformance.md
 !/docs/rpc-conformance.md
-!/docs/tool-prompt-comparison-notes.md
-!/docs/mcp-post-auth-gap-matrix.md
 !/docs/legacy-pi-core-divergences.md
 !/docs/legacy-pi-core-conformance.md
-!/docs/remote-gateway-design.md
+!/docs/subagents-smoke-test.md
 !/docs/superpowers/
 /docs/superpowers/*
 !/docs/superpowers/specs/

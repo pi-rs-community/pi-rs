@@ -10,10 +10,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
+use pi_contract::PresentationIconSet;
 use pi_core::{AgentEvent, Message, StopReason, StreamEvent};
-use pi_plugin::PresentationIconSet;
-use pi_plugin::ratatui::text::{Line, Span};
-use pi_plugin::ratatui::{
+use pi_tui_sdk::text::{Line, Span};
+use pi_tui_sdk::{
     AttachmentTransform, MarkdownOpts, NextTranscriptLayout, RenderedBlock, RenderedView,
     ThemeBgToken, ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,
     TranscriptLayout, TranscriptMiddleware, TuiEffect, TuiHost, TuiLayoutEnv, TuiLifecycleEvent,
@@ -176,7 +176,7 @@ impl TidyTranscriptMiddleware {
         if entry.item_version != 0 {
             match &entry.kind {
                 TranscriptEntryKind::Shell {
-                    state: pi_plugin::ratatui::TranscriptShellState::Running,
+                    state: pi_tui_sdk::TranscriptShellState::Running,
                     ..
                 }
                 | TranscriptEntryKind::Assistant {
@@ -270,7 +270,7 @@ impl TidyTranscriptMiddleware {
                 excluded_from_context,
                 state,
             } => {
-                if matches!(state, pi_plugin::ratatui::TranscriptShellState::Running) {
+                if matches!(state, pi_tui_sdk::TranscriptShellState::Running) {
                     return None;
                 }
                 3u8.hash(&mut h);
@@ -278,8 +278,8 @@ impl TidyTranscriptMiddleware {
                 output.hash(&mut h);
                 excluded_from_context.hash(&mut h);
                 match state {
-                    pi_plugin::ratatui::TranscriptShellState::Running => unreachable!(),
-                    pi_plugin::ratatui::TranscriptShellState::Finished {
+                    pi_tui_sdk::TranscriptShellState::Running => unreachable!(),
+                    pi_tui_sdk::TranscriptShellState::Finished {
                         exit_code,
                         cancelled,
                         timed_out,
@@ -291,7 +291,7 @@ impl TidyTranscriptMiddleware {
                         timed_out.hash(&mut h);
                         truncated.hash(&mut h);
                     }
-                    pi_plugin::ratatui::TranscriptShellState::Failed(msg) => {
+                    pi_tui_sdk::TranscriptShellState::Failed(msg) => {
                         2u8.hash(&mut h);
                         msg.hash(&mut h);
                     }
@@ -451,7 +451,7 @@ impl TidyTranscriptMiddleware {
         group: &super::super::groups::ToolGroup,
         anchored_by_tool: &HashMap<String, Vec<super::derive::AnchoredDelegateNotice>>,
         width: usize,
-        rail: Option<(usize, pi_plugin::ratatui::style::Style, bool)>,
+        rail: Option<(usize, pi_tui_sdk::style::Style, bool)>,
         env: &TuiLayoutEnv<'_>,
         host: &dyn TuiHost,
     ) -> (RenderedBlock, Option<u64>) {
@@ -461,8 +461,8 @@ impl TidyTranscriptMiddleware {
                     && match &entry.kind {
                         TranscriptEntryKind::Tool { state, .. } => matches!(
                             state,
-                            pi_plugin::ratatui::TranscriptToolState::Succeeded
-                                | pi_plugin::ratatui::TranscriptToolState::Failed(_)
+                            pi_tui_sdk::TranscriptToolState::Succeeded
+                                | pi_tui_sdk::TranscriptToolState::Failed(_)
                         ),
                         TranscriptEntryKind::Assistant { streaming, .. } => !*streaming,
                         _ => true,
@@ -687,12 +687,12 @@ impl TidyTranscriptMiddleware {
         } else {
             let mut built = Vec::new();
             if !thinking.trim().is_empty() {
-                built.push(TranscriptAssistantSegment::Thinking(
-                    thinking.trim().to_string(),
-                ));
+                built.push(TranscriptAssistantSegment::Thinking(Arc::from(
+                    thinking.trim(),
+                )));
             }
             if !text.trim().is_empty() {
-                built.push(TranscriptAssistantSegment::Text(text.trim().to_string()));
+                built.push(TranscriptAssistantSegment::Text(Arc::from(text.trim())));
             }
             fallback_segments = built;
             &fallback_segments
@@ -895,7 +895,7 @@ impl TidyTranscriptMiddleware {
                     .then(|| entries.get(index + 1))
                     .flatten()
                     .and_then(|next| match &next.kind {
-                        TranscriptEntryKind::User { text } => Some(text.as_str()),
+                        TranscriptEntryKind::User { text } => Some(text.as_ref()),
                         _ => None,
                     });
                 let view = render_tidy_skill_invocation(

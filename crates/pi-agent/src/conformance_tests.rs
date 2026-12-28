@@ -1,19 +1,21 @@
+use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi_contract::{
+    AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool,
+    ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolResultEvent,
+    ToolResultPatch, ToolUpdateSink,
+};
 use pi_core::{
     AbortSignal, AgentEvent, AssistantMessage, ContentBlock, Message, ModelId, PluginId,
     ProviderId, ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, TextContent,
     ThinkingLevel, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolResultMessage,
     ToolSpec, ToolUpdate, Usage, UserMessage,
 };
-use pi_plugin::{
-    AgentPluginContext, Plugin, PluginError, ProviderPlugin, RegisterContext, RegistriesBuilder,
-    Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolResultEvent,
-    ToolResultPatch, ToolUpdateSink,
-};
+use pi_provider_core::ProviderPlugin;
 use pi_telemetry::{InMemoryTelemetrySink, SpanStatus, TelemetryContext, TelemetryRecord};
 use pi_test_support::{
     RawValueExt, ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json, raw_json_member,
@@ -274,13 +276,13 @@ impl ToolPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ToolPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.id)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         for tool in &self.tools {
             context.register_tool(Arc::clone(tool))?;
         }
@@ -410,7 +412,7 @@ impl Tool for StrictTool {
 
 struct PatchStrictArguments;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for PatchStrictArguments {
     fn id(&self) -> PluginId {
         PluginId::new("patch-strict-arguments")
@@ -431,7 +433,7 @@ impl Plugin for PatchStrictArguments {
 
 struct BlockAllTools;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for BlockAllTools {
     fn id(&self) -> PluginId {
         PluginId::new("block-all-tools")
@@ -455,7 +457,7 @@ impl Plugin for BlockAllTools {
 
 struct TerminateToolResults;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for TerminateToolResults {
     fn id(&self) -> PluginId {
         PluginId::new("terminate-tool-results")
@@ -477,7 +479,7 @@ struct ObserveToolHookContext {
     observed: Arc<Mutex<Vec<Arc<AgentContext>>>>,
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ObserveToolHookContext {
     fn id(&self) -> PluginId {
         PluginId::new("observe-tool-hook-context")
@@ -1335,7 +1337,7 @@ async fn agent_loop_passes_the_current_batch_context_to_both_tool_hooks() {
 }
 
 #[tokio::test]
-async fn hook_patched_arguments_execute_without_revalidation_like_pi() {
+async fn hook_patched_arguments_are_revalidated_before_execution() {
     let executions = Arc::new(AtomicUsize::new(0));
     let (agent, _) = build_agent(
         [
@@ -1362,11 +1364,12 @@ async fn hook_patched_arguments_execute_without_revalidation_like_pi() {
     );
 
     let outcome = agent.prompt("strict").await.unwrap();
-    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
     assert!(outcome.new_messages.iter().any(|message| matches!(
         message,
         Message::ToolResult(result)
-            if !result.is_error && tool_result_text(result) == Some("strict")
+            if result.is_error
+                && tool_result_text(result).is_some_and(|msg| msg.contains("invalid tool arguments"))
     )));
 }
 
@@ -2008,26 +2011,42 @@ async fn provider_requests_emit_typed_ai_telemetry_lifecycle() {
     agent.prompt("telemetry").await.unwrap();
 
     let records = sink.records();
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 6, "{records:?}");
     assert!(matches!(
         &records[0],
+        TelemetryRecord::Start { name, .. } if name == "pi.harness.turn"
+    ));
+    assert!(matches!(
+        &records[1],
+        TelemetryRecord::Start { name, .. } if name == "pi.harness.step"
+    ));
+    assert!(matches!(
+        &records[2],
         TelemetryRecord::Start { name, attributes, .. }
             if name == "pi.ai.request"
                 && attributes["pi.ai.operation"] == "stream"
                 && attributes["pi.ai.provider"] == "scripted"
     ));
     assert!(matches!(
-        &records[1],
+        &records[3],
         TelemetryRecord::End { name, attributes, status: SpanStatus::Ok, .. }
             if name == "pi.ai.request"
                 && attributes["pi.ai.response.stop_reason"] == "stop"
                 && attributes["pi.ai.stream.chunk_count"].as_u64().is_some_and(|count| count > 0)
     ));
+    assert!(matches!(
+        &records[4],
+        TelemetryRecord::End { name, status: SpanStatus::Ok, .. } if name == "pi.harness.step"
+    ));
+    assert!(matches!(
+        &records[5],
+        TelemetryRecord::End { name, status: SpanStatus::Ok, .. } if name == "pi.harness.turn"
+    ));
 }
 
 struct ContextAccountingProbe;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for ContextAccountingProbe {
     fn id(&self) -> PluginId {
         PluginId::new("context-accounting-probe")
@@ -2036,10 +2055,10 @@ impl Plugin for ContextAccountingProbe {
     async fn before_agent_start(
         &self,
         _context: AgentPluginContext,
-        event: pi_plugin::BeforeAgentStartEvent,
-    ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+        event: pi_contract::BeforeAgentStartEvent,
+    ) -> Result<pi_contract::BeforeAgentStartPatch, PluginError> {
         use pi_core::{ContextCategory, PromptContribution};
-        Ok(pi_plugin::BeforeAgentStartPatch {
+        Ok(pi_contract::BeforeAgentStartPatch {
             prompt_state: None,
             system_prompt: Some(format!("{}AAAABBBB", event.system_prompt)),
             prompt_contributions: vec![
@@ -2163,19 +2182,19 @@ impl Tool for NamespacedEchoTool {
 
 struct NamespacedToolPlugin;
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for NamespacedToolPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("namespaced-tool-plugin")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool_with_discovery(
             Arc::new(NamespacedEchoTool),
-            pi_plugin::ToolDiscovery {
-                origin: pi_plugin::ToolOrigin::Mcp,
-                exposure: pi_plugin::ToolExposure::Direct,
-                namespace: Some(pi_plugin::ToolNamespace {
+            pi_contract::ToolDiscovery {
+                origin: pi_contract::ToolOrigin::Mcp,
+                exposure: pi_contract::ToolExposure::Direct,
+                namespace: Some(pi_contract::ToolNamespace {
                     name: "mcp__docs".into(),
                     aliases: vec!["docs".into()],
                     description: Some("Documentation server".into()),
@@ -2369,13 +2388,13 @@ mod cooperative_detachment {
 
     struct ToolsVecPlugin(Vec<Arc<dyn Tool>>);
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for ToolsVecPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("detach-test-tools")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
             for tool in &self.0 {
                 context.register_tool(Arc::clone(tool))?;
             }
@@ -2692,12 +2711,12 @@ mod cooperative_detachment {
 
 struct CachingSectionResolver;
 
-impl pi_plugin::SystemPromptResolver for CachingSectionResolver {
+impl pi_contract::SystemPromptResolver for CachingSectionResolver {
     fn render(
         &self,
         active_tools: &[String],
         options: Option<&Arc<RawValue>>,
-    ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
+    ) -> Result<pi_contract::RenderedSystemPrompt, String> {
         let raw = options
             .cloned()
             .unwrap_or_else(|| raw_json(r#"{"sections":{}}"#));
@@ -2711,7 +2730,7 @@ impl pi_plugin::SystemPromptResolver for CachingSectionResolver {
             .map(|(_, value)| value.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
-        Ok(pi_plugin::RenderedSystemPrompt {
+        Ok(pi_contract::RenderedSystemPrompt {
             text,
             options: raw,
             sections: Some(sections.clone()),
@@ -2755,7 +2774,7 @@ async fn transient_head_suffix_and_turn_section_keep_leading_system_prefix_stabl
         turn_recall: Arc<Mutex<String>>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for TransientMemoryOverlayPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("transient-memory-overlay")
@@ -2764,17 +2783,17 @@ async fn transient_head_suffix_and_turn_section_keep_leading_system_prefix_stabl
         async fn before_agent_start(
             &self,
             _context: AgentPluginContext,
-            event: pi_plugin::BeforeAgentStartEvent,
-        ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+            event: pi_contract::BeforeAgentStartEvent,
+        ) -> Result<pi_contract::BeforeAgentStartPatch, PluginError> {
             let recall = self.turn_recall.lock().unwrap().clone();
             let state = event
                 .prompt_state
                 .expect("section prompt state")
                 .with_transient_suffix("FROZEN_SESSION_MEMORY")
                 .with_transient_turn_section("memory_prefetch", recall);
-            Ok(pi_plugin::BeforeAgentStartPatch {
+            Ok(pi_contract::BeforeAgentStartPatch {
                 prompt_state: Some(state),
-                ..pi_plugin::BeforeAgentStartPatch::default()
+                ..pi_contract::BeforeAgentStartPatch::default()
             })
         }
     }
@@ -2868,7 +2887,7 @@ async fn transient_transform_preserves_mid_convo_tool_deltas_and_stable_turn_suf
         wake_context: Arc<Mutex<String>>,
     }
 
-    #[pi_plugin::plugin]
+    #[pi_contract::plugin]
     impl Plugin for DaemonLikePlugin {
         fn id(&self) -> PluginId {
             PluginId::new("daemon-like-overlay")
@@ -2877,8 +2896,8 @@ async fn transient_transform_preserves_mid_convo_tool_deltas_and_stable_turn_suf
         async fn before_agent_start(
             &self,
             _context: AgentPluginContext,
-            event: pi_plugin::BeforeAgentStartEvent,
-        ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+            event: pi_contract::BeforeAgentStartEvent,
+        ) -> Result<pi_contract::BeforeAgentStartPatch, PluginError> {
             let wake_ctx = self.wake_context.lock().unwrap().clone();
             let state = event
                 .prompt_state
@@ -2889,9 +2908,9 @@ async fn transient_transform_preserves_mid_convo_tool_deltas_and_stable_turn_suf
                     Arc::new(|_base| "STATIC_DAEMON_PREFIX".to_string()),
                 )
                 .with_transient_turn_suffix(wake_ctx);
-            Ok(pi_plugin::BeforeAgentStartPatch {
+            Ok(pi_contract::BeforeAgentStartPatch {
                 prompt_state: Some(state),
-                ..pi_plugin::BeforeAgentStartPatch::default()
+                ..pi_contract::BeforeAgentStartPatch::default()
             })
         }
     }

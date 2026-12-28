@@ -3,23 +3,23 @@
 
 use std::sync::Arc;
 
+use pi_contract::{
+    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, ContextUsage,
+    EmptyActivityLookup, ScopedModel,
+};
 use pi_core::{
     AssistantMessage, ContextBudget, ContextCategory, ContextCategoryUsage, ContextRequestUsage,
     Environment, Message, StopReason, ThinkingLevel, Usage, UsageCost,
 };
-use pi_plugin::ratatui::buffer::Buffer;
-use pi_plugin::ratatui::layout::Rect;
-use pi_plugin::ratatui::style::{Color, Style};
-use pi_plugin::ratatui::text::Line;
-use pi_plugin::ratatui::{
+use pi_tui_sdk::buffer::Buffer;
+use pi_tui_sdk::layout::Rect;
+use pi_tui_sdk::style::{Color, Style};
+use pi_tui_sdk::text::Line;
+use pi_tui_sdk::{
     DiffRenderRequest, MarkdownOpts, RenderedBlock, RenderedView, ThemeBgToken, ThemeToken,
     TuiAppearance, TuiCursor, TuiEffect, TuiHost, TuiKeyCode, TuiKeyEvent, TuiKeyModifiers,
     TuiLayoutEnv, TuiMouseButton, TuiMouseEvent, TuiMouseEventKind, TuiOverlay,
     TuiOverlayPlacement, TuiOverlayUpdate, TuiRegionWidget, TuiTheme,
-};
-use pi_plugin::{
-    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, ContextUsage,
-    EmptyActivityLookup, ScopedModel,
 };
 
 use crate::config::{StarlineConfig, StarlineIconMode, StarlineSegment};
@@ -214,8 +214,8 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
         animation_frame: 0,
         now_ms: 10_000,
         activities: &EmptyActivityLookup,
-        density: pi_plugin::PresentationDensity::Comfortable,
-        icon_set: pi_plugin::PresentationIconSet::Unicode,
+        density: pi_contract::PresentationDensity::Comfortable,
+        icon_set: pi_contract::PresentationIconSet::Unicode,
         active_provider: "openai-compatible",
         active_model: "gpt-5.6-sol",
         expand_hint: "ctrl+o",
@@ -223,6 +223,7 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
         hyperlinks: false,
         show_images: false,
         expanded_tool_max_lines: None,
+        metrics: Default::default(),
         env: runtime_env,
     }
 }
@@ -368,7 +369,7 @@ fn enabled_starline_renders_pills_hover_cursor_and_run_command_effects() {
 
 #[test]
 fn plugin_hooks_track_tps_usage_and_populate_popover_and_editor_hint() {
-    use pi_plugin::ratatui::TuiEditorHint;
+    use pi_tui_sdk::TuiEditorHint;
 
     let cfg = StarlineConfig {
         enabled: true,
@@ -430,7 +431,7 @@ fn plugin_hooks_track_tps_usage_and_populate_popover_and_editor_hint() {
     assert!(matches!(
         pop.placement(),
         TuiOverlayPlacement::Popover {
-            outside_click: pi_plugin::ratatui::PopoverOutsideClick::DismissAndPassthroughExcept(_),
+            outside_click: pi_tui_sdk::PopoverOutsideClick::DismissAndPassthroughExcept(_),
             ..
         }
     ));
@@ -842,12 +843,12 @@ fn settings_overlay_supports_mouse_hover_click_wheel_and_header_buttons() {
 fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_is_available() {
     struct NoopOverlayHost;
 
-    impl pi_plugin::ratatui::TuiOverlayHost for NoopOverlayHost {
+    impl pi_tui_sdk::TuiOverlayHost for NoopOverlayHost {
         fn open_overlay(
             &self,
-            mut overlay: Box<dyn pi_plugin::ratatui::ErasedTuiOverlay>,
-            _signal: pi_plugin::AbortSignal,
-        ) -> pi_plugin::PluginContextResult<()> {
+            mut overlay: Box<dyn pi_tui_sdk::ErasedTuiOverlay>,
+            _signal: pi_contract::AbortSignal,
+        ) -> pi_contract::PluginContextResult<()> {
             overlay.cancel();
             Ok(())
         }
@@ -859,12 +860,12 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
     };
 
     let headless = crate::StarlinePlugin::new(enabled_cfg.clone());
-    let mut headless_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    let mut headless_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     headless_builder
         .register_plugin(
-            pi_plugin::PluginId::new("starline"),
+            pi_contract::PluginId::new("starline"),
             &headless,
-            pi_plugin::ratatui::TuiOverlayLauncher::unavailable(),
+            pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
         .unwrap();
     assert!(
@@ -872,23 +873,23 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
         "unavailable overlay launcher must not mark Starline TUI active"
     );
     assert!(
-        !headless.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::User)),
+        !headless.probes_allowed(Some(pi_contract::SessionExecutionOrigin::User)),
         "background probes must stay suppressed outside interactive TUI"
     );
 
     let interactive = crate::StarlinePlugin::new(enabled_cfg);
-    let mut interactive_builder = pi_plugin::ratatui::TuiRegistryBuilder::new();
+    let mut interactive_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     interactive_builder
         .register_plugin(
-            pi_plugin::PluginId::new("starline"),
+            pi_contract::PluginId::new("starline"),
             &interactive,
-            pi_plugin::ratatui::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
+            pi_tui_sdk::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
         )
         .unwrap();
     assert!(interactive.ui_state.is_tui_active());
-    assert!(interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::User)));
+    assert!(interactive.probes_allowed(Some(pi_contract::SessionExecutionOrigin::User)));
     assert!(
-        !interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::Subagent)),
+        !interactive.probes_allowed(Some(pi_contract::SessionExecutionOrigin::Subagent)),
         "managed subagent sessions must never spawn Starline background probes"
     );
 }
@@ -1401,13 +1402,15 @@ fn session_start_uses_canonical_session_usage_including_adjustments() {
     let snap = runtime.snapshot();
     assert_eq!(snap.usage.total_tokens, canonical_usage.total_tokens);
     assert!((snap.usage.cost.total - 1.60).abs() < 1e-9);
-    // Cache hit rate still reflects the latest assistant message (70 / 100 = 70%).
-    assert!((snap.latest_cache_hit_rate.unwrap() - 70.0).abs() < 0.01);
+    // Without JSONL entry scanning, session_start derives cache hit rate from canonical session usage
+    // (470 / (60 + 470 + 450) = 47.96%); live TUI frames override via `TuiLayoutEnv.metrics`.
+    let expected_rate = 470.0 / (60.0 + 470.0 + 450.0) * 100.0;
+    assert!((snap.latest_cache_hit_rate.unwrap() - expected_rate).abs() < 0.01);
 }
 
 #[test]
 fn tui_usage_recorded_event_updates_cost_pill_live_without_double_counting() {
-    use pi_plugin::ratatui::TuiLifecycleEvent;
+    use pi_tui_sdk::TuiLifecycleEvent;
 
     let initial_usage = Usage {
         input: 30,
@@ -1523,4 +1526,195 @@ fn tool_result_message_end_accumulates_tool_usage() {
         before.total_tokens + tool_usage.total_tokens
     );
     assert!((after.cost.total - (before.cost.total + 0.05)).abs() < 1e-9);
+}
+
+#[test]
+fn starline_renders_pills_from_tui_layout_env_metrics_without_jsonl_hooks() {
+    let cfg = StarlineConfig {
+        enabled: true,
+        icon_mode: StarlineIconMode::Ascii,
+        segments: vec![
+            StarlineSegment::Model,
+            StarlineSegment::Thinking,
+            StarlineSegment::Git,
+            StarlineSegment::Context,
+            StarlineSegment::Cost,
+            StarlineSegment::Queue,
+            StarlineSegment::Session,
+        ],
+        ..StarlineConfig::default()
+    };
+    let runtime = Arc::new(StarlineRuntimeState::new(Arc::new(cfg)));
+    let ui_state = Arc::new(StarlineUiState::new(runtime));
+    let footer = StarlineFooterRegion::new(ui_state);
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: true },
+        extension_statuses: Vec::new(),
+    };
+    let activities = EmptyActivityLookup;
+    let env_store = Environment::default();
+    let mut env = TuiLayoutEnv {
+        width: 160,
+        pad: 0,
+        tools_expanded: false,
+        hide_thinking: false,
+        is_running: false,
+        animation_frame: 0,
+        now_ms: 10_000,
+        activities: &activities,
+        density: pi_tui_sdk::PresentationDensity::Comfortable,
+        icon_set: pi_tui_sdk::PresentationIconSet::Ascii,
+        active_provider: "anthropic",
+        active_model: "claude-sonnet-4",
+        expand_hint: "",
+        code_block_indent: "",
+        hyperlinks: false,
+        show_images: false,
+        expanded_tool_max_lines: None,
+        metrics: pi_tui_sdk::TuiSessionMetrics {
+            usage: Usage {
+                input: 1_000,
+                output: 500,
+                cache_read: 4_000,
+                cache_write: 0,
+                total_tokens: 5_500,
+                cost: UsageCost {
+                    total: 0.123,
+                    ..UsageCost::default()
+                },
+                ..Usage::default()
+            },
+            cache_hit_rate: Some(80.0),
+            context_tokens: Some(50_000),
+            context_window: Some(200_000),
+            git_branch: Some("feat/metrics".to_string()),
+            session_name: Some("sprint-plan".to_string()),
+            workspace_preset: None,
+            thinking_level: Some(ThinkingLevel::High),
+            queued_count: Some(3),
+        },
+        env: &env_store,
+    };
+
+    let area = Rect::new(0, 0, 160, 1);
+    let mut buf = Buffer::empty(area);
+    footer.render(area, &mut buf, &env, &host);
+
+    let rendered: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
+    assert!(
+        rendered.contains("claude-sonnet-4"),
+        "missing model: {rendered}"
+    );
+    assert!(
+        rendered.contains("high"),
+        "missing thinking from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("feat/metrics"),
+        "missing git_branch from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("25%"),
+        "missing context pct from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("$0.123"),
+        "missing cost from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("80%"),
+        "missing cache hit rate from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("3 queued"),
+        "missing queued_count from env.metrics: {rendered}"
+    );
+    assert!(
+        rendered.contains("sprint-plan"),
+        "missing session_name from env.metrics: {rendered}"
+    );
+
+    // Ensure env stays valid after borrow check
+    env.metrics.queued_count = Some(0);
+}
+
+#[test]
+fn authoritative_zero_queued_count_clears_stale_queue_and_workspace_preset_renders_from_metrics() {
+    use crate::StarlinePlugin;
+    use crate::runtime_state::test_support::{FakeSessionData, FakeSessionHost};
+
+    let cfg = StarlineConfig {
+        enabled: true,
+        segments: vec![StarlineSegment::Cwd, StarlineSegment::Queue],
+        ..StarlineConfig::default()
+    };
+    let plugin = StarlinePlugin::new(cfg);
+    let runtime = Arc::clone(&plugin.runtime_state);
+    // Simulate stale runtime pending messages while host metrics report authoritative 0 queued.
+    let fake_host = FakeSessionHost::new(FakeSessionData {
+        pending_messages: (
+            vec!["stale-steer".to_owned()],
+            vec!["stale-follow".to_owned()],
+        ),
+        header: Some(
+            serde_json::value::RawValue::from_string(
+                r#"{"pi-rs.workspace":{"preset":"monorepo"}}"#.to_owned(),
+            )
+            .unwrap()
+            .into(),
+        ),
+        ..FakeSessionData::default()
+    });
+    fake_host.bind_to(&runtime);
+    assert_eq!(
+        plugin.session_snapshot().workspace_preset.as_deref(),
+        Some("monorepo"),
+        "on_session_start must preserve workspace_preset from session header instead of wiping it to None"
+    );
+
+    let footer = StarlineFooterRegion::new(Arc::clone(&plugin.ui_state));
+    let host = FakeHost {
+        theme: FakeTheme { ascii_only: true },
+        extension_statuses: Vec::new(),
+    };
+    let activities = EmptyActivityLookup;
+    let env_store = Environment::default();
+    let env = TuiLayoutEnv {
+        width: 120,
+        pad: 0,
+        tools_expanded: false,
+        hide_thinking: false,
+        is_running: false,
+        animation_frame: 0,
+        now_ms: 10_000,
+        activities: &activities,
+        density: pi_tui_sdk::PresentationDensity::Comfortable,
+        icon_set: pi_tui_sdk::PresentationIconSet::Ascii,
+        active_provider: "anthropic",
+        active_model: "claude-sonnet-4",
+        expand_hint: "",
+        code_block_indent: "",
+        hyperlinks: false,
+        show_images: false,
+        expanded_tool_max_lines: None,
+        metrics: pi_tui_sdk::TuiSessionMetrics {
+            workspace_preset: Some("attached-preset".to_owned()),
+            queued_count: Some(0),
+            ..Default::default()
+        },
+        env: &env_store,
+    };
+
+    let area = Rect::new(0, 0, 120, 1);
+    let mut buf = Buffer::empty(area);
+    footer.render(area, &mut buf, &env, &host);
+    let rendered: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
+    assert!(
+        !rendered.contains("queued"),
+        "authoritative Some(0) queued_count must suppress stale queued pill: {rendered}"
+    );
+    assert!(
+        rendered.contains("[attached-preset]"),
+        "workspace_preset from env.metrics must render in Cwd pill: {rendered}"
+    );
 }

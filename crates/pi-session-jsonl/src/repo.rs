@@ -4,12 +4,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_session_core::{
     HistoryError, OpenedJournal, PreparedFork, SESSION_SCHEMA_VERSION, SessionDocument,
     SessionHeader, SessionJournal, SessionLocation, SessionRepository, SessionSummary,
     StagedJournal, decode_header_line, validate_header, validate_session_id,
 };
-use pi_utils::time::unix_timestamp_ms as now_ms;
 
 use crate::import::stage_session_import_sync_with_policy;
 use crate::journal::{JsonlJournal, SyncPolicy, stage_fork_to_path_sync};
@@ -55,7 +55,7 @@ impl JsonlSessionRepo {
     pub fn new(sessions_root: impl Into<PathBuf>) -> Self {
         Self {
             sessions_root: sessions_root.into(),
-            sync_policy: SyncPolicy::Strict,
+            sync_policy: SyncPolicy::Boundary,
         }
     }
 

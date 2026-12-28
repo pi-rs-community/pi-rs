@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_core::{Environment, PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
-use pi_plugin::{
+use pi_contract::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, InputContext, InputEvent, InputPatch, NoticeLevel, Plugin, PluginError,
     PrepareError, RegisterContext, SessionCompactEvent, SessionExecutionOrigin,
     SessionPluginContext, SessionShutdownEvent, SessionStartEvent, Tool, ToolCallBlock,
     ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
 };
+use pi_core::{Environment, PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::task::JoinHandle;
@@ -151,7 +151,7 @@ impl Tool for WikiNoteSaveTool {
         }
 
         let args = WikiNoteSaveArgs::parse(&input)?;
-        let now_ms = pi_utils::time::unix_timestamp_ms();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         let session_id = context.session.id().ok();
         let saved_path = save_inbox_note(
             &self.store,
@@ -186,7 +186,7 @@ struct AutoDreamRuntime {
 impl AutoDreamRuntime {
     fn new(poll_interval: Duration) -> Self {
         Self {
-            last_activity_ms: AtomicI64::new(pi_utils::time::unix_timestamp_ms()),
+            last_activity_ms: AtomicI64::new(pi_core::time::unix_timestamp_ms()),
             agent_running: AtomicBool::new(false),
             poll_interval,
             task: Mutex::new(None),
@@ -195,7 +195,7 @@ impl AutoDreamRuntime {
 
     fn touch_activity(&self) {
         self.last_activity_ms
-            .store(pi_utils::time::unix_timestamp_ms(), Ordering::Release);
+            .store(pi_core::time::unix_timestamp_ms(), Ordering::Release);
     }
 
     fn set_agent_running(&self, running: bool) {
@@ -228,7 +228,7 @@ impl AutoDreamRuntime {
                         if runtime.agent_running.load(Ordering::Acquire) || service.is_run_in_progress() {
                             continue;
                         }
-                        let now_ms = pi_utils::time::unix_timestamp_ms();
+                        let now_ms = pi_core::time::unix_timestamp_ms();
                         let last_ms = runtime.last_activity_ms.load(Ordering::Acquire);
                         let idle_elapsed = Duration::from_millis(
                             u64::try_from(now_ms.saturating_sub(last_ms).max(0)).unwrap_or(0),
@@ -387,13 +387,13 @@ impl WikiMemoryPlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for WikiMemoryPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(WIKI_MEMORY_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         if self.store.config().allow_online_inbox_notes {
             context.register_tool(Arc::new(WikiNoteSaveTool::new(Arc::clone(&self.store))))?;
         }
@@ -619,11 +619,11 @@ mod tests {
     use super::*;
     use crate::config::WikiMemoryConfig;
     use crate::inbox_notes::save_inbox_note;
+    use pi_contract::{
+        AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver,
+    };
     use pi_core::{
         AgentContext, AssistantMessage, Environment, ModelId, ProviderId, RunId, ToolCall,
-    };
-    use pi_plugin::{
-        AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver,
     };
     use serde_json::json;
 
@@ -903,7 +903,7 @@ mod tests {
             let raw = serde_json::value::to_raw_value(&args_val).unwrap();
             let raw_arc: Arc<RawValue> = Arc::from(raw);
             let event = ToolCallEvent {
-                assistant_message: dummy_assistant(),
+                assistant_message: Arc::new(dummy_assistant()),
                 tool_call: ToolCall {
                     id: ToolCallId::new("tc-1"),
                     name: tool_name.to_owned(),
@@ -932,7 +932,7 @@ mod tests {
         .unwrap();
         let read_arc: Arc<RawValue> = Arc::from(read_args);
         let read_event = ToolCallEvent {
-            assistant_message: dummy_assistant(),
+            assistant_message: Arc::new(dummy_assistant()),
             tool_call: ToolCall {
                 id: ToolCallId::new("tc-read"),
                 name: "read".to_owned(),

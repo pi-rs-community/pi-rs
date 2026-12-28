@@ -30,11 +30,11 @@ impl Default for FollowUpLimits {
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pi_contract::{Plugin, RegisterContext};
 use pi_core::PluginId;
-use pi_plugin::{Plugin, RegisterContext};
-pub(crate) use pi_utils::time::unix_timestamp_ms as now_ms;
+pub(crate) use pi_core::time::unix_timestamp_ms as now_ms;
 
-use pi_plugin::{PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent};
+use pi_contract::{PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -45,7 +45,7 @@ pub enum Error {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    Context(#[from] pi_plugin::PluginContextError),
+    Context(#[from] pi_contract::PluginContextError),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -124,13 +124,13 @@ impl SchedulePlugin {
     }
 }
 
-#[pi_plugin::plugin]
+#[pi_contract::plugin]
 impl Plugin for SchedulePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("schedule")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
         context.register_tool(Arc::new(interface::ScheduleTool::new(self.options.clone())))?;
         context.register_tool_presenter(Arc::new(SchedulePresenter));
         context.register_command(Arc::new(interface::ScheduleCommand::new(
