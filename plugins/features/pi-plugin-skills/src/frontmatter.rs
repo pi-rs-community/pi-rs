@@ -11,7 +11,7 @@ use pi_core::{
 };
 use serde::Deserialize;
 
-use crate::catalog::SkillInfo;
+use crate::catalog::{SkillFileStamp, SkillInfo};
 
 pub(crate) const MAX_NAME_LENGTH: usize = 64;
 pub(crate) const MAX_DESCRIPTION_LENGTH: usize = 1024;
@@ -318,79 +318,219 @@ pub(crate) fn try_parse_simple_frontmatter(yaml: &str) -> Option<RawFrontmatter>
     Some(parsed)
 }
 
-/// Reads only the first `FRONTMATTER_PREFIX_BYTES` (4 KiB) of `path` to parse YAML frontmatter,
-/// falling back to a full read only when frontmatter opens with `---` and does not close within
-/// the initial 4 KiB window.
-pub(crate) fn read_frontmatter_prefix(path: &Path) -> Result<String, std::io::Error> {
-    let mut file = File::open(path)?;
-    let mut buf = Vec::with_capacity(FRONTMATTER_PREFIX_BYTES);
-    file.by_ref()
-        .take(FRONTMATTER_PREFIX_BYTES as u64)
-        .read_to_end(&mut buf)?;
+/// Reads only the frontmatter prefix of `path` using a stack buffer (usually a single `read()`
+/// syscall with zero intermediate heap allocation), falling back to a full read only when YAML
+/// frontmatter opens with `---` and does not close within `FRONTMATTER_PREFIX_BYTES`.
+pub(crate) fn load_skill_metadata_with_stamp(
+    path: &Path,
+    declared: bool,
+    capture_stamp: bool,
+) -> (ParsedSkillDocument, Option<SkillFileStamp>) {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => {
+            return (
+                ParsedSkillDocument {
+                    skill: None,
+                    warnings: vec![error.to_string()],
+                },
+                None,
+            );
+        }
+    };
 
-    let hit_cap = buf.len() == FRONTMATTER_PREFIX_BYTES;
-    // If truncated mid-UTF-8 codepoint, read up to 3 remaining continuation bytes so the prefix
-    // stays valid UTF-8 whenever the underlying file is valid UTF-8.
-    if hit_cap {
-        let mut extra = [0u8; 1];
-        for _ in 0..3 {
-            if std::str::from_utf8(&buf).is_ok() {
-                break;
+    let stamp = capture_stamp
+        .then(|| {
+            file.metadata()
+                .ok()
+                .map(|meta| SkillFileStamp::from_metadata(&meta))
+        })
+        .flatten();
+
+    let mut stack_buf = [0u8; FRONTMATTER_PREFIX_BYTES + 3];
+    let mut len = 0usize;
+    let mut closed_end: Option<usize> = None;
+
+    // Fast path: most SKILL.md files fit or close frontmatter within the very first read() call.
+    loop {
+        match file.read(&mut stack_buf[len..FRONTMATTER_PREFIX_BYTES]) {
+            Ok(0) => break,
+            Ok(n) => {
+                len += n;
+                if let Some(end) = fast_frontmatter_closed_end(&stack_buf[..len]) {
+                    closed_end = Some(end);
+                    break;
+                }
+                if len >= FRONTMATTER_PREFIX_BYTES {
+                    break;
+                }
             }
-            if file.read(&mut extra)? == 0 {
-                break;
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return (
+                    ParsedSkillDocument {
+                        skill: None,
+                        warnings: vec![error.to_string()],
+                    },
+                    stamp,
+                );
             }
-            buf.push(extra[0]);
         }
     }
 
-    let prefix = match String::from_utf8(buf) {
+    if let Some(end) = closed_end {
+        match std::str::from_utf8(&stack_buf[..end]) {
+            Ok(prefix) => return (parse_skill_metadata_only(path, prefix, declared), stamp),
+            Err(err) => {
+                return (
+                    ParsedSkillDocument {
+                        skill: None,
+                        warnings: vec![err.to_string()],
+                    },
+                    stamp,
+                );
+            }
+        }
+    }
+
+    let hit_cap = len == FRONTMATTER_PREFIX_BYTES;
+    if hit_cap {
+        // Complete any trailing multi-byte UTF-8 sequence split at the 4 KiB boundary.
+        for _ in 0..3 {
+            if std::str::from_utf8(&stack_buf[..len]).is_ok() {
+                break;
+            }
+            match file.read(&mut stack_buf[len..len + 1]) {
+                Ok(0) => break,
+                Ok(n) => len += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    return (
+                        ParsedSkillDocument {
+                            skill: None,
+                            warnings: vec![error.to_string()],
+                        },
+                        stamp,
+                    );
+                }
+            }
+        }
+    }
+
+    let prefix_str = match std::str::from_utf8(&stack_buf[..len]) {
         Ok(text) => text,
         Err(err) => {
             if !hit_cap {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    err.to_string(),
-                ));
+                return (
+                    ParsedSkillDocument {
+                        skill: None,
+                        warnings: vec![err.to_string()],
+                    },
+                    stamp,
+                );
             }
-            let valid_up_to = err.utf8_error().valid_up_to();
-            let mut bytes = err.into_bytes();
-            bytes.truncate(valid_up_to);
-            String::from_utf8(bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?
+            let valid_up_to = err.valid_up_to();
+            match std::str::from_utf8(&stack_buf[..valid_up_to]) {
+                Ok(text) => text,
+                Err(e) => {
+                    return (
+                        ParsedSkillDocument {
+                            skill: None,
+                            warnings: vec![e.to_string()],
+                        },
+                        stamp,
+                    );
+                }
+            }
         }
     };
 
-    let stripped = prefix.strip_prefix('\u{feff}').unwrap_or(&prefix);
+    let stripped = prefix_str.strip_prefix('\u{feff}').unwrap_or(prefix_str);
     let opens_frontmatter = stripped.starts_with("---\n") || stripped.starts_with("---\r\n");
-    if !opens_frontmatter {
-        return Ok(prefix);
+    if !opens_frontmatter || !hit_cap {
+        return (parse_skill_metadata_only(path, prefix_str, declared), stamp);
     }
 
-    let after_open = if let Some(rest) = stripped.strip_prefix("---\r\n") {
-        rest
-    } else if let Some(rest) = stripped.strip_prefix("---\n") {
-        rest
-    } else {
-        return Ok(prefix);
-    };
-
+    let after_open = stripped
+        .strip_prefix("---\r\n")
+        .or_else(|| stripped.strip_prefix("---\n"))
+        .unwrap_or("");
     if let Some(close_end) = find_frontmatter_closing_end(after_open) {
-        let bom_len = prefix.len() - stripped.len();
+        let bom_len = prefix_str.len() - stripped.len();
         let open_len = stripped.len() - after_open.len();
         let end = bom_len + open_len + close_end;
-        return Ok(prefix[..end].to_string());
+        return (
+            parse_skill_metadata_only(path, &prefix_str[..end], declared),
+            stamp,
+        );
     }
 
-    if !hit_cap {
-        return Ok(prefix);
+    // Rare case: YAML frontmatter itself exceeds 4 KiB; read the remainder into an owned buffer.
+    let mut full = Vec::with_capacity(len * 2);
+    full.extend_from_slice(&stack_buf[..len]);
+    if let Err(error) = file.read_to_end(&mut full) {
+        return (
+            ParsedSkillDocument {
+                skill: None,
+                warnings: vec![error.to_string()],
+            },
+            stamp,
+        );
     }
+    match String::from_utf8(full) {
+        Ok(text) => (parse_skill_metadata_only(path, &text, declared), stamp),
+        Err(err) => (
+            ParsedSkillDocument {
+                skill: None,
+                warnings: vec![err.to_string()],
+            },
+            stamp,
+        ),
+    }
+}
 
-    // Rare case: YAML frontmatter itself is larger than 4 KiB; read the rest of the file.
-    let mut full = prefix.into_bytes();
-    file.read_to_end(&mut full)?;
-    String::from_utf8(full)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+/// Checks whether raw bytes begin with YAML frontmatter (`---\n` / `---\r\n`, with optional UTF-8
+/// BOM) and contain a complete closing `---` delimiter line, returning the byte end offset.
+fn fast_frontmatter_closed_end(bytes: &[u8]) -> Option<usize> {
+    let bom_len = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let rest = &bytes[bom_len..];
+    let open_len = if rest.starts_with(b"---\n") {
+        4
+    } else if rest.starts_with(b"---\r\n") {
+        5
+    } else {
+        return None;
+    };
+    let after_open = &rest[open_len..];
+    let mut offset = 0usize;
+    while offset < after_open.len() {
+        let line_len = memchr_newline(&after_open[offset..])?;
+        let line = &after_open[offset..offset + line_len];
+        let mut end = line.len();
+        if end > 0 && line[end - 1] == b'\n' {
+            end -= 1;
+        }
+        if end > 0 && line[end - 1] == b'\r' {
+            end -= 1;
+        }
+        while end > 0 && matches!(line[end - 1], b' ' | b'\t') {
+            end -= 1;
+        }
+        if &line[..end] == b"---" {
+            return Some(bom_len + open_len + offset + line_len);
+        }
+        offset += line_len;
+    }
+    None
+}
+
+#[inline]
+fn memchr_newline(bytes: &[u8]) -> Option<usize> {
+    bytes.iter().position(|&b| b == b'\n').map(|pos| pos + 1)
 }
 
 fn find_frontmatter_closing_end(after_open: &str) -> Option<usize> {
@@ -407,14 +547,9 @@ fn find_frontmatter_closing_end(after_open: &str) -> Option<usize> {
 
 /// Loads ONLY frontmatter metadata for catalog discovery (`SkillInfo.content` remains empty so
 /// large `SKILL.md` bodies are never read or retained until explicitly invoked/viewed).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_skill_metadata(path: &Path, declared: bool) -> ParsedSkillDocument {
-    match read_frontmatter_prefix(path) {
-        Ok(prefix) => parse_skill_metadata_only(path, &prefix, declared),
-        Err(error) => ParsedSkillDocument {
-            skill: None,
-            warnings: vec![error.to_string()],
-        },
-    }
+    load_skill_metadata_with_stamp(path, declared, false).0
 }
 
 /// Loads and strips the YAML frontmatter of `path` on demand, returning the trimmed Markdown body.

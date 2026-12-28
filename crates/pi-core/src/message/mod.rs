@@ -3,7 +3,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use crate::{ModelId, ProviderId, StopReason, ToolCallId, Usage};
+use crate::session::UnknownWireFields;
+use crate::{ModelId, ProviderId, StopReason, ToolCallId, Usage, UsageCost};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "role", rename_all = "camelCase")]
@@ -34,7 +35,7 @@ impl<'de> Deserialize<'de> for Message {
 
 impl Message {
     pub(crate) fn peek_standard_role(json: &str) -> Option<&'static str> {
-        let rest = json.as_bytes().strip_prefix(br#"{"role":""#)?;
+        let rest = json.trim_start().as_bytes().strip_prefix(br#"{"role":""#)?;
         for (prefix, role) in [
             (b"user\"".as_slice(), "user"),
             (b"assistant\"".as_slice(), "assistant"),
@@ -69,6 +70,48 @@ impl Message {
                 "unsupported message role",
             ))),
         }
+    }
+
+    /// Single-pass deserialization for standard session wire messages (`user`, `assistant`,
+    /// `toolResult`, `system`) that simultaneously collects any unknown top-level keys,
+    /// detects unknown content-block keys (capturing the raw `content` slice only on the
+    /// rare slow path when an unknown block key is actually encountered), and records
+    /// JS-compatible wire fidelity flags (`user_string_content`, `js_integer_zero_cost`).
+    pub(crate) fn deserialize_standard_wire(
+        role: &str,
+        raw: &RawValue,
+        raw_content_sentinel: &str,
+    ) -> Result<StandardWireDecoded, serde_json::Error> {
+        let mut de = serde_json::Deserializer::from_str(raw.get());
+        de.disable_recursion_limit();
+        let mut decoded = match role {
+            "user" => serde::de::Deserializer::deserialize_map(&mut de, StandardUserWireVisitor)?,
+            "assistant" => {
+                serde::de::Deserializer::deserialize_map(&mut de, StandardAssistantWireVisitor)?
+            }
+            "toolResult" => {
+                serde::de::Deserializer::deserialize_map(&mut de, StandardToolResultWireVisitor)?
+            }
+            "system" => {
+                serde::de::Deserializer::deserialize_map(&mut de, StandardSystemWireVisitor)?
+            }
+            _ => {
+                return Err(serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unsupported standard message role",
+                )));
+            }
+        };
+        de.end()?;
+        if decoded.content_has_unknown_keys
+            && let Some(raw_content) = extract_raw_content_field(raw)?
+        {
+            decoded
+                .unknown_fields
+                .get_or_insert_with(|| Box::new(UnknownWireFields::new()))
+                .insert(raw_content_sentinel.into(), raw_content);
+        }
+        Ok(decoded)
     }
 
     pub fn system(message: SystemMessage) -> Self {
@@ -265,6 +308,9 @@ impl Message {
                 map.serialize_entry("role", "assistant")?;
                 if let Some(duration_ms) = &msg.duration_ms {
                     map.serialize_entry("durationMs", duration_ms)?;
+                }
+                if let Some(ttft_ms) = &msg.ttft_ms {
+                    map.serialize_entry("ttftMs", ttft_ms)?;
                 }
                 if let Some(thinking_level) = &msg.thinking_level {
                     map.serialize_entry("thinkingLevel", thinking_level)?;
@@ -960,8 +1006,47 @@ impl ContentBlock {
 
 impl<'de> Deserialize<'de> for ContentBlock {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use std::borrow::Cow;
+        let mut ignored = false;
+        serde::de::DeserializeSeed::deserialize(ContentBlockSeed(&mut ignored), deserializer)
+    }
+}
 
+struct WireKeyStr<'de>(std::borrow::Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for WireKeyStr<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = WireKeyStr<'de>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                value: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(WireKeyStr(std::borrow::Cow::Borrowed(value)))
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(WireKeyStr(std::borrow::Cow::Owned(value.to_owned())))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(WireKeyStr(std::borrow::Cow::Owned(value)))
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct ContentBlockSeed<'a>(&'a mut bool);
+
+impl<'de> serde::de::DeserializeSeed<'de> for ContentBlockSeed<'_> {
+    type Value = ContentBlock;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BlockKind {
             Text,
@@ -970,44 +1055,9 @@ impl<'de> Deserialize<'de> for ContentBlock {
             ToolCall,
         }
 
-        struct KeyStr<'de>(Cow<'de, str>);
+        struct ContentBlockVisitor<'a>(&'a mut bool);
 
-        impl<'de> Deserialize<'de> for KeyStr<'de> {
-            fn deserialize<D2: serde::Deserializer<'de>>(
-                deserializer: D2,
-            ) -> Result<Self, D2::Error> {
-                struct KeyVisitor;
-                impl<'de> serde::de::Visitor<'de> for KeyVisitor {
-                    type Value = KeyStr<'de>;
-                    fn expecting(
-                        &self,
-                        formatter: &mut std::fmt::Formatter<'_>,
-                    ) -> std::fmt::Result {
-                        formatter.write_str("a JSON object key")
-                    }
-                    fn visit_borrowed_str<E: serde::de::Error>(
-                        self,
-                        value: &'de str,
-                    ) -> Result<Self::Value, E> {
-                        Ok(KeyStr(Cow::Borrowed(value)))
-                    }
-                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                        Ok(KeyStr(Cow::Owned(value.to_owned())))
-                    }
-                    fn visit_string<E: serde::de::Error>(
-                        self,
-                        value: String,
-                    ) -> Result<Self::Value, E> {
-                        Ok(KeyStr(Cow::Owned(value)))
-                    }
-                }
-                deserializer.deserialize_str(KeyVisitor)
-            }
-        }
-
-        struct ContentBlockVisitor;
-
-        impl<'de> serde::de::Visitor<'de> for ContentBlockVisitor {
+        impl<'de> serde::de::Visitor<'de> for ContentBlockVisitor<'_> {
             type Value = ContentBlock;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1033,13 +1083,13 @@ impl<'de> Deserialize<'de> for ContentBlock {
                 let mut thought_signature: Option<Option<String>> = None;
                 let mut namespace: Option<Option<String>> = None;
 
-                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
                     match key.0.as_ref() {
                         "type" => {
                             if kind.is_some() {
                                 return Err(serde::de::Error::duplicate_field("type"));
                             }
-                            let tag = map.next_value::<KeyStr<'de>>()?;
+                            let tag = map.next_value::<WireKeyStr<'de>>()?;
                             kind = Some(match tag.0.as_ref() {
                                 "text" => BlockKind::Text,
                                 "thinking" => BlockKind::Thinking,
@@ -1131,6 +1181,7 @@ impl<'de> Deserialize<'de> for ContentBlock {
                             namespace = Some(map.next_value()?);
                         }
                         _ => {
+                            *self.0 = true;
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
@@ -1165,8 +1216,854 @@ impl<'de> Deserialize<'de> for ContentBlock {
             }
         }
 
-        deserializer.deserialize_map(ContentBlockVisitor)
+        deserializer.deserialize_map(ContentBlockVisitor(self.0))
     }
+}
+
+pub(crate) struct StandardWireDecoded {
+    pub(crate) message: Message,
+    pub(crate) unknown_fields: Option<Box<UnknownWireFields>>,
+    pub(crate) user_string_content: bool,
+    pub(crate) js_integer_zero_cost: bool,
+    content_has_unknown_keys: bool,
+}
+
+struct ContentBlocksTrackSeed<'a>(&'a mut bool);
+
+impl<'de> serde::de::DeserializeSeed<'de> for ContentBlocksTrackSeed<'_> {
+    type Value = Vec<ContentBlock>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct SeqVisitor<'a>(&'a mut bool);
+        impl<'de> serde::de::Visitor<'de> for SeqVisitor<'_> {
+            type Value = Vec<ContentBlock>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of content blocks")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut blocks = Vec::with_capacity(seq.size_hint().unwrap_or(1));
+                while let Some(block) = seq.next_element_seed(ContentBlockSeed(self.0))? {
+                    blocks.push(block);
+                }
+                Ok(blocks)
+            }
+        }
+        deserializer.deserialize_seq(SeqVisitor(self.0))
+    }
+}
+
+struct UserContentTrackSeed<'a> {
+    user_string_content: &'a mut bool,
+    content_has_unknown_keys: &'a mut bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for UserContentTrackSeed<'_> {
+    type Value = Vec<ContentBlock>;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct Visitor<'a> {
+            user_string_content: &'a mut bool,
+            content_has_unknown_keys: &'a mut bool,
+        }
+        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+            type Value = Vec<ContentBlock>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("message text or content blocks")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                *self.user_string_content = true;
+                Ok(vec![ContentBlock::Text(TextContent::new(v))])
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                *self.user_string_content = true;
+                Ok(vec![ContentBlock::Text(TextContent::new(v))])
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(1));
+                while let Some(value) =
+                    seq.next_element_seed(ContentBlockSeed(self.content_has_unknown_keys))?
+                {
+                    values.push(value);
+                }
+                Ok(values)
+            }
+        }
+        deserializer.deserialize_any(Visitor {
+            user_string_content: self.user_string_content,
+            content_has_unknown_keys: self.content_has_unknown_keys,
+        })
+    }
+}
+
+fn parse_pi_rs_wire(raw: &RawValue) -> (Option<Box<str>>, bool) {
+    struct PiRsWireVisitor;
+    impl<'de> serde::de::Visitor<'de> for PiRsWireVisitor {
+        type Value = (Option<Box<str>>, bool);
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a piRs JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut display_text: Option<Box<str>> = None;
+            let mut has_extra = false;
+            while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
+                if key.0.as_ref() == "displayText" {
+                    if let Ok(value) = map.next_value::<Option<String>>() {
+                        display_text = value.map(String::into_boxed_str);
+                    }
+                } else {
+                    has_extra = true;
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok((display_text, has_extra))
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    match serde::de::Deserializer::deserialize_map(&mut de, PiRsWireVisitor) {
+        Ok(result) if de.end().is_ok() => result,
+        _ => (None, true),
+    }
+}
+
+struct CostF64TrackSeed<'a>(&'a mut bool);
+
+impl<'de> serde::de::DeserializeSeed<'de> for CostF64TrackSeed<'_> {
+    type Value = f64;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct NumVisitor<'a>(&'a mut bool);
+        impl<'de> serde::de::Visitor<'de> for NumVisitor<'_> {
+            type Value = f64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a cost number")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(v as f64)
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(v as f64)
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                if v == 0.0 {
+                    *self.0 = true;
+                }
+                Ok(v)
+            }
+        }
+        deserializer.deserialize_any(NumVisitor(self.0))
+    }
+}
+
+struct UsageCostTrackSeed<'a>(&'a mut bool);
+
+impl<'de> serde::de::DeserializeSeed<'de> for UsageCostTrackSeed<'_> {
+    type Value = UsageCost;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct Visitor<'a>(&'a mut bool);
+        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+            type Value = UsageCost;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a UsageCost object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut total_from_provider: Option<Option<bool>> = None;
+                let mut input: Option<f64> = None;
+                let mut output: Option<f64> = None;
+                let mut cache_read: Option<f64> = None;
+                let mut cache_write: Option<f64> = None;
+                let mut total: Option<f64> = None;
+                while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "totalFromProvider" => {
+                            if total_from_provider.is_some() {
+                                return Err(serde::de::Error::duplicate_field("totalFromProvider"));
+                            }
+                            total_from_provider = Some(map.next_value()?);
+                        }
+                        "input" => {
+                            if input.is_some() {
+                                return Err(serde::de::Error::duplicate_field("input"));
+                            }
+                            input = Some(map.next_value_seed(CostF64TrackSeed(self.0))?);
+                        }
+                        "output" => {
+                            if output.is_some() {
+                                return Err(serde::de::Error::duplicate_field("output"));
+                            }
+                            output = Some(map.next_value_seed(CostF64TrackSeed(self.0))?);
+                        }
+                        "cacheRead" => {
+                            if cache_read.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cacheRead"));
+                            }
+                            cache_read = Some(map.next_value_seed(CostF64TrackSeed(self.0))?);
+                        }
+                        "cacheWrite" => {
+                            if cache_write.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cacheWrite"));
+                            }
+                            cache_write = Some(map.next_value_seed(CostF64TrackSeed(self.0))?);
+                        }
+                        "total" => {
+                            if total.is_some() {
+                                return Err(serde::de::Error::duplicate_field("total"));
+                            }
+                            total = Some(map.next_value_seed(CostF64TrackSeed(self.0))?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(UsageCost {
+                    total_from_provider: total_from_provider.flatten(),
+                    input: input.ok_or_else(|| serde::de::Error::missing_field("input"))?,
+                    output: output.ok_or_else(|| serde::de::Error::missing_field("output"))?,
+                    cache_read: cache_read
+                        .ok_or_else(|| serde::de::Error::missing_field("cacheRead"))?,
+                    cache_write: cache_write
+                        .ok_or_else(|| serde::de::Error::missing_field("cacheWrite"))?,
+                    total: total.ok_or_else(|| serde::de::Error::missing_field("total"))?,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor(self.0))
+    }
+}
+
+struct UsageTrackSeed<'a>(&'a mut bool);
+
+impl<'de> serde::de::DeserializeSeed<'de> for UsageTrackSeed<'_> {
+    type Value = Usage;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct Visitor<'a>(&'a mut bool);
+        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+            type Value = Usage;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a Usage object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut input: Option<u64> = None;
+                let mut output: Option<u64> = None;
+                let mut cache_read: Option<u64> = None;
+                let mut cache_write: Option<u64> = None;
+                let mut cache_write_1h: Option<Option<u64>> = None;
+                let mut reasoning: Option<Option<u64>> = None;
+                let mut image_output: Option<Option<u64>> = None;
+                let mut total_tokens: Option<u64> = None;
+                let mut cost: Option<UsageCost> = None;
+                while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
+                    match key.0.as_ref() {
+                        "input" => {
+                            if input.is_some() {
+                                return Err(serde::de::Error::duplicate_field("input"));
+                            }
+                            input = Some(map.next_value()?);
+                        }
+                        "output" => {
+                            if output.is_some() {
+                                return Err(serde::de::Error::duplicate_field("output"));
+                            }
+                            output = Some(map.next_value()?);
+                        }
+                        "cacheRead" => {
+                            if cache_read.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cacheRead"));
+                            }
+                            cache_read = Some(map.next_value()?);
+                        }
+                        "cacheWrite" => {
+                            if cache_write.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cacheWrite"));
+                            }
+                            cache_write = Some(map.next_value()?);
+                        }
+                        "cacheWrite1h" => {
+                            if cache_write_1h.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cacheWrite1h"));
+                            }
+                            cache_write_1h = Some(map.next_value()?);
+                        }
+                        "reasoning" => {
+                            if reasoning.is_some() {
+                                return Err(serde::de::Error::duplicate_field("reasoning"));
+                            }
+                            reasoning = Some(map.next_value()?);
+                        }
+                        "imageOutput" => {
+                            if image_output.is_some() {
+                                return Err(serde::de::Error::duplicate_field("imageOutput"));
+                            }
+                            image_output = Some(map.next_value()?);
+                        }
+                        "totalTokens" => {
+                            if total_tokens.is_some() {
+                                return Err(serde::de::Error::duplicate_field("totalTokens"));
+                            }
+                            total_tokens = Some(map.next_value()?);
+                        }
+                        "cost" => {
+                            if cost.is_some() {
+                                return Err(serde::de::Error::duplicate_field("cost"));
+                            }
+                            cost = Some(map.next_value_seed(UsageCostTrackSeed(self.0))?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(Usage {
+                    input: input.ok_or_else(|| serde::de::Error::missing_field("input"))?,
+                    output: output.ok_or_else(|| serde::de::Error::missing_field("output"))?,
+                    cache_read: cache_read
+                        .ok_or_else(|| serde::de::Error::missing_field("cacheRead"))?,
+                    cache_write: cache_write
+                        .ok_or_else(|| serde::de::Error::missing_field("cacheWrite"))?,
+                    cache_write_1h: cache_write_1h.flatten(),
+                    reasoning: reasoning.flatten(),
+                    image_output: image_output.flatten(),
+                    total_tokens: total_tokens
+                        .ok_or_else(|| serde::de::Error::missing_field("totalTokens"))?,
+                    cost: cost.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor(self.0))
+    }
+}
+
+struct OrderedSectionsField(Vec<(String, Option<String>)>);
+
+impl<'de> Deserialize<'de> for OrderedSectionsField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::serde_support::ordered_sections::deserialize(deserializer).map(Self)
+    }
+}
+
+struct StandardUserWireVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StandardUserWireVisitor {
+    type Value = StandardWireDecoded;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a user message object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut content: Option<Vec<ContentBlock>> = None;
+        let mut timestamp_ms: Option<i64> = None;
+        let mut display_text: Option<Box<str>> = None;
+        let mut unknown_fields: Option<Box<UnknownWireFields>> = None;
+        let mut user_string_content = false;
+        let mut content_has_unknown_keys = false;
+
+        while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
+            match key.0.as_ref() {
+                "role" => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                "content" => {
+                    if content.is_some() {
+                        return Err(serde::de::Error::duplicate_field("content"));
+                    }
+                    content = Some(map.next_value_seed(UserContentTrackSeed {
+                        user_string_content: &mut user_string_content,
+                        content_has_unknown_keys: &mut content_has_unknown_keys,
+                    })?);
+                }
+                "timestamp" => {
+                    if timestamp_ms.is_some() {
+                        return Err(serde::de::Error::duplicate_field("timestamp"));
+                    }
+                    timestamp_ms = Some(map.next_value()?);
+                }
+                "displayText" => {
+                    display_text = map
+                        .next_value::<Option<String>>()?
+                        .map(String::into_boxed_str);
+                }
+                "piRs" => {
+                    let raw_pi_rs: &'de RawValue = map.next_value()?;
+                    let (found_display, has_extra) = parse_pi_rs_wire(raw_pi_rs);
+                    if let Some(found) = found_display {
+                        display_text = Some(found);
+                    }
+                    if has_extra {
+                        unknown_fields
+                            .get_or_insert_with(|| Box::new(UnknownWireFields::new()))
+                            .insert("piRs".into(), raw_pi_rs.to_owned());
+                    }
+                }
+                _ => {
+                    let value: &'de RawValue = map.next_value()?;
+                    unknown_fields
+                        .get_or_insert_with(|| Box::new(UnknownWireFields::new()))
+                        .insert(key.0.into_owned().into_boxed_str(), value.to_owned());
+                }
+            }
+        }
+
+        Ok(StandardWireDecoded {
+            message: Message::user(UserMessage {
+                content: content.ok_or_else(|| serde::de::Error::missing_field("content"))?,
+                timestamp_ms: timestamp_ms.unwrap_or(0),
+                display_text,
+            }),
+            unknown_fields,
+            user_string_content,
+            js_integer_zero_cost: false,
+            content_has_unknown_keys,
+        })
+    }
+}
+
+struct StandardAssistantWireVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StandardAssistantWireVisitor {
+    type Value = StandardWireDecoded;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an assistant message object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut duration_ms: Option<Option<u64>> = None;
+        let mut ttft_ms: Option<Option<u64>> = None;
+        let mut thinking_level: Option<Option<crate::ThinkingLevel>> = None;
+        let mut provider_thinking_level: Option<Option<String>> = None;
+        let mut content: Option<Vec<ContentBlock>> = None;
+        let mut api: Option<String> = None;
+        let mut provider: Option<ProviderId> = None;
+        let mut model: Option<ModelId> = None;
+        let mut response_model: Option<Option<String>> = None;
+        let mut response_id: Option<Option<String>> = None;
+        let mut diagnostics: Option<Option<Vec<Arc<RawValue>>>> = None;
+        let mut usage: Option<Usage> = None;
+        let mut stop_reason: Option<StopReason> = None;
+        let mut error_message: Option<Option<String>> = None;
+        let mut deferred: Option<Option<Box<DeferredHandle>>> = None;
+        let mut raw_stop_reason: Option<Option<String>> = None;
+        let mut end_turn: Option<Option<bool>> = None;
+        let mut timestamp_ms: Option<i64> = None;
+        let mut unknown_fields: Option<Box<UnknownWireFields>> = None;
+        let mut content_has_unknown_keys = false;
+        let mut saw_float_zero_cost = false;
+
+        while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
+            match key.0.as_ref() {
+                "role" => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                "durationMs" => {
+                    if duration_ms.is_some() {
+                        return Err(serde::de::Error::duplicate_field("durationMs"));
+                    }
+                    duration_ms = Some(map.next_value()?);
+                }
+                "ttftMs" => {
+                    if ttft_ms.is_some() {
+                        return Err(serde::de::Error::duplicate_field("ttftMs"));
+                    }
+                    ttft_ms = Some(map.next_value()?);
+                }
+                "thinkingLevel" => {
+                    if thinking_level.is_some() {
+                        return Err(serde::de::Error::duplicate_field("thinkingLevel"));
+                    }
+                    thinking_level = Some(map.next_value()?);
+                }
+                "providerThinkingLevel" => {
+                    if provider_thinking_level.is_some() {
+                        return Err(serde::de::Error::duplicate_field("providerThinkingLevel"));
+                    }
+                    provider_thinking_level = Some(map.next_value()?);
+                }
+                "content" => {
+                    if content.is_some() {
+                        return Err(serde::de::Error::duplicate_field("content"));
+                    }
+                    content = Some(
+                        map.next_value_seed(ContentBlocksTrackSeed(&mut content_has_unknown_keys))?,
+                    );
+                }
+                "api" => {
+                    if api.is_some() {
+                        return Err(serde::de::Error::duplicate_field("api"));
+                    }
+                    api = Some(map.next_value()?);
+                }
+                "provider" => {
+                    if provider.is_some() {
+                        return Err(serde::de::Error::duplicate_field("provider"));
+                    }
+                    provider = Some(map.next_value()?);
+                }
+                "model" => {
+                    if model.is_some() {
+                        return Err(serde::de::Error::duplicate_field("model"));
+                    }
+                    model = Some(map.next_value()?);
+                }
+                "responseModel" => {
+                    if response_model.is_some() {
+                        return Err(serde::de::Error::duplicate_field("responseModel"));
+                    }
+                    response_model = Some(map.next_value()?);
+                }
+                "responseId" => {
+                    if response_id.is_some() {
+                        return Err(serde::de::Error::duplicate_field("responseId"));
+                    }
+                    response_id = Some(map.next_value()?);
+                }
+                "diagnostics" => {
+                    if diagnostics.is_some() {
+                        return Err(serde::de::Error::duplicate_field("diagnostics"));
+                    }
+                    diagnostics = Some(map.next_value()?);
+                }
+                "usage" => {
+                    if usage.is_some() {
+                        return Err(serde::de::Error::duplicate_field("usage"));
+                    }
+                    usage = Some(map.next_value_seed(UsageTrackSeed(&mut saw_float_zero_cost))?);
+                }
+                "stopReason" => {
+                    if stop_reason.is_some() {
+                        return Err(serde::de::Error::duplicate_field("stopReason"));
+                    }
+                    stop_reason = Some(map.next_value()?);
+                }
+                "errorMessage" => {
+                    if error_message.is_some() {
+                        return Err(serde::de::Error::duplicate_field("errorMessage"));
+                    }
+                    error_message = Some(map.next_value()?);
+                }
+                "deferred" => {
+                    if deferred.is_some() {
+                        return Err(serde::de::Error::duplicate_field("deferred"));
+                    }
+                    deferred = Some(map.next_value()?);
+                }
+                "rawStopReason" => {
+                    if raw_stop_reason.is_some() {
+                        return Err(serde::de::Error::duplicate_field("rawStopReason"));
+                    }
+                    raw_stop_reason = Some(map.next_value()?);
+                }
+                "endTurn" => {
+                    if end_turn.is_some() {
+                        return Err(serde::de::Error::duplicate_field("endTurn"));
+                    }
+                    end_turn = Some(map.next_value()?);
+                }
+                "timestamp" => {
+                    if timestamp_ms.is_some() {
+                        return Err(serde::de::Error::duplicate_field("timestamp"));
+                    }
+                    timestamp_ms = Some(map.next_value()?);
+                }
+                _ => {
+                    let value: &'de RawValue = map.next_value()?;
+                    unknown_fields
+                        .get_or_insert_with(|| Box::new(UnknownWireFields::new()))
+                        .insert(key.0.into_owned().into_boxed_str(), value.to_owned());
+                }
+            }
+        }
+
+        let has_usage = usage.is_some();
+        Ok(StandardWireDecoded {
+            message: Message::assistant(AssistantMessage {
+                duration_ms: duration_ms.flatten(),
+                ttft_ms: ttft_ms.flatten(),
+                thinking_level: thinking_level.flatten(),
+                provider_thinking_level: provider_thinking_level.flatten(),
+                content: content.ok_or_else(|| serde::de::Error::missing_field("content"))?,
+                api: api.ok_or_else(|| serde::de::Error::missing_field("api"))?,
+                provider: provider.ok_or_else(|| serde::de::Error::missing_field("provider"))?,
+                model: model.ok_or_else(|| serde::de::Error::missing_field("model"))?,
+                response_model: response_model.flatten(),
+                response_id: response_id.flatten(),
+                diagnostics: diagnostics.flatten(),
+                usage: usage.ok_or_else(|| serde::de::Error::missing_field("usage"))?,
+                stop_reason: stop_reason
+                    .ok_or_else(|| serde::de::Error::missing_field("stopReason"))?,
+                error_message: error_message.flatten(),
+                deferred: deferred.flatten(),
+                raw_stop_reason: raw_stop_reason.flatten(),
+                end_turn: end_turn.flatten(),
+                timestamp_ms: timestamp_ms
+                    .ok_or_else(|| serde::de::Error::missing_field("timestamp"))?,
+            }),
+            unknown_fields,
+            user_string_content: false,
+            js_integer_zero_cost: has_usage && !saw_float_zero_cost,
+            content_has_unknown_keys,
+        })
+    }
+}
+
+struct StandardToolResultWireVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StandardToolResultWireVisitor {
+    type Value = StandardWireDecoded;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a toolResult message object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut duration_ms: Option<Option<u64>> = None;
+        let mut tool_call_id: Option<ToolCallId> = None;
+        let mut tool_name: Option<String> = None;
+        let mut content: Option<Vec<ContentBlock>> = None;
+        let mut details: Option<Option<Arc<RawValue>>> = None;
+        let mut usage: Option<Option<Box<Usage>>> = None;
+        let mut added_tool_names: Option<Option<Vec<String>>> = None;
+        let mut is_error: Option<bool> = None;
+        let mut timestamp_ms: Option<i64> = None;
+        let mut unknown_fields: Option<Box<UnknownWireFields>> = None;
+        let mut content_has_unknown_keys = false;
+
+        while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
+            match key.0.as_ref() {
+                "role" => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                "durationMs" => {
+                    if duration_ms.is_some() {
+                        return Err(serde::de::Error::duplicate_field("durationMs"));
+                    }
+                    duration_ms = Some(map.next_value()?);
+                }
+                "toolCallId" => {
+                    if tool_call_id.is_some() {
+                        return Err(serde::de::Error::duplicate_field("toolCallId"));
+                    }
+                    tool_call_id = Some(map.next_value()?);
+                }
+                "toolName" => {
+                    if tool_name.is_some() {
+                        return Err(serde::de::Error::duplicate_field("toolName"));
+                    }
+                    tool_name = Some(map.next_value()?);
+                }
+                "content" => {
+                    if content.is_some() {
+                        return Err(serde::de::Error::duplicate_field("content"));
+                    }
+                    content = Some(
+                        map.next_value_seed(ContentBlocksTrackSeed(&mut content_has_unknown_keys))?,
+                    );
+                }
+                "details" => {
+                    if details.is_some() {
+                        return Err(serde::de::Error::duplicate_field("details"));
+                    }
+                    details = Some(map.next_value()?);
+                }
+                "usage" => {
+                    if usage.is_some() {
+                        return Err(serde::de::Error::duplicate_field("usage"));
+                    }
+                    usage = Some(map.next_value()?);
+                }
+                "addedToolNames" => {
+                    if added_tool_names.is_some() {
+                        return Err(serde::de::Error::duplicate_field("addedToolNames"));
+                    }
+                    added_tool_names = Some(map.next_value()?);
+                }
+                "isError" => {
+                    if is_error.is_some() {
+                        return Err(serde::de::Error::duplicate_field("isError"));
+                    }
+                    is_error = Some(map.next_value()?);
+                }
+                "timestamp" => {
+                    if timestamp_ms.is_some() {
+                        return Err(serde::de::Error::duplicate_field("timestamp"));
+                    }
+                    timestamp_ms = Some(map.next_value()?);
+                }
+                _ => {
+                    let value: &'de RawValue = map.next_value()?;
+                    unknown_fields
+                        .get_or_insert_with(|| Box::new(UnknownWireFields::new()))
+                        .insert(key.0.into_owned().into_boxed_str(), value.to_owned());
+                }
+            }
+        }
+
+        Ok(StandardWireDecoded {
+            message: Message::tool_result(ToolResultMessage {
+                duration_ms: duration_ms.flatten(),
+                tool_call_id: tool_call_id
+                    .ok_or_else(|| serde::de::Error::missing_field("toolCallId"))?,
+                tool_name: tool_name.ok_or_else(|| serde::de::Error::missing_field("toolName"))?,
+                content: content.ok_or_else(|| serde::de::Error::missing_field("content"))?,
+                details: details.flatten(),
+                usage: usage.flatten(),
+                added_tool_names: added_tool_names.flatten(),
+                is_error: is_error.ok_or_else(|| serde::de::Error::missing_field("isError"))?,
+                timestamp_ms: timestamp_ms
+                    .ok_or_else(|| serde::de::Error::missing_field("timestamp"))?,
+            }),
+            unknown_fields,
+            user_string_content: false,
+            js_integer_zero_cost: false,
+            content_has_unknown_keys,
+        })
+    }
+}
+
+struct StandardSystemWireVisitor;
+
+impl<'de> serde::de::Visitor<'de> for StandardSystemWireVisitor {
+    type Value = StandardWireDecoded;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a system message object")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut content: Option<Vec<ContentBlock>> = None;
+        let mut sections: Option<Vec<(String, Option<String>)>> = None;
+        let mut tools_added: Option<Option<Vec<crate::ToolDeclaration>>> = None;
+        let mut tools_removed: Option<Option<Vec<crate::ToolReference>>> = None;
+        let mut timestamp_ms: Option<i64> = None;
+        let mut unknown_fields: Option<Box<UnknownWireFields>> = None;
+        let mut ignored_string_content = false;
+        let mut content_has_unknown_keys = false;
+
+        while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
+            match key.0.as_ref() {
+                "role" => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+                "content" => {
+                    if content.is_some() {
+                        return Err(serde::de::Error::duplicate_field("content"));
+                    }
+                    content = Some(map.next_value_seed(UserContentTrackSeed {
+                        user_string_content: &mut ignored_string_content,
+                        content_has_unknown_keys: &mut content_has_unknown_keys,
+                    })?);
+                }
+                "sections" => {
+                    if sections.is_some() {
+                        return Err(serde::de::Error::duplicate_field("sections"));
+                    }
+                    sections = Some(map.next_value::<OrderedSectionsField>()?.0);
+                }
+                "toolsAdded" => {
+                    if tools_added.is_some() {
+                        return Err(serde::de::Error::duplicate_field("toolsAdded"));
+                    }
+                    tools_added = Some(map.next_value()?);
+                }
+                "toolsRemoved" => {
+                    if tools_removed.is_some() {
+                        return Err(serde::de::Error::duplicate_field("toolsRemoved"));
+                    }
+                    tools_removed = Some(map.next_value()?);
+                }
+                "timestamp" => {
+                    if timestamp_ms.is_some() {
+                        return Err(serde::de::Error::duplicate_field("timestamp"));
+                    }
+                    timestamp_ms = Some(map.next_value()?);
+                }
+                _ => {
+                    let value: &'de RawValue = map.next_value()?;
+                    unknown_fields
+                        .get_or_insert_with(|| Box::new(UnknownWireFields::new()))
+                        .insert(key.0.into_owned().into_boxed_str(), value.to_owned());
+                }
+            }
+        }
+
+        Ok(StandardWireDecoded {
+            message: Message::system(SystemMessage {
+                content: content.ok_or_else(|| serde::de::Error::missing_field("content"))?,
+                sections: sections.unwrap_or_default(),
+                tools_added: tools_added.flatten(),
+                tools_removed: tools_removed.flatten(),
+                timestamp_ms: timestamp_ms
+                    .ok_or_else(|| serde::de::Error::missing_field("timestamp"))?,
+            }),
+            unknown_fields,
+            user_string_content: false,
+            js_integer_zero_cost: false,
+            content_has_unknown_keys,
+        })
+    }
+}
+
+fn extract_raw_content_field(raw: &RawValue) -> Result<Option<Box<RawValue>>, serde_json::Error> {
+    struct ContentFieldVisitor;
+    impl<'de> serde::de::Visitor<'de> for ContentFieldVisitor {
+        type Value = Option<Box<RawValue>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a message JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(key) = map.next_key::<WireKeyStr<'de>>()? {
+                if key.0.as_ref() == "content" {
+                    let value: &'de RawValue = map.next_value()?;
+                    found = Some(value.to_owned());
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    de.disable_recursion_limit();
+    let result = serde::de::Deserializer::deserialize_map(&mut de, ContentFieldVisitor)?;
+    de.end()?;
+    Ok(result)
 }
 
 /// Semantic phase of an assistant text block: interim pre-tool commentary vs.

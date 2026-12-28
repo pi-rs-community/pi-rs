@@ -1624,3 +1624,93 @@ async fn skill_manage_rejects_intermediate_symlinks_and_respects_explicit_scope(
     );
     assert!(proj_skill_dir.join("SKILL.md").exists());
 }
+
+#[test]
+fn load_with_watched_paths_discovers_parallel_catalog_deterministically_and_captures_stamps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("workspace");
+    let agent = tmp.path().join("agent");
+    let skills_root = tmp.path().join("skills-lib");
+    let missing_root = tmp.path().join("does-not-exist");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::create_dir_all(&skills_root).unwrap();
+
+    // Populate 80 skills across 16 category directories (exercises parallel discovery + parsing).
+    for idx in 0..80 {
+        let dir = skills_root
+            .join(format!("cat-{:02}", idx % 16))
+            .join(format!("skill-{idx:04}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!(
+                "---\nname: skill-{idx:04}\ndescription: Parallel test skill {idx}\n---\n\nBody {idx}\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    // Add an ignored skill inside a subdir with .gitignore to ensure ignore rules still hold.
+    let ignored_cat = skills_root.join("cat-00");
+    std::fs::write(ignored_cat.join(".gitignore"), "ignored-skill/\n").unwrap();
+    let ignored_dir = ignored_cat.join("ignored-skill");
+    std::fs::create_dir_all(&ignored_dir).unwrap();
+    std::fs::write(
+        ignored_dir.join("SKILL.md"),
+        "---\nname: ignored-skill\ndescription: Should be ignored\n---\nbody\n",
+    )
+    .unwrap();
+
+    // Add a deeply nested empty directory (depth 5) to ensure watched paths track arbitrary depth.
+    let deep_empty = skills_root.join("z-deep/a/b/c/d");
+    std::fs::create_dir_all(&deep_empty).unwrap();
+
+    let mut options = SkillLoaderOptions::new(&cwd, &agent);
+    options.include_defaults = false;
+    options.additional_paths = vec![skills_root.clone(), missing_root.clone()];
+
+    let (catalog, watched) = SkillCatalog::load_with_watched_paths(&options);
+    assert_eq!(catalog.skills().len(), 80);
+    assert!(!catalog.skills().iter().any(|s| s.name == "ignored-skill"));
+
+    // Deterministic ordering: sorted by cat-00..cat-15, then skill-XXXX within each category.
+    let names: Vec<&str> = catalog.skills().iter().map(|s| s.name.as_str()).collect();
+    let second = SkillCatalog::load(&options);
+    let second_names: Vec<&str> = second.skills().iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, second_names);
+
+    // Watched paths must include missing root (None), root & deep empty dir (Some), and all 80 SKILL.md files (Some).
+    assert!(
+        watched
+            .iter()
+            .any(|w| w.path == missing_root && w.stamp.is_none()),
+        "missing root must be recorded with stamp=None"
+    );
+    assert!(
+        watched
+            .iter()
+            .any(|w| w.path == skills_root && w.stamp.is_some()),
+        "skills root must be recorded with stamp=Some"
+    );
+    assert!(
+        watched
+            .iter()
+            .any(|w| w.path == deep_empty && w.stamp.is_some()),
+        "deep empty dir must be recorded with stamp=Some"
+    );
+    assert!(
+        watched
+            .iter()
+            .any(|w| w.path == ignored_cat.join(".gitignore") && w.stamp.is_some()),
+        "loaded .gitignore must be watched"
+    );
+    for skill in catalog.skills() {
+        let path = skill.file_path().unwrap();
+        assert!(
+            watched.iter().any(|w| w.path == path && w.stamp.is_some()),
+            "loaded skill file must be watched: {}",
+            path.display()
+        );
+    }
+}

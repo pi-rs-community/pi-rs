@@ -11,11 +11,11 @@ pub mod tools;
 
 pub use catalog::{
     SkillActivityObserver, SkillCatalog, SkillCollision, SkillDiagnostic, SkillDiagnosticKind,
-    SkillDiscoveryMode, SkillInfo, SkillLoaderOptions, SkillOrigin, SkillOverridePatterns,
-    SkillPathEntry, SkillPrecedenceTier, SkillPromptEntry, SkillPromptProjection,
-    SkillPromptProjector, SkillPromptSelection, SkillPromptText, SkillSourceInput, SourcedSkill,
-    SourcedSkillCatalog, SourcedSkillDiagnostic, load_sourced_skills, render_skill_prompt_options,
-    skill_roots,
+    SkillDiscoveryMode, SkillFileStamp, SkillInfo, SkillLoaderOptions, SkillOrigin,
+    SkillOverridePatterns, SkillPathEntry, SkillPrecedenceTier, SkillPromptEntry,
+    SkillPromptProjection, SkillPromptProjector, SkillPromptSelection, SkillPromptText,
+    SkillSourceInput, SkillWatchedPath, SourcedSkill, SourcedSkillCatalog, SourcedSkillDiagnostic,
+    load_sourced_skills, render_skill_prompt_options, skill_roots,
 };
 pub use frontmatter::FRONTMATTER_PREFIX_BYTES;
 pub use pi_core::glob_overrides::{

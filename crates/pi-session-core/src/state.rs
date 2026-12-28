@@ -143,7 +143,6 @@ pub struct SessionState {
     record_ids: HashSet<String>,
     arena: EntryArena,
     entries: Vec<SharedSessionRecord>,
-    entries_by_id: HashMap<String, usize>,
     records: Vec<SharedLaneRecord>,
     records_by_operation: HashMap<String, Vec<usize>>,
     open_operation_indices: HashMap<String, Vec<usize>>,
@@ -225,7 +224,6 @@ impl Default for SessionState {
             record_ids: HashSet::new(),
             arena: EntryArena::default(),
             entries: Vec::new(),
-            entries_by_id: HashMap::new(),
             records: Vec::new(),
             records_by_operation: HashMap::new(),
             open_operation_indices: HashMap::new(),
@@ -280,7 +278,6 @@ impl SessionState {
             record_ids: HashSet::with_capacity(record_capacity),
             arena: EntryArena::with_capacity(entry_capacity),
             entries: Vec::with_capacity(entry_capacity),
-            entries_by_id: HashMap::with_capacity(entry_capacity),
             records: Vec::with_capacity(record_capacity),
             log: Vec::with_capacity(mutations),
             ..Self::default()
@@ -368,7 +365,7 @@ impl SessionState {
 
     pub(crate) fn validate_target(&self, target: Option<&str>) -> Result<(), HistoryError> {
         if let Some(id) = target
-            && !self.entries_by_id.contains_key(id)
+            && !self.arena.contains_wire_id(id)
         {
             return Err(HistoryError::NotFound(id.to_string()));
         }
@@ -376,7 +373,7 @@ impl SessionState {
     }
 
     pub(crate) fn validate_unused_id(&self, id: &str) -> Result<(), HistoryError> {
-        if self.entries_by_id.contains_key(id)
+        if self.arena.contains_wire_id(id)
             || (!self.record_ids.is_empty() && self.record_ids.contains(id))
         {
             return Err(HistoryError::AlreadyExists(id.to_string()));
@@ -442,7 +439,7 @@ impl SessionState {
                 .entries
                 .last()
                 .is_some_and(|entry| entry.id == *parent_id)
-            && !self.entries_by_id.contains_key(parent_id)
+            && !self.arena.contains_wire_id(parent_id)
         {
             return Err(HistoryError::InvalidEntry(format!(
                 "entry {} references missing parent {parent_id}",
@@ -499,11 +496,10 @@ impl SessionState {
                 )));
             }
 
-            let target_exists = |id: &str| {
-                self.entries_by_id.contains_key(id) || transaction_entry_ids.contains(id)
-            };
+            let target_exists =
+                |id: &str| self.arena.contains_wire_id(id) || transaction_entry_ids.contains(id);
             let validate_unused_id = |id: &str| {
-                if self.entries_by_id.contains_key(id)
+                if self.arena.contains_wire_id(id)
                     || self.record_ids.contains(id)
                     || transaction_ids.contains(id)
                 {
@@ -620,9 +616,9 @@ impl SessionState {
                         })
                         .find(|candidate| candidate.id == id)
                         .or_else(|| {
-                            self.entries_by_id
-                                .get(id)
-                                .map(|index| &self.entries[*index])
+                            self.arena
+                                .lookup(id)
+                                .map(|entry_id| &self.entries[entry_id.index()])
                         })
                         .ok_or_else(|| HistoryError::NotFound(id.into()))?;
                     path.push(candidate.clone());
@@ -698,7 +694,7 @@ impl SessionState {
                 .entries
                 .last()
                 .is_some_and(|entry| entry.id == *parent_id)
-            && !self.entries_by_id.contains_key(parent_id)
+            && !self.arena.contains_wire_id(parent_id)
         {
             return Err(HistoryError::InvalidEntry(format!(
                 "entry {} references missing parent {parent_id}",
@@ -706,21 +702,13 @@ impl SessionState {
             )));
         }
         if needs_ancestry_validation(record.entry.as_ref()) {
-            if self.entries_by_id.contains_key(&record.id) {
+            if self.arena.contains_wire_id(&record.id) {
                 return Err(HistoryError::AlreadyExists(record.id.clone()));
             }
             let branch = self.branch_entries_at(record.parent_id.as_deref())?;
             validate_entry_ancestry(&record, &branch)?;
         }
-        let entry_index = self.entries.len();
-        match self.entries_by_id.entry(record.id.clone()) {
-            std::collections::hash_map::Entry::Occupied(_) => {
-                return Err(HistoryError::AlreadyExists(record.id.clone()));
-            }
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(entry_index);
-            }
-        }
+        let entry_index = self.arena.try_insert(Arc::clone(&record))?.index();
         self.sequence = seq;
         if is_conversation_entry(record.entry.as_ref()) {
             self.has_conversation = true;
@@ -752,7 +740,6 @@ impl SessionState {
                 None => pointer.leaf_id = Some(record.id.clone()),
             }
         }
-        self.arena.insert(Arc::clone(&record));
         self.entries.push(record);
         self.log.push(StoredLogItem::Entry {
             seq,
@@ -774,7 +761,6 @@ impl SessionState {
             self.add_usage(&SessionUsage::from(usage));
         }
         let entry_index = self.entries.len();
-        let entry_id = record.id.clone();
         if let Some(lane) = &lane {
             if lane == MAIN_LANE
                 && matches!(record.entry.as_ref(), SessionEntry::ActiveToolsChange(_))
@@ -792,13 +778,12 @@ impl SessionState {
                     .expect("validated mutation lane must remain present")
             };
             match &mut pointer.leaf_id {
-                Some(existing) => existing.clone_from(&entry_id),
-                None => pointer.leaf_id = Some(entry_id.clone()),
+                Some(existing) => existing.clone_from(&record.id),
+                None => pointer.leaf_id = Some(record.id.clone()),
             }
         }
         self.arena.insert(Arc::clone(&record));
         self.entries.push(record);
-        self.entries_by_id.insert(entry_id, entry_index);
         self.log.push(StoredLogItem::Entry {
             seq,
             entry_index,
@@ -1978,19 +1963,20 @@ impl SessionState {
     }
 
     fn entry_by_id(&self, id: &str) -> Option<&SharedSessionRecord> {
-        self.entries_by_id
-            .get(id)
-            .and_then(|index| self.entries.get(*index))
+        self.arena
+            .lookup(id)
+            .and_then(|entry_id| self.entries.get(entry_id.index()))
     }
 
     fn walk_to_root<'a>(
         &'a self,
         start: &str,
     ) -> Result<Vec<&'a SharedSessionRecord>, HistoryError> {
-        let mut idx = *self
-            .entries_by_id
-            .get(start)
-            .ok_or_else(|| HistoryError::NotFound(start.to_string()))?;
+        let mut idx = self
+            .arena
+            .lookup(start)
+            .ok_or_else(|| HistoryError::NotFound(start.to_string()))?
+            .index();
         let mut path = Vec::with_capacity(idx + 1);
         loop {
             let entry = &self.entries[idx];
@@ -2182,7 +2168,7 @@ mod tests {
             })
             .unwrap();
 
-        let entry_index = *state.entries_by_id.get("entry").unwrap();
+        let entry_index = state.arena.lookup("entry").unwrap().index();
         let log_entry_index = match &state.log[0] {
             StoredLogItem::Entry { entry_index, .. } => *entry_index,
             _ => panic!("expected entry log item"),

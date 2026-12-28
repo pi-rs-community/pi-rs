@@ -108,6 +108,30 @@ impl EntryArena {
     }
 
     #[inline]
+    pub(crate) fn contains_wire_id(&self, wire_id: &str) -> bool {
+        self.by_wire_id.contains_key(wire_id)
+    }
+
+    #[inline]
+    pub(crate) fn try_insert(
+        &mut self,
+        record: SharedSessionRecord,
+    ) -> Result<EntryId, HistoryError> {
+        let next_idx = u32::try_from(self.nodes.len()).expect("session entry arena exceeded u32");
+        let id = EntryId(next_idx);
+        match self.by_wire_id.entry(record.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(HistoryError::AlreadyExists(record.id.clone()));
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(id);
+            }
+        }
+        self.push_node(id, record);
+        Ok(id)
+    }
+
+    #[inline]
     pub fn node(&self, id: EntryId) -> Option<&ArenaNode> {
         self.nodes.get(id.index())
     }
@@ -125,7 +149,12 @@ impl EntryArena {
     pub(crate) fn insert(&mut self, record: SharedSessionRecord) -> EntryId {
         let next_idx = u32::try_from(self.nodes.len()).expect("session entry arena exceeded u32");
         let id = EntryId(next_idx);
+        self.by_wire_id.insert(record.id.clone(), id);
+        self.push_node(id, record);
+        id
+    }
 
+    fn push_node(&mut self, id: EntryId, record: SharedSessionRecord) {
         let parent = record.parent_id.as_deref().and_then(|parent_wire| {
             if let Some(last) = self.nodes.last()
                 && last.record.id == parent_wire
@@ -226,7 +255,6 @@ impl EntryArena {
             | SessionEntry::Custom(_) => {}
         }
 
-        self.by_wire_id.insert(record.id.clone(), id);
         self.nodes.push(ArenaNode {
             id,
             parent,
@@ -237,7 +265,6 @@ impl EntryArena {
             has_branch_context_edit,
             checkpoint_index,
         });
-        id
     }
 
     #[inline]

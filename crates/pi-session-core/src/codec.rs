@@ -1283,7 +1283,11 @@ fn try_decode_fast_message_entry(line: &[u8]) -> Option<SessionMutation> {
                         if message.is_some() {
                             return Ok(None);
                         }
-                        message = Some(map.next_value::<AgentMessage>()?);
+                        let raw_message = map.next_value::<&'de RawValue>()?;
+                        message = Some(
+                            AgentMessage::from_borrowed_raw_value(raw_message)
+                                .map_err(serde::de::Error::custom)?,
+                        );
                     }
                     "terminate" => {
                         if saw_terminate {

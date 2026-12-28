@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use pi_contract::{AgentPluginContext, BeforeAgentStartEvent};
 use pi_core::{
@@ -14,11 +15,61 @@ use pi_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::frontmatter::{ParsedSkillDocument, load_skill_body, load_skill_metadata};
+use crate::frontmatter::{ParsedSkillDocument, load_skill_body, load_skill_metadata_with_stamp};
 
 const CONFIG_DIR_NAME: &str = ".pi";
 const AGENTS_DIR_NAME: &str = ".agents";
 const IGNORE_FILE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".fdignore"];
+const PARALLEL_SKILL_DISCOVER_MIN_DIRS: usize = 4;
+const MAX_SKILL_DISCOVER_WORKERS: usize = 8;
+const PARALLEL_SKILL_LOAD_MIN_FILES: usize = 32;
+const SKILL_LOAD_TILE_SIZE: usize = 16;
+const MAX_SKILL_LOAD_WORKERS: usize = 8;
+
+/// Cross-platform filesystem stamp `(dev, ino, mtime_ns, size)` captured during skill discovery
+/// so caches can validate freshness without re-traversing the directory tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillFileStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime_ns: u128,
+    pub size: u64,
+}
+
+impl SkillFileStamp {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        Self {
+            dev,
+            ino,
+            mtime_ns,
+            size: meta.len(),
+        }
+    }
+
+    pub fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self::from_metadata(&meta))
+    }
+}
+
+/// One path probed or visited during [`SkillCatalog::load_with_watched_paths`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillWatchedPath {
+    pub path: PathBuf,
+    pub stamp: Option<SkillFileStamp>,
+}
 
 static NEXT_CATALOG_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -489,7 +540,7 @@ pub trait SkillPromptProjector: Send + Sync {
 impl SkillCatalog {
     pub fn load(options: &SkillLoaderOptions) -> Self {
         let entries = resolve_skill_entries(options);
-        let (skills, diagnostics, command_sources) = load_skill_entries(&entries);
+        let (skills, diagnostics, command_sources, _) = load_skill_entries_inner(&entries, false);
         let lazy_bodies = (0..skills.len()).map(|_| OnceLock::new()).collect();
         Self {
             revision: next_catalog_revision(),
@@ -498,6 +549,23 @@ impl SkillCatalog {
             diagnostics: Arc::new(diagnostics),
             command_sources: Arc::new(command_sources),
         }
+    }
+
+    /// Discovers and loads skills while capturing metadata stamps for every probed root,
+    /// traversed directory, loaded ignore file, and loaded skill file in the same pass.
+    pub fn load_with_watched_paths(options: &SkillLoaderOptions) -> (Self, Vec<SkillWatchedPath>) {
+        let entries = resolve_skill_entries(options);
+        let (skills, diagnostics, command_sources, watched) =
+            load_skill_entries_inner(&entries, true);
+        let lazy_bodies = (0..skills.len()).map(|_| OnceLock::new()).collect();
+        let catalog = Self {
+            revision: next_catalog_revision(),
+            skills: Arc::new(skills),
+            lazy_bodies: Arc::new(lazy_bodies),
+            diagnostics: Arc::new(diagnostics),
+            command_sources: Arc::new(command_sources),
+        };
+        (catalog, watched)
     }
 
     pub fn from_skills(skills: impl IntoIterator<Item = SkillInfo>) -> Self {
@@ -925,12 +993,27 @@ pub(crate) fn load_skill_entries(
     Vec<SkillDiagnostic>,
     HashMap<PathBuf, pi_contract::CommandSourceInfo>,
 ) {
+    let (skills, diagnostics, command_sources, _) = load_skill_entries_inner(entries, false);
+    (skills, diagnostics, command_sources)
+}
+
+#[allow(clippy::type_complexity)]
+fn load_skill_entries_inner(
+    entries: &[SkillPathEntry],
+    collect_watched: bool,
+) -> (
+    Vec<SkillInfo>,
+    Vec<SkillDiagnostic>,
+    HashMap<PathBuf, pi_contract::CommandSourceInfo>,
+    Vec<SkillWatchedPath>,
+) {
     let mut skills = Vec::new();
     let mut diagnostics = Vec::new();
     let mut command_sources = HashMap::new();
     let mut names = HashMap::<String, PathBuf>::new();
     let mut real_paths = HashSet::new();
     let mut disabled_auto_paths = HashSet::new();
+    let mut watched = Vec::new();
     for entry in entries {
         collect_skill_entry(
             entry,
@@ -940,11 +1023,17 @@ pub(crate) fn load_skill_entries(
             &mut names,
             &mut real_paths,
             &mut disabled_auto_paths,
+            collect_watched.then_some(&mut watched),
         );
     }
-    (skills, diagnostics, command_sources)
+    if collect_watched && watched.len() > 1 {
+        let mut seen = HashSet::with_capacity(watched.len());
+        watched.retain(|item| seen.insert(item.path.clone()));
+    }
+    (skills, diagnostics, command_sources, watched)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_skill_entry(
     entry: &SkillPathEntry,
     skills: &mut Vec<SkillInfo>,
@@ -953,11 +1042,18 @@ fn collect_skill_entry(
     names: &mut HashMap<String, PathBuf>,
     real_paths: &mut HashSet<PathBuf>,
     disabled_auto_paths: &mut HashSet<PathBuf>,
+    mut watched: Option<&mut Vec<SkillWatchedPath>>,
 ) {
     let root = &entry.path;
     let metadata = match std::fs::metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(watched) = watched.as_deref_mut() {
+                watched.push(SkillWatchedPath {
+                    path: root.clone(),
+                    stamp: None,
+                });
+            }
             if entry.report_missing {
                 diagnostics.push(SkillDiagnostic {
                     kind: SkillDiagnosticKind::Warning,
@@ -969,6 +1065,12 @@ fn collect_skill_entry(
             return;
         }
         Err(error) => {
+            if let Some(watched) = watched.as_deref_mut() {
+                watched.push(SkillWatchedPath {
+                    path: root.clone(),
+                    stamp: None,
+                });
+            }
             if entry.report_missing {
                 diagnostics.push(SkillDiagnostic {
                     kind: SkillDiagnosticKind::Warning,
@@ -980,6 +1082,13 @@ fn collect_skill_entry(
             return;
         }
     };
+
+    if let Some(watched) = watched.as_deref_mut() {
+        watched.push(SkillWatchedPath {
+            path: root.clone(),
+            stamp: Some(SkillFileStamp::from_metadata(&metadata)),
+        });
+    }
 
     let discovered = if metadata.is_file() {
         if root.extension().is_none_or(|ext| ext != "md") {
@@ -1002,7 +1111,7 @@ fn collect_skill_entry(
             declared,
         }]
     } else if metadata.is_dir() {
-        discover_skill_files(root, entry.mode)
+        discover_skill_files_with_watched(root, entry.mode, watched.as_deref_mut())
     } else {
         return;
     };
@@ -1049,8 +1158,19 @@ fn collect_skill_entry(
         return;
     }
 
-    let loaded = load_skill_candidates(&candidates);
-    for (parsed, (file, _)) in loaded.into_iter().zip(candidates) {
+    let capture_stamps = watched.is_some();
+    let loaded = load_skill_candidates(&candidates, capture_stamps);
+    for ((parsed, file_stamp), (file, _)) in loaded.into_iter().zip(candidates) {
+        if let Some(watched) = watched.as_deref_mut() {
+            watched.push(SkillWatchedPath {
+                path: parsed
+                    .skill
+                    .as_ref()
+                    .and_then(|s| s.file_path().map(Path::to_path_buf))
+                    .unwrap_or_else(|| file.clone()),
+                stamp: file_stamp,
+            });
+        }
         for message in parsed.warnings {
             diagnostics.push(SkillDiagnostic {
                 kind: SkillDiagnosticKind::Warning,
@@ -1095,12 +1215,73 @@ fn collect_skill_entry(
     }
 }
 
-/// Sequentially parses frontmatter prefixes without spawning OS threads on Tokio workers.
-fn load_skill_candidates(candidates: &[(PathBuf, bool)]) -> Vec<ParsedSkillDocument> {
-    candidates
-        .iter()
-        .map(|(path, declared)| load_skill_metadata(path, *declared))
-        .collect()
+/// Parses frontmatter prefixes with deterministic tile ordering, using bounded parallelism for
+/// large skill libraries while staying single-threaded for small sets.
+fn load_skill_candidates(
+    candidates: &[(PathBuf, bool)],
+    capture_stamps: bool,
+) -> Vec<(ParsedSkillDocument, Option<SkillFileStamp>)> {
+    if candidates.len() < PARALLEL_SKILL_LOAD_MIN_FILES {
+        return candidates
+            .iter()
+            .map(|(path, declared)| load_skill_metadata_with_stamp(path, *declared, capture_stamps))
+            .collect();
+    }
+    let tile_count = candidates.len().div_ceil(SKILL_LOAD_TILE_SIZE);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .clamp(1, MAX_SKILL_LOAD_WORKERS)
+        .min(tile_count);
+    if workers <= 1 {
+        return candidates
+            .iter()
+            .map(|(path, declared)| load_skill_metadata_with_stamp(path, *declared, capture_stamps))
+            .collect();
+    }
+
+    type LoadedSkillTile = Vec<(ParsedSkillDocument, Option<SkillFileStamp>)>;
+    let next_tile = AtomicUsize::new(0);
+    let tile_results: Vec<Mutex<Option<LoadedSkillTile>>> =
+        (0..tile_count).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        let run_worker = || {
+            loop {
+                let tile_idx = next_tile.fetch_add(1, Ordering::Relaxed);
+                if tile_idx >= tile_count {
+                    break;
+                }
+                let start = tile_idx * SKILL_LOAD_TILE_SIZE;
+                let end = (start + SKILL_LOAD_TILE_SIZE).min(candidates.len());
+                let parsed = candidates[start..end]
+                    .iter()
+                    .map(|(path, declared)| {
+                        load_skill_metadata_with_stamp(path, *declared, capture_stamps)
+                    })
+                    .collect::<Vec<_>>();
+                *tile_results[tile_idx]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+            }
+        };
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(scope.spawn(run_worker));
+        }
+        run_worker();
+        for handle in handles {
+            handle.join().expect("skill loader worker panicked");
+        }
+    });
+    let mut results = Vec::with_capacity(candidates.len());
+    for slot in tile_results {
+        if let Some(tile) = slot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            results.extend(tile);
+        }
+    }
+    results
 }
 
 fn ancestor_agent_skill_dirs(cwd: &Path, user_skills: Option<&Path>) -> Vec<PathBuf> {
@@ -1133,12 +1314,23 @@ pub(crate) struct DiscoveredSkillFile {
     pub(crate) declared: bool,
 }
 
-fn load_dir_ignore(dir: &Path) -> Option<ignore::gitignore::Gitignore> {
+fn load_dir_ignore(
+    dir: &Path,
+    mut watched: Option<&mut Vec<SkillWatchedPath>>,
+) -> Option<ignore::gitignore::Gitignore> {
     let mut probe = dir.to_path_buf();
     let mut builder: Option<ignore::gitignore::GitignoreBuilder> = None;
     for filename in IGNORE_FILE_NAMES {
         probe.push(filename);
-        if probe.is_file() {
+        if let Ok(meta) = std::fs::metadata(&probe)
+            && meta.is_file()
+        {
+            if let Some(watched) = watched.as_deref_mut() {
+                watched.push(SkillWatchedPath {
+                    path: probe.clone(),
+                    stamp: Some(SkillFileStamp::from_metadata(&meta)),
+                });
+            }
             let b = builder.get_or_insert_with(|| ignore::gitignore::GitignoreBuilder::new(dir));
             let _ = b.add(&probe);
         }
@@ -1198,10 +1390,21 @@ fn resolve_declared_skill_entry(
     canonical_path.map(|canonical| (declared, canonical))
 }
 
-/// Deterministic, sequential directory discovery (zero OS thread spawning on Tokio workers).
+/// Deterministic directory discovery using bounded parallelism across top-level subdirectories
+/// for large skill trees, while reusing a single `read_dir` pass per directory to avoid redundant
+/// ignore-file `stat` probes on leaf `SKILL.md` directories.
+#[allow(dead_code)]
 pub(crate) fn discover_skill_files(
     root: &Path,
     mode: SkillDiscoveryMode,
+) -> Vec<DiscoveredSkillFile> {
+    discover_skill_files_with_watched(root, mode, None)
+}
+
+fn discover_skill_files_with_watched(
+    root: &Path,
+    mode: SkillDiscoveryMode,
+    mut watched: Option<&mut Vec<SkillWatchedPath>>,
 ) -> Vec<DiscoveredSkillFile> {
     if !root.is_dir() {
         return Vec::new();
@@ -1223,7 +1426,7 @@ pub(crate) fn discover_skill_files(
     if entries
         .iter()
         .any(|entry| dir_entry_is_ignore_file(&entry.file_name()))
-        && let Some(matcher) = load_dir_ignore(root)
+        && let Some(matcher) = load_dir_ignore(root, watched.as_deref_mut())
     {
         base_ignore.push(matcher);
     }
@@ -1243,8 +1446,13 @@ pub(crate) fn discover_skill_files(
     entries.sort_by_key(std::fs::DirEntry::file_name);
     let include_markdown = matches!(mode, SkillDiscoveryMode::Pi);
 
-    let mut files = Vec::new();
-    let mut local_ignore = Vec::new();
+    enum TopLevelItem {
+        File(DiscoveredSkillFile),
+        Dir(usize),
+    }
+
+    let mut items = Vec::with_capacity(entries.len());
+    let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
     for entry in entries {
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
@@ -1259,16 +1467,9 @@ pub(crate) fn discover_skill_files(
                 }
                 let child_canonical = canonical_root.join(&file_name);
                 if visited.insert(child_canonical.clone()) {
-                    discover_skill_files_inner(
-                        &path,
-                        &child_canonical,
-                        1,
-                        mode,
-                        &base_ignore,
-                        &mut local_ignore,
-                        &mut visited,
-                        &mut files,
-                    );
+                    let slot = subdirs.len();
+                    subdirs.push((path, child_canonical));
+                    items.push(TopLevelItem::Dir(slot));
                 }
             }
             Some(ft) if ft.is_file() => {
@@ -1276,11 +1477,11 @@ pub(crate) fn discover_skill_files(
                     && path.extension().is_some_and(|ext| ext == "md")
                     && !is_ignored_by_stacks(&base_ignore, &[], &path, false)
                 {
-                    files.push(DiscoveredSkillFile {
+                    items.push(TopLevelItem::File(DiscoveredSkillFile {
                         path,
                         canonical_path: canonical_root.join(&file_name),
                         declared: false,
-                    });
+                    }));
                 }
             }
             _ => {
@@ -1291,16 +1492,9 @@ pub(crate) fn discover_skill_files(
                     let child_canonical = std::fs::canonicalize(&path)
                         .unwrap_or_else(|_| normalize_lexical(&absolute(&path)));
                     if visited.insert(child_canonical.clone()) {
-                        discover_skill_files_inner(
-                            &path,
-                            &child_canonical,
-                            1,
-                            mode,
-                            &base_ignore,
-                            &mut local_ignore,
-                            &mut visited,
-                            &mut files,
-                        );
+                        let slot = subdirs.len();
+                        subdirs.push((path, child_canonical));
+                        items.push(TopLevelItem::Dir(slot));
                     }
                 } else if include_markdown
                     && path.is_file()
@@ -1309,11 +1503,112 @@ pub(crate) fn discover_skill_files(
                 {
                     let canonical_path = std::fs::canonicalize(&path)
                         .unwrap_or_else(|_| normalize_lexical(&absolute(&path)));
-                    files.push(DiscoveredSkillFile {
+                    items.push(TopLevelItem::File(DiscoveredSkillFile {
                         path,
                         canonical_path,
                         declared: false,
-                    });
+                    }));
+                }
+            }
+        }
+    }
+
+    let workers = if subdirs.len() < PARALLEL_SKILL_DISCOVER_MIN_DIRS {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, MAX_SKILL_DISCOVER_WORKERS)
+            .min(subdirs.len())
+    };
+
+    if workers <= 1 {
+        let mut files = Vec::new();
+        let mut local_ignore = Vec::new();
+        for item in items {
+            match item {
+                TopLevelItem::File(file) => files.push(file),
+                TopLevelItem::Dir(slot) => {
+                    let (ref path, ref canonical) = subdirs[slot];
+                    discover_skill_files_inner(
+                        path,
+                        canonical,
+                        1,
+                        mode,
+                        &base_ignore,
+                        &mut local_ignore,
+                        &mut visited,
+                        &mut files,
+                        watched.as_deref_mut(),
+                    );
+                }
+            }
+        }
+        return files;
+    }
+
+    type DiscoveredSlot = (Vec<DiscoveredSkillFile>, Vec<SkillWatchedPath>);
+    let collect_watched = watched.is_some();
+    let next_slot = AtomicUsize::new(0);
+    let slot_results: Vec<Mutex<Option<DiscoveredSlot>>> =
+        (0..subdirs.len()).map(|_| Mutex::new(None)).collect();
+    let base_visited = &visited;
+    let base_ignore_ref = &base_ignore;
+    let subdirs_ref = &subdirs;
+
+    std::thread::scope(|scope| {
+        let run_worker = || {
+            let mut local_ignore = Vec::new();
+            loop {
+                let slot = next_slot.fetch_add(1, Ordering::Relaxed);
+                if slot >= subdirs_ref.len() {
+                    break;
+                }
+                let (ref path, ref canonical) = subdirs_ref[slot];
+                let mut local_visited = base_visited.clone();
+                let mut local_files = Vec::new();
+                let mut local_watched = Vec::new();
+                discover_skill_files_inner(
+                    path,
+                    canonical,
+                    1,
+                    mode,
+                    base_ignore_ref,
+                    &mut local_ignore,
+                    &mut local_visited,
+                    &mut local_files,
+                    collect_watched.then_some(&mut local_watched),
+                );
+                *slot_results[slot]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some((local_files, local_watched));
+            }
+        };
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(scope.spawn(run_worker));
+        }
+        run_worker();
+        for handle in handles {
+            handle.join().expect("skill discovery worker panicked");
+        }
+    });
+
+    let mut files = Vec::new();
+    for item in items {
+        match item {
+            TopLevelItem::File(file) => files.push(file),
+            TopLevelItem::Dir(slot) => {
+                if let Some((slot_files, slot_watched)) = slot_results[slot]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    files.extend(slot_files);
+                    if let Some(watched) = watched.as_deref_mut() {
+                        watched.extend(slot_watched);
+                    }
                 }
             }
         }
@@ -1331,10 +1626,18 @@ fn discover_skill_files_inner(
     ignore_stack: &mut Vec<ignore::gitignore::Gitignore>,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<DiscoveredSkillFile>,
+    mut watched: Option<&mut Vec<SkillWatchedPath>>,
 ) {
+    if let Some(watched) = watched.as_deref_mut() {
+        watched.push(SkillWatchedPath {
+            path: root.to_path_buf(),
+            stamp: SkillFileStamp::of(root),
+        });
+    }
+
     let declared = root.join("SKILL.md");
     if let Ok(meta) = std::fs::symlink_metadata(&declared) {
-        let pushed_ignore = if let Some(matcher) = load_dir_ignore(root) {
+        let pushed_ignore = if let Some(matcher) = load_dir_ignore(root, watched.as_deref_mut()) {
             ignore_stack.push(matcher);
             true
         } else {
@@ -1374,6 +1677,7 @@ fn discover_skill_files_inner(
             visited,
             out,
             false,
+            watched,
         );
         if pushed_ignore {
             ignore_stack.pop();
@@ -1391,6 +1695,7 @@ fn discover_skill_files_inner(
         visited,
         out,
         true,
+        watched,
     );
 }
 
@@ -1405,6 +1710,7 @@ fn discover_skill_children(
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<DiscoveredSkillFile>,
     check_ignore: bool,
+    mut watched: Option<&mut Vec<SkillWatchedPath>>,
 ) {
     let mut entries = std::fs::read_dir(root)
         .ok()
@@ -1417,7 +1723,7 @@ fn discover_skill_children(
         && entries
             .iter()
             .any(|entry| dir_entry_is_ignore_file(&entry.file_name()))
-        && let Some(matcher) = load_dir_ignore(root)
+        && let Some(matcher) = load_dir_ignore(root, watched.as_deref_mut())
     {
         ignore_stack.push(matcher);
         true
@@ -1453,6 +1759,7 @@ fn discover_skill_children(
                         ignore_stack,
                         visited,
                         out,
+                        watched.as_deref_mut(),
                     );
                 }
             }
@@ -1485,6 +1792,7 @@ fn discover_skill_children(
                             ignore_stack,
                             visited,
                             out,
+                            watched.as_deref_mut(),
                         );
                     }
                 } else if include_markdown

@@ -335,7 +335,7 @@ impl WorkspaceGenerationCache {
                 return (entry.catalog.clone(), Arc::clone(&entry.prompt_entries));
             }
         }
-        let catalog = SkillCatalog::load(options);
+        let (catalog, skill_watched) = SkillCatalog::load_with_watched_paths(options);
         let prompt_entries = Arc::new(
             catalog
                 .skills()
@@ -344,7 +344,18 @@ impl WorkspaceGenerationCache {
                 .map(|skill| catalog.prompt_entry(skill))
                 .collect::<Vec<_>>(),
         );
-        let watched = skill_watched_paths(options, &catalog);
+        let watched = skill_watched
+            .into_iter()
+            .map(|item| WatchedPath {
+                path: item.path,
+                stamp: item.stamp.map(|s| FileStamp {
+                    dev: s.dev,
+                    ino: s.ino,
+                    mtime_ns: s.mtime_ns,
+                    size: s.size,
+                }),
+            })
+            .collect();
         *self.skills.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedSkills {
             options: options.clone(),
             watched,
@@ -541,36 +552,6 @@ fn collect_watched_dirs(root: &Path, max_depth: usize, watched: &mut Vec<Watched
     }
 }
 
-fn skill_watched_paths(options: &SkillLoaderOptions, catalog: &SkillCatalog) -> Vec<WatchedPath> {
-    let mut watched = Vec::with_capacity(catalog.skills().len() + 32);
-    if options.include_defaults {
-        collect_watched_dirs(&options.agent_dir.join("skills"), 4, &mut watched);
-        collect_watched_dirs(&options.cwd.join(".pi").join("skills"), 4, &mut watched);
-        collect_watched_dirs(&options.cwd.join(".agents").join("skills"), 4, &mut watched);
-    }
-    for entry in &options.sourced_paths {
-        collect_watched_dirs(&entry.path, 4, &mut watched);
-    }
-    for path in &options.user_additional_paths {
-        collect_watched_dirs(path, 4, &mut watched);
-    }
-    for path in &options.project_additional_paths {
-        collect_watched_dirs(path, 4, &mut watched);
-    }
-    for path in &options.additional_paths {
-        collect_watched_dirs(path, 4, &mut watched);
-    }
-    for path in &options.fallback_paths {
-        collect_watched_dirs(path, 4, &mut watched);
-    }
-    for skill in catalog.skills() {
-        if let Some(path) = skill.file_path() {
-            watched.push(WatchedPath::capture(path.to_path_buf()));
-        }
-    }
-    watched
-}
-
 fn prompt_watched_paths(
     options: &PromptTemplateLoaderOptions,
     plugin: &PromptTemplatesPlugin,
@@ -755,6 +736,39 @@ mod tests {
         assert!(
             skills_2.skills().iter().any(|s| s.name == "beta"),
             "creating a skill inside existing nested skill subdir must invalidate skill cache"
+        );
+    }
+
+    #[test]
+    fn deep_nested_skill_subdir_beyond_depth_four_invalidates_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("project");
+        let agent = tmp.path().join("agent");
+        let deep_parent = agent.join("skills/a/b/c/d/e");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&deep_parent).unwrap();
+
+        let cache = WorkspaceGenerationCache::new();
+        let mut skill_opts = SkillLoaderOptions::new(&cwd, &agent);
+        skill_opts.include_defaults = false;
+        skill_opts.user_additional_paths.push(agent.join("skills"));
+
+        let skills_1 = cache.load_skills(&skill_opts);
+        assert!(skills_1.skills().is_empty());
+
+        // Add a skill at depth 6 under existing depth-5 directory `a/b/c/d/e`.
+        let leaf = deep_parent.join("deep-skill");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(
+            leaf.join("SKILL.md"),
+            "---\nname: deep-skill\ndescription: deep nested skill\n---\nbody\n",
+        )
+        .unwrap();
+
+        let skills_2 = cache.load_skills(&skill_opts);
+        assert!(
+            skills_2.skills().iter().any(|s| s.name == "deep-skill"),
+            "creating a skill inside a depth-5+ traversed subdir must invalidate skill cache"
         );
     }
 }

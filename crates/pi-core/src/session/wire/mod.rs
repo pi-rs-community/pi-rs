@@ -74,190 +74,7 @@ struct MessageHead {
     role: String,
 }
 
-fn is_known_standard_message_key(role: &str, key: &str, value: &RawValue) -> bool {
-    if key == "role" {
-        return true;
-    }
-    match role {
-        "system" => matches!(
-            key,
-            "content" | "sections" | "toolsAdded" | "toolsRemoved" | "timestamp"
-        ),
-        "user" => match key {
-            "content" | "timestamp" | "displayText" => true,
-            "piRs" => pi_rs_contains_only_display_text(value),
-            _ => false,
-        },
-        "assistant" => matches!(
-            key,
-            "durationMs"
-                | "ttftMs"
-                | "thinkingLevel"
-                | "providerThinkingLevel"
-                | "content"
-                | "api"
-                | "provider"
-                | "model"
-                | "responseModel"
-                | "responseId"
-                | "diagnostics"
-                | "usage"
-                | "stopReason"
-                | "errorMessage"
-                | "deferred"
-                | "rawStopReason"
-                | "endTurn"
-                | "timestamp"
-        ),
-        "toolResult" => matches!(
-            key,
-            "durationMs"
-                | "toolCallId"
-                | "toolName"
-                | "content"
-                | "details"
-                | "usage"
-                | "addedToolNames"
-                | "isError"
-                | "timestamp"
-        ),
-        _ => false,
-    }
-}
-
-fn pi_rs_contains_only_display_text(raw: &RawValue) -> bool {
-    struct PiRsKeyCheckVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for PiRsKeyCheckVisitor {
-        type Value = bool;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a piRs JSON object")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                let _: &'de RawValue = map.next_value()?;
-                if key.as_ref() != "displayText" {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-    }
-
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    serde::de::Deserializer::deserialize_map(&mut de, PiRsKeyCheckVisitor)
-        .is_ok_and(|only_display| only_display && de.end().is_ok())
-}
-
 const RAW_CONTENT_EXTENSION_SENTINEL: &str = "$pi_raw_content";
-
-fn content_blocks_have_unknown_keys(raw: &RawValue) -> bool {
-    struct BlockCheck(bool);
-    impl<'de> Deserialize<'de> for BlockCheck {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct BlockVisitor;
-            impl<'de> serde::de::Visitor<'de> for BlockVisitor {
-                type Value = BlockCheck;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    f.write_str("a content block object")
-                }
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<Self::Value, A::Error> {
-                    let mut has_unknown = false;
-                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                        let _: &'de RawValue = map.next_value()?;
-                        if !matches!(
-                            key.as_ref(),
-                            "type"
-                                | "text"
-                                | "textSignature"
-                                | "phase"
-                                | "thinking"
-                                | "thinkingSignature"
-                                | "redacted"
-                                | "data"
-                                | "mimeType"
-                                | "id"
-                                | "name"
-                                | "arguments"
-                                | "thoughtSignature"
-                                | "namespace"
-                        ) {
-                            has_unknown = true;
-                        }
-                    }
-                    Ok(BlockCheck(has_unknown))
-                }
-            }
-            deserializer.deserialize_map(BlockVisitor)
-        }
-    }
-
-    if !raw.get().trim_start().starts_with('[') {
-        return false;
-    }
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    Vec::<BlockCheck>::deserialize(&mut de).is_ok_and(|blocks| blocks.into_iter().any(|b| b.0))
-}
-
-fn extract_unknown_standard_fields(
-    role: &str,
-    raw: &RawValue,
-) -> Result<(Option<Box<UnknownWireFields>>, bool, bool), SessionWireError> {
-    struct UnknownFieldsVisitor<'a>(&'a str);
-
-    impl<'de> serde::de::Visitor<'de> for UnknownFieldsVisitor<'_> {
-        type Value = (Option<Box<UnknownWireFields>>, bool, bool);
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("a message JSON object")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut extra: Option<Box<UnknownWireFields>> = None;
-            let mut user_string_content = false;
-            let mut js_integer_zero_cost = false;
-            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                let value: &'de RawValue = map.next_value()?;
-                if key.as_ref() == "content" {
-                    if self.0 == "user" && value.get().trim_start().starts_with('"') {
-                        user_string_content = true;
-                    } else if content_blocks_have_unknown_keys(value) {
-                        extra
-                            .get_or_insert_with(|| Box::new(BTreeMap::new()))
-                            .insert(RAW_CONTENT_EXTENSION_SENTINEL.into(), value.to_owned());
-                    }
-                } else if key.as_ref() == "usage" && !value.get().contains("0.0") {
-                    js_integer_zero_cost = true;
-                } else if !is_known_standard_message_key(self.0, key.as_ref(), value) {
-                    extra
-                        .get_or_insert_with(|| Box::new(BTreeMap::new()))
-                        .insert(key.into_owned().into_boxed_str(), value.to_owned());
-                }
-            }
-            Ok((extra, user_string_content, js_integer_zero_cost))
-        }
-    }
-
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    let fields = serde::de::Deserializer::deserialize_map(&mut de, UnknownFieldsVisitor(role))
-        .map_err(invalid_json_payload)?;
-    de.end().map_err(invalid_json_payload)?;
-    Ok(fields)
-}
 
 impl AgentMessage {
     pub fn from_message(message: Message) -> Result<Self, SessionWireError> {
@@ -307,21 +124,26 @@ impl AgentMessage {
     }
 
     fn from_standard_raw(role: &str, raw: &RawValue) -> Result<Self, SessionWireError> {
-        let message =
-            Message::deserialize_raw_with_role(role, raw).map_err(invalid_json_payload)?;
-        let (unknown_fields, user_string_content, js_integer_zero_cost) =
-            extract_unknown_standard_fields(role, raw)?;
+        let decoded = Message::deserialize_standard_wire(role, raw, RAW_CONTENT_EXTENSION_SENTINEL)
+            .map_err(invalid_json_payload)?;
         Ok(Self(Arc::new(AgentMessageKind::Standard {
-            message,
-            unknown_fields,
-            user_string_content,
-            js_integer_zero_cost,
+            message: decoded.message,
+            unknown_fields: decoded.unknown_fields,
+            user_string_content: decoded.user_string_content,
+            js_integer_zero_cost: decoded.js_integer_zero_cost,
         })))
     }
 
     pub fn custom(raw: Arc<RawValue>) -> Result<Self, SessionWireError> {
         let owned = Arc::clone(&raw);
         Self::from_raw_value(raw.as_ref(), Some(owned))
+    }
+
+    /// Decodes a borrowed [`RawValue`] directly without copying standard message JSON into
+    /// an intermediate `Box<RawValue>` or `Arc<RawValue>`.
+    #[doc(hidden)]
+    pub fn from_borrowed_raw_value(raw: &RawValue) -> Result<Self, SessionWireError> {
+        Self::from_raw_value(raw, None)
     }
 
     fn from_raw_value(
@@ -1409,5 +1231,91 @@ mod tests {
         let roundtrip = serde_json::to_value(&ext_msg).unwrap();
         assert_eq!(roundtrip["vendorX"], 42);
         assert_eq!(roundtrip["piRs"]["displayText"], "shown");
+    }
+
+    #[test]
+    fn assistant_ttft_ms_is_preserved_with_unknown_fields_and_js_integer_zero_cost() {
+        let input = concat!(
+            r#"{"role":"assistant","durationMs":1200,"ttftMs":321,"#,
+            r#""content":[{"type":"text","text":"ok"}],"api":"openai-responses","#,
+            r#""provider":"openai","model":"gpt-5","#,
+            r#""usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15,"#,
+            r#""cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"#,
+            r#""stopReason":"stop","timestamp":99,"vendorTrace":"keep-me"}"#
+        );
+        let msg: AgentMessage = serde_json::from_str(input).unwrap();
+        let roundtrip_str = serde_json::to_string(&msg).unwrap();
+        let roundtrip: serde_json::Value = serde_json::from_str(&roundtrip_str).unwrap();
+        assert_eq!(roundtrip["ttftMs"], 321);
+        assert_eq!(roundtrip["durationMs"], 1200);
+        assert_eq!(roundtrip["vendorTrace"], "keep-me");
+        assert!(
+            roundtrip_str.contains(
+                r#""cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}"#
+            ),
+            "expected JS integer zero cost preservation, got: {roundtrip_str}"
+        );
+    }
+
+    #[test]
+    fn from_borrowed_raw_value_decodes_standard_extensions_and_custom_faithfully() {
+        fn parse_borrowed(json: &str) -> AgentMessage {
+            let raw: &RawValue = serde_json::from_str(json).unwrap();
+            AgentMessage::from_borrowed_raw_value(raw).unwrap()
+        }
+
+        // 1. User string content + piRs with extra key + top-level unknown key
+        let user_json = r#"{"role":"user","content":"plain text","timestamp":11,"piRs":{"displayText":"disp","extra":true},"vendor":1}"#;
+        let user_msg = parse_borrowed(user_json);
+        assert!(!user_msg.has_raw_backing());
+        assert_eq!(user_msg.display_text(), Some("disp"));
+        let user_rt: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&user_msg).unwrap()).unwrap();
+        assert_eq!(user_rt["content"], "plain text");
+        assert_eq!(user_rt["vendor"], 1);
+        assert_eq!(user_rt["piRs"]["displayText"], "disp");
+        assert_eq!(user_rt["piRs"]["extra"], true);
+
+        // 2. Assistant with unknown content-block key + float 0.0 cost (NOT js integer zero)
+        let asst_json = concat!(
+            r#"{"role":"assistant","content":[{"type":"text","text":"hi","blockExt":7}],"#,
+            r#""api":"scripted","provider":"p","model":"m","#,
+            r#""usage":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0,"totalTokens":3,"#,
+            r#""cost":{"input":0.0,"output":0.0,"cacheRead":0.0,"cacheWrite":0.0,"total":0.0}},"#,
+            r#""stopReason":"stop","timestamp":22}"#
+        );
+        let asst_msg = parse_borrowed(asst_json);
+        assert!(!asst_msg.has_raw_backing());
+        let asst_rt_str = serde_json::to_string(&asst_msg).unwrap();
+        assert!(
+            asst_rt_str.contains(r#""blockExt":7"#),
+            "expected content block extension preserved: {asst_rt_str}"
+        );
+        assert!(
+            asst_rt_str.contains("0.0"),
+            "expected float 0.0 preserved when input had 0.0: {asst_rt_str}"
+        );
+
+        // 3. ToolResult with unknown top-level key and out-of-order role
+        let tr_json = r#"{"toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"ok"}],"isError":false,"timestamp":33,"role":"toolResult","trExt":"v"}"#;
+        let tr_msg = parse_borrowed(tr_json);
+        assert!(!tr_msg.has_raw_backing());
+        let tr_rt: serde_json::Value = serde_json::to_value(&tr_msg).unwrap();
+        assert_eq!(tr_rt["role"], "toolResult");
+        assert_eq!(tr_rt["trExt"], "v");
+
+        // 4. System message with unknown key
+        let sys_json = r#"{"role":"system","content":"be helpful","timestamp":44,"sysExt":[1,2]}"#;
+        let sys_msg = parse_borrowed(sys_json);
+        assert!(!sys_msg.has_raw_backing());
+        let sys_rt: serde_json::Value = serde_json::to_value(&sys_msg).unwrap();
+        assert_eq!(sys_rt["content"], "be helpful");
+        assert_eq!(sys_rt["sysExt"], serde_json::json!([1, 2]));
+
+        // 5. Custom/extension role preserves exact raw bytes verbatim
+        let ext_json = r#"{"role":"extension","unknown" : { "x" : 1, "x" : 2 }}"#;
+        let ext_msg = parse_borrowed(ext_json);
+        assert!(ext_msg.has_raw_backing());
+        assert_eq!(ext_msg.as_custom().unwrap().get(), ext_json);
     }
 }
