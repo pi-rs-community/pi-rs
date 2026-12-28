@@ -164,9 +164,7 @@ async fn run_with_exit_code(
         )
         .await;
     }
-    let signals = cli
-        .mode
-        .is_some_and(OutputMode::is_rpc)
+    let signals = (cli.jsonrpc || cli.mode.is_some_and(OutputMode::is_rpc))
         .then(RpcSignals::new)
         .transpose()?;
     run(cli, js_host, extension_flag_values, signals.as_ref()).await?;
@@ -274,7 +272,7 @@ async fn run(
 
     let input = if let Some(command) = &curator_command {
         Some(pi_session::SessionInput::new(command.clone()))
-    } else if cli.acp || cli.mode.is_some_and(OutputMode::is_rpc) {
+    } else if cli.acp || cli.jsonrpc || cli.mode.is_some_and(OutputMode::is_rpc) {
         None
     } else {
         let auto_resize = ui_settings.effective().images.auto_resize;
