@@ -14,12 +14,20 @@ use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use pi_channel_sdk::{ApprovalAction, ThreadKey};
 use pi_daemon_store::{AuthenticatedRemoteDevice, DaemonError, RemoteScope};
+use pi_rpc::jsonrpc::{
+    CONTROL_PLANE_PROTOCOL_VERSION, HandshakeTracker, IncomingJsonRpc, InitializeResult,
+    JsonRpcError, JsonRpcErrorCode, PeerInfo, RuntimeMode, encode_error_ndjson,
+    encode_success_ndjson, map_jsonrpc_to_rpc_command, parse_incoming_jsonrpc,
+    rpc_data_to_jsonrpc_result, wire_error_to_jsonrpc,
+};
 use pi_rpc::queue::BoundedCoalescingQueue;
 use pi_rpc::schema::{
     RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision, RpcRequest,
     RpcResponse, RpcSessionDescriptor, RpcStreamEvent, RpcWireEnvelope, RpcWireError,
     encode_response_ndjson,
 };
+use pi_rpc::v1_compat::RpcProtocolMode;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use pi_workspace::CodingContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -234,6 +242,8 @@ async fn handle_socket(
 
     let mut gateway_shutdown_rx = state.shutdown_rx.clone();
     let writer_queue = Arc::clone(&out_queue);
+    let use_jsonrpc_mode = Arc::new(AtomicBool::new(false));
+    let writer_jsonrpc = Arc::clone(&use_jsonrpc_mode);
     let writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -270,9 +280,14 @@ async fn handle_socket(
                         let _ = ws_sink.send(WsMessage::Close(None)).await;
                         break;
                     };
+                    let mode = if writer_jsonrpc.load(AtomicOrdering::Acquire) {
+                        RpcProtocolMode::JsonRpc
+                    } else {
+                        RpcProtocolMode::V2
+                    };
                     let mut failed = false;
                     for item in items {
-                        let Ok((bytes, _)) = item.into_wire_bytes() else {
+                        let Ok((bytes, _)) = item.into_wire_bytes_with_mode(mode) else {
                             continue;
                         };
                         let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
@@ -293,6 +308,7 @@ async fn handle_socket(
         }
     });
 
+    let handshake = HandshakeTracker::new();
     let mut subscriptions: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut reader_shutdown_rx = state.shutdown_rx.clone();
 
@@ -328,6 +344,105 @@ async fn handle_socket(
                 continue;
             }
         };
+
+        // Unified JSON-RPC 2.0 frame (`{"jsonrpc":"2.0",...}`) on `/v1/ws`.
+        if raw_text.contains("\"jsonrpc\"") {
+            use_jsonrpc_mode.store(true, AtomicOrdering::Release);
+            match parse_incoming_jsonrpc(raw_text.as_bytes()) {
+                IncomingJsonRpc::Invalid { id, error } => {
+                    if let Ok(bytes) = encode_error_ndjson(id.as_ref(), &error)
+                        && out_queue.enqueue_raw(bytes, None).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                IncomingJsonRpc::Notification(_) => {}
+                IncomingJsonRpc::Response { .. } => {}
+                IncomingJsonRpc::Request(req) => {
+                    let req_id = req.id.clone();
+                    let outcome: Result<Value, JsonRpcError> = if req.method == "initialize" {
+                        handshake.complete_initialize().and_then(|()| {
+                            serde_json::to_value(InitializeResult {
+                                protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
+                                server_info: PeerInfo {
+                                    name: "pi-remote-gateway".to_owned(),
+                                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                                },
+                                runtime_mode: RuntimeMode::Gateway,
+                                default_session_id: None,
+                                capabilities: json!({
+                                    "multiplexedSessions": true,
+                                    "bidirectionalRequests": true,
+                                }),
+                            })
+                            .map_err(|e| {
+                                JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string())
+                            })
+                        })
+                    } else if let Err(err) = handshake.require_initialized() {
+                        Err(err)
+                    } else if req.method == "ping" {
+                        Ok(json!({
+                            "pong": true,
+                            "ts": req.params.get("ts").cloned().unwrap_or(Value::Null),
+                            "serverTs": pi_core::time::unix_timestamp_ms(),
+                        }))
+                    } else if req.method == "session/list" {
+                        let legacy_req = RpcRequest {
+                            id: Arc::from(req_id.as_key_str().as_ref()),
+                            session_id: None,
+                            command: RpcCommand::ListSessions {},
+                        };
+                        handle_ws_rpc_v2_request(
+                            &state,
+                            &auth,
+                            legacy_req,
+                            &out_queue,
+                            &mut subscriptions,
+                        )
+                        .await
+                        .map(rpc_data_to_jsonrpc_result)
+                        .map_err(wire_error_to_jsonrpc)
+                    } else {
+                        match map_jsonrpc_to_rpc_command(&req.method, &req.params) {
+                            Ok(Some((session_id, command))) => {
+                                let legacy_req = RpcRequest {
+                                    id: Arc::from(req_id.as_key_str().as_ref()),
+                                    session_id,
+                                    command,
+                                };
+                                handle_ws_rpc_v2_request(
+                                    &state,
+                                    &auth,
+                                    legacy_req,
+                                    &out_queue,
+                                    &mut subscriptions,
+                                )
+                                .await
+                                .map(rpc_data_to_jsonrpc_result)
+                                .map_err(wire_error_to_jsonrpc)
+                            }
+                            Ok(None) => Err(JsonRpcError::new(
+                                JsonRpcErrorCode::MethodNotFound,
+                                format!("unknown method `{}`", req.method),
+                            )),
+                            Err(err) => Err(err),
+                        }
+                    };
+
+                    let bytes_res = match outcome {
+                        Ok(val) => encode_success_ndjson(&req_id, &val),
+                        Err(err) => encode_error_ndjson(Some(&req_id), &err),
+                    };
+                    if let Ok(bytes) = bytes_res
+                        && out_queue.enqueue_raw(bytes, None).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
 
         // Native multiplexed `pi-rpc` v2 envelope (`{"frame":"request",...}`) on `/v1/ws`.
         if let Ok(RpcWireEnvelope::Request(req)) =

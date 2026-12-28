@@ -1,44 +1,84 @@
 //! RED -> GREEN integration test for unified `pi-tui-runtime` attaching to daemon sessions
-//! over multiplexed `pi-rpc` v2 (`SessionPort` / `RpcClientSessionPort`).
+//! over multiplexed JSON-RPC 2.0 (`SessionPort` / `RpcClientSessionPort`).
 
 #[cfg(unix)]
 #[tokio::test]
 async fn tui_runtime_attaches_to_daemon_session_over_rpc_v2_and_renders_live_turn() {
-    use pi_rpc::schema::{
-        RpcCommand, RpcData, RpcEventFrame, RpcResponse, RpcSessionDescriptor, RpcStreamEvent,
-        RpcWireEnvelope, encode_event_frame_ndjson, encode_response_ndjson,
+    use pi_rpc::jsonrpc::{
+        CONTROL_PLANE_PROTOCOL_VERSION, IncomingJsonRpc, InitializeResult, JsonRpcError,
+        JsonRpcErrorCode, JsonRpcId, PeerInfo, RuntimeMode, encode_cancel_request_ndjson,
+        encode_error_ndjson, encode_jsonrpc_event_ndjson, encode_request_ndjson,
+        encode_success_ndjson, parse_incoming_jsonrpc,
     };
+    use pi_rpc::schema::{RpcEventFrame, RpcSessionDescriptor, RpcStreamEvent};
     use pi_tui_runtime::{
-        LocalSessionPort, RpcClientSessionPort, SessionPort, render_attached_test_frame_lines,
-        render_local_test_frame_lines,
+        ApprovalDecisionInput, LocalSessionPort, RpcClientSessionPort, SessionPort,
+        render_attached_test_frame_lines, render_local_test_frame_lines,
     };
+    use serde_json::{Value, json};
     use std::sync::Arc;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
+    use tokio::sync::oneshot;
 
     let dir = tempfile::tempdir().unwrap();
     let sock_path = dir.path().join("daemon.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
+    let (perm_resp_tx, perm_resp_rx) = oneshot::channel::<Value>();
 
-    // Minimal in-process pi-rpc v2 daemon server exposing 1 background session + 1 interactive session.
+    // Minimal in-process JSON-RPC 2.0 daemon server requiring `initialize` handshake.
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
         let mut line = String::new();
+        let mut initialized = false;
+        let mut perm_resp_tx = Some(perm_resp_tx);
+
         while reader.read_line(&mut line).await.unwrap() > 0 {
-            let env: RpcWireEnvelope = serde_json::from_str(line.trim()).unwrap();
+            let parsed = parse_incoming_jsonrpc(line.as_bytes());
             line.clear();
-            let RpcWireEnvelope::Request(req) = env else {
-                continue;
-            };
-            match req.command {
-                RpcCommand::ListSessions {} => {
-                    let resp = RpcResponse {
-                        id: req.id,
-                        session_id: None,
-                        result: Ok(RpcData::Sessions {
-                            sessions: vec![
+            match parsed {
+                IncomingJsonRpc::Request(req) => {
+                    if req.method == "initialize" {
+                        initialized = true;
+                        let init_res = InitializeResult {
+                            protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
+                            server_info: PeerInfo {
+                                name: "pi-daemon-test".to_owned(),
+                                version: "2.0.0".to_owned(),
+                            },
+                            runtime_mode: RuntimeMode::Daemon,
+                            default_session_id: None,
+                            capabilities: json!({ "multiplexedSessions": true }),
+                        };
+                        write_half
+                            .write_all(
+                                &encode_success_ndjson(
+                                    &req.id,
+                                    &serde_json::to_value(init_res).unwrap(),
+                                )
+                                .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    if !initialized {
+                        let err = JsonRpcError::new(
+                            JsonRpcErrorCode::NotInitialized,
+                            "must call initialize first",
+                        );
+                        write_half
+                            .write_all(&encode_error_ndjson(Some(&req.id), &err).unwrap())
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+
+                    match req.method.as_str() {
+                        "session/list" => {
+                            let sessions = vec![
                                 RpcSessionDescriptor {
                                     session_id: Arc::from("bg-session-1"),
                                     name: Some("feishu:chat-1".to_string()),
@@ -55,87 +95,137 @@ async fn tui_runtime_attaches_to_daemon_session_over_rpc_v2_and_renders_live_tur
                                     is_idle: true,
                                     updated_at_ms: 1_000,
                                 },
-                            ],
-                        }),
-                    };
-                    write_half
-                        .write_all(&encode_response_ndjson(&resp).unwrap())
-                        .await
-                        .unwrap();
-                }
-                RpcCommand::SubscribeSession { .. } => {
-                    let sid = req
-                        .session_id
-                        .clone()
-                        .unwrap_or_else(|| Arc::from("bg-session-1"));
-                    let resp = RpcResponse {
-                        id: req.id,
-                        session_id: Some(Arc::clone(&sid)),
-                        result: Ok(RpcData::SessionSubscribed {
-                            session_id: Arc::clone(&sid),
-                            epoch: 1,
-                            seq: 1,
-                            snapshot: serde_json::json!({
+                            ];
+                            write_half
+                                .write_all(
+                                    &encode_success_ndjson(
+                                        &req.id,
+                                        &json!({ "sessions": sessions }),
+                                    )
+                                    .unwrap(),
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        "session/subscribe" => {
+                            let sid: Arc<str> = Arc::from(
+                                req.params
+                                    .get("sessionId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("bg-session-1"),
+                            );
+                            let res = json!({
+                                "mode": "snapshot",
                                 "sessionId": sid.as_ref(),
-                                "cwd": "/tmp/repo",
-                                "provider": "anthropic",
-                                "model": "claude-sonnet-4",
-                                "thinking": "medium",
-                                "isRunning": false,
-                                "messages": [
-                                    { "role": "user", "content": [{ "type": "text", "text": "hello from attach" }], "timestamp": 1000 }
-                                ],
-                                "pendingApprovals": []
-                            }),
-                        }),
-                    };
-                    write_half
-                        .write_all(&encode_response_ndjson(&resp).unwrap())
-                        .await
-                        .unwrap();
-                    // Stream a live turn directly over pi-rpc v2!
-                    let stream_id: Arc<str> = Arc::from("s-1");
-                    for (seq, event) in [
-                        (2, RpcStreamEvent::AgentStart {}),
-                        (
-                            3,
-                            RpcStreamEvent::TextDelta {
-                                stream_id: Arc::clone(&stream_id),
-                                content_index: 0,
-                                delta: "Hello **world** ".to_string(),
-                            },
-                        ),
-                        (
-                            4,
-                            RpcStreamEvent::TextDelta {
-                                stream_id: Arc::clone(&stream_id),
-                                content_index: 0,
-                                delta: "from rpc v2!".to_string(),
-                            },
-                        ),
-                        (5, RpcStreamEvent::AgentSettled { aborted: false }),
-                    ] {
-                        let frame = RpcEventFrame {
-                            session_id: Arc::clone(&sid),
-                            epoch: 1,
-                            seq,
-                            event,
-                        };
-                        write_half
-                            .write_all(&encode_event_frame_ndjson(&frame).unwrap())
-                            .await
+                                "epoch": 1,
+                                "seq": 1,
+                                "snapshot": {
+                                    "sessionId": sid.as_ref(),
+                                    "cwd": "/tmp/repo",
+                                    "provider": "anthropic",
+                                    "model": "claude-sonnet-4",
+                                    "thinking": "medium",
+                                    "isRunning": false,
+                                    "messages": [
+                                        { "role": "user", "content": [{ "type": "text", "text": "hello from attach" }], "timestamp": 1000 }
+                                    ],
+                                    "pendingApprovals": []
+                                }
+                            });
+                            write_half
+                                .write_all(&encode_success_ndjson(&req.id, &res).unwrap())
+                                .await
+                                .unwrap();
+
+                            // Stream a live turn directly as JSON-RPC 2.0 Notifications!
+                            let stream_id: Arc<str> = Arc::from("s-1");
+                            for (seq, event) in [
+                                (2, RpcStreamEvent::AgentStart {}),
+                                (
+                                    3,
+                                    RpcStreamEvent::TextDelta {
+                                        stream_id: Arc::clone(&stream_id),
+                                        content_index: 0,
+                                        delta: "Hello **world** ".to_string(),
+                                    },
+                                ),
+                                (
+                                    4,
+                                    RpcStreamEvent::TextDelta {
+                                        stream_id: Arc::clone(&stream_id),
+                                        content_index: 0,
+                                        delta: "from rpc v2!".to_string(),
+                                    },
+                                ),
+                                (5, RpcStreamEvent::AgentSettled { aborted: false }),
+                            ] {
+                                let frame = RpcEventFrame {
+                                    session_id: Arc::clone(&sid),
+                                    epoch: 1,
+                                    seq,
+                                    event,
+                                };
+                                write_half
+                                    .write_all(&encode_jsonrpc_event_ndjson(&frame).unwrap())
+                                    .await
+                                    .unwrap();
+                            }
+
+                            // Also emit two Server -> Client `permission/request` frames:
+                            // - `perm-srv-1` answered by client JSON-RPC Response
+                            // - `perm-srv-2` cancelled by server `$/cancelRequest`
+                            for (perm_id, seq) in [("perm-srv-1", 6_u64), ("perm-srv-2", 7_u64)] {
+                                let srv_req = encode_request_ndjson(
+                                    &JsonRpcId::from(perm_id),
+                                    "permission/request",
+                                    &json!({
+                                        "sessionId": sid.as_ref(),
+                                        "epoch": 1,
+                                        "seq": seq,
+                                        "toolName": "bash",
+                                        "summary": "cargo test",
+                                        "payload": { "toolName": "bash" }
+                                    }),
+                                )
+                                .unwrap();
+                                write_half.write_all(&srv_req).await.unwrap();
+                            }
+                            let cancel_bytes = encode_cancel_request_ndjson(
+                                &JsonRpcId::from("perm-srv-2"),
+                                "resolved_elsewhere",
+                                Some("other-device"),
+                            )
                             .unwrap();
+                            write_half.write_all(&cancel_bytes).await.unwrap();
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+                IncomingJsonRpc::Notification(_) => {}
+                IncomingJsonRpc::Response { id, result } => {
+                    if id == JsonRpcId::from("perm-srv-1")
+                        && let Ok(val) = result
+                        && let Some(tx) = perm_resp_tx.take()
+                    {
+                        let _ = tx.send(val);
+                    }
+                }
+                IncomingJsonRpc::Invalid { id, error } => {
+                    let _ = write_half
+                        .write_all(&encode_error_ndjson(id.as_ref(), &error).unwrap())
+                        .await;
+                }
             }
         }
     });
 
     let port = RpcClientSessionPort::connect_unix(&sock_path)
         .await
-        .expect("connect over daemon.sock");
-    let sessions = port.list_sessions().await.expect("list sessions");
+        .expect("connect over daemon.sock with JSON-RPC initialize");
+    let sessions = tokio::time::timeout(std::time::Duration::from_secs(3), port.list_sessions())
+        .await
+        .expect("list_sessions timed out (expected JSON-RPC 2.0 framing)")
+        .expect("list sessions");
     assert_eq!(sessions.len(), 2);
     assert!(sessions.iter().any(|s| s.session_id == "bg-session-1"));
     assert!(
@@ -145,16 +235,47 @@ async fn tui_runtime_attaches_to_daemon_session_over_rpc_v2_and_renders_live_tur
     );
 
     let (snapshot, mut rx) = port.subscribe("bg-session-1").await.expect("subscribe");
-    let mut events = Vec::new();
+    let mut render_events = Vec::new();
+    let mut saw_perm1_req = false;
+    let mut saw_perm2_cancelled = false;
     while let Some(ev) = rx.recv().await {
-        let done = matches!(ev.event, RpcStreamEvent::AgentSettled { .. });
-        events.push(ev);
-        if done {
-            break;
+        match &ev.event {
+            RpcStreamEvent::ApprovalRequested { approval } => {
+                if approval.get("id").and_then(Value::as_str) == Some("perm-srv-1") {
+                    saw_perm1_req = true;
+                }
+            }
+            RpcStreamEvent::ApprovalResolved { approval } => {
+                if approval.get("id").and_then(Value::as_str) == Some("perm-srv-2") {
+                    saw_perm2_cancelled = true;
+                    break;
+                }
+            }
+            _ => render_events.push(ev),
         }
     }
+    assert!(
+        saw_perm1_req,
+        "Server Request permission/request must surface ApprovalRequested"
+    );
+    assert!(
+        saw_perm2_cancelled,
+        "$/cancelRequest must surface ApprovalResolved for cancelled Server Request"
+    );
 
-    let remote_lines = render_attached_test_frame_lines(&snapshot, &events, 80, 24);
+    port.resolve_approval("bg-session-1", "perm-srv-1", ApprovalDecisionInput::AllowOnce)
+        .await
+        .expect("resolve live Server Request permission/request with JSON-RPC Response");
+    let client_resp = tokio::time::timeout(std::time::Duration::from_secs(2), perm_resp_rx)
+        .await
+        .expect("server must receive standard JSON-RPC Response for perm-srv-1")
+        .unwrap();
+    assert_eq!(
+        client_resp.get("decision").and_then(Value::as_str),
+        Some("allow_once")
+    );
+
+    let remote_lines = render_attached_test_frame_lines(&snapshot, &render_events, 80, 24);
     let local_lines = render_local_test_frame_lines(
         "hello from attach",
         "Hello **world** from rpc v2!",
@@ -172,12 +293,14 @@ async fn tui_runtime_attaches_to_daemon_session_over_rpc_v2_and_renders_live_tur
 #[cfg(unix)]
 #[tokio::test]
 async fn rpc_client_session_port_does_not_misroute_cross_session_events_and_unsubscribes() {
-    use pi_rpc::schema::{
-        RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcResponse, RpcStreamEvent,
-        RpcWireEnvelope, RpcWireError, encode_event_frame_ndjson, encode_response_ndjson,
+    use pi_rpc::jsonrpc::{
+        CONTROL_PLANE_PROTOCOL_VERSION, IncomingJsonRpc, InitializeResult, JsonRpcError,
+        JsonRpcErrorCode, PeerInfo, RuntimeMode, encode_error_ndjson, encode_jsonrpc_event_ndjson,
+        encode_success_ndjson, parse_incoming_jsonrpc,
     };
+    use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
     use pi_tui_runtime::ports::{RpcClientSessionPort, SessionPort};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -194,46 +317,70 @@ async fn rpc_client_session_port_does_not_misroute_cross_session_events_and_unsu
         let (read_half, mut write_half) = stream.into_split();
         let mut lines = BufReader::new(read_half).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let RpcWireEnvelope::Request(req) = serde_json::from_str(&line).unwrap() else {
-                continue;
+            let req = match parse_incoming_jsonrpc(line.as_bytes()) {
+                IncomingJsonRpc::Request(req) => req,
+                IncomingJsonRpc::Invalid { id, error } => {
+                    let _ = write_half
+                        .write_all(&encode_error_ndjson(id.as_ref(), &error).unwrap())
+                        .await;
+                    continue;
+                }
+                _ => continue,
             };
-            match req.command {
-                RpcCommand::SubscribeSession { from_seq } => {
-                    let target = req.session_id.as_deref().unwrap_or("");
+            match req.method.as_str() {
+                "initialize" => {
+                    let init_res = InitializeResult {
+                        protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
+                        server_info: PeerInfo {
+                            name: "pi-daemon-test".to_owned(),
+                            version: "2.0.0".to_owned(),
+                        },
+                        runtime_mode: RuntimeMode::Daemon,
+                        default_session_id: None,
+                        capabilities: json!({}),
+                    };
+                    write_half
+                        .write_all(
+                            &encode_success_ndjson(
+                                &req.id,
+                                &serde_json::to_value(init_res).unwrap(),
+                            )
+                            .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                "session/subscribe" => {
+                    let target = req
+                        .params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let from_seq = req.params.get("fromSeqExclusive").and_then(Value::as_u64);
                     if target == "bad-session" {
-                        let resp = RpcResponse {
-                            id: req.id,
-                            session_id: req.session_id,
-                            result: Err(RpcWireError::new(
-                                RpcErrorCode::SessionNotFound,
-                                "not found",
-                            )),
-                        };
+                        let err = JsonRpcError::new(JsonRpcErrorCode::SessionNotFound, "not found");
                         write_half
-                            .write_all(&encode_response_ndjson(&resp).unwrap())
+                            .write_all(&encode_error_ndjson(Some(&req.id), &err).unwrap())
                             .await
                             .unwrap();
                         continue;
                     }
-                    let resp = RpcResponse {
-                        id: req.id,
-                        session_id: req.session_id.clone(),
-                        result: Ok(RpcData::SessionSubscribed {
-                            session_id: Arc::from(target),
-                            epoch: 2,
-                            seq: from_seq.unwrap_or(5),
-                            snapshot: json!({
-                                "sessionId": target,
-                                "cwd": "/tmp/repo",
-                                "provider": "anthropic",
-                                "model": "claude-sonnet-4",
-                                "thinking": "medium",
-                                "messages": [],
-                            }),
-                        }),
-                    };
+                    let res = json!({
+                        "mode": "snapshot",
+                        "sessionId": target,
+                        "epoch": 2,
+                        "seq": from_seq.unwrap_or(5),
+                        "snapshot": {
+                            "sessionId": target,
+                            "cwd": "/tmp/repo",
+                            "provider": "anthropic",
+                            "model": "claude-sonnet-4",
+                            "thinking": "medium",
+                            "messages": [],
+                        }
+                    });
                     write_half
-                        .write_all(&encode_response_ndjson(&resp).unwrap())
+                        .write_all(&encode_success_ndjson(&req.id, &res).unwrap())
                         .await
                         .unwrap();
                     // Emit one event for an UNSUBSCRIBED session (`other-session`) followed by one for `target`!
@@ -252,20 +399,15 @@ async fn rpc_client_session_port_does_not_misroute_cross_session_events_and_unsu
                             },
                         };
                         write_half
-                            .write_all(&encode_event_frame_ndjson(&frame).unwrap())
+                            .write_all(&encode_jsonrpc_event_ndjson(&frame).unwrap())
                             .await
                             .unwrap();
                     }
                 }
-                RpcCommand::UnsubscribeSession {} => {
+                "session/unsubscribe" => {
                     saw_unsub_srv.store(true, Ordering::Release);
-                    let resp = RpcResponse {
-                        id: req.id,
-                        session_id: req.session_id,
-                        result: Ok(RpcData::Empty),
-                    };
                     write_half
-                        .write_all(&encode_response_ndjson(&resp).unwrap())
+                        .write_all(&encode_success_ndjson(&req.id, &json!({})).unwrap())
                         .await
                         .unwrap();
                 }
@@ -279,13 +421,21 @@ async fn rpc_client_session_port_does_not_misroute_cross_session_events_and_unsu
         .unwrap();
 
     // Failed subscribe must clean up its subscriber slot and return Err.
-    assert!(port.subscribe("bad-session").await.is_err());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), port.subscribe("bad-session"))
+            .await
+            .expect("subscribe bad-session timed out")
+            .is_err()
+    );
 
     // Subscribe to `good-session` with explicit from_seq cursor: must NOT receive `other-session` events!
-    let (snap, mut rx) = port
-        .subscribe_from("good-session", Some(5))
-        .await
-        .expect("subscribe_from");
+    let (snap, mut rx) = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        port.subscribe_from("good-session", Some(5)),
+    )
+    .await
+    .expect("subscribe_from timed out (expected JSON-RPC 2.0 framing)")
+    .expect("subscribe_from");
     assert_eq!(snap.seq, 5);
 
     let ev = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
@@ -301,7 +451,7 @@ async fn rpc_client_session_port_does_not_misroute_cross_session_events_and_unsu
     port.unsubscribe("good-session").await.expect("unsubscribe");
     assert!(
         saw_unsubscribe.load(Ordering::Acquire),
-        "unsubscribe must send RpcCommand::UnsubscribeSession to server"
+        "unsubscribe must send session/unsubscribe JSON-RPC request to server"
     );
     server.abort();
 }

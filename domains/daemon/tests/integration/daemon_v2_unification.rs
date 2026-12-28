@@ -720,7 +720,10 @@ async fn remote_gateway_ws_speaks_native_rpc_v2_and_skips_cache_invalidation_on_
 #[tokio::test]
 async fn daemon_sock_bounds_line_reads_linearizes_subscribe_and_supports_followup_and_get_state() {
     use pi_daemon::interactive::CreateInteractiveSessionRequest;
-    use pi_rpc::schema::{RpcCommand, RpcData, RpcRequest, RpcWireEnvelope};
+    use pi_rpc::jsonrpc::{
+        IncomingJsonRpc, JsonRpcId, decode_jsonrpc_notification_to_event_frame,
+        parse_incoming_jsonrpc,
+    };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
@@ -774,24 +777,47 @@ async fn daemon_sock_bounds_line_reads_linearizes_subscribe_and_supports_followu
     let sock_path = bound.socket_path().to_path_buf();
     let spawned = bound.spawn();
 
-    // 1. Test SubscribeSession linearizes on entry.hub() seq (and replays from_seq = Some(seq1)!).
+    // 1. Handshake over daemon.sock using unified JSON-RPC 2.0, then test `session/subscribe`
+    //    linearizes on entry.hub() seq and replays `fromSeqExclusive = seq1`.
     let stream = UnixStream::connect(&sock_path).await.unwrap();
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r).lines();
 
-    let sub_req = RpcWireEnvelope::Request(RpcRequest {
-        id: Arc::from("sub-1"),
-        session_id: Some(Arc::from(sid.as_str())),
-        command: RpcCommand::SubscribeSession {
-            from_seq: Some(seq1),
-        },
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": "init-1",
+        "method": "initialize",
+        "params": { "protocolVersion": 1 }
     });
-    w.write_all(format!("{}\n", serde_json::to_string(&sub_req).unwrap()).as_bytes())
+    w.write_all(format!("{}\n", init_req).as_bytes())
+        .await
+        .unwrap();
+    w.flush().await.unwrap();
+    let init_line = tokio::time::timeout(Duration::from_secs(2), reader.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        parse_incoming_jsonrpc(init_line.as_bytes()),
+        IncomingJsonRpc::Response { result: Ok(_), .. }
+    ));
+
+    let sub_req = json!({
+        "jsonrpc": "2.0",
+        "id": "sub-1",
+        "method": "session/subscribe",
+        "params": {
+            "sessionId": sid,
+            "fromSeqExclusive": seq1
+        }
+    });
+    w.write_all(format!("{}\n", sub_req).as_bytes())
         .await
         .unwrap();
     w.flush().await.unwrap();
 
-    // Expect SessionSubscribed with seq == entry.hub().current_seq() (>= seq2), plus replayed event seq2!
+    // Expect session/subscribe response with seq == entry.hub().current_seq() (>= seq2), plus replayed event seq2!
     let mut saw_subscribed = false;
     let mut saw_replayed_seq2 = false;
     for _ in 0..4 {
@@ -800,20 +826,26 @@ async fn daemon_sock_bounds_line_reads_linearizes_subscribe_and_supports_followu
         else {
             break;
         };
-        let env: RpcWireEnvelope = serde_json::from_str(&line).unwrap();
-        match env {
-            RpcWireEnvelope::Response(resp) if resp.id.as_ref() == "sub-1" => {
-                if let Ok(RpcData::SessionSubscribed { seq, epoch, .. }) = resp.result {
-                    assert_eq!(epoch, entry.hub().epoch());
-                    assert!(
-                        seq >= seq2,
-                        "SubscribeSession seq ({seq}) must match hub seq (>= {seq2}), not snap.revision"
-                    );
-                    saw_subscribed = true;
-                }
+        match parse_incoming_jsonrpc(line.as_bytes()) {
+            IncomingJsonRpc::Response {
+                id,
+                result: Ok(val),
+            } if id == JsonRpcId::from("sub-1") => {
+                let epoch = val.get("epoch").and_then(serde_json::Value::as_u64).unwrap();
+                let seq = val.get("seq").and_then(serde_json::Value::as_u64).unwrap();
+                assert_eq!(epoch, entry.hub().epoch());
+                assert!(
+                    seq >= seq2,
+                    "session/subscribe seq ({seq}) must match hub seq (>= {seq2}), not snap.revision"
+                );
+                saw_subscribed = true;
             }
-            RpcWireEnvelope::Event(frame) if frame.seq == seq2 => {
-                saw_replayed_seq2 = true;
+            IncomingJsonRpc::Notification(notif) => {
+                if let Ok(Some(frame)) = decode_jsonrpc_notification_to_event_frame(&notif)
+                    && frame.seq == seq2
+                {
+                    saw_replayed_seq2 = true;
+                }
             }
             _ => {}
         }
@@ -821,19 +853,20 @@ async fn daemon_sock_bounds_line_reads_linearizes_subscribe_and_supports_followu
             break;
         }
     }
-    assert!(saw_subscribed, "expected SessionSubscribed response");
+    assert!(saw_subscribed, "expected session/subscribe response");
     assert!(
         saw_replayed_seq2,
-        "expected from_seq replay of seq={seq2} from SessionBroadcastHub ring buffer"
+        "expected fromSeqExclusive replay of seq={seq2} from SessionBroadcastHub ring buffer"
     );
 
-    // 2. Standard session command (`GetState`) must work over daemon.sock instead of returning UnknownCommand!
-    let state_req = RpcWireEnvelope::Request(RpcRequest {
-        id: Arc::from("gs-1"),
-        session_id: Some(Arc::from(sid.as_str())),
-        command: RpcCommand::GetState {},
+    // 2. Standard session command (`session/getState`) must work over daemon.sock!
+    let state_req = json!({
+        "jsonrpc": "2.0",
+        "id": "gs-1",
+        "method": "session/getState",
+        "params": { "sessionId": sid }
     });
-    w.write_all(format!("{}\n", serde_json::to_string(&state_req).unwrap()).as_bytes())
+    w.write_all(format!("{}\n", state_req).as_bytes())
         .await
         .unwrap();
     w.flush().await.unwrap();
@@ -844,20 +877,18 @@ async fn daemon_sock_bounds_line_reads_linearizes_subscribe_and_supports_followu
             .unwrap()
             .unwrap()
             .unwrap();
-        let env: RpcWireEnvelope = serde_json::from_str(&line).unwrap();
-        if let RpcWireEnvelope::Response(resp) = env
-            && resp.id.as_ref() == "gs-1"
+        if let IncomingJsonRpc::Response { id, result } = parse_incoming_jsonrpc(line.as_bytes())
+            && id == JsonRpcId::from("gs-1")
         {
             assert!(
-                resp.result.is_ok(),
-                "GetState over daemon.sock must succeed, got {:?}",
-                resp.result
+                result.is_ok(),
+                "session/getState over daemon.sock must succeed, got {result:?}"
             );
             saw_get_state = true;
             break;
         }
     }
-    assert!(saw_get_state, "missing GetState response over daemon.sock");
+    assert!(saw_get_state, "missing session/getState response over daemon.sock");
 
     spawned.stop_and_join().await.unwrap();
 }

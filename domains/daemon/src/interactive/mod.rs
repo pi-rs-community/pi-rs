@@ -679,6 +679,30 @@ impl InteractiveSessionManager {
         self.sessions.read().await.get(session_id).cloned()
     }
 
+    /// Finds the live interactive session holding a pending `permission_response` or
+    /// `extension_ui_response` interaction matching `interaction_id`.
+    pub async fn find_session_with_pending_interaction(
+        &self,
+        interaction_id: &str,
+    ) -> Option<(Arc<InteractiveSessionEntry>, &'static str)> {
+        let map = self.sessions.read().await;
+        for entry in map.values() {
+            if entry
+                .ui_bridge()
+                .has_pending_interaction("permission_response", interaction_id)
+            {
+                return Some((Arc::clone(entry), "permission_response"));
+            }
+            if entry
+                .ui_bridge()
+                .has_pending_interaction("extension_ui_response", interaction_id)
+            {
+                return Some((Arc::clone(entry), "extension_ui_response"));
+            }
+        }
+        None
+    }
+
     /// Creates a fresh standard `pi-coding` interactive session under `sessions_dir`.
     pub async fn create_session(
         &self,

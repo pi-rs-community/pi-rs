@@ -40,7 +40,7 @@ pub use runtime::{
         DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
         DaemonIpcClient, DaemonPairReport, DaemonReloadReport, DaemonSessionEventStream,
         DaemonSessionSummary, DaemonStatusReport, DaemonSteerReport, DaemonWikiRevisionSummary,
-        DaemonWorktreeInfo, IpcRequest, IpcResponse, SessionLeaseRelease, UnifiedSessionSnapshotV2,
+        DaemonWorktreeInfo, SessionLeaseRelease, UnifiedSessionSnapshotV2,
     },
     supervisor::{
         DEFAULT_HEALTHY_RESET_WINDOW, EXIT_ALREADY_RUNNING, EXIT_FATAL_STORAGE, EXIT_INSECURE_PATH,

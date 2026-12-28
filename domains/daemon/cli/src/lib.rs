@@ -2,7 +2,7 @@
 #![warn(unreachable_pub)]
 
 //! Thin daemon CLI front-end (`pi-daemon-cli`): clap subcommand definitions for `pi daemon`,
-//! `pi attach` launcher over multiplexed `pi-rpc` v2 [`pi_tui_runtime::RpcClientSessionPort`],
+//! `pi attach` launcher over multiplexed JSON-RPC 2.0 [`pi_tui_runtime::RpcClientSessionPort`],
 //! and domain-neutral host dispatch trait.
 
 pub mod args;

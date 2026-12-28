@@ -2,7 +2,17 @@ use std::path::{Path, PathBuf};
 
 use pi_channel_sdk::ThreadKey;
 use pi_daemon_store::{ApprovalResolution, DaemonError, SignalRuleStatusSnapshot};
+#[cfg(unix)]
+use pi_rpc::jsonrpc::{
+    CONTROL_PLANE_PROTOCOL_VERSION, IncomingJsonRpc, InitializeParams, JsonRpcError, JsonRpcId,
+    PeerInfo, decode_jsonrpc_notification_to_event_frame, encode_notification_ndjson,
+    encode_request_ndjson, parse_incoming_jsonrpc,
+};
 use pi_rpc::schema::RpcEventFrame;
+#[cfg(unix)]
+use serde::de::DeserializeOwned;
+#[cfg(unix)]
+use serde_json::{Value, json};
 #[cfg(unix)]
 use tokio::io::BufReader;
 #[cfg(unix)]
@@ -11,13 +21,34 @@ use tokio::net::UnixStream;
 use super::protocol::{
     DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
     DaemonPairReport, DaemonReloadReport, DaemonSessionSummary, DaemonStatusReport,
-    DaemonSteerReport, DaemonWikiRevisionSummary, DaemonWorktreeInfo, IpcRequest, IpcResponse,
-    SessionLeaseRelease, UnifiedSessionSnapshotV2, map_ipc_error,
+    DaemonSteerReport, DaemonWikiRevisionSummary, DaemonWorktreeInfo, SessionLeaseRelease,
+    UnifiedSessionSnapshotV2,
 };
 #[cfg(unix)]
-use super::protocol::{read_ndjson_frame, write_ndjson_frame};
+use super::protocol::{read_bounded_ndjson_line, write_raw_ndjson};
 
-/// Live NDJSON subscription stream returned by [`DaemonIpcClient::subscribe_session`].
+#[cfg(unix)]
+fn jsonrpc_error_to_daemon(err: JsonRpcError) -> DaemonError {
+    if let Some(ref data) = err.data
+        && let Some(ref details) = data.details
+        && let Some(kind) = details.get("daemonError").and_then(Value::as_str)
+    {
+        return match kind {
+            "fatal_storage" => DaemonError::FatalStorage(err.message),
+            "transient_storage" => DaemonError::TransientStorage(err.message),
+            "insecure_path" => DaemonError::InsecurePath(err.message),
+            "permission_denied" => DaemonError::PermissionDenied(err.message),
+            _ => DaemonError::InvalidInput(err.message),
+        };
+    }
+    match err.code {
+        -32003 => DaemonError::PermissionDenied(err.message),
+        -32603 => DaemonError::TransientStorage(err.message),
+        _ => DaemonError::InvalidInput(err.message),
+    }
+}
+
+/// Live JSON-RPC 2.0 subscription stream returned by [`DaemonIpcClient::subscribe_session`].
 ///
 /// Dropping this handle closes the underlying Unix socket cleanly without interrupting
 /// the daemon session.
@@ -40,13 +71,26 @@ impl DaemonSessionEventStream {
     pub async fn next_event(&mut self) -> Result<Option<RpcEventFrame>, DaemonError> {
         #[cfg(unix)]
         {
-            match read_ndjson_frame::<_, IpcResponse>(&mut self.reader).await? {
-                None => Ok(None),
-                Some(IpcResponse::RpcEvent { event }) => Ok(Some(*event)),
-                Some(IpcResponse::Error { code, message }) => Err(map_ipc_error(&code, message)),
-                Some(other) => Err(DaemonError::InvalidInput(format!(
-                    "unexpected IPC frame on SubscribeSession stream: {other:?}"
-                ))),
+            loop {
+                let Some(line) = read_bounded_ndjson_line(&mut self.reader).await? else {
+                    return Ok(None);
+                };
+                match parse_incoming_jsonrpc(line.as_bytes()) {
+                    IncomingJsonRpc::Notification(notif) => {
+                        if let Some(frame) = decode_jsonrpc_notification_to_event_frame(&notif)
+                            .map_err(DaemonError::InvalidInput)?
+                        {
+                            return Ok(Some(frame));
+                        }
+                    }
+                    IncomingJsonRpc::Response {
+                        result: Err(err), ..
+                    }
+                    | IncomingJsonRpc::Invalid { error: err, .. } => {
+                        return Err(jsonrpc_error_to_daemon(err));
+                    }
+                    _ => {}
+                }
             }
         }
         #[cfg(not(unix))]
@@ -56,7 +100,7 @@ impl DaemonSessionEventStream {
     }
 }
 
-/// Client for `<agent_dir>/daemon/daemon.sock` NDJSON control and streaming IPC.
+/// Client for `<agent_dir>/daemon/daemon.sock` JSON-RPC 2.0 control and streaming IPC.
 #[derive(Debug, Clone)]
 pub struct DaemonIpcClient {
     socket_path: PathBuf,
@@ -77,59 +121,127 @@ impl DaemonIpcClient {
         &self.socket_path
     }
 
-    pub async fn raw_request(&self, req: &IpcRequest) -> Result<IpcResponse, DaemonError> {
-        #[cfg(unix)]
-        {
-            let mut stream = UnixStream::connect(&self.socket_path).await?;
-            write_ndjson_frame(&mut stream, req).await?;
-            let mut reader = BufReader::new(stream);
-            read_ndjson_frame::<_, IpcResponse>(&mut reader)
+    #[cfg(unix)]
+    async fn connect_initialized(&self) -> Result<BufReader<UnixStream>, DaemonError> {
+        let stream = UnixStream::connect(&self.socket_path).await?;
+        let mut reader = BufReader::new(stream);
+        let init_params = serde_json::to_value(InitializeParams {
+            protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
+            client_info: Some(PeerInfo {
+                name: "pi-daemon-client".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            }),
+            capabilities: None,
+            auth: None,
+        })
+        .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        let init_bytes = encode_request_ndjson(&JsonRpcId::Number(1), "initialize", &init_params)
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        write_raw_ndjson(reader.get_mut(), &init_bytes).await?;
+
+        let line = read_bounded_ndjson_line(&mut reader)
+            .await?
+            .ok_or_else(|| {
+                DaemonError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "daemon closed IPC socket during initialize handshake",
+                ))
+            })?;
+        match parse_incoming_jsonrpc(line.as_bytes()) {
+            IncomingJsonRpc::Response { result: Ok(_), .. } => {}
+            IncomingJsonRpc::Response {
+                result: Err(err), ..
+            }
+            | IncomingJsonRpc::Invalid { error: err, .. } => {
+                return Err(jsonrpc_error_to_daemon(err));
+            }
+            other => {
+                return Err(DaemonError::InvalidInput(format!(
+                    "unexpected initialize response frame: {other:?}"
+                )));
+            }
+        }
+
+        let notif_bytes = encode_notification_ndjson("initialized", &json!({}))
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        write_raw_ndjson(reader.get_mut(), &notif_bytes).await?;
+        Ok(reader)
+    }
+
+    #[cfg(unix)]
+    async fn call_value(&self, method: &str, params: Value) -> Result<Value, DaemonError> {
+        let mut reader = self.connect_initialized().await?;
+        let req_bytes = encode_request_ndjson(&JsonRpcId::Number(2), method, &params)
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+        write_raw_ndjson(reader.get_mut(), &req_bytes).await?;
+
+        loop {
+            let line = read_bounded_ndjson_line(&mut reader)
                 .await?
                 .ok_or_else(|| {
                     DaemonError::Io(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "daemon closed IPC socket before responding",
                     ))
-                })
+                })?;
+            match parse_incoming_jsonrpc(line.as_bytes()) {
+                IncomingJsonRpc::Response {
+                    id: JsonRpcId::Number(2),
+                    result,
+                } => return result.map_err(jsonrpc_error_to_daemon),
+                IncomingJsonRpc::Invalid { error, .. } => {
+                    return Err(jsonrpc_error_to_daemon(error));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn call_typed<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<T, DaemonError> {
+        let value = self.call_value(method, params).await?;
+        serde_json::from_value(value).map_err(|err| {
+            DaemonError::InvalidInput(format!(
+                "invalid JSON-RPC response payload for `{method}`: {err}"
+            ))
+        })
+    }
+
+    pub async fn status(&self) -> Result<DaemonStatusReport, DaemonError> {
+        #[cfg(unix)]
+        {
+            self.call_typed("daemon/status", json!({})).await
         }
         #[cfg(not(unix))]
         {
-            let _ = req;
             Err(super::unsupported_unix_ipc_error())
         }
     }
 
-    pub async fn request(&self, req: &IpcRequest) -> Result<IpcResponse, DaemonError> {
-        match self.raw_request(req).await? {
-            IpcResponse::Error { code, message } => Err(map_ipc_error(&code, message)),
-            ok => Ok(ok),
-        }
-    }
-
-    pub async fn status(&self) -> Result<DaemonStatusReport, DaemonError> {
-        match self.request(&IpcRequest::Status).await? {
-            IpcResponse::Status { status } => Ok(*status),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for Status: {other:?}"
-            ))),
-        }
-    }
-
     pub async fn reload(&self) -> Result<DaemonReloadReport, DaemonError> {
-        match self.request(&IpcRequest::Reload).await? {
-            IpcResponse::Reloaded { report } => Ok(report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for Reload: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            self.call_typed("daemon/reload", json!({})).await
+        }
+        #[cfg(not(unix))]
+        {
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
     pub async fn stop(&self) -> Result<(), DaemonError> {
-        match self.request(&IpcRequest::Stop).await? {
-            IpcResponse::Stopping => Ok(()),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for Stop: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            let _ = self.call_value("daemon/stop", json!({})).await?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -138,11 +250,21 @@ impl DaemonIpcClient {
         channel_id: Option<String>,
         list: bool,
     ) -> Result<DaemonPairReport, DaemonError> {
-        match self.request(&IpcRequest::Pair { channel_id, list }).await? {
-            IpcResponse::Paired { report } => Ok(*report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for Pair: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            self.call_typed(
+                "daemon/pair",
+                json!({
+                    "channelId": channel_id,
+                    "list": list,
+                }),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (channel_id, list);
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -168,21 +290,31 @@ impl DaemonIpcClient {
         actor_id: Option<String>,
         session_wide: bool,
     ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
-        match self
-            .request(&IpcRequest::Approve {
-                approval_id: approval_id.into(),
-                actor_id,
-                session_wide,
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::ApprovalResolved {
-                resolution,
-                wake_receipt_id,
-            } => Ok((*resolution, wake_receipt_id)),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for Approve: {other:?}"
-            ))),
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Out {
+                resolution: ApprovalResolution,
+                #[serde(default)]
+                wake_receipt_id: Option<String>,
+            }
+            let out: Out = self
+                .call_typed(
+                    "daemon/approve",
+                    json!({
+                        "approvalId": approval_id.into(),
+                        "actorId": actor_id,
+                        "sessionWide": session_wide,
+                    }),
+                )
+                .await?;
+            Ok((out.resolution, out.wake_receipt_id))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (approval_id.into(), actor_id, session_wide);
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -215,22 +347,32 @@ impl DaemonIpcClient {
         actor_id: Option<String>,
         wake: bool,
     ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
-        match self
-            .request(&IpcRequest::Reject {
-                approval_id: approval_id.into(),
-                reason,
-                actor_id,
-                wake,
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::ApprovalResolved {
-                resolution,
-                wake_receipt_id,
-            } => Ok((*resolution, wake_receipt_id)),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for Reject: {other:?}"
-            ))),
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Out {
+                resolution: ApprovalResolution,
+                #[serde(default)]
+                wake_receipt_id: Option<String>,
+            }
+            let out: Out = self
+                .call_typed(
+                    "daemon/reject",
+                    json!({
+                        "approvalId": approval_id.into(),
+                        "reason": reason,
+                        "actorId": actor_id,
+                        "wake": wake,
+                    }),
+                )
+                .await?;
+            Ok((out.resolution, out.wake_receipt_id))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (approval_id.into(), reason, actor_id, wake);
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -240,21 +382,31 @@ impl DaemonIpcClient {
         instruction: impl Into<String>,
         actor_id: Option<String>,
     ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
-        match self
-            .request(&IpcRequest::Revise {
-                approval_id: approval_id.into(),
-                instruction: instruction.into(),
-                actor_id,
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::ApprovalResolved {
-                resolution,
-                wake_receipt_id,
-            } => Ok((*resolution, wake_receipt_id)),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for Revise: {other:?}"
-            ))),
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Out {
+                resolution: ApprovalResolution,
+                #[serde(default)]
+                wake_receipt_id: Option<String>,
+            }
+            let out: Out = self
+                .call_typed(
+                    "daemon/revise",
+                    json!({
+                        "approvalId": approval_id.into(),
+                        "instruction": instruction.into(),
+                        "actorId": actor_id,
+                    }),
+                )
+                .await?;
+            Ok((out.resolution, out.wake_receipt_id))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (approval_id.into(), instruction.into(), actor_id);
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -263,26 +415,39 @@ impl DaemonIpcClient {
         session_id_or_path: impl Into<String>,
         thread: ThreadKey,
     ) -> Result<DaemonHandoffReport, DaemonError> {
-        match self
-            .request(&IpcRequest::Handoff {
-                session_id_or_path: session_id_or_path.into(),
-                thread,
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::HandedOff { report } => Ok(report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for Handoff: {other:?}"
-            ))),
+            self.call_typed(
+                "daemon/handoff",
+                json!({
+                    "sessionIdOrPath": session_id_or_path.into(),
+                    "thread": thread,
+                }),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (session_id_or_path.into(), thread);
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
     pub async fn worktree_list(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
-        match self.request(&IpcRequest::WorktreeList).await? {
-            IpcResponse::Worktrees { worktrees } => Ok(worktrees),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for WorktreeList: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            #[derive(serde::Deserialize)]
+            struct Out {
+                worktrees: Vec<DaemonWorktreeInfo>,
+            }
+            Ok(self
+                .call_typed::<Out>("daemon/listWorktrees", json!({}))
+                .await?
+                .worktrees)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -290,23 +455,39 @@ impl DaemonIpcClient {
         &self,
         max_idle_ms: i64,
     ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
-        match self
-            .request(&IpcRequest::WorktreePrune { max_idle_ms })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::WorktreesPruned { pruned } => Ok(pruned),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for WorktreePrune: {other:?}"
-            ))),
+            #[derive(serde::Deserialize)]
+            struct Out {
+                pruned: Vec<DaemonWorktreeInfo>,
+            }
+            Ok(self
+                .call_typed::<Out>("daemon/pruneWorktrees", json!({ "maxIdleMs": max_idle_ms }))
+                .await?
+                .pruned)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = max_idle_ms;
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
-        match self.request(&IpcRequest::ListSessions).await? {
-            IpcResponse::Sessions { sessions } => Ok(sessions),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for ListSessions: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            #[derive(serde::Deserialize)]
+            struct Out {
+                sessions: Vec<DaemonSessionSummary>,
+            }
+            Ok(self
+                .call_typed::<Out>("session/list", json!({ "profile": "background" }))
+                .await?
+                .sessions)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -316,31 +497,46 @@ impl DaemonIpcClient {
     ) -> Result<(UnifiedSessionSnapshotV2, DaemonSessionEventStream), DaemonError> {
         #[cfg(unix)]
         {
-            let mut stream = UnixStream::connect(&self.socket_path).await?;
-            write_ndjson_frame(
-                &mut stream,
-                &IpcRequest::SubscribeSession {
-                    target: target.into(),
-                },
+            let mut reader = self.connect_initialized().await?;
+            let sub_bytes = encode_request_ndjson(
+                &JsonRpcId::Number(2),
+                "session/subscribe",
+                &json!({ "sessionId": target.into() }),
             )
-            .await?;
-            let mut reader = BufReader::new(stream);
-            let first = read_ndjson_frame::<_, IpcResponse>(&mut reader)
-                .await?
-                .ok_or_else(|| {
-                    DaemonError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "daemon closed SubscribeSession socket before initial Snapshot",
-                    ))
-                })?;
-            match first {
-                IpcResponse::Snapshot { snapshot } => {
-                    Ok((*snapshot, DaemonSessionEventStream { reader }))
+            .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+            write_raw_ndjson(reader.get_mut(), &sub_bytes).await?;
+
+            loop {
+                let line = read_bounded_ndjson_line(&mut reader)
+                    .await?
+                    .ok_or_else(|| {
+                        DaemonError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "daemon closed session/subscribe socket before initial Snapshot",
+                        ))
+                    })?;
+                match parse_incoming_jsonrpc(line.as_bytes()) {
+                    IncomingJsonRpc::Response {
+                        id: JsonRpcId::Number(2),
+                        result: Ok(val),
+                    } => {
+                        let snap_val = val.get("snapshot").cloned().unwrap_or(val);
+                        let snapshot: UnifiedSessionSnapshotV2 = serde_json::from_value(snap_val)
+                            .map_err(|err| {
+                            DaemonError::InvalidInput(format!(
+                                "invalid snapshot payload in session/subscribe: {err}"
+                            ))
+                        })?;
+                        return Ok((snapshot, DaemonSessionEventStream { reader }));
+                    }
+                    IncomingJsonRpc::Response {
+                        result: Err(err), ..
+                    }
+                    | IncomingJsonRpc::Invalid { error: err, .. } => {
+                        return Err(jsonrpc_error_to_daemon(err));
+                    }
+                    _ => {}
                 }
-                IpcResponse::Error { code, message } => Err(map_ipc_error(&code, message)),
-                other => Err(DaemonError::InvalidInput(format!(
-                    "unexpected initial frame for SubscribeSession: {other:?}"
-                ))),
             }
         }
         #[cfg(not(unix))]
@@ -355,17 +551,21 @@ impl DaemonIpcClient {
         target: impl Into<String>,
         text: impl Into<String>,
     ) -> Result<DaemonSteerReport, DaemonError> {
-        match self
-            .request(&IpcRequest::SteerSession {
-                target: target.into(),
-                text: text.into(),
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::SessionSteered { report } => Ok(report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for SteerSession: {other:?}"
-            ))),
+            self.call_typed(
+                "turn/steer",
+                json!({
+                    "sessionId": target.into(),
+                    "message": text.into(),
+                }),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (target.into(), text.into());
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -373,19 +573,24 @@ impl DaemonIpcClient {
         &self,
         target: impl Into<String>,
     ) -> Result<(String, bool), DaemonError> {
-        match self
-            .request(&IpcRequest::InterruptSession {
-                target: target.into(),
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::SessionInterrupted {
-                session_id,
-                was_running,
-            } => Ok((session_id, was_running)),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for InterruptSession: {other:?}"
-            ))),
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Out {
+                session_id: String,
+                #[serde(default)]
+                was_running: bool,
+            }
+            let out: Out = self
+                .call_typed("turn/abort", json!({ "sessionId": target.into() }))
+                .await?;
+            Ok((out.session_id, out.was_running))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target.into();
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -393,16 +598,18 @@ impl DaemonIpcClient {
         &self,
         target: impl Into<String>,
     ) -> Result<SessionLeaseRelease, DaemonError> {
-        match self
-            .request(&IpcRequest::ReleaseSessionLease {
-                target: target.into(),
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::LeaseReleased { release } => Ok(release),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for ReleaseSessionLease: {other:?}"
-            ))),
+            self.call_typed(
+                "session/releaseLease",
+                json!({ "sessionId": target.into() }),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target.into();
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -416,27 +623,33 @@ impl DaemonIpcClient {
         focus: Option<String>,
         dry_run: bool,
     ) -> Result<DaemonDreamReport, DaemonError> {
-        match self
-            .request(&IpcRequest::TriggerDream {
-                force,
-                focus,
-                dry_run,
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::DreamReport(report) => Ok(report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for TriggerDream: {other:?}"
-            ))),
+            self.call_typed(
+                "daemon/dreamTrigger",
+                json!({
+                    "force": force,
+                    "focus": focus,
+                    "dryRun": dry_run,
+                }),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (force, focus, dry_run);
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
     pub async fn dream_status(&self) -> Result<DaemonDreamStatusReport, DaemonError> {
-        match self.request(&IpcRequest::DreamStatus).await? {
-            IpcResponse::DreamStatus(report) => Ok(report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for DreamStatus: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            self.call_typed("daemon/dreamStatus", json!({})).await
+        }
+        #[cfg(not(unix))]
+        {
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -444,16 +657,15 @@ impl DaemonIpcClient {
         &self,
         run_id: impl Into<String>,
     ) -> Result<DaemonDreamActionReport, DaemonError> {
-        match self
-            .request(&IpcRequest::DreamApply {
-                run_id: run_id.into(),
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::DreamAction(report) => Ok(report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for DreamApply: {other:?}"
-            ))),
+            self.call_typed("daemon/dreamApply", json!({ "runId": run_id.into() }))
+                .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = run_id.into();
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -461,25 +673,33 @@ impl DaemonIpcClient {
         &self,
         run_id: impl Into<String>,
     ) -> Result<DaemonDreamActionReport, DaemonError> {
-        match self
-            .request(&IpcRequest::DreamDiscard {
-                run_id: run_id.into(),
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::DreamAction(report) => Ok(report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for DreamDiscard: {other:?}"
-            ))),
+            self.call_typed("daemon/dreamDiscard", json!({ "runId": run_id.into() }))
+                .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = run_id.into();
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
     pub async fn dream_history(&self) -> Result<Vec<DaemonWikiRevisionSummary>, DaemonError> {
-        match self.request(&IpcRequest::DreamHistory).await? {
-            IpcResponse::DreamHistory { revisions } => Ok(revisions),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for DreamHistory: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            #[derive(serde::Deserialize)]
+            struct Out {
+                revisions: Vec<DaemonWikiRevisionSummary>,
+            }
+            Ok(self
+                .call_typed::<Out>("daemon/dreamHistory", json!({}))
+                .await?
+                .revisions)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -487,23 +707,36 @@ impl DaemonIpcClient {
         &self,
         target_revision: Option<u64>,
     ) -> Result<DaemonDreamActionReport, DaemonError> {
-        match self
-            .request(&IpcRequest::DreamRollback { target_revision })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::DreamAction(report) => Ok(report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for DreamRollback: {other:?}"
-            ))),
+            self.call_typed(
+                "daemon/dreamRollback",
+                json!({ "targetRevision": target_revision }),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target_revision;
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
     pub async fn list_signals(&self) -> Result<Vec<SignalRuleStatusSnapshot>, DaemonError> {
-        match self.request(&IpcRequest::ListSignals).await? {
-            IpcResponse::Signals { signals } => Ok(signals),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for ListSignals: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            #[derive(serde::Deserialize)]
+            struct Out {
+                signals: Vec<SignalRuleStatusSnapshot>,
+            }
+            Ok(self
+                .call_typed::<Out>("daemon/listSignals", json!({}))
+                .await?
+                .signals)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -512,17 +745,27 @@ impl DaemonIpcClient {
         rule_id: impl Into<String>,
         paused: bool,
     ) -> Result<SignalRuleStatusSnapshot, DaemonError> {
-        match self
-            .request(&IpcRequest::SetSignalPaused {
-                rule_id: rule_id.into(),
-                paused,
-            })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::SignalUpdated { signal } => Ok(signal),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for SetSignalPaused: {other:?}"
-            ))),
+            #[derive(serde::Deserialize)]
+            struct Out {
+                signal: SignalRuleStatusSnapshot,
+            }
+            Ok(self
+                .call_typed::<Out>(
+                    "daemon/setSignalPaused",
+                    json!({
+                        "ruleId": rule_id.into(),
+                        "paused": paused,
+                    }),
+                )
+                .await?
+                .signal)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rule_id.into(), paused);
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -530,11 +773,21 @@ impl DaemonIpcClient {
         &self,
         role: crate::RemoteDeviceRole,
     ) -> Result<crate::RemotePairReport, DaemonError> {
-        match self.request(&IpcRequest::RemotePair { role }).await? {
-            IpcResponse::RemotePaired { report } => Ok(*report),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for RemotePair: {other:?}"
-            ))),
+        #[cfg(unix)]
+        {
+            self.call_typed(
+                "daemon/pair",
+                json!({
+                    "remote": true,
+                    "role": role,
+                }),
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = role;
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -542,14 +795,24 @@ impl DaemonIpcClient {
         &self,
         include_revoked: bool,
     ) -> Result<Vec<crate::RemoteDeviceRecord>, DaemonError> {
-        match self
-            .request(&IpcRequest::RemoteDevicesList { include_revoked })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::RemoteDevices { devices } => Ok(devices),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for RemoteDevicesList: {other:?}"
-            ))),
+            #[derive(serde::Deserialize)]
+            struct Out {
+                devices: Vec<crate::RemoteDeviceRecord>,
+            }
+            Ok(self
+                .call_typed::<Out>(
+                    "daemon/listDevices",
+                    json!({ "includeRevoked": include_revoked }),
+                )
+                .await?
+                .devices)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = include_revoked;
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 
@@ -557,15 +820,24 @@ impl DaemonIpcClient {
         &self,
         device_id: impl Into<String>,
     ) -> Result<bool, DaemonError> {
-        let device_id = device_id.into();
-        match self
-            .request(&IpcRequest::RemoteDeviceRevoke { device_id })
-            .await?
+        #[cfg(unix)]
         {
-            IpcResponse::RemoteDeviceRevoked { revoked, .. } => Ok(revoked),
-            other => Err(DaemonError::InvalidInput(format!(
-                "unexpected IPC response for RemoteDeviceRevoke: {other:?}"
-            ))),
+            #[derive(serde::Deserialize)]
+            struct Out {
+                revoked: bool,
+            }
+            Ok(self
+                .call_typed::<Out>(
+                    "daemon/revokeDevice",
+                    json!({ "deviceId": device_id.into() }),
+                )
+                .await?
+                .revoked)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = device_id.into();
+            Err(super::unsupported_unix_ipc_error())
         }
     }
 }

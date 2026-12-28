@@ -8,24 +8,32 @@ use pi_channel_sdk::{
     ThreadKey,
 };
 use pi_daemon_store::{
-    DaemonError, DreamingState, PAIRING_CODE_TTL_MS, RemotePairReport, build_remote_pairing_uri,
-    memory::dreaming::load_dreaming_state,
+    ApprovalResolution, DaemonError, DreamingState, PAIRING_CODE_TTL_MS, RemoteDeviceRole,
+    RemotePairReport, build_remote_pairing_uri, memory::dreaming::load_dreaming_state,
+};
+use pi_rpc::jsonrpc::{
+    CONTROL_PLANE_PROTOCOL_VERSION, HandshakeTracker, IncomingJsonRpc, InitializeResult,
+    JsonRpcError, JsonRpcErrorCode, JsonRpcId, PeerInfo, RuntimeMode,
+    encode_cancel_request_ndjson, encode_error_ndjson, encode_request_ndjson,
+    encode_success_ndjson, map_jsonrpc_to_rpc_command, parse_incoming_jsonrpc,
+    parse_permission_response_value, rpc_data_to_jsonrpc_result, wire_error_to_jsonrpc,
 };
 use pi_rpc::queue::BoundedCoalescingQueue;
 use pi_rpc::schema::{
-    RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision, RpcRequest,
-    RpcResponse, RpcSessionDescriptor, RpcStreamEvent, RpcWireEnvelope, RpcWireError,
-    encode_response_ndjson,
+    RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision,
+    RpcSessionDescriptor, RpcStreamEvent, RpcWireError,
 };
+use pi_rpc::v1_compat::RpcProtocolMode;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 use super::protocol::{
-    DaemonPairReport, DaemonReloadReport, DaemonStatusReport, DaemonSteerReport, IpcRequest,
-    IpcResponse, read_bounded_ndjson_line, read_ndjson_frame, write_ndjson_frame,
+    DaemonPairReport, DaemonReloadReport, DaemonStatusReport, DaemonSteerReport,
+    read_bounded_ndjson_line,
 };
 use crate::interactive::{
     CreateInteractiveSessionRequest, InteractiveSessionManager, SessionBroadcastHub,
@@ -33,20 +41,41 @@ use crate::interactive::{
 };
 use crate::runtime::{EngineSharedState, log_daemon_event};
 
-fn daemon_error_to_ipc(err: DaemonError) -> IpcResponse {
-    let code = match &err {
-        DaemonError::AlreadyRunning { .. } => "already_running",
-        DaemonError::InsecurePath(_) => "insecure_path",
-        DaemonError::PermissionDenied(_) => "permission_denied",
-        DaemonError::FatalStorage(_) => "fatal_storage",
-        DaemonError::TransientStorage(_) => "transient_storage",
-        DaemonError::InvalidInput(_) => "invalid_input",
-        DaemonError::Io(_) => "io_error",
-    };
-    IpcResponse::Error {
-        code: code.to_owned(),
-        message: err.to_string(),
+fn daemon_error_to_jsonrpc(err: DaemonError) -> JsonRpcError {
+    match err {
+        DaemonError::PermissionDenied(msg) => {
+            JsonRpcError::new(JsonRpcErrorCode::PermissionDenied, msg)
+        }
+        DaemonError::InsecurePath(msg) => {
+            JsonRpcError::new(JsonRpcErrorCode::PermissionDenied, msg)
+                .with_details(json!({ "daemonError": "insecure_path" }))
+        }
+        DaemonError::InvalidInput(msg) => JsonRpcError::new(JsonRpcErrorCode::InvalidParams, msg),
+        DaemonError::FatalStorage(msg) => JsonRpcError::new(JsonRpcErrorCode::InternalError, msg)
+            .with_details(json!({ "daemonError": "fatal_storage" })),
+        DaemonError::TransientStorage(msg) => {
+            JsonRpcError::new(JsonRpcErrorCode::InternalError, msg)
+                .with_details(json!({ "daemonError": "transient_storage" }))
+        }
+        other => JsonRpcError::new(JsonRpcErrorCode::InternalError, other.to_string()),
     }
+}
+
+fn daemon_error_to_rpc(err: DaemonError) -> RpcWireError {
+    let code = match &err {
+        DaemonError::PermissionDenied(_) => RpcErrorCode::PermissionDenied,
+        DaemonError::InvalidInput(_) => RpcErrorCode::InvalidCommand,
+        _ => RpcErrorCode::Internal,
+    };
+    RpcWireError::new(code, err.to_string())
+}
+
+fn interactive_manager(state: &EngineSharedState) -> Option<Arc<InteractiveSessionManager>> {
+    state
+        .interactive_sessions
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 pub(in crate::runtime) async fn handle_ipc_connection(
@@ -56,119 +85,436 @@ pub(in crate::runtime) async fn handle_ipc_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let first_line = tokio::select! {
-        () = state.stop_signal.wait() => return Ok(()),
-        read_res = read_bounded_ndjson_line(&mut reader) => read_res?,
-    };
-    let Some(first_line) = first_line else {
-        return Ok(());
-    };
+    let out_queue = BoundedCoalescingQueue::with_default_budget();
+    let writer_queue = Arc::clone(&out_queue);
+    let writer_task = tokio::spawn(async move {
+        while let Some(items) = writer_queue.recv_batch(128).await {
+            let mut batch = Vec::new();
+            for item in items {
+                if let Ok((bytes, _)) = item.into_wire_bytes_with_mode(RpcProtocolMode::JsonRpc) {
+                    batch.extend_from_slice(&bytes);
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            if write_half.write_all(&batch).await.is_err() {
+                writer_queue.close();
+                break;
+            }
+            if write_half.flush().await.is_err() {
+                writer_queue.close();
+                break;
+            }
+        }
+    });
 
-    if let Ok(RpcWireEnvelope::Request(first_req)) =
-        serde_json::from_str::<RpcWireEnvelope>(&first_line)
-    {
-        return handle_rpc_v2_connection(reader, write_half, first_req, state).await;
-    }
-
-    let first_request: IpcRequest = serde_json::from_str(&first_line).map_err(|err| {
-        DaemonError::InvalidInput(format!("failed to decode IPC NDJSON frame: {err}"))
-    })?;
-    let mut next_request = Some(first_request);
+    let handshake = HandshakeTracker::new();
+    let conn_actor = format!("ipc:{}", Uuid::now_v7());
+    let mut active_subscriptions: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    let mut stop_requested = false;
 
     loop {
-        let maybe_request = if let Some(req) = next_request.take() {
-            Some(req)
-        } else {
-            tokio::select! {
-                () = state.stop_signal.wait() => return Ok(()),
-                read_res = read_ndjson_frame::<_, IpcRequest>(&mut reader) => read_res?,
-            }
-        };
-        let Some(request) = maybe_request else {
-            break;
-        };
-        if let IpcRequest::SubscribeSession { target } = request {
-            let mut live_rx = state.live_events_tx.subscribe();
-            let now_ms = pi_core::time::unix_timestamp_ms();
-            match state.host.session_snapshot_v2(&target, now_ms).await {
-                Ok(snapshot) => {
-                    let subscribed_id = snapshot.session_id.clone();
-                    let min_seq = snapshot.seq;
-                    write_ndjson_frame(
-                        &mut write_half,
-                        &IpcResponse::Snapshot {
-                            snapshot: Box::new(snapshot),
-                        },
-                    )
-                    .await?;
-
-                    loop {
-                        tokio::select! {
-                            () = state.stop_signal.wait() => break,
-                            buf = reader.fill_buf() => {
-                                match buf {
-                                    Ok([]) | Err(_) => break,
-                                    Ok(bytes) => {
-                                        let len = bytes.len();
-                                        reader.consume(len);
-                                    }
-                                }
-                            }
-                            recv = live_rx.recv() => {
-                                match recv {
-                                    Ok(event) if event.session_id.as_ref() == subscribed_id.as_str()
-                                        && (min_seq == 0 || event.seq == 0 || event.seq > min_seq) =>
-                                    {
-                                        if write_ndjson_frame(
-                                            &mut write_half,
-                                            &IpcResponse::RpcEvent {
-                                                event: Box::new((*event).clone()),
-                                            },
-                                        )
-                                        .await
-                                        .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                                    Err(broadcast::error::RecvError::Closed) => break,
-                                }
-                            }
-                        }
-                    }
-                }
+        let line = tokio::select! {
+            () = state.stop_signal.wait() => break,
+            res = read_bounded_ndjson_line(&mut reader) => match res {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
                 Err(err) => {
-                    write_ndjson_frame(&mut write_half, &daemon_error_to_ipc(err)).await?;
+                    let rpc_err = JsonRpcError::new(JsonRpcErrorCode::ParseError, err.to_string());
+                    if let Ok(bytes) = encode_error_ndjson(None, &rpc_err) {
+                        let _ = out_queue.enqueue_raw(bytes, None).await;
+                    }
+                    break;
+                }
+            },
+        };
+
+        match parse_incoming_jsonrpc(line.as_bytes()) {
+            IncomingJsonRpc::Invalid { id, error } => {
+                if let Ok(bytes) = encode_error_ndjson(id.as_ref(), &error)
+                    && out_queue.enqueue_raw(bytes, None).await.is_err()
+                {
+                    break;
                 }
             }
-            return Ok(());
-        }
+            IncomingJsonRpc::Notification(_) => {
+                // `initialized`, `$/cancelRequest`, or client notifications require no reply.
+            }
+            IncomingJsonRpc::Response { id, result } => {
+                route_client_server_request_response(&state, &id, result, &conn_actor).await;
+            }
+            IncomingJsonRpc::Request(req) => {
+                let req_id = req.id.clone();
+                let is_stop = req.method == "daemon/stop";
+                let outcome = dispatch_jsonrpc_ipc_request(
+                    &handshake,
+                    req.method.as_str(),
+                    &req.params,
+                    &state,
+                    &out_queue,
+                    &mut active_subscriptions,
+                    &conn_actor,
+                )
+                .await;
 
-        let is_stop = matches!(request, IpcRequest::Stop);
-        let response = match dispatch_ipc_request(request, &state).await {
-            Ok(resp) => resp,
-            Err(err) => daemon_error_to_ipc(err),
-        };
-        write_ndjson_frame(&mut write_half, &response).await?;
-        if is_stop {
-            state.stop_handle.abort();
-            state.wake_notify.notify_waiters();
-            return Ok(());
+                let is_ok = outcome.is_ok();
+                let bytes_res = match outcome {
+                    Ok(val) => encode_success_ndjson(&req_id, &val),
+                    Err(err) => encode_error_ndjson(Some(&req_id), &err),
+                };
+                if let Ok(bytes) = bytes_res
+                    && out_queue.enqueue_raw(bytes, None).await.is_err()
+                {
+                    break;
+                }
+                if is_stop && is_ok {
+                    stop_requested = true;
+                    break;
+                }
+            }
         }
     }
 
+    for (_, task) in active_subscriptions {
+        task.abort();
+    }
+    out_queue.close();
+    let _ = writer_task.await;
+    if stop_requested {
+        state.stop_handle.abort();
+        state.wake_notify.notify_waiters();
+    }
     Ok(())
 }
 
-async fn dispatch_ipc_request(
-    request: IpcRequest,
+async fn route_client_server_request_response(
     state: &Arc<EngineSharedState>,
-) -> Result<IpcResponse, DaemonError> {
-    let now_ms = pi_core::time::unix_timestamp_ms();
+    id: &JsonRpcId,
+    result: Result<Value, JsonRpcError>,
+    actor: &str,
+) {
+    let Some(mgr) = interactive_manager(state) else {
+        return;
+    };
+    let id_key = id.as_key_str();
+    let Some((entry, kind)) = mgr.find_session_with_pending_interaction(id_key.as_ref()).await
+    else {
+        return;
+    };
 
-    match request {
-        IpcRequest::Status => {
+    match kind {
+        "permission_response" => {
+            let decision = match result {
+                Ok(ref val) => parse_permission_response_value(val),
+                Err(err) => RpcPermissionDecision::Deny {
+                    reason: Some(err.message),
+                },
+            };
+            let payload = build_v1_permission_response_payload(id_key.as_ref(), decision);
+            let _ = entry.send_rpc_raw(payload, actor);
+        }
+        "extension_ui_response" => {
+            let mut payload = match result {
+                Ok(val) if val.is_object() => val,
+                Ok(val) => json!({ "value": val }),
+                Err(_) => json!({ "cancelled": true }),
+            };
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("type".to_owned(), json!("extension_ui_response"));
+                obj.insert("id".to_owned(), json!(id_key.as_ref()));
+            }
+            let _ = entry.send_rpc_raw(payload, actor);
+        }
+        _ => {}
+    }
+}
+
+fn build_v1_permission_response_payload(id: &str, decision: RpcPermissionDecision) -> Value {
+    let decision_json = match decision {
+        RpcPermissionDecision::AllowOnce => json!({ "decision": "allow_once" }),
+        RpcPermissionDecision::AllowSession => json!({ "decision": "allow_session" }),
+        RpcPermissionDecision::AllowAlways { rule } => {
+            json!({ "decision": "allow_always", "rule": rule })
+        }
+        RpcPermissionDecision::Deny { reason } => {
+            json!({ "decision": "reject", "reason": reason })
+        }
+        RpcPermissionDecision::Dismiss { reason } => {
+            json!({ "decision": "dismiss", "reason": reason })
+        }
+        RpcPermissionDecision::Revise { instruction } => {
+            json!({ "decision": "revise", "instruction": instruction })
+        }
+    };
+    let mut payload = json!({
+        "type": "permission_response",
+        "id": id,
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), decision_json.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    payload
+}
+
+pub(crate) async fn enqueue_hub_raw_as_jsonrpc(
+    out_queue: &BoundedCoalescingQueue,
+    session_id: &Arc<str>,
+    epoch: u64,
+    seq: u64,
+    raw: &RawValue,
+) -> Result<(), String> {
+    if let Ok(val) = serde_json::from_str::<Value>(raw.get()) {
+        match val.get("type").and_then(Value::as_str) {
+            Some("permission_request") => {
+                if let Some(req_id) = val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    let tool_name = val
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let summary = val
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or(tool_name);
+                    let bytes = encode_request_ndjson(
+                        &JsonRpcId::from(req_id),
+                        "permission/request",
+                        &json!({
+                            "sessionId": session_id.as_ref(),
+                            "epoch": epoch,
+                            "seq": seq,
+                            "toolName": tool_name,
+                            "summary": summary,
+                            "payload": val,
+                        }),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    return out_queue.enqueue_raw(bytes, None).await;
+                }
+            }
+            Some("extension_ui_request") => {
+                let dialog_method = val.get("method").and_then(Value::as_str).unwrap_or("dialog");
+                if dialog_method != "notify"
+                    && let Some(req_id) =
+                        val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                {
+                    let bytes = encode_request_ndjson(
+                        &JsonRpcId::from(req_id),
+                        "ui/request",
+                        &json!({
+                            "sessionId": session_id.as_ref(),
+                            "epoch": epoch,
+                            "seq": seq,
+                            "dialogMethod": dialog_method,
+                            "payload": val,
+                        }),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    return out_queue.enqueue_raw(bytes, None).await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(session_id, epoch, seq, raw) {
+        out_queue.enqueue_event(frame).await?;
+    }
+    Ok(())
+}
+
+async fn dispatch_jsonrpc_ipc_request(
+    handshake: &HandshakeTracker,
+    method: &str,
+    params: &Value,
+    state: &Arc<EngineSharedState>,
+    out_queue: &Arc<BoundedCoalescingQueue>,
+    active_subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    conn_actor: &str,
+) -> Result<Value, JsonRpcError> {
+    if method == "initialize" {
+        handshake.complete_initialize()?;
+        let res = InitializeResult {
+            protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
+            server_info: PeerInfo {
+                name: "pi-daemon".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+            runtime_mode: RuntimeMode::Daemon,
+            default_session_id: None,
+            capabilities: json!({
+                "multiplexedSessions": true,
+                "daemonControl": true,
+                "bidirectionalRequests": true,
+            }),
+        };
+        return serde_json::to_value(res)
+            .map_err(|err| JsonRpcError::new(JsonRpcErrorCode::InternalError, err.to_string()));
+    }
+
+    handshake.require_initialized()?;
+
+    if method == "ping" {
+        return Ok(json!({
+            "pong": true,
+            "ts": params.get("ts").cloned().unwrap_or(Value::Null),
+            "serverTs": pi_core::time::unix_timestamp_ms(),
+        }));
+    }
+
+    if method.starts_with("daemon/") {
+        return dispatch_daemon_namespace(method, params, state, conn_actor)
+            .await
+            .map_err(daemon_error_to_jsonrpc);
+    }
+
+    if method == "session/list" {
+        if params.get("profile").and_then(Value::as_str) == Some("background") {
+            let now_ms = pi_core::time::unix_timestamp_ms();
+            let sessions = state
+                .host
+                .list_sessions(now_ms)
+                .await
+                .map_err(daemon_error_to_jsonrpc)?;
+            return Ok(json!({ "sessions": sessions }));
+        }
+        let data = dispatch_daemon_session_command(
+            None,
+            RpcCommand::ListSessions {},
+            state,
+            out_queue,
+            active_subscriptions,
+            conn_actor,
+        )
+        .await
+        .map_err(wire_error_to_jsonrpc)?;
+        return Ok(rpc_data_to_jsonrpc_result(data));
+    }
+
+    // Background-rich returns for `turn/steer`, `turn/abort`, and `session/releaseLease`
+    // so both `DaemonIpcClient` and `RpcClientSessionPort` share the exact same methods.
+    if let Some(target_id) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let is_live_interactive = if let Some(mgr) = interactive_manager(state) {
+            mgr.get_live_session(target_id).await.is_some()
+        } else {
+            false
+        };
+        if !is_live_interactive {
+            let now_ms = pi_core::time::unix_timestamp_ms();
+            match method {
+                "turn/steer" => {
+                    let message = params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim();
+                    if message.is_empty() {
+                        return Err(JsonRpcError::new(
+                            JsonRpcErrorCode::InvalidParams,
+                            "steer text must not be empty",
+                        ));
+                    }
+                    let (session_id, thread, steered_live) = state
+                        .host
+                        .steer_or_resolve_idle_session(target_id, message)
+                        .await
+                        .map_err(daemon_error_to_jsonrpc)?;
+                    let queued_inbox_receipt_id = if steered_live {
+                        None
+                    } else {
+                        let envelope = InboundEnvelope::new(
+                            thread.clone(),
+                            ChannelPrincipal::new("cli:owner").with_verified_owner(true),
+                            InboundKind::Prompt {
+                                text: message.to_owned(),
+                                attachments: Vec::new(),
+                                workspace_hint: None,
+                                reply_policy: ReplyPolicy::Conversational,
+                            },
+                        );
+                        let outcome = state
+                            .inbox
+                            .admit_trusted(envelope, now_ms)
+                            .map_err(daemon_error_to_jsonrpc)?;
+                        state.wake_notify.notify_one();
+                        outcome.receipt_id().map(str::to_owned)
+                    };
+                    return serde_json::to_value(DaemonSteerReport {
+                        session_id,
+                        thread,
+                        steered_live_run: steered_live,
+                        queued_inbox_receipt_id,
+                    })
+                    .map_err(|e| JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string()));
+                }
+                "turn/abort" => {
+                    let (session_id, was_running) = state
+                        .host
+                        .interrupt_session(target_id)
+                        .await
+                        .map_err(daemon_error_to_jsonrpc)?;
+                    return Ok(json!({
+                        "sessionId": session_id,
+                        "wasRunning": was_running,
+                    }));
+                }
+                "session/releaseLease" => {
+                    let release = state
+                        .host
+                        .release_session_lease(target_id)
+                        .await
+                        .map_err(daemon_error_to_jsonrpc)?;
+                    let storage_key = release.session_jsonl_path.to_string_lossy().into_owned();
+                    let mut val = serde_json::to_value(&release).map_err(|e| {
+                        JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string())
+                    })?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("storageKey".to_owned(), Value::String(storage_key));
+                    }
+                    return Ok(val);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let Some((session_id, command)) = map_jsonrpc_to_rpc_command(method, params)? else {
+        return Err(JsonRpcError::new(
+            JsonRpcErrorCode::MethodNotFound,
+            format!("unknown method `{method}`"),
+        ));
+    };
+
+    let data = dispatch_daemon_session_command(
+        session_id.as_deref(),
+        command,
+        state,
+        out_queue,
+        active_subscriptions,
+        conn_actor,
+    )
+    .await
+    .map_err(wire_error_to_jsonrpc)?;
+    Ok(rpc_data_to_jsonrpc_result(data))
+}
+
+async fn dispatch_daemon_namespace(
+    method: &str,
+    params: &Value,
+    state: &Arc<EngineSharedState>,
+    conn_actor: &str,
+) -> Result<Value, DaemonError> {
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    match method {
+        "daemon/status" => {
             let _ = state.host.evict_idle_sessions().await;
             let uptime_ms = u64::try_from(now_ms.saturating_sub(state.started_at_ms)).unwrap_or(0);
             let pending_list = state.approvals.list_pending_approvals(None, now_ms)?;
@@ -231,11 +577,9 @@ async fn dispatch_ipc_request(
                     None => Some(load_dreaming_state(state.inbox.store())?),
                 },
             };
-            Ok(IpcResponse::Status {
-                status: Box::new(status),
-            })
+            serde_json::to_value(status).map_err(|e| DaemonError::InvalidInput(e.to_string()))
         }
-        IpcRequest::Reload => {
+        "daemon/reload" => {
             let _reload_guard = state.reload_lock.lock().await;
             let mut diagnostics = Vec::new();
             let reload_res: Result<(u64, Vec<String>), DaemonError> = async {
@@ -297,13 +641,12 @@ async fn dispatch_ipc_request(
                             active_channels.join(",")
                         ),
                     );
-                    Ok(IpcResponse::Reloaded {
-                        report: DaemonReloadReport {
-                            channel_generation,
-                            active_channels,
-                            diagnostics,
-                        },
+                    serde_json::to_value(DaemonReloadReport {
+                        channel_generation,
+                        active_channels,
+                        diagnostics,
                     })
+                    .map_err(|e| DaemonError::InvalidInput(e.to_string()))
                 }
                 Err(err) => {
                     log_daemon_event(
@@ -318,14 +661,57 @@ async fn dispatch_ipc_request(
                 }
             }
         }
-        IpcRequest::Stop => Ok(IpcResponse::Stopping),
-        IpcRequest::Pair { channel_id, list } => {
+        "daemon/stop" => Ok(json!({ "stopping": true })),
+        "daemon/pair" => {
+            if params.get("remote").and_then(Value::as_bool) == Some(true) {
+                let role: RemoteDeviceRole = params
+                    .get("role")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or(RemoteDeviceRole::Owner);
+                let issued = state.remote_auth.issue_pairing_code(role, now_ms)?;
+                let remote_gateway = state
+                    .remote_gateway_info
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let pairing_uri = build_remote_pairing_uri(
+                    &issued.host_id,
+                    &issued.code,
+                    issued.expires_at_ms,
+                    remote_gateway.as_ref(),
+                );
+                log_daemon_event(
+                    &state.options.log_writer,
+                    ChannelLogLevel::Info,
+                    "daemon.remote_auth",
+                    &format!(
+                        "issued 6-digit remote device pairing code (role={}, expires_at_ms={})",
+                        issued.role.as_str(),
+                        issued.expires_at_ms
+                    ),
+                );
+                return serde_json::to_value(RemotePairReport {
+                    host_id: issued.host_id,
+                    code: issued.code,
+                    role: issued.role,
+                    issued_at_ms: issued.issued_at_ms,
+                    expires_at_ms: issued.expires_at_ms,
+                    remote_gateway,
+                    pairing_uri,
+                })
+                .map_err(|e| DaemonError::InvalidInput(e.to_string()));
+            }
+
+            let list = params.get("list").and_then(Value::as_bool).unwrap_or(false);
+            let target_channel = params
+                .get("channelId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let mut issued_code = None;
             let mut expires_at_ms = None;
-            let target_channel = channel_id
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-
             if !list {
                 let ch = target_channel.as_deref().ok_or_else(|| {
                     DaemonError::InvalidInput(
@@ -337,146 +723,213 @@ async fn dispatch_ipc_request(
                 issued_code = Some(code);
                 expires_at_ms = Some(now_ms.saturating_add(PAIRING_CODE_TTL_MS));
             }
-
-            let report = DaemonPairReport {
+            serde_json::to_value(DaemonPairReport {
                 channel_id: target_channel,
                 issued_code,
                 expires_at_ms,
                 default_owner_route: state.pairing.default_owner_route()?,
                 owner_pairings: state.pairing.list_owner_pairings()?,
-            };
-            Ok(IpcResponse::Paired {
-                report: Box::new(report),
             })
+            .map_err(|e| DaemonError::InvalidInput(e.to_string()))
         }
-        IpcRequest::Approve {
-            approval_id,
-            actor_id,
-            session_wide,
-        } => resolve_and_wake_approval(
-            state,
-            &approval_id,
-            if session_wide {
-                ApprovalAction::ApproveForSession
-            } else {
-                ApprovalAction::Approve
-            },
-            actor_id,
-            now_ms,
-        ),
-        IpcRequest::Reject {
-            approval_id,
-            reason,
-            actor_id,
-            wake,
-        } => {
-            if wake {
+        "daemon/approve" => {
+            let approval_id = params
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DaemonError::InvalidInput("missing `approvalId`".to_owned()))?;
+            let actor_id = params
+                .get("actorId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let session_wide = params
+                .get("sessionWide")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rule = params
+                .get("rule")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            if let Some(mgr) = interactive_manager(state)
+                && let Some((entry, "permission_response")) =
+                    mgr.find_session_with_pending_interaction(approval_id).await
+            {
+                let dec = if rule.is_some() {
+                    RpcPermissionDecision::AllowAlways { rule }
+                } else if session_wide {
+                    RpcPermissionDecision::AllowSession
+                } else {
+                    RpcPermissionDecision::AllowOnce
+                };
+                entry.send_rpc_raw(
+                    build_v1_permission_response_payload(approval_id, dec),
+                    conn_actor,
+                )?;
+                return Ok(json!({ "resolved": true }));
+            }
+
+            if let Some(ref rule_str) = rule
+                && let Some(ref persister) = state.options.rule_persister
+            {
+                let _ = persister(rule_str);
+            }
+            let (resolution, wake_receipt_id) = resolve_and_wake_approval(
+                state,
+                approval_id,
+                if session_wide {
+                    ApprovalAction::ApproveForSession
+                } else {
+                    ApprovalAction::Approve
+                },
+                actor_id,
+                now_ms,
+            )?;
+            Ok(json!({
+                "resolution": resolution,
+                "wakeReceiptId": wake_receipt_id,
+            }))
+        }
+        "daemon/reject" => {
+            let approval_id = params
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DaemonError::InvalidInput("missing `approvalId`".to_owned()))?;
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let actor_id = params
+                .get("actorId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let wake = params.get("wake").and_then(Value::as_bool).unwrap_or(true);
+
+            if let Some(mgr) = interactive_manager(state)
+                && let Some((entry, "permission_response")) =
+                    mgr.find_session_with_pending_interaction(approval_id).await
+            {
+                let dec = if wake {
+                    RpcPermissionDecision::Deny { reason }
+                } else {
+                    RpcPermissionDecision::Dismiss { reason }
+                };
+                entry.send_rpc_raw(
+                    build_v1_permission_response_payload(approval_id, dec),
+                    conn_actor,
+                )?;
+                return Ok(json!({ "resolved": true }));
+            }
+
+            let (resolution, wake_receipt_id) = if wake {
                 resolve_and_wake_approval(
                     state,
-                    &approval_id,
+                    approval_id,
                     ApprovalAction::Reject { reason },
                     actor_id,
                     now_ms,
-                )
+                )?
             } else {
-                resolve_approval_silently(
+                let res = resolve_approval_silently(
                     state,
-                    &approval_id,
+                    approval_id,
                     ApprovalAction::Reject { reason },
                     actor_id,
                     now_ms,
-                )
-            }
+                )?;
+                (res, None)
+            };
+            Ok(json!({
+                "resolution": resolution,
+                "wakeReceiptId": wake_receipt_id,
+            }))
         }
-        IpcRequest::Revise {
-            approval_id,
-            instruction,
-            actor_id,
-        } => resolve_and_wake_approval(
-            state,
-            &approval_id,
-            ApprovalAction::Revise { instruction },
-            actor_id,
-            now_ms,
-        ),
-        IpcRequest::Handoff {
-            session_id_or_path,
-            thread,
-        } => {
+        "daemon/revise" => {
+            let approval_id = params
+                .get("approvalId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DaemonError::InvalidInput("missing `approvalId`".to_owned()))?;
+            let instruction = params
+                .get("instruction")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DaemonError::InvalidInput("missing `instruction`".to_owned()))?
+                .to_owned();
+            let actor_id = params
+                .get("actorId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            if let Some(mgr) = interactive_manager(state)
+                && let Some((entry, "permission_response")) =
+                    mgr.find_session_with_pending_interaction(approval_id).await
+            {
+                entry.send_rpc_raw(
+                    build_v1_permission_response_payload(
+                        approval_id,
+                        RpcPermissionDecision::Revise { instruction },
+                    ),
+                    conn_actor,
+                )?;
+                return Ok(json!({ "resolved": true }));
+            }
+
+            let (resolution, wake_receipt_id) = resolve_and_wake_approval(
+                state,
+                approval_id,
+                ApprovalAction::Revise { instruction },
+                actor_id,
+                now_ms,
+            )?;
+            Ok(json!({
+                "resolution": resolution,
+                "wakeReceiptId": wake_receipt_id,
+            }))
+        }
+        "daemon/handoff" => {
+            let session_id_or_path = params
+                .get("sessionIdOrPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    DaemonError::InvalidInput("missing `sessionIdOrPath`".to_owned())
+                })?;
+            let thread: ThreadKey = serde_json::from_value(
+                params.get("thread").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|e| DaemonError::InvalidInput(format!("invalid `thread`: {e}")))?;
             let report = state
                 .host
-                .handoff_session(&thread, &session_id_or_path)
+                .handoff_session(&thread, session_id_or_path)
                 .await?;
-            Ok(IpcResponse::HandedOff { report })
+            serde_json::to_value(report).map_err(|e| DaemonError::InvalidInput(e.to_string()))
         }
-        IpcRequest::WorktreeList => {
+        "daemon/listWorktrees" => {
             let worktrees = state.host.list_worktrees()?;
-            Ok(IpcResponse::Worktrees { worktrees })
+            Ok(json!({ "worktrees": worktrees }))
         }
-        IpcRequest::WorktreePrune { max_idle_ms } => {
+        "daemon/pruneWorktrees" => {
+            let max_idle_ms = params
+                .get("maxIdleMs")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| DaemonError::InvalidInput("missing `maxIdleMs`".to_owned()))?;
             let pruned = state.host.prune_worktrees(max_idle_ms)?;
-            Ok(IpcResponse::WorktreesPruned { pruned })
+            Ok(json!({ "pruned": pruned }))
         }
-        IpcRequest::ListSessions => {
-            let sessions = state.host.list_sessions(now_ms).await?;
-            Ok(IpcResponse::Sessions { sessions })
-        }
-        IpcRequest::SubscribeSession { .. } => Err(DaemonError::InvalidInput(
-            "SubscribeSession is handled by the streaming connection loop".to_owned(),
-        )),
-        IpcRequest::SteerSession { target, text } => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return Err(DaemonError::InvalidInput(
-                    "steer text must not be empty".to_owned(),
-                ));
-            }
-            let (session_id, thread, steered_live) = state
-                .host
-                .steer_or_resolve_idle_session(&target, trimmed)
-                .await?;
-            let queued_inbox_receipt_id = if steered_live {
-                None
-            } else {
-                let envelope = InboundEnvelope::new(
-                    thread.clone(),
-                    ChannelPrincipal::new("cli:owner").with_verified_owner(true),
-                    InboundKind::Prompt {
-                        text: trimmed.to_owned(),
-                        attachments: Vec::new(),
-                        workspace_hint: None,
-                        reply_policy: ReplyPolicy::Conversational,
-                    },
-                );
-                let outcome = state.inbox.admit_trusted(envelope, now_ms)?;
-                state.wake_notify.notify_one();
-                outcome.receipt_id().map(str::to_owned)
-            };
-            Ok(IpcResponse::SessionSteered {
-                report: DaemonSteerReport {
-                    session_id,
-                    thread,
-                    steered_live_run: steered_live,
-                    queued_inbox_receipt_id,
-                },
-            })
-        }
-        IpcRequest::InterruptSession { target } => {
-            let (session_id, was_running) = state.host.interrupt_session(&target).await?;
-            Ok(IpcResponse::SessionInterrupted {
-                session_id,
-                was_running,
-            })
-        }
-        IpcRequest::ReleaseSessionLease { target } => {
-            let release = state.host.release_session_lease(&target).await?;
-            Ok(IpcResponse::LeaseReleased { release })
-        }
-        IpcRequest::TriggerDream {
-            force,
-            focus,
-            dry_run,
-        } => {
+        "daemon/dreamTrigger" => {
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let focus = params
+                .get("focus")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let dry_run = params
+                .get("dryRun")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut report = state
                 .host
                 .run_dream_with_options(force, focus, dry_run, now_ms)
@@ -493,124 +946,123 @@ async fn dispatch_ipc_request(
                     report.status, report.reviewed_sessions, report.pruned_checkpoints
                 ),
             );
-            Ok(IpcResponse::DreamReport(report))
+            serde_json::to_value(report).map_err(|e| DaemonError::InvalidInput(e.to_string()))
         }
-        IpcRequest::DreamStatus => {
+        "daemon/dreamStatus" => {
             let mut status = state.host.dream_status()?;
             if state.host.dreaming_state()?.is_none() && status.dreaming == DreamingState::default()
             {
                 status.dreaming = load_dreaming_state(state.inbox.store())?;
             }
-            Ok(IpcResponse::DreamStatus(status))
+            serde_json::to_value(status).map_err(|e| DaemonError::InvalidInput(e.to_string()))
         }
-        IpcRequest::DreamApply { run_id } => {
-            let report = state.host.dream_apply(&run_id, now_ms).await?;
-            Ok(IpcResponse::DreamAction(report))
+        "daemon/dreamApply" => {
+            let run_id = params
+                .get("runId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DaemonError::InvalidInput("missing `runId`".to_owned()))?;
+            let report = state.host.dream_apply(run_id, now_ms).await?;
+            serde_json::to_value(report).map_err(|e| DaemonError::InvalidInput(e.to_string()))
         }
-        IpcRequest::DreamDiscard { run_id } => {
-            let report = state.host.dream_discard(&run_id, now_ms).await?;
-            Ok(IpcResponse::DreamAction(report))
+        "daemon/dreamDiscard" => {
+            let run_id = params
+                .get("runId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DaemonError::InvalidInput("missing `runId`".to_owned()))?;
+            let report = state.host.dream_discard(run_id, now_ms).await?;
+            serde_json::to_value(report).map_err(|e| DaemonError::InvalidInput(e.to_string()))
         }
-        IpcRequest::DreamHistory => {
+        "daemon/dreamHistory" => {
             let revisions = state.host.dream_history()?;
-            Ok(IpcResponse::DreamHistory { revisions })
+            Ok(json!({ "revisions": revisions }))
         }
-        IpcRequest::DreamRollback { target_revision } => {
+        "daemon/dreamRollback" => {
+            let target_revision = params.get("targetRevision").and_then(Value::as_u64);
             let report = state.host.dream_rollback(target_revision, now_ms).await?;
-            Ok(IpcResponse::DreamAction(report))
+            serde_json::to_value(report).map_err(|e| DaemonError::InvalidInput(e.to_string()))
         }
-        IpcRequest::ListSignals => {
+        "daemon/listSignals" => {
             let signals = match state.options.signal_router {
                 Some(ref router) => router.list_rule_statuses(now_ms)?,
                 None => Vec::new(),
             };
-            Ok(IpcResponse::Signals { signals })
+            Ok(json!({ "signals": signals }))
         }
-        IpcRequest::SetSignalPaused { rule_id, paused } => {
-            let trimmed = rule_id.trim();
-            if trimmed.is_empty() {
+        "daemon/setSignalPaused" => {
+            let rule_id = params
+                .get("ruleId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if rule_id.is_empty() {
                 return Err(DaemonError::InvalidInput(
                     "signal rule_id must not be empty".to_owned(),
                 ));
             }
+            let paused = params
+                .get("paused")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| DaemonError::InvalidInput("missing `paused`".to_owned()))?;
             let Some(ref router) = state.options.signal_router else {
                 return Err(DaemonError::InvalidInput(format!(
-                    "unknown signal rule `{trimmed}` (no signals.json loaded)"
+                    "unknown signal rule `{rule_id}` (no signals.json loaded)"
                 )));
             };
             let cfg = router.config_snapshot();
-            if cfg.rule(trimmed).is_none() {
+            if cfg.rule(rule_id).is_none() {
                 return Err(DaemonError::InvalidInput(format!(
-                    "unknown signal rule `{trimmed}`"
+                    "unknown signal rule `{rule_id}`"
                 )));
             }
-            router.rule_store().set_paused(trimmed, paused, now_ms)?;
+            router.rule_store().set_paused(rule_id, paused, now_ms)?;
             let updated = router
                 .list_rule_statuses(now_ms)?
                 .into_iter()
-                .find(|snap| snap.rule_id == trimmed)
+                .find(|snap| snap.rule_id == rule_id)
                 .ok_or_else(|| {
-                    DaemonError::InvalidInput(format!("unknown signal rule `{trimmed}`"))
+                    DaemonError::InvalidInput(format!("unknown signal rule `{rule_id}`"))
                 })?;
             log_daemon_event(
                 &state.options.log_writer,
                 ChannelLogLevel::Info,
                 "daemon.signals",
-                &format!("set signal rule `{trimmed}` paused={paused}"),
+                &format!("set signal rule `{rule_id}` paused={paused}"),
             );
-            Ok(IpcResponse::SignalUpdated { signal: updated })
+            Ok(json!({ "signal": updated }))
         }
-        IpcRequest::RemotePair { role } => {
-            let issued = state.remote_auth.issue_pairing_code(role, now_ms)?;
-            let remote_gateway = state
-                .remote_gateway_info
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let pairing_uri = build_remote_pairing_uri(
-                &issued.host_id,
-                &issued.code,
-                issued.expires_at_ms,
-                remote_gateway.as_ref(),
-            );
-            log_daemon_event(
-                &state.options.log_writer,
-                ChannelLogLevel::Info,
-                "daemon.remote_auth",
-                &format!(
-                    "issued 6-digit remote device pairing code (role={}, expires_at_ms={})",
-                    issued.role.as_str(),
-                    issued.expires_at_ms
-                ),
-            );
-            Ok(IpcResponse::RemotePaired {
-                report: Box::new(RemotePairReport {
-                    host_id: issued.host_id,
-                    code: issued.code,
-                    role: issued.role,
-                    issued_at_ms: issued.issued_at_ms,
-                    expires_at_ms: issued.expires_at_ms,
-                    remote_gateway,
-                    pairing_uri,
-                }),
-            })
-        }
-        IpcRequest::RemoteDevicesList { include_revoked } => {
+        "daemon/listDevices" => {
+            let include_revoked = params
+                .get("includeRevoked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let devices = state.remote_auth.list_devices(include_revoked)?;
-            Ok(IpcResponse::RemoteDevices { devices })
+            Ok(json!({ "devices": devices }))
         }
-        IpcRequest::RemoteDeviceRevoke { device_id } => {
-            let revoked = state.remote_auth.revoke_device(&device_id, now_ms)?;
+        "daemon/revokeDevice" => {
+            let device_id = params
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DaemonError::InvalidInput("missing `deviceId`".to_owned()))?;
+            let revoked = state.remote_auth.revoke_device(device_id, now_ms)?;
             if revoked
                 && let Some(ref ws_reg) = *state
                     .active_ws
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             {
-                ws_reg.revoke_device(&device_id);
+                ws_reg.revoke_device(device_id);
             }
-            Ok(IpcResponse::RemoteDeviceRevoked { device_id, revoked })
+            Ok(json!({
+                "deviceId": device_id,
+                "revoked": revoked,
+            }))
         }
+        other => Err(DaemonError::InvalidInput(format!(
+            "unknown daemon method `{other}`"
+        ))),
     }
 }
 
@@ -620,7 +1072,7 @@ fn resolve_and_wake_approval(
     action: ApprovalAction,
     actor_id: Option<String>,
     now_ms: i64,
-) -> Result<IpcResponse, DaemonError> {
+) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
     let actor = actor_id
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -652,10 +1104,7 @@ fn resolve_and_wake_approval(
     }));
     state.wake_notify.notify_one();
 
-    Ok(IpcResponse::ApprovalResolved {
-        resolution: Box::new(resolution),
-        wake_receipt_id,
-    })
+    Ok((resolution, wake_receipt_id))
 }
 
 fn resolve_approval_silently(
@@ -664,7 +1113,7 @@ fn resolve_approval_silently(
     action: ApprovalAction,
     actor_id: Option<String>,
     now_ms: i64,
-) -> Result<IpcResponse, DaemonError> {
+) -> Result<ApprovalResolution, DaemonError> {
     let actor = actor_id
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -683,145 +1132,21 @@ fn resolve_approval_silently(
         },
     }));
 
-    Ok(IpcResponse::ApprovalResolved {
-        resolution: Box::new(resolution),
-        wake_receipt_id: None,
-    })
+    Ok(resolution)
 }
 
-fn interactive_manager(state: &EngineSharedState) -> Option<Arc<InteractiveSessionManager>> {
-    state
-        .interactive_sessions
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
-
-fn daemon_error_to_rpc(err: DaemonError) -> RpcWireError {
-    let code = match &err {
-        DaemonError::PermissionDenied(_) => RpcErrorCode::PermissionDenied,
-        DaemonError::InvalidInput(_) => RpcErrorCode::InvalidCommand,
-        _ => RpcErrorCode::Internal,
-    };
-    RpcWireError::new(code, err.to_string())
-}
-
-async fn handle_rpc_v2_connection(
-    mut reader: BufReader<OwnedReadHalf>,
-    mut write_half: OwnedWriteHalf,
-    first_request: RpcRequest,
-    state: Arc<EngineSharedState>,
-) -> Result<(), DaemonError> {
-    let out_queue = BoundedCoalescingQueue::with_default_budget();
-    let writer_queue = Arc::clone(&out_queue);
-    let writer_task = tokio::spawn(async move {
-        while let Some(items) = writer_queue.recv_batch(128).await {
-            let mut batch = Vec::new();
-            for item in items {
-                if let Ok((bytes, _)) = item.into_wire_bytes() {
-                    batch.extend_from_slice(&bytes);
-                }
-            }
-            if batch.is_empty() {
-                continue;
-            }
-            if write_half.write_all(&batch).await.is_err() {
-                writer_queue.close();
-                break;
-            }
-            if write_half.flush().await.is_err() {
-                writer_queue.close();
-                break;
-            }
-        }
-    });
-
-    let mut active_subscriptions: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-    let mut pending_first = Some(first_request);
-
-    loop {
-        let request = if let Some(req) = pending_first.take() {
-            req
-        } else {
-            let line = tokio::select! {
-                () = state.stop_signal.wait() => break,
-                res = read_bounded_ndjson_line(&mut reader) => match res {
-                    Ok(Some(line)) => line,
-                    Ok(None) => break,
-                    Err(err) => {
-                        let resp = RpcResponse {
-                            id: Arc::from(""),
-                            session_id: None,
-                            result: Err(RpcWireError::new(RpcErrorCode::ParseError, err.to_string())),
-                        };
-                        if let Ok(bytes) = encode_response_ndjson(&resp) {
-                            let _ = out_queue.enqueue_raw(bytes, None).await;
-                        }
-                        break;
-                    }
-                },
-            };
-            match serde_json::from_str::<RpcWireEnvelope>(&line) {
-                Ok(RpcWireEnvelope::Request(req)) => req,
-                Ok(_) => continue,
-                Err(err) => {
-                    let resp = RpcResponse {
-                        id: Arc::from(""),
-                        session_id: None,
-                        result: Err(RpcWireError::new(
-                            RpcErrorCode::ParseError,
-                            format!("invalid pi-rpc v2 frame: {err}"),
-                        )),
-                    };
-                    if let Ok(bytes) = encode_response_ndjson(&resp)
-                        && out_queue.enqueue_raw(bytes, None).await.is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-            }
-        };
-
-        let resp_id = Arc::clone(&request.id);
-        let resp_session = request.session_id.clone();
-        let result =
-            dispatch_rpc_v2_request(request, &state, &out_queue, &mut active_subscriptions).await;
-
-        let response = RpcResponse {
-            id: resp_id,
-            session_id: resp_session,
-            result,
-        };
-        if let Ok(bytes) = encode_response_ndjson(&response)
-            && out_queue.enqueue_raw(bytes, None).await.is_err()
-        {
-            break;
-        }
-    }
-
-    for (_, task) in active_subscriptions {
-        task.abort();
-    }
-    out_queue.close();
-    let _ = writer_task.await;
-    Ok(())
-}
-
-async fn dispatch_rpc_v2_request(
-    request: RpcRequest,
+async fn dispatch_daemon_session_command(
+    target_opt: Option<&str>,
+    command: RpcCommand,
     state: &Arc<EngineSharedState>,
     out_queue: &Arc<BoundedCoalescingQueue>,
     active_subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    conn_actor: &str,
 ) -> Result<RpcData, RpcWireError> {
     let now_ms = pi_core::time::unix_timestamp_ms();
-    let target = request
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let target = target_opt.map(str::trim).filter(|s| !s.is_empty());
 
-    match request.command {
+    match command {
         RpcCommand::ListSessions {} => {
             let mut by_id: HashMap<String, RpcSessionDescriptor> = HashMap::new();
             let bg_sessions = state
@@ -905,7 +1230,7 @@ async fn dispatch_rpc_v2_request(
             let target_id = target.ok_or_else(|| {
                 RpcWireError::new(
                     RpcErrorCode::InvalidCommand,
-                    "subscribe_session requires sessionId",
+                    "session/subscribe requires sessionId",
                 )
             })?;
 
@@ -947,8 +1272,6 @@ async fn dispatch_rpc_v2_request(
                         (epoch, current_seq, snapshot_json, events, rx)
                     }
                     SubscribePlan::NeedSnapshot { rx, .. } => {
-                        // Linearizable snapshot: `rx` was registered before `entry.snapshot()`
-                        // and `snap_seq` is captured inside the ordered FIFO pump at `get_messages`.
                         let (snap_epoch, snap_seq, interactive_snap) =
                             entry.snapshot().await.map_err(daemon_error_to_rpc)?;
                         let state_obj = &interactive_snap.state;
@@ -975,19 +1298,22 @@ async fn dispatch_rpc_v2_request(
                 let out_clone = Arc::clone(out_queue);
                 let stop_signal = state.stop_signal.clone();
                 let entry_clone = Arc::clone(&entry);
+                let my_actor = conn_actor.to_owned();
                 if let Some(prev) = active_subscriptions.remove(&resolved_id) {
                     prev.abort();
                 }
                 let forward_task = tokio::spawn(async move {
                     let _guard = sub_guard;
-                    // Deliver ring-replayed events first in exact order before live broadcast.
                     for ev in replay_events {
-                        if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                        if enqueue_hub_raw_as_jsonrpc(
+                            &out_clone,
                             &sid_arc,
                             epoch,
                             ev.seq,
                             ev.raw.as_ref(),
-                        ) && out_clone.enqueue_event(frame).await.is_err()
+                        )
+                        .await
+                        .is_err()
                         {
                             return;
                         }
@@ -1008,18 +1334,36 @@ async fn dispatch_rpc_v2_request(
                                             continue;
                                         }
                                         last_sent_seq = ev_seq;
-                                        if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                                        if enqueue_hub_raw_as_jsonrpc(
+                                            &out_clone,
                                             &ev_sid,
                                             ev_epoch,
                                             ev_seq,
                                             payload.as_ref(),
-                                        ) && out_clone.enqueue_event(frame).await.is_err()
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    Ok(SessionHubEvent::InteractionResolved {
+                                        interaction_id,
+                                        resolved_by_device,
+                                        ..
+                                    }) => {
+                                        if resolved_by_device != my_actor
+                                            && let Ok(bytes) = encode_cancel_request_ndjson(
+                                                &JsonRpcId::from(interaction_id.as_str()),
+                                                "resolved_elsewhere",
+                                                Some(&resolved_by_device),
+                                            )
+                                            && out_clone.enqueue_raw(bytes, None).await.is_err()
                                         {
                                             break;
                                         }
                                     }
                                     Ok(SessionHubEvent::SessionClosed { .. }) => break,
-                                    Ok(SessionHubEvent::InteractionResolved { .. }) => {}
                                     Err(broadcast::error::RecvError::Lagged(_)) => {
                                         if let Ok((resync_epoch, resync_seq, resync_snap)) =
                                             entry_clone.snapshot().await
@@ -1076,8 +1420,6 @@ async fn dispatch_rpc_v2_request(
                     current_seq,
                     rx,
                 } => {
-                    // Re-read snapshot after subscribing `rx` so any event published
-                    // before/during capture is either in `snapshot` or in `rx` with `seq > current_seq`.
                     snapshot = state
                         .host
                         .session_snapshot_v2(&resolved_id, pi_core::time::unix_timestamp_ms())
@@ -1198,7 +1540,7 @@ async fn dispatch_rpc_v2_request(
             streaming_behavior,
         } => {
             let target_id = target.ok_or_else(|| {
-                RpcWireError::new(RpcErrorCode::InvalidCommand, "prompt requires sessionId")
+                RpcWireError::new(RpcErrorCode::InvalidCommand, "turn/prompt requires sessionId")
             })?;
             let trimmed = message.trim();
             if trimmed.is_empty() && images.is_empty() {
@@ -1265,7 +1607,7 @@ async fn dispatch_rpc_v2_request(
             ref message,
             ref images,
         } => {
-            let is_follow_up = matches!(request.command, RpcCommand::FollowUp { .. });
+            let is_follow_up = matches!(command, RpcCommand::FollowUp { .. });
             let cmd_type = if is_follow_up { "follow_up" } else { "steer" };
             let target_id = target.ok_or_else(|| {
                 RpcWireError::new(
@@ -1305,7 +1647,6 @@ async fn dispatch_rpc_v2_request(
             }
 
             let (_session_id, thread, steered_live) = if is_follow_up {
-                // Follow-up queues cleanly via durable inbox rather than interrupting mid-turn.
                 let snap = state
                     .host
                     .session_snapshot_v2(target_id, now_ms)
@@ -1340,7 +1681,7 @@ async fn dispatch_rpc_v2_request(
         }
         RpcCommand::Abort {} => {
             let target_id = target.ok_or_else(|| {
-                RpcWireError::new(RpcErrorCode::InvalidCommand, "abort requires sessionId")
+                RpcWireError::new(RpcErrorCode::InvalidCommand, "turn/abort requires sessionId")
             })?;
             if let Some(mgr) = interactive_manager(state)
                 && let Some(entry) = mgr.get_live_session(target_id).await
@@ -1355,126 +1696,11 @@ async fn dispatch_rpc_v2_request(
                 .map_err(daemon_error_to_rpc)?;
             Ok(RpcData::Empty)
         }
-        RpcCommand::UiResponse { request_id, value } => {
-            let target_id = target.ok_or_else(|| {
-                RpcWireError::new(
-                    RpcErrorCode::InvalidCommand,
-                    "ui_response requires sessionId",
-                )
-            })?;
-            if let Some(mgr) = interactive_manager(state)
-                && let Some(entry) = mgr.get_live_session(target_id).await
-            {
-                let mut payload = if value.is_object() {
-                    value
-                } else {
-                    json!({ "value": value })
-                };
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("type".to_owned(), json!("extension_ui_response"));
-                    obj.insert("id".to_owned(), json!(request_id.as_ref()));
-                }
-                entry
-                    .send_rpc_raw(payload, "cli:attach")
-                    .map_err(daemon_error_to_rpc)?;
-                return Ok(RpcData::Empty);
-            }
-            Err(RpcWireError::new(
-                RpcErrorCode::SessionNotFound,
-                format!("interactive session `{target_id}` not found for ui_response"),
-            ))
-        }
-        RpcCommand::PermissionResponse {
-            request_id,
-            decision,
-        } => {
-            if let Some(target_id) = target
-                && let Some(mgr) = interactive_manager(state)
-                && let Some(entry) = mgr.get_live_session(target_id).await
-                && entry
-                    .ui_bridge()
-                    .has_pending_interaction("permission_response", request_id.as_ref())
-            {
-                let decision_json = match decision {
-                    RpcPermissionDecision::AllowOnce => json!({"decision": "allow_once"}),
-                    RpcPermissionDecision::AllowSession => json!({"decision": "allow_session"}),
-                    RpcPermissionDecision::AllowAlways { rule } => {
-                        json!({"decision": "allow_always", "rule": rule})
-                    }
-                    RpcPermissionDecision::Deny { reason } => {
-                        json!({"decision": "reject", "reason": reason})
-                    }
-                    RpcPermissionDecision::Dismiss { reason } => {
-                        json!({"decision": "dismiss", "reason": reason})
-                    }
-                    RpcPermissionDecision::Revise { instruction } => {
-                        json!({"decision": "revise", "instruction": instruction})
-                    }
-                };
-                let mut payload = json!({
-                    "type": "permission_response",
-                    "id": request_id.as_ref(),
-                });
-                if let (Some(dst), Some(src)) = (payload.as_object_mut(), decision_json.as_object())
-                {
-                    for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
-                    }
-                }
-                entry
-                    .send_rpc_raw(payload, "cli:attach")
-                    .map_err(daemon_error_to_rpc)?;
-                return Ok(RpcData::Empty);
-            }
-
-            match decision {
-                RpcPermissionDecision::Dismiss { reason } => {
-                    let _ = resolve_approval_silently(
-                        state,
-                        request_id.as_ref(),
-                        ApprovalAction::Reject { reason },
-                        Some("cli:attach".to_owned()),
-                        now_ms,
-                    )
-                    .map_err(daemon_error_to_rpc)?;
-                }
-                other => {
-                    if let RpcPermissionDecision::AllowAlways {
-                        rule: Some(ref rule),
-                    } = other
-                        && let Some(ref persister) = state.options.rule_persister
-                    {
-                        let _ = persister(rule);
-                    }
-                    let action = match other {
-                        RpcPermissionDecision::AllowOnce => ApprovalAction::Approve,
-                        RpcPermissionDecision::AllowSession
-                        | RpcPermissionDecision::AllowAlways { .. } => {
-                            ApprovalAction::ApproveForSession
-                        }
-                        RpcPermissionDecision::Deny { reason } => ApprovalAction::Reject { reason },
-                        RpcPermissionDecision::Revise { instruction } => {
-                            ApprovalAction::Revise { instruction }
-                        }
-                        RpcPermissionDecision::Dismiss { .. } => unreachable!(),
-                    };
-                    let _ = resolve_and_wake_approval(
-                        state,
-                        request_id.as_ref(),
-                        action,
-                        Some("cli:attach".to_owned()),
-                        now_ms,
-                    )
-                    .map_err(daemon_error_to_rpc)?;
-                }
-            }
-            Ok(RpcData::Empty)
-        }
         RpcCommand::ReleaseSessionLease {} => {
             let target_id = target.ok_or_else(|| {
                 RpcWireError::new(
                     RpcErrorCode::InvalidCommand,
-                    "release_session_lease requires sessionId",
+                    "session/releaseLease requires sessionId",
                 )
             })?;
             if let Some(mgr) = interactive_manager(state)

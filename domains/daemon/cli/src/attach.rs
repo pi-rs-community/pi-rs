@@ -21,7 +21,7 @@ pub struct AttachOptions {
     pub fullscreen: bool,
 }
 
-/// Attaches the unified [`pi_tui_runtime`] TUI to a live daemon session over multiplexed `pi-rpc` v2
+/// Attaches the unified [`pi_tui_runtime`] TUI to a live daemon session over multiplexed JSON-RPC 2.0
 /// (`daemon.sock` or Remote Gateway `WSS /v1/ws`), supporting both background channel sessions and
 /// interactive daemon sessions plus SQLite lease `--takeover`.
 pub async fn run_attach(

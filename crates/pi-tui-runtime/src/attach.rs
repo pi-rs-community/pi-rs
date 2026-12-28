@@ -1,4 +1,4 @@
-//! Unified interactive `pi attach` TUI loop driven over [`SessionPort`] (`pi-rpc` v2).
+//! Unified interactive `pi attach` TUI loop driven over [`SessionPort`] (JSON-RPC 2.0).
 //!
 //! Replaces the duplicated 3,205-line `apps/pi-cli/src/modes/attach.rs` by hydrating and
 //! rendering the exact same [`App`], Markdown/Tidy/Starline registries, Theme, Composer,

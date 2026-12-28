@@ -1053,60 +1053,47 @@ fn snapshot_and_message_added_roundtrip_messages_with_tool_calls_over_ndjson() {
         timestamp_ms: 100,
     });
 
-    let snap_frame = IpcResponse::Snapshot {
-        snapshot: Box::new(UnifiedSessionSnapshotV2 {
-            session_id: "sess-1".to_owned(),
-            epoch: 0,
-            seq: 0,
-            thread: ThreadKey::new("feishu", "oc_1"),
-            workspace: Some("ws".to_owned()),
-            cwd: PathBuf::from("/tmp/wt"),
-            worktree_path: Some(PathBuf::from("/tmp/wt")),
-            branch: Some("pi/123".to_owned()),
-            session_jsonl_path: PathBuf::from("/tmp/sess-1.jsonl"),
-            is_running: true,
-            in_memory: true,
-            messages: vec![
-                Message::user(UserMessage::text("check status", 90)),
-                assistant.clone(),
-            ],
-            pending_approvals: Vec::new(),
-        }),
+    let snap_frame = UnifiedSessionSnapshotV2 {
+        session_id: "sess-1".to_owned(),
+        epoch: 0,
+        seq: 0,
+        thread: ThreadKey::new("feishu", "oc_1"),
+        workspace: Some("ws".to_owned()),
+        cwd: PathBuf::from("/tmp/wt"),
+        worktree_path: Some(PathBuf::from("/tmp/wt")),
+        branch: Some("pi/123".to_owned()),
+        session_jsonl_path: PathBuf::from("/tmp/sess-1.jsonl"),
+        is_running: true,
+        in_memory: true,
+        messages: vec![
+            Message::user(UserMessage::text("check status", 90)),
+            assistant.clone(),
+        ],
+        pending_approvals: Vec::new(),
     };
     let encoded_snap = serde_json::to_vec(&snap_frame).unwrap();
-    let decoded_snap: IpcResponse = serde_json::from_slice(&encoded_snap).unwrap();
+    let decoded_snap: UnifiedSessionSnapshotV2 = serde_json::from_slice(&encoded_snap).unwrap();
     assert_eq!(decoded_snap, snap_frame);
 
-    let live_frame = IpcResponse::RpcEvent {
-        event: Box::new(RpcEventFrame {
-            session_id: Arc::from("sess-1"),
-            epoch: 0,
-            seq: 0,
-            event: RpcStreamEvent::MessageEnd {
-                message: serde_json::to_value(&assistant).unwrap(),
-            },
-        }),
+    let live_frame = RpcEventFrame {
+        session_id: Arc::from("sess-1"),
+        epoch: 1,
+        seq: 2,
+        event: RpcStreamEvent::MessageEnd {
+            message: serde_json::to_value(&assistant).unwrap(),
+        },
     };
-    let encoded_live = serde_json::to_vec(&live_frame).unwrap();
-    let decoded_live: IpcResponse = serde_json::from_slice(&encoded_live).unwrap();
+    let encoded_live = pi_rpc::jsonrpc::encode_jsonrpc_event_ndjson(&live_frame).unwrap();
+    let notif: pi_rpc::jsonrpc::JsonRpcNotification =
+        serde_json::from_slice(&encoded_live).unwrap();
+    let decoded_live = pi_rpc::jsonrpc::decode_jsonrpc_notification_to_event_frame(&notif)
+        .unwrap()
+        .unwrap();
     assert_eq!(decoded_live, live_frame);
 }
 
 #[tokio::test]
 async fn silent_reject_closes_approval_and_notifies_attach_without_waking_inbox() {
-    // Backward compatibility: older clients omitting `wake` default to `wake = true`.
-    let legacy_reject: IpcRequest =
-        serde_json::from_str(r#"{"type":"reject","approvalId":"appr-legacy"}"#).unwrap();
-    assert_eq!(
-        legacy_reject,
-        IpcRequest::Reject {
-            approval_id: "appr-legacy".to_owned(),
-            reason: None,
-            actor_id: None,
-            wake: true,
-        }
-    );
-
     let temp = tempfile::tempdir().unwrap();
     let agent_dir = temp.path().join("agent");
     let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
@@ -2251,28 +2238,7 @@ async fn thinking_delta_updates_live_progress_stage_and_resets_per_thinking_bloc
 
 #[tokio::test]
 async fn ipc_trigger_dream_and_status_dreaming_state_roundtrip() {
-    // 1. Wire JSON roundtrip for TriggerDream, DreamReport, and DaemonStatusReport.dreaming.
-    let trigger_default: IpcRequest = serde_json::from_str(r#"{"type":"triggerDream"}"#).unwrap();
-    assert_eq!(
-        trigger_default,
-        IpcRequest::TriggerDream {
-            force: false,
-            focus: None,
-            dry_run: false,
-        }
-    );
-
-    let trigger_force = IpcRequest::TriggerDream {
-        force: true,
-        focus: None,
-        dry_run: false,
-    };
-    let trigger_json = serde_json::to_string(&trigger_force).unwrap();
-    assert_eq!(
-        serde_json::from_str::<IpcRequest>(&trigger_json).unwrap(),
-        trigger_force
-    );
-
+    // 1. Wire JSON roundtrip for DaemonDreamReport and DaemonStatusReport.dreaming.
     let seeded_state = crate::DreamingState {
         last_dream_at_ms: 1_750_000_000_000,
         cooldown_until_ms: 0,
@@ -2295,11 +2261,10 @@ async fn ipc_trigger_dream_and_status_dreaming_state_roundtrip() {
         modified_pages: Vec::new(),
         removed_pages: Vec::new(),
     };
-    let resp_frame = IpcResponse::DreamReport(report.clone());
-    let resp_encoded = serde_json::to_vec(&resp_frame).unwrap();
+    let resp_encoded = serde_json::to_vec(&report).unwrap();
     assert_eq!(
-        serde_json::from_slice::<IpcResponse>(&resp_encoded).unwrap(),
-        resp_frame
+        serde_json::from_slice::<DaemonDreamReport>(&resp_encoded).unwrap(),
+        report
     );
 
     // 2. Live daemon IPC roundtrip: `status.dreaming` reads `dreaming_state` from `state.db`,
@@ -2515,45 +2480,7 @@ async fn ipc_list_signals_set_paused_and_atomic_signal_reload_rollback() {
 
 #[tokio::test]
 async fn test_ipc_dream_extended_requests_and_legacy_trigger_dream_backward_compat() {
-    // 1. Legacy wire format `{"type":"triggerDream","force":true}` deserializes with focus=None, dry_run=false.
-    let legacy: IpcRequest =
-        serde_json::from_str(r#"{"type":"triggerDream","force":true}"#).unwrap();
-    assert_eq!(
-        legacy,
-        IpcRequest::TriggerDream {
-            force: true,
-            focus: None,
-            dry_run: false,
-        }
-    );
-
-    // 2. Round-trip all new Dreaming IPC requests and responses.
-    for req in [
-        IpcRequest::TriggerDream {
-            force: true,
-            focus: Some("redis".to_owned()),
-            dry_run: true,
-        },
-        IpcRequest::DreamStatus,
-        IpcRequest::DreamApply {
-            run_id: "dream-run-1".to_owned(),
-        },
-        IpcRequest::DreamDiscard {
-            run_id: "dream-run-2".to_owned(),
-        },
-        IpcRequest::DreamHistory,
-        IpcRequest::DreamRollback {
-            target_revision: Some(2),
-        },
-        IpcRequest::DreamRollback {
-            target_revision: None,
-        },
-    ] {
-        let encoded = serde_json::to_string(&req).unwrap();
-        assert_eq!(serde_json::from_str::<IpcRequest>(&encoded).unwrap(), req);
-    }
-
-    let status_resp = IpcResponse::DreamStatus(crate::DaemonDreamStatusReport {
+    let status_resp = crate::DaemonDreamStatusReport {
         current_revision: Some(3),
         page_count: 5,
         pending_inbox_notes: 1,
@@ -2563,35 +2490,42 @@ async fn test_ipc_dream_extended_requests_and_legacy_trigger_dream_backward_comp
         analyzed_pending_reduce_sessions: 1,
         publish_mode: "review".to_owned(),
         dreaming: crate::DreamingState::default(),
-    });
+    };
     assert_eq!(
-        serde_json::from_slice::<IpcResponse>(&serde_json::to_vec(&status_resp).unwrap()).unwrap(),
+        serde_json::from_slice::<crate::DaemonDreamStatusReport>(
+            &serde_json::to_vec(&status_resp).unwrap()
+        )
+        .unwrap(),
         status_resp
     );
 
-    let action_resp = IpcResponse::DreamAction(crate::DaemonDreamActionReport {
+    let action_resp = crate::DaemonDreamActionReport {
         action: "apply".to_owned(),
         run_id: Some("dream-run-4".to_owned()),
         revision: Some(4),
         message: "Applied run".to_owned(),
-    });
+    };
     assert_eq!(
-        serde_json::from_slice::<IpcResponse>(&serde_json::to_vec(&action_resp).unwrap()).unwrap(),
+        serde_json::from_slice::<crate::DaemonDreamActionReport>(
+            &serde_json::to_vec(&action_resp).unwrap()
+        )
+        .unwrap(),
         action_resp
     );
 
-    let history_resp = IpcResponse::DreamHistory {
-        revisions: vec![crate::DaemonWikiRevisionSummary {
-            revision: 3,
-            parent_revision: Some(2),
-            run_id: "dream-run-3".to_owned(),
-            page_count: 5,
-            published_at_ms: 1_750_000_000_000,
-            sha256: "abc123".to_owned(),
-        }],
-    };
+    let history_resp = vec![crate::DaemonWikiRevisionSummary {
+        revision: 3,
+        parent_revision: Some(2),
+        run_id: "dream-run-3".to_owned(),
+        page_count: 5,
+        published_at_ms: 1_750_000_000_000,
+        sha256: "abc123".to_owned(),
+    }];
     assert_eq!(
-        serde_json::from_slice::<IpcResponse>(&serde_json::to_vec(&history_resp).unwrap()).unwrap(),
+        serde_json::from_slice::<Vec<crate::DaemonWikiRevisionSummary>>(
+            &serde_json::to_vec(&history_resp).unwrap()
+        )
+        .unwrap(),
         history_resp
     );
 
@@ -2625,5 +2559,200 @@ async fn test_ipc_dream_extended_requests_and_legacy_trigger_dream_backward_comp
     assert_eq!(dry.status, crate::DreamOutcomeStatus::SkippedNoActivity);
 
     client.stop().await.unwrap();
+    running.stop_and_join().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_sock_speaks_unified_jsonrpc_handshake_daemon_and_session_methods() {
+    use pi_coding::Config;
+    use pi_rpc::jsonrpc::{IncomingJsonRpc, parse_incoming_jsonrpc};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let agent_dir = sandbox.path().join("agent");
+    let project_dir = sandbox.path().join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let coding_cfg = Config::new(project_dir.clone(), agent_dir.clone());
+    let interactive_mgr =
+        Arc::new(crate::InteractiveSessionManager::new_standalone(coding_cfg).unwrap());
+    let driver = Arc::new(ChannelPluginDriver::empty());
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(RecordingHost::default());
+
+    let bound = DaemonRuntime::bind(
+        &agent_dir,
+        DaemonRuntimeConfig {
+            interactive_sessions: Some(Arc::clone(&interactive_mgr)),
+            ..DaemonRuntimeConfig::default()
+        },
+        move |_store| Ok((Arc::clone(&driver), Arc::clone(&host), None)),
+    )
+    .unwrap();
+    let sock_path = bound.socket_path().to_path_buf();
+    let running = bound.spawn();
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (read_half, mut write_half) = stream.into_split();
+    let mut lines = BufReader::new(read_half).lines();
+
+    async fn send_raw(
+        w: &mut tokio::net::unix::OwnedWriteHalf,
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        payload: &Value,
+    ) -> IncomingJsonRpc {
+        let mut bytes = serde_json::to_vec(payload).unwrap();
+        bytes.push(b'\n');
+        w.write_all(&bytes).await.unwrap();
+        w.flush().await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .expect("timed out reading daemon.sock JSON-RPC frame")
+            .expect("io ok")
+            .expect("non-eof line");
+        parse_incoming_jsonrpc(line.as_bytes())
+    }
+
+    // 1. Pre-handshake call MUST fail with -32000 (not_initialized).
+    let pre = send_raw(
+        &mut write_half,
+        &mut lines,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "daemon/status", "params": {} }),
+    )
+    .await;
+    match pre {
+        IncomingJsonRpc::Response {
+            result: Err(err), ..
+        } => {
+            assert_eq!(err.code, -32000, "expected -32000 before initialize: {err:?}");
+        }
+        other => panic!("expected -32000 error response before initialize, got {other:?}"),
+    }
+
+    // 2. Handshake: initialize returns runtimeMode == "daemon", duplicate initialize returns -32600.
+    let init = send_raw(
+        &mut write_half,
+        &mut lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientInfo": { "name": "ipc-test", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await;
+    match init {
+        IncomingJsonRpc::Response {
+            result: Ok(val), ..
+        } => {
+            assert_eq!(val.get("runtimeMode").and_then(Value::as_str), Some("daemon"));
+        }
+        other => panic!("expected initialize success response, got {other:?}"),
+    }
+    write_half
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    write_half.flush().await.unwrap();
+
+    let dup_init = send_raw(
+        &mut write_half,
+        &mut lines,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {} }),
+    )
+    .await;
+    match dup_init {
+        IncomingJsonRpc::Response {
+            result: Err(err), ..
+        } => assert_eq!(err.code, -32600),
+        other => panic!("expected -32600 on duplicate initialize, got {other:?}"),
+    }
+
+    // 3. Single multiplexed JSON-RPC 2.0 stream serves daemon/* AND session/* AND turn/* methods!
+    for (id, method, params) in [
+        (4_u64, "daemon/status", json!({})),
+        (5, "daemon/dreamStatus", json!({})),
+        (6, "daemon/listWorktrees", json!({})),
+        (7, "session/list", json!({})),
+    ] {
+        let resp = send_raw(
+            &mut write_half,
+            &mut lines,
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )
+        .await;
+        assert!(
+            matches!(resp, IncomingJsonRpc::Response { result: Ok(_), .. }),
+            "expected Ok response for {method}, got {resp:?}"
+        );
+    }
+
+    // Create interactive session, subscribe, and steer background session over the exact same stream.
+    let created = send_raw(
+        &mut write_half,
+        &mut lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/create",
+            "params": { "cwd": project_dir.to_string_lossy() }
+        }),
+    )
+    .await;
+    let created_id = match created {
+        IncomingJsonRpc::Response {
+            result: Ok(val), ..
+        } => val
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .expect("sessionId in session/create")
+            .to_owned(),
+        other => panic!("expected session/create success, got {other:?}"),
+    };
+
+    let sub = send_raw(
+        &mut write_half,
+        &mut lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/subscribe",
+            "params": { "sessionId": created_id }
+        }),
+    )
+    .await;
+    assert!(
+        matches!(sub, IncomingJsonRpc::Response { result: Ok(_), .. }),
+        "expected session/subscribe success, got {sub:?}"
+    );
+
+    let prompt_bg = send_raw(
+        &mut write_half,
+        &mut lines,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "turn/prompt",
+            "params": { "sessionId": "sess-recovered-1", "message": "hello jsonrpc" }
+        }),
+    )
+    .await;
+    assert!(
+        matches!(prompt_bg, IncomingJsonRpc::Response { result: Ok(_), .. }),
+        "expected turn/prompt success on background session, got {prompt_bg:?}"
+    );
+
+    let _ = send_raw(
+        &mut write_half,
+        &mut lines,
+        &json!({ "jsonrpc": "2.0", "id": 11, "method": "daemon/stop", "params": {} }),
+    )
+    .await;
     running.stop_and_join().await.unwrap();
 }

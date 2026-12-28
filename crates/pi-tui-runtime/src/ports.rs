@@ -14,12 +14,15 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use pi_core::Message;
-use pi_rpc::schema::{
-    RpcCommand, RpcData, RpcEventFrame, RpcPermissionDecision, RpcRequest, RpcResponse,
-    RpcWireEnvelope, session_event_to_v2,
+use pi_rpc::jsonrpc::{
+    CONTROL_PLANE_PROTOCOL_VERSION, IncomingJsonRpc, InitializeParams, JsonRpcError, JsonRpcId,
+    PeerInfo, decode_jsonrpc_notification_to_event_frame, encode_notification_ndjson,
+    encode_request_ndjson, encode_success_ndjson, parse_incoming_jsonrpc,
 };
+use pi_rpc::schema::{RpcEventFrame, RpcSessionDescriptor, RpcStreamEvent, session_event_to_v2};
 use pi_session::{Session, SessionInput, SessionUpdate};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -456,18 +459,23 @@ impl SessionPort for LocalSessionPort {
     }
 }
 
-// ── RpcClientSessionPort (multiplexed pi-rpc v2 over Unix socket or WSS) ────
+// ── RpcClientSessionPort (multiplexed JSON-RPC 2.0 over Unix socket or WSS) ─
 
-type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<RpcResponse>>>>;
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, JsonRpcError>>>>>;
 type SubscriberMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<RpcEventFrame>>>>;
+type PendingServerRequests = Arc<Mutex<HashMap<String, (String, JsonRpcId)>>>;
 
-/// Multiplexed `pi-rpc` v2 client [`SessionPort`] connecting over `daemon.sock` (Unix NDJSON)
+const RPC_CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const RPC_CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Multiplexed JSON-RPC 2.0 client [`SessionPort`] connecting over `daemon.sock` (Unix NDJSON)
 /// or Remote Gateway `WSS /v1/ws` (WebSocket JSON text frames).
 #[derive(Clone)]
 pub struct RpcClientSessionPort {
     outbound_tx: mpsc::UnboundedSender<String>,
     pending: PendingMap,
     subscribers: SubscriberMap,
+    pending_server_requests: PendingServerRequests,
     next_id: Arc<AtomicU64>,
 }
 
@@ -587,7 +595,7 @@ async fn exchange_ws_ticket_over_http(ws_url: &str, bearer_token: &str) -> Resul
 }
 
 impl RpcClientSessionPort {
-    /// Connects to a local daemon Unix domain socket speaking multiplexed `pi-rpc` v2 NDJSON.
+    /// Connects to a local daemon Unix domain socket speaking multiplexed JSON-RPC 2.0 NDJSON.
     #[cfg(unix)]
     pub async fn connect_unix(socket_path: impl AsRef<Path>) -> Result<Self, String> {
         let stream = tokio::net::UnixStream::connect(socket_path.as_ref())
@@ -602,6 +610,7 @@ impl RpcClientSessionPort {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_server_requests: PendingServerRequests = Arc::new(Mutex::new(HashMap::new()));
 
         tokio::spawn(async move {
             while let Some(mut line) = outbound_rx.recv().await {
@@ -617,14 +626,18 @@ impl RpcClientSessionPort {
 
         let pending_reader = Arc::clone(&pending);
         let subs_reader = Arc::clone(&subscribers);
+        let srv_reqs_reader = Arc::clone(&pending_server_requests);
         tokio::spawn(async move {
             let mut reader = BufReader::new(read_half);
             while let Ok(Some(line)) =
                 read_bounded_rpc_line(&mut reader, MAX_RPC_UNIX_LINE_BYTES).await
             {
-                if let Ok(env) = serde_json::from_str::<RpcWireEnvelope>(&line) {
-                    dispatch_rpc_envelope(env, &pending_reader, &subs_reader);
-                }
+                dispatch_incoming_jsonrpc(
+                    line.as_bytes(),
+                    &pending_reader,
+                    &subs_reader,
+                    &srv_reqs_reader,
+                );
             }
             pending_reader
                 .lock()
@@ -634,17 +647,24 @@ impl RpcClientSessionPort {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            srv_reqs_reader
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         });
 
-        Ok(Self {
+        let port = Self {
             outbound_tx,
             pending,
             subscribers,
+            pending_server_requests,
             next_id: Arc::new(AtomicU64::new(1)),
-        })
+        };
+        port.initialize_handshake().await?;
+        Ok(port)
     }
 
-    /// Connects to a Remote Gateway WebSocket (`ws://` or `wss://` `/v1/ws`) speaking `pi-rpc` v2.
+    /// Connects to a Remote Gateway WebSocket (`ws://` or `wss://` `/v1/ws`) speaking JSON-RPC 2.0.
     ///
     /// `token_or_ticket` accepts either a one-time WebSocket ticket (`wst_...`, sent directly in
     /// `Sec-WebSocket-Protocol: pi-ticket.<t>`) or a device bearer token (exchanged via
@@ -678,10 +698,12 @@ impl RpcClientSessionPort {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let subscribers: SubscriberMap = Arc::new(Mutex::new(HashMap::new()));
+        let pending_server_requests: PendingServerRequests = Arc::new(Mutex::new(HashMap::new()));
 
         tokio::spawn(async move {
             while let Some(payload) = outbound_rx.recv().await {
-                if ws_sink.send(WsMessage::Text(payload.into())).await.is_err() {
+                let trimmed = payload.trim_end_matches('\n').to_owned();
+                if ws_sink.send(WsMessage::Text(trimmed.into())).await.is_err() {
                     break;
                 }
             }
@@ -689,12 +711,16 @@ impl RpcClientSessionPort {
 
         let pending_reader = Arc::clone(&pending);
         let subs_reader = Arc::clone(&subscribers);
+        let srv_reqs_reader = Arc::clone(&pending_server_requests);
         tokio::spawn(async move {
             while let Some(Ok(msg)) = ws_rx.next().await {
-                if let WsMessage::Text(text) = msg
-                    && let Ok(env) = serde_json::from_str::<RpcWireEnvelope>(text.as_str())
-                {
-                    dispatch_rpc_envelope(env, &pending_reader, &subs_reader);
+                if let WsMessage::Text(text) = msg {
+                    dispatch_incoming_jsonrpc(
+                        text.as_bytes(),
+                        &pending_reader,
+                        &subs_reader,
+                        &srv_reqs_reader,
+                    );
                 }
             }
             pending_reader
@@ -705,93 +731,256 @@ impl RpcClientSessionPort {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            srv_reqs_reader
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         });
 
-        Ok(Self {
+        let port = Self {
             outbound_tx,
             pending,
             subscribers,
+            pending_server_requests,
             next_id: Arc::new(AtomicU64::new(1)),
-        })
+        };
+        port.initialize_handshake().await?;
+        Ok(port)
     }
 
-    async fn send_command(
+    async fn initialize_handshake(&self) -> Result<(), String> {
+        let params = serde_json::to_value(InitializeParams {
+            protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
+            client_info: Some(PeerInfo {
+                name: "pi-tui-attach".to_owned(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            }),
+            capabilities: Some(json!({ "bidirectionalRequests": true })),
+            auth: None,
+        })
+        .map_err(|err| format!("failed encoding initialize params: {err}"))?;
+        let _ = self
+            .send_request_with_timeout("initialize", params, RPC_CLIENT_HANDSHAKE_TIMEOUT)
+            .await?;
+        let notif_bytes = encode_notification_ndjson("initialized", &json!({}))
+            .map_err(|err| format!("failed encoding initialized notification: {err}"))?;
+        let notif_str = String::from_utf8(notif_bytes)
+            .map_err(|err| format!("invalid UTF-8 notification: {err}"))?;
+        self.outbound_tx
+            .send(notif_str)
+            .map_err(|_| "JSON-RPC connection closed during initialize handshake".to_owned())?;
+        Ok(())
+    }
+
+    async fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.send_request_with_timeout(method, params, RPC_CLIENT_REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn send_request_with_timeout(
         &self,
-        session_id: Option<&str>,
-        command: RpcCommand,
-    ) -> Result<RpcData, String> {
-        let id = format!("req-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let id_str = format!("req-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let rpc_id = JsonRpcId::from(id_str.as_str());
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), tx);
+            .insert(id_str.clone(), tx);
 
-        let envelope = RpcWireEnvelope::Request(RpcRequest {
-            id: Arc::from(id.as_str()),
-            session_id: session_id.map(Arc::from),
-            command,
-        });
-        let encoded = serde_json::to_string(&envelope)
-            .map_err(|err| format!("failed to serialize pi-rpc v2 request: {err}"))?;
+        let encoded_bytes = encode_request_ndjson(&rpc_id, method, &params)
+            .map_err(|err| format!("failed to serialize JSON-RPC request `{method}`: {err}"))?;
+        let encoded = String::from_utf8(encoded_bytes)
+            .map_err(|err| format!("invalid UTF-8 in JSON-RPC request `{method}`: {err}"))?;
         if self.outbound_tx.send(encoded).is_err() {
             self.pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&id);
-            return Err("pi-rpc v2 connection closed".to_string());
+                .remove(&id_str);
+            return Err("JSON-RPC connection closed".to_string());
         }
-        let response = rx
-            .await
-            .map_err(|_| "pi-rpc v2 connection closed before response".to_string())?;
-        response
-            .result
-            .map_err(|err| format!("{:?}: {}", err.code, err.message))
+        let response = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => return Err("JSON-RPC connection closed before response".to_string()),
+            Err(_) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id_str);
+                return Err(format!(
+                    "JSON-RPC request `{method}` timed out after {}s",
+                    timeout.as_secs()
+                ));
+            }
+        };
+        response.map_err(|err| format!("JSON-RPC error ({}): {}", err.code, err.message))
     }
 }
 
-fn dispatch_rpc_envelope(env: RpcWireEnvelope, pending: &PendingMap, subscribers: &SubscriberMap) {
-    match env {
-        RpcWireEnvelope::Response(resp) => {
+fn dispatch_incoming_jsonrpc(
+    raw: &[u8],
+    pending: &PendingMap,
+    subscribers: &SubscriberMap,
+    pending_server_requests: &PendingServerRequests,
+) {
+    match parse_incoming_jsonrpc(raw) {
+        IncomingJsonRpc::Response { id, result } => {
+            let key = id.as_key_str();
             if let Some(tx) = pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(resp.id.as_ref())
+                .remove(key.as_ref())
             {
-                let _ = tx.send(resp);
+                let _ = tx.send(result);
             }
         }
-        RpcWireEnvelope::Event(frame) => {
-            let subs = subscribers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(tx) = subs.get(frame.session_id.as_ref()) {
-                let _ = tx.send(frame);
+        IncomingJsonRpc::Notification(notif) => {
+            if notif.method == "$/cancelRequest" {
+                let id_key = notif
+                    .params
+                    .get("id")
+                    .and_then(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Number(n) => n.as_u64().map(|u| u.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                if !id_key.is_empty()
+                    && let Some((sid, _)) = pending_server_requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id_key)
+                {
+                    let subs = subscribers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(tx) = subs.get(&sid) {
+                        let _ = tx.send(RpcEventFrame {
+                            session_id: Arc::from(sid.as_str()),
+                            epoch: 0,
+                            seq: 0,
+                            event: RpcStreamEvent::ApprovalResolved {
+                                approval: json!({
+                                    "id": id_key,
+                                    "approvalId": id_key,
+                                }),
+                            },
+                        });
+                    }
+                }
+                return;
+            }
+            if let Ok(Some(frame)) = decode_jsonrpc_notification_to_event_frame(&notif) {
+                let subs = subscribers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(tx) = subs.get(frame.session_id.as_ref()) {
+                    let _ = tx.send(frame);
+                }
             }
         }
-        RpcWireEnvelope::Request(_) => {}
+        IncomingJsonRpc::Request(srv_req) => {
+            let p = &srv_req.params;
+            let Some(sid) = p.get("sessionId").and_then(Value::as_str) else {
+                return;
+            };
+            let epoch = p.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+            let seq = p.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let id_key = srv_req.id.as_key_str().into_owned();
+
+            match srv_req.method.as_str() {
+                "permission/request" => {
+                    pending_server_requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(id_key.clone(), (sid.to_owned(), srv_req.id));
+                    let mut approval = p
+                        .get("payload")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    approval.insert("id".to_owned(), Value::String(id_key.clone()));
+                    approval.insert("approvalId".to_owned(), Value::String(id_key));
+                    if let Some(tool) = p.get("toolName").and_then(Value::as_str) {
+                        approval.insert("toolName".to_owned(), Value::String(tool.to_owned()));
+                    }
+                    if let Some(summary) = p.get("summary").and_then(Value::as_str) {
+                        approval.insert("summary".to_owned(), Value::String(summary.to_owned()));
+                    }
+                    let subs = subscribers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(tx) = subs.get(sid) {
+                        let _ = tx.send(RpcEventFrame {
+                            session_id: Arc::from(sid),
+                            epoch,
+                            seq,
+                            event: RpcStreamEvent::ApprovalRequested {
+                                approval: Value::Object(approval),
+                            },
+                        });
+                    }
+                }
+                "ui/request" => {
+                    pending_server_requests
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(id_key.clone(), (sid.to_owned(), srv_req.id));
+                    let dialog_method = p
+                        .get("dialogMethod")
+                        .and_then(Value::as_str)
+                        .unwrap_or("dialog")
+                        .to_owned();
+                    let payload = p.get("payload").cloned().unwrap_or(Value::Null);
+                    let subs = subscribers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(tx) = subs.get(sid) {
+                        let _ = tx.send(RpcEventFrame {
+                            session_id: Arc::from(sid),
+                            epoch,
+                            seq,
+                            event: RpcStreamEvent::UiRequest {
+                                request_id: Arc::from(id_key.as_str()),
+                                method: dialog_method,
+                                payload,
+                            },
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        IncomingJsonRpc::Invalid { .. } => {}
     }
 }
 
 #[async_trait]
 impl SessionPort for RpcClientSessionPort {
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>, String> {
-        match self.send_command(None, RpcCommand::ListSessions {}).await? {
-            RpcData::Sessions { sessions } => Ok(sessions
-                .into_iter()
-                .map(|s| SessionSummary {
-                    session_id: s.session_id.to_string(),
-                    name: s.name,
-                    cwd: s.cwd.map(PathBuf::from),
-                    workspace_preset: s.workspace_preset,
-                    branch: None,
-                    is_running: !s.is_idle,
-                    pending_approvals: 0,
-                    updated_at_ms: s.updated_at_ms,
-                })
-                .collect()),
-            other => Err(format!("unexpected list_sessions response: {other:?}")),
-        }
+        let val = self.send_request("session/list", json!({})).await?;
+        let raw_sessions = val
+            .get("sessions")
+            .cloned()
+            .ok_or_else(|| format!("missing `sessions` field in session/list response: {val}"))?;
+        let sessions: Vec<RpcSessionDescriptor> = serde_json::from_value(raw_sessions)
+            .map_err(|err| format!("invalid `sessions` payload in session/list: {err}"))?;
+        Ok(sessions
+            .into_iter()
+            .map(|s| SessionSummary {
+                session_id: s.session_id.to_string(),
+                name: s.name,
+                cwd: s.cwd.map(PathBuf::from),
+                workspace_preset: s.workspace_preset,
+                branch: None,
+                is_running: !s.is_idle,
+                pending_approvals: 0,
+                updated_at_ms: s.updated_at_ms,
+            })
+            .collect())
     }
 
     async fn subscribe_from(
@@ -811,11 +1000,12 @@ impl SessionPort for RpcClientSessionPort {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.to_string(), tx.clone());
 
-        let data = match self
-            .send_command(Some(session_id), RpcCommand::SubscribeSession { from_seq })
-            .await
-        {
-            Ok(data) => data,
+        let mut params = json!({ "sessionId": session_id });
+        if let Some(seq) = from_seq {
+            params["fromSeqExclusive"] = json!(seq);
+        }
+        let val = match self.send_request("session/subscribe", params).await {
+            Ok(val) => val,
             Err(err) => {
                 self.subscribers
                     .lock()
@@ -825,32 +1015,29 @@ impl SessionPort for RpcClientSessionPort {
             }
         };
 
-        match data {
-            RpcData::SessionSubscribed {
-                session_id: resolved_id,
-                epoch,
-                seq,
-                snapshot,
-            } => {
-                if resolved_id.as_ref() != session_id {
-                    let mut subs = self
-                        .subscribers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    subs.remove(session_id);
-                    subs.insert(resolved_id.to_string(), tx);
-                }
-                let parsed = parse_remote_snapshot(resolved_id.as_ref(), epoch, seq, &snapshot);
-                Ok((parsed, rx))
-            }
-            other => {
-                self.subscribers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(session_id);
-                Err(format!("unexpected subscribe_session response: {other:?}"))
-            }
+        let resolved_id = val
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .to_owned();
+        let epoch = val.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+        let seq = val
+            .get("seq")
+            .or_else(|| val.get("currentSeq"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let snapshot = val.get("snapshot").unwrap_or(&val);
+
+        if resolved_id != session_id {
+            let mut subs = self
+                .subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            subs.remove(session_id);
+            subs.insert(resolved_id.clone(), tx);
         }
+        let parsed = parse_remote_snapshot(&resolved_id, epoch, seq, snapshot);
+        Ok((parsed, rx))
     }
 
     async fn unsubscribe(&self, session_id: &str) -> Result<(), String> {
@@ -859,31 +1046,28 @@ impl SessionPort for RpcClientSessionPort {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session_id);
         let _ = self
-            .send_command(Some(session_id), RpcCommand::UnsubscribeSession {})
+            .send_request("session/unsubscribe", json!({ "sessionId": session_id }))
             .await?;
         Ok(())
     }
 
     async fn send_prompt(&self, session_id: &str, text: &str, steer: bool) -> Result<(), String> {
-        let cmd = if steer {
-            RpcCommand::Steer {
-                message: text.to_string(),
-                images: Vec::new(),
-            }
-        } else {
-            RpcCommand::Prompt {
-                message: text.to_string(),
-                images: Vec::new(),
-                streaming_behavior: None,
-            }
-        };
-        let _ = self.send_command(Some(session_id), cmd).await?;
+        let method = if steer { "turn/steer" } else { "turn/prompt" };
+        let _ = self
+            .send_request(
+                method,
+                json!({
+                    "sessionId": session_id,
+                    "message": text,
+                }),
+            )
+            .await?;
         Ok(())
     }
 
     async fn abort(&self, session_id: &str) -> Result<(), String> {
         let _ = self
-            .send_command(Some(session_id), RpcCommand::Abort {})
+            .send_request("turn/abort", json!({ "sessionId": session_id }))
             .await?;
         Ok(())
     }
@@ -894,52 +1078,132 @@ impl SessionPort for RpcClientSessionPort {
         approval_id: &str,
         decision: ApprovalDecisionInput,
     ) -> Result<(), String> {
-        let wire_decision = match decision {
-            ApprovalDecisionInput::AllowOnce => RpcPermissionDecision::AllowOnce,
-            ApprovalDecisionInput::AllowSession => RpcPermissionDecision::AllowSession,
-            ApprovalDecisionInput::AllowAlways { rule } => {
-                RpcPermissionDecision::AllowAlways { rule }
-            }
-            ApprovalDecisionInput::Reject { reason } => RpcPermissionDecision::Deny { reason },
-            ApprovalDecisionInput::Dismiss { reason } => RpcPermissionDecision::Dismiss { reason },
-            ApprovalDecisionInput::Revise { instruction } => {
-                RpcPermissionDecision::Revise { instruction }
-            }
+        // 1. If `approval_id` corresponds to a live Server -> Client `permission/request`,
+        //    answer it directly with a standard JSON-RPC 2.0 Response.
+        let maybe_srv_req = self
+            .pending_server_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(approval_id);
+        if let Some((_sid, srv_id)) = maybe_srv_req {
+            let result_val = match decision {
+                ApprovalDecisionInput::AllowOnce => json!({ "decision": "allow_once" }),
+                ApprovalDecisionInput::AllowSession => json!({ "decision": "allow_session" }),
+                ApprovalDecisionInput::AllowAlways { rule } => {
+                    json!({ "decision": "allow_always", "rule": rule })
+                }
+                ApprovalDecisionInput::Reject { reason } => {
+                    json!({ "decision": "deny", "reason": reason })
+                }
+                ApprovalDecisionInput::Dismiss { reason } => {
+                    json!({ "decision": "dismiss", "reason": reason })
+                }
+                ApprovalDecisionInput::Revise { instruction } => {
+                    json!({ "decision": "revise", "instruction": instruction })
+                }
+            };
+            let resp_bytes = encode_success_ndjson(&srv_id, &result_val)
+                .map_err(|err| format!("failed encoding permission JSON-RPC response: {err}"))?;
+            let resp_str = String::from_utf8(resp_bytes)
+                .map_err(|err| format!("invalid UTF-8 in permission JSON-RPC response: {err}"))?;
+            self.outbound_tx
+                .send(resp_str)
+                .map_err(|_| "JSON-RPC connection closed".to_owned())?;
+            return Ok(());
+        }
+
+        // 2. Otherwise resolve persisted daemon / detached interactive approval via `daemon/*`.
+        let (method, params) = match decision {
+            ApprovalDecisionInput::AllowOnce => (
+                "daemon/approve",
+                json!({
+                    "sessionId": session_id,
+                    "approvalId": approval_id,
+                    "sessionWide": false,
+                }),
+            ),
+            ApprovalDecisionInput::AllowSession => (
+                "daemon/approve",
+                json!({
+                    "sessionId": session_id,
+                    "approvalId": approval_id,
+                    "sessionWide": true,
+                }),
+            ),
+            ApprovalDecisionInput::AllowAlways { rule } => (
+                "daemon/approve",
+                json!({
+                    "sessionId": session_id,
+                    "approvalId": approval_id,
+                    "sessionWide": true,
+                    "rule": rule,
+                }),
+            ),
+            ApprovalDecisionInput::Reject { reason } => (
+                "daemon/reject",
+                json!({
+                    "sessionId": session_id,
+                    "approvalId": approval_id,
+                    "reason": reason,
+                    "wake": true,
+                }),
+            ),
+            ApprovalDecisionInput::Dismiss { reason } => (
+                "daemon/reject",
+                json!({
+                    "sessionId": session_id,
+                    "approvalId": approval_id,
+                    "reason": reason,
+                    "wake": false,
+                }),
+            ),
+            ApprovalDecisionInput::Revise { instruction } => (
+                "daemon/revise",
+                json!({
+                    "sessionId": session_id,
+                    "approvalId": approval_id,
+                    "instruction": instruction,
+                }),
+            ),
         };
-        let _ = self
-            .send_command(
-                Some(session_id),
-                RpcCommand::PermissionResponse {
-                    request_id: Arc::from(approval_id),
-                    decision: wire_decision,
-                },
-            )
-            .await?;
+        let _ = self.send_request(method, params).await?;
         Ok(())
     }
 
     async fn release_lease(&self, session_id: &str) -> Result<SessionTakeoverTarget, String> {
-        match self
-            .send_command(Some(session_id), RpcCommand::ReleaseSessionLease {})
-            .await?
-        {
-            RpcData::SessionLeaseReleased {
-                session_id,
-                cwd,
-                worktree_path,
-                branch,
-                storage_key,
-            } => Ok(SessionTakeoverTarget {
-                session_id: session_id.to_string(),
-                cwd: PathBuf::from(cwd),
-                worktree_path: worktree_path.map(PathBuf::from),
-                branch,
-                storage_key,
-            }),
-            other => Err(format!(
-                "unexpected release_session_lease response: {other:?}"
-            )),
-        }
+        let val = self
+            .send_request("session/releaseLease", json!({ "sessionId": session_id }))
+            .await?;
+        let released_id = val
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(session_id)
+            .to_owned();
+        let cwd = val
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("missing `cwd` in session/releaseLease response: {val}"))?;
+        let worktree_path = val
+            .get("worktreePath")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let branch = val
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let storage_key = val
+            .get("storageKey")
+            .or_else(|| val.get("sessionJsonlPath"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(SessionTakeoverTarget {
+            session_id: released_id,
+            cwd,
+            worktree_path,
+            branch,
+            storage_key,
+        })
     }
 }
 

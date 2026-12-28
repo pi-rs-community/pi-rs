@@ -237,7 +237,7 @@ pub struct RemoteGatewayRuntimeInfo {
     pub routes: Vec<String>,
 }
 
-/// Report returned by [`crate::IpcRequest::RemotePair`].
+/// Report returned by `daemon/pair` (`remote: true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemotePairReport {
