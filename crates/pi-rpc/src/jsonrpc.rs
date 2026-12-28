@@ -638,6 +638,211 @@ pub enum SchemaClientMethod {
         #[serde(default = "default_true")]
         persist: bool,
     },
+    #[serde(rename = "daemon/status")]
+    DaemonStatus {},
+    #[serde(rename = "daemon/reload")]
+    DaemonReload {},
+    #[serde(rename = "daemon/stop")]
+    DaemonStop {},
+    #[serde(rename = "daemon/handoff")]
+    DaemonHandoff {
+        #[serde(rename = "sessionIdOrPath")]
+        session_id_or_path: String,
+        thread: Value,
+    },
+    #[serde(rename = "daemon/approve")]
+    DaemonApprove {
+        #[serde(rename = "approvalId")]
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "actorId")]
+        actor_id: Option<String>,
+        #[serde(default, rename = "sessionWide")]
+        session_wide: bool,
+    },
+    #[serde(rename = "daemon/reject")]
+    DaemonReject {
+        #[serde(rename = "approvalId")]
+        approval_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "actorId")]
+        actor_id: Option<String>,
+        #[serde(default = "default_true")]
+        wake: bool,
+    },
+    #[serde(rename = "daemon/revise")]
+    DaemonRevise {
+        #[serde(rename = "approvalId")]
+        approval_id: String,
+        instruction: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "actorId")]
+        actor_id: Option<String>,
+    },
+    #[serde(rename = "daemon/pair")]
+    DaemonPair {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "channelId")]
+        channel_id: Option<String>,
+        #[serde(default)]
+        list: bool,
+        #[serde(default)]
+        remote: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    #[serde(rename = "daemon/listDevices")]
+    DaemonListDevices {
+        #[serde(default, rename = "includeRevoked")]
+        include_revoked: bool,
+    },
+    #[serde(rename = "daemon/revokeDevice")]
+    DaemonRevokeDevice {
+        #[serde(rename = "deviceId")]
+        device_id: String,
+    },
+    #[serde(rename = "daemon/listWorktrees")]
+    DaemonListWorktrees {},
+    #[serde(rename = "daemon/pruneWorktrees")]
+    DaemonPruneWorktrees {
+        #[serde(rename = "maxIdleMs")]
+        max_idle_ms: i64,
+    },
+    #[serde(rename = "daemon/listSignals")]
+    DaemonListSignals {},
+    #[serde(rename = "daemon/setSignalPaused")]
+    DaemonSetSignalPaused {
+        #[serde(rename = "ruleId")]
+        rule_id: String,
+        paused: bool,
+    },
+    #[serde(rename = "daemon/dreamTrigger")]
+    DaemonDreamTrigger {
+        #[serde(default)]
+        force: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus: Option<String>,
+        #[serde(default, rename = "dryRun")]
+        dry_run: bool,
+    },
+    #[serde(rename = "daemon/dreamStatus")]
+    DaemonDreamStatus {},
+    #[serde(rename = "daemon/dreamApply")]
+    DaemonDreamApply {
+        #[serde(rename = "runId")]
+        run_id: String,
+    },
+    #[serde(rename = "daemon/dreamDiscard")]
+    DaemonDreamDiscard {
+        #[serde(rename = "runId")]
+        run_id: String,
+    },
+    #[serde(rename = "daemon/dreamHistory")]
+    DaemonDreamHistory {},
+    #[serde(rename = "daemon/dreamRollback")]
+    DaemonDreamRollback {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "targetRevision")]
+        target_revision: Option<u64>,
+    },
+    #[serde(rename = "workspace/gitStatus")]
+    WorkspaceGitStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    #[serde(rename = "workspace/gitDiff")]
+    WorkspaceGitDiff {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "maxBytes")]
+        max_bytes: Option<usize>,
+    },
+    #[serde(rename = "workspace/gitBranches")]
+    WorkspaceGitBranches {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    #[serde(rename = "workspace/gitBranchChanges")]
+    WorkspaceGitBranchChanges {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
+    #[serde(rename = "workspace/gitHunk")]
+    WorkspaceGitHunk {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        action: String,
+        patch: String,
+    },
+    #[serde(rename = "workspace/gitCommit")]
+    WorkspaceGitCommit {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        message: String,
+        #[serde(default, rename = "stageAll")]
+        stage_all: bool,
+    },
+    #[serde(rename = "workspace/gitWorktrees")]
+    WorkspaceGitWorktrees {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    #[serde(rename = "workspace/fileTree")]
+    WorkspaceFileTree {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "maxDepth")]
+        max_depth: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "maxEntries")]
+        max_entries: Option<usize>,
+    },
+    #[serde(rename = "workspace/fileContent")]
+    WorkspaceFileContent {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "startLine")]
+        start_line: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "endLine")]
+        end_line: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "maxBytes")]
+        max_bytes: Option<usize>,
+    },
+    #[serde(rename = "workspace/fileSearch")]
+    WorkspaceFileSearch {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspaceId")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
 }
 
 const fn default_true() -> bool {

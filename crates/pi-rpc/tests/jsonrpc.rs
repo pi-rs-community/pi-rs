@@ -750,3 +750,47 @@ fn codegen_matches_committed_json_schema_and_typescript_declarations() {
         .unwrap_or_else(|e| panic!("missing {}: {e}", ts_path.display()));
     assert_eq!(actual_ts, expected_ts);
 }
+
+#[tokio::test]
+async fn bounded_queue_coalesces_adjacent_deltas_and_backpressures_non_delta_frames() {
+    use pi_rpc::queue::BoundedCoalescingQueue;
+    use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
+
+    let queue = Arc::new(BoundedCoalescingQueue::new(512).with_coalesce_threshold(64));
+    let sid: Arc<str> = Arc::from("sess-q");
+    let stream_id: Arc<str> = Arc::from("st-1");
+
+    for seq in 1..=10_u64 {
+        queue
+            .enqueue_event(RpcEventFrame {
+                session_id: Arc::clone(&sid),
+                epoch: 1,
+                seq,
+                event: RpcStreamEvent::TextDelta {
+                    stream_id: Arc::clone(&stream_id),
+                    content_index: 0,
+                    delta: format!("tok-{seq} "),
+                },
+            })
+            .await
+            .unwrap();
+    }
+    assert!(
+        queue.coalesced_count() > 0,
+        "adjacent same-stream deltas above threshold must coalesce"
+    );
+
+    let batch = queue.recv_batch(32).await.unwrap();
+    let mut joined = String::new();
+    for item in batch {
+        let (bytes, _) = item.into_wire_bytes().unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["jsonrpc"], "2.0");
+        assert_eq!(val["method"], "stream/textDelta");
+        joined.push_str(val["params"]["delta"].as_str().unwrap());
+    }
+    assert_eq!(
+        joined,
+        "tok-1 tok-2 tok-3 tok-4 tok-5 tok-6 tok-7 tok-8 tok-9 tok-10 "
+    );
+}

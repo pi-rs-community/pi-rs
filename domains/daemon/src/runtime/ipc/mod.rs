@@ -3,7 +3,7 @@
 pub mod client;
 pub mod protocol;
 #[cfg(unix)]
-pub(super) mod server;
+pub(crate) mod server;
 #[cfg(all(test, unix))]
 mod tests;
 

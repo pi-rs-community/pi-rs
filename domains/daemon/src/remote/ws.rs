@@ -1,5 +1,6 @@
-//! Multiplexed WebSocket session handler (`/v1/ws`) with one-time ticket auth,
-//! per-method scope enforcement, `epoch + fromSeqExclusive` catch-up, and slow-consumer isolation.
+//! Multiplexed JSON-RPC 2.0 WebSocket session handler (`/v1/ws`) with one-time ticket auth,
+//! per-method scope enforcement, `epoch + fromSeqExclusive` catch-up, bidirectional
+//! `permission/request` & `ui/request` Server Requests with `$/cancelRequest`, and slow-consumer isolation.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -13,21 +14,19 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use pi_channel_sdk::{ApprovalAction, ThreadKey};
-use pi_daemon_store::{AuthenticatedRemoteDevice, DaemonError, RemoteScope};
+use pi_daemon_store::{AuthenticatedRemoteDevice, DaemonError, OwnerPermissionMode, RemoteScope};
 use pi_rpc::jsonrpc::{
-    CONTROL_PLANE_PROTOCOL_VERSION, HandshakeTracker, IncomingJsonRpc, InitializeResult,
-    JsonRpcError, JsonRpcErrorCode, PeerInfo, RuntimeMode, encode_error_ndjson,
+    CONTROL_PLANE_PROTOCOL_VERSION, HandshakeTracker, IncomingJsonRpc, InitializeParams,
+    InitializeResult, JsonRpcError, JsonRpcErrorCode, JsonRpcId, JsonRpcRequest, PeerInfo,
+    RuntimeMode, encode_cancel_request_ndjson, encode_error_ndjson, encode_notification_ndjson,
     encode_success_ndjson, map_jsonrpc_to_rpc_command, parse_incoming_jsonrpc,
-    rpc_data_to_jsonrpc_result, wire_error_to_jsonrpc,
+    parse_permission_response_value,
 };
 use pi_rpc::queue::BoundedCoalescingQueue;
 use pi_rpc::schema::{
-    RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision, RpcRequest,
-    RpcResponse, RpcSessionDescriptor, RpcStreamEvent, RpcWireEnvelope, RpcWireError,
-    encode_response_ndjson,
+    RpcEventFrame, RpcPermissionDecision, RpcSessionDescriptor, RpcStreamEvent,
 };
 use pi_rpc::v1_compat::RpcProtocolMode;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use pi_workspace::CodingContextExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -35,16 +34,16 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use crate::DaemonSessionHost;
-
 use crate::interactive::{
     CreateInteractiveSessionRequest, InteractiveSessionEntry, SessionBroadcastHub, SessionHubEvent,
-    SessionProfile, SubscribePlan,
+    SessionKind, SubscribePlan,
 };
 use crate::remote::RemoteGatewayState;
-use crate::remote::protocol::{ApiErrorBody, WsClientFrame, WsServerFrame};
+use crate::remote::protocol::ApiErrorBody;
 use crate::remote::workspace_api::{
-    canonicalize_allowed_roots, expand_command_blob_ids, is_canonical_path_allowed,
-    resolve_prospective_target_canonical,
+    self, canonicalize_allowed_roots, ensure_dir_within_allowed_roots, expand_command_blob_ids,
+    folder_workspace_id, is_canonical_path_allowed, resolve_allowed_workspace_root,
+    resolve_prospective_target_canonical, validate_workspace_preset_allowed,
 };
 
 const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -197,66 +196,213 @@ fn extract_subprotocol_ticket(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+fn daemon_err_to_jsonrpc(err: DaemonError) -> JsonRpcError {
+    match err {
+        DaemonError::PermissionDenied(msg) | DaemonError::InsecurePath(msg) => {
+            JsonRpcError::new(JsonRpcErrorCode::PermissionDenied, msg)
+        }
+        DaemonError::InvalidInput(msg) => JsonRpcError::new(JsonRpcErrorCode::InvalidParams, msg),
+        other => JsonRpcError::new(JsonRpcErrorCode::InternalError, other.to_string()),
+    }
+}
+
+async fn send_ws_jsonrpc_bytes(
+    ws_sink: &mut futures::stream::SplitSink<WebSocket, WsMessage>,
+    bytes: &[u8],
+) -> bool {
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let Ok(text) = std::str::from_utf8(trimmed) else {
+        return true;
+    };
+    ws_sink.send(WsMessage::Text(text.to_owned().into())).await.is_ok()
+}
+
+async fn authenticate_via_initialize_frame(
+    ws_stream: &mut futures::stream::SplitStream<WebSocket>,
+    ws_sink: &mut futures::stream::SplitSink<WebSocket, WsMessage>,
+    state: &Arc<RemoteGatewayState>,
+    handshake: &HandshakeTracker,
+) -> Option<AuthenticatedRemoteDevice> {
+    let first = match tokio::time::timeout(WS_AUTH_TIMEOUT, ws_stream.next()).await {
+        Ok(Some(Ok(WsMessage::Text(text)))) => text.to_string(),
+        _ => {
+            let err = JsonRpcError::new(
+                JsonRpcErrorCode::NotInitialized,
+                "timed out or closed before JSON-RPC `initialize` handshake",
+            );
+            if let Ok(bytes) = encode_error_ndjson(None, &err) {
+                let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+            }
+            let _ = ws_sink.send(WsMessage::Close(None)).await;
+            return None;
+        }
+    };
+
+    match parse_incoming_jsonrpc(first.as_bytes()) {
+        IncomingJsonRpc::Invalid { id, error } => {
+            if let Ok(bytes) = encode_error_ndjson(id.as_ref(), &error) {
+                let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+            }
+            let _ = ws_sink.send(WsMessage::Close(None)).await;
+            None
+        }
+        IncomingJsonRpc::Request(req) if req.method == "initialize" => {
+            let params: InitializeParams = match serde_json::from_value(req.params) {
+                Ok(p) => p,
+                Err(e) => {
+                    let err = JsonRpcError::new(
+                        JsonRpcErrorCode::InvalidParams,
+                        format!("invalid `initialize` params: {e}"),
+                    );
+                    if let Ok(bytes) = encode_error_ndjson(Some(&req.id), &err) {
+                        let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+                    }
+                    let _ = ws_sink.send(WsMessage::Close(None)).await;
+                    return None;
+                }
+            };
+            let ticket = params
+                .auth
+                .and_then(|a| a.ticket)
+                .filter(|t| !t.trim().is_empty());
+            let Some(ticket) = ticket else {
+                let err = JsonRpcError::new(
+                    JsonRpcErrorCode::PermissionDenied,
+                    "missing one-time WebSocket ticket in `initialize.params.auth.ticket`",
+                );
+                if let Ok(bytes) = encode_error_ndjson(Some(&req.id), &err) {
+                    let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+                }
+                let _ = ws_sink.send(WsMessage::Close(None)).await;
+                return None;
+            };
+            let now_ms = pi_core::time::unix_timestamp_ms();
+            let auth = match state.auth.consume_ws_ticket(&ticket, now_ms) {
+                Ok(Some(auth)) => auth,
+                Ok(None) => {
+                    let err = JsonRpcError::new(
+                        JsonRpcErrorCode::PermissionDenied,
+                        "invalid, expired, or already-used WebSocket ticket",
+                    );
+                    if let Ok(bytes) = encode_error_ndjson(Some(&req.id), &err) {
+                        let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+                    }
+                    let _ = ws_sink.send(WsMessage::Close(None)).await;
+                    return None;
+                }
+                Err(e) => {
+                    let err = JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string());
+                    if let Ok(bytes) = encode_error_ndjson(Some(&req.id), &err) {
+                        let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+                    }
+                    let _ = ws_sink.send(WsMessage::Close(None)).await;
+                    return None;
+                }
+            };
+
+            let _ = handshake.complete_initialize();
+            let init_val = build_gateway_initialize_result(state, &auth);
+            if let Ok(bytes) = encode_success_ndjson(&req.id, &init_val)
+                && !send_ws_jsonrpc_bytes(ws_sink, &bytes).await
+            {
+                return None;
+            }
+            Some(auth)
+        }
+        IncomingJsonRpc::Request(req) => {
+            let err = JsonRpcError::new(
+                JsonRpcErrorCode::NotInitialized,
+                "initialize handshake with valid ticket must complete before calling methods",
+            );
+            if let Ok(bytes) = encode_error_ndjson(Some(&req.id), &err) {
+                let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+            }
+            let _ = ws_sink.send(WsMessage::Close(None)).await;
+            None
+        }
+        _ => {
+            let err = JsonRpcError::new(
+                JsonRpcErrorCode::NotInitialized,
+                "first WebSocket frame must be JSON-RPC `initialize` request",
+            );
+            if let Ok(bytes) = encode_error_ndjson(None, &err) {
+                let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+            }
+            let _ = ws_sink.send(WsMessage::Close(None)).await;
+            None
+        }
+    }
+}
+
+fn build_gateway_initialize_result(
+    state: &RemoteGatewayState,
+    auth: &AuthenticatedRemoteDevice,
+) -> Value {
+    let host_id = state
+        .auth
+        .ensure_host_id(pi_core::time::unix_timestamp_ms())
+        .unwrap_or_default();
+    serde_json::to_value(InitializeResult {
+        protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
+        server_info: PeerInfo {
+            name: "pi-remote-gateway".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+        runtime_mode: RuntimeMode::Gateway,
+        default_session_id: None,
+        capabilities: json!({
+            "hostId": host_id,
+            "deviceId": auth.device_id,
+            "grantedScopes": auth.scopes,
+            "multiplexedSessions": true,
+            "bidirectionalRequests": true,
+            "workspace": true,
+        }),
+    })
+    .unwrap_or(Value::Null)
+}
+
 async fn handle_socket(
     socket: WebSocket,
     state: Arc<RemoteGatewayState>,
     pre_auth: Option<AuthenticatedRemoteDevice>,
 ) {
     let (mut ws_sink, mut ws_stream) = socket.split();
+    let handshake = HandshakeTracker::new();
 
     let auth = match pre_auth {
         Some(auth) => auth,
-        None => match authenticate_first_frame(&mut ws_stream, &state).await {
-            Ok(auth) => auth,
-            Err((code, message)) => {
-                let err_frame = WsServerFrame::Error {
-                    req_id: None,
-                    code: code.to_owned(),
-                    message,
-                };
-                if let Ok(text) = serde_json::to_string(&err_frame) {
-                    let _ = ws_sink.send(WsMessage::Text(text.into())).await;
-                }
-                let _ = ws_sink.send(WsMessage::Close(None)).await;
+        None => {
+            let Some(auth) =
+                authenticate_via_initialize_frame(&mut ws_stream, &mut ws_sink, &state, &handshake)
+                    .await
+            else {
                 return;
-            }
-        },
+            };
+            auth
+        }
     };
 
     let (guard, mut revoke_rx) = state.active_ws.register(&auth.device_id);
+    let conn_actor = format!("ws:{}:{}", auth.device_id, guard.conn_id);
     let out_queue = BoundedCoalescingQueue::with_default_budget();
-
-    let host_id = state
-        .auth
-        .ensure_host_id(pi_core::time::unix_timestamp_ms())
-        .unwrap_or_default();
-    let _ = enqueue_ws_frame_nowait(
-        &out_queue,
-        &WsServerFrame::AuthOk {
-            host_id,
-            device_id: auth.device_id.clone(),
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
-            granted_scopes: auth.scopes.clone(),
-        },
-    );
 
     let mut gateway_shutdown_rx = state.shutdown_rx.clone();
     let writer_queue = Arc::clone(&out_queue);
-    let use_jsonrpc_mode = Arc::new(AtomicBool::new(false));
-    let writer_jsonrpc = Arc::clone(&use_jsonrpc_mode);
     let writer_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
                 res = revoke_rx.changed() => {
                     if *revoke_rx.borrow() {
-                        let frame = WsServerFrame::Error {
-                            req_id: None,
-                            code: "auth_revoked".to_owned(),
-                            message: "device credentials revoked".to_owned(),
-                        };
-                        if let Ok(text) = serde_json::to_string(&frame) {
-                            let _ = ws_sink.send(WsMessage::Text(text.into())).await;
+                        if let Ok(bytes) = encode_notification_ndjson(
+                            "session/closed",
+                            &json!({
+                                "reason": "auth_revoked",
+                                "message": "device credentials revoked",
+                            }),
+                        ) {
+                            let _ = send_ws_jsonrpc_bytes(&mut ws_sink, &bytes).await;
                         }
                         let _ = ws_sink.send(WsMessage::Close(None)).await;
                         writer_queue.close();
@@ -280,21 +426,12 @@ async fn handle_socket(
                         let _ = ws_sink.send(WsMessage::Close(None)).await;
                         break;
                     };
-                    let mode = if writer_jsonrpc.load(AtomicOrdering::Acquire) {
-                        RpcProtocolMode::JsonRpc
-                    } else {
-                        RpcProtocolMode::V2
-                    };
                     let mut failed = false;
                     for item in items {
-                        let Ok((bytes, _)) = item.into_wire_bytes_with_mode(mode) else {
+                        let Ok((bytes, _)) = item.into_wire_bytes_with_mode(RpcProtocolMode::JsonRpc) else {
                             continue;
                         };
-                        let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-                        let Ok(text) = std::str::from_utf8(trimmed) else {
-                            continue;
-                        };
-                        if ws_sink.send(WsMessage::Text(text.to_owned().into())).await.is_err() {
+                        if !send_ws_jsonrpc_bytes(&mut ws_sink, &bytes).await {
                             failed = true;
                             break;
                         }
@@ -308,7 +445,6 @@ async fn handle_socket(
         }
     });
 
-    let handshake = HandshakeTracker::new();
     let mut subscriptions: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut reader_shutdown_rx = state.shutdown_rx.clone();
 
@@ -333,497 +469,48 @@ async fn handle_socket(
             WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
             WsMessage::Close(_) => break,
             WsMessage::Binary(_) => {
-                let _ = enqueue_ws_frame_nowait(
-                    &out_queue,
-                    &WsServerFrame::Error {
-                        req_id: None,
-                        code: "unsupported_frame".to_owned(),
-                        message: "binary WebSocket frames are not supported on /v1/ws".to_owned(),
-                    },
+                let err = JsonRpcError::new(
+                    JsonRpcErrorCode::InvalidRequest,
+                    "binary WebSocket frames are not supported on /v1/ws",
                 );
-                continue;
-            }
-        };
-
-        // Unified JSON-RPC 2.0 frame (`{"jsonrpc":"2.0",...}`) on `/v1/ws`.
-        if raw_text.contains("\"jsonrpc\"") {
-            use_jsonrpc_mode.store(true, AtomicOrdering::Release);
-            match parse_incoming_jsonrpc(raw_text.as_bytes()) {
-                IncomingJsonRpc::Invalid { id, error } => {
-                    if let Ok(bytes) = encode_error_ndjson(id.as_ref(), &error)
-                        && out_queue.enqueue_raw(bytes, None).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                IncomingJsonRpc::Notification(_) => {}
-                IncomingJsonRpc::Response { .. } => {}
-                IncomingJsonRpc::Request(req) => {
-                    let req_id = req.id.clone();
-                    let outcome: Result<Value, JsonRpcError> = if req.method == "initialize" {
-                        handshake.complete_initialize().and_then(|()| {
-                            serde_json::to_value(InitializeResult {
-                                protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
-                                server_info: PeerInfo {
-                                    name: "pi-remote-gateway".to_owned(),
-                                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                                },
-                                runtime_mode: RuntimeMode::Gateway,
-                                default_session_id: None,
-                                capabilities: json!({
-                                    "multiplexedSessions": true,
-                                    "bidirectionalRequests": true,
-                                }),
-                            })
-                            .map_err(|e| {
-                                JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string())
-                            })
-                        })
-                    } else if let Err(err) = handshake.require_initialized() {
-                        Err(err)
-                    } else if req.method == "ping" {
-                        Ok(json!({
-                            "pong": true,
-                            "ts": req.params.get("ts").cloned().unwrap_or(Value::Null),
-                            "serverTs": pi_core::time::unix_timestamp_ms(),
-                        }))
-                    } else if req.method == "session/list" {
-                        let legacy_req = RpcRequest {
-                            id: Arc::from(req_id.as_key_str().as_ref()),
-                            session_id: None,
-                            command: RpcCommand::ListSessions {},
-                        };
-                        handle_ws_rpc_v2_request(
-                            &state,
-                            &auth,
-                            legacy_req,
-                            &out_queue,
-                            &mut subscriptions,
-                        )
-                        .await
-                        .map(rpc_data_to_jsonrpc_result)
-                        .map_err(wire_error_to_jsonrpc)
-                    } else {
-                        match map_jsonrpc_to_rpc_command(&req.method, &req.params) {
-                            Ok(Some((session_id, command))) => {
-                                let legacy_req = RpcRequest {
-                                    id: Arc::from(req_id.as_key_str().as_ref()),
-                                    session_id,
-                                    command,
-                                };
-                                handle_ws_rpc_v2_request(
-                                    &state,
-                                    &auth,
-                                    legacy_req,
-                                    &out_queue,
-                                    &mut subscriptions,
-                                )
-                                .await
-                                .map(rpc_data_to_jsonrpc_result)
-                                .map_err(wire_error_to_jsonrpc)
-                            }
-                            Ok(None) => Err(JsonRpcError::new(
-                                JsonRpcErrorCode::MethodNotFound,
-                                format!("unknown method `{}`", req.method),
-                            )),
-                            Err(err) => Err(err),
-                        }
-                    };
-
-                    let bytes_res = match outcome {
-                        Ok(val) => encode_success_ndjson(&req_id, &val),
-                        Err(err) => encode_error_ndjson(Some(&req_id), &err),
-                    };
-                    if let Ok(bytes) = bytes_res
-                        && out_queue.enqueue_raw(bytes, None).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-
-        // Native multiplexed `pi-rpc` v2 envelope (`{"frame":"request",...}`) on `/v1/ws`.
-        if let Ok(RpcWireEnvelope::Request(req)) =
-            serde_json::from_str::<RpcWireEnvelope>(&raw_text)
-        {
-            let resp_id = Arc::clone(&req.id);
-            let resp_session = req.session_id.clone();
-            let result =
-                handle_ws_rpc_v2_request(&state, &auth, req, &out_queue, &mut subscriptions).await;
-            let response = RpcResponse {
-                id: resp_id,
-                session_id: resp_session,
-                result,
-            };
-            if let Ok(bytes) = encode_response_ndjson(&response)
-                && out_queue.enqueue_raw(bytes, None).await.is_err()
-            {
-                break;
-            }
-            continue;
-        }
-
-        let frame = match serde_json::from_str::<WsClientFrame>(&raw_text) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                if !enqueue_ws_frame_nowait(
-                    &out_queue,
-                    &WsServerFrame::Error {
-                        req_id: None,
-                        code: "invalid_frame".to_owned(),
-                        message: format!("malformed WebSocket JSON frame: {err}"),
-                    },
-                ) {
+                if let Ok(bytes) = encode_error_ndjson(None, &err)
+                    && out_queue.enqueue_raw(bytes, None).await.is_err()
+                {
                     break;
                 }
                 continue;
             }
         };
 
-        match frame {
-            WsClientFrame::Auth { .. } => {
-                let _ = enqueue_ws_frame_nowait(
-                    &out_queue,
-                    &WsServerFrame::Error {
-                        req_id: None,
-                        code: "already_authenticated".to_owned(),
-                        message: "WebSocket session is already authenticated".to_owned(),
-                    },
-                );
-            }
-            WsClientFrame::Ping { ts } => {
-                if !enqueue_ws_frame_nowait(
-                    &out_queue,
-                    &WsServerFrame::Pong {
-                        ts,
-                        server_ts: pi_core::time::unix_timestamp_ms(),
-                    },
-                ) {
+        match parse_incoming_jsonrpc(raw_text.as_bytes()) {
+            IncomingJsonRpc::Invalid { id, error } => {
+                if let Ok(bytes) = encode_error_ndjson(id.as_ref(), &error)
+                    && out_queue.enqueue_raw(bytes, None).await.is_err()
+                {
                     break;
                 }
             }
-            WsClientFrame::Unsubscribe { req_id, session_id } => {
-                if let Some(handle) = subscriptions.remove(&session_id) {
-                    handle.abort();
+            IncomingJsonRpc::Notification(_) => {
+                // `initialized`, `$/cancelRequest`, etc. require no reply.
+            }
+            IncomingJsonRpc::Response { id, result } => {
+                if handshake.is_initialized() {
+                    handle_ws_client_response(&state, &auth, &id, result, &conn_actor).await;
                 }
-                let _ = enqueue_ws_frame_nowait(
+            }
+            IncomingJsonRpc::Request(req) => {
+                if !handle_ws_jsonrpc_request(
+                    &handshake,
+                    &state,
+                    &auth,
+                    req,
                     &out_queue,
-                    &WsServerFrame::Unsubscribed { req_id, session_id },
-                );
-            }
-            WsClientFrame::Subscribe {
-                req_id,
-                session_id,
-                epoch,
-                from_seq_exclusive,
-            } => {
-                if !auth.has_scope(RemoteScope::SessionRead) {
-                    let _ = enqueue_ws_frame_nowait(
-                        &out_queue,
-                        &WsServerFrame::Error {
-                            req_id,
-                            code: "forbidden".to_owned(),
-                            message: "missing required scope `session:read`".to_owned(),
-                        },
-                    );
-                    continue;
-                }
-
-                if let Some(prev) = subscriptions.remove(&session_id) {
-                    prev.abort();
-                }
-
-                match subscribe_session(
-                    &state,
-                    req_id.clone(),
-                    &session_id,
-                    epoch,
-                    from_seq_exclusive,
-                    Arc::clone(&out_queue),
+                    &mut subscriptions,
+                    &conn_actor,
                 )
                 .await
                 {
-                    Ok(handle) => {
-                        subscriptions.insert(session_id, handle);
-                    }
-                    Err(err) => {
-                        let code = match err {
-                            pi_daemon_store::DaemonError::PermissionDenied(_) => "forbidden",
-                            _ => "subscribe_failed",
-                        };
-                        let _ = enqueue_ws_frame_nowait(
-                            &out_queue,
-                            &WsServerFrame::Error {
-                                req_id,
-                                code: code.to_owned(),
-                                message: err.to_string(),
-                            },
-                        );
-                    }
-                }
-            }
-            WsClientFrame::RpcCommand {
-                req_id,
-                session_id,
-                mut command,
-            } => {
-                let needed_scope = required_scope_for_rpc_command(&command);
-                if !auth.has_scope(needed_scope) {
-                    let _ = enqueue_ws_frame_nowait(
-                        &out_queue,
-                        &WsServerFrame::Error {
-                            req_id: Some(req_id),
-                            code: "forbidden".to_owned(),
-                            message: format!("missing required scope `{needed_scope:?}`"),
-                        },
-                    );
-                    continue;
-                }
-
-                if let Err(err) = expand_command_blob_ids(&state.blobs_dir, &mut command) {
-                    let _ = enqueue_ws_frame_nowait(
-                        &out_queue,
-                        &WsServerFrame::Error {
-                            req_id: Some(req_id),
-                            code: "invalid_blob".to_owned(),
-                            message: err.to_string(),
-                        },
-                    );
-                    continue;
-                }
-
-                let state_clone = Arc::clone(&state);
-                let out_clone = Arc::clone(&out_queue);
-                tokio::spawn(async move {
-                    match state_clone
-                        .interactive
-                        .open_or_get_session_confined(&session_id, &state_clone.allowed_roots)
-                        .await
-                    {
-                        Ok(entry) => {
-                            if let Err(err) =
-                                validate_remote_rpc_command(&state_clone, &entry, &mut command)
-                            {
-                                let code = match err {
-                                    pi_daemon_store::DaemonError::PermissionDenied(_) => {
-                                        "forbidden"
-                                    }
-                                    _ => "invalid_command",
-                                };
-                                let _ = enqueue_ws_frame_async(
-                                    &out_clone,
-                                    &WsServerFrame::Error {
-                                        req_id: Some(req_id),
-                                        code: code.to_owned(),
-                                        message: err.to_string(),
-                                    },
-                                )
-                                .await;
-                                return;
-                            }
-                            match entry
-                                .send_rpc_command(command, WS_RPC_COMMAND_TIMEOUT)
-                                .await
-                            {
-                                Ok(response) => {
-                                    let _ = enqueue_ws_frame_async(
-                                        &out_clone,
-                                        &WsServerFrame::RpcResponse {
-                                            req_id,
-                                            session_id,
-                                            response,
-                                        },
-                                    )
-                                    .await;
-                                }
-                                Err(err) => {
-                                    let _ = enqueue_ws_frame_async(
-                                        &out_clone,
-                                        &WsServerFrame::Error {
-                                            req_id: Some(req_id),
-                                            code: "rpc_failed".to_owned(),
-                                            message: err.to_string(),
-                                        },
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            let code = match err {
-                                pi_daemon_store::DaemonError::PermissionDenied(_) => "forbidden",
-                                _ => "session_unavailable",
-                            };
-                            let _ = enqueue_ws_frame_async(
-                                &out_clone,
-                                &WsServerFrame::Error {
-                                    req_id: Some(req_id),
-                                    code: code.to_owned(),
-                                    message: err.to_string(),
-                                },
-                            )
-                            .await;
-                        }
-                    }
-                });
-            }
-            WsClientFrame::RpcRaw {
-                session_id,
-                payload,
-            } => {
-                if !auth.has_scope(RemoteScope::ApprovalDecide) {
-                    let _ = enqueue_ws_frame_nowait(
-                        &out_queue,
-                        &WsServerFrame::Error {
-                            req_id: None,
-                            code: "forbidden".to_owned(),
-                            message: "missing required scope `approval:decide`".to_owned(),
-                        },
-                    );
-                    continue;
-                }
-                let msg_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
-                if !matches!(msg_type, "permission_response" | "extension_ui_response") {
-                    let _ = enqueue_ws_frame_nowait(
-                        &out_queue,
-                        &WsServerFrame::Error {
-                            req_id: None,
-                            code: "forbidden".to_owned(),
-                            message: format!(
-                                "rpc_raw only accepts `permission_response` or `extension_ui_response` (got `{msg_type}`)"
-                            ),
-                        },
-                    );
-                    continue;
-                }
-                if msg_type == "permission_response" && !auth.has_scope(RemoteScope::PermissionMode)
-                {
-                    let decision = payload.get("decision").and_then(Value::as_str);
-                    let has_rule_override = payload.get("rule").is_some_and(|v| !v.is_null());
-                    if matches!(decision, Some("allow_always" | "allowAlways")) || has_rule_override
-                    {
-                        let _ = enqueue_ws_frame_nowait(
-                            &out_queue,
-                            &WsServerFrame::Error {
-                                req_id: None,
-                                code: "forbidden".to_owned(),
-                                message: "missing required scope `permission:mode` for persistent permission rules".to_owned(),
-                            },
-                        );
-                        continue;
-                    }
-                }
-                match state.interactive.get_live_session(&session_id).await {
-                    Some(entry) => {
-                        if !state.allowed_roots.is_empty() {
-                            let canonical_allowed =
-                                canonicalize_allowed_roots(&state.allowed_roots);
-                            if let Err(err) = state.interactive.validate_live_entry_allowed(
-                                &entry,
-                                &state.allowed_roots,
-                                &canonical_allowed,
-                            ) {
-                                let _ = enqueue_ws_frame_nowait(
-                                    &out_queue,
-                                    &WsServerFrame::Error {
-                                        req_id: None,
-                                        code: "forbidden".to_owned(),
-                                        message: err.to_string(),
-                                    },
-                                );
-                                continue;
-                            }
-                        }
-                        match entry.send_rpc_raw(payload, &auth.device_name) {
-                            Ok(()) => {}
-                            Err(pi_daemon_store::DaemonError::PermissionDenied(message)) => {
-                                let _ = enqueue_ws_frame_nowait(
-                                    &out_queue,
-                                    &WsServerFrame::Error {
-                                        req_id: None,
-                                        code: "invalid_interaction".to_owned(),
-                                        message,
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                let _ = enqueue_ws_frame_nowait(
-                                    &out_queue,
-                                    &WsServerFrame::Error {
-                                        req_id: None,
-                                        code: "rpc_raw_failed".to_owned(),
-                                        message: err.to_string(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    None => {
-                        let _ = enqueue_ws_frame_nowait(
-                            &out_queue,
-                            &WsServerFrame::Error {
-                                req_id: None,
-                                code: "session_not_loaded".to_owned(),
-                                message: format!(
-                                    "interactive session `{session_id}` is not active"
-                                ),
-                            },
-                        );
-                    }
-                }
-            }
-            WsClientFrame::DaemonApproval {
-                req_id,
-                approval_id,
-                action,
-                note,
-            } => {
-                if !auth.has_scope(RemoteScope::ApprovalDecide) {
-                    let _ = enqueue_ws_frame_nowait(
-                        &out_queue,
-                        &WsServerFrame::Error {
-                            req_id,
-                            code: "forbidden".to_owned(),
-                            message: "missing required scope `approval:decide`".to_owned(),
-                        },
-                    );
-                    continue;
-                }
-                match resolve_daemon_approval_action(
-                    &state,
-                    &approval_id,
-                    &action,
-                    note,
-                    &auth.device_id,
-                )
-                .await
-                {
-                    Ok(status) => {
-                        let _ = enqueue_ws_frame_nowait(
-                            &out_queue,
-                            &WsServerFrame::DaemonApprovalResolved {
-                                req_id,
-                                approval_id,
-                                status,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        let code = match err {
-                            pi_daemon_store::DaemonError::PermissionDenied(_) => "forbidden",
-                            _ => "approval_failed",
-                        };
-                        let _ = enqueue_ws_frame_nowait(
-                            &out_queue,
-                            &WsServerFrame::Error {
-                                req_id,
-                                code: code.to_owned(),
-                                message: err.to_string(),
-                            },
-                        );
-                    }
+                    break;
                 }
             }
         }
@@ -843,967 +530,1280 @@ async fn handle_socket(
     }
 }
 
-async fn authenticate_first_frame(
-    ws_stream: &mut futures::stream::SplitStream<WebSocket>,
-    state: &Arc<RemoteGatewayState>,
-) -> Result<AuthenticatedRemoteDevice, (&'static str, String)> {
-    let first = tokio::time::timeout(WS_AUTH_TIMEOUT, ws_stream.next())
-        .await
-        .map_err(|_| {
-            (
-                "auth_timeout",
-                "timed out waiting for initial auth frame".to_owned(),
-            )
-        })?;
-    let Some(Ok(WsMessage::Text(text))) = first else {
-        return Err((
-            "auth_required",
-            "expected initial JSON `auth` frame with one-time `ticket`".to_owned(),
-        ));
+async fn enqueue_jsonrpc_result(
+    out_queue: &BoundedCoalescingQueue,
+    id: &JsonRpcId,
+    outcome: Result<Value, JsonRpcError>,
+) -> bool {
+    let bytes_res = match outcome {
+        Ok(val) => encode_success_ndjson(id, &val),
+        Err(err) => encode_error_ndjson(Some(id), &err),
     };
-    let parsed = serde_json::from_str::<WsClientFrame>(&text).map_err(|err| {
-        (
-            "invalid_frame",
-            format!("malformed initial auth frame: {err}"),
-        )
-    })?;
-    let WsClientFrame::Auth { ticket } = parsed else {
-        return Err((
-            "auth_required",
-            "first WebSocket frame must be `{\"type\":\"auth\",\"ticket\":\"...\"}`".to_owned(),
-        ));
-    };
-    let now_ms = pi_core::time::unix_timestamp_ms();
-    match state.auth.consume_ws_ticket(&ticket, now_ms) {
-        Ok(Some(auth)) => Ok(auth),
-        Ok(None) => Err((
-            "invalid_ticket",
-            "invalid, expired, or already-used WebSocket ticket".to_owned(),
-        )),
-        Err(err) => Err(("auth_error", err.to_string())),
+    match bytes_res {
+        Ok(bytes) => out_queue.enqueue_raw(bytes, None).await.is_ok(),
+        Err(_) => true,
     }
 }
 
-async fn subscribe_session(
+async fn handle_ws_client_response(
     state: &Arc<RemoteGatewayState>,
-    req_id: Option<String>,
-    session_id: &str,
-    epoch: Option<u64>,
-    from_seq_exclusive: Option<u64>,
-    out_queue: Arc<BoundedCoalescingQueue>,
-) -> Result<tokio::task::JoinHandle<()>, DaemonError> {
-    // Enforce `allowed_roots` containment BEFORE touching background snapshots or loading JSONL sessions.
-    state
+    auth: &AuthenticatedRemoteDevice,
+    id: &JsonRpcId,
+    result: Result<Value, JsonRpcError>,
+    conn_actor: &str,
+) {
+    if !auth.has_scope(RemoteScope::ApprovalDecide) {
+        return;
+    }
+    let id_key = id.as_key_str();
+    let Some((entry, kind)) = state
         .interactive
-        .ensure_session_allowed(session_id, &state.allowed_roots, false)
-        .await?;
-
-    // Check if the session is currently managed by the background Always-On daemon runner.
-    if state
-        .interactive
-        .get_live_session(session_id)
+        .find_session_with_pending_interaction(id_key.as_ref())
         .await
-        .is_none()
-        && let Some(runner) = state.interactive.daemon_runner()
-    {
-        let now_ms = pi_core::time::unix_timestamp_ms();
-        let is_bg = runner
-            .list_sessions(now_ms)
-            .await
-            .ok()
-            .is_some_and(|list| list.iter().any(|s| s.session_id == session_id));
-        if is_bg {
-            let hub = state
-                .interactive
-                .background_hub_for_session(session_id)
-                .await;
-            let plan = hub.subscribe_with_cursor(epoch, from_seq_exclusive);
-            let (mut rx, mut last_sent_seq) = match plan {
-                SubscribePlan::Replay {
-                    epoch,
-                    events,
-                    current_seq,
-                    rx,
-                } => {
-                    let _ = enqueue_ws_frame_async(
-                        &out_queue,
-                        &WsServerFrame::SubscribedReplay {
-                            req_id,
-                            session_id: session_id.to_owned(),
-                            epoch,
-                            replayed_count: events.len(),
-                            current_seq,
-                        },
-                    )
-                    .await;
-                    for ev in events {
-                        let _ = enqueue_ws_frame_async(
-                            &out_queue,
-                            &WsServerFrame::RpcEvent {
-                                session_id: session_id.to_owned(),
-                                epoch,
-                                seq: ev.seq,
-                                payload: ev.raw,
-                            },
-                        )
-                        .await;
-                    }
-                    (rx, current_seq)
-                }
-                SubscribePlan::NeedSnapshot {
-                    epoch,
-                    current_seq,
-                    rx,
-                } => {
-                    let mut snapshot = runner.session_snapshot_v2(session_id, now_ms).await?;
-                    let post_seq = hub.current_seq().max(current_seq);
-                    snapshot.epoch = epoch;
-                    snapshot.seq = post_seq;
-                    let sub_id = snapshot.session_id.clone();
-                    let _ = enqueue_ws_frame_async(
-                        &out_queue,
-                        &WsServerFrame::SubscribedSnapshot {
-                            req_id,
-                            session_id: sub_id,
-                            profile: SessionProfile::Background,
-                            epoch,
-                            seq: post_seq,
-                            snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
-                        },
-                    )
-                    .await;
-                    (rx, post_seq)
-                }
-            };
+    else {
+        // Late duplicate response after another device settled it, or unknown interaction: ignore.
+        return;
+    };
 
-            let runner_clone = Arc::clone(runner);
-            let hub_clone = Arc::clone(&hub);
-            let bg_sid = session_id.to_owned();
-            let handle = tokio::spawn(async move {
-                loop {
-                    match rx.recv().await {
-                        Ok(SessionHubEvent::RpcEvent {
-                            session_id,
-                            epoch,
-                            seq,
-                            payload,
-                        }) => {
-                            if seq <= last_sent_seq {
-                                continue;
-                            }
-                            last_sent_seq = seq;
-                            if !enqueue_ws_frame_async(
-                                &out_queue,
-                                &WsServerFrame::RpcEvent {
-                                    session_id: session_id.to_string(),
-                                    epoch,
-                                    seq,
-                                    payload,
-                                },
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                        }
-                        Ok(SessionHubEvent::SessionClosed { session_id, reason }) => {
-                            let _ = enqueue_ws_frame_async(
-                                &out_queue,
-                                &WsServerFrame::SessionClosed {
-                                    session_id: session_id.to_string(),
-                                    reason,
-                                },
-                            )
-                            .await;
-                            break;
-                        }
-                        Ok(SessionHubEvent::InteractionResolved { .. }) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if let Ok(mut snap) = runner_clone
-                                .session_snapshot_v2(&bg_sid, pi_core::time::unix_timestamp_ms())
-                                .await
-                            {
-                                let resync_seq = hub_clone.current_seq();
-                                snap.epoch = hub_clone.epoch();
-                                snap.seq = resync_seq;
-                                last_sent_seq = resync_seq;
-                                if !enqueue_ws_frame_async(
-                                    &out_queue,
-                                    &WsServerFrame::SubscribedSnapshot {
-                                        req_id: None,
-                                        session_id: bg_sid.clone(),
-                                        profile: SessionProfile::Background,
-                                        epoch: hub_clone.epoch(),
-                                        seq: resync_seq,
-                                        snapshot: serde_json::to_value(snap).unwrap_or(Value::Null),
-                                    },
-                                )
-                                .await
-                                {
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-            return Ok(handle);
+    if !state.allowed_roots.is_empty() {
+        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+        if state
+            .interactive
+            .validate_live_entry_allowed(&entry, &state.allowed_roots, &canonical_allowed)
+            .is_err()
+        {
+            return;
         }
     }
 
-    // Standard interactive session path with `epoch + fromSeqExclusive` ring buffer replay.
+    match kind {
+        "permission_response" => {
+            if let Ok(ref val) = result {
+                let raw_decision = val.get("decision").and_then(Value::as_str);
+                let has_rule_override = val.get("rule").is_some_and(|v| !v.is_null());
+                if (matches!(raw_decision, Some("allow_always" | "allowAlways"))
+                    || has_rule_override)
+                    && !auth.has_scope(RemoteScope::PermissionMode)
+                {
+                    return;
+                }
+            }
+            let decision = match result {
+                Ok(ref val) => parse_permission_response_value(val),
+                Err(err) => RpcPermissionDecision::Deny {
+                    reason: Some(err.message),
+                },
+            };
+            let payload = build_v1_permission_payload(id_key.as_ref(), decision);
+            let _ = entry.send_rpc_raw(payload, conn_actor);
+        }
+        "extension_ui_response" => {
+            let mut payload = match result {
+                Ok(val) if val.is_object() => val,
+                Ok(val) => json!({ "value": val }),
+                Err(_) => json!({ "cancelled": true }),
+            };
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("type".to_owned(), json!("extension_ui_response"));
+                obj.insert("id".to_owned(), json!(id_key.as_ref()));
+            }
+            let _ = entry.send_rpc_raw(payload, conn_actor);
+        }
+        _ => {}
+    }
+}
+
+fn build_v1_permission_payload(id: &str, decision: RpcPermissionDecision) -> Value {
+    let decision_json = match decision {
+        RpcPermissionDecision::AllowOnce => json!({ "decision": "allow_once" }),
+        RpcPermissionDecision::AllowSession => json!({ "decision": "allow_session" }),
+        RpcPermissionDecision::AllowAlways { rule } => {
+            json!({ "decision": "allow_always", "rule": rule })
+        }
+        RpcPermissionDecision::Deny { reason } => {
+            json!({ "decision": "reject", "reason": reason })
+        }
+        RpcPermissionDecision::Dismiss { reason } => {
+            json!({ "decision": "dismiss", "reason": reason })
+        }
+        RpcPermissionDecision::Revise { instruction } => {
+            json!({ "decision": "revise", "instruction": instruction })
+        }
+    };
+    let mut payload = json!({
+        "type": "permission_response",
+        "id": id,
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), decision_json.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    payload
+}
+
+async fn handle_ws_jsonrpc_request(
+    handshake: &HandshakeTracker,
+    state: &Arc<RemoteGatewayState>,
+    auth: &AuthenticatedRemoteDevice,
+    req: JsonRpcRequest,
+    out_queue: &Arc<BoundedCoalescingQueue>,
+    subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    conn_actor: &str,
+) -> bool {
+    let req_id = req.id.clone();
+
+    if req.method == "initialize" {
+        let outcome = match serde_json::from_value::<InitializeParams>(req.params) {
+            Ok(_) => handshake
+                .complete_initialize()
+                .map(|()| build_gateway_initialize_result(state, auth)),
+            Err(e) => Err(JsonRpcError::new(
+                JsonRpcErrorCode::InvalidParams,
+                format!("invalid `initialize` params: {e}"),
+            )),
+        };
+        return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
+    }
+
+    if let Err(err) = handshake.require_initialized() {
+        return enqueue_jsonrpc_result(out_queue, &req_id, Err(err)).await;
+    }
+
+    match req.method.as_str() {
+        "ping" => {
+            let res = Ok(json!({
+                "pong": true,
+                "ts": req.params.get("ts").cloned().unwrap_or(Value::Null),
+                "serverTs": pi_core::time::unix_timestamp_ms(),
+            }));
+            return enqueue_jsonrpc_result(out_queue, &req_id, res).await;
+        }
+        "session/list" => {
+            let outcome = ws_list_sessions(state, auth).await;
+            return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
+        }
+        "session/create" => {
+            let outcome = ws_create_session(state, auth, &req.params).await;
+            return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
+        }
+        "session/subscribe" => {
+            return ws_subscribe_session(
+                state,
+                auth,
+                &req_id,
+                &req.params,
+                out_queue,
+                subscriptions,
+                conn_actor,
+            )
+            .await;
+        }
+        "session/unsubscribe" => {
+            if let Some(target_id) = req
+                .params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(handle) = subscriptions.remove(target_id)
+            {
+                handle.abort();
+            }
+            return enqueue_jsonrpc_result(out_queue, &req_id, Ok(json!({}))).await;
+        }
+        "session/releaseLease" => {
+            let outcome = ws_release_session_lease(state, auth, &req.params).await;
+            return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
+        }
+        "daemon/approve" | "daemon/reject" | "daemon/revise" => {
+            let outcome =
+                ws_handle_approval_method(state, auth, &req.method, &req.params, conn_actor).await;
+            return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
+        }
+        m if m.starts_with("workspace/") => {
+            let outcome = ws_handle_workspace_method(state, auth, m, &req.params).await;
+            return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
+        }
+        _ => {}
+    }
+
+    // Standard `session/*`, `turn/*`, `model/*`, `tree/*`, `permission/*` commands.
+    let mut params = req.params;
+    if let Err(err) = expand_command_blob_ids(&state.blobs_dir, &mut params) {
+        return enqueue_jsonrpc_result(out_queue, &req_id, Err(daemon_err_to_jsonrpc(err))).await;
+    }
+
+    let (target_opt, command) = match map_jsonrpc_to_rpc_command(&req.method, &params) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return enqueue_jsonrpc_result(
+                out_queue,
+                &req_id,
+                Err(JsonRpcError::new(
+                    JsonRpcErrorCode::MethodNotFound,
+                    format!("unknown method `{}`", req.method),
+                )),
+            )
+            .await;
+        }
+        Err(err) => return enqueue_jsonrpc_result(out_queue, &req_id, Err(err)).await,
+    };
+
+    let Some(target_id) = target_opt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return enqueue_jsonrpc_result(
+            out_queue,
+            &req_id,
+            Err(JsonRpcError::new(
+                JsonRpcErrorCode::InvalidParams,
+                format!("method `{}` requires `sessionId`", req.method),
+            )),
+        )
+        .await;
+    };
+
+    let mut cmd_json = match serde_json::to_value(&command) {
+        Ok(v) => v,
+        Err(e) => {
+            return enqueue_jsonrpc_result(
+                out_queue,
+                &req_id,
+                Err(JsonRpcError::new(
+                    JsonRpcErrorCode::InternalError,
+                    e.to_string(),
+                )),
+            )
+            .await;
+        }
+    };
+
+    let needed_scope = required_scope_for_rpc_command(&cmd_json);
+    if !auth.has_scope(needed_scope) {
+        return enqueue_jsonrpc_result(
+            out_queue,
+            &req_id,
+            Err(JsonRpcError::new(
+                JsonRpcErrorCode::PermissionDenied,
+                format!("missing required scope `{needed_scope:?}`"),
+            )),
+        )
+        .await;
+    }
+
+    // Spawn execution onto Tokio so blocking commands (e.g. `turn/bash` awaiting a
+    // `permission/request` Server Request) never stall incoming Responses on the same WebSocket.
+    let state_clone = Arc::clone(state);
+    let out_clone = Arc::clone(out_queue);
+    tokio::spawn(async move {
+        let outcome = async {
+            let entry = state_clone
+                .interactive
+                .open_or_get_session_confined(&target_id, &state_clone.allowed_roots)
+                .await
+                .map_err(daemon_err_to_jsonrpc)?;
+            validate_remote_rpc_command(&state_clone, &entry, &mut cmd_json)
+                .map_err(daemon_err_to_jsonrpc)?;
+            let resp = entry
+                .send_rpc_command(cmd_json, WS_RPC_COMMAND_TIMEOUT)
+                .await
+                .map_err(daemon_err_to_jsonrpc)?;
+            if resp.get("success").and_then(Value::as_bool) == Some(false) {
+                let msg = resp
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("remote RPC command failed");
+                return Err(JsonRpcError::new(JsonRpcErrorCode::InternalError, msg));
+            }
+            Ok(resp.get("data").cloned().unwrap_or_else(|| json!({})))
+        }
+        .await;
+        let _ = enqueue_jsonrpc_result(&out_clone, &req_id, outcome).await;
+    });
+
+    true
+}
+
+async fn ws_list_sessions(
+    state: &Arc<RemoteGatewayState>,
+    auth: &AuthenticatedRemoteDevice,
+) -> Result<Value, JsonRpcError> {
+    if !auth.has_scope(RemoteScope::SessionRead) {
+        return Err(JsonRpcError::new(
+            JsonRpcErrorCode::PermissionDenied,
+            "missing required scope `session:read`",
+        ));
+    }
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let mut unified = state
+        .interactive
+        .list_unified_sessions(now_ms)
+        .await
+        .map_err(daemon_err_to_jsonrpc)?;
+    if !state.allowed_roots.is_empty() {
+        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+        unified.retain(|item| {
+            std::fs::canonicalize(&item.cwd).is_ok_and(|canon| {
+                is_canonical_path_allowed(&canon, &state.allowed_roots, &canonical_allowed)
+            })
+        });
+    }
+    let sessions: Vec<RpcSessionDescriptor> = unified
+        .into_iter()
+        .map(|item| RpcSessionDescriptor {
+            session_id: Arc::from(item.session_id.as_str()),
+            name: item.title.or(item.first_user_message),
+            cwd: Some(item.cwd.to_string_lossy().into_owned()),
+            workspace_preset: item.workspace_preset,
+            is_idle: !item.is_running,
+            updated_at_ms: item.updated_at_ms,
+        })
+        .collect();
+    Ok(json!({ "sessions": sessions }))
+}
+
+async fn ws_create_session(
+    state: &Arc<RemoteGatewayState>,
+    auth: &AuthenticatedRemoteDevice,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    if !auth.has_scope(RemoteScope::SessionWrite) {
+        return Err(JsonRpcError::new(
+            JsonRpcErrorCode::PermissionDenied,
+            "missing required scope `session:write`",
+        ));
+    }
+    let permission_mode = match params.get("permissionMode").and_then(Value::as_str) {
+        Some(raw) => {
+            let parsed = raw
+                .parse::<OwnerPermissionMode>()
+                .map_err(|e| JsonRpcError::new(JsonRpcErrorCode::InvalidParams, e.to_string()))?;
+            if parsed == OwnerPermissionMode::Bypass
+                && !auth.has_scope(RemoteScope::PermissionMode)
+            {
+                return Err(JsonRpcError::new(
+                    JsonRpcErrorCode::PermissionDenied,
+                    "missing required scope `permission:mode` for bypass mode",
+                ));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let cwd_path = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.interactive.base_config().cwd.clone());
+    let workspace_preset = params
+        .get("workspacePreset")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let additional_directories: Vec<PathBuf> = params
+        .get("additionalDirectories")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(PathBuf::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let session_kind: SessionKind = params
+        .get("sessionKind")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let parent_session_id = params
+        .get("parentSessionId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let model = params
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    if !state.allowed_roots.is_empty() {
+        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+        ensure_dir_within_allowed_roots(&cwd_path, &state.allowed_roots, &canonical_allowed)
+            .map_err(daemon_err_to_jsonrpc)?;
+        for extra in &additional_directories {
+            ensure_dir_within_allowed_roots(extra, &state.allowed_roots, &canonical_allowed)
+                .map_err(daemon_err_to_jsonrpc)?;
+        }
+        if let Some(ref preset) = workspace_preset {
+            validate_workspace_preset_allowed(
+                &state.interactive.base_config().agent_dir,
+                preset,
+                &state.allowed_roots,
+                &canonical_allowed,
+            )
+            .map_err(daemon_err_to_jsonrpc)?;
+        }
+    }
+
     let entry = state
         .interactive
-        .open_or_get_session_confined(session_id, &state.allowed_roots)
-        .await?;
-    let sub_guard = entry.acquire_subscriber_guard();
-    let plan = entry.hub().subscribe_with_cursor(epoch, from_seq_exclusive);
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: cwd_path,
+            workspace_preset,
+            additional_directories,
+            permission_mode,
+            model,
+            session_kind,
+            parent_session_id,
+        })
+        .await
+        .map_err(daemon_err_to_jsonrpc)?;
 
-    let (mut rx, mut last_sent_seq) = match plan {
+    Ok(json!({
+        "sessionId": entry.session_id(),
+        "epoch": entry.hub().epoch(),
+        "seq": entry.hub().current_seq(),
+    }))
+}
+
+async fn ws_subscribe_session(
+    state: &Arc<RemoteGatewayState>,
+    auth: &AuthenticatedRemoteDevice,
+    req_id: &JsonRpcId,
+    params: &Value,
+    out_queue: &Arc<BoundedCoalescingQueue>,
+    subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    conn_actor: &str,
+) -> bool {
+    if !auth.has_scope(RemoteScope::SessionRead) {
+        return enqueue_jsonrpc_result(
+            out_queue,
+            req_id,
+            Err(JsonRpcError::new(
+                JsonRpcErrorCode::PermissionDenied,
+                "missing required scope `session:read`",
+            )),
+        )
+        .await;
+    }
+    let Some(target_id) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return enqueue_jsonrpc_result(
+            out_queue,
+            req_id,
+            Err(JsonRpcError::new(
+                JsonRpcErrorCode::InvalidParams,
+                "`session/subscribe` requires `sessionId`",
+            )),
+        )
+        .await;
+    };
+
+    if let Err(err) = state
+        .interactive
+        .ensure_session_allowed(target_id, &state.allowed_roots, false)
+        .await
+    {
+        return enqueue_jsonrpc_result(out_queue, req_id, Err(daemon_err_to_jsonrpc(err))).await;
+    }
+
+    let explicit_epoch = params.get("epoch").and_then(Value::as_u64);
+    let from_seq = params
+        .get("fromSeqExclusive")
+        .or_else(|| params.get("fromSeq"))
+        .and_then(Value::as_u64);
+    let now_ms = pi_core::time::unix_timestamp_ms();
+
+    // 1. Background Always-On daemon session path.
+    if state
+        .interactive
+        .get_live_session(target_id)
+        .await
+        .is_none()
+        && let Some(runner) = state.interactive.daemon_runner()
+        && runner
+            .list_sessions(now_ms)
+            .await
+            .ok()
+            .is_some_and(|list| list.iter().any(|s| s.session_id == target_id))
+    {
+        let hub = state
+            .interactive
+            .background_hub_for_session(target_id)
+            .await;
+        let cursor_epoch = explicit_epoch.or_else(|| from_seq.map(|_| hub.epoch()));
+        let plan = hub.subscribe_with_cursor(cursor_epoch, from_seq);
+        let mut snapshot = match runner.session_snapshot_v2(target_id, now_ms).await {
+            Ok(s) => s,
+            Err(err) => {
+                return enqueue_jsonrpc_result(out_queue, req_id, Err(daemon_err_to_jsonrpc(err)))
+                    .await;
+            }
+        };
+        let (is_replay, epoch, seq, replay_events, mut rx) = match plan {
+            SubscribePlan::Replay {
+                epoch,
+                events,
+                current_seq,
+                rx,
+            } => (explicit_epoch.is_some(), epoch, current_seq, events, rx),
+            SubscribePlan::NeedSnapshot {
+                epoch,
+                current_seq,
+                rx,
+            } => (false, epoch, hub.current_seq().max(current_seq), Vec::new(), rx),
+        };
+        snapshot.epoch = epoch;
+        snapshot.seq = seq;
+        let resolved_id = snapshot.session_id.clone();
+        let snap_val = serde_json::to_value(&snapshot).unwrap_or(Value::Null);
+        let result_val = if is_replay {
+            json!({
+                "mode": "replay",
+                "sessionId": resolved_id,
+                "epoch": epoch,
+                "seq": seq,
+                "currentSeq": seq,
+                "replayedCount": replay_events.len(),
+                "snapshot": snap_val,
+            })
+        } else {
+            json!({
+                "mode": "snapshot",
+                "sessionId": resolved_id,
+                "epoch": epoch,
+                "seq": seq,
+                "snapshot": snap_val,
+            })
+        };
+
+        if let Some(prev) = subscriptions.remove(&resolved_id) {
+            prev.abort();
+        }
+        // Enqueue the `session/subscribe` Response BEFORE spawning replay/live notifications!
+        if !enqueue_jsonrpc_result(out_queue, req_id, Ok(result_val)).await {
+            return false;
+        }
+
+        let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
+        let out_clone = Arc::clone(out_queue);
+        let runner_clone = Arc::clone(runner);
+        let hub_clone = Arc::clone(&hub);
+        let sub_id = resolved_id.clone();
+        let handle = tokio::spawn(async move {
+            for ev in replay_events {
+                if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                    &sid_arc,
+                    epoch,
+                    ev.seq,
+                    ev.raw.as_ref(),
+                ) && out_clone.enqueue_event(frame).await.is_err()
+                {
+                    return;
+                }
+            }
+            let mut last_sent_seq = seq;
+            loop {
+                match rx.recv().await {
+                    Ok(SessionHubEvent::RpcEvent {
+                        session_id: ev_sid,
+                        epoch: ev_epoch,
+                        seq: ev_seq,
+                        payload,
+                    }) => {
+                        if ev_seq <= last_sent_seq {
+                            continue;
+                        }
+                        last_sent_seq = ev_seq;
+                        if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
+                            &ev_sid,
+                            ev_epoch,
+                            ev_seq,
+                            payload.as_ref(),
+                        ) && out_clone.enqueue_event(frame).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(SessionHubEvent::SessionClosed { reason, .. }) => {
+                        if let Ok(bytes) = encode_notification_ndjson(
+                            "session/closed",
+                            &json!({
+                                "sessionId": sid_arc.as_ref(),
+                                "epoch": hub_clone.epoch(),
+                                "seq": last_sent_seq,
+                                "reason": reason,
+                            }),
+                        ) {
+                            let _ = out_clone.enqueue_raw(bytes, None).await;
+                        }
+                        break;
+                    }
+                    Ok(SessionHubEvent::InteractionResolved { .. }) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Ok(mut snap) = runner_clone
+                            .session_snapshot_v2(&sub_id, pi_core::time::unix_timestamp_ms())
+                            .await
+                        {
+                            let resync_seq = hub_clone.current_seq();
+                            snap.epoch = hub_clone.epoch();
+                            snap.seq = resync_seq;
+                            last_sent_seq = resync_seq;
+                            let frame = RpcEventFrame {
+                                session_id: Arc::clone(&sid_arc),
+                                epoch: hub_clone.epoch(),
+                                seq: resync_seq,
+                                event: RpcStreamEvent::SnapshotResync {
+                                    snapshot: serde_json::to_value(snap).unwrap_or(Value::Null),
+                                },
+                            };
+                            if out_clone.enqueue_event(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        subscriptions.insert(resolved_id, handle);
+        return true;
+    }
+
+    // 2. Interactive session path with linearizable `(epoch, fromSeqExclusive)` replay.
+    let entry = match state
+        .interactive
+        .open_or_get_session_confined(target_id, &state.allowed_roots)
+        .await
+    {
+        Ok(entry) => entry,
+        Err(err) => {
+            return enqueue_jsonrpc_result(out_queue, req_id, Err(daemon_err_to_jsonrpc(err)))
+                .await;
+        }
+    };
+
+    let resolved_id = entry.session_id().to_owned();
+    let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
+    let sub_guard = entry.acquire_subscriber_guard();
+    let hub_epoch = entry.hub().epoch();
+    let cursor_epoch = explicit_epoch.or_else(|| from_seq.map(|_| hub_epoch));
+    let plan = entry.hub().subscribe_with_cursor(cursor_epoch, from_seq);
+
+    let (is_replay, epoch, seq, snapshot_json, replay_events, mut rx) = match plan {
         SubscribePlan::Replay {
             epoch,
             events,
             current_seq,
             rx,
         } => {
-            let _ = enqueue_ws_frame_async(
-                &out_queue,
-                &WsServerFrame::SubscribedReplay {
-                    req_id,
-                    session_id: entry.session_id().to_owned(),
-                    epoch,
-                    replayed_count: events.len(),
-                    current_seq,
-                },
+            let snap = entry.session().snapshot();
+            let pending = entry.ui_bridge().pending_requests_snapshot();
+            let snapshot_json = json!({
+                "sessionId": resolved_id,
+                "sessionKind": entry.session_kind(),
+                "parentSessionId": entry.parent_session_id(),
+                "epoch": epoch,
+                "seq": current_seq,
+                "cwd": entry.cwd().to_string_lossy(),
+                "workspacePreset": entry.workspace_preset(),
+                "sessionJsonlPath": entry.jsonl_path().map(|p| p.to_string_lossy().into_owned()),
+                "isRunning": !entry.is_idle(),
+                "provider": snap.agent.provider_id,
+                "model": snap.agent.model_id,
+                "thinking": snap.agent.thinking_level.as_str(),
+                "sessionName": snap.name,
+                "messages": snap.agent.messages,
+                "pendingApprovals": pending.permissions,
+                "pendingPermissions": pending.permissions,
+                "pendingExtensionUi": pending.extension_ui,
+            });
+            (
+                explicit_epoch.is_some(),
+                epoch,
+                current_seq,
+                snapshot_json,
+                events,
+                rx,
             )
-            .await;
-            for ev in events {
-                let _ = enqueue_ws_frame_async(
-                    &out_queue,
-                    &WsServerFrame::RpcEvent {
-                        session_id: entry.session_id().to_owned(),
-                        epoch,
-                        seq: ev.seq,
-                        payload: ev.raw,
-                    },
-                )
-                .await;
-            }
-            (rx, current_seq)
         }
         SubscribePlan::NeedSnapshot { rx, .. } => {
-            let (snap_epoch, snap_seq, snapshot) = entry.snapshot().await?;
-            let _ = enqueue_ws_frame_async(
-                &out_queue,
-                &WsServerFrame::SubscribedSnapshot {
-                    req_id,
-                    session_id: entry.session_id().to_owned(),
-                    profile: SessionProfile::Interactive,
-                    epoch: snap_epoch,
-                    seq: snap_seq,
-                    snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
-                },
-            )
-            .await;
-            (rx, snap_seq)
+            let (snap_epoch, snap_seq, interactive_snap) = match entry.snapshot().await {
+                Ok(t) => t,
+                Err(err) => {
+                    return enqueue_jsonrpc_result(
+                        out_queue,
+                        req_id,
+                        Err(daemon_err_to_jsonrpc(err)),
+                    )
+                    .await;
+                }
+            };
+            let state_obj = &interactive_snap.state;
+            let snap = entry.session().snapshot();
+            let snapshot_json = json!({
+                "sessionId": resolved_id,
+                "sessionKind": interactive_snap.session_kind,
+                "parentSessionId": interactive_snap.parent_session_id,
+                "epoch": snap_epoch,
+                "seq": snap_seq,
+                "cwd": interactive_snap.cwd.to_string_lossy(),
+                "workspacePreset": interactive_snap.workspace_preset,
+                "sessionJsonlPath": interactive_snap.jsonl_path.map(|p| p.to_string_lossy().into_owned()),
+                "isRunning": !entry.is_idle(),
+                "provider": state_obj.get("model").and_then(|m| m.get("provider")).and_then(Value::as_str).unwrap_or(snap.agent.provider_id.as_str()),
+                "model": state_obj.get("model").and_then(|m| m.get("id")).and_then(Value::as_str).unwrap_or(snap.agent.model_id.as_str()),
+                "thinking": state_obj.get("thinkingLevel").and_then(Value::as_str).unwrap_or(snap.agent.thinking_level.as_str()),
+                "sessionName": state_obj.get("sessionName").and_then(Value::as_str).or(snap.name.as_deref()),
+                "state": interactive_snap.state,
+                "messages": interactive_snap.messages,
+                "pendingApprovals": interactive_snap.pending_permissions,
+                "pendingPermissions": interactive_snap.pending_permissions,
+                "pendingExtensionUi": interactive_snap.pending_extension_ui,
+            });
+            (false, snap_epoch, snap_seq, snapshot_json, Vec::new(), rx)
         }
     };
 
+    let result_val = if is_replay {
+        json!({
+            "mode": "replay",
+            "sessionId": resolved_id,
+            "epoch": epoch,
+            "seq": seq,
+            "currentSeq": seq,
+            "replayedCount": replay_events.len(),
+            "snapshot": snapshot_json,
+        })
+    } else {
+        json!({
+            "mode": "snapshot",
+            "sessionId": resolved_id,
+            "epoch": epoch,
+            "seq": seq,
+            "snapshot": snapshot_json,
+        })
+    };
+
+    if let Some(prev) = subscriptions.remove(&resolved_id) {
+        prev.abort();
+    }
+    if !enqueue_jsonrpc_result(out_queue, req_id, Ok(result_val)).await {
+        return false;
+    }
+
+    let out_clone = Arc::clone(out_queue);
     let entry_clone = Arc::clone(&entry);
+    let my_actor = conn_actor.to_owned();
     let handle = tokio::spawn(async move {
         let _guard = sub_guard;
+        for ev in replay_events {
+            if crate::runtime::ipc::server::enqueue_hub_raw_as_jsonrpc(
+                &out_clone,
+                &sid_arc,
+                epoch,
+                ev.seq,
+                ev.raw.as_ref(),
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+        }
+        let mut last_sent_seq = seq;
         loop {
             match rx.recv().await {
                 Ok(SessionHubEvent::RpcEvent {
-                    session_id,
-                    epoch,
-                    seq,
+                    session_id: ev_sid,
+                    epoch: ev_epoch,
+                    seq: ev_seq,
                     payload,
                 }) => {
-                    if seq <= last_sent_seq {
+                    if ev_seq <= last_sent_seq {
                         continue;
                     }
-                    last_sent_seq = seq;
-                    if !enqueue_ws_frame_async(
-                        &out_queue,
-                        &WsServerFrame::RpcEvent {
-                            session_id: session_id.to_string(),
-                            epoch,
-                            seq,
-                            payload,
-                        },
+                    last_sent_seq = ev_seq;
+                    if crate::runtime::ipc::server::enqueue_hub_raw_as_jsonrpc(
+                        &out_clone,
+                        &ev_sid,
+                        ev_epoch,
+                        ev_seq,
+                        payload.as_ref(),
                     )
                     .await
+                    .is_err()
                     {
                         break;
                     }
                 }
                 Ok(SessionHubEvent::InteractionResolved {
-                    session_id,
                     interaction_id,
                     resolved_by_device,
+                    ..
                 }) => {
-                    if !enqueue_ws_frame_async(
-                        &out_queue,
-                        &WsServerFrame::InteractionResolved {
-                            session_id: session_id.to_string(),
-                            interaction_id,
-                            resolved_by_device,
-                        },
-                    )
-                    .await
+                    if resolved_by_device != my_actor
+                        && let Ok(bytes) = encode_cancel_request_ndjson(
+                            &JsonRpcId::from(interaction_id.as_str()),
+                            "resolved_elsewhere",
+                            Some(&resolved_by_device),
+                        )
+                        && out_clone.enqueue_raw(bytes, None).await.is_err()
                     {
                         break;
                     }
                 }
-                Ok(SessionHubEvent::SessionClosed { session_id, reason }) => {
-                    let _ = enqueue_ws_frame_async(
-                        &out_queue,
-                        &WsServerFrame::SessionClosed {
-                            session_id: session_id.to_string(),
-                            reason,
-                        },
-                    )
-                    .await;
+                Ok(SessionHubEvent::SessionClosed { reason, .. }) => {
+                    if let Ok(bytes) = encode_notification_ndjson(
+                        "session/closed",
+                        &json!({
+                            "sessionId": sid_arc.as_ref(),
+                            "epoch": epoch,
+                            "seq": last_sent_seq,
+                            "reason": reason,
+                        }),
+                    ) {
+                        let _ = out_clone.enqueue_raw(bytes, None).await;
+                    }
                     break;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Ok((snap_epoch, snap_seq, snapshot)) = entry_clone.snapshot().await {
-                        last_sent_seq = snap_seq;
-                        if !enqueue_ws_frame_async(
-                            &out_queue,
-                            &WsServerFrame::SubscribedSnapshot {
-                                req_id: None,
-                                session_id: entry_clone.session_id().to_owned(),
-                                profile: SessionProfile::Interactive,
-                                epoch: snap_epoch,
-                                seq: snap_seq,
-                                snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
+                    if let Ok((resync_epoch, resync_seq, resync_snap)) =
+                        entry_clone.snapshot().await
+                    {
+                        last_sent_seq = resync_seq;
+                        let frame = RpcEventFrame {
+                            session_id: Arc::clone(&sid_arc),
+                            epoch: resync_epoch,
+                            seq: resync_seq,
+                            event: RpcStreamEvent::SnapshotResync {
+                                snapshot: serde_json::to_value(resync_snap).unwrap_or(Value::Null),
                             },
-                        )
-                        .await
-                        {
+                        };
+                        if out_clone.enqueue_event(frame).await.is_err() {
                             break;
                         }
-                    } else {
-                        break;
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
-
-    Ok(handle)
+    subscriptions.insert(resolved_id, handle);
+    true
 }
 
-fn enqueue_ws_frame_nowait(queue: &BoundedCoalescingQueue, frame: &WsServerFrame) -> bool {
-    let Ok(bytes) = serde_json::to_vec(frame) else {
-        return true;
-    };
-    queue.enqueue_raw_nowait(bytes, None).is_ok()
-}
-
-async fn enqueue_ws_frame_async(queue: &BoundedCoalescingQueue, frame: &WsServerFrame) -> bool {
-    let Ok(bytes) = serde_json::to_vec(frame) else {
-        return true;
-    };
-    queue.enqueue_raw(bytes, None).await.is_ok()
-}
-
-async fn handle_ws_rpc_v2_request(
+async fn ws_release_session_lease(
     state: &Arc<RemoteGatewayState>,
     auth: &AuthenticatedRemoteDevice,
-    request: RpcRequest,
-    out_queue: &Arc<BoundedCoalescingQueue>,
-    subscriptions: &mut HashMap<String, tokio::task::JoinHandle<()>>,
-) -> Result<RpcData, RpcWireError> {
-    let now_ms = pi_core::time::unix_timestamp_ms();
-    let target = request
-        .session_id
-        .as_deref()
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    if !auth.has_scope(RemoteScope::SessionWrite) {
+        return Err(JsonRpcError::new(
+            JsonRpcErrorCode::PermissionDenied,
+            "missing required scope `session:write`",
+        ));
+    }
+    let target_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            JsonRpcError::new(
+                JsonRpcErrorCode::InvalidParams,
+                "`session/releaseLease` requires `sessionId`",
+            )
+        })?;
+    state
+        .interactive
+        .ensure_session_allowed(target_id, &state.allowed_roots, false)
+        .await
+        .map_err(daemon_err_to_jsonrpc)?;
+    if let Some(entry) = state.interactive.get_live_session(target_id).await {
+        let session_id = entry.session_id().to_owned();
+        let cwd = entry.cwd().to_string_lossy().into_owned();
+        let storage_key = entry.jsonl_path().map(|p| p.to_string_lossy().into_owned());
+        let _ = state.interactive.release_session(&session_id).await;
+        return Ok(json!({
+            "sessionId": session_id,
+            "cwd": cwd,
+            "worktreePath": Value::Null,
+            "branch": Value::Null,
+            "storageKey": storage_key,
+        }));
+    }
+    if let Some(runner) = state.interactive.daemon_runner() {
+        let release = DaemonSessionHost::release_session_lease(runner.as_ref(), target_id)
+            .await
+            .map_err(daemon_err_to_jsonrpc)?;
+        return Ok(json!({
+            "sessionId": release.session_id,
+            "cwd": release.cwd.to_string_lossy(),
+            "worktreePath": release.worktree_path.map(|p| p.to_string_lossy().into_owned()),
+            "branch": release.branch,
+            "storageKey": release.session_jsonl_path.to_string_lossy(),
+        }));
+    }
+    Err(JsonRpcError::new(
+        JsonRpcErrorCode::SessionNotFound,
+        format!("session `{target_id}` not found"),
+    ))
+}
 
-    let map_daemon_err = |err: DaemonError| {
-        let code = match &err {
-            DaemonError::PermissionDenied(_) => RpcErrorCode::PermissionDenied,
-            DaemonError::InvalidInput(_) => RpcErrorCode::InvalidCommand,
-            _ => RpcErrorCode::Internal,
+async fn ws_handle_approval_method(
+    state: &Arc<RemoteGatewayState>,
+    auth: &AuthenticatedRemoteDevice,
+    method: &str,
+    params: &Value,
+    conn_actor: &str,
+) -> Result<Value, JsonRpcError> {
+    if !auth.has_scope(RemoteScope::ApprovalDecide) {
+        return Err(JsonRpcError::new(
+            JsonRpcErrorCode::PermissionDenied,
+            "missing required scope `approval:decide`",
+        ));
+    }
+    let approval_id = params
+        .get("approvalId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            JsonRpcError::new(
+                JsonRpcErrorCode::InvalidParams,
+                format!("`{method}` requires non-empty `approvalId`"),
+            )
+        })?;
+    let rule = params
+        .get("rule")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if rule.is_some() && !auth.has_scope(RemoteScope::PermissionMode) {
+        return Err(JsonRpcError::new(
+            JsonRpcErrorCode::PermissionDenied,
+            "missing required scope `permission:mode` for persistent permission rules",
+        ));
+    }
+
+    if let Some((entry, "permission_response")) = state
+        .interactive
+        .find_session_with_pending_interaction(approval_id)
+        .await
+    {
+        if !state.allowed_roots.is_empty() {
+            let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+            state
+                .interactive
+                .validate_live_entry_allowed(&entry, &state.allowed_roots, &canonical_allowed)
+                .map_err(daemon_err_to_jsonrpc)?;
+        }
+        let decision = match method {
+            "daemon/approve" => {
+                if rule.is_some() {
+                    RpcPermissionDecision::AllowAlways { rule }
+                } else if params
+                    .get("sessionWide")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    RpcPermissionDecision::AllowSession
+                } else {
+                    RpcPermissionDecision::AllowOnce
+                }
+            }
+            "daemon/reject" => {
+                let reason = params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let wake = params.get("wake").and_then(Value::as_bool).unwrap_or(true);
+                if wake {
+                    RpcPermissionDecision::Deny { reason }
+                } else {
+                    RpcPermissionDecision::Dismiss { reason }
+                }
+            }
+            "daemon/revise" => {
+                let instruction = params
+                    .get("instruction")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        JsonRpcError::new(
+                            JsonRpcErrorCode::InvalidParams,
+                            "`daemon/revise` requires `instruction`",
+                        )
+                    })?
+                    .to_owned();
+                RpcPermissionDecision::Revise { instruction }
+            }
+            _ => unreachable!(),
         };
-        RpcWireError::new(code, err.to_string())
+        entry
+            .send_rpc_raw(
+                build_v1_permission_payload(approval_id, decision),
+                conn_actor,
+            )
+            .map_err(daemon_err_to_jsonrpc)?;
+        return Ok(json!({ "resolved": true, "approvalId": approval_id }));
+    }
+
+    let (action_str, note) = match method {
+        "daemon/approve" => {
+            if params
+                .get("sessionWide")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                ("approve_session", None)
+            } else {
+                ("approve", None)
+            }
+        }
+        "daemon/reject" => (
+            "reject",
+            params
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+        "daemon/revise" => {
+            let instruction = params
+                .get("instruction")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    JsonRpcError::new(
+                        JsonRpcErrorCode::InvalidParams,
+                        "`daemon/revise` requires `instruction`",
+                    )
+                })?
+                .to_owned();
+            ("revise", Some(instruction))
+        }
+        _ => unreachable!(),
+    };
+    let status = resolve_daemon_approval_action(state, approval_id, action_str, note, &auth.device_id)
+        .await
+        .map_err(daemon_err_to_jsonrpc)?;
+    Ok(json!({
+        "resolved": true,
+        "approvalId": approval_id,
+        "status": status,
+    }))
+}
+
+async fn resolve_ws_workspace_target(
+    state: &RemoteGatewayState,
+    params: &Value,
+) -> Result<(String, PathBuf), JsonRpcError> {
+    if let Some(ws_id) = params
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let root = resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, ws_id)
+            .await
+            .map_err(daemon_err_to_jsonrpc)?;
+        return Ok((ws_id.to_owned(), root));
+    }
+    if let Some(raw_cwd) = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
+        let canonical = ensure_dir_within_allowed_roots(
+            Path::new(raw_cwd),
+            &state.allowed_roots,
+            &canonical_allowed,
+        )
+        .map_err(daemon_err_to_jsonrpc)?;
+        let ws_id = folder_workspace_id(&canonical);
+        return Ok((ws_id, canonical));
+    }
+    Err(JsonRpcError::new(
+        JsonRpcErrorCode::InvalidParams,
+        "`workspace/*` requires `workspaceId` or `cwd`",
+    ))
+}
+
+async fn ws_handle_workspace_method(
+    state: &RemoteGatewayState,
+    auth: &AuthenticatedRemoteDevice,
+    method: &str,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let needed_scope = match method {
+        "workspace/gitStatus"
+        | "workspace/gitDiff"
+        | "workspace/gitBranches"
+        | "workspace/gitBranchChanges"
+        | "workspace/gitWorktrees" => RemoteScope::GitRead,
+        "workspace/gitHunk" | "workspace/gitCommit" => RemoteScope::GitWrite,
+        "workspace/fileTree" | "workspace/fileContent" | "workspace/fileSearch" => {
+            RemoteScope::FilesRead
+        }
+        _ => {
+            return Err(JsonRpcError::new(
+                JsonRpcErrorCode::MethodNotFound,
+                format!("unknown workspace method `{method}`"),
+            ));
+        }
+    };
+    if !auth.has_scope(needed_scope) {
+        return Err(JsonRpcError::new(
+            JsonRpcErrorCode::PermissionDenied,
+            format!("missing required scope `{needed_scope:?}`"),
+        ));
+    }
+
+    let (ws_id, root) = resolve_ws_workspace_target(state, params).await?;
+    let to_val = |res: serde_json::Result<Value>| {
+        res.map_err(|e| JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string()))
     };
 
-    match request.command {
-        RpcCommand::ListSessions {} => {
-            if !auth.has_scope(RemoteScope::SessionRead) {
-                return Err(RpcWireError::new(
-                    RpcErrorCode::PermissionDenied,
-                    "missing required scope `session:read`",
-                ));
-            }
-            let mut unified = state
-                .interactive
-                .list_unified_sessions(now_ms)
+    match method {
+        "workspace/gitStatus" => {
+            let out = workspace_api::git_status(&ws_id, &root)
                 .await
-                .map_err(map_daemon_err)?;
-            if !state.allowed_roots.is_empty() {
-                let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-                unified.retain(|item| {
-                    std::fs::canonicalize(&item.cwd).is_ok_and(|canon| {
-                        is_canonical_path_allowed(&canon, &state.allowed_roots, &canonical_allowed)
-                    })
-                });
-            }
-            let sessions = unified
-                .into_iter()
-                .map(|item| RpcSessionDescriptor {
-                    session_id: Arc::from(item.session_id.as_str()),
-                    name: item.title.or(item.first_user_message),
-                    cwd: Some(item.cwd.to_string_lossy().into_owned()),
-                    workspace_preset: item.workspace_preset,
-                    is_idle: !item.is_running,
-                    updated_at_ms: item.updated_at_ms,
-                })
-                .collect();
-            Ok(RpcData::Sessions { sessions })
+                .map_err(daemon_err_to_jsonrpc)?;
+            to_val(serde_json::to_value(out))
         }
-        RpcCommand::CreateSession {
-            cwd,
-            workspace_preset,
-            ..
-        } => {
-            if !auth.has_scope(RemoteScope::SessionWrite) {
-                return Err(RpcWireError::new(
-                    RpcErrorCode::PermissionDenied,
-                    "missing required scope `session:write`",
-                ));
-            }
-            let cwd_path = cwd
-                .map(PathBuf::from)
-                .unwrap_or_else(|| state.interactive.base_config().cwd.clone());
-            if !state.allowed_roots.is_empty() {
-                let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-                let canonical_cwd =
-                    std::fs::canonicalize(&cwd_path).unwrap_or_else(|_| cwd_path.clone());
-                if !is_canonical_path_allowed(
-                    &canonical_cwd,
-                    &state.allowed_roots,
-                    &canonical_allowed,
-                ) {
-                    return Err(RpcWireError::new(
-                        RpcErrorCode::PermissionDenied,
-                        "cwd is outside allowed remote roots",
-                    ));
-                }
-            }
-            let entry = state
-                .interactive
-                .create_session(CreateInteractiveSessionRequest {
-                    cwd: cwd_path,
-                    workspace_preset,
-                    ..Default::default()
-                })
+        "workspace/gitBranches" => {
+            let out = workspace_api::git_branches(&ws_id, &root)
                 .await
-                .map_err(map_daemon_err)?;
-            Ok(RpcData::SessionCreated {
-                session_id: Arc::from(entry.session_id()),
-                epoch: entry.hub().epoch(),
-                seq: entry.hub().current_seq(),
-            })
+                .map_err(daemon_err_to_jsonrpc)?;
+            to_val(serde_json::to_value(out))
         }
-        RpcCommand::SubscribeSession { from_seq } => {
-            if !auth.has_scope(RemoteScope::SessionRead) {
-                return Err(RpcWireError::new(
-                    RpcErrorCode::PermissionDenied,
-                    "missing required scope `session:read`",
-                ));
-            }
-            let target_id = target.ok_or_else(|| {
-                RpcWireError::new(
-                    RpcErrorCode::InvalidCommand,
-                    "subscribe_session requires sessionId",
-                )
-            })?;
-            state
-                .interactive
-                .ensure_session_allowed(target_id, &state.allowed_roots, false)
+        "workspace/gitBranchChanges" => {
+            let base = params.get("base").and_then(Value::as_str);
+            let out = workspace_api::git_branch_changes(&ws_id, &root, base)
                 .await
-                .map_err(map_daemon_err)?;
-
-            if state
-                .interactive
-                .get_live_session(target_id)
-                .await
-                .is_none()
-                && let Some(runner) = state.interactive.daemon_runner()
-                && runner
-                    .list_sessions(now_ms)
-                    .await
-                    .ok()
-                    .is_some_and(|list| list.iter().any(|s| s.session_id == target_id))
-            {
-                let hub = state
-                    .interactive
-                    .background_hub_for_session(target_id)
-                    .await;
-                let plan = hub.subscribe_with_cursor(from_seq.map(|_| hub.epoch()), from_seq);
-                let mut snapshot = runner
-                    .session_snapshot_v2(target_id, now_ms)
-                    .await
-                    .map_err(map_daemon_err)?;
-                let (epoch, seq, replay_events, mut rx) = match plan {
-                    SubscribePlan::Replay {
-                        epoch,
-                        events,
-                        current_seq,
-                        rx,
-                    } => (epoch, current_seq, events, rx),
-                    SubscribePlan::NeedSnapshot {
-                        epoch,
-                        current_seq,
-                        rx,
-                    } => (epoch, hub.current_seq().max(current_seq), Vec::new(), rx),
-                };
-                snapshot.epoch = epoch;
-                snapshot.seq = seq;
-                let resolved_id = snapshot.session_id.clone();
-                let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
-                let out_clone = Arc::clone(out_queue);
-                let runner_clone = Arc::clone(runner);
-                let hub_clone = Arc::clone(&hub);
-                if let Some(prev) = subscriptions.remove(&resolved_id) {
-                    prev.abort();
-                }
-                let sub_id = resolved_id.clone();
-                let handle = tokio::spawn(async move {
-                    for ev in replay_events {
-                        if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
-                            &sid_arc,
-                            epoch,
-                            ev.seq,
-                            ev.raw.as_ref(),
-                        ) && out_clone.enqueue_event(frame).await.is_err()
-                        {
-                            return;
-                        }
-                    }
-                    let mut last_sent_seq = seq;
-                    loop {
-                        match rx.recv().await {
-                            Ok(SessionHubEvent::RpcEvent {
-                                session_id: ev_sid,
-                                epoch: ev_epoch,
-                                seq: ev_seq,
-                                payload,
-                            }) => {
-                                if ev_seq <= last_sent_seq {
-                                    continue;
-                                }
-                                last_sent_seq = ev_seq;
-                                if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
-                                    &ev_sid,
-                                    ev_epoch,
-                                    ev_seq,
-                                    payload.as_ref(),
-                                ) && out_clone.enqueue_event(frame).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(SessionHubEvent::SessionClosed { .. }) => break,
-                            Ok(SessionHubEvent::InteractionResolved { .. }) => {}
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                if let Ok(mut snap) = runner_clone
-                                    .session_snapshot_v2(
-                                        &sub_id,
-                                        pi_core::time::unix_timestamp_ms(),
-                                    )
-                                    .await
-                                {
-                                    let resync_seq = hub_clone.current_seq();
-                                    snap.epoch = hub_clone.epoch();
-                                    snap.seq = resync_seq;
-                                    last_sent_seq = resync_seq;
-                                    let frame = RpcEventFrame {
-                                        session_id: Arc::clone(&sid_arc),
-                                        epoch: hub_clone.epoch(),
-                                        seq: resync_seq,
-                                        event: RpcStreamEvent::SnapshotResync {
-                                            snapshot: serde_json::to_value(snap)
-                                                .unwrap_or(Value::Null),
-                                        },
-                                    };
-                                    if out_clone.enqueue_event(frame).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                });
-                subscriptions.insert(resolved_id.clone(), handle);
-                return Ok(RpcData::SessionSubscribed {
-                    session_id: Arc::from(resolved_id.as_str()),
-                    epoch,
-                    seq,
-                    snapshot: serde_json::to_value(snapshot).unwrap_or(Value::Null),
-                });
-            }
-
-            let entry = state
-                .interactive
-                .open_or_get_session_confined(target_id, &state.allowed_roots)
-                .await
-                .map_err(map_daemon_err)?;
-            let resolved_id = entry.session_id().to_owned();
-            let sid_arc: Arc<str> = Arc::from(resolved_id.as_str());
-            let sub_guard = entry.acquire_subscriber_guard();
-            let hub_epoch = entry.hub().epoch();
-            let plan = entry
-                .hub()
-                .subscribe_with_cursor(from_seq.map(|_| hub_epoch), from_seq);
-            let (epoch, seq, snapshot_json, replay_events, mut rx) = match plan {
-                SubscribePlan::Replay {
-                    epoch,
-                    events,
-                    current_seq,
-                    rx,
-                } => {
-                    let snap = entry.session().snapshot();
-                    let pending = entry.ui_bridge().pending_requests_snapshot();
-                    let snapshot_json = json!({
-                        "sessionId": resolved_id,
-                        "epoch": epoch,
-                        "seq": current_seq,
-                        "cwd": entry.cwd().to_string_lossy(),
-                        "workspacePreset": entry.workspace_preset(),
-                        "sessionJsonlPath": entry.jsonl_path().map(|p| p.to_string_lossy().into_owned()),
-                        "isRunning": !entry.is_idle(),
-                        "provider": snap.agent.provider_id,
-                        "model": snap.agent.model_id,
-                        "thinking": snap.agent.thinking_level.as_str(),
-                        "sessionName": snap.name,
-                        "messages": snap.agent.messages,
-                        "pendingApprovals": pending.permissions,
-                    });
-                    (epoch, current_seq, snapshot_json, events, rx)
-                }
-                SubscribePlan::NeedSnapshot { rx, .. } => {
-                    let (snap_epoch, snap_seq, interactive_snap) =
-                        entry.snapshot().await.map_err(map_daemon_err)?;
-                    let state_obj = &interactive_snap.state;
-                    let snap = entry.session().snapshot();
-                    let snapshot_json = json!({
-                        "sessionId": resolved_id,
-                        "epoch": snap_epoch,
-                        "seq": snap_seq,
-                        "cwd": interactive_snap.cwd.to_string_lossy(),
-                        "workspacePreset": interactive_snap.workspace_preset,
-                        "sessionJsonlPath": interactive_snap.jsonl_path.map(|p| p.to_string_lossy().into_owned()),
-                        "isRunning": !entry.is_idle(),
-                        "provider": state_obj.get("model").and_then(|m| m.get("provider")).and_then(Value::as_str).unwrap_or(snap.agent.provider_id.as_str()),
-                        "model": state_obj.get("model").and_then(|m| m.get("id")).and_then(Value::as_str).unwrap_or(snap.agent.model_id.as_str()),
-                        "thinking": state_obj.get("thinkingLevel").and_then(Value::as_str).unwrap_or(snap.agent.thinking_level.as_str()),
-                        "sessionName": state_obj.get("sessionName").and_then(Value::as_str).or(snap.name.as_deref()),
-                        "messages": interactive_snap.messages,
-                        "pendingApprovals": interactive_snap.pending_permissions,
-                    });
-                    (snap_epoch, snap_seq, snapshot_json, Vec::new(), rx)
-                }
-            };
-            let out_clone = Arc::clone(out_queue);
-            let entry_clone = Arc::clone(&entry);
-            if let Some(prev) = subscriptions.remove(&resolved_id) {
-                prev.abort();
-            }
-            let handle = tokio::spawn(async move {
-                let _guard = sub_guard;
-                for ev in replay_events {
-                    if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
-                        &sid_arc,
-                        epoch,
-                        ev.seq,
-                        ev.raw.as_ref(),
-                    ) && out_clone.enqueue_event(frame).await.is_err()
-                    {
-                        return;
-                    }
-                }
-                let mut last_sent_seq = seq;
-                loop {
-                    match rx.recv().await {
-                        Ok(SessionHubEvent::RpcEvent {
-                            session_id: ev_sid,
-                            epoch: ev_epoch,
-                            seq: ev_seq,
-                            payload,
-                        }) => {
-                            if ev_seq <= last_sent_seq {
-                                continue;
-                            }
-                            last_sent_seq = ev_seq;
-                            if let Some(frame) = SessionBroadcastHub::decode_v2_event_frame(
-                                &ev_sid,
-                                ev_epoch,
-                                ev_seq,
-                                payload.as_ref(),
-                            ) && out_clone.enqueue_event(frame).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Ok(SessionHubEvent::SessionClosed { .. }) => break,
-                        Ok(SessionHubEvent::InteractionResolved { .. }) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if let Ok((resync_epoch, resync_seq, resync_snap)) =
-                                entry_clone.snapshot().await
-                            {
-                                last_sent_seq = resync_seq;
-                                let frame = RpcEventFrame {
-                                    session_id: Arc::clone(&sid_arc),
-                                    epoch: resync_epoch,
-                                    seq: resync_seq,
-                                    event: RpcStreamEvent::SnapshotResync {
-                                        snapshot: serde_json::to_value(resync_snap)
-                                            .unwrap_or(Value::Null),
-                                    },
-                                };
-                                if out_clone.enqueue_event(frame).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            });
-            subscriptions.insert(resolved_id.clone(), handle);
-            Ok(RpcData::SessionSubscribed {
-                session_id: Arc::from(resolved_id.as_str()),
-                epoch,
-                seq,
-                snapshot: snapshot_json,
-            })
+                .map_err(daemon_err_to_jsonrpc)?;
+            to_val(serde_json::to_value(out))
         }
-        RpcCommand::UnsubscribeSession {} => {
-            if let Some(target_id) = target
-                && let Some(handle) = subscriptions.remove(target_id)
-            {
-                handle.abort();
-            }
-            Ok(RpcData::Empty)
-        }
-        RpcCommand::ReleaseSessionLease {} => {
-            if !auth.has_scope(RemoteScope::SessionWrite) {
-                return Err(RpcWireError::new(
-                    RpcErrorCode::PermissionDenied,
-                    "missing required scope `session:write`",
-                ));
-            }
-            let target_id = target.ok_or_else(|| {
-                RpcWireError::new(
-                    RpcErrorCode::InvalidCommand,
-                    "release_session_lease requires sessionId",
-                )
-            })?;
-            state
-                .interactive
-                .ensure_session_allowed(target_id, &state.allowed_roots, false)
+        "workspace/gitDiff" => {
+            let scope = params
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("uncommitted");
+            let file = params.get("file").and_then(Value::as_str);
+            let base = params.get("base").and_then(Value::as_str);
+            let max_bytes = params
+                .get("maxBytes")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let out = workspace_api::git_diff(&ws_id, &root, scope, file, base, max_bytes)
                 .await
-                .map_err(map_daemon_err)?;
-            if let Some(entry) = state.interactive.get_live_session(target_id).await {
-                let session_id = entry.session_id().to_owned();
-                let cwd = entry.cwd().to_string_lossy().into_owned();
-                let storage_key = entry.jsonl_path().map(|p| p.to_string_lossy().into_owned());
-                let _ = state.interactive.release_session(&session_id).await;
-                return Ok(RpcData::SessionLeaseReleased {
-                    session_id: Arc::from(session_id.as_str()),
-                    cwd,
-                    worktree_path: None,
-                    branch: None,
-                    storage_key,
-                });
-            }
-            if let Some(runner) = state.interactive.daemon_runner() {
-                let release = DaemonSessionHost::release_session_lease(runner.as_ref(), target_id)
-                    .await
-                    .map_err(map_daemon_err)?;
-                return Ok(RpcData::SessionLeaseReleased {
-                    session_id: Arc::from(release.session_id.as_str()),
-                    cwd: release.cwd.to_string_lossy().into_owned(),
-                    worktree_path: release
-                        .worktree_path
-                        .map(|p| p.to_string_lossy().into_owned()),
-                    branch: release.branch,
-                    storage_key: Some(release.session_jsonl_path.to_string_lossy().into_owned()),
-                });
-            }
-            Err(RpcWireError::new(
-                RpcErrorCode::SessionNotFound,
-                format!("session `{target_id}` not found"),
-            ))
+                .map_err(daemon_err_to_jsonrpc)?;
+            to_val(serde_json::to_value(out))
         }
-        RpcCommand::PermissionResponse {
-            request_id,
-            decision,
-        } => {
-            if !auth.has_scope(RemoteScope::ApprovalDecide) {
-                return Err(RpcWireError::new(
-                    RpcErrorCode::PermissionDenied,
-                    "missing required scope `approval:decide`",
-                ));
-            }
-            if matches!(decision, RpcPermissionDecision::AllowAlways { .. })
-                && !auth.has_scope(RemoteScope::PermissionMode)
-            {
-                return Err(RpcWireError::new(
-                    RpcErrorCode::PermissionDenied,
-                    "missing required scope `permission:mode` for persistent permission rules",
-                ));
-            }
-            if let Some(target_id) = target
-                && let Some(entry) = state.interactive.get_live_session(target_id).await
-                && entry
-                    .ui_bridge()
-                    .has_pending_interaction("permission_response", request_id.as_ref())
-            {
-                let mut payload = json!({
-                    "type": "permission_response",
-                    "id": request_id.as_ref(),
-                });
-                let decision_json = match decision {
-                    RpcPermissionDecision::AllowOnce => json!({"decision": "allow_once"}),
-                    RpcPermissionDecision::AllowSession => json!({"decision": "allow_session"}),
-                    RpcPermissionDecision::AllowAlways { rule } => {
-                        json!({"decision": "allow_always", "rule": rule})
-                    }
-                    RpcPermissionDecision::Deny { reason } => {
-                        json!({"decision": "reject", "reason": reason})
-                    }
-                    RpcPermissionDecision::Dismiss { reason } => {
-                        json!({"decision": "dismiss", "reason": reason})
-                    }
-                    RpcPermissionDecision::Revise { instruction } => {
-                        json!({"decision": "revise", "instruction": instruction})
-                    }
-                };
-                if let (Some(dst), Some(src)) = (payload.as_object_mut(), decision_json.as_object())
-                {
-                    for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
-                    }
-                }
-                entry
-                    .send_rpc_raw(payload, &auth.device_name)
-                    .map_err(map_daemon_err)?;
-                return Ok(RpcData::Empty);
-            }
-
-            let (action_str, note) = match decision {
-                RpcPermissionDecision::AllowOnce => ("approve", None),
-                RpcPermissionDecision::AllowSession | RpcPermissionDecision::AllowAlways { .. } => {
-                    ("approve_session", None)
-                }
-                RpcPermissionDecision::Deny { reason } => ("reject", reason),
-                RpcPermissionDecision::Dismiss { reason } => ("dismiss", reason),
-                RpcPermissionDecision::Revise { instruction } => ("revise", Some(instruction)),
-            };
-            let _ = resolve_daemon_approval_action(
-                state,
-                request_id.as_ref(),
-                action_str,
-                note,
-                &auth.device_id,
-            )
-            .await
-            .map_err(map_daemon_err)?;
-            Ok(RpcData::Empty)
-        }
-        RpcCommand::UiResponse { request_id, value } => {
-            if !auth.has_scope(RemoteScope::ApprovalDecide) {
-                return Err(RpcWireError::new(
-                    RpcErrorCode::PermissionDenied,
-                    "missing required scope `approval:decide`",
-                ));
-            }
-            let target_id = target.ok_or_else(|| {
-                RpcWireError::new(
-                    RpcErrorCode::InvalidCommand,
-                    "ui_response requires sessionId",
-                )
-            })?;
-            let entry = state
-                .interactive
-                .get_live_session(target_id)
-                .await
+        "workspace/gitHunk" => {
+            let action = params
+                .get("action")
+                .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    RpcWireError::new(
-                        RpcErrorCode::SessionNotFound,
-                        format!("interactive session `{target_id}` is not active"),
-                    )
+                    JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `action`")
                 })?;
-            let mut payload = if value.is_object() {
-                value
-            } else {
-                json!({ "value": value })
-            };
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("type".to_owned(), json!("extension_ui_response"));
-                obj.insert("id".to_owned(), json!(request_id.as_ref()));
-            }
-            entry
-                .send_rpc_raw(payload, &auth.device_name)
-                .map_err(map_daemon_err)?;
-            Ok(RpcData::Empty)
-        }
-        other => {
-            let target_id = target.ok_or_else(|| {
-                RpcWireError::new(
-                    RpcErrorCode::InvalidCommand,
-                    format!("command `{}` requires sessionId", other.name()),
-                )
-            })?;
-            let mut cmd_json = serde_json::to_value(&other).map_err(|err| {
-                RpcWireError::new(
-                    RpcErrorCode::Internal,
-                    format!("failed serializing command: {err}"),
-                )
-            })?;
-            let needed_scope = required_scope_for_rpc_command(&cmd_json);
-            if !auth.has_scope(needed_scope) {
-                return Err(RpcWireError::new(
-                    RpcErrorCode::PermissionDenied,
-                    format!("missing required scope `{needed_scope:?}`"),
-                ));
-            }
-            expand_command_blob_ids(&state.blobs_dir, &mut cmd_json).map_err(map_daemon_err)?;
-            let entry = state
-                .interactive
-                .open_or_get_session_confined(target_id, &state.allowed_roots)
+            let patch = params
+                .get("patch")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `patch`")
+                })?;
+            workspace_api::git_apply_hunk(&root, action, patch)
                 .await
-                .map_err(map_daemon_err)?;
-            validate_remote_rpc_command(state, &entry, &mut cmd_json).map_err(map_daemon_err)?;
-            let resp = entry
-                .send_rpc_command(cmd_json, WS_RPC_COMMAND_TIMEOUT)
-                .await
-                .map_err(map_daemon_err)?;
-            if resp.get("success").and_then(Value::as_bool) == Some(false) {
-                let msg = resp
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("remote RPC command failed");
-                return Err(RpcWireError::new(RpcErrorCode::Internal, msg));
-            }
-            Ok(match resp.get("data").cloned() {
-                Some(value) => RpcData::Payload { value },
-                None => RpcData::Empty,
-            })
+                .map_err(daemon_err_to_jsonrpc)?;
+            Ok(json!({ "applied": true }))
         }
+        "workspace/gitCommit" => {
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `message`")
+                })?;
+            let stage_all = params
+                .get("stageAll")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let out = workspace_api::git_commit(&root, message, stage_all)
+                .await
+                .map_err(daemon_err_to_jsonrpc)?;
+            to_val(serde_json::to_value(out))
+        }
+        "workspace/gitWorktrees" => {
+            let worktrees = workspace_api::git_worktrees(&root)
+                .await
+                .map_err(daemon_err_to_jsonrpc)?;
+            Ok(json!({ "worktrees": worktrees }))
+        }
+        "workspace/fileTree" => {
+            let rel = params.get("path").and_then(Value::as_str);
+            let max_depth = params
+                .get("maxDepth")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(4);
+            let max_entries = params
+                .get("maxEntries")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(500);
+            let out = workspace_api::list_file_tree(&ws_id, &root, rel, max_depth, max_entries)
+                .map_err(daemon_err_to_jsonrpc)?;
+            to_val(serde_json::to_value(out))
+        }
+        "workspace/fileContent" => {
+            let rel = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `path`")
+                })?;
+            let start_line = params
+                .get("startLine")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let end_line = params
+                .get("endLine")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let max_bytes = params
+                .get("maxBytes")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let out =
+                workspace_api::read_file_content(&ws_id, &root, rel, start_line, end_line, max_bytes)
+                    .await
+                    .map_err(daemon_err_to_jsonrpc)?;
+            to_val(serde_json::to_value(out))
+        }
+        "workspace/fileSearch" => {
+            let q = params
+                .get("query")
+                .or_else(|| params.get("q"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(50);
+            let matches =
+                workspace_api::search_files(&root, q, limit).map_err(daemon_err_to_jsonrpc)?;
+            Ok(json!({
+                "workspaceId": ws_id,
+                "query": q,
+                "matches": matches,
+            }))
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -2147,23 +2147,20 @@ mod tests {
         for dir in [&agent_dir, &safe_dir, &secret_dir] {
             std::fs::create_dir_all(dir).unwrap();
         }
-
         let sessions_dir = agent_dir.join("sessions");
         std::fs::create_dir_all(&sessions_dir).unwrap();
         let secret_jsonl = sessions_dir.join("secret-bg.jsonl");
-        pi_session_jsonl::create_jsonl_journal(
-            &secret_jsonl,
-            pi_session::SessionHeader::new("secret-bg-1")
-                .with_cwd(&secret_dir)
-                .unwrap(),
-            &[],
-        )
-        .await
-        .unwrap();
+        let header = pi_session::SessionHeader::new("secret-bg-1")
+            .with_cwd(&secret_dir)
+            .unwrap();
+        pi_session_jsonl::create_jsonl_journal(&secret_jsonl, header, &[])
+            .await
+            .unwrap();
 
         let daemon_dir = pi_daemon_store::PrivateDaemonDir::open(&agent_dir).unwrap();
         let store = pi_daemon_store::DaemonStore::open(&daemon_dir).unwrap();
         let auth = pi_daemon_store::RemoteAuthService::new(store.clone());
+
         let cfg = pi_coding::Config::new(safe_dir.clone(), agent_dir.clone());
         let runner = Arc::new(crate::host::DaemonSessionRunner::new(cfg, store).unwrap());
 

@@ -70,18 +70,26 @@ async fn connect_ws_first_frame_auth(ws_url: &str, ticket: &str) -> (WsStream, V
         .await
         .expect("connect ws");
     ws.send(TungsteniteMsg::Text(
-        json!({ "type": "auth", "ticket": ticket })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init-auth",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "auth": { "ticket": ticket }
+            }
+        })
+        .to_string()
+        .into(),
     ))
     .await
-    .expect("send auth frame");
-    let auth_ok = recv_ws_json(&mut ws).await;
+    .expect("send initialize auth frame");
+    let init_ok = recv_ws_json(&mut ws).await;
     assert_eq!(
-        auth_ok["type"], "auth_ok",
-        "unexpected auth frame: {auth_ok}"
+        init_ok["result"]["runtimeMode"], "gateway",
+        "unexpected initialize frame: {init_ok}"
     );
-    (ws, auth_ok)
+    (ws, init_ok)
 }
 
 async fn recv_ws_json(ws: &mut WsStream) -> Value {
@@ -181,9 +189,10 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
     // 4. Subscribe on WS #1 (snapshot sync).
     ws1.send(TungsteniteMsg::Text(
         json!({
-            "type": "subscribe",
-            "reqId": "sub-1",
-            "sessionId": session_id,
+            "jsonrpc": "2.0",
+            "id": "sub-1",
+            "method": "session/subscribe",
+            "params": { "sessionId": session_id }
         })
         .to_string()
         .into(),
@@ -191,18 +200,18 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
     .await
     .unwrap();
     let snap = recv_ws_json(&mut ws1).await;
-    assert_eq!(snap["type"], "subscribed_snapshot");
-    assert_eq!(snap["epoch"], initial_epoch);
-    let mut last_seq = snap["seq"].as_u64().unwrap();
+    assert_eq!(snap["result"]["mode"], "snapshot");
+    assert_eq!(snap["result"]["epoch"], initial_epoch);
+    let mut last_seq = snap["result"]["seq"].as_u64().unwrap();
 
     // 5. Send prompt; wait until LLM call enters barrier, record at least one live event, then DROP WS #1!
     ws1.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "cmd-prompt",
-            "sessionId": session_id,
-            "command": {
-                "type": "prompt",
+            "jsonrpc": "2.0",
+            "id": "cmd-prompt",
+            "method": "turn/prompt",
+            "params": {
+                "sessionId": session_id,
                 "message": "say hello"
             }
         })
@@ -217,11 +226,12 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
     let mut saw_prompt_response = false;
     while !saw_prompt_response || last_seq == 0 {
         let frame = recv_ws_json(&mut ws1).await;
-        if frame["type"] == "rpc_response" && frame["reqId"] == "cmd-prompt" {
+        if frame["id"] == "cmd-prompt" && frame.get("result").is_some() {
             saw_prompt_response = true;
-            assert_eq!(frame["response"]["success"], true);
-        } else if frame["type"] == "rpc_event" {
-            last_seq = frame["seq"].as_u64().unwrap();
+        } else if frame.get("method").is_some()
+            && let Some(seq) = frame["params"]["seq"].as_u64()
+        {
+            last_seq = seq;
         }
     }
     let disconnect_seq = last_seq;
@@ -242,11 +252,14 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
     let (mut ws2, _) = connect_ws_first_frame_auth(&ws_url, &ticket2).await;
     ws2.send(TungsteniteMsg::Text(
         json!({
-            "type": "subscribe",
-            "reqId": "sub-2",
-            "sessionId": session_id,
-            "epoch": initial_epoch,
-            "fromSeqExclusive": disconnect_seq,
+            "jsonrpc": "2.0",
+            "id": "sub-2",
+            "method": "session/subscribe",
+            "params": {
+                "sessionId": session_id,
+                "epoch": initial_epoch,
+                "fromSeqExclusive": disconnect_seq,
+            }
         })
         .to_string()
         .into(),
@@ -256,10 +269,10 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
 
     let replay_hdr = recv_ws_json(&mut ws2).await;
     assert_eq!(
-        replay_hdr["type"], "subscribed_replay",
+        replay_hdr["result"]["mode"], "replay",
         "expected replay frame, got: {replay_hdr}"
     );
-    let replayed_count = replay_hdr["replayedCount"].as_u64().unwrap() as usize;
+    let replayed_count = replay_hdr["result"]["replayedCount"].as_u64().unwrap() as usize;
     assert!(
         replayed_count > 0,
         "expected missed turn events to be replayed"
@@ -269,10 +282,10 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
     let mut saw_settled = false;
     for _ in 0..replayed_count {
         let ev = recv_ws_json(&mut ws2).await;
-        assert_eq!(ev["type"], "rpc_event");
-        let seq = ev["seq"].as_u64().unwrap();
+        assert_eq!(ev["jsonrpc"], "2.0");
+        let seq = ev["params"]["seq"].as_u64().unwrap();
         seen_seqs.push(seq);
-        if ev["payload"]["type"] == "agent_settled" {
+        if ev["method"] == "turn/agentSettled" {
             saw_settled = true;
         }
     }
@@ -281,16 +294,19 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
         "replayed seqs must be strictly contiguous: {seen_seqs:?}"
     );
     assert_eq!(seen_seqs[0], disconnect_seq + 1);
-    assert!(saw_settled, "replayed events must include agent_settled");
+    assert!(saw_settled, "replayed events must include turn/agentSettled");
 
     // 8. Subscribing with a mismatched epoch must fall back to full snapshot containing the answer.
     ws2.send(TungsteniteMsg::Text(
         json!({
-            "type": "subscribe",
-            "reqId": "sub-3",
-            "sessionId": session_id,
-            "epoch": initial_epoch + 99,
-            "fromSeqExclusive": 1,
+            "jsonrpc": "2.0",
+            "id": "sub-3",
+            "method": "session/subscribe",
+            "params": {
+                "sessionId": session_id,
+                "epoch": initial_epoch + 99,
+                "fromSeqExclusive": 1,
+            }
         })
         .to_string()
         .into(),
@@ -298,8 +314,8 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
     .await
     .unwrap();
     let fallback_snap = recv_ws_json(&mut ws2).await;
-    assert_eq!(fallback_snap["type"], "subscribed_snapshot");
-    let snap_text = fallback_snap["snapshot"]["messages"].to_string();
+    assert_eq!(fallback_snap["result"]["mode"], "snapshot");
+    let snap_text = fallback_snap["result"]["snapshot"]["messages"].to_string();
     assert!(
         snap_text.contains("Finished after mobile reconnect!"),
         "fallback snapshot missing final assistant reply: {snap_text}"
@@ -392,24 +408,29 @@ async fn remote_gateway_enforces_scopes_broadcasts_to_multi_clients_and_kicks_re
 
     for ws in [&mut owner_ws, &mut observer_ws] {
         ws.send(TungsteniteMsg::Text(
-            json!({ "type": "subscribe", "reqId": "s", "sessionId": session_id })
-                .to_string()
-                .into(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "s",
+                "method": "session/subscribe",
+                "params": { "sessionId": session_id }
+            })
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
         let snap = recv_ws_json(ws).await;
-        assert_eq!(snap["type"], "subscribed_snapshot");
+        assert_eq!(snap["result"]["mode"], "snapshot");
     }
 
-    // Observer sending mutating `prompt` over WS must receive `error: forbidden`.
+    // Observer sending mutating `turn/prompt` over WS must receive `-32003` (`permission_denied`).
     observer_ws
         .send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_command",
-                "reqId": "obs-prompt",
-                "sessionId": session_id,
-                "command": { "type": "prompt", "message": "should fail" }
+                "jsonrpc": "2.0",
+                "id": "obs-prompt",
+                "method": "turn/prompt",
+                "params": { "sessionId": session_id, "message": "should fail" }
             })
             .to_string()
             .into(),
@@ -417,17 +438,17 @@ async fn remote_gateway_enforces_scopes_broadcasts_to_multi_clients_and_kicks_re
         .await
         .unwrap();
     let obs_err = recv_ws_json(&mut observer_ws).await;
-    assert_eq!(obs_err["type"], "error");
-    assert_eq!(obs_err["code"], "forbidden");
+    assert_eq!(obs_err["id"], "obs-prompt");
+    assert_eq!(obs_err["error"]["code"], -32003);
 
-    // Owner sends `prompt` -> Observer receives the live `rpc_event` stream including `agent_settled`.
+    // Owner sends `turn/prompt` -> Observer receives the live JSON-RPC notification stream including `turn/agentSettled`.
     owner_ws
         .send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_command",
-                "reqId": "own-prompt",
-                "sessionId": session_id,
-                "command": { "type": "prompt", "message": "broadcast test" }
+                "jsonrpc": "2.0",
+                "id": "own-prompt",
+                "method": "turn/prompt",
+                "params": { "sessionId": session_id, "message": "broadcast test" }
             })
             .to_string()
             .into(),
@@ -437,20 +458,20 @@ async fn remote_gateway_enforces_scopes_broadcasts_to_multi_clients_and_kicks_re
 
     loop {
         let ev = recv_ws_json(&mut observer_ws).await;
-        if ev["type"] == "rpc_event" && ev["payload"]["type"] == "agent_settled" {
+        if ev["method"] == "turn/agentSettled" {
             break;
         }
     }
 
-    // Revoke Observer device -> active WebSocket immediately receives `auth_revoked` and HTTP returns 401.
+    // Revoke Observer device -> active WebSocket immediately receives `session/closed` (`auth_revoked`) and HTTP returns 401.
     assert!(
         auth.revoke_device(&observer_id, pi_core::time::unix_timestamp_ms())
             .unwrap()
     );
     assert_eq!(gateway.revoke_device_connections(&observer_id), 1);
     let kicked = recv_ws_json(&mut observer_ws).await;
-    assert_eq!(kicked["type"], "error");
-    assert_eq!(kicked["code"], "auth_revoked");
+    assert_eq!(kicked["method"], "session/closed");
+    assert_eq!(kicked["params"]["reason"], "auth_revoked");
 
     let after_revoke = http
         .get(format!("{base_url}/v1/host/info"))
@@ -673,13 +694,18 @@ async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolv
         .unwrap();
     let session_id = created["sessionId"].as_str().unwrap().to_owned();
 
-    // Client #1 subscribes and triggers the `write` tool call, sees `permission_request`, then DROPS!
+    // Client #1 subscribes and triggers the `write` tool call, sees `permission/request`, then DROPS!
     let t1 = mint_ticket(&http, &base_url, &token).await;
     let (mut ws1, _) = connect_ws_first_frame_auth(&ws_url, &t1).await;
     ws1.send(TungsteniteMsg::Text(
-        json!({ "type": "subscribe", "reqId": "s1", "sessionId": session_id })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "s1",
+            "method": "session/subscribe",
+            "params": { "sessionId": session_id }
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
@@ -687,10 +713,10 @@ async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolv
 
     ws1.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "p1",
-            "sessionId": session_id,
-            "command": { "type": "prompt", "message": "create hello.txt" }
+            "jsonrpc": "2.0",
+            "id": "p1",
+            "method": "turn/prompt",
+            "params": { "sessionId": session_id, "message": "create hello.txt" }
         })
         .to_string()
         .into(),
@@ -700,8 +726,8 @@ async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolv
 
     let perm_id = loop {
         let ev = recv_ws_json(&mut ws1).await;
-        if ev["type"] == "rpc_event" && ev["payload"]["type"] == "permission_request" {
-            break ev["payload"]["id"].as_str().unwrap().to_owned();
+        if ev["method"] == "permission/request" && ev.get("id").is_some() {
+            break ev["id"].as_str().unwrap().to_owned();
         }
     };
     // Drop Client #1 WITHOUT answering the permission prompt!
@@ -722,31 +748,34 @@ async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolv
     assert_eq!(approvals["approvals"][0]["id"], perm_id);
     assert_eq!(approvals["approvals"][0]["kind"], "permission_request");
 
-    // Client #2 reconnects (fresh snapshot), sees pendingPermissions, and approves it!
+    // Client #2 reconnects (fresh snapshot), sees pendingPermissions, and approves it with a JSON-RPC Response!
     let t2 = mint_ticket(&http, &base_url, &token).await;
     let (mut ws2, _) = connect_ws_first_frame_auth(&ws_url, &t2).await;
     ws2.send(TungsteniteMsg::Text(
-        json!({ "type": "subscribe", "reqId": "s2", "sessionId": session_id })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "s2",
+            "method": "session/subscribe",
+            "params": { "sessionId": session_id }
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
     let snap = recv_ws_json(&mut ws2).await;
-    assert_eq!(snap["type"], "subscribed_snapshot");
-    let pending_perms = snap["snapshot"]["pendingPermissions"].as_array().unwrap();
+    assert_eq!(snap["result"]["mode"], "snapshot");
+    let pending_perms = snap["result"]["snapshot"]["pendingPermissions"]
+        .as_array()
+        .unwrap();
     assert_eq!(pending_perms.len(), 1);
     assert_eq!(pending_perms[0]["id"], perm_id);
 
     ws2.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_raw",
-            "sessionId": session_id,
-            "payload": {
-                "type": "permission_response",
-                "id": perm_id,
-                "decision": "allow_once"
-            }
+            "jsonrpc": "2.0",
+            "id": perm_id,
+            "result": { "decision": "allow_once" }
         })
         .to_string()
         .into(),
@@ -757,7 +786,7 @@ async fn remote_gateway_pending_permission_survives_client_disconnect_and_resolv
     // Wait for turn settlement and verify the file was written!
     loop {
         let ev = recv_ws_json(&mut ws2).await;
-        if ev["type"] == "rpc_event" && ev["payload"]["type"] == "agent_settled" {
+        if ev["method"] == "turn/agentSettled" {
             break;
         }
     }
@@ -820,12 +849,19 @@ async fn ws_disconnect_cleans_up_writer_task_without_spinning() {
         let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
         assert_eq!(registry.active_count(), 1);
         ws.send(TungsteniteMsg::Text(
-            json!({ "type": "ping", "ts": i }).to_string().into(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "ping",
+                "params": { "ts": i }
+            })
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
         let pong = recv_ws_json(&mut ws).await;
-        assert_eq!(pong["type"], "pong");
+        assert_eq!(pong["result"]["pong"], true);
         let _ = ws.close(None).await;
         drop(ws);
 
@@ -903,22 +939,27 @@ async fn list_sessions_returns_first_user_message_and_explicit_session_title() {
     let ticket = mint_ticket(&http, &base_url, &token).await;
     let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
     ws.send(TungsteniteMsg::Text(
-        json!({ "type": "subscribe", "reqId": "sub-1", "sessionId": session_id })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-1",
+            "method": "session/subscribe",
+            "params": { "sessionId": session_id }
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
     let snap = recv_ws_json(&mut ws).await;
-    assert_eq!(snap["type"], "subscribed_snapshot");
+    assert_eq!(snap["result"]["mode"], "snapshot");
 
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "cmd-prompt",
-            "sessionId": session_id,
-            "command": {
-                "type": "prompt",
+            "jsonrpc": "2.0",
+            "id": "cmd-prompt",
+            "method": "turn/prompt",
+            "params": {
+                "sessionId": session_id,
                 "message": "Refactor mobile session titles"
             }
         })
@@ -930,7 +971,7 @@ async fn list_sessions_returns_first_user_message_and_explicit_session_title() {
 
     loop {
         let frame = recv_ws_json(&mut ws).await;
-        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+        if frame["method"] == "turn/agentSettled" {
             break;
         }
     }
@@ -954,14 +995,14 @@ async fn list_sessions_returns_first_user_message_and_explicit_session_title() {
     assert_eq!(item1["firstUserMessage"], "Refactor mobile session titles");
     assert!(item1.get("title").is_none() || item1["title"].is_null());
 
-    // After explicit `set_session_name`, `/v1/sessions` returns `title` (both live and after eviction).
+    // After explicit `session/setName`, `/v1/sessions` returns `title` (both live and after eviction).
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "cmd-rename",
-            "sessionId": session_id,
-            "command": {
-                "type": "set_session_name",
+            "jsonrpc": "2.0",
+            "id": "cmd-rename",
+            "method": "session/setName",
+            "params": {
+                "sessionId": session_id,
                 "name": "iOS Session Titles"
             }
         })
@@ -973,8 +1014,8 @@ async fn list_sessions_returns_first_user_message_and_explicit_session_title() {
 
     loop {
         let frame = recv_ws_json(&mut ws).await;
-        if frame["type"] == "rpc_response" && frame["reqId"] == "cmd-rename" {
-            assert_eq!(frame["response"]["success"], true);
+        if frame["id"] == "cmd-rename" {
+            assert!(frame.get("result").is_some(), "expected rename result: {frame}");
             break;
         }
     }
@@ -1386,22 +1427,30 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
     let ticket = mint_ticket(&http, &base_url, &token).await;
     let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
     ws.send(TungsteniteMsg::Text(
-        json!({ "type": "subscribe", "reqId": "sub-sc", "sessionId": sidecar_id })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-sc",
+            "method": "session/subscribe",
+            "params": { "sessionId": sidecar_id }
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
     let snap = recv_ws_json(&mut ws).await;
-    assert_eq!(snap["type"], "subscribed_snapshot");
-    assert_eq!(snap["snapshot"]["sessionKind"], "sidecar");
+    assert_eq!(snap["result"]["mode"], "snapshot");
+    assert_eq!(snap["result"]["snapshot"]["sessionKind"], "sidecar");
 
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "cmd-sc-prompt",
-            "sessionId": sidecar_id,
-            "command": { "type": "prompt", "message": "Explain this function" }
+            "jsonrpc": "2.0",
+            "id": "cmd-sc-prompt",
+            "method": "turn/prompt",
+            "params": {
+                "sessionId": sidecar_id,
+                "message": "Explain this function"
+            }
         })
         .to_string()
         .into(),
@@ -1410,7 +1459,7 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
     .unwrap();
     loop {
         let frame = recv_ws_json(&mut ws).await;
-        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+        if frame["method"] == "turn/agentSettled" {
             break;
         }
     }
@@ -1459,15 +1508,20 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
     let ticket2 = mint_ticket(&http, &base_url, &token).await;
     let (mut ws2, _) = connect_ws_first_frame_auth(&ws_url, &ticket2).await;
     ws2.send(TungsteniteMsg::Text(
-        json!({ "type": "subscribe", "reqId": "sub-sc2", "sessionId": sidecar_id })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-sc2",
+            "method": "session/subscribe",
+            "params": { "sessionId": sidecar_id }
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
     let reopened = recv_ws_json(&mut ws2).await;
-    assert_eq!(reopened["type"], "subscribed_snapshot");
-    assert_eq!(reopened["snapshot"]["sessionKind"], "sidecar");
+    assert_eq!(reopened["result"]["mode"], "snapshot");
+    assert_eq!(reopened["result"]["snapshot"]["sessionKind"], "sidecar");
     let _ = ws2.close(None).await;
     drop(ws2);
 

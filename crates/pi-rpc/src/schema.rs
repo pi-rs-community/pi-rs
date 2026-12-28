@@ -1,9 +1,7 @@
-//! Schema-first strongly-typed `pi-rpc` v2 protocol definitions.
+//! Shared strongly-typed control-plane domain definitions (`RpcCommand`, `RpcData`, `RpcStreamEvent`).
 //!
-//! Shared across stdio `--mode rpc`, `daemon.sock`, and Remote Gateway `WSS /v1/ws`.
-//! Every frame derives `Serialize`, `Deserialize`, and `schemars::JsonSchema` so
-//! `specs/rpc-v2.schema.json` and `packages/rpc-types/index.d.ts` are generated
-//! deterministically from Rust types.
+//! Used by [`crate::jsonrpc`] (unified JSON-RPC 2.0 wire framing) and [`crate::v1_compat`]
+//! (isolated `--mode rpc` v1 legacy compatibility).
 
 use std::sync::Arc;
 
@@ -16,27 +14,6 @@ use pi_session::AgentSessionEvent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-/// Canonical `pi-rpc` wire protocol major version.
-pub const RPC_PROTOCOL_VERSION: u32 = 2;
-
-/// Root schema container exported to `specs/rpc-v2.schema.json` and
-/// `packages/rpc-types/index.d.ts`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct RpcV2ProtocolSchema {
-    pub protocol_version: u32,
-    pub envelope: RpcWireEnvelope,
-}
-
-/// Top-level multiplexed frame exchanged over stdio, `daemon.sock`, and `WSS /v1/ws`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "frame", rename_all = "snake_case")]
-pub enum RpcWireEnvelope {
-    Request(RpcRequest),
-    Response(RpcResponse),
-    Event(RpcEventFrame),
-}
 
 /// Multiplexed client request targeting an optional `session_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -787,40 +764,6 @@ pub enum RpcStreamEvent {
         event: String,
         error: String,
     },
-}
-
-/// Serializes an [`RpcEventFrame`] wrapped in [`RpcWireEnvelope::Event`] directly to
-/// LF-terminated UTF-8 JSON bytes without constructing any `serde_json::Value`.
-pub fn encode_event_frame_ndjson(frame: &RpcEventFrame) -> Result<Vec<u8>, serde_json::Error> {
-    #[derive(Serialize)]
-    struct EventEnvelopeRef<'a> {
-        frame: &'static str,
-        #[serde(flatten)]
-        inner: &'a RpcEventFrame,
-    }
-    let mut bytes = serde_json::to_vec(&EventEnvelopeRef {
-        frame: "event",
-        inner: frame,
-    })?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
-/// Serializes an [`RpcResponse`] wrapped in [`RpcWireEnvelope::Response`] directly to
-/// LF-terminated UTF-8 JSON bytes.
-pub fn encode_response_ndjson(response: &RpcResponse) -> Result<Vec<u8>, serde_json::Error> {
-    #[derive(Serialize)]
-    struct ResponseEnvelopeRef<'a> {
-        frame: &'static str,
-        #[serde(flatten)]
-        inner: &'a RpcResponse,
-    }
-    let mut bytes = serde_json::to_vec(&ResponseEnvelopeRef {
-        frame: "response",
-        inner: response,
-    })?;
-    bytes.push(b'\n');
-    Ok(bytes)
 }
 
 /// Projects an [`AgentSessionEvent`] directly into a typed [`RpcStreamEvent`].

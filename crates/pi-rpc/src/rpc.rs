@@ -280,8 +280,8 @@ pub async fn run_connection_with_shutdown(
 /// Runs the RPC connection with an optional live [`InteractivePermissionController`]
 /// exposed through `get_state`, `get_permission_mode`, `set_permission_mode`, and rule commands.
 ///
-/// Automatically dispatches to [`run_connection_v2`] when `connection.protocol_mode()` is
-/// [`crate::v1_compat::RpcProtocolMode::V2`].
+/// Automatically dispatches to [`run_connection_jsonrpc`] when `connection.protocol_mode()` is
+/// [`crate::v1_compat::RpcProtocolMode::JsonRpc`].
 pub async fn run_connection_with_options(
     session: Session,
     export_html: HtmlExporter,
@@ -292,10 +292,6 @@ pub async fn run_connection_with_options(
     match connection.protocol_mode() {
         crate::v1_compat::RpcProtocolMode::JsonRpc => {
             return run_connection_jsonrpc(session, export_html, connection, shutdown, permissions)
-                .await;
-        }
-        crate::v1_compat::RpcProtocolMode::V2 => {
-            return run_connection_v2(session, export_html, connection, shutdown, permissions)
                 .await;
         }
         crate::v1_compat::RpcProtocolMode::V1Compat => {}
@@ -1053,149 +1049,6 @@ async fn repo_delete_session(
     Ok(json!({ "deleted": deleted }))
 }
 
-/// Runs a native `pi-rpc` v2 connection over `connection` backed by [`crate::queue::BoundedCoalescingQueue`]
-/// and [`MAX_CONCURRENT_RPC_COMMANDS`] admission control.
-pub async fn run_connection_v2(
-    session: Session,
-    export_html: HtmlExporter,
-    mut connection: crate::ui::RpcConnection,
-    shutdown: impl Future<Output = ()>,
-    permissions: Option<Arc<InteractivePermissionController>>,
-) -> Result<(), String> {
-    let output = connection.bridge.output.clone();
-    connection.bridge.set_session_id(session.id());
-    connection
-        .bridge
-        .bind_generation(&session.current_generation());
-    let command_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RPC_COMMANDS));
-    let mut commands = tokio::task::JoinSet::new();
-    tokio::pin!(shutdown);
-    let mut shutdown_requested = false;
-    let result = async {
-        loop {
-            while let Some(result) = commands.try_join_next() {
-                result.map_err(|error| error.to_string())??;
-            }
-            connection
-                .bridge
-                .bind_generation(&session.current_generation());
-            let line = tokio::select! {
-                biased;
-                line = connection.commands.recv() => match line {
-                    Some(line) => line,
-                    None => break,
-                },
-                () = output.closed() => return Err("RPC output closed".to_string()),
-                result = commands.join_next(), if !commands.is_empty() => {
-                    if let Some(result) = result {
-                        result.map_err(|error| error.to_string())??;
-                    }
-                    continue;
-                },
-                () = &mut shutdown, if !shutdown_requested => {
-                    shutdown_requested = true;
-                    continue;
-                },
-                () = session.wait_for_idle(), if shutdown_requested && commands.is_empty() => break,
-            };
-            let input = line?;
-            let permit = tokio::select! {
-                biased;
-                () = output.closed() => return Err("RPC output closed".to_string()),
-                permit = Arc::clone(&command_permits).acquire_owned() => {
-                    permit.map_err(|_| "RPC command semaphore closed".to_string())?
-                }
-            };
-            let command_session = session.clone();
-            let command_bridge = connection.bridge.clone();
-            let command_permissions = permissions.clone();
-            let mut command = Box::pin(async move {
-                let _permit = permit;
-                handle_line_v2(
-                    command_session,
-                    command_bridge,
-                    input,
-                    export_html,
-                    command_permissions,
-                )
-                .await
-            });
-            match poll_fn(|cx| Poll::Ready(command.as_mut().poll(cx))).await {
-                Poll::Ready(result) => result?,
-                Poll::Pending => {
-                    commands.spawn(command);
-                }
-            }
-        }
-        Ok::<(), String>(())
-    }
-    .await;
-
-    connection.bridge.close_events();
-    connection.bridge.cancel_pending();
-    session.abort();
-    session.abort_shell();
-    commands.abort_all();
-    while commands.join_next().await.is_some() {}
-    let flushed = output.flush().await;
-    result.and(flushed)
-}
-
-async fn handle_line_v2(
-    session: Session,
-    bridge: Arc<crate::ui::RpcUiBridge>,
-    input: crate::ui::RpcInput,
-    export_html: HtmlExporter,
-    permissions: Option<Arc<InteractivePermissionController>>,
-) -> Result<(), String> {
-    use crate::schema::{RpcErrorCode, RpcResponse, RpcWireError};
-
-    let output = &bridge.output;
-    let request = match input {
-        crate::ui::RpcInput::V2Request(req) => req,
-        crate::ui::RpcInput::JsonRpc(_) => return Ok(()),
-        crate::ui::RpcInput::Invalid(error) => {
-            let resp = RpcResponse {
-                id: Arc::from(""),
-                session_id: None,
-                result: Err(RpcWireError::new(RpcErrorCode::ParseError, error)),
-            };
-            return output.emit_v2_response(&resp).await;
-        }
-        crate::ui::RpcInput::Frame(frame) => {
-            let sid: Arc<str> = Arc::from(session.id());
-            match crate::v1_compat::v1_frame_to_v2_request(frame.frame().as_bytes(), Some(&sid)) {
-                Ok(req) => req,
-                Err(err) => {
-                    let resp = RpcResponse {
-                        id: Arc::from(""),
-                        session_id: Some(sid),
-                        result: Err(err),
-                    };
-                    return output.emit_v2_response(&resp).await;
-                }
-            }
-        }
-    };
-
-    if let Some(response) = dispatch_v2_with_output(
-        &session,
-        request,
-        export_html,
-        permissions.as_deref(),
-        Some(output.clone()),
-        Some(bridge.as_ref()),
-    )
-    .await
-    {
-        bridge
-            .publication_barrier(&session.current_generation())
-            .await?;
-        output.emit_v2_response(&response).await?;
-    }
-    Ok(())
-}
-
 async fn handle_line(
     session: Session,
     bridge: Arc<crate::ui::RpcUiBridge>,
@@ -1207,24 +1060,6 @@ async fn handle_line(
     let frame = match input {
         crate::ui::RpcInput::Frame(frame) => frame,
         crate::ui::RpcInput::JsonRpc(_) => return Ok(()),
-        crate::ui::RpcInput::V2Request(req) => {
-            if let Some(resp) = dispatch_v2_with_output(
-                &session,
-                req,
-                export_html,
-                permissions.as_deref(),
-                Some(output.clone()),
-                Some(bridge.as_ref()),
-            )
-            .await
-            {
-                bridge
-                    .publication_barrier(&session.current_generation())
-                    .await?;
-                output.emit_v2_response(&resp).await?;
-            }
-            return Ok(());
-        }
         crate::ui::RpcInput::Invalid(error) => {
             return output
                 .emit(error_response(
@@ -1485,53 +1320,16 @@ async fn dispatch_v2_with_output(
         Err(resp) => return Some(resp),
     };
 
-    let command_name = internal_cmd.name();
-    let sent = Arc::new(AtomicBool::new(false));
-    let event_output = prompt_output.clone();
-    let receipt: Option<PromptReceipt> = if matches!(
-        &internal_cmd,
-        RpcCommand::Prompt { .. }
-            | RpcCommand::ContinueSuspended { .. }
-            | RpcCommand::ContinueStopped { .. }
-    ) {
-        prompt_output.map(|output| {
-            let sent = Arc::clone(&sent);
-            let req_id = Arc::clone(&req_id);
-            let sid = Arc::clone(&sid);
-            if let Some(b) = ui_bridge {
-                let _ = b.drain_pending_events();
-            }
-            Box::new(move |disposition| {
-                let payload = if command_name == "prompt" {
-                    disposition_json(disposition)
-                } else {
-                    json!({"status": "started"})
-                };
-                let _ = output.enqueue_v2_response_nowait(&RpcResponse {
-                    id: req_id,
-                    session_id: Some(sid),
-                    result: Ok(RpcData::Payload { value: payload }),
-                });
-                sent.store(true, Ordering::Release);
-            }) as PromptReceipt
-        })
-    } else {
-        None
-    };
-
     let outcome = handle_command(
         session,
         internal_cmd,
         export_html,
-        receipt,
+        None,
         permissions,
-        event_output.as_ref(),
+        prompt_output.as_ref(),
         ui_bridge,
     )
     .await;
-    if sent.load(Ordering::Acquire) {
-        return None;
-    }
 
     Some(match outcome {
         Ok(Some(value)) => RpcResponse {

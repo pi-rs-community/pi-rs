@@ -423,6 +423,184 @@ export type SchemaClientMethod = {
     rule: string;
     sessionId?: string | null;
   };
+} | {
+  method: "daemon/status";
+  params: Record<string, unknown>;
+} | {
+  method: "daemon/reload";
+  params: Record<string, unknown>;
+} | {
+  method: "daemon/stop";
+  params: Record<string, unknown>;
+} | {
+  method: "daemon/handoff";
+  params: {
+    sessionIdOrPath: string;
+    thread: unknown;
+  };
+} | {
+  method: "daemon/approve";
+  params: {
+    actorId?: string | null;
+    approvalId: string;
+    sessionWide?: boolean;
+  };
+} | {
+  method: "daemon/reject";
+  params: {
+    actorId?: string | null;
+    approvalId: string;
+    reason?: string | null;
+    wake?: boolean;
+  };
+} | {
+  method: "daemon/revise";
+  params: {
+    actorId?: string | null;
+    approvalId: string;
+    instruction: string;
+  };
+} | {
+  method: "daemon/pair";
+  params: {
+    channelId?: string | null;
+    list?: boolean;
+    remote?: boolean;
+    role?: string | null;
+  };
+} | {
+  method: "daemon/listDevices";
+  params: {
+    includeRevoked?: boolean;
+  };
+} | {
+  method: "daemon/revokeDevice";
+  params: {
+    deviceId: string;
+  };
+} | {
+  method: "daemon/listWorktrees";
+  params: Record<string, unknown>;
+} | {
+  method: "daemon/pruneWorktrees";
+  params: {
+    maxIdleMs: number;
+  };
+} | {
+  method: "daemon/listSignals";
+  params: Record<string, unknown>;
+} | {
+  method: "daemon/setSignalPaused";
+  params: {
+    paused: boolean;
+    ruleId: string;
+  };
+} | {
+  method: "daemon/dreamTrigger";
+  params: {
+    dryRun?: boolean;
+    focus?: string | null;
+    force?: boolean;
+  };
+} | {
+  method: "daemon/dreamStatus";
+  params: Record<string, unknown>;
+} | {
+  method: "daemon/dreamApply";
+  params: {
+    runId: string;
+  };
+} | {
+  method: "daemon/dreamDiscard";
+  params: {
+    runId: string;
+  };
+} | {
+  method: "daemon/dreamHistory";
+  params: Record<string, unknown>;
+} | {
+  method: "daemon/dreamRollback";
+  params: {
+    targetRevision?: number | null;
+  };
+} | {
+  method: "workspace/gitStatus";
+  params: {
+    cwd?: string | null;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/gitDiff";
+  params: {
+    base?: string | null;
+    cwd?: string | null;
+    file?: string | null;
+    maxBytes?: number | null;
+    scope?: string | null;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/gitBranches";
+  params: {
+    cwd?: string | null;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/gitBranchChanges";
+  params: {
+    base?: string | null;
+    cwd?: string | null;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/gitHunk";
+  params: {
+    action: string;
+    cwd?: string | null;
+    patch: string;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/gitCommit";
+  params: {
+    cwd?: string | null;
+    message: string;
+    stageAll?: boolean;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/gitWorktrees";
+  params: {
+    cwd?: string | null;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/fileTree";
+  params: {
+    cwd?: string | null;
+    maxDepth?: number | null;
+    maxEntries?: number | null;
+    path?: string | null;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/fileContent";
+  params: {
+    cwd?: string | null;
+    endLine?: number | null;
+    maxBytes?: number | null;
+    path: string;
+    startLine?: number | null;
+    workspaceId?: string | null;
+  };
+} | {
+  method: "workspace/fileSearch";
+  params: {
+    cwd?: string | null;
+    limit?: number | null;
+    query: string;
+    workspaceId?: string | null;
+  };
 };
 
 export type SchemaServerNotification = {

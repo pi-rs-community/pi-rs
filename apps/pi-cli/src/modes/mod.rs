@@ -75,12 +75,8 @@ impl CliMode {
             return Ok(Self::Acp);
         }
         if cli.jsonrpc || cli.mode.is_some_and(OutputMode::is_rpc) {
-            if matches!(cli.mode, Some(OutputMode::RpcV2 | OutputMode::Jsonrpc))
-                && cli.rpc_v1_compat
-            {
-                return Err(
-                    "--mode jsonrpc/rpc-v2 cannot be combined with --rpc-v1-compat".to_string()
-                );
+            if cli.mode == Some(OutputMode::Jsonrpc) && cli.rpc_v1_compat {
+                return Err("--mode jsonrpc cannot be combined with --rpc-v1-compat".to_string());
             }
             if cli.prompt.iter().any(|argument| argument.starts_with('@')) {
                 return Err("@file arguments are not supported in RPC mode".to_string());

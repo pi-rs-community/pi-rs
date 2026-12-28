@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::queue::{BoundedCoalescingQueue, DEFAULT_RPC_QUEUE_MAX_BYTES};
 use crate::raw_frame::RpcRequestId;
-use crate::schema::{RpcEventFrame, RpcResponse, encode_response_ndjson};
+use crate::schema::RpcEventFrame;
 use crate::v1_compat::RpcProtocolMode;
 
 type Completion = oneshot::Sender<Result<(), String>>;
@@ -374,18 +374,6 @@ impl RpcOutput {
 
     pub(crate) async fn enqueue_raw_bounded(&self, bytes: Vec<u8>) -> Result<(), String> {
         self.0.queue.enqueue_raw(bytes, None).await
-    }
-
-    pub(crate) fn enqueue_v2_response_nowait(&self, response: &RpcResponse) -> Result<(), String> {
-        let bytes = encode_response_ndjson(response).map_err(|err| err.to_string())?;
-        self.0.queue.enqueue_raw_nowait(bytes, None)
-    }
-
-    pub(crate) async fn emit_v2_response(&self, response: &RpcResponse) -> Result<(), String> {
-        let bytes = encode_response_ndjson(response).map_err(|err| err.to_string())?;
-        let (completion, result) = oneshot::channel();
-        self.0.queue.enqueue_raw(bytes, Some(completion)).await?;
-        result.await.map_err(|_| "RPC output closed".to_string())?
     }
 
     pub(crate) fn enqueue_raw_nowait(&self, bytes: Vec<u8>) -> Result<(), String> {

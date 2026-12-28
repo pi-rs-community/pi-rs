@@ -613,8 +613,6 @@ impl pi_agent::permissions::InteractiveRuleStore for SettingsPermissionRuleStore
 fn stdio_rpc_protocol_mode(cli: &Cli) -> pi_rpc::v1_compat::RpcProtocolMode {
     if cli.mode == Some(OutputMode::Jsonrpc) || cli.jsonrpc {
         pi_rpc::v1_compat::RpcProtocolMode::JsonRpc
-    } else if cli.mode == Some(OutputMode::RpcV2) || cli.rpc_v2 {
-        pi_rpc::v1_compat::RpcProtocolMode::V2
     } else {
         pi_rpc::v1_compat::RpcProtocolMode::V1Compat
     }
@@ -677,28 +675,12 @@ mod diagnostic_tests {
             RpcProtocolMode::V1Compat
         );
 
-        let v2_by_mode = Cli::try_parse_from(["pi", "--mode", "rpc-v2"]).expect("parse rpc-v2");
-        assert_eq!(v2_by_mode.mode, Some(OutputMode::RpcV2));
-        assert_eq!(stdio_rpc_protocol_mode(&v2_by_mode), RpcProtocolMode::V2);
-        assert_eq!(
-            CliMode::requested_presentation(&v2_by_mode, true),
-            PresentationMode::Rpc
-        );
-        assert!(matches!(
-            CliMode::resolve(&v2_by_mode, None, true),
-            Ok(CliMode::Rpc)
-        ));
-
-        let v2_by_flag =
-            Cli::try_parse_from(["pi", "--mode", "rpc", "--rpc-v2"]).expect("parse --rpc-v2");
-        assert_eq!(stdio_rpc_protocol_mode(&v2_by_flag), RpcProtocolMode::V2);
-
         let conflicting_flags =
-            Cli::try_parse_from(["pi", "--mode", "rpc", "--rpc-v2", "--rpc-v1-compat"]);
+            Cli::try_parse_from(["pi", "--mode", "rpc", "--jsonrpc", "--rpc-v1-compat"]);
         assert!(conflicting_flags.is_err());
 
         let conflicting_mode_and_flag =
-            Cli::try_parse_from(["pi", "--mode", "rpc-v2", "--rpc-v1-compat"])
+            Cli::try_parse_from(["pi", "--mode", "jsonrpc", "--rpc-v1-compat"])
                 .expect("mode + compat parses before resolve");
         assert!(CliMode::resolve(&conflicting_mode_and_flag, None, true).is_err());
 

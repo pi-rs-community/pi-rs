@@ -593,7 +593,7 @@ async fn daemon_rearms_absent_schedule_dir_watcher_and_wakes_on_job_file_write()
 async fn remote_gateway_ws_speaks_native_rpc_v2_and_skips_cache_invalidation_on_deltas() {
     use futures::{SinkExt, StreamExt};
     use pi_daemon_store::{RemoteDevicePlatform, RemoteDeviceRole};
-    use pi_rpc::schema::{RpcCommand, RpcData, RpcRequest, RpcWireEnvelope};
+    use serde_json::Value;
     use tokio_tungstenite::tungstenite::{Message as WsMsg, client::IntoClientRequest};
 
     let dir = tempfile::tempdir().unwrap();
@@ -657,13 +657,13 @@ async fn remote_gateway_ws_speaks_native_rpc_v2_and_skips_cache_invalidation_on_
     );
 
     // 2. Pair a device, obtain a one-time WS ticket, connect via subprotocol `pi-ticket.<t>`,
-    //    and exchange native `RpcWireEnvelope` v2 (`ListSessions` + `CreateSession` + `SubscribeSession`).
+    //    and exchange unified JSON-RPC 2.0 (`initialize` + `session/list`).
     let now_ms = pi_core::time::unix_timestamp_ms();
     let code = auth
         .issue_pairing_code(RemoteDeviceRole::Owner, now_ms)
         .unwrap();
     let paired = auth
-        .redeem_pairing_code(&code.code, "v2-client", RemoteDevicePlatform::Cli, now_ms)
+        .redeem_pairing_code(&code.code, "jsonrpc-client", RemoteDevicePlatform::Cli, now_ms)
         .unwrap()
         .unwrap();
     let device = auth
@@ -679,39 +679,55 @@ async fn remote_gateway_ws_speaks_native_rpc_v2_and_skips_cache_invalidation_on_
         format!("pi-ticket.{ticket}").parse().unwrap(),
     );
     let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-    // Consume initial auth_ok frame.
-    let first = ws.next().await.unwrap().unwrap();
-    assert!(first.into_text().unwrap().contains("auth_ok"));
 
-    // Send native pi-rpc v2 `ListSessions`.
-    let list_req = RpcWireEnvelope::Request(RpcRequest {
-        id: Arc::from("ws-v2-list"),
-        session_id: None,
-        command: RpcCommand::ListSessions {},
-    });
     ws.send(WsMsg::Text(
-        serde_json::to_string(&list_req).unwrap().into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "ws-init",
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let init_text = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let init_val: Value = serde_json::from_str(&init_text).unwrap();
+    assert_eq!(init_val["jsonrpc"], "2.0");
+    assert_eq!(init_val["id"], "ws-init");
+    assert_eq!(init_val["result"]["runtimeMode"], "gateway");
+
+    ws.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "ws-list",
+            "method": "session/list",
+            "params": {}
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
 
     let reply_text = tokio::time::timeout(Duration::from_secs(3), ws.next())
         .await
-        .expect("timed out waiting for native pi-rpc v2 ListSessions response over /v1/ws")
+        .expect("timed out waiting for JSON-RPC session/list response over /v1/ws")
         .unwrap()
         .unwrap()
         .into_text()
         .unwrap();
-    let env: RpcWireEnvelope = serde_json::from_str(&reply_text).unwrap_or_else(|e| {
-        panic!("expected native RpcWireEnvelope::Response on /v1/ws, got `{reply_text}`: {e}")
-    });
-    match env {
-        RpcWireEnvelope::Response(resp) => {
-            assert_eq!(resp.id.as_ref(), "ws-v2-list");
-            assert!(matches!(resp.result, Ok(RpcData::Sessions { .. })));
-        }
-        other => panic!("expected Response, got {other:?}"),
-    }
+    let reply_val: Value = serde_json::from_str(&reply_text).unwrap();
+    assert_eq!(reply_val["jsonrpc"], "2.0");
+    assert_eq!(reply_val["id"], "ws-list");
+    assert!(reply_val["result"]["sessions"].is_array());
 
     gateway.shutdown().await;
 }

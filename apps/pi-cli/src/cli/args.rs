@@ -24,20 +24,16 @@ pub struct Cli {
     #[arg(long)]
     pub json: bool,
 
-    /// Output/control mode compatible with Pi: text, json, rpc (legacy v1), jsonrpc (JSON-RPC 2.0), or rpc-v2.
+    /// Output/control mode compatible with Pi: text, json, rpc (legacy v1), or jsonrpc (JSON-RPC 2.0).
     #[arg(long, value_enum)]
     pub mode: Option<OutputMode>,
 
     /// Opt in to unified JSON-RPC 2.0 control plane framing over stdio (alias for `--mode jsonrpc`).
-    #[arg(long, conflicts_with_all = ["rpc_v1_compat", "rpc_v2"])]
+    #[arg(long, conflicts_with = "rpc_v1_compat")]
     pub jsonrpc: bool,
 
-    /// Opt in to native pi-rpc v2 envelope framing over stdio (`--mode rpc` only; alias for `--mode rpc-v2`).
-    #[arg(long, conflicts_with = "rpc_v1_compat")]
-    pub rpc_v2: bool,
-
     /// Explicitly select legacy pi-rpc v1 flat JSON framing (default for `--mode rpc`; kept for compatibility).
-    #[arg(long, conflicts_with = "rpc_v2")]
+    #[arg(long)]
     pub rpc_v1_compat: bool,
 
     /// Serve Agent Client Protocol stable v1 over stdin/stdout.
@@ -209,12 +205,11 @@ pub enum OutputMode {
     Json,
     Rpc,
     Jsonrpc,
-    RpcV2,
 }
 
 impl OutputMode {
     pub const fn is_rpc(self) -> bool {
-        matches!(self, Self::Rpc | Self::Jsonrpc | Self::RpcV2)
+        matches!(self, Self::Rpc | Self::Jsonrpc)
     }
 }
 

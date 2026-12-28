@@ -1,7 +1,7 @@
 //! Isolated legacy `pi-rpc` v1 envelope translator for stdio `--mode rpc` ecosystem compatibility.
 //!
-//! `daemon.sock`, Remote Gateway `WSS /v1/ws`, and stdio `--mode rpc-v2` speak native
-//! [`crate::schema::RpcWireEnvelope`] v2 directly. This module translates legacy flat
+//! `daemon.sock`, Remote Gateway `WSS /v1/ws`, and stdio `--mode jsonrpc` speak unified
+//! JSON-RPC 2.0 ([`crate::jsonrpc`]). This module translates legacy flat
 //! `{"type": "<cmd>", "id": ...}` frames into [`RpcRequest`] and projects [`RpcResponse`] /
 //! [`RpcEventFrame`] back into v1 wire JSON objects for legacy Pi `--mode rpc` clients.
 
@@ -14,12 +14,11 @@ use crate::schema::{
     RpcResponse, RpcStreamEvent, RpcWireError,
 };
 
-/// Selects unified JSON-RPC 2.0 framing, transitional v2 framing, or legacy v1 compat.
+/// Selects unified JSON-RPC 2.0 framing or legacy `--mode rpc` v1 compat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RpcProtocolMode {
     #[default]
     JsonRpc,
-    V2,
     V1Compat,
 }
 

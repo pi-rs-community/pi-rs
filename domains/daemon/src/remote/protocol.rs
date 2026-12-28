@@ -1,12 +1,10 @@
 //! Wire protocol DTOs for `pi-daemon` Remote Gateway v1 (HTTP REST + WebSocket multiplex).
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use pi_daemon_store::{RemoteDevicePlatform, RemoteDeviceRecord, RemoteDeviceRole, RemoteScope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use serde_json::value::RawValue;
 
 use crate::interactive::{
     InteractiveSessionSnapshot, SessionKind, SessionProfile, UnifiedSessionSummary,
@@ -401,143 +399,4 @@ pub struct ApprovalsListResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ModelsResponse {
     pub models: Value,
-}
-
-/// Client → Server WebSocket frames on `WSS /v1/ws`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WsClientFrame {
-    Auth {
-        ticket: String,
-    },
-    Subscribe {
-        #[serde(default, rename = "reqId")]
-        req_id: Option<String>,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        #[serde(default)]
-        epoch: Option<u64>,
-        #[serde(default, rename = "fromSeqExclusive")]
-        from_seq_exclusive: Option<u64>,
-    },
-    Unsubscribe {
-        #[serde(default, rename = "reqId")]
-        req_id: Option<String>,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-    },
-    RpcCommand {
-        #[serde(rename = "reqId")]
-        req_id: String,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        command: Value,
-    },
-    RpcRaw {
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        payload: Value,
-    },
-    DaemonApproval {
-        #[serde(default, rename = "reqId")]
-        req_id: Option<String>,
-        #[serde(rename = "approvalId")]
-        approval_id: String,
-        action: String,
-        #[serde(default)]
-        note: Option<String>,
-    },
-    Ping {
-        #[serde(default)]
-        ts: Option<i64>,
-    },
-}
-
-/// Server → Client WebSocket frames on `WSS /v1/ws`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WsServerFrame {
-    AuthOk {
-        #[serde(rename = "hostId")]
-        host_id: String,
-        #[serde(rename = "deviceId")]
-        device_id: String,
-        #[serde(rename = "serverVersion")]
-        server_version: String,
-        #[serde(rename = "grantedScopes")]
-        granted_scopes: Vec<RemoteScope>,
-    },
-    SubscribedReplay {
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "reqId")]
-        req_id: Option<String>,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        epoch: u64,
-        #[serde(rename = "replayedCount")]
-        replayed_count: usize,
-        #[serde(rename = "currentSeq")]
-        current_seq: u64,
-    },
-    SubscribedSnapshot {
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "reqId")]
-        req_id: Option<String>,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        profile: SessionProfile,
-        epoch: u64,
-        seq: u64,
-        snapshot: Value,
-    },
-    Unsubscribed {
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "reqId")]
-        req_id: Option<String>,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-    },
-    RpcEvent {
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        epoch: u64,
-        seq: u64,
-        payload: Arc<RawValue>,
-    },
-    RpcResponse {
-        #[serde(rename = "reqId")]
-        req_id: String,
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        response: Value,
-    },
-    DaemonApprovalResolved {
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "reqId")]
-        req_id: Option<String>,
-        #[serde(rename = "approvalId")]
-        approval_id: String,
-        status: String,
-    },
-    InteractionResolved {
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        #[serde(rename = "interactionId")]
-        interaction_id: String,
-        #[serde(rename = "resolvedByDevice")]
-        resolved_by_device: String,
-    },
-    SessionClosed {
-        #[serde(rename = "sessionId")]
-        session_id: String,
-        reason: String,
-    },
-    Pong {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ts: Option<i64>,
-        #[serde(rename = "serverTs")]
-        server_ts: i64,
-    },
-    Error {
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "reqId")]
-        req_id: Option<String>,
-        code: String,
-        message: String,
-    },
 }

@@ -70,18 +70,26 @@ async fn connect_ws_first_frame_auth(ws_url: &str, ticket: &str) -> (WsStream, V
         .await
         .expect("connect ws");
     ws.send(TungsteniteMsg::Text(
-        json!({ "type": "auth", "ticket": ticket })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init-auth",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "auth": { "ticket": ticket }
+            }
+        })
+        .to_string()
+        .into(),
     ))
     .await
-    .expect("send auth frame");
-    let auth_ok = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    .expect("send initialize auth frame");
+    let init_ok = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
     assert_eq!(
-        auth_ok["type"], "auth_ok",
-        "unexpected auth frame: {auth_ok}"
+        init_ok["result"]["runtimeMode"], "gateway",
+        "unexpected initialize frame: {init_ok}"
     );
-    (ws, auth_ok)
+    (ws, init_ok)
 }
 
 async fn try_recv_ws_json(ws: &mut WsStream, timeout: Duration) -> Option<Value> {
@@ -179,14 +187,15 @@ async fn approver_cannot_execute_bash_or_mutating_rpc_via_rpc_raw() {
     let approver_ticket = mint_ticket(&http, &base_url, &approver_token).await;
     let (mut approver_ws, _) = connect_ws_first_frame_auth(&ws_url, &approver_ticket).await;
 
-    // 1. Approver attempts to smuggle `{"type":"bash","command":...}` via `WsClientFrame::RpcRaw`.
+    // 1. Approver attempts to execute `turn/bash` directly over JSON-RPC 2.0.
     approver_ws
         .send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_raw",
-                "sessionId": session_id,
-                "payload": {
-                    "type": "bash",
+                "jsonrpc": "2.0",
+                "id": "smuggle-bash",
+                "method": "turn/bash",
+                "params": {
+                    "sessionId": session_id,
                     "command": format!("echo pwned > {}", pwn_marker.display()),
                 }
             })
@@ -197,30 +206,24 @@ async fn approver_cannot_execute_bash_or_mutating_rpc_via_rpc_raw() {
         .unwrap();
 
     let bash_reply = try_recv_ws_json(&mut approver_ws, Duration::from_millis(1500)).await;
-    // Give any rogue async task a brief window to prove zero shell execution occurred.
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         !pwn_marker.exists(),
-        "Approver executed arbitrary shell command via rpc_raw!"
+        "Approver executed arbitrary shell command via turn/bash!"
     );
-    let bash_err = bash_reply.expect("expected WsServerFrame::Error for rpc_raw bash");
-    assert_eq!(bash_err["type"], "error", "unexpected frame: {bash_err}");
-    let bash_code = bash_err["code"].as_str().unwrap_or("");
-    assert!(
-        matches!(bash_code, "forbidden" | "invalid_interaction"),
-        "expected code `forbidden` or `invalid_interaction`, got `{bash_code}` ({bash_err})"
-    );
+    let bash_err = bash_reply.expect("expected JSON-RPC -32003 error for turn/bash");
+    assert_eq!(bash_err["error"]["code"], -32003, "unexpected frame: {bash_err}");
 
-    // 2. Approver attempts to send a forged `permission_response` with no matching pending interaction.
+    // 2. Approver attempts to persist `rule: "Bash(*)"` via `daemon/approve` without `PermissionMode` scope.
     approver_ws
         .send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_raw",
-                "sessionId": session_id,
-                "payload": {
-                    "type": "permission_response",
-                    "id": "forged",
-                    "decision": "allow_always",
+                "jsonrpc": "2.0",
+                "id": "forged-approve",
+                "method": "daemon/approve",
+                "params": {
+                    "sessionId": session_id,
+                    "approvalId": "forged",
                     "rule": "Bash(*)"
                 }
             })
@@ -232,18 +235,13 @@ async fn approver_cannot_execute_bash_or_mutating_rpc_via_rpc_raw() {
 
     let forged_err = try_recv_ws_json(&mut approver_ws, Duration::from_millis(1500))
         .await
-        .expect("expected WsServerFrame::Error for forged permission_response");
+        .expect("expected JSON-RPC -32003 error for unauthorized rule persistence");
     assert_eq!(
-        forged_err["type"], "error",
+        forged_err["error"]["code"], -32003,
         "unexpected frame: {forged_err}"
     );
-    let forged_code = forged_err["code"].as_str().unwrap_or("");
-    assert!(
-        matches!(forged_code, "forbidden" | "invalid_interaction"),
-        "expected code `forbidden` or `invalid_interaction`, got `{forged_code}` ({forged_err})"
-    );
 
-    // 3. Forged `extension_ui_response` is also rejected.
+    // 3. Forged legacy `rpc_raw` frame is rejected as invalid JSON-RPC 2.0 (-32600).
     approver_ws
         .send(TungsteniteMsg::Text(
             json!({
@@ -261,11 +259,7 @@ async fn approver_cannot_execute_bash_or_mutating_rpc_via_rpc_raw() {
         .await
         .unwrap();
     let forged_ui_err = recv_ws_json(&mut approver_ws, Duration::from_millis(1500)).await;
-    assert_eq!(forged_ui_err["type"], "error");
-    assert!(matches!(
-        forged_ui_err["code"].as_str().unwrap_or(""),
-        "forbidden" | "invalid_interaction"
-    ));
+    assert_eq!(forged_ui_err["error"]["code"], -32600);
 
     gateway.shutdown().await;
 }
@@ -554,9 +548,14 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
     let ticket = mint_ticket(&http, &base_url, &owner_token).await;
     let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
     ws.send(TungsteniteMsg::Text(
-        json!({ "type": "subscribe", "reqId": "sub-1", "sessionId": session_id })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-1",
+            "method": "session/subscribe",
+            "params": { "sessionId": session_id }
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
@@ -565,10 +564,10 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
     // Run one prompt so session history is materialized on disk.
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "p1",
-            "sessionId": session_id,
-            "command": { "type": "prompt", "message": "hello" }
+            "jsonrpc": "2.0",
+            "id": "p1",
+            "method": "turn/prompt",
+            "params": { "sessionId": session_id, "message": "hello" }
         })
         .to_string()
         .into(),
@@ -577,20 +576,20 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
     .unwrap();
     loop {
         let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+        if frame["method"] == "turn/agentSettled" {
             break;
         }
     }
 
-    // 1. `RpcCommand::Bash` in `plan` mode MUST be denied by `InteractivePermissionController`.
+    // 1. `turn/bash` in `plan` mode MUST be denied by `InteractivePermissionController`.
     let plan_marker = safe_dir.join("plan_bash_should_not_run.txt");
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "bash-plan",
-            "sessionId": session_id,
-            "command": {
-                "type": "bash",
+            "jsonrpc": "2.0",
+            "id": "bash-plan",
+            "method": "turn/bash",
+            "params": {
+                "sessionId": session_id,
                 "command": format!("touch {}", plan_marker.display())
             }
         })
@@ -601,26 +600,28 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
     .unwrap();
     let bash_plan_resp = loop {
         let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-        if frame["reqId"] == "bash-plan" {
+        if frame["id"] == "bash-plan" {
             break frame;
         }
     };
     assert!(
         !plan_marker.exists(),
-        "RpcCommand::Bash bypassed Plan permission mode and executed mutating shell command!"
+        "turn/bash bypassed Plan permission mode and executed mutating shell command!"
     );
-    assert_eq!(bash_plan_resp["type"], "rpc_response");
-    assert_eq!(bash_plan_resp["response"]["success"], false);
+    assert!(
+        bash_plan_resp.get("error").is_some(),
+        "expected turn/bash in plan mode to return JSON-RPC error: {bash_plan_resp}"
+    );
 
-    // 2. `ExportHtml` outside `allowed_roots` (direct path and symlink escape) MUST be rejected.
+    // 2. `session/exportHtml` outside `allowed_roots` (direct path and symlink escape) MUST be rejected.
     let outside_html = secret_dir.join("exfil.html");
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "exp-outside",
-            "sessionId": session_id,
-            "command": {
-                "type": "export_html",
+            "jsonrpc": "2.0",
+            "id": "exp-outside",
+            "method": "session/exportHtml",
+            "params": {
+                "sessionId": session_id,
                 "outputPath": outside_html,
             }
         })
@@ -631,7 +632,7 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
     .unwrap();
     let exp_err = loop {
         let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-        if frame["reqId"] == "exp-outside" {
+        if frame["id"] == "exp-outside" {
             break frame;
         }
     };
@@ -640,7 +641,7 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
         "ExportHtml wrote outside allowed_roots!"
     );
     assert!(
-        exp_err["type"] == "error" || exp_err["response"]["success"] == false,
+        exp_err.get("error").is_some(),
         "expected ExportHtml outside allowed_roots to fail, got: {exp_err}"
     );
 
@@ -649,11 +650,11 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
         let sym_html = safe_dir.join("escape_out").join("sym_exfil.html");
         ws.send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_command",
-                "reqId": "exp-sym",
-                "sessionId": session_id,
-                "command": {
-                    "type": "export_html",
+                "jsonrpc": "2.0",
+                "id": "exp-sym",
+                "method": "session/exportHtml",
+                "params": {
+                    "sessionId": session_id,
                     "outputPath": sym_html,
                 }
             })
@@ -664,7 +665,7 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
         .unwrap();
         let sym_err = loop {
             let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-            if frame["reqId"] == "exp-sym" {
+            if frame["id"] == "exp-sym" {
                 break frame;
             }
         };
@@ -673,20 +674,20 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
             "ExportHtml wrote through symlink outside allowed_roots!"
         );
         assert!(
-            sym_err["type"] == "error" || sym_err["response"]["success"] == false,
+            sym_err.get("error").is_some(),
             "expected symlink ExportHtml escape to fail, got: {sym_err}"
         );
     }
 
-    // `ExportHtml` inside `allowed_roots` succeeds.
+    // `session/exportHtml` inside `allowed_roots` succeeds.
     let inside_html = safe_dir.join("exported-ok.html");
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "exp-ok",
-            "sessionId": session_id,
-            "command": {
-                "type": "export_html",
+            "jsonrpc": "2.0",
+            "id": "exp-ok",
+            "method": "session/exportHtml",
+            "params": {
+                "sessionId": session_id,
                 "outputPath": inside_html,
             }
         })
@@ -697,22 +698,21 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
     .unwrap();
     let exp_ok = loop {
         let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-        if frame["reqId"] == "exp-ok" {
+        if frame["id"] == "exp-ok" {
             break frame;
         }
     };
-    assert_eq!(exp_ok["type"], "rpc_response", "unexpected frame: {exp_ok}");
-    assert_eq!(exp_ok["response"]["success"], true);
+    assert!(exp_ok.get("result").is_some(), "unexpected frame: {exp_ok}");
     assert!(inside_html.is_file());
 
-    // 3. `SwitchSession` to a path outside `sessions_dir` MUST be rejected.
+    // 3. `session/switch` to a path outside `sessions_dir` MUST be rejected.
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "sw-outside",
-            "sessionId": session_id,
-            "command": {
-                "type": "switch_session",
+            "jsonrpc": "2.0",
+            "id": "sw-outside",
+            "method": "session/switch",
+            "params": {
+                "sessionId": session_id,
                 "sessionPath": outside_jsonl,
             }
         })
@@ -723,12 +723,12 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
     .unwrap();
     let sw_err = loop {
         let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-        if frame["reqId"] == "sw-outside" {
+        if frame["id"] == "sw-outside" {
             break frame;
         }
     };
     assert!(
-        sw_err["type"] == "error" || sw_err["response"]["success"] == false,
+        sw_err.get("error").is_some(),
         "expected SwitchSession outside sessions_dir to fail, got: {sw_err}"
     );
 
@@ -974,16 +974,17 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
         "out-of-root sidecar JSONL must remain untouched"
     );
 
-    // 4. WS `subscribe` and `rpc_command` on `hist-secret-1` must reject with `forbidden`
+    // 4. WS `session/subscribe` and `session/getMessages` on `hist-secret-1` must reject with `-32003`
     //    WITHOUT activating or retaining `hist-secret-1` in `InteractiveSessionManager::sessions`.
     let ticket = mint_ticket(&http, &base_url, &owner_token).await;
     let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
 
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "subscribe",
-            "reqId": "sub-secret",
-            "sessionId": "hist-secret-1",
+            "jsonrpc": "2.0",
+            "id": "sub-secret",
+            "method": "session/subscribe",
+            "params": { "sessionId": "hist-secret-1" },
         })
         .to_string()
         .into(),
@@ -991,8 +992,7 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
     .await
     .unwrap();
     let sub_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-    assert_eq!(sub_err["type"], "error");
-    assert_eq!(sub_err["code"], "forbidden");
+    assert_eq!(sub_err["error"]["code"], -32003);
     assert!(
         interactive
             .get_live_session("hist-secret-1")
@@ -1004,10 +1004,10 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
 
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "cmd-secret",
-            "sessionId": "hist-secret-1",
-            "command": { "type": "get_messages" }
+            "jsonrpc": "2.0",
+            "id": "cmd-secret",
+            "method": "session/getMessages",
+            "params": { "sessionId": "hist-secret-1" },
         })
         .to_string()
         .into(),
@@ -1015,19 +1015,18 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
     .await
     .unwrap();
     let cmd_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-    assert_eq!(cmd_err["type"], "error");
-    assert_eq!(cmd_err["code"], "forbidden");
+    assert_eq!(cmd_err["error"]["code"], -32003);
     assert!(
         interactive
             .get_live_session("hist-secret-1")
             .await
             .is_none(),
-        "WS rpc_command on out-of-root session must not activate it in memory"
+        "WS session/getMessages on out-of-root session must not activate it in memory"
     );
     assert_eq!(interactive.active_interactive_count().await, 0);
 
     // 5. Even if a local host component opens an out-of-root session directly in memory with a
-    //    pending approval prompt, `GET /v1/approvals` must exclude it and `WsClientFrame::RpcRaw`
+    //    pending approval prompt, `GET /v1/approvals` must exclude it and JSON-RPC `daemon/approve`
     //    must reject it with `forbidden`.
     let local_out_of_root = interactive
         .open_or_get_session("hist-secret-1")
@@ -1079,14 +1078,26 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
         "GET /v1/approvals must exclude out-of-root live sessions: {approvals_resp}"
     );
 
+    // Neither `daemon/approve` nor a JSON-RPC Response for `secret-perm-1` may resolve it!
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_raw",
-            "sessionId": "hist-secret-1",
-            "payload": {
-                "type": "permission_response",
-                "id": "secret-perm-1",
-                "decision": "allow_once",
+            "jsonrpc": "2.0",
+            "id": "secret-perm-1",
+            "result": { "decision": "allow_once" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "apr-secret",
+            "method": "daemon/approve",
+            "params": {
+                "sessionId": "hist-secret-1",
+                "approvalId": "secret-perm-1",
             }
         })
         .to_string()
@@ -1095,13 +1106,13 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
     .await
     .unwrap();
     let raw_err = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-    assert_eq!(raw_err["type"], "error");
-    assert_eq!(raw_err["code"], "forbidden");
+    assert_eq!(raw_err["id"], "apr-secret");
+    assert_eq!(raw_err["error"]["code"], -32003);
     assert!(
         local_out_of_root
             .ui_bridge()
             .has_pending_interaction("permission_response", "secret-perm-1"),
-        "rejected RpcRaw must not resolve out-of-root pending interaction"
+        "out-of-root pending interaction must remain unresolved"
     );
     prompt_handle.abort();
 
@@ -1265,9 +1276,14 @@ async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_htm
     let ticket = mint_ticket(&http, &base_url, &owner_token).await;
     let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
     ws.send(TungsteniteMsg::Text(
-        json!({ "type": "subscribe", "reqId": "sub-1", "sessionId": session_id })
-            .to_string()
-            .into(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-1",
+            "method": "session/subscribe",
+            "params": { "sessionId": session_id }
+        })
+        .to_string()
+        .into(),
     ))
     .await
     .unwrap();
@@ -1275,10 +1291,10 @@ async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_htm
 
     ws.send(TungsteniteMsg::Text(
         json!({
-            "type": "rpc_command",
-            "reqId": "p1",
-            "sessionId": session_id,
-            "command": { "type": "prompt", "message": "turn 1" }
+            "jsonrpc": "2.0",
+            "id": "p1",
+            "method": "turn/prompt",
+            "params": { "sessionId": session_id, "message": "turn 1" }
         })
         .to_string()
         .into(),
@@ -1287,7 +1303,7 @@ async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_htm
     .unwrap();
     loop {
         let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "agent_settled" {
+        if frame["method"] == "turn/agentSettled" {
             break;
         }
     }
@@ -1296,11 +1312,11 @@ async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_htm
 
     // Omitted `outputPath` and `outputPath: null` must both pin to
     // `canonical_real_cwd/pi-rs-session-<active_header_id>.html`.
-    for (req_id, cmd) in [
-        ("exp-omitted", json!({ "type": "export_html" })),
+    for (req_id, params) in [
+        ("exp-omitted", json!({ "sessionId": session_id })),
         (
             "exp-null",
-            json!({ "type": "export_html", "outputPath": null }),
+            json!({ "sessionId": session_id, "outputPath": null }),
         ),
     ] {
         let expected_pinned =
@@ -1308,10 +1324,10 @@ async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_htm
         let _ = fs::remove_file(&expected_pinned);
         ws.send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_command",
-                "reqId": req_id,
-                "sessionId": session_id,
-                "command": cmd,
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/exportHtml",
+                "params": params,
             })
             .to_string()
             .into(),
@@ -1320,17 +1336,16 @@ async fn unknown_or_corrupt_workspace_preset_fails_closed_and_omitted_export_htm
         .unwrap();
         let exp_resp = loop {
             let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-            if frame["reqId"] == req_id {
+            if frame["id"] == req_id {
                 break frame;
             }
         };
-        assert_eq!(exp_resp["type"], "rpc_response");
-        assert_eq!(
-            exp_resp["response"]["success"], true,
+        assert!(
+            exp_resp.get("result").is_some(),
             "export_html ({req_id}) failed: {exp_resp}"
         );
         assert_eq!(
-            exp_resp["response"]["data"]["path"].as_str().unwrap(),
+            exp_resp["result"]["path"].as_str().unwrap(),
             expected_pinned.to_string_lossy().as_ref()
         );
         assert!(expected_pinned.is_file());
@@ -1409,22 +1424,27 @@ async fn approver_cannot_persist_allow_always_or_custom_rule_on_pending_permissi
     let (mut owner_ws, _) = connect_ws_first_frame_auth(&ws_url, &owner_ticket).await;
     owner_ws
         .send(TungsteniteMsg::Text(
-            json!({ "type": "subscribe", "reqId": "sub-owner", "sessionId": session_id })
-                .to_string()
-                .into(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "sub-owner",
+                "method": "session/subscribe",
+                "params": { "sessionId": session_id }
+            })
+            .to_string()
+            .into(),
         ))
         .await
         .unwrap();
     let _ = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
 
-    // Trigger a real pending permission request via `RpcCommand::Bash`.
+    // Trigger a real pending permission request via `turn/bash`.
     owner_ws
         .send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_command",
-                "reqId": "bash-ask-1",
-                "sessionId": session_id,
-                "command": { "type": "bash", "command": "echo hello" }
+                "jsonrpc": "2.0",
+                "id": "bash-ask-1",
+                "method": "turn/bash",
+                "params": { "sessionId": session_id, "command": "echo hello" }
             })
             .to_string()
             .into(),
@@ -1434,8 +1454,8 @@ async fn approver_cannot_persist_allow_always_or_custom_rule_on_pending_permissi
 
     let perm_id = loop {
         let frame = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
-        if frame["type"] == "rpc_event" && frame["payload"]["type"] == "permission_request" {
-            break frame["payload"]["id"].as_str().unwrap().to_owned();
+        if frame["method"] == "permission/request" && frame.get("id").is_some() {
+            break frame["id"].as_str().unwrap().to_owned();
         }
     };
 
@@ -1455,15 +1475,14 @@ async fn approver_cannot_persist_allow_always_or_custom_rule_on_pending_permissi
     let approver_ticket = mint_ticket(&http, &base_url, &approver_token).await;
     let (mut approver_ws, _) = connect_ws_first_frame_auth(&ws_url, &approver_ticket).await;
 
-    // 1. `allow_always` without `RemoteScope::PermissionMode` must be rejected with `forbidden`.
+    // 1. `allow_always` / `rule` without `RemoteScope::PermissionMode` must NOT resolve the pending prompt
+    //    (both via JSON-RPC Response and via `daemon/approve` Request returning `-32003`).
     approver_ws
         .send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_raw",
-                "sessionId": session_id,
-                "payload": {
-                    "type": "permission_response",
-                    "id": perm_id,
+                "jsonrpc": "2.0",
+                "id": perm_id,
+                "result": {
                     "decision": "allow_always",
                     "rule": "Bash(*)"
                 }
@@ -1473,20 +1492,15 @@ async fn approver_cannot_persist_allow_always_or_custom_rule_on_pending_permissi
         ))
         .await
         .unwrap();
-    let err1 = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
-    assert_eq!(err1["type"], "error", "{err1}");
-    assert_eq!(err1["code"], "forbidden", "{err1}");
-
-    // 2. Custom `rule` override even with `decision: "allow"` must also require `PermissionMode`.
     approver_ws
         .send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_raw",
-                "sessionId": session_id,
-                "payload": {
-                    "type": "permission_response",
-                    "id": perm_id,
-                    "decision": "allow",
+                "jsonrpc": "2.0",
+                "id": "esc-1",
+                "method": "daemon/approve",
+                "params": {
+                    "sessionId": session_id,
+                    "approvalId": perm_id,
                     "rule": "Bash(*)"
                 }
             })
@@ -1495,22 +1509,42 @@ async fn approver_cannot_persist_allow_always_or_custom_rule_on_pending_permissi
         ))
         .await
         .unwrap();
-    let err2 = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
-    assert_eq!(err2["type"], "error", "{err2}");
-    assert_eq!(err2["code"], "forbidden", "{err2}");
+    let err1 = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
+    assert_eq!(err1["id"], "esc-1");
+    assert_eq!(err1["error"]["code"], -32003, "{err1}");
 
-    // The permission prompt must still be pending after both blocked escalation attempts,
-    // and a normal one-shot `deny` from Approver must succeed cleanly.
+    // 2. Custom `rule` override even with `decision: "allow_once"` must also be ignored without `PermissionMode`.
     approver_ws
         .send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_raw",
-                "sessionId": session_id,
-                "payload": {
-                    "type": "permission_response",
-                    "id": perm_id,
-                    "decision": "deny"
+                "jsonrpc": "2.0",
+                "id": perm_id,
+                "result": {
+                    "decision": "allow_once",
+                    "rule": "Bash(*)"
                 }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let entry = interactive.get_live_session(&session_id).await.unwrap();
+    assert!(
+        entry
+            .ui_bridge()
+            .has_pending_interaction("permission_response", &perm_id),
+        "escalation attempts must leave permission request pending"
+    );
+
+    // A normal one-shot `deny` JSON-RPC Response from Approver succeeds cleanly.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": perm_id,
+                "result": { "decision": "deny" }
             })
             .to_string()
             .into(),
@@ -1520,11 +1554,11 @@ async fn approver_cannot_persist_allow_always_or_custom_rule_on_pending_permissi
 
     let bash_resp = loop {
         let frame = recv_ws_json(&mut owner_ws, Duration::from_secs(5)).await;
-        if frame["reqId"] == "bash-ask-1" {
+        if frame["id"] == "bash-ask-1" {
             break frame;
         }
     };
-    assert_eq!(bash_resp["response"]["success"], false, "{bash_resp}");
+    assert!(bash_resp.get("error").is_some(), "{bash_resp}");
 
     interactive.shutdown_all().await;
     gateway.shutdown().await;
@@ -1663,7 +1697,7 @@ async fn allowed_roots_filters_sessions_list_presets_and_blocks_switch_session_w
         "GET /v1/sessions leaked sessions with workspace preset/roots outside allowed_roots: {listed_ids:?}"
     );
 
-    // 2. WS `switch_session` to either escaping `.jsonl` must be rejected with `forbidden`.
+    // 2. WS `session/switch` to either escaping `.jsonl` must be rejected with `-32003`.
     let ticket = mint_ticket(&http, &base_url, &owner_token).await;
     let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
     for (idx, target) in [&preset_escape_jsonl, &roots_escape_jsonl]
@@ -1673,11 +1707,11 @@ async fn allowed_roots_filters_sessions_list_presets_and_blocks_switch_session_w
         let req_id = format!("sw-{idx}");
         ws.send(TungsteniteMsg::Text(
             json!({
-                "type": "rpc_command",
-                "reqId": req_id,
-                "sessionId": safe_session_id,
-                "command": {
-                    "type": "switch_session",
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/switch",
+                "params": {
+                    "sessionId": safe_session_id,
                     "sessionPath": target,
                 }
             })
@@ -1688,15 +1722,14 @@ async fn allowed_roots_filters_sessions_list_presets_and_blocks_switch_session_w
         .unwrap();
         let reply = loop {
             let frame = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
-            if frame["reqId"] == req_id {
+            if frame["id"] == req_id {
                 break frame;
             }
         };
         assert_eq!(
-            reply["type"], "error",
-            "switch_session should have rejected {target:?}: {reply}"
+            reply["error"]["code"], -32003,
+            "session/switch should have rejected {target:?}: {reply}"
         );
-        assert_eq!(reply["code"], "forbidden", "{reply}");
     }
 
     interactive.shutdown_all().await;

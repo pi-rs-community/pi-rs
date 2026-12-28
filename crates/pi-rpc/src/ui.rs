@@ -22,9 +22,7 @@ use crate::jsonrpc::{
 use crate::output::RpcOutput;
 use crate::queue::DEFAULT_RPC_QUEUE_MAX_BYTES;
 use crate::raw_frame::{DecodedRpcFrame, RawRpcCodec, RawRpcReader};
-use crate::schema::{
-    RpcCommand, RpcEventFrame, RpcPermissionDecision, RpcRequest, RpcStreamEvent, RpcWireEnvelope,
-};
+use crate::schema::{RpcEventFrame, RpcPermissionDecision, RpcStreamEvent};
 use crate::v1_compat::RpcProtocolMode;
 
 enum AnswerKind {
@@ -406,24 +404,6 @@ impl InteractiveApprovalPrompt for RpcUiBridge {
                         .map_err(|e| e.to_string())?;
                     self.output.emit_raw(bytes).await
                 }
-                RpcProtocolMode::V2 => {
-                    let (session_id, epoch) = self.events.current_session_identity();
-                    let seq = self.events.next_seq();
-                    self.output
-                        .enqueue_v2_event(RpcEventFrame {
-                            session_id,
-                            epoch,
-                            seq,
-                            event: RpcStreamEvent::PermissionRequest {
-                                request_id: Arc::from(id.as_str()),
-                                tool_name: request.tool_name.clone(),
-                                summary: request.summary.clone(),
-                                payload,
-                            },
-                        })
-                        .await?;
-                    self.output.flush().await
-                }
                 RpcProtocolMode::V1Compat => self.output.emit(payload).await,
             }
         };
@@ -565,24 +545,6 @@ impl PluginUiBridge for RpcUiBridge {
                         .map_err(|e| e.to_string())?;
                     self.output.emit_raw(bytes).await
                 }
-                RpcProtocolMode::V2 => {
-                    let (session_id, epoch) = self.events.current_session_identity();
-                    let seq = self.events.next_seq();
-                    let method = request["method"].as_str().unwrap_or("dialog").to_owned();
-                    self.output
-                        .enqueue_v2_event(RpcEventFrame {
-                            session_id,
-                            epoch,
-                            seq,
-                            event: RpcStreamEvent::UiRequest {
-                                request_id: Arc::from(id.as_str()),
-                                method,
-                                payload: request,
-                            },
-                        })
-                        .await?;
-                    self.output.flush().await
-                }
                 RpcProtocolMode::V1Compat => self.output.emit(request).await,
             }
         };
@@ -634,10 +596,7 @@ impl PluginUiBridge for RpcUiBridge {
     }
 
     fn notification(&self, notification: UiNotification) -> Result<bool, String> {
-        if matches!(
-            self.output.protocol_mode(),
-            RpcProtocolMode::JsonRpc | RpcProtocolMode::V2
-        ) {
+        if self.output.protocol_mode() == RpcProtocolMode::JsonRpc {
             self.events.drain_pending()?;
             let (session_id, epoch) = self.events.current_session_identity();
             let seq = self.events.next_seq();
@@ -718,7 +677,6 @@ pub struct RpcConnection {
 
 pub(crate) enum RpcInput {
     Frame(DecodedRpcFrame),
-    V2Request(RpcRequest),
     JsonRpc(IncomingJsonRpc),
     Invalid(String),
 }
@@ -773,9 +731,9 @@ impl RpcChannelReceiver {
 }
 
 impl RpcConnection {
-    /// Opens a native `pi-rpc` v2 stdio connection (used by `--mode rpc-v2` / `--rpc-v2`).
+    /// Opens a native JSON-RPC 2.0 stdio connection.
     pub fn stdio() -> Self {
-        Self::stdio_with_mode(RpcProtocolMode::V2)
+        Self::stdio_with_mode(RpcProtocolMode::JsonRpc)
     }
 
     /// Opens a legacy pi-rpc v1 stdio connection (default for `--mode rpc`).
@@ -821,26 +779,6 @@ impl RpcConnection {
         Self::with_reader(
             reader,
             RpcOutput::with_writer_and_budget(writer, max_bytes, RpcProtocolMode::JsonRpc),
-        )
-    }
-
-    /// Creates a native `pi-rpc` v2 connection over arbitrary async byte streams.
-    pub fn from_io_v2(
-        reader: impl AsyncBufRead + Unpin + Send + 'static,
-        writer: impl AsyncWrite + Unpin + Send + 'static,
-    ) -> Self {
-        Self::from_io_v2_with_budget(reader, writer, DEFAULT_RPC_QUEUE_MAX_BYTES)
-    }
-
-    /// Creates a native `pi-rpc` v2 connection with an explicit outbound queue byte budget.
-    pub fn from_io_v2_with_budget(
-        reader: impl AsyncBufRead + Unpin + Send + 'static,
-        writer: impl AsyncWrite + Unpin + Send + 'static,
-        max_bytes: usize,
-    ) -> Self {
-        Self::with_reader(
-            reader,
-            RpcOutput::with_writer_and_budget(writer, max_bytes, RpcProtocolMode::V2),
         )
     }
 
@@ -891,7 +829,6 @@ impl RpcConnection {
         let reader = tokio::spawn(async move {
             match mode {
                 RpcProtocolMode::JsonRpc => read_input_jsonrpc(reader, &reading, sender).await,
-                RpcProtocolMode::V2 => read_input_v2(reader, &reading, sender).await,
                 RpcProtocolMode::V1Compat => read_input(reader, &reading, sender).await,
             }
             reading.close();
@@ -990,71 +927,6 @@ async fn read_input_jsonrpc(
             }
             other => {
                 if commands.send(Ok(RpcInput::JsonRpc(other))).is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-async fn read_input_v2(
-    mut reader: impl AsyncBufRead + Unpin,
-    bridge: &RpcUiBridge,
-    commands: mpsc::UnboundedSender<Result<RpcInput, String>>,
-) {
-    loop {
-        let line = match read_bounded_line(&mut reader, DEFAULT_RPC_QUEUE_MAX_BYTES).await {
-            Ok(Some(line)) => line,
-            Ok(None) => return,
-            Err(error) => {
-                let _ = commands.send(Err(error.to_string()));
-                return;
-            }
-        };
-        if line.iter().all(|b| b.is_ascii_whitespace()) {
-            continue;
-        }
-        match serde_json::from_slice::<RpcWireEnvelope>(&line) {
-            Ok(RpcWireEnvelope::Request(req)) => {
-                match &req.command {
-                    RpcCommand::UiResponse { request_id, value } => {
-                        bridge.answer_v2_ui_response(request_id.as_ref(), value);
-                        continue;
-                    }
-                    RpcCommand::PermissionResponse {
-                        request_id,
-                        decision,
-                    } => {
-                        bridge.answer_v2_permission_response(request_id.as_ref(), decision.clone());
-                        continue;
-                    }
-                    RpcCommand::Abort {} => {
-                        bridge.cancel_pending();
-                    }
-                    _ => {}
-                }
-                if commands.send(Ok(RpcInput::V2Request(req))).is_err() {
-                    return;
-                }
-            }
-            Ok(_) => {
-                if commands
-                    .send(Ok(RpcInput::Invalid(
-                        "expected pi-rpc v2 request envelope (`{\"frame\":\"request\",...}`)"
-                            .to_owned(),
-                    )))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Err(error) => {
-                if commands
-                    .send(Ok(RpcInput::Invalid(format!(
-                        "failed to parse pi-rpc v2 frame: {error}"
-                    ))))
-                    .is_err()
-                {
                     return;
                 }
             }
@@ -1739,7 +1611,6 @@ mod tests {
         let inbound = connection.commands.recv().await.unwrap().unwrap();
         match inbound {
             RpcInput::Frame(frame) => assert_eq!(frame.command_type(), "get_state"),
-            RpcInput::V2Request(req) => panic!("unexpected v2 request on v1 channel: {req:?}"),
             RpcInput::JsonRpc(frame) => panic!("unexpected jsonrpc frame on v1 channel: {frame:?}"),
             RpcInput::Invalid(err) => panic!("unexpected invalid frame: {err}"),
         }

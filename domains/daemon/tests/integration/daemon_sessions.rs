@@ -2980,3 +2980,373 @@ async fn displaced_signal_handoff_closes_session_in_owner_manager() {
     );
     runner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() {
+    use futures::{SinkExt, StreamExt};
+    use pi_daemon::{
+        InteractiveSessionManager, RemoteAuthService, RemoteDevicePlatform, RemoteDeviceRole,
+        RemoteGateway, RemoteGatewayConfig,
+    };
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::{Message as WsMsg, client::IntoClientRequest};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    init_git_repo(&repo_dir);
+
+    let mock = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![(
+            "call_write_ws",
+            "write",
+            json!({ "path": "approved_ws.txt", "content": "multi-device ok\n" }),
+        )]),
+        ScriptedTurn::Reply("Completed after JSON-RPC Server Request approval!"),
+    ])
+    .await;
+    write_models_json(&agent_dir, &mock.base_url);
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let now_ms = pi_core::time::unix_timestamp_ms();
+
+    let issue_and_mint = |role: RemoteDeviceRole, label: &str| {
+        let code = auth.issue_pairing_code(role, now_ms).unwrap();
+        let paired = auth
+            .redeem_pairing_code(&code.code, label, RemoteDevicePlatform::Cli, now_ms)
+            .unwrap()
+            .unwrap();
+        let dev = auth
+            .authenticate_bearer(&paired.device_token, now_ms)
+            .unwrap()
+            .unwrap();
+        (paired.device_token, auth.mint_ws_ticket(&dev, now_ms).ticket)
+    };
+
+    type TestWs = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    async fn recv_json(ws: &mut TestWs) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMsg::Text(t))) => return serde_json::from_str(&t).unwrap(),
+                    Some(Ok(WsMsg::Ping(_) | WsMsg::Pong(_))) => continue,
+                    other => panic!("unexpected ws frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for JSON-RPC frame on /v1/ws")
+    }
+
+    // 1. Client A connects WITHOUT subprotocol header, authenticating via `initialize.params.auth.ticket`
+    //    with ZERO legacy `auth_ok` banner frame preceding the `initialize` JSON-RPC Response!
+    let (_token_a, ticket_a) = issue_and_mint(RemoteDeviceRole::Owner, "Owner-Mac");
+    let (mut ws_a, _) = tokio_tungstenite::connect_async(&ws_url).await.unwrap();
+    ws_a.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init-a",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientInfo": { "name": "mac-client", "version": "1.0.0" },
+                "auth": { "ticket": ticket_a }
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let init_a_resp = recv_json(&mut ws_a).await;
+    assert_eq!(init_a_resp["jsonrpc"], "2.0", "first frame must be JSON-RPC 2.0: {init_a_resp}");
+    assert_eq!(init_a_resp["id"], "init-a");
+    assert_eq!(init_a_resp["result"]["runtimeMode"], "gateway");
+
+    // Create interactive session in `default` permission mode over JSON-RPC 2.0.
+    ws_a.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "create-1",
+            "method": "session/create",
+            "params": {
+                "cwd": repo_dir,
+                "permissionMode": "default"
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let created_resp = recv_json(&mut ws_a).await;
+    let session_id = created_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId in session/create")
+        .to_owned();
+
+    // Subscribe Client A (`mode: "snapshot"`).
+    ws_a.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-a",
+            "method": "session/subscribe",
+            "params": { "sessionId": session_id }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sub_a_resp = recv_json(&mut ws_a).await;
+    assert_eq!(sub_a_resp["result"]["mode"], "snapshot");
+    let epoch = sub_a_resp["result"]["epoch"].as_u64().unwrap();
+    let initial_seq = sub_a_resp["result"]["seq"].as_u64().unwrap();
+
+    // 2. Client B (Owner-iPhone) connects via `Sec-WebSocket-Protocol: pi-ticket.<t>`, handshakes,
+    //    and subscribes to the SAME session.
+    let (_token_b, ticket_b) = issue_and_mint(RemoteDeviceRole::Owner, "Owner-iPhone");
+    let mut req_b = ws_url.as_str().into_client_request().unwrap();
+    req_b.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("pi-ticket.{ticket_b}").parse().unwrap(),
+    );
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(req_b).await.unwrap();
+    ws_b.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init-b",
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let init_b_resp = recv_json(&mut ws_b).await;
+    assert_eq!(init_b_resp["id"], "init-b");
+
+    ws_b.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-b",
+            "method": "session/subscribe",
+            "params": { "sessionId": session_id }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let sub_b_resp = recv_json(&mut ws_b).await;
+    assert_eq!(sub_b_resp["result"]["mode"], "snapshot");
+
+    // 3. Client C (Observer read-only device) connects and verifies `-32003` (`permission_denied`)
+    //    on `turn/prompt` and `workspace/gitCommit`, while `workspace/gitStatus` succeeds!
+    let (_token_obs, ticket_obs) = issue_and_mint(RemoteDeviceRole::Observer, "Observer-iPad");
+    let (mut ws_obs, _) = tokio_tungstenite::connect_async(format!("{ws_url}?ticket={ticket_obs}"))
+        .await
+        .unwrap();
+    ws_obs
+        .send(WsMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "init-obs",
+                "method": "initialize",
+                "params": { "protocolVersion": 1 }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(recv_json(&mut ws_obs).await["id"], "init-obs");
+
+    for (req_id, method, params) in [
+        (
+            "obs-prompt",
+            "turn/prompt",
+            json!({ "sessionId": session_id, "message": "forbidden prompt" }),
+        ),
+        (
+            "obs-commit",
+            "workspace/gitCommit",
+            json!({ "cwd": repo_dir, "message": "forbidden commit", "stageAll": true }),
+        ),
+    ] {
+        ws_obs
+            .send(WsMsg::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": params,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let err_frame = recv_json(&mut ws_obs).await;
+        assert_eq!(err_frame["id"], req_id);
+        assert_eq!(err_frame["error"]["code"], -32003, "expected -32003 for {method}: {err_frame}");
+        assert_eq!(err_frame["error"]["data"]["code"], "permission_denied");
+    }
+
+    ws_obs
+        .send(WsMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "obs-git-status",
+                "method": "workspace/gitStatus",
+                "params": { "cwd": repo_dir }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let git_status_resp = recv_json(&mut ws_obs).await;
+    assert_eq!(git_status_resp["id"], "obs-git-status");
+    assert_eq!(git_status_resp["result"]["isGitRepo"], true);
+
+    // 4. Client A starts a turn that triggers `write` -> BOTH Client A and Client B receive
+    //    Server -> Client Request `permission/request`!
+    ws_a.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "prompt-1",
+            "method": "turn/prompt",
+            "params": { "sessionId": session_id, "message": "write approved_ws.txt" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let perm_id_a = loop {
+        let f = recv_json(&mut ws_a).await;
+        if f["method"] == "permission/request" && f.get("id").is_some() {
+            break f["id"].as_str().unwrap().to_owned();
+        }
+    };
+    let perm_id_b = loop {
+        let f = recv_json(&mut ws_b).await;
+        if f["method"] == "permission/request" && f.get("id").is_some() {
+            break f["id"].as_str().unwrap().to_owned();
+        }
+    };
+    assert_eq!(perm_id_a, perm_id_b);
+
+    // Client A responds with standard JSON-RPC 2.0 Response (`allow_once`) ->
+    // Client B MUST immediately receive `$/cancelRequest { id: perm_id_a, reason: "resolved_elsewhere" }`!
+    ws_a.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": perm_id_a,
+            "result": { "decision": "allow_once" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut saw_cancel_on_b = false;
+    let mut saw_settled_on_b = false;
+    while !saw_cancel_on_b || !saw_settled_on_b {
+        let f = recv_json(&mut ws_b).await;
+        if f["method"] == "$/cancelRequest" && f["params"]["id"] == perm_id_a {
+            assert_eq!(f["params"]["reason"], "resolved_elsewhere");
+            saw_cancel_on_b = true;
+            // Client B also sends a late duplicate Response -> must be ignored without error!
+            ws_b.send(WsMsg::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": perm_id_b,
+                    "result": { "decision": "deny" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        } else if f["method"] == "turn/agentSettled" {
+            saw_settled_on_b = true;
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(repo_dir.join("approved_ws.txt")).unwrap(),
+        "multi-device ok\n"
+    );
+
+    // 5. Reconnect with `(epoch, fromSeqExclusive: initial_seq)` -> returns `mode: "replay"`
+    //    and replays the turn notifications!
+    let (_token_r, ticket_r) = issue_and_mint(RemoteDeviceRole::Owner, "Reconnect-Client");
+    let (mut ws_r, _) = tokio_tungstenite::connect_async(format!("{ws_url}?ticket={ticket_r}"))
+        .await
+        .unwrap();
+    ws_r.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init-r",
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recv_json(&mut ws_r).await["id"], "init-r");
+
+    ws_r.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "sub-replay",
+            "method": "session/subscribe",
+            "params": {
+                "sessionId": session_id,
+                "epoch": epoch,
+                "fromSeqExclusive": initial_seq
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let replay_resp = recv_json(&mut ws_r).await;
+    assert_eq!(replay_resp["id"], "sub-replay");
+    assert_eq!(replay_resp["result"]["mode"], "replay", "expected replay mode: {replay_resp}");
+    let replayed_count = replay_resp["result"]["replayedCount"].as_u64().unwrap();
+    assert!(replayed_count > 0);
+    let first_replayed = recv_json(&mut ws_r).await;
+    assert_eq!(first_replayed["jsonrpc"], "2.0");
+    assert!(first_replayed["params"]["seq"].as_u64().unwrap() > initial_seq);
+
+    gateway.shutdown().await;
+}

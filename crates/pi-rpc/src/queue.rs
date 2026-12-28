@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 
 use crate::jsonrpc::encode_jsonrpc_event_ndjson;
-use crate::schema::{RpcEventFrame, RpcStreamEvent, encode_event_frame_ndjson};
+use crate::schema::{RpcEventFrame, RpcStreamEvent};
 use crate::v1_compat::{RpcProtocolMode, v2_event_to_v1_json};
 
 /// Default maximum buffered outbound bytes per RPC connection (`16 MiB`).
@@ -34,9 +34,9 @@ pub enum QueuedRpcItem {
 }
 
 impl QueuedRpcItem {
-    /// Encodes this item into wire NDJSON bytes plus any optional flush/write completion ack.
+    /// Encodes this item into unified JSON-RPC 2.0 NDJSON wire bytes plus any optional completion ack.
     pub fn into_wire_bytes(self) -> Result<(Vec<u8>, Option<WriteCompletion>), String> {
-        self.into_wire_bytes_with_mode(RpcProtocolMode::V2)
+        self.into_wire_bytes_with_mode(RpcProtocolMode::JsonRpc)
     }
 
     /// Encodes this item into wire NDJSON bytes for the requested protocol mode.
@@ -48,10 +48,6 @@ impl QueuedRpcItem {
             Self::EventFrame(frame) => match mode {
                 RpcProtocolMode::JsonRpc => {
                     let bytes = encode_jsonrpc_event_ndjson(&frame).map_err(|e| e.to_string())?;
-                    Ok((bytes, None))
-                }
-                RpcProtocolMode::V2 => {
-                    let bytes = encode_event_frame_ndjson(&frame).map_err(|e| e.to_string())?;
                     Ok((bytes, None))
                 }
                 RpcProtocolMode::V1Compat => {
