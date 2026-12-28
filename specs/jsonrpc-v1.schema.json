@@ -376,6 +376,15 @@
                     "null"
                   ]
                 },
+                "workspaces": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "limit": {
                   "type": [
                     "integer",
@@ -383,6 +392,18 @@
                   ],
                   "format": "uint",
                   "minimum": 0
+                },
+                "includeStats": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "profile": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               }
             }
@@ -437,6 +458,54 @@
                     "string",
                     "null"
                   ]
+                },
+                "additionalDirectories": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "permissionMode": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "model": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "sessionKind": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "parentSessionId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ephemeral": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "extensions": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
                 },
                 "name": {
                   "type": [
@@ -546,13 +615,19 @@
             "params": {
               "type": "object",
               "properties": {
+                "sessionId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "locator": {
-                  "type": "string"
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
-              },
-              "required": [
-                "locator"
-              ]
+              }
             }
           },
           "required": [
@@ -579,6 +654,21 @@
                     "null"
                   ]
                 },
+                "workspaces": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "role": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "caseSensitive": {
                   "type": "boolean",
                   "default": false
@@ -588,6 +678,14 @@
                   "default": false
                 },
                 "limit": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint",
+                  "minimum": 0
+                },
+                "maxLinesPerSession": {
                   "type": [
                     "integer",
                     "null"
@@ -637,6 +735,15 @@
                   ],
                   "format": "uint64",
                   "minimum": 0
+                },
+                "extensions": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
                 }
               }
             }

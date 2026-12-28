@@ -98,7 +98,10 @@ export type SchemaClientMethod = {
   method: "session/list";
   params: {
     cwd?: string | null;
+    includeStats?: boolean | null;
     limit?: number | null;
+    profile?: string | null;
+    workspaces?: string[] | null;
   };
 } | {
   method: "session/getSummary";
@@ -108,8 +111,15 @@ export type SchemaClientMethod = {
 } | {
   method: "session/create";
   params: {
+    additionalDirectories?: string[] | null;
     cwd?: string | null;
+    ephemeral?: boolean | null;
+    extensions?: string[] | null;
+    model?: string | null;
     name?: string | null;
+    parentSessionId?: string | null;
+    permissionMode?: string | null;
+    sessionKind?: string | null;
     workspacePreset?: string | null;
   };
 } | {
@@ -132,7 +142,8 @@ export type SchemaClientMethod = {
 } | {
   method: "session/delete";
   params: {
-    locator: string;
+    locator?: string | null;
+    sessionId?: string | null;
   };
 } | {
   method: "session/search";
@@ -140,13 +151,17 @@ export type SchemaClientMethod = {
     caseSensitive?: boolean;
     cwd?: string | null;
     limit?: number | null;
+    maxLinesPerSession?: number | null;
     query: string;
     regex?: boolean;
+    role?: string | null;
+    workspaces?: string[] | null;
   };
 } | {
   method: "session/subscribe";
   params: {
     epoch?: number | null;
+    extensions?: string[] | null;
     fromSeqExclusive?: number | null;
     sessionId?: string | null;
   };

@@ -2972,3 +2972,295 @@ async fn review_regressions_daemon_sock_pair_role_concurrent_approval_ui_notify_
     .await;
     running.stop_and_join().await.unwrap();
 }
+
+#[tokio::test]
+async fn daemon_sock_full_sqlite_lifecycle_search_cold_rename_multiclient_fork_and_js_host_capability() {
+    use pi_rpc::jsonrpc::{IncomingJsonRpc, parse_incoming_jsonrpc};
+    use serde_json::{Value, json};
+    use std::path::Path;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let project_dir = root.join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let mut coding_cfg = pi_coding::Config::new(project_dir.clone(), agent_dir.clone());
+    coding_cfg.discover_extensions = false;
+    coding_cfg.load_mcp_config = false;
+    coding_cfg.features = pi_coding::Features::none();
+    let interactive =
+        Arc::new(crate::interactive::InteractiveSessionManager::new_standalone(coding_cfg).unwrap());
+
+    let driver = Arc::new(ChannelPluginDriver::empty());
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(RecordingHost::default());
+    let bound = DaemonRuntime::bind(
+        &agent_dir,
+        DaemonRuntimeConfig {
+            interactive_sessions: Some(Arc::clone(&interactive)),
+            ..DaemonRuntimeConfig::default()
+        },
+        move |_| Ok((Arc::clone(&driver), Arc::clone(&host), None)),
+    )
+    .unwrap();
+    let sock_path = bound.socket_path().to_path_buf();
+    let running = bound.spawn();
+
+    async fn connect_sock(
+        path: &Path,
+    ) -> (
+        tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        tokio::net::unix::OwnedWriteHalf,
+        Value,
+    ) {
+        let stream = UnixStream::connect(path).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut lines = BufReader::new(r).lines();
+        let mut raw = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": "init",
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        }))
+        .unwrap();
+        raw.push(b'\n');
+        w.write_all(&raw).await.unwrap();
+        w.flush().await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let init_res = match parse_incoming_jsonrpc(line.as_bytes()) {
+            IncomingJsonRpc::Response {
+                result: Ok(val), ..
+            } => val,
+            other => panic!("initialize failed: {other:?}"),
+        };
+        (lines, w, init_res)
+    }
+
+    async fn rpc_call(
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        w: &mut tokio::net::unix::OwnedWriteHalf,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, pi_rpc::jsonrpc::JsonRpcError> {
+        let mut raw = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))
+        .unwrap();
+        raw.push(b'\n');
+        w.write_all(&raw).await.unwrap();
+        w.flush().await.unwrap();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("daemon.sock rpc_call timed out")
+                .unwrap()
+                .expect("unexpected EOF");
+            match parse_incoming_jsonrpc(line.as_bytes()) {
+                IncomingJsonRpc::Response {
+                    id: resp_id,
+                    result,
+                } if resp_id.as_key_str() == id => return result,
+                IncomingJsonRpc::Notification(_) => continue,
+                other => panic!("unexpected frame waiting for `{id}`: {other:?}"),
+            }
+        }
+    }
+
+    let (mut lines_a, mut write_a, init_a) = connect_sock(&sock_path).await;
+    // 1. `initialize` MUST advertise `capabilities.jsPluginHost: bool`.
+    assert!(
+        init_a["capabilities"]["jsPluginHost"].is_boolean(),
+        "initialize capabilities must expose jsPluginHost bool: {init_a}"
+    );
+    assert_eq!(init_a["capabilities"]["jsPluginHost"], false);
+
+    // 2. Create normal SQLite session + ephemeral session.
+    let created = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "c-main",
+        "session/create",
+        json!({ "cwd": project_dir.to_string_lossy() }),
+    )
+    .await
+    .unwrap();
+    let main_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    let created_eph = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "c-eph",
+        "session/create",
+        json!({ "cwd": project_dir.to_string_lossy(), "ephemeral": true }),
+    )
+    .await
+    .unwrap();
+    let eph_id = created_eph["sessionId"].as_str().unwrap().to_owned();
+
+    // Materialize a persisted entry on `main_id` via `session/setName` so SQLite row exists.
+    rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "rename-live",
+        "session/setName",
+        json!({ "sessionId": main_id, "name": "Live Title Before Cold" }),
+    )
+    .await
+    .unwrap();
+
+    // `session/list` with `profile: "interactive"` + `includeStats: true` includes `main_id`, excludes `eph_id`.
+    let listed = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "list-1",
+        "session/list",
+        json!({
+            "cwd": project_dir.to_string_lossy(),
+            "profile": "interactive",
+            "includeStats": true
+        }),
+    )
+    .await
+    .unwrap();
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert!(
+        sessions
+            .iter()
+            .any(|s| s["sessionId"] == main_id && s["name"] == "Live Title Before Cold"),
+        "expected main_id in interactive session/list: {listed}"
+    );
+    assert!(
+        !sessions.iter().any(|s| s["sessionId"] == eph_id),
+        "ephemeral session must not be in session/list: {listed}"
+    );
+
+    // 3. Second client subscribes to `main_id`, then Client A calls `tree/clone` -> gets distinct `sessionId`
+    //    while Client B's original `main_id` remains untouched!
+    let (mut lines_b, mut write_b, _) = connect_sock(&sock_path).await;
+    let sub_b = rpc_call(
+        &mut lines_b,
+        &mut write_b,
+        "sub-b",
+        "session/subscribe",
+        json!({ "sessionId": main_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sub_b["sessionId"], main_id);
+
+    let cloned = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "clone-1",
+        "tree/clone",
+        json!({ "sessionId": main_id }),
+    )
+    .await
+    .unwrap();
+    let clone_id = cloned["sessionId"]
+        .as_str()
+        .expect("tree/clone must return new sessionId")
+        .to_owned();
+    assert_ne!(clone_id, main_id);
+    assert!(interactive.get_live_session(&main_id).await.is_some());
+    assert!(interactive.get_live_session(&clone_id).await.is_some());
+
+    // 4. Release `clone_id` (materialized in SQLite by `tree/clone`) from memory so it becomes
+    //    cold in `sessions.db`, then test cold `session/setName`, `session/getSummary`, cold
+    //    `session/subscribe`, `session/search`, and `session/delete`.
+    drop(lines_b);
+    drop(write_b);
+    assert!(interactive.release_session(&clone_id).await);
+    assert!(interactive.get_live_session(&clone_id).await.is_none());
+
+    rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "rename-cold",
+        "session/setName",
+        json!({ "sessionId": clone_id, "name": "Cold Renamed Via Sock" }),
+    )
+    .await
+    .unwrap();
+    assert!(interactive.get_live_session(&clone_id).await.is_none());
+
+    let summary = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "sum-1",
+        "session/getSummary",
+        json!({ "sessionId": clone_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary["found"], true, "expected found summary: {summary}");
+    assert_eq!(summary["name"], "Cold Renamed Via Sock");
+
+    // Cold `session/subscribe` opens SQLite session on demand!
+    let sub_cold = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "sub-cold",
+        "session/subscribe",
+        json!({ "sessionId": clone_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sub_cold["sessionId"], clone_id);
+    assert_eq!(sub_cold["mode"], "snapshot");
+    assert!(interactive.get_live_session(&clone_id).await.is_some());
+
+    // `session/search` returns structured response (even with 0 message hits for name-only session).
+    let search_res = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "search-1",
+        "session/search",
+        json!({
+            "query": "nonexistent-needle",
+            "regex": true,
+            "workspaces": [project_dir.to_string_lossy()]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(search_res["sessions"].is_array());
+    assert_eq!(search_res["matches"], 0);
+
+    // `session/delete` removes session from live map and SQLite.
+    let del_res = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "del-1",
+        "session/delete",
+        json!({ "sessionId": clone_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_res["deleted"], true);
+
+    let after_del = rpc_call(
+        &mut lines_a,
+        &mut write_a,
+        "sum-2",
+        "session/getSummary",
+        json!({ "sessionId": clone_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_del["found"], false);
+
+    let _ = rpc_call(&mut lines_a, &mut write_a, "stop", "daemon/stop", json!({})).await;
+    running.stop_and_join().await.unwrap();
+}

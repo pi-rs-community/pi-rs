@@ -3086,6 +3086,7 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     assert_eq!(init_a_resp["result"]["runtimeMode"], "gateway");
 
     // Create interactive session in `default` permission mode over JSON-RPC 2.0.
+    // Also verify `/v1/ws` ignores any remote `extensions` field (never injects arbitrary local paths).
     ws_a.send(WsMsg::Text(
         json!({
             "jsonrpc": "2.0",
@@ -3093,7 +3094,8 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
             "method": "session/create",
             "params": {
                 "cwd": repo_dir,
-                "permissionMode": "default"
+                "permissionMode": "default",
+                "extensions": ["/nonexistent/remote-injection-attempt.js"]
             }
         })
         .to_string()

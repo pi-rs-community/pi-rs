@@ -288,7 +288,13 @@ pub enum SchemaClientMethod {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspaces: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "includeStats")]
+        include_stats: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     #[serde(rename = "session/getSummary")]
     SessionGetSummary {
@@ -301,6 +307,20 @@ pub enum SchemaClientMethod {
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "workspacePreset")]
         workspace_preset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "additionalDirectories")]
+        additional_directories: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "permissionMode")]
+        permission_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "sessionKind")]
+        session_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "parentSessionId")]
+        parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ephemeral: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extensions: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
@@ -321,18 +341,29 @@ pub enum SchemaClientMethod {
         parent_session: Option<String>,
     },
     #[serde(rename = "session/delete")]
-    SessionDelete { locator: String },
+    SessionDelete {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "sessionId")]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locator: Option<String>,
+    },
     #[serde(rename = "session/search")]
     SessionSearch {
         query: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspaces: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
         #[serde(default, rename = "caseSensitive")]
         case_sensitive: bool,
         #[serde(default)]
         regex: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "maxLinesPerSession")]
+        max_lines_per_session: Option<usize>,
     },
     #[serde(rename = "session/subscribe")]
     SessionSubscribe {
@@ -342,6 +373,8 @@ pub enum SchemaClientMethod {
         epoch: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "fromSeqExclusive")]
         from_seq_exclusive: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extensions: Option<Vec<String>>,
     },
     #[serde(rename = "session/unsubscribe")]
     SessionUnsubscribe {
