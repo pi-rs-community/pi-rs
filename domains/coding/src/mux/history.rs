@@ -192,7 +192,7 @@ fn user_entry_text_for_fork(record: &SessionRecord) -> Option<String> {
     Some(text)
 }
 
-fn build_cold_stats_json(
+pub(super) fn build_cold_stats_json(
     session_id: &str,
     document: &SessionDocument,
     session_file: Option<&Path>,

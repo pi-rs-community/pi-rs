@@ -279,3 +279,67 @@ fn jsonrpc_mux_isolates_js_extension_console_log_from_stdout_and_cleans_up_on_eo
     );
     assert_no_active_sqlite_leases(&temp.path().join("sessions.db"), &sid);
 }
+
+#[test]
+fn jsonrpc_mux_aborts_running_shell_and_clears_lease_on_stdin_eof() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = spawn_pi_jsonrpc_mux(temp.path(), &["--no-extensions"]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientInfo": { "name": "test", "version": "1.0" }
+        }),
+    );
+    assert_eq!(init["result"]["runtimeMode"], "mux");
+
+    let created = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/create",
+        json!({ "cwd": temp.path() }),
+    );
+    let sid = created["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+    let _sub = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "session/subscribe",
+        json!({ "sessionId": sid }),
+    );
+
+    // Start a long-running shell command (`sleep 30`) and drop stdin mid-execution without waiting.
+    let bash_req = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "turn/bash",
+        "params": {
+            "sessionId": sid,
+            "command": "sleep 30"
+        }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&bash_req).unwrap()).unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    drop(stdin);
+    drop(stdout);
+    let output = wait_with_timeout(child, Duration::from_millis(1500));
+    assert!(
+        output.status.success(),
+        "expected clean exit 0 after aborting active shell on stdin EOF, got {:?}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_no_active_sqlite_leases(&temp.path().join("sessions.db"), &sid);
+}

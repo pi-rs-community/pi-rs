@@ -428,11 +428,29 @@ impl CodingMuxDispatcher {
                     "`session/listSidecars` requires non-empty `parentSessionId`",
                 )
             })?;
-        let sidecars = self
+        let allowed_roots = self.trust.allowed_roots();
+        if !allowed_roots.is_empty() {
+            self.pool
+                .ensure_session_allowed(parent_session_id, allowed_roots, false)
+                .await
+                .map_err(mux_error_to_jsonrpc)?;
+        }
+        let mut sidecars = self
             .pool
             .list_sidecars(parent_session_id)
             .await
             .map_err(mux_error_to_jsonrpc)?;
+        if !allowed_roots.is_empty() {
+            let canonical_allowed = super::confinement::canonicalize_allowed_roots(allowed_roots);
+            sidecars.retain(|item| {
+                super::confinement::ensure_dir_within_allowed_roots(
+                    &item.cwd,
+                    allowed_roots,
+                    &canonical_allowed,
+                )
+                .is_ok()
+            });
+        }
         serde_json::to_value(json!({ "sessions": sidecars }))
             .map_err(|err| JsonRpcError::new(JsonRpcErrorCode::InternalError, err.to_string()))
     }
@@ -496,11 +514,24 @@ impl CodingMuxDispatcher {
                 .and_then(Value::as_u64)
                 .map_or(5, |n| n as usize),
         };
-        let res = self
+        let mut res = self
             .pool
             .search_sessions(req)
             .await
             .map_err(mux_error_to_jsonrpc)?;
+        let allowed_roots = self.trust.allowed_roots();
+        if !allowed_roots.is_empty() {
+            let canonical_allowed = super::confinement::canonicalize_allowed_roots(allowed_roots);
+            res.sessions.retain(|item| {
+                super::confinement::ensure_dir_within_allowed_roots(
+                    &item.cwd,
+                    allowed_roots,
+                    &canonical_allowed,
+                )
+                .is_ok()
+            });
+            res.matches = res.sessions.iter().map(|s| s.hits.len()).sum();
+        }
         serde_json::to_value(res)
             .map_err(|err| JsonRpcError::new(JsonRpcErrorCode::InternalError, err.to_string()))
     }
@@ -555,6 +586,13 @@ impl CodingMuxDispatcher {
 
     async fn handle_session_release_lease(&self, params: &Value) -> Result<Value, JsonRpcError> {
         let session_id = require_session_id(params, "session/releaseLease")?;
+        let allowed_roots = self.trust.allowed_roots();
+        if !allowed_roots.is_empty() {
+            self.pool
+                .ensure_session_allowed(session_id, allowed_roots, true)
+                .await
+                .map_err(mux_error_to_jsonrpc)?;
+        }
         if let Some(entry) = self.pool.get_live_session(session_id).await {
             let sid = entry.session_id().to_owned();
             let cwd = entry.cwd().to_string_lossy().into_owned();

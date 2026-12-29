@@ -394,6 +394,14 @@ pub struct JsHostExecPlan {
 }
 
 fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    discover_js_host_entrypoint_for_exe(explicit_entrypoint, exe.as_deref())
+}
+
+fn discover_js_host_entrypoint_for_exe(
+    explicit_entrypoint: Option<&std::path::Path>,
+    current_exe: Option<&std::path::Path>,
+) -> Option<PathBuf> {
     if let Some(path) = explicit_entrypoint {
         return path.is_file().then(|| path.to_path_buf());
     }
@@ -408,9 +416,9 @@ fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) ->
             }
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe {
         let mut exe_dirs = Vec::new();
-        if let Ok(canon) = std::fs::canonicalize(&exe)
+        if let Ok(canon) = std::fs::canonicalize(exe)
             && let Some(dir) = canon.parent()
         {
             exe_dirs.push(dir.to_path_buf());
@@ -427,6 +435,8 @@ fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) ->
                 "../lib/pi/pi.js",
                 "../lib/pi/dist/bin/pi.js",
                 "../dist/bin/pi.js",
+                "../cli/dist/bin/pi.js",
+                "../../@pi-rs/cli/dist/bin/pi.js",
             ] {
                 let candidate = exe_dir.join(rel);
                 if candidate.is_file() {
@@ -721,4 +731,30 @@ pub fn javascript_host_required(
         config.settings_context(project_trusted),
     )
     .requires_javascript_host()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_npm_sibling_cli_js_entrypoint_from_platform_package_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform_exe = dir
+            .path()
+            .join("node_modules/@pi-rs/cli-darwin-arm64/pi");
+        let cli_js = dir
+            .path()
+            .join("node_modules/@pi-rs/cli/dist/bin/pi.js");
+        std::fs::create_dir_all(platform_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cli_js.parent().unwrap()).unwrap();
+        std::fs::write(&platform_exe, "#!/bin/sh\n").unwrap();
+        std::fs::write(&cli_js, "// pi.js\n").unwrap();
+
+        let found = discover_js_host_entrypoint_for_exe(None, Some(&platform_exe));
+        assert_eq!(
+            found.map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+            Some(std::fs::canonicalize(&cli_js).unwrap())
+        );
+    }
 }
