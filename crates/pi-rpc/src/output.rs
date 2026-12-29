@@ -184,6 +184,163 @@ fn write_fd(
     Ok(())
 }
 
+/// Async writer over a Unix `OwnedFd` that preserves partial writes across `EAGAIN`
+/// when a host runtime (such as Node.js) sets `O_NONBLOCK` on `stdout`, without
+/// mutating the descriptor's flags.
+#[cfg(unix)]
+pub struct NonblockingSafeFdWriter {
+    tx: Option<
+        std::sync::mpsc::SyncSender<(Vec<u8>, Option<oneshot::Sender<std::io::Result<()>>>)>,
+    >,
+    pending: Vec<u8>,
+    flush_rx: Option<oneshot::Receiver<std::io::Result<()>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[cfg(unix)]
+impl NonblockingSafeFdWriter {
+    pub fn new(fd: std::os::fd::OwnedFd) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(
+            Vec<u8>,
+            Option<oneshot::Sender<std::io::Result<()>>>,
+        )>(64);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let thread_cancelled = Arc::clone(&cancelled);
+        let _ = std::thread::Builder::new()
+            .name("pi-mux-stdout".into())
+            .spawn(move || {
+                while let Ok((mut bytes, first_ack)) = rx.recv() {
+                    let mut acks = Vec::new();
+                    if let Some(ack) = first_ack {
+                        acks.push(ack);
+                    }
+                    while let Ok((more, ack)) = rx.try_recv() {
+                        bytes.extend_from_slice(&more);
+                        if let Some(ack) = ack {
+                            acks.push(ack);
+                        }
+                    }
+                    let result = if bytes.is_empty() {
+                        Ok(())
+                    } else {
+                        write_fd(&fd, &bytes, &thread_cancelled)
+                    };
+                    let failed = result.is_err();
+                    match result {
+                        Ok(()) => {
+                            for ack in acks {
+                                let _ = ack.send(Ok(()));
+                            }
+                        }
+                        Err(err) => {
+                            let kind = err.kind();
+                            let msg = err.to_string();
+                            for ack in acks {
+                                let _ = ack.send(Err(std::io::Error::new(kind, msg.clone())));
+                            }
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+            });
+        Self {
+            tx: Some(tx),
+            pending: Vec::new(),
+            flush_rx: None,
+            cancelled,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NonblockingSafeFdWriter {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.tx = None;
+    }
+}
+
+#[cfg(unix)]
+impl AsyncWrite for NonblockingSafeFdWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.tx.is_none() {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "protocol stdout writer closed",
+            )));
+        }
+        self.pending.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::Poll;
+
+        let this = self.get_mut();
+        if this.flush_rx.is_none() {
+            let Some(tx) = this.tx.as_ref() else {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "protocol stdout writer closed",
+                )));
+            };
+            let bytes = std::mem::take(&mut this.pending);
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if tx.send((bytes, Some(ack_tx))).is_err() {
+                this.tx = None;
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "protocol stdout writer closed",
+                )));
+            }
+            this.flush_rx = Some(ack_rx);
+        }
+
+        if let Some(rx) = this.flush_rx.as_mut() {
+            match Pin::new(rx).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(res)) => {
+                    this.flush_rx = None;
+                    if res.is_err() {
+                        this.tx = None;
+                    }
+                    Poll::Ready(res)
+                }
+                Poll::Ready(Err(_)) => {
+                    this.flush_rx = None;
+                    this.tx = None;
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "protocol stdout writer closed",
+                    )))
+                }
+            }
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::ready!(self.as_mut().poll_flush(cx))?;
+        self.tx = None;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 impl RpcOutput {
     pub(crate) fn new_with_mode(protocol_mode: RpcProtocolMode) -> Self {
         Self::with_destination(
@@ -545,5 +702,34 @@ mod tests {
         assert!(output.emit(json!({"message":"closed"})).await.is_err());
         assert!(output.flush().await.is_err());
         assert!(output.enqueue(json!({"message":"closed"})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nonblocking_safe_fd_writer_streams_large_payload_over_nonblocking_fd() {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let fd: OwnedFd = writer.into();
+        let mut async_writer = NonblockingSafeFdWriter::new(fd);
+
+        let expected = format!("{{\"payload\":\"{}\"}}\n", "a".repeat(512 * 1024)).into_bytes();
+        let read_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).unwrap();
+            buf
+        });
+
+        async_writer.write_all(&expected).await.unwrap();
+        async_writer.flush().await.unwrap();
+        async_writer.shutdown().await.unwrap();
+        drop(async_writer);
+
+        let received = read_handle.join().unwrap();
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
     }
 }

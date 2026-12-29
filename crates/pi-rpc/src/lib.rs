@@ -11,6 +11,8 @@ mod events;
 pub mod json_wire;
 pub mod jsonrpc;
 mod output;
+#[cfg(unix)]
+pub use output::NonblockingSafeFdWriter;
 pub mod queue;
 mod raw_frame;
 pub mod rpc;

@@ -343,3 +343,96 @@ fn jsonrpc_mux_aborts_running_shell_and_clears_lease_on_stdin_eof() {
     );
     assert_no_active_sqlite_leases(&temp.path().join("sessions.db"), &sid);
 }
+
+#[test]
+fn jsonrpc_mux_js_host_streams_large_get_history_over_nonblocking_stdout_pipe() {
+    let pi_js = repo_root().join("packages/pi/dist/bin/pi.js");
+    assert!(
+        pi_js.is_file(),
+        "expected built JS host entrypoint at {}",
+        pi_js.display()
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("sessions.db");
+    let repo = SqliteSessionRepo::open(&db_path).unwrap();
+    let large_body = "x".repeat(256 * 1024);
+    let sid = "019c0000-0000-7000-8000-00000000beef";
+    let seed_jsonl = temp.path().join("seed.jsonl");
+    let header_line = json!({
+        "type": "session",
+        "version": 4,
+        "id": sid,
+        "timestamp": "2026-12-29T00:00:00Z",
+        "cwd": temp.path().to_string_lossy(),
+    });
+    let msg_line = json!({
+        "type": "message",
+        "id": "entry-large-1",
+        "parentId": null,
+        "timestamp": "2026-12-29T00:00:01Z",
+        "message": {
+            "role": "user",
+            "content": [{ "type": "text", "text": large_body }],
+            "timestamp": 1_798_500_000_000i64
+        }
+    });
+    std::fs::write(&seed_jsonl, format!("{header_line}\n{msg_line}\n")).unwrap();
+    repo.sync_jsonl_file(&seed_jsonl).unwrap();
+    drop(repo);
+
+    // Spawn without `--no-extensions` so Node JS host runs (setting O_NONBLOCK on stdout fd 1).
+    let mut child = spawn_pi_jsonrpc_mux(temp.path(), &[]);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let init = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": 1,
+            "clientInfo": { "name": "test", "version": "1.0" }
+        }),
+    );
+    assert_eq!(init["result"]["runtimeMode"], "mux");
+    assert_eq!(init["result"]["capabilities"]["jsPluginHost"], true);
+
+    let frame = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/getHistory",
+        "params": { "sessionId": sid, "includeTree": true }
+    });
+    writeln!(stdin, "{}", serde_json::to_string(&frame).unwrap()).unwrap();
+    stdin.flush().unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = stdout.read_line(&mut line).map(|n| (n, line));
+        let _ = tx.send(res);
+    });
+    let (n, line) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out reading >256 KiB session/getHistory over Node non-blocking stdout pipe")
+        .expect("read_line stdout");
+    assert!(n > 256 * 1024, "expected >256 KiB response, got {n} bytes");
+    let parsed: Value = serde_json::from_str(line.trim()).expect("valid JSON-RPC line");
+    assert_eq!(parsed["id"], 2);
+    assert_eq!(parsed["result"]["sessionId"], sid);
+    let text = parsed["result"]["messages"][0]["content"][0]["text"]
+        .as_str()
+        .expect("large message text");
+    assert_eq!(text.len(), 256 * 1024);
+
+    drop(stdin);
+    let output = wait_with_timeout(child, Duration::from_millis(1500));
+    assert!(
+        output.status.success(),
+        "expected clean exit 0 on stdin EOF, got {:?}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -31,16 +31,15 @@ impl Drop for StdoutProtocolGuard {
 }
 
 #[cfg(unix)]
-fn claim_isolated_protocol_stdout() -> Result<(tokio::fs::File, StdoutProtocolGuard), String> {
+fn claim_isolated_protocol_stdout() -> Result<(pi_rpc::NonblockingSafeFdWriter, StdoutProtocolGuard), String> {
     let proto_fd = rustix::io::dup(rustix::stdio::stdout())
         .map_err(|err| format!("failed to duplicate protocol stdout fd: {err}"))?;
     let saved_stdout = rustix::io::dup(&proto_fd)
         .map_err(|err| format!("failed to save original stdout fd: {err}"))?;
     rustix::stdio::dup2_stdout(rustix::stdio::stderr())
         .map_err(|err| format!("failed to redirect fd 1 to stderr for mux isolation: {err}"))?;
-    let file = std::fs::File::from(proto_fd);
     Ok((
-        tokio::fs::File::from_std(file),
+        pi_rpc::NonblockingSafeFdWriter::new(proto_fd),
         StdoutProtocolGuard { saved_stdout },
     ))
 }
