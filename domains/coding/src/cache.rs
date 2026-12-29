@@ -343,8 +343,11 @@ impl WorkspaceGenerationCache {
         let mut push_dir = |path: &Path| {
             let dir = if path.is_dir() {
                 path
-            } else if let Some(parent) = path.parent() {
-                parent
+            } else if path.is_file() {
+                match path.parent() {
+                    Some(parent) => parent,
+                    None => return,
+                }
             } else {
                 return;
             };

@@ -271,13 +271,18 @@ impl WatcherState {
                 &mut desired,
             );
         }
+        let canon_dot_pi = std::fs::canonicalize(&dot_pi).unwrap_or_else(|_| dot_pi.clone());
         for extra in &entry.extra_dirs {
-            let scope = if extra.starts_with(&self.agent_dir) {
+            let canon_extra = std::fs::canonicalize(extra).unwrap_or_else(|_| extra.clone());
+            if canon_extra == self.agent_dir || canon_extra == canon_dot_pi {
+                continue;
+            }
+            let scope = if canon_extra.starts_with(&self.agent_dir) {
                 None
             } else {
                 Some(entry.canonical_cwd.clone())
             };
-            collect_non_recursive_command_dirs(extra, scope, &mut seen_inodes, &mut desired);
+            collect_non_recursive_command_dirs(&canon_extra, scope, &mut seen_inodes, &mut desired);
         }
 
         for (dir, role) in desired {

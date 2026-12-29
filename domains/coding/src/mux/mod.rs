@@ -6052,4 +6052,46 @@ mod tests {
         assert_eq!(swept, 1, "catalog_stale idle session must sweep immediately");
         assert_eq!(pool.live_session_count(), 0);
     }
+
+    #[tokio::test]
+    async fn commands_list_does_not_misclassify_models_json_as_project_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(dir.path().join("skills/s1")).unwrap();
+        std::fs::create_dir_all(proj.join(".pi/prompts")).unwrap();
+        // Deliberately do NOT create `<agent_dir>/prompts`!
+        std::fs::write(
+            dir.path().join("skills/s1/SKILL.md"),
+            "---\nname: s1\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("models.json"), r#"{"providers":{}}"#).unwrap();
+
+        let mut cfg = Config::new(proj.clone(), dir.path().to_path_buf());
+        cfg.trust_override = Some(true);
+        let pool = Arc::new(CodingSessionPool::open_local(cfg).unwrap());
+        let mut rx = pool.subscribe_catalog_changes();
+
+        let _ = pool.list_offline_commands(Some(proj.clone())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let tmp_models = dir.path().join("models.json.tmp");
+        std::fs::write(
+            &tmp_models,
+            r#"{"providers":{"demo":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m1","name":"M1"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::rename(&tmp_models, dir.path().join("models.json")).unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected catalog/changed for models.json")
+            .expect("broadcast open");
+        assert_eq!(
+            ev.kinds,
+            vec![CatalogKind::Models],
+            "models.json edit must emit ONLY Models (never Commands), got: {ev:?}"
+        );
+        assert!(ev.cwd.is_none(), "models.json edit must have cwd=None, got: {ev:?}");
+    }
 }
