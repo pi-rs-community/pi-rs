@@ -40,6 +40,12 @@ enum RpcCommand {
         #[serde(default)]
         images: Vec<ImageContent>,
         streaming_behavior: Option<StreamingBehavior>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        thinking_level: Option<ThinkingLevel>,
+        #[serde(default)]
+        permission_mode: Option<crate::schema::RpcPermissionMode>,
     },
     Steer {
         message: String,
@@ -692,6 +698,9 @@ async fn dispatch_jsonrpc_inner(
                 message,
                 images,
                 streaming_behavior,
+                model,
+                thinking_level,
+                permission_mode,
             } => RpcCommand::Prompt {
                 message,
                 images: images.into_iter().map(Into::into).collect(),
@@ -699,6 +708,9 @@ async fn dispatch_jsonrpc_inner(
                     crate::schema::RpcStreamingBehavior::Steer => StreamingBehavior::Steer,
                     crate::schema::RpcStreamingBehavior::FollowUp => StreamingBehavior::FollowUp,
                 }),
+                model,
+                thinking_level: thinking_level.map(Into::into),
+                permission_mode,
             },
             V2Cmd::ContinueSuspended {} => RpcCommand::ContinueSuspended {},
             V2Cmd::ContinueStopped {} => RpcCommand::ContinueStopped {},
@@ -1221,6 +1233,9 @@ async fn dispatch_v2_with_output(
             message,
             images,
             streaming_behavior,
+            model,
+            thinking_level,
+            permission_mode,
         } => Ok(RpcCommand::Prompt {
             message,
             images: images.into_iter().map(Into::into).collect(),
@@ -1228,6 +1243,9 @@ async fn dispatch_v2_with_output(
                 crate::schema::RpcStreamingBehavior::Steer => StreamingBehavior::Steer,
                 crate::schema::RpcStreamingBehavior::FollowUp => StreamingBehavior::FollowUp,
             }),
+            model,
+            thinking_level: thinking_level.map(Into::into),
+            permission_mode,
         }),
         V2Cmd::Steer { message, images } => Ok(RpcCommand::Steer {
             message,
@@ -1503,6 +1521,117 @@ async fn dispatch_command(
     })
 }
 
+async fn apply_prompt_sticky_overrides(
+    session: &Session,
+    permissions: Option<&InteractivePermissionController>,
+    event_output: Option<&RpcOutput>,
+    ui_bridge: Option<&crate::ui::RpcUiBridge>,
+    model: Option<String>,
+    thinking_level: Option<ThinkingLevel>,
+    permission_mode: Option<OwnerPermissionMode>,
+) -> Result<(), String> {
+    // 1. Validate all overrides up front so invalid requests never partially mutate state.
+    if permission_mode.is_some() && permissions.is_none() {
+        return Err("Permission engine is not enabled for this session".to_owned());
+    }
+    let resolved_model = if let Some(raw_model) = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let available = session.catalog().available_models();
+        let exact = available
+            .iter()
+            .find(|spec| format!("{}/{}", spec.provider, spec.id) == raw_model)
+            .or_else(|| {
+                let (prov, mid) = raw_model.split_once('/')?;
+                available
+                    .iter()
+                    .find(|spec| spec.provider.as_str() == prov && spec.id.as_str() == mid)
+            });
+        let matched = if let Some(spec) = exact {
+            Some(spec)
+        } else {
+            let id_matches: Vec<&ModelSpec> = available
+                .iter()
+                .filter(|spec| spec.id.as_str() == raw_model)
+                .collect();
+            if id_matches.len() == 1 {
+                Some(id_matches[0])
+            } else if id_matches.len() > 1 {
+                return Err(format!(
+                    "Ambiguous model `{raw_model}`; specify `provider/modelId`"
+                ));
+            } else {
+                None
+            }
+        };
+        let Some(spec) = matched else {
+            return Err(format!("Model not found: {raw_model}"));
+        };
+        Some((spec.provider.clone(), spec.id.clone()))
+    } else {
+        None
+    };
+
+    // 2. Apply in dependency order: permissionMode -> model -> thinkingLevel.
+    if let (Some(mode), Some(ctrl)) = (permission_mode, permissions) {
+        let previous = ctrl.set_mode(mode);
+        if previous != mode
+            && let Some(output) = event_output
+        {
+            if output.protocol_mode() == crate::v1_compat::RpcProtocolMode::JsonRpc {
+                if let Some(b) = ui_bridge {
+                    let _ = b.drain_pending_events();
+                }
+                let (sid, epoch, seq) = ui_bridge.map_or_else(
+                    || (Arc::from(session.id()), 0, 0),
+                    |b| b.current_session_identity_and_next_seq(),
+                );
+                if let Ok(bytes) = crate::jsonrpc::encode_notification_ndjson(
+                    "session/permissionModeChanged",
+                    &json!({
+                        "sessionId": sid,
+                        "epoch": epoch,
+                        "seq": seq,
+                        "mode": mode.as_str(),
+                        "previousMode": previous.as_str(),
+                    }),
+                ) {
+                    let _ = output.enqueue_raw_nowait(bytes);
+                }
+            } else {
+                let _ = output.enqueue(json!({
+                    "type": "permission_mode_changed",
+                    "mode": mode.as_str(),
+                    "previousMode": previous.as_str(),
+                }));
+            }
+        }
+    }
+
+    if let Some((provider, model_id)) = resolved_model {
+        let current = session.snapshot().agent;
+        if current.provider_id != provider || current.model_id != model_id {
+            session
+                .config()
+                .set_model_with_hooks(provider, model_id)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    if let Some(level) = thinking_level {
+        session
+            .config()
+            .set_thinking_level(level)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    Ok(())
+}
+
 async fn handle_command(
     session: &Session,
     command: RpcCommand,
@@ -1518,8 +1647,21 @@ async fn handle_command(
             message,
             images,
             streaming_behavior,
+            model,
+            thinking_level,
+            permission_mode,
             ..
         } => {
+            apply_prompt_sticky_overrides(
+                session,
+                permissions,
+                event_output,
+                ui_bridge,
+                model,
+                thinking_level,
+                permission_mode.map(Into::into),
+            )
+            .await?;
             let disposition = start_prompt(
                 session.clone(),
                 message,

@@ -829,17 +829,18 @@ async fn handle_ws_jsonrpc_request(
         }
     };
 
-    let needed_scope = required_scope_for_rpc_command(&cmd_json);
-    if !auth.has_scope(needed_scope) {
-        return enqueue_jsonrpc_result(
-            out_queue,
-            &req_id,
-            Err(JsonRpcError::new(
-                JsonRpcErrorCode::PermissionDenied,
-                format!("missing required scope `{needed_scope:?}`"),
-            )),
-        )
-        .await;
+    for needed_scope in required_scopes_for_rpc_command(&cmd_json) {
+        if !auth.has_scope(needed_scope) {
+            return enqueue_jsonrpc_result(
+                out_queue,
+                &req_id,
+                Err(JsonRpcError::new(
+                    JsonRpcErrorCode::PermissionDenied,
+                    format!("missing required scope `{needed_scope:?}`"),
+                )),
+            )
+            .await;
+        }
     }
 
     // Spawn execution onto Tokio so blocking commands (e.g. `turn/bash` awaiting a
@@ -1923,6 +1924,21 @@ async fn ws_handle_workspace_method(
     }
 }
 
+pub(super) fn required_scopes_for_rpc_command(command: &Value) -> Vec<RemoteScope> {
+    let primary = required_scope_for_rpc_command(command);
+    let mut scopes = vec![primary];
+    let cmd_type = command.get("type").and_then(Value::as_str).unwrap_or("");
+    if cmd_type == "prompt"
+        && command
+            .get("permissionMode")
+            .is_some_and(|val| !val.is_null())
+        && !scopes.contains(&RemoteScope::PermissionMode)
+    {
+        scopes.push(RemoteScope::PermissionMode);
+    }
+    scopes
+}
+
 pub(super) fn required_scope_for_rpc_command(command: &Value) -> RemoteScope {
     let cmd_type = command.get("type").and_then(Value::as_str).unwrap_or("");
     match cmd_type {
@@ -2370,5 +2386,22 @@ mod tests {
         );
 
         interactive.shutdown_all().await;
+    }
+
+    #[test]
+    fn prompt_with_permission_mode_requires_permission_mode_scope() {
+        let plain = required_scopes_for_rpc_command(&json!({
+            "type": "prompt",
+            "message": "hello"
+        }));
+        assert_eq!(plain, vec![RemoteScope::SessionWrite]);
+
+        let escalated = required_scopes_for_rpc_command(&json!({
+            "type": "prompt",
+            "message": "hello",
+            "permissionMode": "bypass"
+        }));
+        assert!(escalated.contains(&RemoteScope::SessionWrite));
+        assert!(escalated.contains(&RemoteScope::PermissionMode));
     }
 }

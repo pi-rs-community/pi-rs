@@ -527,6 +527,12 @@ pub enum SchemaClientMethod {
         images: Vec<RpcImageContent>,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "streamingBehavior")]
         streaming_behavior: Option<RpcStreamingBehavior>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "thinkingLevel")]
+        thinking_level: Option<RpcThinkingLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "permissionMode")]
+        permission_mode: Option<RpcPermissionMode>,
     },
     #[serde(rename = "turn/steer")]
     TurnSteer {

@@ -174,9 +174,11 @@ impl From<ThinkingLevel> for RpcThinkingLevel {
 #[serde(rename_all = "camelCase")]
 pub enum RpcPermissionMode {
     Default,
+    #[serde(alias = "accept-edits")]
     AcceptEdits,
     Plan,
     Auto,
+    #[serde(alias = "dont-ask")]
     DontAsk,
     Bypass,
 }
@@ -313,6 +315,12 @@ pub enum RpcCommand {
         images: Vec<RpcImageContent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         streaming_behavior: Option<RpcStreamingBehavior>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking_level: Option<RpcThinkingLevel>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<RpcPermissionMode>,
     },
     Steer {
         message: String,

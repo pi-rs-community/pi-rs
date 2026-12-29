@@ -1899,6 +1899,9 @@ async fn dispatch_daemon_session_command(
             message,
             images,
             streaming_behavior,
+            model,
+            thinking_level,
+            permission_mode,
         } => {
             let target_id = target.ok_or_else(|| {
                 RpcWireError::new(RpcErrorCode::InvalidCommand, "turn/prompt requires sessionId")
@@ -1921,6 +1924,15 @@ async fn dispatch_daemon_session_command(
                 if let Some(behavior) = streaming_behavior {
                     payload["streamingBehavior"] =
                         serde_json::to_value(behavior).unwrap_or(Value::Null);
+                }
+                if let Some(model) = model {
+                    payload["model"] = json!(model);
+                }
+                if let Some(level) = thinking_level {
+                    payload["thinkingLevel"] = serde_json::to_value(level).unwrap_or(Value::Null);
+                }
+                if let Some(mode) = permission_mode {
+                    payload["permissionMode"] = serde_json::to_value(mode).unwrap_or(Value::Null);
                 }
                 let resp = entry
                     .send_rpc_command(payload, Duration::from_secs(30))

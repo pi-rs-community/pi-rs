@@ -1556,3 +1556,176 @@ async fn rpc_event_stream_delivers_pre_reload_events_after_old_generation_drops(
     stream.close();
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn prompt_sticky_overrides_apply_permission_model_thinking_and_persist() {
+    struct AltProviderPlugin(Arc<pi_test_support::ScriptedProvider>);
+    #[pi_provider_core::provider_plugin]
+    impl pi_provider_core::ProviderPlugin for AltProviderPlugin {
+        fn id(&self) -> PluginId {
+            PluginId::new("alt-scripted-provider")
+        }
+        fn register(
+            &self,
+            context: &mut pi_provider_core::ProviderRegisterContext<'_>,
+        ) -> pi_contract::Result<()> {
+            let mut spec = pi_core::ModelSpec::new("alt", "pro", "Alt Pro", "scripted");
+            spec.reasoning = true;
+            context.register_provider(self.0.clone())?;
+            context.register_model(spec)
+        }
+    }
+
+    let (connection, mut input, mut output) = connection(16384);
+    let bridge = connection.ui_bridge();
+    let alt_provider = Arc::new(pi_test_support::ScriptedProvider::new(
+        pi_core::ProviderId::new("alt"),
+        pi_core::ModelId::new("pro"),
+        vec![
+            ScriptedTurn::Text("first reply".into()),
+            ScriptedTurn::Text("second reply".into()),
+        ],
+    ));
+    let alt_for_factory = Arc::clone(&alt_provider);
+    let manager = SessionManager::new(move |_request: SessionGenerationRequest| {
+        let alt_for_factory = Arc::clone(&alt_for_factory);
+        let bridge = bridge.clone();
+        async move {
+            let runtime = PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::scripted(vec![]))
+                .provider(AltProviderPlugin(alt_for_factory))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: "test".into(),
+                    ..Default::default()
+                })
+                .build()?;
+            Ok(
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_generation(move |generation| {
+                        bridge.bind_generation(&generation);
+                    }),
+            )
+        }
+    });
+    let session = manager
+        .create_session(CreateSessionOptions::ephemeral())
+        .await
+        .unwrap();
+    let permissions = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        pi_agent::permissions::OwnerPermissionMode::Default,
+        pi_agent::permissions::PermissionRuleSet::default(),
+    ));
+    let running = tokio::spawn(crate::rpc::run_connection_with_options(
+        session.clone(),
+        export_html,
+        connection,
+        std::future::pending::<()>(),
+        Some(permissions.clone()),
+    ));
+
+    // Send prompt with sticky overrides: permissionMode + model + thinkingLevel.
+    input
+        .write_all(
+            b"{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"hello\",\"model\":\"alt/pro\",\"thinkingLevel\":\"high\",\"permissionMode\":\"accept-edits\"}\n",
+        )
+        .await
+        .unwrap();
+    loop {
+        let frame = record(&mut output).await;
+        if frame["type"] == "response" {
+            assert_eq!(frame["success"], true, "p1 failed unexpectedly: {frame}");
+        }
+        if frame["type"] == "agent_end" {
+            break;
+        }
+    }
+
+    assert_eq!(
+        permissions.mode(),
+        pi_agent::permissions::OwnerPermissionMode::AcceptEdits
+    );
+    let snap = session.snapshot();
+    assert_eq!(snap.agent.provider_id.as_str(), "alt");
+    assert_eq!(snap.agent.model_id.as_str(), "pro");
+    assert_eq!(snap.agent.thinking_level, pi_core::ThinkingLevel::High);
+
+    // Second prompt omits overrides: sticky settings must persist.
+    input
+        .write_all(b"{\"id\":\"p2\",\"type\":\"prompt\",\"message\":\"again\"}\n")
+        .await
+        .unwrap();
+    loop {
+        let frame = record(&mut output).await;
+        if frame["type"] == "response" {
+            assert_eq!(frame["success"], true, "p1 failed unexpectedly: {frame}");
+        }
+        if frame["type"] == "agent_end" {
+            break;
+        }
+    }
+    assert_eq!(alt_provider.requests().len(), 2);
+    assert_eq!(
+        permissions.mode(),
+        pi_agent::permissions::OwnerPermissionMode::AcceptEdits
+    );
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prompt_invalid_model_override_fails_without_mutating_permission_mode_or_starting_turn() {
+    let (connection, mut input, mut output) = connection(8192);
+    let bridge = connection.ui_bridge();
+    let (manager, session) = managed_with_turns(
+        bridge,
+        0,
+        vec![ScriptedTurn::Text("must not run".into())],
+        None,
+    )
+    .await;
+    let permissions = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        pi_agent::permissions::OwnerPermissionMode::Default,
+        pi_agent::permissions::PermissionRuleSet::default(),
+    ));
+    let running = tokio::spawn(crate::rpc::run_connection_with_options(
+        session.clone(),
+        export_html,
+        connection,
+        std::future::pending::<()>(),
+        Some(permissions.clone()),
+    ));
+
+    input
+        .write_all(
+            b"{\"id\":\"p-bad\",\"type\":\"prompt\",\"message\":\"should reject\",\"permissionMode\":\"accept-edits\",\"model\":\"nonexistent/foo\"}\n",
+        )
+        .await
+        .unwrap();
+    let resp = record(&mut output).await;
+    assert_eq!(resp["id"], "p-bad");
+    assert_eq!(resp["success"], false);
+    assert_eq!(
+        permissions.mode(),
+        pi_agent::permissions::OwnerPermissionMode::Default,
+        "invalid model override must fail before mutating permissionMode"
+    );
+    assert!(
+        session.context_messages().unwrap().is_empty(),
+        "invalid override must fail before starting a turn"
+    );
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}
