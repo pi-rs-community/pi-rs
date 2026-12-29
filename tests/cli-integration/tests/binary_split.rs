@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Once;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -16,10 +17,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn run_thin_pi_in_isolated_dir(
-    args: &[&str],
-    path_env: &std::path::Path,
-) -> std::process::Output {
+fn ensure_thin_launcher_and_napi_built() -> (PathBuf, PathBuf) {
     let launcher_name = if cfg!(windows) {
         "pi-launcher.exe"
     } else {
@@ -32,8 +30,27 @@ fn run_thin_pi_in_isolated_dir(
     } else {
         "libpi_napi.so"
     };
-    let launcher_src = repo_root().join("target/debug").join(launcher_name);
+    let launcher = repo_root().join("target/debug").join(launcher_name);
     let napi_lib = repo_root().join("target/debug").join(lib_name);
+    static BUILD_ONCE: Once = Once::new();
+    BUILD_ONCE.call_once(|| {
+        if !launcher.is_file() || !napi_lib.is_file() {
+            let status = Command::new("cargo")
+                .current_dir(repo_root())
+                .args(["build", "-p", "pi-launcher", "-p", "pi-napi"])
+                .status()
+                .expect("run cargo build -p pi-launcher -p pi-napi");
+            assert!(status.success(), "cargo build -p pi-launcher -p pi-napi failed");
+        }
+    });
+    (launcher, napi_lib)
+}
+
+fn run_thin_pi_in_isolated_dir(
+    args: &[&str],
+    path_env: &std::path::Path,
+) -> std::process::Output {
+    let (launcher_src, napi_lib) = ensure_thin_launcher_and_napi_built();
     let isolated_bin = tempfile::tempdir().unwrap();
     let isolated_pi = isolated_bin
         .path()
@@ -123,25 +140,12 @@ fn pi_cli_dependency_tree_excludes_daemon_and_forwards_daemon_subcommands() {
 
 #[test]
 fn thin_launcher_invokes_pi_napi_native_main_directly_without_node() {
-    let launcher_name = if cfg!(windows) {
-        "pi-launcher.exe"
-    } else {
-        "pi-launcher"
-    };
-    let launcher = repo_root().join("target/debug").join(launcher_name);
+    let (launcher, napi_lib) = ensure_thin_launcher_and_napi_built();
     assert!(
         launcher.is_file(),
         "expected built thin launcher at {} (cargo build -p pi-launcher)",
         launcher.display()
     );
-    let lib_name = if cfg!(target_os = "macos") {
-        "libpi_napi.dylib"
-    } else if cfg!(windows) {
-        "pi_napi.dll"
-    } else {
-        "libpi_napi.so"
-    };
-    let napi_lib = repo_root().join("target/debug").join(lib_name);
     assert!(
         napi_lib.is_file(),
         "expected built pi-napi shared library at {}",

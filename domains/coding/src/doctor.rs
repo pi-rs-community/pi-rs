@@ -462,6 +462,7 @@ mod tests {
             }),
             status: SpanStatus::Error,
         });
+        sink.flush();
 
         let config = Config::new(work_dir, agent_dir);
         let report = collect_report(&config, None, None).await.unwrap();

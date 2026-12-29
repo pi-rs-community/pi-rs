@@ -3086,8 +3086,32 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     assert_eq!(init_a_resp["id"], "init-a");
     assert_eq!(init_a_resp["result"]["runtimeMode"], "gateway");
 
+    // Verify `/v1/ws` strictly rejects local-only `extensions` injection with `-32003 PermissionDenied`.
+    ws_a.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "create-ext-rejected",
+            "method": "session/create",
+            "params": {
+                "cwd": repo_dir,
+                "permissionMode": "default",
+                "extensions": ["/nonexistent/remote-injection-attempt.js"]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let rejected_resp = recv_json(&mut ws_a).await;
+    assert_eq!(rejected_resp["id"], "create-ext-rejected");
+    assert_eq!(
+        rejected_resp["error"]["code"].as_i64(),
+        Some(-32003),
+        "remote /v1/ws must reject local-only `extensions` with -32003: {rejected_resp}"
+    );
+
     // Create interactive session in `default` permission mode over JSON-RPC 2.0.
-    // Also verify `/v1/ws` ignores any remote `extensions` field (never injects arbitrary local paths).
     ws_a.send(WsMsg::Text(
         json!({
             "jsonrpc": "2.0",
@@ -3095,8 +3119,7 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
             "method": "session/create",
             "params": {
                 "cwd": repo_dir,
-                "permissionMode": "default",
-                "extensions": ["/nonexistent/remote-injection-attempt.js"]
+                "permissionMode": "default"
             }
         })
         .to_string()

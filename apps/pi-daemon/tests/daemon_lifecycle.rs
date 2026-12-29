@@ -134,7 +134,7 @@ fn sse_response(turn: ScriptedTurn) -> impl IntoResponse {
 }
 
 fn run_pi_cli(cwd: &Path, agent_dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pi"))
+    Command::new(env!("CARGO_BIN_EXE_pi-daemon"))
         .arg("--cwd")
         .arg(cwd)
         .arg("--agent-dir")
@@ -423,7 +423,7 @@ fn cli_daemon_start_rejects_home_and_symlink_paths_without_creating_logs_and_har
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_home, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let home_out = Command::new(env!("CARGO_BIN_EXE_pi"))
+    let home_out = Command::new(env!("CARGO_BIN_EXE_pi-daemon"))
         .env("HOME", &fake_home)
         .arg("--cwd")
         .arg(&project_dir)
@@ -763,7 +763,7 @@ async fn cli_attach_takeover_releases_daemon_lease_and_resumes_in_isolated_workt
     );
 
     // Run `pi --print attach <session_id> --takeover` with a follow-up prompt on stdin!
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-daemon"))
         .arg("--cwd")
         .arg(&repo_dir)
         .arg("--agent-dir")
@@ -1121,7 +1121,7 @@ impl Drop for CliMockFeishuServer {
 }
 
 fn run_pi_cli_clean_feishu_env(cwd: &Path, agent_dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_pi"))
+    Command::new(env!("CARGO_BIN_EXE_pi-daemon"))
         .env_remove("FEISHU_APP_ID")
         .env_remove("FEISHU_APP_SECRET")
         .env_remove("FEISHU_DOMAIN")
@@ -1142,7 +1142,7 @@ fn run_pi_cli_clean_feishu_env_with_timeout(
     timeout: Duration,
 ) -> Result<Output, String> {
     use std::process::Stdio;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-daemon"))
         .env_remove("FEISHU_APP_ID")
         .env_remove("FEISHU_APP_SECRET")
         .env_remove("FEISHU_DOMAIN")
@@ -2249,71 +2249,3 @@ async fn cli_daemon_signals_list_pause_resume_and_webhook_signals_end_to_end() {
     cleanup.pid = None;
 }
 
-#[tokio::test]
-async fn standalone_jsonrpc_flag_streams_handshake_without_waiting_for_stdin_eof() {
-    use std::io::{BufRead, Write};
-    use std::process::Stdio;
-
-    let temp = tempfile::tempdir().unwrap();
-    let repo_dir = temp.path().join("repo");
-    let agent_dir = temp.path().join("agent");
-    fs::create_dir_all(&repo_dir).unwrap();
-    fs::create_dir_all(&agent_dir).unwrap();
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .arg("--cwd")
-        .arg(&repo_dir)
-        .arg("--agent-dir")
-        .arg(&agent_dir)
-        .args([
-            "--offline",
-            "--no-extensions",
-            "--no-mcp",
-            "--no-session",
-            "--jsonrpc",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn pi --jsonrpc");
-
-    let mut stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
-    stdin
-        .write_all(
-            b"{\"jsonrpc\":\"2.0\",\"id\":\"init-flag\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n",
-        )
-        .unwrap();
-    stdin.flush().unwrap();
-
-    // Keep `stdin` open while awaiting the response so `resolve_input` slurping stdin until EOF fails!
-    let parsed_res = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || -> Value {
-            let mut reader = std::io::BufReader::new(stdout);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let n = reader.read_line(&mut line).expect("read stdout");
-                assert!(n > 0, "pi --jsonrpc exited before responding");
-                let v: Value = serde_json::from_str(line.trim()).expect("valid JSON-RPC frame");
-                assert_eq!(v["jsonrpc"], "2.0");
-                if v.get("id") == Some(&json!("init-flag")) {
-                    return v;
-                }
-            }
-        }),
-    )
-    .await;
-
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-
-    let parsed = parsed_res
-        .expect("`pi --jsonrpc` hung waiting for stdin EOF instead of streaming RPC")
-        .unwrap();
-    assert_eq!(parsed["id"], "init-flag");
-    assert_eq!(parsed["result"]["protocolVersion"], 1);
-}

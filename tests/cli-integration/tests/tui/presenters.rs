@@ -716,7 +716,6 @@ fn feature_plugin_presenters_cover_codemode_schedule_memory_and_tool_search() {
 
     for tool in [
         "codemode",
-        "schedule",
         "memory",
         "session_search",
         "skill_view",
@@ -729,6 +728,10 @@ fn feature_plugin_presenters_cover_codemode_schedule_memory_and_tool_search() {
             "missing feature presenter for `{tool}`"
         );
     }
+    assert!(
+        !presenters.has_tool_presenter("schedule"),
+        "`schedule` is pi-daemon-exclusive and must not be registered in pure coding TUI presenters"
+    );
 
     let unicode_prefs = PresentationPreferences::default();
     let ascii_compact = PresentationPreferences {
@@ -789,58 +792,7 @@ fn feature_plugin_presenters_cover_codemode_schedule_memory_and_tool_search() {
     assert!(codemode_ascii_text.contains(" | "), "{codemode_ascii_text}");
     assert!(!codemode_ascii_text.contains("·"), "{codemode_ascii_text}");
 
-    // 2. schedule: action badge + cron metadata + `schedule.action` theme slot + ASCII mode
-    let schedule_args = json!({
-        "action": "create",
-        "name": "nightly-check",
-        "schedule": "0 2 * * *",
-        "scope": "project"
-    });
-    let schedule_res = json!({
-        "content": [{ "type": "text", "text": "Created schedule job sched-1" }],
-        "details": {
-            "job": { "id": "sched-1", "name": "nightly-check", "schedule": "0 2 * * *", "enabled": true }
-        }
-    });
-    let schedule_card = render_builtin_tool(
-        &presenters,
-        "schedule",
-        &schedule_args,
-        Some(&schedule_res),
-        None,
-        None,
-        false,
-        false,
-        unicode_prefs,
-        &custom_theme,
-    );
-    let schedule_text = join_lines(&schedule_card.lines);
-    assert!(schedule_text.contains("schedule"), "{schedule_text}");
-    assert!(schedule_text.contains("create"), "{schedule_text}");
-    assert!(schedule_text.contains("nightly-check"), "{schedule_text}");
-    let sched_action = schedule_card
-        .lines
-        .iter()
-        .flat_map(|line| line.spans.iter())
-        .find(|span| span.content.as_ref() == "create")
-        .expect("schedule action span");
-    assert_eq!(sched_action.style.fg, Some(Color::Rgb(0xff, 0xbb, 0x00)));
-
-    let schedule_ascii = render_builtin_tool(
-        &presenters,
-        "schedule",
-        &schedule_args,
-        Some(&schedule_res),
-        None,
-        None,
-        false,
-        false,
-        ascii_compact,
-        &custom_theme,
-    );
-    assert!(join_lines(&schedule_ascii.lines).contains("T "));
-
-    // 3. memory / session_search / skill_view / skills_list / skill_manage
+    // 2. memory / session_search / skill_view / skills_list / skill_manage
     let memory_card = render_builtin_tool(
         &presenters,
         "memory",

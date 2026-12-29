@@ -3459,6 +3459,7 @@ name = "pi-daemon-bin"
 version = "1.0.6"
 dependencies = [
  "async-trait",
+ "axum",
  "clap",
  "dotenvy",
  "pi-coding",
@@ -3467,6 +3468,8 @@ dependencies = [
  "pi-js-plugin",
  "pi-tui-runtime",
  "rustls",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 

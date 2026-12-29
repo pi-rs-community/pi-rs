@@ -68,6 +68,10 @@ pub struct DaemonCli {
     #[arg(long, global = true)]
     pub offline: bool,
 
+    /// Run one prompt non-interactively (forwarded on `attach --takeover`).
+    #[arg(short = 'p', long, global = true)]
+    pub print: bool,
+
     /// Trust project-local settings and resources without prompting.
     #[arg(short = 'a', long, conflicts_with = "no_approve", global = true)]
     pub approve: bool,
@@ -287,6 +291,11 @@ impl DaemonHostDispatcher for StandaloneDaemonDispatcher {
 }
 
 fn find_sibling_or_path_pi() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("PI_BIN")
+        && !explicit.is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
     let bin_name = if cfg!(windows) { "pi.exe" } else { "pi" };
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -310,6 +319,42 @@ fn exec_takeover_in_pi(
     }
     let cwd = resume_target.worktree_path.unwrap_or(resume_target.cwd);
     cmd.arg("--cwd").arg(&cwd);
+    if cli.offline {
+        cmd.arg("--offline");
+    }
+    if cli.print {
+        cmd.arg("--print");
+    }
+    if cli.no_extensions {
+        cmd.arg("--no-extensions");
+    }
+    if cli.no_mcp {
+        cmd.arg("--no-mcp");
+    }
+    if cli.no_skills {
+        cmd.arg("--no-skills");
+    }
+    if cli.no_prompt_templates {
+        cmd.arg("--no-prompt-templates");
+    }
+    if cli.approve {
+        cmd.arg("--approve");
+    }
+    if cli.no_approve {
+        cmd.arg("--no-approve");
+    }
+    if let Some(model) = &cli.model {
+        cmd.arg("--model").arg(model);
+    }
+    if let Some(provider) = &cli.provider {
+        cmd.arg("--provider").arg(provider);
+    }
+    if let Some(api_key) = &cli.api_key {
+        cmd.arg("--api-key").arg(api_key);
+    }
+    for plugin in &cli.native_plugins {
+        cmd.arg("--plugin").arg(plugin);
+    }
     if let Some(storage_key) = resume_target.storage_key {
         let path = PathBuf::from(&storage_key);
         if path.is_file() {
@@ -458,6 +503,81 @@ mod tests {
                 takeover: true,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn parses_daemon_dream_subcommands() {
+        use pi_daemon_cli::DaemonDreamSubcommand;
+
+        let parse = |args: &[&str]| {
+            let mut argv: Vec<OsString> = vec!["pi-daemon".into()];
+            argv.extend(args.iter().map(OsString::from));
+            DaemonCli::try_parse_from(strip_optional_daemon_prefix(argv)).expect("parse pi-daemon")
+        };
+
+        assert!(matches!(
+            parse(&[
+                "daemon",
+                "dream",
+                "--force",
+                "--focus",
+                "rust build",
+                "--dry-run",
+                "--json"
+            ])
+            .command,
+            DaemonCliCommand::Daemon(DaemonCommand::Dream {
+                subcommand: None,
+                force: true,
+                focus: Some(ref f),
+                dry_run: true,
+                json: true,
+            }) if f == "rust build"
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "status", "--json"]).command,
+            DaemonCliCommand::Daemon(DaemonCommand::Dream {
+                subcommand: Some(DaemonDreamSubcommand::Status { json: true }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "apply", "run-1"]).command,
+            DaemonCliCommand::Daemon(DaemonCommand::Dream {
+                subcommand: Some(DaemonDreamSubcommand::Apply {
+                    ref run_id,
+                    json: false
+                }),
+                ..
+            }) if run_id == "run-1"
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "discard", "run-1"]).command,
+            DaemonCliCommand::Daemon(DaemonCommand::Dream {
+                subcommand: Some(DaemonDreamSubcommand::Discard {
+                    ref run_id,
+                    json: false
+                }),
+                ..
+            }) if run_id == "run-1"
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "history"]).command,
+            DaemonCliCommand::Daemon(DaemonCommand::Dream {
+                subcommand: Some(DaemonDreamSubcommand::History { json: false }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["daemon", "dream", "rollback", "3"]).command,
+            DaemonCliCommand::Daemon(DaemonCommand::Dream {
+                subcommand: Some(DaemonDreamSubcommand::Rollback {
+                    target_revision: Some(3),
+                    json: false
+                }),
+                ..
+            })
         ));
     }
 }

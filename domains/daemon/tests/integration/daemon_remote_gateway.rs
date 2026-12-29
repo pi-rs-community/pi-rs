@@ -1414,14 +1414,13 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
     let sidecar_id = created["sessionId"].as_str().unwrap().to_owned();
     assert_eq!(created["snapshot"]["sessionKind"], "sidecar");
     assert_eq!(created["snapshot"]["parentSessionId"], "main_parent_1");
-    let sidecar_jsonl = created["snapshot"]["jsonlPath"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(
-        sidecar_jsonl.contains("sidecar-sessions"),
-        "expected JSONL under sidecar-sessions, got: {sidecar_jsonl}"
-    );
+    // SQLite-backed sidecars store rows in sessions.db (`jsonlPath: null`); legacy JSONL sidecars live under `sidecar-sessions`.
+    if let Some(sidecar_jsonl) = created["snapshot"]["jsonlPath"].as_str() {
+        assert!(
+            sidecar_jsonl.contains("sidecar-sessions"),
+            "expected JSONL under sidecar-sessions, got: {sidecar_jsonl}"
+        );
+    }
 
     // 2. Sidecar must NOT pollute GET /v1/sessions (neither while live nor after writing).
     let ticket = mint_ticket(&http, &base_url, &token).await;
@@ -1536,13 +1535,12 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
     let promoted: Value = promote_resp.json().await.unwrap();
     assert_eq!(promoted["sessionId"], sidecar_id);
     assert_eq!(promoted["sessionKind"], "main");
-    assert!(
-        !promoted["jsonlPath"]
-            .as_str()
-            .unwrap()
-            .contains("sidecar-sessions"),
-        "promoted JSONL should move out of sidecar-sessions"
-    );
+    if let Some(promoted_jsonl) = promoted["jsonlPath"].as_str() {
+        assert!(
+            !promoted_jsonl.contains("sidecar-sessions"),
+            "promoted JSONL should move out of sidecar-sessions"
+        );
+    }
 
     let list_after_promote: Value = http
         .get(format!("{base_url}/v1/sessions"))
@@ -1577,10 +1575,7 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
         .await
         .unwrap();
     let sidecar2_id = created2["sessionId"].as_str().unwrap().to_owned();
-    let sidecar2_path = created2["snapshot"]["jsonlPath"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sidecar2_path = created2["snapshot"]["jsonlPath"].as_str().map(str::to_owned);
     let del_resp: Value = http
         .delete(format!("{base_url}/v1/sessions/{sidecar2_id}"))
         .bearer_auth(&token)
@@ -1591,7 +1586,9 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
         .await
         .unwrap();
     assert_eq!(del_resp["deleted"], true);
-    assert!(!std::path::Path::new(&sidecar2_path).exists());
+    if let Some(path) = sidecar2_path {
+        assert!(!std::path::Path::new(&path).exists());
+    }
 
     gateway.shutdown().await;
 }

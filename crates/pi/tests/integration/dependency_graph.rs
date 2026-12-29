@@ -916,8 +916,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let metadata = load_workspace_metadata();
     let member_count = metadata.workspace_members.len();
     assert!(
-        member_count <= 62,
-        "Tranche 4 Task 3 workspace crate count ceiling exceeded: found {member_count} members (expected <= 62)"
+        member_count <= 64,
+        "Workspace crate count ceiling exceeded: found {member_count} members (expected <= 64; +2 for thin apps/pi-launcher and opt-in apps/pi-daemon)"
     );
 
     let core_and_plugin_ids = metadata

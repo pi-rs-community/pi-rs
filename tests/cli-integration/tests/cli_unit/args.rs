@@ -691,9 +691,8 @@ fn skill_flags_and_ns_alias_parse_and_survive_extension_flag_splitting() {
 }
 
 #[test]
-fn test_cli_parses_daemon_dream_and_memory_subcommands() {
+fn test_cli_parses_memory_subcommands() {
     use pi_cli::test_support::MemoryCommand;
-    use pi_daemon_cli::{DaemonCommand, DaemonDreamSubcommand};
 
     let parse = |args: &[&str]| {
         let (kept, ext) = split_extension_flags(args.iter().map(|s| (*s).to_owned()).collect());
@@ -703,70 +702,6 @@ fn test_cli_parses_daemon_dream_and_memory_subcommands() {
         );
         Cli::try_parse_pi_from(kept).expect("parse cli")
     };
-
-    {
-        assert!(matches!(
-            parse(&["daemon", "dream", "--force", "--focus", "rust build", "--dry-run", "--json"])
-                .command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: None,
-                    force: true,
-                    focus: Some(ref f),
-                    dry_run: true,
-                    json: true,
-                }
-            }) if f == "rust build"
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "status", "--json"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::Status { json: true }),
-                    ..
-                }
-            })
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "apply", "run-1"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::Apply { ref run_id, json: false }),
-                    ..
-                }
-            }) if run_id == "run-1"
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "discard", "run-1"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::Discard { ref run_id, json: false }),
-                    ..
-                }
-            }) if run_id == "run-1"
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "history"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::History { json: false }),
-                    ..
-                }
-            })
-        ));
-        assert!(matches!(
-            parse(&["daemon", "dream", "rollback", "3"]).command,
-            Some(CliCommand::Daemon {
-                command: DaemonCommand::Dream {
-                    subcommand: Some(DaemonDreamSubcommand::Rollback {
-                        target_revision: Some(3),
-                        json: false
-                    }),
-                    ..
-                }
-            })
-        ));
-    }
 
     assert!(matches!(
         parse(&["memory", "status", "--json"]).command,

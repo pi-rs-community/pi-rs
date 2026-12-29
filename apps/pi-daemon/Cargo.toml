@@ -22,3 +22,8 @@ pi-js-plugin.workspace = true
 pi-tui-runtime.workspace = true
 rustls.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+axum = { version = "0.8", features = ["ws"] }
+serde_json.workspace = true
+tempfile.workspace = true
