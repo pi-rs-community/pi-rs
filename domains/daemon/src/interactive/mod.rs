@@ -13,8 +13,8 @@ use pi::session::SessionGenerationOverlay;
 use pi_agent::permissions::OwnerPermissionMode;
 use pi_coding::mux::{
     BackgroundLeaseRelease, BackgroundSessionBridge, BackgroundSessionSummary, CodingSessionPool,
-    CodingSessionPoolOptions, CreateMuxSessionRequest, MuxError, SubscribeMuxSessionRequest,
-    TransportTrust,
+    CodingSessionPoolOptions, CreateMuxSessionRequest, IdleParkPolicy, MuxError,
+    SubscribeMuxSessionRequest, TransportTrust,
 };
 use pi_coding::{Config, LeaseHolderKind, ProjectTrustService};
 use pi_daemon_store::DaemonError;
@@ -247,6 +247,7 @@ impl InteractiveSessionManager {
             lease_holder_id: holder_id,
             lease_ttl_ms: 60_000,
             idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
+            idle_park_policy: IdleParkPolicy::disabled_focused(DEFAULT_INTERACTIVE_IDLE_TTL),
             sidecar_sessions_dir: Some(sidecar_sessions_dir),
         })
         .expect("CodingSessionPool initialization from daemon runner must succeed");
@@ -290,6 +291,7 @@ impl InteractiveSessionManager {
             lease_holder_id: holder_id,
             lease_ttl_ms: 60_000,
             idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
+            idle_park_policy: IdleParkPolicy::disabled_focused(DEFAULT_INTERACTIVE_IDLE_TTL),
             sidecar_sessions_dir: Some(sidecar_sessions_dir),
         })
         .map_err(mux_err_to_daemon)?;

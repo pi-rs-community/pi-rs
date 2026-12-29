@@ -295,6 +295,7 @@
       "type": "string",
       "enum": [
         "stdio",
+        "mux",
         "daemon",
         "gateway"
       ]
@@ -313,7 +314,8 @@
         "session_not_found",
         "session_leased",
         "permission_denied",
-        "busy"
+        "busy",
+        "session_leased_elsewhere"
       ]
     },
     "SchemaClientMethod": {
@@ -442,6 +444,84 @@
           "properties": {
             "method": {
               "type": "string",
+              "const": "session/getHistory"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "includeTree": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "sessionId"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/listSidecars"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "parentSessionId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "parentSessionId"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/promoteSidecar"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sessionId"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
               "const": "session/create"
             },
             "params": {
@@ -468,6 +548,12 @@
                     "type": "string"
                   }
                 },
+                "workingDirectoryOverride": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "permissionMode": {
                   "type": [
                     "string",
@@ -480,6 +566,31 @@
                     "null"
                   ]
                 },
+                "thinkingLevel": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "systemPrompt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "trustOverride": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "ephemeralMcpServers": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": true
+                },
                 "sessionKind": {
                   "type": [
                     "string",
@@ -487,6 +598,12 @@
                   ]
                 },
                 "parentSessionId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "isolatedParentSessionId": {
                   "type": [
                     "string",
                     "null"
@@ -735,6 +852,25 @@
                   ],
                   "format": "uint64",
                   "minimum": 0
+                },
+                "ephemeralMcpServers": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": true
+                },
+                "systemPrompt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "trustOverride": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
                 },
                 "extensions": {
                   "type": [
@@ -4871,6 +5007,35 @@
                 "epoch",
                 "seq",
                 "snapshot"
+              ]
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "session/parked"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "sessionId": {
+                  "type": "string"
+                },
+                "updatedAtMs": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              },
+              "required": [
+                "sessionId",
+                "updatedAtMs"
               ]
             }
           },

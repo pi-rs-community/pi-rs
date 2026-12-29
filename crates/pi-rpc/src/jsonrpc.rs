@@ -74,6 +74,7 @@ pub enum JsonRpcErrorCode {
     SessionLeased,
     PermissionDenied,
     Busy,
+    SessionLeasedElsewhere,
 }
 
 impl JsonRpcErrorCode {
@@ -90,6 +91,7 @@ impl JsonRpcErrorCode {
             Self::SessionLeased => -32002,
             Self::PermissionDenied => -32003,
             Self::Busy => -32004,
+            Self::SessionLeasedElsewhere => -32009,
         }
     }
 
@@ -106,6 +108,7 @@ impl JsonRpcErrorCode {
             Self::SessionLeased => "session_leased",
             Self::PermissionDenied => "permission_denied",
             Self::Busy => "busy",
+            Self::SessionLeasedElsewhere => "session_leased_elsewhere",
         }
     }
 }
@@ -206,6 +209,7 @@ fn empty_object() -> Value {
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeMode {
     Stdio,
+    Mux,
     Daemon,
     Gateway,
 }
@@ -301,6 +305,23 @@ pub enum SchemaClientMethod {
         #[serde(rename = "sessionId")]
         session_id: String,
     },
+    #[serde(rename = "session/getHistory")]
+    SessionGetHistory {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "includeTree")]
+        include_tree: Option<bool>,
+    },
+    #[serde(rename = "session/listSidecars")]
+    SessionListSidecars {
+        #[serde(rename = "parentSessionId")]
+        parent_session_id: String,
+    },
+    #[serde(rename = "session/promoteSidecar")]
+    SessionPromoteSidecar {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+    },
     #[serde(rename = "session/create")]
     SessionCreate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,14 +330,26 @@ pub enum SchemaClientMethod {
         workspace_preset: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "additionalDirectories")]
         additional_directories: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "workingDirectoryOverride")]
+        working_directory_override: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "permissionMode")]
         permission_mode: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "thinkingLevel")]
+        thinking_level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "systemPrompt")]
+        system_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "trustOverride")]
+        trust_override: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "ephemeralMcpServers")]
+        ephemeral_mcp_servers: Option<Vec<Value>>,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "sessionKind")]
         session_kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "parentSessionId")]
         parent_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "isolatedParentSessionId")]
+        isolated_parent_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ephemeral: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +406,12 @@ pub enum SchemaClientMethod {
         epoch: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none", rename = "fromSeqExclusive")]
         from_seq_exclusive: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "ephemeralMcpServers")]
+        ephemeral_mcp_servers: Option<Vec<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "systemPrompt")]
+        system_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "trustOverride")]
+        trust_override: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extensions: Option<Vec<String>>,
     },
@@ -1311,6 +1350,13 @@ pub enum SchemaServerNotification {
         epoch: u64,
         seq: u64,
         snapshot: Value,
+    },
+    #[serde(rename = "session/parked")]
+    SessionParked {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "updatedAtMs")]
+        updated_at_ms: i64,
     },
     #[serde(rename = "session/extensionError")]
     SessionExtensionError {

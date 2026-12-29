@@ -733,6 +733,41 @@ async fn handle_ws_jsonrpc_request(
                 ws_handle_approval_method(state, auth, &req.method, &req.params, conn_actor).await;
             return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
         }
+        "session/getHistory" | "session/listSidecars" | "session/promoteSidecar" => {
+            let scope = if req.method == "session/promoteSidecar" {
+                RemoteScope::SessionWrite
+            } else {
+                RemoteScope::SessionRead
+            };
+            let outcome = if !auth.has_scope(scope) {
+                Err(JsonRpcError::new(
+                    JsonRpcErrorCode::PermissionDenied,
+                    "missing required remote scope",
+                ))
+            } else {
+                let dispatcher = pi_coding::mux::CodingMuxDispatcher::new(
+                    Arc::clone(state.interactive.pool()),
+                    pi_coding::mux::TransportTrust::RemoteConfined {
+                        allowed_roots: state.allowed_roots.clone(),
+                    },
+                    RuntimeMode::Gateway,
+                );
+                let res = dispatcher
+                    .dispatch_interactive_request(&req.method, &req.params)
+                    .await
+                    .unwrap_or_else(|| {
+                        Err(JsonRpcError::new(
+                            JsonRpcErrorCode::MethodNotFound,
+                            format!("unknown method `{}`", req.method),
+                        ))
+                    });
+                if res.is_ok() && req.method == "session/promoteSidecar" {
+                    state.interactive.invalidate_discovered_projects_cache().await;
+                }
+                res
+            };
+            return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
+        }
         m if m.starts_with("workspace/") => {
             let outcome = ws_handle_workspace_method(state, auth, m, &req.params).await;
             return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
@@ -884,6 +919,36 @@ async fn ws_list_sessions(
     Ok(json!({ "sessions": sessions }))
 }
 
+fn reject_remote_local_only_params(params: &Value) -> Result<(), JsonRpcError> {
+    let trust = pi_coding::mux::TransportTrust::RemoteConfined {
+        allowed_roots: Vec::new(),
+    };
+    let has_mcp = params
+        .get("ephemeralMcpServers")
+        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()));
+    let has_ext = params
+        .get("extensions")
+        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()));
+    let has_prompt = params
+        .get("systemPrompt")
+        .is_some_and(|v| !v.is_null());
+    let has_trust = params
+        .get("trustOverride")
+        .is_some_and(|v| !v.is_null());
+    let has_wd_override = params
+        .get("workingDirectoryOverride")
+        .is_some_and(|v| !v.is_null());
+    pi_coding::mux::enforce_local_only_parameters(
+        &trust,
+        has_mcp,
+        has_ext,
+        has_prompt,
+        has_trust,
+        has_wd_override,
+    )
+    .map_err(pi_coding::mux::mux_error_to_jsonrpc)
+}
+
 async fn ws_create_session(
     state: &Arc<RemoteGatewayState>,
     auth: &AuthenticatedRemoteDevice,
@@ -895,6 +960,7 @@ async fn ws_create_session(
             "missing required scope `session:write`",
         ));
     }
+    reject_remote_local_only_params(params)?;
     let permission_mode = match params.get("permissionMode").and_then(Value::as_str) {
         Some(raw) => {
             let parsed = raw
@@ -1031,6 +1097,9 @@ async fn ws_subscribe_session(
         return enqueue_jsonrpc_result(out_queue, req_id, Err(daemon_err_to_jsonrpc(err))).await;
     }
 
+    if let Err(err) = reject_remote_local_only_params(params) {
+        return enqueue_jsonrpc_result(out_queue, req_id, Err(err)).await;
+    }
     let explicit_epoch = params.get("epoch").and_then(Value::as_u64);
     let from_seq = params
         .get("fromSeqExclusive")
@@ -1454,6 +1523,7 @@ async fn ws_release_session_lease(
             "missing required scope `session:write`",
         ));
     }
+    reject_remote_local_only_params(params)?;
     let target_id = params
         .get("sessionId")
         .and_then(Value::as_str)

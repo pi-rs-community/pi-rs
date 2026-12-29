@@ -30,7 +30,7 @@ export type JsonRpcError = {
   message: string;
 };
 
-export type JsonRpcErrorCode = "parse_error" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "request_cancelled" | "not_initialized" | "session_not_found" | "session_leased" | "permission_denied" | "busy";
+export type JsonRpcErrorCode = "parse_error" | "invalid_request" | "method_not_found" | "invalid_params" | "internal_error" | "request_cancelled" | "not_initialized" | "session_not_found" | "session_leased" | "permission_denied" | "busy" | "session_leased_elsewhere";
 
 export interface JsonRpcErrorData {
   code: string;
@@ -84,7 +84,7 @@ export type RpcStreamingBehavior = "steer" | "followUp";
 
 export type RpcThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
-export type RuntimeMode = "stdio" | "daemon" | "gateway";
+export type RuntimeMode = "stdio" | "mux" | "daemon" | "gateway";
 
 export type SchemaClientMethod = {
   method: "initialize";
@@ -109,17 +109,39 @@ export type SchemaClientMethod = {
     sessionId: string;
   };
 } | {
+  method: "session/getHistory";
+  params: {
+    includeTree?: boolean | null;
+    sessionId: string;
+  };
+} | {
+  method: "session/listSidecars";
+  params: {
+    parentSessionId: string;
+  };
+} | {
+  method: "session/promoteSidecar";
+  params: {
+    sessionId: string;
+  };
+} | {
   method: "session/create";
   params: {
     additionalDirectories?: string[] | null;
     cwd?: string | null;
     ephemeral?: boolean | null;
+    ephemeralMcpServers?: unknown[] | null;
     extensions?: string[] | null;
+    isolatedParentSessionId?: string | null;
     model?: string | null;
     name?: string | null;
     parentSessionId?: string | null;
     permissionMode?: string | null;
     sessionKind?: string | null;
+    systemPrompt?: string | null;
+    thinkingLevel?: string | null;
+    trustOverride?: boolean | null;
+    workingDirectoryOverride?: string | null;
     workspacePreset?: string | null;
   };
 } | {
@@ -160,10 +182,13 @@ export type SchemaClientMethod = {
 } | {
   method: "session/subscribe";
   params: {
+    ephemeralMcpServers?: unknown[] | null;
     epoch?: number | null;
     extensions?: string[] | null;
     fromSeqExclusive?: number | null;
     sessionId?: string | null;
+    systemPrompt?: string | null;
+    trustOverride?: boolean | null;
   };
 } | {
   method: "session/unsubscribe";
@@ -966,6 +991,12 @@ export type SchemaServerNotification = {
     seq: number;
     sessionId: string;
     snapshot: unknown;
+  };
+} | {
+  method: "session/parked";
+  params: {
+    sessionId: string;
+    updatedAtMs: number;
   };
 } | {
   method: "session/extensionError";

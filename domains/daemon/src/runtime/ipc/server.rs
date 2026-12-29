@@ -439,93 +439,52 @@ async fn dispatch_jsonrpc_ipc_request(
             .map_err(daemon_error_to_jsonrpc);
     }
 
-    if method == "session/create" {
+    if matches!(
+        method,
+        "session/create"
+            | "session/getSummary"
+            | "session/getHistory"
+            | "session/listSidecars"
+            | "session/promoteSidecar"
+            | "session/search"
+            | "session/setName"
+            | "session/delete"
+            | "tree/fork"
+            | "tree/clone"
+    ) {
         let Some(mgr) = interactive_manager(state) else {
             return Err(JsonRpcError::new(
                 JsonRpcErrorCode::InvalidParams,
                 "interactive session manager is not attached to this daemon",
             ));
         };
-        let permission_mode = match params.get("permissionMode") {
-            None | Some(Value::Null) => None,
-            Some(v) => {
-                let raw = v.as_str().ok_or_else(|| {
-                    JsonRpcError::new(
-                        JsonRpcErrorCode::InvalidParams,
-                        "`permissionMode` must be a string",
-                    )
-                })?;
-                Some(
-                    raw.parse::<pi_daemon_store::OwnerPermissionMode>()
-                        .map_err(|e| JsonRpcError::new(JsonRpcErrorCode::InvalidParams, e.to_string()))?,
-                )
-            }
-        };
-        let cwd_path = params
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| mgr.base_config().cwd.clone());
-        let workspace_preset = params
-            .get("workspacePreset")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let additional_directories: Vec<PathBuf> = params
-            .get("additionalDirectories")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(PathBuf::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let session_kind: crate::interactive::SessionKind = params
-            .get("sessionKind")
-            .cloned()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        let parent_session_id = params
-            .get("parentSessionId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let model = params
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let ephemeral = params
-            .get("ephemeral")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let extensions: Vec<PathBuf> = params
-            .get("extensions")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let entry = mgr
-            .create_session(CreateInteractiveSessionRequest {
-                cwd: cwd_path,
-                workspace_preset,
-                additional_directories,
-                permission_mode,
-                model,
-                session_kind,
-                parent_session_id,
-                ephemeral,
-                extensions,
-            })
+        let dispatcher = pi_coding::mux::CodingMuxDispatcher::new(
+            Arc::clone(mgr.pool()),
+            pi_coding::mux::TransportTrust::LocalTrusted,
+            RuntimeMode::Daemon,
+        );
+        let outcome = dispatcher
+            .dispatch_interactive_request(method, params)
             .await
-            .map_err(daemon_error_to_jsonrpc)?;
-        return Ok(json!({
-            "sessionId": entry.session_id(),
-            "epoch": entry.hub().epoch(),
-            "seq": entry.hub().current_seq(),
-        }));
+            .unwrap_or_else(|| {
+                Err(JsonRpcError::new(
+                    JsonRpcErrorCode::MethodNotFound,
+                    format!("unknown method `{method}`"),
+                ))
+            });
+        if outcome.is_ok()
+            && matches!(
+                method,
+                "session/create"
+                    | "session/delete"
+                    | "session/promoteSidecar"
+                    | "tree/fork"
+                    | "tree/clone"
+            )
+        {
+            mgr.invalidate_discovered_projects_cache().await;
+        }
+        return outcome;
     }
 
     if method == "session/list" {
@@ -631,222 +590,6 @@ async fn dispatch_jsonrpc_ipc_request(
         .await
         .map_err(wire_error_to_jsonrpc)?;
         return Ok(rpc_data_to_jsonrpc_result(data));
-    }
-
-    if method == "session/getSummary" {
-        let Some(mgr) = interactive_manager(state) else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "interactive session manager is not attached to this daemon",
-            ));
-        };
-        let Some(session_id) = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "`session/getSummary` requires non-empty `sessionId`",
-            ));
-        };
-        let now_ms = pi_core::time::unix_timestamp_ms();
-        return match mgr
-            .get_session_summary(session_id, now_ms)
-            .await
-            .map_err(daemon_error_to_jsonrpc)?
-        {
-            Some(item) => Ok(json!({
-                "found": true,
-                "sessionId": item.session_id,
-                "cwd": item.cwd.to_string_lossy(),
-                "name": item.title.clone().or_else(|| item.first_user_message.clone()),
-                "title": item.title,
-                "firstUserMessage": item.first_user_message,
-                "updatedAtMs": item.updated_at_ms,
-                "messageCount": item.message_count,
-                "sizeBytes": item.size_bytes,
-                "isRunning": item.is_running,
-                "pendingApprovals": item.pending_approvals,
-                "storageKind": item.storage_kind,
-                "isWorktree": item.is_worktree,
-            })),
-            None => Ok(json!({ "found": false, "sessionId": session_id })),
-        };
-    }
-
-    if method == "session/search" {
-        let Some(mgr) = interactive_manager(state) else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "interactive session manager is not attached to this daemon",
-            ));
-        };
-        let Some(query) = params
-            .get("query")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "`session/search` requires non-empty `query`",
-            ));
-        };
-        let mut workspaces: Vec<PathBuf> = params
-            .get("workspaces")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(cwd_str) = params
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            workspaces.push(PathBuf::from(cwd_str));
-        }
-        let req = crate::interactive::InteractiveSessionSearchRequest {
-            query: query.to_owned(),
-            regex: params.get("regex").and_then(Value::as_bool).unwrap_or(false),
-            case_sensitive: params
-                .get("caseSensitive")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            role: params
-                .get("role")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            workspaces,
-            limit: params
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map_or(50, |n| n as usize),
-            max_lines_per_session: params
-                .get("maxLinesPerSession")
-                .and_then(Value::as_u64)
-                .map_or(5, |n| n as usize),
-        };
-        let res = mgr
-            .search_sessions(req)
-            .await
-            .map_err(daemon_error_to_jsonrpc)?;
-        return serde_json::to_value(res)
-            .map_err(|err| JsonRpcError::new(JsonRpcErrorCode::InternalError, err.to_string()));
-    }
-
-    if method == "session/setName" {
-        let Some(mgr) = interactive_manager(state) else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "interactive session manager is not attached to this daemon",
-            ));
-        };
-        let Some(session_id) = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "`session/setName` requires non-empty `sessionId`",
-            ));
-        };
-        let Some(name) = params.get("name").and_then(Value::as_str) else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "`session/setName` requires string `name`",
-            ));
-        };
-        mgr.rename_session_cold_or_live(session_id, name)
-            .await
-            .map_err(daemon_error_to_jsonrpc)?;
-        return Ok(json!({}));
-    }
-
-    if method == "session/delete" {
-        let Some(mgr) = interactive_manager(state) else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "interactive session manager is not attached to this daemon",
-            ));
-        };
-        let Some(session_id) = params
-            .get("sessionId")
-            .or_else(|| params.get("locator"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "`session/delete` requires `sessionId` or `locator`",
-            ));
-        };
-        let deleted = mgr
-            .delete_session(session_id)
-            .await
-            .map_err(daemon_error_to_jsonrpc)?;
-        return Ok(json!({ "deleted": deleted }));
-    }
-
-    if method == "tree/fork" || method == "tree/clone" {
-        let Some(mgr) = interactive_manager(state) else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                "interactive session manager is not attached to this daemon",
-            ));
-        };
-        let Some(session_id) = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Err(JsonRpcError::new(
-                JsonRpcErrorCode::InvalidParams,
-                format!("`{method}` requires non-empty `sessionId`"),
-            ));
-        };
-        let entry_id = if method == "tree/fork" {
-            let Some(eid) = params
-                .get("entryId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Err(JsonRpcError::new(
-                    JsonRpcErrorCode::InvalidParams,
-                    "`tree/fork` requires non-empty `entryId`",
-                ));
-            };
-            Some(eid)
-        } else {
-            None
-        };
-        let extensions: Vec<PathBuf> = params
-            .get("extensions")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let forked = mgr
-            .fork_or_clone_session(session_id, entry_id, &extensions)
-            .await
-            .map_err(daemon_error_to_jsonrpc)?;
-        return serde_json::to_value(forked)
-            .map_err(|err| JsonRpcError::new(JsonRpcErrorCode::InternalError, err.to_string()));
     }
 
     // Background-rich returns for `turn/steer`, `turn/abort`, and `session/releaseLease`

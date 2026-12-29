@@ -4,12 +4,13 @@
 pub mod confinement;
 pub mod history;
 pub mod hub;
+pub mod jsonrpc_router;
 pub mod preview;
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -55,10 +56,87 @@ pub use hub::{
     MAX_RING_BYTES, MAX_RING_EVENTS, SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent,
     SubscribePlan,
 };
+pub use jsonrpc_router::{CodingMuxDispatcher, mux_error_to_jsonrpc};
 pub use preview::{discover_jsonl_files, file_mtime_ms};
 
 /// Default idle eviction TTL for daemon-hosted interactive sessions (30 minutes).
 pub const DEFAULT_INTERACTIVE_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Idle lease auto-park policy for multi-process SQLite sessions.
+///
+/// Defaults for `pi --mode jsonrpc-mux`:
+/// - `focused_idle`: `15s` — an idle open tab releases its SQLite lease and emits `session/parked`
+///   so external `pi -c` or another IDE can run turns without hitting `SESSION_LEASED_ELSEWHERE`.
+/// - `unfocused_idle`: `2s` — an unsubscribed idle session releases its lease after 2 seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleParkPolicy {
+    pub focused_idle: Duration,
+    pub unfocused_idle: Duration,
+}
+
+impl Default for IdleParkPolicy {
+    fn default() -> Self {
+        Self {
+            focused_idle: Duration::from_secs(15),
+            unfocused_idle: Duration::from_secs(2),
+        }
+    }
+}
+
+impl IdleParkPolicy {
+    /// Policy that disables focused-tab auto-parking and retains daemon's 30-minute unfocused TTL.
+    pub const fn disabled_focused(unfocused_idle: Duration) -> Self {
+        Self {
+            focused_idle: Duration::MAX,
+            unfocused_idle,
+        }
+    }
+}
+
+/// Notification emitted when an idle focused session releases its SQLite lease cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParkedSessionEvent {
+    pub session_id: String,
+    pub updated_at_ms: i64,
+}
+
+/// Active subscription handle returned by [`CodingSessionPool::subscribe_session`].
+pub struct MuxSubscription {
+    pub session_id: String,
+    pub epoch: u64,
+    pub seq: u64,
+    pub snapshot: InteractiveSessionSnapshot,
+    pub rx: tokio::sync::broadcast::Receiver<SessionHubEvent>,
+    _guard: SubscriberGuard,
+}
+
+impl MuxSubscription {
+    /// Waits up to `timeout` for a [`SessionHubEvent::SessionParked`] notification on this subscription.
+    pub async fn next_parked_event(&mut self, timeout: Duration) -> Option<ParkedSessionEvent> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match tokio::time::timeout(remaining, self.rx.recv()).await {
+                Ok(Ok(SessionHubEvent::SessionParked {
+                    session_id,
+                    updated_at_ms,
+                })) => {
+                    return Some(ParkedSessionEvent {
+                        session_id: session_id.to_string(),
+                        updated_at_ms,
+                    });
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => return None,
+            }
+        }
+    }
+}
 
 /// Default timeout for internal snapshot / RPC queries executed against an interactive session.
 const INTERNAL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -777,6 +855,7 @@ pub struct CodingSessionPoolOptions {
     pub lease_holder_id: String,
     pub lease_ttl_ms: i64,
     pub idle_ttl: Duration,
+    pub idle_park_policy: IdleParkPolicy,
     pub sidecar_sessions_dir: Option<PathBuf>,
 }
 
@@ -785,6 +864,7 @@ impl CodingSessionPoolOptions {
     /// with a unique per-process lease holder id (`mux-<pid>-<uuid_v7>`).
     pub fn local_mux(base_config: Config) -> Self {
         let holder_id = format!("mux-{}-{}", std::process::id(), Uuid::now_v7());
+        let policy = IdleParkPolicy::default();
         Self {
             base_config,
             settings: None,
@@ -796,7 +876,8 @@ impl CodingSessionPoolOptions {
             lease_holder_kind: LeaseHolderKind::Cli,
             lease_holder_id: holder_id,
             lease_ttl_ms: INTERACTIVE_SQLITE_LEASE_TTL_MS,
-            idle_ttl: Duration::from_secs(2),
+            idle_ttl: policy.unfocused_idle,
+            idle_park_policy: policy,
             sidecar_sessions_dir: None,
         }
     }
@@ -819,9 +900,10 @@ pub struct CodingSessionPool {
     lease_holder_id: String,
     lease_ttl_ms: i64,
     idle_ttl: Duration,
+    idle_park_policy: IdleParkPolicy,
     epoch_counter: AtomicU64,
-    live_count: AtomicUsize,
-    sessions: RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>,
+    live_count: Arc<AtomicUsize>,
+    sessions: Arc<RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>>,
     background_hubs: RwLock<HashMap<String, Arc<SessionBroadcastHub>>>,
     active_session_notify: Arc<Notify>,
     change_generation: AtomicU64,
@@ -829,6 +911,14 @@ pub struct CodingSessionPool {
     preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
     sqlite_preview_cache: Mutex<HashMap<String, CachedSqlitePreview>>,
     open_lock: tokio::sync::Mutex<()>,
+    sweeper_started: AtomicBool,
+    sweeper_shutdown: watch::Sender<bool>,
+}
+
+impl Drop for CodingSessionPool {
+    fn drop(&mut self) {
+        let _ = self.sweeper_shutdown.send(true);
+    }
 }
 
 impl CodingSessionPool {
@@ -872,6 +962,8 @@ impl CodingSessionPool {
         )
         .ok();
 
+        let (sweeper_shutdown, _) = watch::channel(false);
+
         Ok(Self {
             base_config,
             sessions_dir,
@@ -887,9 +979,10 @@ impl CodingSessionPool {
             lease_holder_id: options.lease_holder_id,
             lease_ttl_ms: options.lease_ttl_ms,
             idle_ttl: options.idle_ttl,
+            idle_park_policy: options.idle_park_policy,
             epoch_counter: AtomicU64::new(1),
-            live_count: AtomicUsize::new(0),
-            sessions: RwLock::new(HashMap::new()),
+            live_count: Arc::new(AtomicUsize::new(0)),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
             background_hubs: RwLock::new(HashMap::new()),
             active_session_notify: Arc::new(Notify::new()),
             change_generation: AtomicU64::new(1),
@@ -897,6 +990,8 @@ impl CodingSessionPool {
             preview_cache: Mutex::new(HashMap::new()),
             sqlite_preview_cache: Mutex::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
+            sweeper_started: AtomicBool::new(false),
+            sweeper_shutdown,
         })
     }
 
@@ -907,18 +1002,105 @@ impl CodingSessionPool {
 
     #[cfg(test)]
     pub(crate) fn open_local_for_test(root: &Path) -> Result<Self, MuxError> {
+        Self::open_local_with_policy_for_test(root, IdleParkPolicy::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_local_with_policy_for_test(
+        root: &Path,
+        policy: IdleParkPolicy,
+    ) -> Result<Self, MuxError> {
         let mut config = Config::new(root.to_path_buf(), root.to_path_buf());
         config.discover_extensions = false;
         config.load_mcp_config = false;
         config.discover_native_plugins = false;
         config.offline = true;
         config.trust_override = Some(true);
-        Self::open_local(config)
+        let mut opts = CodingSessionPoolOptions::local_mux(config);
+        opts.idle_ttl = policy.unfocused_idle;
+        opts.idle_park_policy = policy;
+        Self::open(opts)
     }
 
     pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
         self.idle_ttl = idle_ttl;
+        self.idle_park_policy.unfocused_idle = idle_ttl;
         self
+    }
+
+    pub fn with_idle_park_policy(mut self, policy: IdleParkPolicy) -> Self {
+        self.idle_ttl = policy.unfocused_idle;
+        self.idle_park_policy = policy;
+        self
+    }
+
+    fn ensure_sweeper_started(&self) {
+        if self.idle_park_policy.focused_idle == Duration::MAX {
+            return;
+        }
+        if self
+            .sweeper_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.sweeper_started.store(false, Ordering::Release);
+            return;
+        };
+        let sessions = Arc::clone(&self.sessions);
+        let live_count = Arc::clone(&self.live_count);
+        let policy = self.idle_park_policy;
+        let mut shutdown_rx = self.sweeper_shutdown.subscribe();
+        let tick = policy
+            .focused_idle
+            .min(policy.unfocused_idle)
+            .checked_div(4)
+            .unwrap_or(Duration::from_millis(50))
+            .clamp(Duration::from_millis(15), Duration::from_secs(1));
+
+        handle.spawn(async move {
+            let mut interval = tokio::time::interval(tick);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        sweep_idle_sessions_once(&sessions, &live_count, policy).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Subscribes to a session (lazily opening it from SQLite/JSONL if cold) and returns a
+    /// linearizable snapshot + live broadcast stream with RAII subscriber tracking.
+    pub async fn subscribe_session(
+        &self,
+        req: SubscribeMuxSessionRequest,
+        trust: &TransportTrust,
+    ) -> Result<MuxSubscription, MuxError> {
+        let entry = self.open_or_get_session(req, trust).await?;
+        let guard = entry.acquire_subscriber_guard();
+        let plan = entry.hub().subscribe_with_cursor(None, None);
+        let rx = match plan {
+            SubscribePlan::NeedSnapshot { rx, .. } | SubscribePlan::Replay { rx, .. } => rx,
+        };
+        let (epoch, seq, snapshot) = entry.snapshot().await?;
+        entry.touch();
+        Ok(MuxSubscription {
+            session_id: entry.session_id.clone(),
+            epoch,
+            seq,
+            snapshot,
+            rx,
+            _guard: guard,
+        })
     }
 
     pub fn base_config(&self) -> &Config {
@@ -1378,6 +1560,7 @@ impl CodingSessionPool {
             .insert(entry.session_id.clone(), Arc::clone(&entry));
         self.live_count.fetch_add(1, Ordering::AcqRel);
         self.bump_change_generation();
+        self.ensure_sweeper_started();
         Ok(entry)
     }
 
@@ -1744,6 +1927,7 @@ impl CodingSessionPool {
                 .insert(entry.session_id.clone(), Arc::clone(&entry));
             self.live_count.fetch_add(1, Ordering::AcqRel);
             self.bump_change_generation();
+            self.ensure_sweeper_started();
             return Ok(entry);
         }
 
@@ -1858,6 +2042,7 @@ impl CodingSessionPool {
             .insert(entry.session_id.clone(), Arc::clone(&entry));
         self.live_count.fetch_add(1, Ordering::AcqRel);
         self.bump_change_generation();
+        self.ensure_sweeper_started();
         Ok(entry)
     }
 
@@ -3228,43 +3413,11 @@ impl CodingSessionPool {
     }
 
     pub async fn evict_idle_sessions(&self) -> usize {
-        let mut to_evict = Vec::new();
-        {
-            let map = self.sessions.read().await;
-            for (id, entry) in map.iter() {
-                if entry.active_subscribers() == 0
-                    && entry.is_idle()
-                    && !entry.has_pending_interactions()
-                    && entry.idle_for() >= self.idle_ttl
-                {
-                    to_evict.push(id.clone());
-                }
-            }
-        }
-        let mut evicted = Vec::new();
-        if !to_evict.is_empty() {
-            let mut map = self.sessions.write().await;
-            for id in to_evict {
-                let should_evict = map.get(&id).is_some_and(|entry| {
-                    entry.active_subscribers() == 0
-                        && entry.is_idle()
-                        && !entry.has_pending_interactions()
-                        && entry.idle_for() >= self.idle_ttl
-                });
-                if should_evict && let Some(removed) = map.remove(&id) {
-                    self.live_count.fetch_sub(1, Ordering::AcqRel);
-                    evicted.push(removed);
-                }
-            }
-        }
-        let count = evicted.len();
-        for removed in evicted {
-            removed.shutdown("idle_evicted").await;
-        }
-        count
+        sweep_idle_sessions_once(&self.sessions, &self.live_count, self.idle_park_policy).await
     }
 
     pub async fn shutdown_all(&self) {
+        let _ = self.sweeper_shutdown.send(true);
         let entries: Vec<Arc<InteractiveSessionEntry>> = self
             .sessions
             .write()
@@ -3587,6 +3740,72 @@ impl CodingSessionPool {
     }
 }
 
+async fn sweep_idle_sessions_once(
+    sessions: &Arc<RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>>,
+    live_count: &Arc<AtomicUsize>,
+    policy: IdleParkPolicy,
+) -> usize {
+    let mut to_evict_unfocused = Vec::new();
+    let mut to_park_focused = Vec::new();
+    {
+        let map = sessions.read().await;
+        for (id, entry) in map.iter() {
+            if !entry.is_idle() || entry.has_pending_interactions() {
+                continue;
+            }
+            if entry.active_subscribers() == 0 {
+                if entry.idle_for() >= policy.unfocused_idle {
+                    to_evict_unfocused.push(id.clone());
+                }
+            } else if policy.focused_idle != Duration::MAX
+                && entry.idle_for() >= policy.focused_idle
+            {
+                to_park_focused.push(id.clone());
+            }
+        }
+    }
+
+    let mut evicted = Vec::new();
+    let mut parked = Vec::new();
+    if !to_evict_unfocused.is_empty() || !to_park_focused.is_empty() {
+        let mut map = sessions.write().await;
+        for id in to_evict_unfocused {
+            let still_ready = map.get(&id).is_some_and(|entry| {
+                entry.active_subscribers() == 0
+                    && entry.is_idle()
+                    && !entry.has_pending_interactions()
+                    && entry.idle_for() >= policy.unfocused_idle
+            });
+            if still_ready && let Some(removed) = map.remove(&id) {
+                live_count.fetch_sub(1, Ordering::AcqRel);
+                evicted.push(removed);
+            }
+        }
+        for id in to_park_focused {
+            let still_ready = map.get(&id).is_some_and(|entry| {
+                entry.active_subscribers() > 0
+                    && entry.is_idle()
+                    && !entry.has_pending_interactions()
+                    && entry.idle_for() >= policy.focused_idle
+            });
+            if still_ready && let Some(removed) = map.remove(&id) {
+                live_count.fetch_sub(1, Ordering::AcqRel);
+                parked.push(removed);
+            }
+        }
+    }
+
+    let total = evicted.len() + parked.len();
+    for removed in evicted {
+        removed.shutdown("idle_evicted").await;
+    }
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    for removed in parked {
+        removed.park(now_ms).await;
+    }
+    total
+}
+
 fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, MuxError> {
     let canonical = fs::canonicalize(path).map_err(|err| {
         MuxError::InvalidInput(format!(
@@ -3847,6 +4066,115 @@ mod tests {
             main_list_after
                 .iter()
                 .any(|s| s.session_id == promoted.session_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn focused_idle_tab_parks_lease_allowing_external_cli_turn_and_resyncs_on_resubscribe() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = IdleParkPolicy {
+            focused_idle: Duration::from_millis(80),
+            unfocused_idle: Duration::from_millis(30),
+        };
+        let pool_a = CodingSessionPool::open_local_with_policy_for_test(dir.path(), policy).unwrap();
+        let created = pool_a
+            .create_session(
+                CreateMuxSessionRequest::new(dir.path().to_path_buf()),
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .unwrap();
+        // Seed a persisted session in SQLite so it exists on disk before parking.
+        let sid = seed_sqlite_session_with_legacy_schedule_tool(dir.path()).await;
+        let _ = created;
+        let mut sub = pool_a
+            .subscribe_session(
+                SubscribeMuxSessionRequest::for_id(&sid),
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .unwrap();
+
+        let parked = sub
+            .next_parked_event(Duration::from_millis(600))
+            .await
+            .expect("expected session/parked notification");
+        assert_eq!(parked.session_id, sid);
+        assert!(pool_a.sqlite_repo().active_lease(&sid).unwrap().is_none());
+
+        // Simulate external terminal `pi -c` opening the session and appending a turn.
+        let ext_repo = SqliteSessionRepo::open_with_lease_owner(
+            dir.path().join("sessions.db"),
+            None,
+            LeaseHolderKind::Cli,
+            "external-terminal-pi",
+            60_000,
+        )
+        .unwrap();
+        let opened = ext_repo.open(&sid).await.unwrap();
+        let store = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
+        store
+            .append_message(Message::User(Arc::new(UserMessage::text(
+                "from terminal pi",
+                2_000,
+            ))))
+            .await
+            .unwrap();
+        drop(store);
+        ext_repo.flush().await.unwrap();
+
+        // Re-subscribing from pool A reloads the external turn cleanly.
+        let resub = pool_a
+            .subscribe_session(
+                SubscribeMuxSessionRequest::for_id(&sid),
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .unwrap();
+        assert!(
+            resub.snapshot.messages.to_string().contains("from terminal pi"),
+            "resubscribe snapshot must include external turn: {}",
+            resub.snapshot.messages
+        );
+    }
+
+    #[tokio::test]
+    async fn active_external_lease_returns_session_leased_elsewhere_32009() {
+        let dir = tempfile::tempdir().unwrap();
+        let sid = seed_sqlite_session_with_legacy_schedule_tool(dir.path()).await;
+
+        let ext_repo = SqliteSessionRepo::open_with_lease_owner(
+            dir.path().join("sessions.db"),
+            None,
+            LeaseHolderKind::Cli,
+            "external-busy-pi",
+            60_000,
+        )
+        .unwrap();
+        let _lease = ext_repo
+            .acquire_lease_with_pid(&sid, LeaseHolderKind::Cli, "external-busy-pi", 99999, 60_000)
+            .unwrap();
+
+        let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
+        // Cold history MUST still succeed while surfacing informational leased_elsewhere metadata.
+        let history = pool.get_cold_history(&sid, false).await.unwrap();
+        assert_eq!(history.leased_elsewhere.as_ref().map(|l| l.pid), Some(99999));
+
+        // Subscribing / opening writable session returns LeasedElsewhere -> JSON-RPC -32009.
+        let err = pool
+            .open_or_get_session(
+                SubscribeMuxSessionRequest::for_id(&sid),
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .err()
+            .expect("must fail with LeasedElsewhere");
+        assert!(matches!(err, MuxError::LeasedElsewhere { pid: 99999, .. }));
+        let rpc_err = mux_error_to_jsonrpc(err);
+        assert_eq!(rpc_err.code, -32009);
+        assert_eq!(
+            rpc_err.data.as_ref().and_then(|d| d.details.as_ref()).and_then(|v| v.get("pid")).and_then(Value::as_u64),
+            Some(99999)
         );
     }
 }
