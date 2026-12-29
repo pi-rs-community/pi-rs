@@ -828,6 +828,11 @@ impl CodingMuxDispatcher {
                 format!("failed encoding session RPC command: {err}"),
             )
         })?;
+        let persist_rule_change = matches!(
+            &command,
+            pi_rpc::schema::RpcCommand::AddPermissionRule { persist: true, .. }
+                | pi_rpc::schema::RpcCommand::RemovePermissionRule { persist: true, .. }
+        );
         let resp = entry
             .send_rpc_command(cmd_json, MUX_RPC_COMMAND_TIMEOUT)
             .await
@@ -838,6 +843,11 @@ impl CodingMuxDispatcher {
                 .and_then(Value::as_str)
                 .unwrap_or("interactive RPC command failed");
             return Err(JsonRpcError::new(JsonRpcErrorCode::InternalError, msg));
+        }
+        if persist_rule_change {
+            self.pool
+                .notify_catalog_changed(vec![super::CatalogKind::Config], None, Some(target_id))
+                .await;
         }
         Ok(resp.get("data").cloned().unwrap_or_else(|| json!({})))
     }
@@ -886,6 +896,46 @@ impl CodingMuxDispatcher {
             tokio::sync::Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
         > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let mut in_flight: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let catalog_forward_task = {
+            let mut catalog_rx = dispatcher.pool.subscribe_catalog_changes();
+            let out_catalog = Arc::clone(&out_queue);
+            let allowed_roots = dispatcher.trust.allowed_roots().to_vec();
+            let canonical_allowed = super::confinement::canonicalize_allowed_roots(&allowed_roots);
+            tokio::spawn(async move {
+                loop {
+                    match catalog_rx.recv().await {
+                        Ok(event) => {
+                            if !allowed_roots.is_empty()
+                                && let Some(ref dir) = event.cwd
+                                && super::confinement::ensure_dir_within_allowed_roots(
+                                    dir,
+                                    &allowed_roots,
+                                    &canonical_allowed,
+                                )
+                                .is_err()
+                            {
+                                continue;
+                            }
+                            let mut params = json!({
+                                "kinds": event.kinds,
+                                "revision": event.revision,
+                            });
+                            if let Some(dir) = event.cwd {
+                                params["cwd"] = json!(dir.to_string_lossy());
+                            }
+                            if let Ok(bytes) =
+                                encode_notification_ndjson("catalog/changed", &params)
+                                && out_catalog.enqueue_raw(bytes, None).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+        };
 
         loop {
             let line = tokio::select! {
@@ -994,6 +1044,7 @@ impl CodingMuxDispatcher {
         }
 
         // Parent stdin closed (EOF): abort active tasks and drain/release all SQLite leases within 1.5s.
+        catalog_forward_task.abort();
         {
             let mut subs = active_subscriptions.lock().await;
             for (_, handle) in subs.drain() {

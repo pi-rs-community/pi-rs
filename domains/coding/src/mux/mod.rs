@@ -6,6 +6,7 @@ pub mod history;
 pub mod hub;
 pub mod jsonrpc_router;
 pub mod preview;
+pub mod watcher;
 
 use std::collections::HashMap;
 use std::fs;
@@ -58,6 +59,7 @@ pub use hub::{
 };
 pub use jsonrpc_router::{CodingMuxDispatcher, mux_error_to_jsonrpc};
 pub use preview::{discover_jsonl_files, file_mtime_ms};
+pub use watcher::{CatalogChangedEvent, CatalogKind};
 
 /// Default idle eviction TTL for daemon-hosted interactive sessions (30 minutes).
 pub const DEFAULT_INTERACTIVE_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -524,6 +526,7 @@ pub struct InteractiveSessionEntry {
     pump_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     active_subscribers: Arc<AtomicUsize>,
     last_active_at: Arc<Mutex<Instant>>,
+    catalog_stale: AtomicBool,
     readiness_rx: watch::Receiver<bool>,
     _sqlite_lease: Option<SessionLease>,
 }
@@ -598,6 +601,14 @@ impl InteractiveSessionEntry {
             .last_active_at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+
+    pub fn mark_catalog_stale(&self) {
+        self.catalog_stale.store(true, Ordering::Release);
+    }
+
+    pub fn is_catalog_stale(&self) -> bool {
+        self.catalog_stale.load(Ordering::Acquire)
     }
 
     /// Awaits background generation readiness (for example async MCP/JS handshakes) before
@@ -978,6 +989,9 @@ pub struct CodingSessionPool {
     preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
     sqlite_preview_cache: Mutex<HashMap<String, CachedSqlitePreview>>,
     workspace_cache: Arc<crate::cache::WorkspaceGenerationCache>,
+    catalog_events: tokio::sync::broadcast::Sender<CatalogChangedEvent>,
+    catalog_revision: Arc<AtomicU64>,
+    catalog_watcher: std::sync::OnceLock<Arc<watcher::CatalogWatcher>>,
     open_lock: Arc<tokio::sync::Mutex<()>>,
     sweeper_started: AtomicBool,
     sweeper_shutdown: watch::Sender<bool>,
@@ -986,6 +1000,9 @@ pub struct CodingSessionPool {
 impl Drop for CodingSessionPool {
     fn drop(&mut self) {
         let _ = self.sweeper_shutdown.send(true);
+        if let Some(watcher) = self.catalog_watcher.get() {
+            watcher.shutdown();
+        }
     }
 }
 
@@ -1031,6 +1048,7 @@ impl CodingSessionPool {
         .ok();
 
         let (sweeper_shutdown, _) = watch::channel(false);
+        let (catalog_events, _) = tokio::sync::broadcast::channel(128);
 
         Ok(Self {
             base_config,
@@ -1058,6 +1076,9 @@ impl CodingSessionPool {
             preview_cache: Mutex::new(HashMap::new()),
             sqlite_preview_cache: Mutex::new(HashMap::new()),
             workspace_cache: Arc::new(crate::cache::WorkspaceGenerationCache::new()),
+            catalog_events,
+            catalog_revision: Arc::new(AtomicU64::new(0)),
+            catalog_watcher: std::sync::OnceLock::new(),
             open_lock: Arc::new(tokio::sync::Mutex::new(())),
             sweeper_started: AtomicBool::new(false),
             sweeper_shutdown,
@@ -1197,6 +1218,112 @@ impl CodingSessionPool {
         &self.workspace_cache
     }
 
+    /// Returns true once the lazy OS `CatalogWatcher` has been instantiated.
+    pub fn is_catalog_watcher_started(&self) -> bool {
+        self.catalog_watcher.get().is_some()
+    }
+
+    /// Returns the number of directories currently watched by the lazy `CatalogWatcher` (0 if unstarted).
+    pub fn watched_dir_count(&self) -> usize {
+        self.catalog_watcher
+            .get()
+            .map_or(0, |w| w.watched_dir_count())
+    }
+
+    /// Subscribes to pool-wide `catalog/changed` invalidation events, lazily starting the
+    /// native `notify` [`watcher::CatalogWatcher`] on first call.
+    pub fn subscribe_catalog_changes(&self) -> tokio::sync::broadcast::Receiver<CatalogChangedEvent> {
+        let watcher = self.catalog_watcher.get_or_init(|| {
+            let sessions = Arc::clone(&self.sessions);
+            let live_count = Arc::clone(&self.live_count);
+            let open_lock = Arc::clone(&self.open_lock);
+            let workspace_cache = Arc::clone(&self.workspace_cache);
+            let catalog_events = self.catalog_events.clone();
+            let catalog_revision = Arc::clone(&self.catalog_revision);
+            let agent_dir = self.base_config.agent_dir.clone();
+            Arc::new(watcher::CatalogWatcher::spawn(
+                agent_dir,
+                move |kinds, cwd| {
+                    let sessions = Arc::clone(&sessions);
+                    let live_count = Arc::clone(&live_count);
+                    let open_lock = Arc::clone(&open_lock);
+                    let workspace_cache = Arc::clone(&workspace_cache);
+                    let catalog_events = catalog_events.clone();
+                    let catalog_revision = Arc::clone(&catalog_revision);
+                    async move {
+                        dispatch_catalog_change_inner(
+                            &sessions,
+                            &live_count,
+                            &open_lock,
+                            &workspace_cache,
+                            &catalog_events,
+                            &catalog_revision,
+                            kinds,
+                            cwd,
+                            None,
+                        )
+                        .await;
+                    }
+                },
+            ))
+        });
+        watcher.register_workspace(
+            self.base_config.cwd.clone(),
+            self.workspace_cache
+                .watched_command_roots_for(&self.base_config.cwd),
+        );
+        self.catalog_events.subscribe()
+    }
+
+    /// Asynchronously registers `cwd` and its discovered skill/prompt directories with the
+    /// active `CatalogWatcher` (no-op if no catalog subscriber has started the watcher).
+    pub fn register_watched_workspace(&self, cwd: &Path) {
+        if let Some(watcher) = self.catalog_watcher.get() {
+            let extra = self.workspace_cache.watched_command_roots_for(cwd);
+            watcher.register_workspace(cwd.to_path_buf(), extra);
+        }
+    }
+
+    /// Parks all idle live sessions matching `cwd` (or all idle live sessions when `cwd` is `None`),
+    /// marking matching busy/streaming sessions as `catalog_stale` so the idle sweeper parks them
+    /// immediately once their turn completes.
+    pub async fn park_idle_sessions_for_catalog_change(
+        &self,
+        cwd: Option<&Path>,
+        exclude_session_id: Option<&str>,
+    ) -> usize {
+        park_idle_sessions_for_catalog_change_inner(
+            &self.sessions,
+            &self.live_count,
+            &self.open_lock,
+            cwd,
+            exclude_session_id,
+        )
+        .await
+    }
+
+    /// Invalidates affected pool caches, parks matching idle live sessions (emitting `session/parked`
+    /// first), and broadcasts `catalog/changed`.
+    pub async fn notify_catalog_changed(
+        &self,
+        kinds: Vec<CatalogKind>,
+        cwd: Option<PathBuf>,
+        exclude_session_id: Option<&str>,
+    ) {
+        dispatch_catalog_change_inner(
+            &self.sessions,
+            &self.live_count,
+            &self.open_lock,
+            &self.workspace_cache,
+            &self.catalog_events,
+            &self.catalog_revision,
+            kinds,
+            cwd,
+            exclude_session_id,
+        )
+        .await;
+    }
+
     pub fn project_trust(&self) -> &ProjectTrustService {
         &self.project_trust
     }
@@ -1328,7 +1455,7 @@ impl CodingSessionPool {
         let mut cfg = self.base_config.clone();
         let effective_cwd = self.resolve_effective_cwd(cwd);
         if effective_cwd.is_dir() {
-            cfg.cwd = effective_cwd;
+            cfg.cwd = effective_cwd.clone();
         }
         let trusted = self.evaluate_project_trust(&cfg);
         let settings_mgr = self.settings.clone();
@@ -1345,6 +1472,7 @@ impl CodingSessionPool {
         })
         .await
         .map_err(|err| MuxError::Storage(format!("offline model catalog task failed: {err}")))?;
+        self.register_watched_workspace(&effective_cwd);
 
         let mut models = Vec::with_capacity(specs.models.len());
         for spec in &specs.models {
@@ -1376,12 +1504,13 @@ impl CodingSessionPool {
     /// shared [`WorkspaceGenerationCache`] without booting an Agent session or JS plugin host.
     pub async fn list_offline_commands(&self, cwd: Option<PathBuf>) -> Result<Value, MuxError> {
         let mut cfg = self.base_config.clone();
-        cfg.cwd = self.resolve_effective_cwd(cwd);
+        let effective_cwd = self.resolve_effective_cwd(cwd);
+        cfg.cwd = effective_cwd.clone();
         let trusted = self.evaluate_project_trust(&cfg);
         let settings_mgr = self.settings.clone();
         let workspace_cache = Arc::clone(self.workspace_cache());
 
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let snapshot = workspace_cache.load_settings(
                 &settings_mgr,
                 &cfg.agent_dir,
@@ -1539,7 +1668,9 @@ impl CodingSessionPool {
             })
         })
         .await
-        .map_err(|err| MuxError::Storage(format!("offline commands catalog task failed: {err}")))
+        .map_err(|err| MuxError::Storage(format!("offline commands catalog task failed: {err}")))?;
+        self.register_watched_workspace(&effective_cwd);
+        Ok(result)
     }
 
     /// Reads effective non-secret configuration and optional layer provenance directly from
@@ -1550,12 +1681,13 @@ impl CodingSessionPool {
         include_layers: bool,
     ) -> Result<Value, MuxError> {
         let mut cfg = self.base_config.clone();
-        cfg.cwd = self.resolve_effective_cwd(cwd);
+        let effective_cwd = self.resolve_effective_cwd(cwd);
+        cfg.cwd = effective_cwd.clone();
         let trusted = self.evaluate_project_trust(&cfg);
         let settings_mgr = self.settings.clone();
         let workspace_cache = Arc::clone(self.workspace_cache());
 
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let snapshot = workspace_cache.load_settings(
                 &settings_mgr,
                 &cfg.agent_dir,
@@ -1621,7 +1753,9 @@ impl CodingSessionPool {
             out
         })
         .await
-        .map_err(|err| MuxError::Storage(format!("offline config read task failed: {err}")))
+        .map_err(|err| MuxError::Storage(format!("offline config read task failed: {err}")))?;
+        self.register_watched_workspace(&effective_cwd);
+        Ok(result)
     }
 
     /// Reads effective permission mode and declarative rules directly from disk settings
@@ -1631,12 +1765,13 @@ impl CodingSessionPool {
         cwd: Option<PathBuf>,
     ) -> Result<Value, MuxError> {
         let mut cfg = self.base_config.clone();
-        cfg.cwd = self.resolve_effective_cwd(cwd);
+        let effective_cwd = self.resolve_effective_cwd(cwd);
+        cfg.cwd = effective_cwd.clone();
         let trusted = self.evaluate_project_trust(&cfg);
         let settings_mgr = self.settings.clone();
         let workspace_cache = Arc::clone(self.workspace_cache());
 
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             let snapshot = workspace_cache.load_settings(
                 &settings_mgr,
                 &cfg.agent_dir,
@@ -1658,7 +1793,9 @@ impl CodingSessionPool {
             })
         })
         .await
-        .map_err(|err| MuxError::Storage(format!("offline permission rules task failed: {err}")))
+        .map_err(|err| MuxError::Storage(format!("offline permission rules task failed: {err}")))?;
+        self.register_watched_workspace(&effective_cwd);
+        Ok(result)
     }
 
     /// Adds or removes a persisted global permission rule in `<agent_dir>/settings.json`
@@ -1682,7 +1819,7 @@ impl CodingSessionPool {
         let settings_mgr = self.settings.clone();
         let workspace_cache = Arc::clone(self.workspace_cache());
 
-        tokio::task::spawn_blocking(move || -> Result<Value, MuxError> {
+        let out = tokio::task::spawn_blocking(move || -> Result<Value, MuxError> {
             let changed = if add {
                 settings_mgr
                     .add_global_permission_rule(bucket.as_str(), &trimmed)
@@ -1710,7 +1847,10 @@ impl CodingSessionPool {
             }))
         })
         .await
-        .map_err(|err| MuxError::Storage(format!("offline permission mutation failed: {err}")))?
+        .map_err(|err| MuxError::Storage(format!("offline permission mutation failed: {err}")))??;
+        self.notify_catalog_changed(vec![CatalogKind::Config], None, None)
+            .await;
+        Ok(out)
     }
 
     /// Reads full session history directly from SQLite WAL readers (or `.jsonl` fallback / live
@@ -3983,6 +4123,9 @@ impl CodingSessionPool {
 
     pub async fn shutdown_all(&self) {
         let _ = self.sweeper_shutdown.send(true);
+        if let Some(watcher) = self.catalog_watcher.get() {
+            watcher.shutdown();
+        }
         let entries: Vec<Arc<InteractiveSessionEntry>> = self
             .sessions
             .write()
@@ -4258,6 +4401,7 @@ impl CodingSessionPool {
             pump_task: Mutex::new(Some(pump_task)),
             active_subscribers: Arc::new(AtomicUsize::new(0)),
             last_active_at: pump_last_active,
+            catalog_stale: AtomicBool::new(false),
             readiness_rx,
             _sqlite_lease: sqlite_lease,
         })
@@ -4330,11 +4474,11 @@ async fn sweep_idle_sessions_once(
                 continue;
             }
             if entry.active_subscribers() == 0 {
-                if entry.idle_for() >= policy.unfocused_idle {
+                if entry.is_catalog_stale() || entry.idle_for() >= policy.unfocused_idle {
                     to_evict_unfocused.push(id.clone());
                 }
-            } else if policy.focused_idle != Duration::MAX
-                && entry.idle_for() >= policy.focused_idle
+            } else if entry.is_catalog_stale()
+                || (policy.focused_idle != Duration::MAX && entry.idle_for() >= policy.focused_idle)
             {
                 to_park_focused.push(id.clone());
             }
@@ -4357,7 +4501,7 @@ async fn sweep_idle_sessions_once(
                 entry.active_subscribers() == 0
                     && entry.is_idle()
                     && !entry.has_pending_interactions()
-                    && entry.idle_for() >= policy.unfocused_idle
+                    && (entry.is_catalog_stale() || entry.idle_for() >= policy.unfocused_idle)
             });
             if still_ready && let Some(removed) = map.remove(&id) {
                 live_count.fetch_sub(1, Ordering::AcqRel);
@@ -4369,7 +4513,7 @@ async fn sweep_idle_sessions_once(
                 entry.active_subscribers() > 0
                     && entry.is_idle()
                     && !entry.has_pending_interactions()
-                    && entry.idle_for() >= policy.focused_idle
+                    && (entry.is_catalog_stale() || entry.idle_for() >= policy.focused_idle)
             });
             if still_ready && let Some(removed) = map.remove(&id) {
                 live_count.fetch_sub(1, Ordering::AcqRel);
@@ -4394,6 +4538,127 @@ async fn sweep_idle_sessions_once(
     }
     while join_set.join_next().await.is_some() {}
     total
+}
+
+async fn park_idle_sessions_for_catalog_change_inner(
+    sessions: &Arc<RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>>,
+    live_count: &Arc<AtomicUsize>,
+    open_lock: &Arc<tokio::sync::Mutex<()>>,
+    cwd: Option<&Path>,
+    exclude_session_id: Option<&str>,
+) -> usize {
+    let target_canon = cwd.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let matches_entry = |id: &str, entry: &InteractiveSessionEntry| -> bool {
+        if exclude_session_id == Some(id) {
+            return false;
+        }
+        let Some(ref target) = target_canon else {
+            return true;
+        };
+        let entry_canon =
+            std::fs::canonicalize(entry.cwd()).unwrap_or_else(|_| entry.cwd().to_path_buf());
+        entry_canon == *target
+    };
+
+    let mut to_park = Vec::new();
+    {
+        let map = sessions.read().await;
+        for (id, entry) in map.iter() {
+            if !matches_entry(id, entry) {
+                continue;
+            }
+            if entry.is_idle() && !entry.has_pending_interactions() {
+                to_park.push(id.clone());
+            } else {
+                entry.mark_catalog_stale();
+            }
+        }
+    }
+
+    if to_park.is_empty() {
+        return 0;
+    }
+
+    let _open_guard = open_lock.lock().await;
+    let mut removed_focused = Vec::new();
+    let mut removed_unfocused = Vec::new();
+    {
+        let mut map = sessions.write().await;
+        for id in to_park {
+            let Some(entry) = map.get(&id) else {
+                continue;
+            };
+            if !entry.is_idle() || entry.has_pending_interactions() {
+                entry.mark_catalog_stale();
+                continue;
+            }
+            let has_subscribers = entry.active_subscribers() > 0;
+            if let Some(removed) = map.remove(&id) {
+                live_count.fetch_sub(1, Ordering::AcqRel);
+                if has_subscribers {
+                    removed_focused.push(removed);
+                } else {
+                    removed_unfocused.push(removed);
+                }
+            }
+        }
+    }
+
+    let total = removed_focused.len() + removed_unfocused.len();
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let mut join_set = tokio::task::JoinSet::new();
+    for removed in removed_unfocused {
+        join_set.spawn(async move {
+            removed.shutdown("catalog_changed").await;
+        });
+    }
+    for removed in removed_focused {
+        let updated_at_ms = removed.persisted_updated_at_ms(now_ms);
+        join_set.spawn(async move {
+            removed.park(updated_at_ms).await;
+        });
+    }
+    while join_set.join_next().await.is_some() {}
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_catalog_change_inner(
+    sessions: &Arc<RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>>,
+    live_count: &Arc<AtomicUsize>,
+    open_lock: &Arc<tokio::sync::Mutex<()>>,
+    workspace_cache: &Arc<crate::cache::WorkspaceGenerationCache>,
+    catalog_events: &tokio::sync::broadcast::Sender<CatalogChangedEvent>,
+    catalog_revision: &Arc<AtomicU64>,
+    kinds: Vec<CatalogKind>,
+    cwd: Option<PathBuf>,
+    exclude_session_id: Option<&str>,
+) {
+    let kinds = CatalogKind::canonical_order(kinds);
+    if kinds.is_empty() {
+        return;
+    }
+    for kind in &kinds {
+        match kind {
+            CatalogKind::Models => workspace_cache.invalidate_models(),
+            CatalogKind::Commands => workspace_cache.invalidate_commands(cwd.as_deref()),
+            CatalogKind::Config => workspace_cache.invalidate_settings(cwd.as_deref()),
+        }
+    }
+    let _ = park_idle_sessions_for_catalog_change_inner(
+        sessions,
+        live_count,
+        open_lock,
+        cwd.as_deref(),
+        exclude_session_id,
+    )
+    .await;
+    let revision = catalog_revision.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = catalog_events.send(CatalogChangedEvent {
+        kinds,
+        cwd,
+        revision,
+    });
 }
 
 fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, MuxError> {
@@ -5619,5 +5884,172 @@ mod tests {
                 "{method} expected -32003 PermissionDenied, got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pool_open_does_not_start_catalog_watcher_until_subscribed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
+        assert!(
+            !pool.is_catalog_watcher_started(),
+            "short-lived CodingSessionPool::open must NOT start OS watcher eagerly"
+        );
+        let _rx = pool.subscribe_catalog_changes();
+        assert!(
+            pool.is_catalog_watcher_started(),
+            "subscribe_catalog_changes must lazily start CatalogWatcher"
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_emits_catalog_changed_for_models_settings_and_ignores_sqlite_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("models.json"), r#"{"providers":{}}"#).unwrap();
+
+        let pool = Arc::new(CodingSessionPool::open_local_for_test(dir.path()).unwrap());
+        let mut rx = pool.subscribe_catalog_changes();
+        // Give the native FSEvents/inotify watcher a brief moment to register `<agent_dir>`.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Writing sessions.db-wal rapidly inside <agent_dir> must NEVER emit catalog/changed.
+        for i in 0..5 {
+            std::fs::write(
+                dir.path().join("sessions.db-wal"),
+                format!("wal-frame-{i}-payload"),
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let spurious = tokio::time::timeout(Duration::from_millis(350), rx.recv()).await;
+        assert!(
+            spurious.is_err(),
+            "sessions.db-wal writes must not trigger catalog/changed, got: {spurious:?}"
+        );
+
+        // Atomic write-and-rename of models.json must emit CatalogKind::Models (cwd = None).
+        let tmp_models = dir.path().join("models.json.tmp");
+        std::fs::write(
+            &tmp_models,
+            r#"{"providers":{"demo":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m1","name":"M1"}]}}}"#,
+        )
+        .unwrap();
+        std::fs::rename(&tmp_models, dir.path().join("models.json")).unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected catalog/changed for atomic models.json update")
+            .expect("broadcast open");
+        assert!(
+            event.kinds.contains(&CatalogKind::Models),
+            "expected Models in {event:?}"
+        );
+        assert!(event.cwd.is_none(), "expected global cwd=None in {event:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watcher_handles_symlinked_skill_and_cyclic_symlink_without_error() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let ext_root = tempfile::tempdir().unwrap();
+        let ext_skill = ext_root.path().join("ext-skill");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&ext_skill).unwrap();
+        std::fs::create_dir_all(dir.path().join("skills")).unwrap();
+        std::fs::write(
+            ext_skill.join("SKILL.md"),
+            "---\nname: linked-skill\ndescription: v1\n---\nbody v1\n",
+        )
+        .unwrap();
+        symlink(&ext_skill, dir.path().join("skills/linked-skill")).unwrap();
+        // Cyclic symlink back to skills root must not hang or blow watch cap.
+        symlink(dir.path().join("skills"), dir.path().join("skills/loop")).unwrap();
+
+        let mut cfg = Config::new(proj.clone(), dir.path().to_path_buf());
+        cfg.trust_override = Some(true);
+        let pool = Arc::new(CodingSessionPool::open_local(cfg).unwrap());
+        let mut rx = pool.subscribe_catalog_changes();
+        let _ = pool.list_offline_commands(Some(proj.clone())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        assert!(
+            pool.watched_dir_count() <= 256,
+            "watched directory count must remain bounded"
+        );
+
+        std::fs::write(
+            ext_skill.join("SKILL.md"),
+            "---\nname: linked-skill\ndescription: v2 updated\n---\nbody v2 updated\n",
+        )
+        .unwrap();
+
+        let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected catalog/changed for symlinked SKILL.md update")
+            .expect("broadcast open");
+        assert!(
+            event.kinds.contains(&CatalogKind::Commands),
+            "expected Commands in {event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_change_parks_idle_live_session_before_broadcast_and_marks_busy_session_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(CodingSessionPool::open_local_for_test(dir.path()).unwrap());
+        let mut catalog_rx = pool.subscribe_catalog_changes();
+
+        let entry = pool
+            .create_session(
+                CreateMuxSessionRequest {
+                    cwd: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .unwrap();
+        let mut sub = pool
+            .subscribe_session(
+                SubscribeMuxSessionRequest::for_id(entry.session_id()),
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .unwrap();
+
+        pool.notify_catalog_changed(vec![CatalogKind::Models], None, None)
+            .await;
+
+        let parked = sub
+            .next_parked_event(Duration::from_secs(2))
+            .await
+            .expect("idle live session must receive SessionParked on catalog change");
+        assert_eq!(parked.session_id, entry.session_id());
+
+        let catalog_ev = tokio::time::timeout(Duration::from_secs(2), catalog_rx.recv())
+            .await
+            .expect("catalog/changed must be broadcast")
+            .expect("broadcast open");
+        assert_eq!(catalog_ev.kinds, vec![CatalogKind::Models]);
+        assert_eq!(pool.live_session_count(), 0);
+
+        // Also verify `catalog_stale` marks a live idle entry for immediate sweep without waiting for TTL.
+        let entry2 = pool
+            .create_session(
+                CreateMuxSessionRequest {
+                    cwd: dir.path().to_path_buf(),
+                    ..Default::default()
+                },
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .unwrap();
+        entry2.mark_catalog_stale();
+        assert!(entry2.is_catalog_stale());
+        let swept = pool.evict_idle_sessions().await;
+        assert_eq!(swept, 1, "catalog_stale idle session must sweep immediately");
+        assert_eq!(pool.live_session_count(), 0);
     }
 }
