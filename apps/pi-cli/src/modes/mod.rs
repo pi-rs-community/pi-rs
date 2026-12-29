@@ -3,6 +3,7 @@
 pub(crate) mod acp;
 pub mod input;
 pub mod json;
+pub(crate) mod mux;
 pub mod print;
 pub(crate) mod rpc;
 
@@ -55,7 +56,11 @@ pub enum CliMode {
 
 impl CliMode {
     pub(crate) fn requested_presentation(cli: &Cli, stdin_is_terminal: bool) -> PresentationMode {
-        if cli.acp || cli.jsonrpc || cli.mode.is_some_and(OutputMode::is_rpc) {
+        if cli.acp
+            || cli.jsonrpc
+            || cli.mode.is_some_and(OutputMode::is_rpc)
+            || cli.mode.is_some_and(OutputMode::is_mux)
+        {
             PresentationMode::Rpc
         } else if cli.json || cli.mode == Some(OutputMode::Json) {
             PresentationMode::Json

@@ -54,12 +54,12 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "signal", "net"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "signal", "net"] }
 url.workspace = true
 uuid = { version = "1.18.1", features = ["v7"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "termios", "process"] }
+rustix = { version = "1", features = ["fs", "stdio", "termios", "process"] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }

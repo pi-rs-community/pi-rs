@@ -409,6 +409,14 @@ fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) ->
         }
     }
     if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            for rel in ["pi.js", "../lib/pi/dist/bin/pi.js", "../dist/bin/pi.js"] {
+                let candidate = exe_dir.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
         for ancestor in exe.ancestors().skip(1).take(4) {
             let candidate = ancestor.join("packages/pi/dist/bin/pi.js");
             if candidate.is_file() {
@@ -417,6 +425,28 @@ fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) ->
         }
     }
     None
+}
+
+fn node_program_available(program: &std::path::Path) -> bool {
+    if program.components().count() > 1 {
+        return program.is_file();
+    }
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_env) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if candidate.with_extension("exe").is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn resolve_js_host_exec_plan(
@@ -461,6 +491,36 @@ pub(crate) fn resolve_daemon_js_host_exec_plan(
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("node"));
+    if !node_program_available(&program) {
+        return None;
+    }
+    Some(JsHostExecPlan {
+        program,
+        args: vec![entrypoint.to_string_lossy().into_owned()],
+        entrypoint,
+    })
+}
+
+/// Resolves a Node JS host re-exec plan for `pi --mode jsonrpc-mux` so desktop/IDE
+/// hosts transparently get JS/TS extension support whenever Node and `pi.js` are present
+/// and `--no-extensions` was not passed, while gracefully falling back to pure native mux
+/// when Node or `pi.js` is absent.
+pub(crate) fn resolve_mux_js_host_exec_plan(
+    no_extensions: bool,
+    host_available: bool,
+    recursion_guarded: bool,
+) -> Option<JsHostExecPlan> {
+    if no_extensions || host_available || recursion_guarded {
+        return None;
+    }
+    let entrypoint = discover_js_host_entrypoint(None)?;
+    let program = std::env::var_os("PI_NODE_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("node"));
+    if !node_program_available(&program) {
+        return None;
+    }
     Some(JsHostExecPlan {
         program,
         args: vec![entrypoint.to_string_lossy().into_owned()],

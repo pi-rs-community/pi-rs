@@ -12,8 +12,8 @@ use cli::{
     AuthCommand, Cli, CliCommand, JS_HOST_EXEC_GUARD_ENV, OutputMode,
     ensure_javascript_host_available, evaluate_noninteractive_project_trust,
     prepare_session_launch, resolve_app_config, resolve_daemon_js_host_exec_plan,
-    resolve_js_host_exec_plan, resolve_project_trust_with_js_host, split_extension_flags,
-    try_exec_js_host,
+    resolve_js_host_exec_plan, resolve_mux_js_host_exec_plan, resolve_project_trust_with_js_host,
+    split_extension_flags, try_exec_js_host,
 };
 use commands::curator::CuratorDispatch;
 use modes::{
@@ -174,6 +174,27 @@ async fn run_with_exit_code(
             },
         )
         .await;
+    }
+    if cli.command.is_none() && cli.mode == Some(OutputMode::JsonrpcMux) {
+        if cli.rpc_v1_compat {
+            return Err("--mode jsonrpc-mux cannot be combined with --rpc-v1-compat".to_string());
+        }
+        if js_host.is_none()
+            && let Some(plan) = resolve_mux_js_host_exec_plan(
+                cli.no_extensions,
+                false,
+                std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
+            )
+        {
+            return try_exec_js_host(&plan);
+        }
+        let signals = RpcSignals::new()?;
+        let outcome =
+            modes::mux::run_stdio_mux(&cli, js_host, extension_flag_values, Some(&signals)).await;
+        signals.begin_shutdown();
+        let _ = pi_shell::cleanup_persisted_temp_logs();
+        outcome?;
+        return Ok(signals.exit_code());
     }
     let signals = (cli.jsonrpc || cli.mode.is_some_and(OutputMode::is_rpc))
         .then(RpcSignals::new)

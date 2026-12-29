@@ -24,7 +24,7 @@ pub struct Cli {
     #[arg(long)]
     pub json: bool,
 
-    /// Output/control mode compatible with Pi: text, json, rpc (legacy v1), or jsonrpc (JSON-RPC 2.0).
+    /// Output/control mode compatible with Pi: text, json, rpc (legacy v1), jsonrpc (JSON-RPC 2.0), or jsonrpc-mux (multi-session JSON-RPC 2.0 stdio server).
     #[arg(long, value_enum)]
     pub mode: Option<OutputMode>,
 
@@ -205,11 +205,17 @@ pub enum OutputMode {
     Json,
     Rpc,
     Jsonrpc,
+    #[value(name = "jsonrpc-mux")]
+    JsonrpcMux,
 }
 
 impl OutputMode {
     pub const fn is_rpc(self) -> bool {
         matches!(self, Self::Rpc | Self::Jsonrpc)
+    }
+
+    pub const fn is_mux(self) -> bool {
+        matches!(self, Self::JsonrpcMux)
     }
 }
 
