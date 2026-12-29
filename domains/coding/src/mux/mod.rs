@@ -977,6 +977,7 @@ pub struct CodingSessionPool {
     sqlite_repo: Option<Arc<SqliteSessionRepo>>,
     preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
     sqlite_preview_cache: Mutex<HashMap<String, CachedSqlitePreview>>,
+    workspace_cache: Arc<crate::cache::WorkspaceGenerationCache>,
     open_lock: Arc<tokio::sync::Mutex<()>>,
     sweeper_started: AtomicBool,
     sweeper_shutdown: watch::Sender<bool>,
@@ -1056,6 +1057,7 @@ impl CodingSessionPool {
             sqlite_repo,
             preview_cache: Mutex::new(HashMap::new()),
             sqlite_preview_cache: Mutex::new(HashMap::new()),
+            workspace_cache: Arc::new(crate::cache::WorkspaceGenerationCache::new()),
             open_lock: Arc::new(tokio::sync::Mutex::new(())),
             sweeper_started: AtomicBool::new(false),
             sweeper_shutdown,
@@ -1191,6 +1193,10 @@ impl CodingSessionPool {
         &self.settings
     }
 
+    pub(crate) fn workspace_cache(&self) -> &Arc<crate::cache::WorkspaceGenerationCache> {
+        &self.workspace_cache
+    }
+
     pub fn project_trust(&self) -> &ProjectTrustService {
         &self.project_trust
     }
@@ -1303,6 +1309,45 @@ impl CodingSessionPool {
         }
     }
 
+    /// Loads the available model catalog and resolved defaults directly from disk settings and
+    /// provider catalogs without booting an Agent session or acquiring any SQLite write lease.
+    pub async fn list_offline_models(&self, cwd: Option<PathBuf>) -> Result<Value, MuxError> {
+        let mut cfg = self.base_config.clone();
+        if let Some(dir) = cwd.filter(|p| p.is_dir()) {
+            cfg.cwd = dir;
+        }
+        let specs = tokio::task::spawn_blocking(move || {
+            crate::host::disk_bridge::load_offline_model_catalog_specs(&cfg)
+        })
+        .await
+        .map_err(|err| MuxError::Storage(format!("offline model catalog task failed: {err}")))?;
+
+        let mut models = Vec::with_capacity(specs.models.len());
+        for spec in &specs.models {
+            let mut val = serde_json::to_value(spec)
+                .map_err(|err| MuxError::Storage(format!("failed serializing model spec: {err}")))?;
+            if let Some(obj) = val.as_object_mut()
+                && obj.get("baseUrl").is_none_or(Value::is_null)
+            {
+                obj.insert(
+                    "baseUrl".to_owned(),
+                    Value::String(spec.base_url.clone().unwrap_or_default()),
+                );
+            }
+            models.push(val);
+        }
+
+        Ok(json!({
+            "models": models,
+            "defaultProvider": specs.default_provider,
+            "defaultModel": specs.default_model,
+            "defaultThinkingLevel": specs.default_thinking_level,
+            "defaultPermissionMode": specs.default_permission_mode,
+            "scopedModels": specs.scoped_models,
+            "diagnostics": specs.diagnostics,
+        }))
+    }
+
     /// Reads full session history directly from SQLite WAL readers (or `.jsonl` fallback / live
     /// memory if already loaded) with **zero Agent instantiation** and **zero write lease**.
     pub async fn get_cold_history(
@@ -1357,6 +1402,7 @@ impl CodingSessionPool {
                 )
             });
             let stats = history::build_cold_stats_json(&doc.header.id, &doc, entry.jsonl_path());
+            let subagent_checkpoints = history::extract_subagent_checkpoints(&doc);
             let workspace = doc
                 .header
                 .workspace()
@@ -1379,6 +1425,7 @@ impl CodingSessionPool {
                 stats,
                 is_live: true,
                 leased_elsewhere: None,
+                subagent_checkpoints,
             });
         }
 
@@ -1532,10 +1579,13 @@ impl CodingSessionPool {
                 None,
             )
         } else if session_kind == SessionKind::Sidecar
-            && let (Some(repo), Some(parent_id)) = (&self.sqlite_repo, &parent_session_id)
+            && let Some(ref repo) = self.sqlite_repo
         {
             let sid = Uuid::now_v7().to_string();
-            let journal = repo.deferred_isolated_journal(parent_id, &sid);
+            let isolated_parent = parent_session_id
+                .as_deref()
+                .unwrap_or("__orphan_sidecar__");
+            let journal = repo.deferred_isolated_journal(isolated_parent, &sid);
             (
                 CreateSessionOptions::journal(journal)
                     .session_id(sid)
@@ -2203,12 +2253,28 @@ impl CodingSessionPool {
 
         let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
 
-        // 1. Persisted SQLite isolated children.
+        // 1. Persisted SQLite isolated children (sidecars only; never subagents).
         if let Some(ref repo) = self.sqlite_repo
             && let Ok(children) = repo.list_isolated_children(parent).await
         {
             for sum in children {
+                let parsed_meta = sum
+                    .metadata
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                let kind_str = parsed_meta
+                    .as_ref()
+                    .and_then(|v| v.get("pi-rs.session-kind"))
+                    .and_then(Value::as_str);
+                if kind_str == Some("subagent") {
+                    continue;
+                }
                 let unified = self.summary_from_sqlite_row(repo, &sum).await;
+                if kind_str != Some("sidecar")
+                    && is_subagent_first_message(unified.first_user_message.as_deref())
+                {
+                    continue;
+                }
                 by_id.insert(unified.session_id.clone(), unified);
             }
         }
@@ -2805,12 +2871,7 @@ impl CodingSessionPool {
                     .metadata
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                if parsed_meta
-                    .as_ref()
-                    .and_then(|v| v.get("pi-rs.session-kind"))
-                    .and_then(Value::as_str)
-                    == Some("sidecar")
-                {
+                if is_non_main_session_metadata(parsed_meta.as_ref(), sum.storage_key.as_deref()) {
                     continue;
                 }
                 let cwd = preview::extract_summary_cwd(&sum)
@@ -2840,6 +2901,13 @@ impl CodingSessionPool {
             if candidates_by_id.contains_key(&meta.id) {
                 continue;
             }
+            let parsed_meta = meta
+                .metadata
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+            if is_non_main_session_metadata(parsed_meta.as_ref(), None) {
+                continue;
+            }
             let cwd = meta
                 .cwd
                 .clone()
@@ -2849,6 +2917,9 @@ impl CodingSessionPool {
             }
             let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
             let preview = self.cached_jsonl_preview(&path);
+            if is_subagent_first_message(preview.first_user_message.as_deref()) {
+                continue;
+            }
             candidates_by_id.insert(
                 meta.id.clone(),
                 SearchCandidate {
@@ -3321,12 +3392,10 @@ impl CodingSessionPool {
                         .metadata
                         .as_deref()
                         .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                    if parsed_meta
-                        .as_ref()
-                        .and_then(|v| v.get("pi-rs.session-kind"))
-                        .and_then(Value::as_str)
-                        == Some("sidecar")
-                    {
+                    if is_non_main_session_metadata(
+                        parsed_meta.as_ref(),
+                        sum.storage_key.as_deref(),
+                    ) {
                         return false;
                     }
                     let cwd = preview::extract_summary_cwd(sum)
@@ -3340,13 +3409,17 @@ impl CodingSessionPool {
                     .cmp(&(a.modified_at as i64))
                     .then_with(|| a.id.cmp(&b.id))
             });
-            if let Some(max) = limit
-                && max > 0
-            {
-                filtered_sql.truncate(max);
-            }
             for sum in filtered_sql {
+                if let Some(max) = limit
+                    && max > 0
+                    && by_id.len() >= max
+                {
+                    break;
+                }
                 let unified = self.summary_from_sqlite_row(repo, &sum).await;
+                if is_subagent_first_message(unified.first_user_message.as_deref()) {
+                    continue;
+                }
                 by_id.insert(unified.session_id.clone(), unified);
             }
         }
@@ -3359,6 +3432,13 @@ impl CodingSessionPool {
             if by_id.contains_key(&meta.id) {
                 continue;
             }
+            let parsed_meta = meta
+                .metadata
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+            if is_non_main_session_metadata(parsed_meta.as_ref(), None) {
+                continue;
+            }
             let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
             let cwd = meta
                 .cwd
@@ -3368,6 +3448,9 @@ impl CodingSessionPool {
                 continue;
             }
             let preview = self.cached_jsonl_preview(&path);
+            if is_subagent_first_message(preview.first_user_message.as_deref()) {
+                continue;
+            }
             let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
             by_id.insert(
                 meta.id.clone(),
@@ -3626,6 +3709,9 @@ impl CodingSessionPool {
         };
         Arc::new(
             InteractivePermissionController::new(initial_mode, initial_rules)
+                .with_rule_store(Arc::new(crate::SettingsPermissionRuleStore(
+                    self.settings.clone(),
+                )))
                 .with_approver(rpc_ui)
                 .with_fail_closed_without_ui(false),
         )
@@ -3655,6 +3741,7 @@ impl CodingSessionPool {
         };
 
         let mut factory = ProductSessionFactory::new(config, project_trust, self.settings.clone())
+            .with_workspace_cache(Arc::clone(&self.workspace_cache))
             .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new())
             .with_plugin_ui_bridge(rpc_ui.clone())
             .with_permission_controller(permissions)
@@ -4025,6 +4112,21 @@ fn rewrite_session_kind_metadata(path: &Path, kind: SessionKind) -> Result<(), M
     fs::write(&tmp, &updated)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn is_non_main_session_metadata(meta: Option<&Value>, storage_key: Option<&str>) -> bool {
+    if storage_key.is_some_and(|key| key.contains("/isolated/")) {
+        return true;
+    }
+    matches!(
+        meta.and_then(|v| v.get("pi-rs.session-kind"))
+            .and_then(Value::as_str),
+        Some("sidecar" | "subagent")
+    )
+}
+
+fn is_subagent_first_message(text: Option<&str>) -> bool {
+    text.is_some_and(|t| t.trim_start().starts_with("<!-- pi-rs-agent:"))
 }
 
 #[cfg(test)]
@@ -4591,5 +4693,321 @@ mod tests {
                 "lease for {sid} must be cleared after shutdown_all"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn orphan_sidecar_without_parent_uses_sqlite_isolation_and_never_lists_or_writes_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
+
+        let mut req = CreateMuxSessionRequest::new(dir.path().to_path_buf());
+        req.session_kind = SessionKind::Sidecar;
+        req.isolated_parent_session_id = None;
+        let entry = pool
+            .create_session(req, &TransportTrust::LocalTrusted)
+            .await
+            .unwrap();
+
+        assert!(
+            entry.jsonl_path().is_none(),
+            "sidecar without parent_session_id must stay in SQLite isolated namespace instead of falling back to .jsonl: {:?}",
+            entry.jsonl_path()
+        );
+        let listed = pool
+            .list_unified_sessions(pi_core::time::unix_timestamp_ms())
+            .await
+            .unwrap();
+        assert!(
+            listed.iter().all(|s| s.session_id != entry.session_id()),
+            "orphan sidecar must never appear in session/list"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_sidecars_and_list_sessions_exclude_isolated_subagents_while_get_cold_history_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
+        let repo = pool.sqlite_repo();
+
+        // 1. Seed parent main session in SQLite.
+        let mut parent_header = pi::session::SessionHeader::new("main-parent-1");
+        parent_header.set_cwd(dir.path()).unwrap();
+        let mut parent_journal = repo.create(&parent_header).await.unwrap();
+        let mut parent_state = pi::session::SessionState::new();
+        let (_, pb) = parent_state
+            .prepare_append_message(Message::user(pi_core::UserMessage::text("main task", 10)))
+            .unwrap();
+        parent_state.apply(pb.clone());
+        parent_journal
+            .materialize(&parent_header, pb.mutations())
+            .await
+            .unwrap();
+        parent_journal.sync().await.unwrap();
+        let parent_loc = parent_journal.location().clone();
+        drop(parent_journal);
+
+        // 2. Seed an isolated SQLite Sidecar under `main-parent-1`.
+        let mut sidecar_header = pi::session::SessionHeader::new("sidecar-child-1");
+        sidecar_header.set_cwd(dir.path()).unwrap();
+        sidecar_header.parent_session_id = Some("main-parent-1".to_owned());
+        sidecar_header
+            .set_metadata_value("pi-rs.session-kind", Some(&"sidecar"))
+            .unwrap();
+        let mut sidecar_journal = repo.deferred_isolated_journal("main-parent-1", "sidecar-child-1");
+        let mut sc_state = pi::session::SessionState::new();
+        let (_, sb) = sc_state
+            .prepare_append_message(Message::user(pi_core::UserMessage::text("sidecar q", 20)))
+            .unwrap();
+        sc_state.apply(sb.clone());
+        sidecar_journal
+            .materialize(&sidecar_header, sb.mutations())
+            .await
+            .unwrap();
+        sidecar_journal.sync().await.unwrap();
+        drop(sidecar_journal);
+
+        // 3. Seed an isolated SQLite Subagent child under `main-parent-1`.
+        let mut sub_header = pi::session::SessionHeader::new("subagent-child-1");
+        sub_header.set_cwd(dir.path()).unwrap();
+        sub_header
+            .set_metadata_value("pi-rs.session-kind", Some(&"subagent"))
+            .unwrap();
+        let mut sub_journal = repo.create_child(&parent_loc, &sub_header).await.unwrap();
+        let mut sub_state = pi::session::SessionState::new();
+        let (_, sub_b) = sub_state
+            .prepare_append_message(Message::user(pi_core::UserMessage::text(
+                "<!-- pi-rs-agent:ag-1 -->\nreview code",
+                30,
+            )))
+            .unwrap();
+        sub_state.apply(sub_b.clone());
+        sub_journal
+            .materialize(&sub_header, sub_b.mutations())
+            .await
+            .unwrap();
+        sub_journal.sync().await.unwrap();
+        drop(sub_journal);
+
+        // 4. Seed a defensive non-isolated row explicitly tagged `pi-rs.session-kind = "subagent"`.
+        let mut tagged_sub_header = pi::session::SessionHeader::new("subagent-tagged-top");
+        tagged_sub_header.set_cwd(dir.path()).unwrap();
+        tagged_sub_header
+            .set_metadata_value("pi-rs.session-kind", Some(&"subagent"))
+            .unwrap();
+        let mut tagged_sub_journal = repo.create(&tagged_sub_header).await.unwrap();
+        let mut tagged_state = pi::session::SessionState::new();
+        let (_, tb) = tagged_state
+            .prepare_append_message(Message::user(pi_core::UserMessage::text("subagent body", 40)))
+            .unwrap();
+        tagged_state.apply(tb.clone());
+        tagged_sub_journal
+            .materialize(&tagged_sub_header, tb.mutations())
+            .await
+            .unwrap();
+        tagged_sub_journal.sync().await.unwrap();
+        drop(tagged_sub_journal);
+        repo.flush().await.unwrap();
+
+        // Top-level session/list must ONLY include `main-parent-1`.
+        let listed = pool
+            .list_unified_sessions(pi_core::time::unix_timestamp_ms())
+            .await
+            .unwrap();
+        let listed_ids: Vec<&str> = listed.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(
+            listed_ids,
+            vec!["main-parent-1"],
+            "session/list must exclude both sidecars and subagents"
+        );
+
+        // session/listSidecars(main-parent-1) must ONLY return `sidecar-child-1` (NOT `subagent-child-1`).
+        let sidecars = pool.list_sidecars("main-parent-1").await.unwrap();
+        let sidecar_ids: Vec<&str> = sidecars.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(
+            sidecar_ids,
+            vec!["sidecar-child-1"],
+            "session/listSidecars must exclude isolated subagent children"
+        );
+
+        // Cold history must still read isolated subagents directly for Pie's read-only subagent tab.
+        let sub_history = pool
+            .get_cold_history("subagent-child-1", false)
+            .await
+            .unwrap();
+        assert_eq!(sub_history.session_id, "subagent-child-1");
+        assert_eq!(sub_history.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_cold_history_exposes_subagent_checkpoints_for_cold_hydrated_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
+        let repo = pool.sqlite_repo();
+
+        let mut header = pi::session::SessionHeader::new("main-with-subagent-cp");
+        header.set_cwd(dir.path()).unwrap();
+        let mut journal = repo.create(&header).await.unwrap();
+        let mut state = pi::session::SessionState::new();
+        let (_, b1) = state
+            .prepare_append_message(Message::user(pi_core::UserMessage::text("run review", 10)))
+            .unwrap();
+        state.apply(b1.clone());
+        journal.materialize(&header, b1.mutations()).await.unwrap();
+        let cp_data = RawValue::from_string(
+            json!({
+                "version": 2,
+                "agentId": "agent-cp-1",
+                "kind": "init",
+                "agent": {
+                    "id": "agent-cp-1",
+                    "childSessionId": "child-cp-1",
+                    "profile": { "name": "reviewer" },
+                    "state": "completed"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (_, b2) = state
+            .prepare_append_entry(
+                pi::session::SessionEntry::Custom(pi::session::CustomEntry {
+                    custom_type: "pi.subagents.agent".to_owned(),
+                    data: Some(Arc::from(cp_data)),
+                }),
+                pi::session::MAIN_LANE,
+            )
+            .unwrap();
+        state.apply(b2.clone());
+        journal
+            .append(b2.mutations(), pi::session::CommitDurability::Durable)
+            .await
+            .unwrap();
+        journal.sync().await.unwrap();
+        drop(journal);
+        repo.flush().await.unwrap();
+
+        let history = pool
+            .get_cold_history("main-with-subagent-cp", false)
+            .await
+            .unwrap();
+        let history_json = serde_json::to_value(&history).unwrap();
+        let checkpoints = history_json["subagentCheckpoints"]
+            .as_array()
+            .expect("ColdSessionHistory must serialize `subagentCheckpoints` array");
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["customType"], "pi.subagents.agent");
+        assert_eq!(checkpoints[0]["data"]["agentId"], "agent-cp-1");
+        assert_eq!(checkpoints[0]["data"]["agent"]["childSessionId"], "child-cp-1");
+    }
+
+    #[tokio::test]
+    async fn sessionless_model_list_returns_offline_catalog_and_defaults_without_booting_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("models.json"),
+            json!({
+                "providers": {
+                    "custom": {
+                        "api": "openai-completions",
+                        "apiKey": "test-key",
+                        "baseUrl": "http://127.0.0.1:11434/v1",
+                        "models": [
+                            {
+                                "id": "demo-fast",
+                                "name": "Demo Fast",
+                                "reasoning": true,
+                                "input": ["text", "image"]
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            json!({
+                "defaultProvider": "custom",
+                "defaultModel": "demo-fast"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let pool = Arc::new(CodingSessionPool::open_local_for_test(dir.path()).unwrap());
+        let dispatcher = CodingMuxDispatcher::new(
+            Arc::clone(&pool),
+            TransportTrust::LocalTrusted,
+            pi_rpc::jsonrpc::RuntimeMode::Mux,
+        );
+
+        let res = dispatcher
+            .dispatch_interactive_request("model/list", &json!({ "cwd": dir.path() }))
+            .await
+            .expect("model/list handled")
+            .expect("sessionless model/list must succeed without sessionId");
+
+        let models = res["models"]
+            .as_array()
+            .expect("model/list must return models array");
+        assert!(
+            models.iter().any(|m| {
+                m.get("provider").and_then(Value::as_str) == Some("custom")
+                    && m.get("id").and_then(Value::as_str) == Some("demo-fast")
+                    && m.get("name").and_then(Value::as_str) == Some("Demo Fast")
+            }),
+            "expected custom/demo-fast in sessionless model/list: {res}"
+        );
+        assert_eq!(res["defaultProvider"].as_str(), Some("custom"));
+        assert_eq!(res["defaultModel"].as_str(), Some("demo-fast"));
+        assert_eq!(
+            pool.live_session_count(),
+            0,
+            "sessionless model/list must not boot any live session"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_mux_permission_add_rule_persists_to_settings_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(CodingSessionPool::open_local_for_test(dir.path()).unwrap());
+        let dispatcher = CodingMuxDispatcher::new(
+            Arc::clone(&pool),
+            TransportTrust::LocalTrusted,
+            pi_rpc::jsonrpc::RuntimeMode::Mux,
+        );
+
+        let created = dispatcher
+            .dispatch_interactive_request(
+                "session/create",
+                &json!({ "cwd": dir.path(), "ephemeral": false }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+        let res = dispatcher
+            .dispatch_interactive_request(
+                "permission/addRule",
+                &json!({
+                    "sessionId": session_id,
+                    "bucket": "allow",
+                    "rule": "Bash(git status)",
+                    "persist": true
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["added"].as_bool(), Some(true));
+
+        let settings_raw =
+            std::fs::read_to_string(dir.path().join("settings.json")).unwrap_or_default();
+        assert!(
+            settings_raw.contains("Bash(git status)"),
+            "expected persisted allow rule in settings.json, got: {settings_raw}"
+        );
     }
 }

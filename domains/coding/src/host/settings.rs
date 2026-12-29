@@ -560,6 +560,32 @@ impl SessionSettingsWriter for CodingSessionSettings {
     }
 }
 
+/// Persists global permission rule additions and removals to `<agent_dir>/settings.json`.
+#[derive(Clone)]
+pub struct SettingsPermissionRuleStore(pub SettingsManager);
+
+impl pi_agent::permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
+    fn add_rule(
+        &self,
+        bucket: pi_agent::permissions::PermissionRuleBucket,
+        rule: &str,
+    ) -> Result<bool, String> {
+        self.0
+            .add_global_permission_rule(bucket.as_str(), rule)
+            .map_err(|error| error.to_string())
+    }
+
+    fn remove_rule(
+        &self,
+        bucket: pi_agent::permissions::PermissionRuleBucket,
+        rule: &str,
+    ) -> Result<bool, String> {
+        self.0
+            .remove_global_permission_rule(bucket.as_str(), rule)
+            .map_err(|error| error.to_string())
+    }
+}
+
 #[cfg(test)]
 #[path = "compaction_tests.rs"]
 mod compaction_tests;

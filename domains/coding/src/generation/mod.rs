@@ -204,6 +204,12 @@ impl ProductSessionFactory {
         self
     }
 
+    /// Reuses a pool-shared [`WorkspaceGenerationCache`] across sessions created by this factory.
+    pub(crate) fn with_workspace_cache(mut self, cache: Arc<WorkspaceGenerationCache>) -> Self {
+        self.workspace_cache = cache;
+        self
+    }
+
     /// Configures this factory for native-only daemon hosting: when JavaScript extensions
     /// are configured without an embedded [`JsPluginHost`], skips JavaScript extension
     /// execution with a one-time startup diagnostic warning instead of failing session creation.

@@ -23,6 +23,7 @@ pub use disk_bridge::{
 pub use features::Features;
 pub(crate) use features_command::FeaturesPlugin;
 pub use pi::{Pi, PiBuilder};
+pub use settings::SettingsPermissionRuleStore;
 pub use trust::{
     ProjectTrustError, ProjectTrustEvaluation, ProjectTrustOption, ProjectTrustPromptRequest,
     ProjectTrustService,

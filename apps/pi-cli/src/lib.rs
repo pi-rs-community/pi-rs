@@ -582,36 +582,12 @@ fn build_interactive_permission_controller(
     let fail_closed_without_ui = !matches!(cli_mode, CliMode::Tui { .. } | CliMode::Rpc);
     let mut controller =
         pi_agent::permissions::InteractivePermissionController::new(initial_mode, initial_rules)
-            .with_rule_store(Arc::new(SettingsPermissionRuleStore(settings)))
+            .with_rule_store(Arc::new(pi_coding::SettingsPermissionRuleStore(settings)))
             .with_fail_closed_without_ui(fail_closed_without_ui);
     if let Some(bridge) = rpc_ui {
         controller = controller.with_approver(bridge);
     }
     Ok(Arc::new(controller))
-}
-
-struct SettingsPermissionRuleStore(SettingsManager);
-
-impl pi_agent::permissions::InteractiveRuleStore for SettingsPermissionRuleStore {
-    fn add_rule(
-        &self,
-        bucket: pi_agent::permissions::PermissionRuleBucket,
-        rule: &str,
-    ) -> Result<bool, String> {
-        self.0
-            .add_global_permission_rule(bucket.as_str(), rule)
-            .map_err(|error| error.to_string())
-    }
-
-    fn remove_rule(
-        &self,
-        bucket: pi_agent::permissions::PermissionRuleBucket,
-        rule: &str,
-    ) -> Result<bool, String> {
-        self.0
-            .remove_global_permission_rule(bucket.as_str(), rule)
-            .map_err(|error| error.to_string())
-    }
 }
 
 fn stdio_rpc_protocol_mode(cli: &Cli) -> pi_rpc::v1_compat::RpcProtocolMode {
