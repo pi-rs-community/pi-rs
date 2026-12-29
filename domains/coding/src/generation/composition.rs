@@ -1088,7 +1088,7 @@ pub(super) fn prepare_memory(
     }
 }
 
-fn build_prompt_template_loader_options(
+pub(crate) fn build_prompt_template_loader_options(
     config: &Config,
     settings: &GenerationSettings,
     project_trusted: bool,

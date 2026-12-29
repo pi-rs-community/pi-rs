@@ -765,6 +765,18 @@ pub struct OfflineModelCatalogSnapshot {
     pub diagnostics: Vec<String>,
 }
 
+/// Full offline `ModelSpec` catalog + resolved settings defaults for zero-agent `model/list`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OfflineModelCatalogSpecs {
+    pub models: Vec<pi_core::ModelSpec>,
+    pub scoped_models: Vec<String>,
+    pub default_provider: Option<String>,
+    pub default_model: Option<String>,
+    pub default_thinking_level: Option<String>,
+    pub default_permission_mode: Option<String>,
+    pub diagnostics: Vec<String>,
+}
+
 impl OfflineModelCatalogSnapshot {
     pub fn contains_model(&self, provider: &str, model_id: &str) -> bool {
         self.entries
@@ -776,16 +788,54 @@ impl OfflineModelCatalogSnapshot {
 /// Loads available models, resolved `enabledModels` (`scoped_models`), and default model
 /// selection purely offline without starting MCP servers or making HTTP catalog requests.
 pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapshot {
-    let settings = crate::host::settings::GenerationSettings::load(
-        &pi_settings::SettingsManager::new(&config.agent_dir),
-        config,
-        false,
-    );
+    let specs = load_offline_model_catalog_specs(config);
+    let entries = specs
+        .models
+        .into_iter()
+        .map(|spec| OfflineModelCatalogEntry {
+            provider: spec.provider.to_string(),
+            id: spec.id.to_string(),
+            name: spec.name,
+            context_window: spec.context_window,
+            reasoning: spec.reasoning,
+        })
+        .collect();
+    OfflineModelCatalogSnapshot {
+        entries,
+        scoped_models: specs.scoped_models,
+        default_provider: specs.default_provider,
+        default_model: specs.default_model,
+        diagnostics: specs.diagnostics,
+    }
+}
+
+/// Loads full offline [`pi_core::ModelSpec`] entries and resolved default settings without
+/// starting any Agent session, MCP servers, or HTTP catalog requests.
+pub(crate) fn load_offline_model_catalog_specs(config: &Config) -> OfflineModelCatalogSpecs {
+    let manager = pi_settings::SettingsManager::new(&config.agent_dir);
+    let snapshot = manager.load(&config.settings_context(false));
+    load_offline_model_catalog_specs_from_snapshot(config, &snapshot)
+}
+
+/// Loads full offline [`pi_core::ModelSpec`] entries reusing a pool-cached [`pi_settings::SettingsSnapshot`].
+pub(crate) fn load_offline_model_catalog_specs_from_snapshot(
+    config: &Config,
+    snapshot: &pi_settings::SettingsSnapshot,
+) -> OfflineModelCatalogSpecs {
+    let settings = crate::host::settings::GenerationSettings::from_snapshot(config, snapshot);
     let mut diagnostics: Vec<String> = settings
         .diagnostics
         .iter()
         .map(|diag| diag.message.clone())
         .collect();
+    let default_thinking_level = settings.values.default_thinking_level.map(|level| {
+        format!(
+            "{:?}",
+            crate::host::settings::settings_thinking_level(None, Some(level))
+        )
+        .to_lowercase()
+    });
+    let default_permission_mode = settings.values.permissions.default_mode.clone();
 
     let catalog_config =
         load_provider_catalog_config(config, &settings.values, None).with_offline(true);
@@ -802,11 +852,13 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
         Ok(providers) => providers,
         Err(error) => {
             diagnostics.push(error.to_string());
-            return OfflineModelCatalogSnapshot {
+            return OfflineModelCatalogSpecs {
                 default_provider: settings.values.default_provider.clone(),
                 default_model: settings.values.default_model.clone(),
+                default_thinking_level,
+                default_permission_mode,
                 diagnostics,
-                ..OfflineModelCatalogSnapshot::default()
+                ..OfflineModelCatalogSpecs::default()
             };
         }
     };
@@ -857,27 +909,18 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
             Ok((_, _, frozen)) => frozen,
             Err(error) => {
                 diagnostics.push(error.to_string());
-                return OfflineModelCatalogSnapshot {
+                return OfflineModelCatalogSpecs {
                     default_provider: settings.values.default_provider.clone(),
                     default_model: settings.values.default_model.clone(),
+                    default_thinking_level,
+                    default_permission_mode,
                     diagnostics,
-                    ..OfflineModelCatalogSnapshot::default()
+                    ..OfflineModelCatalogSpecs::default()
                 };
             }
         };
 
     let available = frozen.model_runtime().available_models();
-    let entries: Vec<OfflineModelCatalogEntry> = available
-        .iter()
-        .map(|spec| OfflineModelCatalogEntry {
-            provider: spec.provider.to_string(),
-            id: spec.id.to_string(),
-            name: spec.name.clone(),
-            context_window: spec.context_window,
-            reasoning: spec.reasoning,
-        })
-        .collect();
-
     let scope_patterns = settings.values.enabled_models.clone().unwrap_or_default();
     let scoped_models = pi::session::resolve_model_scope(&scope_patterns, &available)
         .into_iter()
@@ -887,11 +930,13 @@ pub fn load_offline_model_catalog(config: &Config) -> OfflineModelCatalogSnapsho
     let (default_provider, default_model) =
         resolve_offline_default_model(config, &settings.values, &available, &mut diagnostics);
 
-    OfflineModelCatalogSnapshot {
-        entries,
+    OfflineModelCatalogSpecs {
+        models: available,
         scoped_models,
         default_provider,
         default_model,
+        default_thinking_level,
+        default_permission_mode,
         diagnostics,
     }
 }

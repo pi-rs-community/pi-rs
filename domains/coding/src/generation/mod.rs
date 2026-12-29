@@ -1,7 +1,7 @@
 //! Complete product-generation preparation and its staged activation transaction.
 
 mod activation;
-mod composition;
+pub(crate) mod composition;
 mod inventory;
 
 #[cfg(test)]

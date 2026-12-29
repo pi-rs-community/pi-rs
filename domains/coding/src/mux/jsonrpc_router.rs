@@ -141,6 +141,20 @@ impl CodingMuxDispatcher {
             "session/delete" => Some(self.handle_session_delete(params).await),
             "session/releaseLease" => Some(self.handle_session_release_lease(params).await),
             "tree/fork" | "tree/clone" => Some(self.handle_tree_fork_or_clone(method, params).await),
+            "model/list" if is_sessionless_params(params) => {
+                Some(self.handle_sessionless_model_list(params).await)
+            }
+            "commands/list" => Some(self.handle_commands_list(params).await),
+            "config/read" => Some(self.handle_config_read(params).await),
+            "permission/getRules" if is_sessionless_params(params) => {
+                Some(self.handle_sessionless_permission_get_rules(params).await)
+            }
+            "permission/addRule" if is_sessionless_params(params) => {
+                Some(self.handle_sessionless_permission_mutate_rule(params, true).await)
+            }
+            "permission/removeRule" if is_sessionless_params(params) => {
+                Some(self.handle_sessionless_permission_mutate_rule(params, false).await)
+            }
             _ => {
                 let mapped = match map_jsonrpc_to_rpc_command(method, params) {
                     Ok(Some(mapped)) => mapped,
@@ -168,6 +182,9 @@ impl CodingMuxDispatcher {
                 "coldHistory": true,
                 "sidecarSqlite": true,
                 "sessionEphemeralMcp": self.trust.is_local_trusted(),
+                "sessionlessCatalogs": true,
+                "perTurnOverrides": true,
+                "catalogChangeNotifications": true,
             }),
         };
         serde_json::to_value(res)
@@ -640,6 +657,152 @@ impl CodingMuxDispatcher {
             .map_err(mux_error_to_jsonrpc)?;
         serde_json::to_value(forked)
             .map_err(|err| JsonRpcError::new(JsonRpcErrorCode::InternalError, err.to_string()))
+    }
+
+    fn resolve_and_confine_sessionless_cwd(
+        &self,
+        params: &Value,
+    ) -> Result<PathBuf, JsonRpcError> {
+        let requested = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let effective = requested.unwrap_or_else(|| self.pool.base_config().cwd.clone());
+        if !self.trust.allowed_roots().is_empty() {
+            let allowed = self.trust.allowed_roots();
+            let canonical_allowed = super::confinement::canonicalize_allowed_roots(allowed);
+            super::confinement::ensure_dir_within_allowed_roots(
+                &effective,
+                allowed,
+                &canonical_allowed,
+            )
+            .map_err(mux_error_to_jsonrpc)?;
+        }
+        Ok(effective)
+    }
+
+    async fn handle_sessionless_model_list(&self, params: &Value) -> Result<Value, JsonRpcError> {
+        let effective_cwd = self.resolve_and_confine_sessionless_cwd(params)?;
+        self.pool
+            .list_offline_models(Some(effective_cwd))
+            .await
+            .map_err(mux_error_to_jsonrpc)
+    }
+
+    async fn handle_commands_list(&self, params: &Value) -> Result<Value, JsonRpcError> {
+        if let Some(session_id) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut result = self
+                .handle_mapped_rpc_command(
+                    "commands/list",
+                    Some(Arc::from(session_id)),
+                    pi_rpc::schema::RpcCommand::GetCommands {},
+                )
+                .await?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.entry("complete".to_owned()).or_insert(json!(true));
+                obj.entry("includesExtensions".to_owned())
+                    .or_insert(json!(true));
+                obj.entry("diagnostics".to_owned()).or_insert(json!([]));
+            }
+            return Ok(result);
+        }
+        let effective_cwd = self.resolve_and_confine_sessionless_cwd(params)?;
+        self.pool
+            .list_offline_commands(Some(effective_cwd))
+            .await
+            .map_err(mux_error_to_jsonrpc)
+    }
+
+    async fn handle_config_read(&self, params: &Value) -> Result<Value, JsonRpcError> {
+        let effective_cwd = self.resolve_and_confine_sessionless_cwd(params)?;
+        let include_layers = params
+            .get("includeLayers")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.pool
+            .read_offline_config(Some(effective_cwd), include_layers)
+            .await
+            .map_err(mux_error_to_jsonrpc)
+    }
+
+    async fn handle_sessionless_permission_get_rules(
+        &self,
+        params: &Value,
+    ) -> Result<Value, JsonRpcError> {
+        let effective_cwd = self.resolve_and_confine_sessionless_cwd(params)?;
+        self.pool
+            .get_offline_permission_rules(Some(effective_cwd))
+            .await
+            .map_err(mux_error_to_jsonrpc)
+    }
+
+    async fn handle_sessionless_permission_mutate_rule(
+        &self,
+        params: &Value,
+        add: bool,
+    ) -> Result<Value, JsonRpcError> {
+        if !self.trust.is_local_trusted() {
+            return Err(JsonRpcError::new(
+                JsonRpcErrorCode::PermissionDenied,
+                "sessionless permission rule mutations require a local trusted connection",
+            ));
+        }
+        let persist = params
+            .get("persist")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !persist {
+            return Err(JsonRpcError::new(
+                JsonRpcErrorCode::InvalidParams,
+                "ephemeral permission rule requires an active sessionId",
+            ));
+        }
+        let bucket_raw = params
+            .get("bucket")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                JsonRpcError::new(
+                    JsonRpcErrorCode::InvalidParams,
+                    "permission rule mutation requires string `bucket`",
+                )
+            })?;
+        let bucket = match bucket_raw {
+            "deny" => pi_agent::permissions::PermissionRuleBucket::Deny,
+            "ask" => pi_agent::permissions::PermissionRuleBucket::Ask,
+            "allow" => pi_agent::permissions::PermissionRuleBucket::Allow,
+            other => {
+                return Err(JsonRpcError::new(
+                    JsonRpcErrorCode::InvalidParams,
+                    format!("invalid permission rule bucket `{other}`"),
+                ));
+            }
+        };
+        let rule = params
+            .get("rule")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                JsonRpcError::new(
+                    JsonRpcErrorCode::InvalidParams,
+                    "permission rule mutation requires non-empty `rule`",
+                )
+            })?
+            .to_owned();
+        let effective_cwd = self.resolve_and_confine_sessionless_cwd(params)?;
+        self.pool
+            .mutate_offline_permission_rule(bucket, rule, add, Some(effective_cwd))
+            .await
+            .map_err(mux_error_to_jsonrpc)
     }
 
     async fn handle_mapped_rpc_command(
@@ -1303,6 +1466,14 @@ async fn read_bounded_ndjson_line<R: AsyncRead + Unpin>(
             format!("invalid UTF-8 JSON-RPC frame: {err}"),
         )
     })
+}
+
+fn is_sessionless_params(params: &Value) -> bool {
+    params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_none_or(str::is_empty)
 }
 
 fn require_session_id<'a>(params: &'a Value, method: &str) -> Result<&'a str, JsonRpcError> {
