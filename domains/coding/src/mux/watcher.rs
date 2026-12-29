@@ -69,7 +69,7 @@ enum WatcherCmd {
     Shutdown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum DirRole {
     AgentRoot,
     ProjectPi(PathBuf),
@@ -81,7 +81,7 @@ struct WorkspaceWatchEntry {
     canonical_cwd: PathBuf,
     raw_cwd: PathBuf,
     extra_dirs: Vec<PathBuf>,
-    watched_dirs: Vec<PathBuf>,
+    watched_entries: Vec<(PathBuf, DirRole)>,
 }
 
 /// Pool-owned lazy handle to the background `notify::RecommendedWatcher` actor.
@@ -138,9 +138,10 @@ struct WatcherState {
     watcher: Option<notify::RecommendedWatcher>,
     watched_dirs: HashMap<PathBuf, Vec<DirRole>>,
     watched_dir_inodes: HashMap<PathBuf, Option<(u64, u64)>>,
-    global_dirs: Vec<PathBuf>,
+    global_entries: Vec<(PathBuf, DirRole)>,
     workspaces: Vec<WorkspaceWatchEntry>,
     watched_dir_count: Arc<AtomicUsize>,
+    watch_mutations: usize,
     model_stamps: BTreeMap<PathBuf, Option<FileStamp>>,
     config_stamps: BTreeMap<PathBuf, Option<FileStamp>>,
     command_stamps: BTreeMap<Option<PathBuf>, BTreeMap<PathBuf, Option<FileStamp>>>,
@@ -159,9 +160,10 @@ impl WatcherState {
             watcher,
             watched_dirs: HashMap::new(),
             watched_dir_inodes: HashMap::new(),
-            global_dirs: Vec::new(),
+            global_entries: Vec::new(),
             workspaces: Vec::new(),
             watched_dir_count,
+            watch_mutations: 0,
             model_stamps: BTreeMap::new(),
             config_stamps: BTreeMap::new(),
             command_stamps: BTreeMap::new(),
@@ -174,7 +176,7 @@ impl WatcherState {
     }
 
     fn refresh_global_watches(&mut self) {
-        let old = std::mem::take(&mut self.global_dirs);
+        let old = std::mem::take(&mut self.global_entries);
         let mut desired: Vec<(PathBuf, DirRole)> = Vec::new();
         desired.push((self.agent_dir.clone(), DirRole::AgentRoot));
         let mut seen_inodes = HashSet::new();
@@ -183,51 +185,46 @@ impl WatcherState {
             collect_non_recursive_command_dirs(&root, None, &mut seen_inodes, &mut desired);
         }
 
-        // Remove old global roles first, then attach desired roles.
-        for dir in old {
-            self.remove_dir_role(&dir, |role| {
-                matches!(role, DirRole::AgentRoot | DirRole::Commands(None))
-            });
-        }
-        let mut next_global = Vec::new();
+        let mut next_global: Vec<(PathBuf, DirRole)> = Vec::new();
+        let mut desired_set: HashSet<(PathBuf, DirRole)> = HashSet::new();
         for (dir, role) in desired {
-            if self.add_dir_role(dir.clone(), role) {
-                next_global.push(dir);
+            let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+            if !desired_set.insert((canonical.clone(), role.clone())) {
+                continue;
+            }
+            if self.add_dir_role(canonical.clone(), role.clone()) {
+                next_global.push((canonical, role));
             }
         }
-        self.global_dirs = next_global;
+        // Only remove global watches that are genuinely no longer desired so active
+        // FSEvents streams on unchanged directories (like `<agent_dir>`) never restart.
+        for (old_dir, old_role) in old {
+            if !desired_set.contains(&(old_dir.clone(), old_role.clone())) {
+                self.remove_dir_role(&old_dir, |role| role == &old_role);
+            }
+        }
+        self.global_entries = next_global;
     }
 
     fn register_workspace(&mut self, cwd: PathBuf, extra_dirs: Vec<PathBuf>) {
         let canonical_cwd = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
-        // Update existing LRU entry or evict oldest when at capacity.
+        // Update existing LRU entry via set-diff so unchanged directories never unwatch/re-watch.
         if let Some(pos) = self
             .workspaces
             .iter()
             .position(|entry| entry.canonical_cwd == canonical_cwd)
         {
             let mut existing = self.workspaces.remove(pos);
-            for dir in existing.watched_dirs.drain(..) {
-                self.remove_dir_role(&dir, |role| match role {
-                    DirRole::ProjectPi(c) => c == &canonical_cwd,
-                    DirRole::Commands(Some(c)) => c == &canonical_cwd,
-                    _ => false,
-                });
-            }
             existing.extra_dirs = extra_dirs;
-            self.populate_workspace_watches(&mut existing);
+            self.sync_workspace_watches(&mut existing);
             self.workspaces.push(existing);
             return;
         }
 
         if self.workspaces.len() >= MAX_WATCHED_WORKSPACES {
             let evicted = self.workspaces.remove(0);
-            for dir in evicted.watched_dirs {
-                self.remove_dir_role(&dir, |role| match role {
-                    DirRole::ProjectPi(c) => c == &evicted.canonical_cwd,
-                    DirRole::Commands(Some(c)) => c == &evicted.canonical_cwd,
-                    _ => false,
-                });
+            for (dir, role) in evicted.watched_entries {
+                self.remove_dir_role(&dir, |r| r == &role);
             }
             self.command_stamps.remove(&Some(evicted.canonical_cwd));
         }
@@ -236,9 +233,9 @@ impl WatcherState {
             canonical_cwd: canonical_cwd.clone(),
             raw_cwd: cwd,
             extra_dirs,
-            watched_dirs: Vec::new(),
+            watched_entries: Vec::new(),
         };
-        self.populate_workspace_watches(&mut entry);
+        self.sync_workspace_watches(&mut entry);
         let ws_key = Some(canonical_cwd.clone());
         let cmd_stamps = self.capture_command_stamps(Some(&canonical_cwd));
         self.command_stamps.insert(ws_key, cmd_stamps);
@@ -249,12 +246,13 @@ impl WatcherState {
         self.workspaces.push(entry);
     }
 
-    fn populate_workspace_watches(&mut self, entry: &mut WorkspaceWatchEntry) {
+    fn sync_workspace_watches(&mut self, entry: &mut WorkspaceWatchEntry) {
         let mut desired: Vec<(PathBuf, DirRole)> = Vec::new();
         let dot_pi = entry.canonical_cwd.join(".pi");
-        if dot_pi.is_dir() {
+        let canon_dot_pi = std::fs::canonicalize(&dot_pi).unwrap_or_else(|_| dot_pi.clone());
+        if canon_dot_pi.is_dir() {
             desired.push((
-                dot_pi.clone(),
+                canon_dot_pi.clone(),
                 DirRole::ProjectPi(entry.canonical_cwd.clone()),
             ));
         }
@@ -271,7 +269,6 @@ impl WatcherState {
                 &mut desired,
             );
         }
-        let canon_dot_pi = std::fs::canonicalize(&dot_pi).unwrap_or_else(|_| dot_pi.clone());
         for extra in &entry.extra_dirs {
             let canon_extra = std::fs::canonicalize(extra).unwrap_or_else(|_| extra.clone());
             if canon_extra == self.agent_dir || canon_extra == canon_dot_pi {
@@ -285,18 +282,35 @@ impl WatcherState {
             collect_non_recursive_command_dirs(&canon_extra, scope, &mut seen_inodes, &mut desired);
         }
 
+        let old_ws = std::mem::take(&mut entry.watched_entries);
+        let mut next_ws: Vec<(PathBuf, DirRole)> = Vec::new();
+        let mut desired_ws_set: HashSet<(PathBuf, DirRole)> = HashSet::new();
         for (dir, role) in desired {
+            let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
             let is_global = matches!(role, DirRole::Commands(None));
-            if self.add_dir_role(dir.clone(), role) {
-                if is_global {
-                    if !self.global_dirs.contains(&dir) {
-                        self.global_dirs.push(dir);
+            if is_global {
+                if self.add_dir_role(canonical.clone(), role.clone()) {
+                    let pair = (canonical, role);
+                    if !self.global_entries.contains(&pair) {
+                        self.global_entries.push(pair);
                     }
-                } else {
-                    entry.watched_dirs.push(dir);
+                }
+            } else {
+                let pair = (canonical.clone(), role.clone());
+                if !desired_ws_set.insert(pair.clone()) {
+                    continue;
+                }
+                if self.add_dir_role(canonical, role) {
+                    next_ws.push(pair);
                 }
             }
         }
+        for (old_dir, old_role) in old_ws {
+            if !desired_ws_set.contains(&(old_dir.clone(), old_role.clone())) {
+                self.remove_dir_role(&old_dir, |r| r == &old_role);
+            }
+        }
+        entry.watched_entries = next_ws;
     }
 
     fn add_dir_role(&mut self, dir: PathBuf, role: DirRole) -> bool {
@@ -321,6 +335,7 @@ impl WatcherState {
         }
         self.watched_dirs.insert(canonical.clone(), vec![role]);
         self.watched_dir_inodes.insert(canonical, inode);
+        self.watch_mutations += 1;
         self.watched_dir_count
             .store(self.watched_dirs.len(), Ordering::Release);
         true
@@ -343,6 +358,7 @@ impl WatcherState {
             if let Some(ref mut watcher) = self.watcher {
                 let _ = watcher.unwatch(&canonical);
             }
+            self.watch_mutations += 1;
             self.watched_dir_count
                 .store(self.watched_dirs.len(), Ordering::Release);
         }
@@ -690,5 +706,37 @@ fn dir_inode_key(path: &Path) -> Option<(u64, u64)> {
     {
         let _ = path;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn re_registering_unchanged_workspace_and_global_watches_does_zero_watch_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(agent.join("skills/a")).unwrap();
+        std::fs::create_dir_all(proj.join(".pi/skills/b")).unwrap();
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut state = WatcherState::new(agent.clone(), None, count);
+        state.register_workspace(proj.clone(), vec![]);
+        let after_first = state.watch_mutations;
+        assert!(after_first > 0);
+
+        state.register_workspace(proj.clone(), vec![]);
+        assert_eq!(
+            state.watch_mutations, after_first,
+            "repeated register_workspace with unchanged dirs must not unwatch/re-watch"
+        );
+
+        state.refresh_global_watches();
+        assert_eq!(
+            state.watch_mutations, after_first,
+            "refresh_global_watches with unchanged dirs must not unwatch/re-watch agent_dir"
+        );
     }
 }
