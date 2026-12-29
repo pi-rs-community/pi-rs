@@ -1,8 +1,7 @@
-//! Sessionless management subcommands (`auth`, `curator`, `daemon`, `doctor`, `mcp`, `memory`, `package`, `plugin`).
+//! Sessionless management subcommands (`auth`, `curator`, `doctor`, `mcp`, `memory`, `package`, `plugin`).
 
 pub(crate) mod auth;
 pub(crate) mod curator;
-pub(crate) mod daemon;
 pub(crate) mod doctor;
 pub(crate) mod mcp;
 pub(crate) mod memory;

@@ -1,0 +1,24 @@
+[package]
+name = "pi-daemon-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "pi-daemon"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+async-trait.workspace = true
+clap = { version = "4.5", features = ["derive", "env"] }
+dotenvy.workspace = true
+pi-coding = { workspace = true, features = ["ratatui"] }
+pi-daemon.workspace = true
+pi-daemon-cli.workspace = true
+pi-js-plugin.workspace = true
+pi-tui-runtime.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

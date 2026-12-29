@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures::Stream;
+#[cfg(feature = "channel-abi")]
 use pi_channel_sdk::{
     ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelRuntimeContext,
     LiveProgressTarget, OutboundDelivery, OutboundReceipt, RunProgressView, ThreadContextMessage,
@@ -47,14 +48,16 @@ use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
 use super::{NativePluginError, PinnedLibrary};
+#[cfg(feature = "channel-abi")]
+use crate::native::wire::{ChannelDescribeWire, ChannelInvokeOp, InboxAdmitErrorWire};
 use crate::native::wire::{
-    BeforeAgentStartPatchWire, ChannelDescribeWire, ChannelInvokeOp, CommandDescriptorWire,
-    CommandOutcomeWire, ContextPatchWire, HostCallAsyncOp, HostCallSyncOp, HostContextErrorWire,
-    InboxAdmitErrorWire, InputPatchWire, MessageEndPatchWire, PluginDescribeWire, PluginInvokeOp,
-    PrepareEnvelope, ProviderDescribeWire, ProviderDescriptorWire, ProviderErrorWire,
-    ProviderInvokeOp, ProviderRequestWire, ProviderStreamChunkWire, SessionBeforeForkResultWire,
-    SessionBeforeSwitchResultWire, SessionIdentityWire, ToolCallPatchWire, ToolDescriptorWire,
-    ToolResultPatchWire, ToolResultWire, env_to_map, json_value_to_raw,
+    BeforeAgentStartPatchWire, CommandDescriptorWire, CommandOutcomeWire, ContextPatchWire,
+    HostCallAsyncOp, HostCallSyncOp, HostContextErrorWire, InputPatchWire, MessageEndPatchWire,
+    PluginDescribeWire, PluginInvokeOp, PrepareEnvelope, ProviderDescribeWire,
+    ProviderDescriptorWire, ProviderErrorWire, ProviderInvokeOp, ProviderRequestWire,
+    ProviderStreamChunkWire, SessionBeforeForkResultWire, SessionBeforeSwitchResultWire,
+    SessionIdentityWire, ToolCallPatchWire, ToolDescriptorWire, ToolResultPatchWire,
+    ToolResultWire, env_to_map, json_value_to_raw,
 };
 
 // ---- Shared owned C-ABI instance with deterministic destroy on Drop ----
@@ -238,6 +241,7 @@ unsafe extern "C" fn host_abort_is_aborted(user_data: *const c_void) -> bool {
 enum HostBackend {
     Empty,
     PluginContext(PluginContextHandle),
+    #[cfg(feature = "channel-abi")]
     Channel(ChannelRuntimeContext),
 }
 
@@ -271,6 +275,7 @@ impl HostVTableBox {
         Self::from_backend(HostBackend::PluginContext(handle))
     }
 
+    #[cfg(feature = "channel-abi")]
     fn channel(runtime: ChannelRuntimeContext) -> Self {
         Self::from_backend(HostBackend::Channel(runtime))
     }
@@ -346,11 +351,13 @@ unsafe extern "C" fn host_call_sync_ffi(user_data: *mut c_void, op_json: CSlice)
                             Err(err) => context_err_cresult(&err),
                         }
                     }
+                    #[cfg(feature = "channel-abi")]
                     HostCallSyncOp::ChannelLog { .. } => {
                         context_err_cresult(&PluginContextError::Unbound)
                     }
                 }
             }
+            #[cfg(feature = "channel-abi")]
             (
                 HostBackend::Channel(runtime),
                 HostCallSyncOp::ChannelLog {
@@ -387,6 +394,7 @@ unsafe extern "C" fn host_call_async_ffi(
             HostBackend::PluginContext(h) => Some(h.clone()),
             _ => None,
         };
+        #[cfg(feature = "channel-abi")]
         let owned_channel = match backend {
             HostBackend::Channel(r) => Some(r.clone()),
             _ => None,
@@ -440,6 +448,7 @@ unsafe extern "C" fn host_call_async_ffi(
                         Err(err) => context_err_cresult(&err),
                     }
                 }
+                #[cfg(feature = "channel-abi")]
                 HostCallAsyncOp::ChannelAdmit { envelope } => {
                     let Some(runtime) = owned_channel else {
                         return context_err_cresult(&PluginContextError::Unbound);
@@ -1665,17 +1674,20 @@ impl Provider for CAbiProviderAdapter {
 
 // ---- CAbiChannelAdapter ----
 
+#[cfg(feature = "channel-abi")]
 pub(super) struct CAbiChannelAdapter {
     instance: Arc<CAbiInstance>,
     describe: ChannelDescribeWire,
 }
 
+#[cfg(feature = "channel-abi")]
 impl CAbiChannelAdapter {
     pub(super) fn new(instance: Arc<CAbiInstance>, describe: ChannelDescribeWire) -> Self {
         Self { instance, describe }
     }
 }
 
+#[cfg(feature = "channel-abi")]
 fn channel_delivery_err_from_cresult(plugin_id: &PluginId, res: &CResult) -> ChannelDeliveryError {
     match res.status {
         C_RESULT_ABORTED => ChannelDeliveryError::Aborted,
@@ -1699,6 +1711,7 @@ fn channel_delivery_err_from_cresult(plugin_id: &PluginId, res: &CResult) -> Cha
     }
 }
 
+#[cfg(feature = "channel-abi")]
 #[async_trait]
 impl ChannelPlugin for CAbiChannelAdapter {
     type Options = ();

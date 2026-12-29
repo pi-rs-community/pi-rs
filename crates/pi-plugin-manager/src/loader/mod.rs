@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use libloading::{Library, Symbol};
 use pi_agent::PiRuntimeBuilder;
+#[cfg(feature = "channel-abi")]
 use pi_channel_sdk::ChannelPlugin;
 use pi_contract::{Plugin, PrepareContext};
 use pi_plugin_abi::{
@@ -19,11 +20,13 @@ use pi_provider_core::ProviderPlugin;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::native::wire::{ChannelDescribeWire, PluginDescribeWire, ProviderDescribeWire};
+#[cfg(feature = "channel-abi")]
+use crate::native::wire::ChannelDescribeWire;
+use crate::native::wire::{PluginDescribeWire, ProviderDescribeWire};
 use crate::native::{NATIVE_PLUGIN_ABI_VERSION, NativePluginKind, PluginOptionsValue};
-use cabi_adapter::{
-    CAbiChannelAdapter, CAbiInstance, CAbiPluginAdapter, CAbiProviderPluginAdapter,
-};
+#[cfg(feature = "channel-abi")]
+use cabi_adapter::CAbiChannelAdapter;
+use cabi_adapter::{CAbiInstance, CAbiPluginAdapter, CAbiProviderPluginAdapter};
 
 const MANIFEST_FILE_NAME: &str = "pi-plugin.toml";
 
@@ -150,7 +153,12 @@ impl NativePluginLoader {
             match loaded {
                 LoadedFactory::Plugin(factory) => plugins.plugins.push(factory),
                 LoadedFactory::Provider(factory) => plugins.provider.push(factory),
+                #[cfg(feature = "channel-abi")]
                 LoadedFactory::Channel(factory) => plugins.channel.push(factory),
+                #[cfg(not(feature = "channel-abi"))]
+                LoadedFactory::SkippedChannel(descriptor) => {
+                    plugins.skipped_channels.push(descriptor);
+                }
             }
         }
         Ok(plugins)
@@ -211,7 +219,12 @@ impl NativePluginLoader {
             match loaded {
                 LoadedFactory::Plugin(factory) => discovery.plugins.plugins.push(factory),
                 LoadedFactory::Provider(factory) => discovery.plugins.provider.push(factory),
+                #[cfg(feature = "channel-abi")]
                 LoadedFactory::Channel(factory) => discovery.plugins.channel.push(factory),
+                #[cfg(not(feature = "channel-abi"))]
+                LoadedFactory::SkippedChannel(descriptor) => {
+                    discovery.plugins.skipped_channels.push(descriptor);
+                }
             }
         }
         discovery
@@ -243,32 +256,47 @@ impl NativePluginLoader {
 pub struct NativePlugins {
     plugins: Vec<NativePluginFactory>,
     provider: Vec<NativeProviderPluginFactory>,
+    #[cfg(feature = "channel-abi")]
     channel: Vec<NativeChannelPluginFactory>,
+    #[cfg(not(feature = "channel-abi"))]
+    skipped_channels: Vec<NativePluginDescriptor>,
 }
 
 pub type LoadedNativePlugins = NativePlugins;
 
 impl NativePlugins {
     pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty() && self.provider.is_empty() && self.channel.is_empty()
+        #[cfg(feature = "channel-abi")]
+        let channels_empty = self.channel.is_empty();
+        #[cfg(not(feature = "channel-abi"))]
+        let channels_empty = self.skipped_channels.is_empty();
+        self.plugins.is_empty() && self.provider.is_empty() && channels_empty
     }
 
     pub fn descriptors(&self) -> Vec<NativePluginDescriptor> {
-        self.plugins
+        let base = self
+            .plugins
             .iter()
             .map(NativePluginFactory::descriptor)
             .chain(
                 self.provider
                     .iter()
                     .map(NativeProviderPluginFactory::descriptor),
-            )
-            .chain(
+            );
+        #[cfg(feature = "channel-abi")]
+        {
+            base.chain(
                 self.channel
                     .iter()
                     .map(NativeChannelPluginFactory::descriptor),
             )
             .cloned()
             .collect()
+        }
+        #[cfg(not(feature = "channel-abi"))]
+        {
+            base.chain(self.skipped_channels.iter()).cloned().collect()
+        }
     }
 
     /// Registers session/agent and provider plugins onto `builder`.
@@ -339,6 +367,7 @@ impl NativePlugins {
         &self.provider
     }
 
+    #[cfg(feature = "channel-abi")]
     pub fn channel_factories(&self) -> &[NativeChannelPluginFactory] {
         &self.channel
     }
@@ -415,11 +444,13 @@ impl NativeProviderPluginFactory {
     }
 }
 
+#[cfg(feature = "channel-abi")]
 #[derive(Clone)]
 pub struct NativeChannelPluginFactory {
     common: Arc<FactoryCommon>,
 }
 
+#[cfg(feature = "channel-abi")]
 impl NativeChannelPluginFactory {
     pub fn descriptor(&self) -> &NativePluginDescriptor {
         &self.common.descriptor
@@ -447,7 +478,10 @@ impl NativeChannelPluginFactory {
 enum LoadedFactory {
     Plugin(NativePluginFactory),
     Provider(NativeProviderPluginFactory),
+    #[cfg(feature = "channel-abi")]
     Channel(NativeChannelPluginFactory),
+    #[cfg(not(feature = "channel-abi"))]
+    SkippedChannel(NativePluginDescriptor),
 }
 
 impl LoadedFactory {
@@ -455,7 +489,10 @@ impl LoadedFactory {
         match self {
             Self::Plugin(factory) => factory.descriptor(),
             Self::Provider(factory) => factory.descriptor(),
+            #[cfg(feature = "channel-abi")]
             Self::Channel(factory) => factory.descriptor(),
+            #[cfg(not(feature = "channel-abi"))]
+            Self::SkippedChannel(descriptor) => descriptor,
         }
     }
 }
@@ -650,7 +687,10 @@ fn load_library(
         NativePluginKind::Provider => {
             LoadedFactory::Provider(NativeProviderPluginFactory { common })
         }
+        #[cfg(feature = "channel-abi")]
         NativePluginKind::Channel => LoadedFactory::Channel(NativeChannelPluginFactory { common }),
+        #[cfg(not(feature = "channel-abi"))]
+        NativePluginKind::Channel => LoadedFactory::SkippedChannel(common.descriptor.clone()),
     })
 }
 
@@ -1125,6 +1165,7 @@ artifact = "plugin.dylib"
         assert_eq!(std::fs::read(second).unwrap(), b"second build");
     }
 
+    #[cfg(feature = "channel-abi")]
     #[tokio::test]
     async fn loads_native_channel_plugin_for_daemon_while_skipping_it_in_session_runtime() {
         use std::process::Command;

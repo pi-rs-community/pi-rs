@@ -14,8 +14,8 @@ pub use bootstrap::{
     resolve_ephemeral_mcp_servers, resolve_js_host_exec_plan,
 };
 pub(crate) use bootstrap::{
-    JS_HOST_EXEC_GUARD_ENV, resolve_daemon_js_host_exec_plan, resolve_mux_js_host_exec_plan,
-    try_exec_js_host,
+    JS_HOST_EXEC_GUARD_ENV, resolve_mux_js_host_exec_plan, try_exec_js_host,
+    try_forward_daemon_argv,
 };
 pub(crate) use trust::resolve_project_trust;
 pub use trust::{

@@ -59,6 +59,14 @@ function standaloneBinaryName(target: NativeTarget): string {
   return target.platform === "win32" ? "pi.exe" : "pi";
 }
 
+function thinLauncherBuildName(target: NativeTarget): string {
+  return target.platform === "win32" ? "pi-launcher.exe" : "pi-launcher";
+}
+
+function daemonBinaryName(target: NativeTarget): string {
+  return target.platform === "win32" ? "pi-daemon.exe" : "pi-daemon";
+}
+
 function cargoBuild(
   target: NativeTarget,
   profile: "debug" | "release",
@@ -155,9 +163,17 @@ export function buildNative(arguments_: string[]): void {
     : currentNativeTarget();
   assertNativeHost(target);
   const profile = release ? "release" : "debug";
-  cargoBuild(target, profile, ["pi-napi"]);
+  cargoBuild(target, profile, ["pi-napi", "pi-launcher"]);
   const destination = join(packageDirectory, `pi-napi.${target.napiSuffix}.node`);
   copyNativeArtifact(target, profile, destination);
+  const launcherSource = join(targetOutputDirectory(target, profile), thinLauncherBuildName(target));
+  if (existsSync(launcherSource)) {
+    const launcherDest = join(packageDirectory, standaloneBinaryName(target));
+    copyFileSync(launcherSource, launcherDest);
+    if (target.platform !== "win32") chmodSync(launcherDest, 0o755);
+    if (profile === "release") stripArtifact(launcherDest, target);
+    signMacArtifact(launcherDest, target);
+  }
   process.stdout.write(`${destination}\n`);
 }
 
@@ -264,14 +280,62 @@ function archiveStandalone(
 export function buildDistribution(arguments_: string[]): void {
   const { version } = validateReleaseConfiguration(option(arguments_, "--tag"));
   const target = nativeTargetForRustTarget(requiredOption(arguments_, "--target"));
+  const withDaemon = arguments_.includes("--with-daemon");
   assertNativeHost(target);
-  cargoBuild(target, "release", ["pi-cli", "pi-napi"]);
+  const packages = ["pi-cli", "pi-napi", "pi-launcher"];
+  if (withDaemon) packages.push("pi-daemon-bin");
+  cargoBuild(target, "release", packages);
 
   mkdirSync(releaseDirectory, { recursive: true });
   const napiArtifact = join(releaseDirectory, `pi-napi.${target.napiSuffix}.node`);
   copyNativeArtifact(target, "release", napiArtifact);
   verifyLinuxGlibcArtifact(napiArtifact, target);
   writeChecksum(napiArtifact);
+
+  const builtLauncher = join(targetOutputDirectory(target, "release"), thinLauncherBuildName(target));
+  if (existsSync(builtLauncher)) {
+    const stagedLauncher = join(
+      releaseDirectory,
+      `pi-launcher.${target.napiSuffix}${target.platform === "win32" ? ".exe" : ""}`,
+    );
+    copyFileSync(builtLauncher, stagedLauncher);
+    if (target.platform !== "win32") chmodSync(stagedLauncher, 0o755);
+    stripArtifact(stagedLauncher, target);
+    signMacArtifact(stagedLauncher, target);
+    verifyLinuxGlibcArtifact(stagedLauncher, target);
+    writeChecksum(stagedLauncher);
+  }
+
+  if (withDaemon) {
+    const builtDaemon = join(targetOutputDirectory(target, "release"), daemonBinaryName(target));
+    if (!existsSync(builtDaemon)) throw new Error(`Daemon build output does not exist: ${builtDaemon}`);
+    verifyLinuxGlibcArtifact(builtDaemon, target);
+    const daemonArchive = join(
+      releaseDirectory,
+      `pi-daemon-${version}-${target.rustTarget}${target.platform === "win32" ? ".zip" : ".tar.gz"}`,
+    );
+    const temporaryRoot = mkdtempSync(join(tmpdir(), `pi-daemon-release-${target.napiSuffix}-`));
+    try {
+      const stageDir = join(temporaryRoot, `pi-daemon-${version}-${target.rustTarget}`);
+      mkdirSync(stageDir, { recursive: true });
+      const stagedDaemon = join(stageDir, daemonBinaryName(target));
+      copyFileSync(builtDaemon, stagedDaemon);
+      if (target.platform !== "win32") chmodSync(stagedDaemon, 0o755);
+      stripArtifact(stagedDaemon, target);
+      signMacArtifact(stagedDaemon, target);
+      if (existsSync(daemonArchive)) rmSync(daemonArchive);
+      if (target.platform === "win32") {
+        run("tar", ["-a", "-cf", daemonArchive, "-C", temporaryRoot, `pi-daemon-${version}-${target.rustTarget}`]);
+      } else {
+        run("tar", ["-czf", daemonArchive, "-C", temporaryRoot, `pi-daemon-${version}-${target.rustTarget}`], {
+          env: target.platform === "darwin" ? { ...process.env, COPYFILE_DISABLE: "1" } : process.env,
+        });
+      }
+      writeChecksum(daemonArchive);
+    } finally {
+      rmSync(temporaryRoot, { recursive: true, force: true });
+    }
+  }
 
   const builtBinary = join(
     targetOutputDirectory(target, "release"),

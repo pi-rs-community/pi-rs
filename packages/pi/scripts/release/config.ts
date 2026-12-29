@@ -197,6 +197,8 @@ export function validateReleaseConfiguration(tag?: string): ReleaseConfiguration
     );
   }
   assertWorkspaceVersion(join(workspaceDirectory, "apps", "pi-cli", "Cargo.toml"));
+  assertWorkspaceVersion(join(workspaceDirectory, "apps", "pi-daemon", "Cargo.toml"));
+  assertWorkspaceVersion(join(workspaceDirectory, "apps", "pi-launcher", "Cargo.toml"));
   assertWorkspaceVersion(join(workspaceDirectory, "bindings", "pi-napi", "Cargo.toml"));
 
   if (tag && tag !== `v${version}`) {

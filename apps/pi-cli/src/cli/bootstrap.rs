@@ -409,8 +409,25 @@ fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) ->
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for rel in ["pi.js", "../lib/pi/dist/bin/pi.js", "../dist/bin/pi.js"] {
+        let mut exe_dirs = Vec::new();
+        if let Ok(canon) = std::fs::canonicalize(&exe)
+            && let Some(dir) = canon.parent()
+        {
+            exe_dirs.push(dir.to_path_buf());
+        }
+        if let Some(dir) = exe.parent() {
+            let owned = dir.to_path_buf();
+            if !exe_dirs.contains(&owned) {
+                exe_dirs.push(owned);
+            }
+        }
+        for exe_dir in exe_dirs {
+            for rel in [
+                "pi.js",
+                "../lib/pi/pi.js",
+                "../lib/pi/dist/bin/pi.js",
+                "../dist/bin/pi.js",
+            ] {
                 let candidate = exe_dir.join(rel);
                 if candidate.is_file() {
                     return Some(candidate);
@@ -475,30 +492,149 @@ pub fn resolve_js_host_exec_plan(
     })
 }
 
-/// Resolves a Node JS host re-exec plan for `pi daemon start` / `pi daemon run` so
-/// `JsPluginHost` is enabled by default whenever a local JS host entrypoint exists
-/// and `--no-extensions` was not passed.
-pub(crate) fn resolve_daemon_js_host_exec_plan(
-    no_extensions: bool,
-    host_available: bool,
-    recursion_guarded: bool,
-) -> Option<JsHostExecPlan> {
-    if no_extensions || host_available || recursion_guarded {
-        return None;
+/// Zero-dependency argv forwarder for opt-in Always-On daemon commands (`daemon`, `attach`,
+/// `approve`, `reject`): `execvp`s sibling/`PATH` `pi-daemon` when installed, or returns an
+/// actionable opt-in installation hint when `pi-daemon` is absent.
+pub(crate) fn try_forward_daemon_argv(arguments: &[String]) -> Option<Result<i32, String>> {
+    let subcommand_idx = detect_daemon_subcommand_index(arguments)?;
+    let subcommand = arguments[subcommand_idx].as_str();
+    let daemon_bin = match resolve_pi_daemon_binary() {
+        Ok(Some(bin)) => bin,
+        Ok(None) => {
+            return Some(Err(
+                "pi-daemon is not installed. Install @pi-rs/daemon (or run `./scripts/install-local-pi.sh --with-daemon`) to use background daemon, schedule, attach, approve, reject, and remote gateway commands."
+                    .to_string(),
+            ));
+        }
+        Err(err) => return Some(Err(err)),
+    };
+
+    let mut forwarded = Vec::with_capacity(arguments.len());
+    for (idx, arg) in arguments.iter().enumerate() {
+        if idx == subcommand_idx && subcommand == "daemon" {
+            continue;
+        }
+        forwarded.push(arg);
     }
-    let entrypoint = discover_js_host_entrypoint(None)?;
-    let program = std::env::var_os("PI_NODE_BIN")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("node"));
-    if !node_program_available(&program) {
-        return None;
+
+    let mut cmd = std::process::Command::new(&daemon_bin);
+    cmd.args(&forwarded);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let error = cmd.exec();
+        Some(Err(format!(
+            "failed to exec `{}`: {error}",
+            daemon_bin.display()
+        )))
     }
-    Some(JsHostExecPlan {
-        program,
-        args: vec![entrypoint.to_string_lossy().into_owned()],
-        entrypoint,
-    })
+    #[cfg(not(unix))]
+    {
+        match cmd.status() {
+            Ok(status) => Some(Ok(status.code().unwrap_or(1))),
+            Err(error) => Some(Err(format!(
+                "failed to launch `{}`: {error}",
+                daemon_bin.display()
+            ))),
+        }
+    }
+}
+
+fn detect_daemon_subcommand_index(arguments: &[String]) -> Option<usize> {
+    const LONG_VALUE_OPTS: &[&str] = &[
+        "mode",
+        "acp-permission-timeout",
+        "permission-mode",
+        "cwd",
+        "workspace",
+        "add-dir",
+        "session",
+        "session-dir",
+        "session-id",
+        "name",
+        "model",
+        "thinking",
+        "base-url",
+        "api-key",
+        "provider",
+        "agent-dir",
+        "plugin",
+        "extension",
+        "mcp-server",
+        "tools",
+        "skill",
+        "prompt-template",
+    ];
+    let mut consumes_next = false;
+    for (idx, arg) in arguments.iter().enumerate() {
+        if consumes_next {
+            consumes_next = false;
+            continue;
+        }
+        if matches!(arg.as_str(), "--" | "-p" | "--print" | "--json" | "--acp") {
+            return None;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, has_eq) = long
+                .split_once('=')
+                .map_or((long, false), |(n, _)| (n, true));
+            if !has_eq && LONG_VALUE_OPTS.contains(&name) {
+                consumes_next = true;
+            }
+            continue;
+        }
+        if matches!(arg.as_str(), "-n" | "-e" | "-t") {
+            consumes_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return matches!(arg.as_str(), "daemon" | "attach" | "approve" | "reject").then_some(idx);
+    }
+    None
+}
+
+fn resolve_pi_daemon_binary() -> Result<Option<PathBuf>, String> {
+    if let Some(override_bin) = std::env::var_os("PI_DAEMON_BIN") {
+        let p = PathBuf::from(override_bin);
+        if !p.as_os_str().is_empty() {
+            if p.is_file() {
+                return Ok(Some(p));
+            }
+            return Err(format!("PI_DAEMON_BIN does not exist: {}", p.display()));
+        }
+    }
+    let bin_name = if cfg!(windows) {
+        "pi-daemon.exe"
+    } else {
+        "pi-daemon"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        for candidate_exe in [std::fs::canonicalize(&exe).ok(), Some(exe)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(dir) = candidate_exe.parent() {
+                let sibling = dir.join(bin_name);
+                if sibling.is_file() {
+                    return Ok(Some(sibling));
+                }
+            }
+        }
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Ok(Some(candidate));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Resolves a Node JS host re-exec plan for `pi --mode jsonrpc-mux` so desktop/IDE

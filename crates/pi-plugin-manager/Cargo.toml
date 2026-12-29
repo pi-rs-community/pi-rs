@@ -39,7 +39,7 @@ abi = [
 provider-abi = ["abi", "dep:pi-provider-core"]
 channel-abi = ["abi", "dep:pi-channel-sdk"]
 install = ["dep:fs2", "dep:futures", "dep:reqwest", "dep:rustls", "dep:semver", "dep:tokio", "dep:url"]
-loader = ["abi", "provider-abi", "channel-abi", "dep:libloading", "dep:pi-agent", "dep:futures"]
+loader = ["abi", "provider-abi", "dep:libloading", "dep:pi-agent", "dep:futures"]
 channel = ["loader", "channel-abi"]
 authoring = ["install", "loader", "dep:tempfile"]
 

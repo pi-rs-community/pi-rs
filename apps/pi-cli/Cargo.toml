@@ -28,14 +28,12 @@ pi-agent = { workspace = true, features = ["ratatui"] }
 pi-coding = { workspace = true, features = ["ratatui"] }
 pi-contract.workspace = true
 pi-core.workspace = true
-pi-daemon.workspace = true
-pi-daemon-cli.workspace = true
 pi-js-package-manager.workspace = true
 pi-js-plugin.workspace = true
 pi-markdown.workspace = true
 pi-mcp.workspace = true
 pi-media.workspace = true
-pi-plugin-manager = { workspace = true, features = ["authoring", "channel"] }
+pi-plugin-manager = { workspace = true, features = ["authoring"] }
 pi-plugin-memory.workspace = true
 pi-plugin-session-transfer.workspace = true
 pi-provider-core.workspace = true

@@ -51,6 +51,17 @@ export function stagePlatformPackage(
   copyFileSync(sourceArtifact, join(destination, artifactName));
   copyDjsLicenseNotice(destination);
 
+  const files = [artifactName, "README.md", djsLicenseNoticeName];
+  const launcherBinName = target.platform === "win32" ? "pi.exe" : "pi";
+  const sourceLauncher = join(
+    artifactsDirectory,
+    `pi-launcher.${target.napiSuffix}${target.platform === "win32" ? ".exe" : ""}`,
+  );
+  if (existsSync(sourceLauncher)) {
+    copyFileSync(sourceLauncher, join(destination, launcherBinName));
+    files.push(launcherBinName);
+  }
+
   const manifest: Record<string, unknown> = {
     name: nativePackageName(configuration.packageManifest.name, target),
     version: configuration.version,
@@ -60,7 +71,7 @@ export function stagePlatformPackage(
     os: [target.platform],
     cpu: [target.arch],
     main: `./${artifactName}`,
-    files: [artifactName, "README.md", djsLicenseNoticeName],
+    files,
     publishConfig: { access: "public", registry: npmRegistry },
   };
   if (target.libc) manifest.libc = [target.libc];

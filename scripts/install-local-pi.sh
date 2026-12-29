@@ -4,17 +4,20 @@ set -eu
 usage() {
   cat <<'EOF'
 Usage:
-  ./scripts/install-local-pi.sh [--release | --debug] [--force-build]
-  ./scripts/install-local-pi.sh --reuse [--release | --debug]
+  ./scripts/install-local-pi.sh [--release | --debug] [--with-daemon | --only-daemon] [--force-build]
+  ./scripts/install-local-pi.sh --reuse [--release | --debug] [--with-daemon | --only-daemon]
   ./scripts/install-local-pi.sh --prebuilt [VERSION] [--force]
 
-Install `pi-rs` and `pi` launchers into INSTALL_DIR (default: ~/.local/bin).
+Install the thin native `pi` launcher (`pi` / `pi-rs`) and shared `pi-napi` core library
+into INSTALL_DIR (default: ~/.local/bin) and LIB_DIR (default: <INSTALL_DIR>/../lib/pi).
+By default only the pure coding CLI (`pi`) is built and installed; pass `--with-daemon`
+or `--only-daemon` to opt in to building and installing `pi-daemon`.
 
 Modes:
-  (default)            Incrementally build from this checkout reusing the default
-                       Cargo target/<profile> cache (no duplicate --target rebuild)
-                       and skip TypeScript rebuilds when dist/ is already up to date.
-  --reuse, --no-build  Skip compiling; reuse the newest existing local native library
+  (default)            Incrementally build `pi-napi` + thin native `pi-launcher` from this
+                       checkout reusing the default Cargo target/<profile> cache and skip
+                       TypeScript rebuilds when dist/ is already up to date.
+  --reuse, --no-build  Skip compiling; reuse the newest existing local native artifacts
                        (target/<profile>, target/<triple>/<profile>, or packages/pi/*.node)
                        and existing packages/pi/dist launcher.
   --prebuilt [VER]     Skip local Rust builds; install and reuse the published
@@ -24,12 +27,16 @@ Modes:
 Options:
   --release            Use optimized release profile for local build/reuse (default).
   --debug              Use unoptimized debug profile for faster local iteration.
+  --with-daemon        Also build and install opt-in `pi-daemon` into INSTALL_DIR.
+  --only-daemon        Only build and install `pi-daemon` (skip `pi` and `pi-napi`).
   --force, --force-build
                        Force rebuilding TypeScript / re-downloading cached prebuilt.
   -h, --help           Show this help message.
 
 Environment:
-  INSTALL_DIR          Destination directory for pi and pi-rs (default: ~/.local/bin).
+  INSTALL_DIR          Destination directory for executables (default: ~/.local/bin).
+  LIB_DIR              Destination directory for shared core library + pi.js link
+                       (default: <dirname(INSTALL_DIR)>/lib/pi).
   CARGO_TARGET_DIR     Cargo target directory to build/reuse (default: <repo>/target).
   PI_PREBUILT_DIR      Cache directory for --prebuilt packages
                        (default: ${XDG_DATA_HOME:-~/.local/share}/pi-rs/prebuilt).
@@ -42,6 +49,8 @@ PROFILE=release
 PROFILE_EXPLICIT=0
 PREBUILT_SPEC=latest
 FORCE=0
+WITH_DAEMON=0
+ONLY_DAEMON=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -53,6 +62,15 @@ while [ "$#" -gt 0 ]; do
     --debug)
       PROFILE=debug
       PROFILE_EXPLICIT=1
+      shift
+      ;;
+    --with-daemon)
+      WITH_DAEMON=1
+      shift
+      ;;
+    --only-daemon)
+      WITH_DAEMON=1
+      ONLY_DAEMON=1
       shift
       ;;
     --reuse|--no-build)
@@ -113,10 +131,15 @@ if [ "$MODE" = prebuilt ] && [ "$PROFILE_EXPLICIT" -eq 1 ]; then
   echo "error: --release/--debug cannot be combined with --prebuilt" >&2
   exit 2
 fi
+if [ "$MODE" = prebuilt ] && [ "$WITH_DAEMON" -eq 1 ]; then
+  echo "error: --with-daemon/--only-daemon cannot be combined with --prebuilt; install @pi-rs/daemon or build from source" >&2
+  exit 2
+fi
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 PACKAGE_DIR="$ROOT/packages/pi"
 INSTALL_DIR=${INSTALL_DIR:-"$HOME/.local/bin"}
+LIB_DIR=${LIB_DIR:-"$(dirname -- "$INSTALL_DIR")/lib/pi"}
 
 HOST_OS=$(uname -s)
 HOST_ARCH=$(uname -m)
@@ -239,7 +262,50 @@ ensure_local_js_launcher() {
   fi
 }
 
+install_daemon_binary() {
+  TARGET_DIR=$(resolve_target_dir)
+  mkdir -p "$INSTALL_DIR"
+  DAEMON_DEST="$INSTALL_DIR/pi-daemon"
+  if [ "$MODE" = reuse ]; then
+    DAEMON_SRC=$(
+      pick_newest_existing \
+        "$TARGET_DIR/$PROFILE/pi-daemon" \
+        "$TARGET_DIR/$RUST_TRIPLE/$PROFILE/pi-daemon" \
+        "$TARGET_DIR/release/pi-daemon" \
+        "$TARGET_DIR/debug/pi-daemon"
+    ) || {
+      echo "error: no existing local pi-daemon binary found to reuse" >&2
+      exit 1
+    }
+    stage_native_artifact "$DAEMON_SRC" "$DAEMON_DEST" none
+  else
+    (
+      cd "$ROOT"
+      if [ "$PROFILE" = release ]; then
+        cargo build --release -p pi-daemon-bin --bin pi-daemon
+      else
+        cargo build -p pi-daemon-bin --bin pi-daemon
+      fi
+    )
+    DAEMON_SRC="$TARGET_DIR/$PROFILE/pi-daemon"
+    if [ ! -f "$DAEMON_SRC" ]; then
+      echo "error: cargo build did not produce $DAEMON_SRC" >&2
+      exit 1
+    fi
+    stage_native_artifact "$DAEMON_SRC" "$DAEMON_DEST" "$PROFILE"
+  fi
+  printf 'Installed opt-in pi-daemon:\n'
+  printf '  pi-daemon: %s\n' "$DAEMON_DEST"
+  "$DAEMON_DEST" --version
+}
+
+if [ "$ONLY_DAEMON" -eq 1 ]; then
+  install_daemon_binary
+  exit 0
+fi
+
 INSTALL_LABEL=""
+LAUNCHER_BIN_SRC=""
 if [ "$MODE" = prebuilt ]; then
   REGISTRY=${PI_NPM_REGISTRY:-https://registry.npmjs.org}
   CACHE_BASE=${PI_PREBUILT_DIR:-"${XDG_DATA_HOME:-$HOME/.local/share}/pi-rs/prebuilt"}
@@ -272,6 +338,7 @@ if [ "$MODE" = prebuilt ]; then
   STAGE_DIR="$CACHE_BASE/${RESOLVED_VERSION}-${NAPI_SUFFIX}"
   NODE_ENTRY="$STAGE_DIR/node_modules/@pi-rs/cli/dist/bin/pi.js"
   NATIVE_BINDING="$STAGE_DIR/node_modules/${PLATFORM_PKG}/pi-napi.${NAPI_SUFFIX}.node"
+  PREBUILT_THIN_BIN="$STAGE_DIR/node_modules/${PLATFORM_PKG}/pi"
 
   if [ "$FORCE" -eq 0 ] && [ -f "$NODE_ENTRY" ] && [ -f "$NATIVE_BINDING" ]; then
     printf 'Reusing cached prebuilt release %s (%s)\n' "$RESOLVED_VERSION" "$STAGE_DIR" >&2
@@ -316,6 +383,9 @@ if [ "$MODE" = prebuilt ]; then
     trap - EXIT HUP INT TERM
   fi
 
+  if [ -f "$PREBUILT_THIN_BIN" ]; then
+    LAUNCHER_BIN_SRC="$PREBUILT_THIN_BIN"
+  fi
   VERSION="$RESOLVED_VERSION"
   INSTALL_LABEL="prebuilt release $VERSION"
 else
@@ -361,18 +431,20 @@ else
 
     if [ -z "$REUSED_SRC" ]; then
       echo "error: no existing local native artifact found to reuse ($PROFILE)" >&2
-      echo "checked:" >&2
-      echo "  $TARGET_DIR/$PROFILE/$NATIVE_LIB_NAME" >&2
-      echo "  $TARGET_DIR/$RUST_TRIPLE/$PROFILE/$NATIVE_LIB_NAME" >&2
-      if [ "$PROFILE" = release ]; then
-        echo "  $NATIVE_BINDING" >&2
-      fi
-      echo "hint: run './scripts/install-local-pi.sh' once, or use '--prebuilt' for an npm release" >&2
       exit 1
     fi
 
-    printf 'Reusing existing %s native artifact: %s\n' "$REUSED_PROFILE" "$REUSED_SRC" >&2
-    # Avoid re-stripping an already staged .node artifact, only strip fresh target/release libs.
+    LAUNCHER_BIN_SRC=$(
+      pick_newest_existing \
+        "$TARGET_DIR/$REUSED_PROFILE/pi-launcher" \
+        "$TARGET_DIR/$RUST_TRIPLE/$REUSED_PROFILE/pi-launcher"
+    ) || {
+      echo "error: no existing local pi-launcher binary found to reuse ($REUSED_PROFILE)" >&2
+      echo "hint: run './scripts/install-local-pi.sh' once without --reuse" >&2
+      exit 1
+    }
+
+    printf 'Reusing existing %s native artifacts: %s + %s\n' "$REUSED_PROFILE" "$LAUNCHER_BIN_SRC" "$REUSED_SRC" >&2
     STRIP_MODE=none
     if [ "$REUSED_PROFILE" = release ] && [ "$REUSED_SRC" != "$NATIVE_BINDING" ]; then
       STRIP_MODE=release
@@ -380,20 +452,22 @@ else
     stage_native_artifact "$REUSED_SRC" "$NATIVE_BINDING" "$STRIP_MODE"
     INSTALL_LABEL="reused local $REUSED_PROFILE build ($REUSED_SRC)"
   else
-    # Build against the default host target directory ($TARGET_DIR/$PROFILE) so
-    # cargo shares incremental artifacts with `cargo build` / `cargo test` instead
-    # of recompiling a duplicate `target/<triple>/<profile>` tree.
     (
       cd "$ROOT"
       if [ "$PROFILE" = release ]; then
-        cargo build --release -p pi-napi
+        cargo build --release -p pi-napi -p pi-launcher
       else
-        cargo build -p pi-napi
+        cargo build -p pi-napi -p pi-launcher
       fi
     )
     BUILT_LIB="$TARGET_DIR/$PROFILE/$NATIVE_LIB_NAME"
+    LAUNCHER_BIN_SRC="$TARGET_DIR/$PROFILE/pi-launcher"
     if [ ! -f "$BUILT_LIB" ]; then
       echo "error: cargo build did not produce $BUILT_LIB" >&2
+      exit 1
+    fi
+    if [ ! -f "$LAUNCHER_BIN_SRC" ]; then
+      echo "error: cargo build did not produce $LAUNCHER_BIN_SRC" >&2
       exit 1
     fi
     stage_native_artifact "$BUILT_LIB" "$NATIVE_BINDING" "$PROFILE"
@@ -412,8 +486,7 @@ if [ ! -f "$NATIVE_BINDING" ]; then
   exit 1
 fi
 
-NODE_BIN=$(node -e "process.stdout.write(require('fs').realpathSync(process.execPath))")
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" "$LIB_DIR"
 
 PI_RS_LAUNCHER="$INSTALL_DIR/pi-rs"
 PI_LAUNCHER="$INSTALL_DIR/pi"
@@ -426,40 +499,55 @@ if [ -d "$PI_LAUNCHER" ] && [ ! -L "$PI_LAUNCHER" ]; then
   exit 1
 fi
 
-shell_quote() {
-  printf "'"
-  printf '%s' "$1" | sed "s/'/'\\\\''/g"
-  printf "'"
-}
+if [ -n "$LAUNCHER_BIN_SRC" ]; then
+  INSTALLED_NAPI="$LIB_DIR/pi-napi.$NAPI_SUFFIX.node"
+  INSTALLED_JS_LINK="$LIB_DIR/pi.js"
+  stage_native_artifact "$NATIVE_BINDING" "$INSTALLED_NAPI" none
+  stage_native_artifact "$LAUNCHER_BIN_SRC" "$PI_RS_LAUNCHER" "$PROFILE"
+  JS_LINK_TMP="$LIB_DIR/.pi.js.link.$$"
+  ln -s "$NODE_ENTRY" "$JS_LINK_TMP"
+  mv -f "$JS_LINK_TMP" "$INSTALLED_JS_LINK"
 
-NODE_ENTRY_QUOTED=$(shell_quote "$NODE_ENTRY")
-NATIVE_BINDING_QUOTED=$(shell_quote "$NATIVE_BINDING")
-NODE_BIN_QUOTED=$(shell_quote "$NODE_BIN")
-VERSION_QUOTED=$(shell_quote "$VERSION")
-LAUNCHER_TMP=$(mktemp "$INSTALL_DIR/.pi-rs.XXXXXX")
-LINK_TMP="$INSTALL_DIR/.pi.link.$$"
+  LINK_TMP="$INSTALL_DIR/.pi.link.$$"
+  ln -s "$PI_RS_LAUNCHER" "$LINK_TMP"
+  mv -f "$LINK_TMP" "$PI_LAUNCHER"
 
-cleanup() {
-  rm -f "$LAUNCHER_TMP" "$LINK_TMP"
-}
-trap cleanup EXIT HUP INT TERM
-
-cat > "$LAUNCHER_TMP" <<EOF
+  printf 'Installed %s (thin native launcher):\n' "$INSTALL_LABEL"
+  printf '  pi-rs: %s\n' "$PI_RS_LAUNCHER"
+  printf '  pi:    %s -> %s\n' "$PI_LAUNCHER" "$PI_RS_LAUNCHER"
+  printf '  core:  %s\n' "$INSTALLED_NAPI"
+  printf '  js:    %s -> %s\n' "$INSTALLED_JS_LINK" "$NODE_ENTRY"
+else
+  # Legacy fallback for prebuilt npm releases predating the thin native launcher.
+  NODE_BIN=$(node -e "process.stdout.write(require('fs').realpathSync(process.execPath))")
+  shell_quote() {
+    printf "'"
+    printf '%s' "$1" | sed "s/'/'\\\\''/g"
+    printf "'"
+  }
+  NODE_ENTRY_QUOTED=$(shell_quote "$NODE_ENTRY")
+  NATIVE_BINDING_QUOTED=$(shell_quote "$NATIVE_BINDING")
+  NODE_BIN_QUOTED=$(shell_quote "$NODE_BIN")
+  VERSION_QUOTED=$(shell_quote "$VERSION")
+  LAUNCHER_TMP=$(mktemp "$INSTALL_DIR/.pi-rs.XXXXXX")
+  LINK_TMP="$INSTALL_DIR/.pi.link.$$"
+  cleanup() {
+    rm -f "$LAUNCHER_TMP" "$LINK_TMP"
+  }
+  trap cleanup EXIT HUP INT TERM
+  cat > "$LAUNCHER_TMP" <<EOF
 #!/bin/sh
 set -eu
-
 pi_node_entry=$NODE_ENTRY_QUOTED
 pi_native_binding=$NATIVE_BINDING_QUOTED
 pi_node_bin=$NODE_BIN_QUOTED
 pi_version=$VERSION_QUOTED
-
 case "\${1:-}" in
   --version|-V)
     printf 'pi %s\n' "\$pi_version"
     exit 0
     ;;
 esac
-
 node_bin="\${PI_NODE:-}"
 if [ -z "\$node_bin" ]; then
   if [ -x "\$pi_node_bin" ]; then
@@ -468,19 +556,22 @@ if [ -z "\$node_bin" ]; then
     node_bin="node"
   fi
 fi
-
 exec env PI_RS_NATIVE_BINDING="\$pi_native_binding" "\$node_bin" "\$pi_node_entry" "\$@"
 EOF
-chmod 755 "$LAUNCHER_TMP"
-mv -f "$LAUNCHER_TMP" "$PI_RS_LAUNCHER"
+  chmod 755 "$LAUNCHER_TMP"
+  mv -f "$LAUNCHER_TMP" "$PI_RS_LAUNCHER"
+  ln -s "$PI_RS_LAUNCHER" "$LINK_TMP"
+  mv -f "$LINK_TMP" "$PI_LAUNCHER"
+  trap - EXIT HUP INT TERM
+  printf 'Installed %s (Node wrapper fallback):\n' "$INSTALL_LABEL"
+  printf '  pi-rs: %s\n' "$PI_RS_LAUNCHER"
+  printf '  pi:    %s -> %s\n' "$PI_LAUNCHER" "$PI_RS_LAUNCHER"
+  printf '  entry: %s\n' "$NODE_ENTRY"
+  printf '  NAPI:  %s\n' "$NATIVE_BINDING"
+fi
 
-ln -s "$PI_RS_LAUNCHER" "$LINK_TMP"
-mv -f "$LINK_TMP" "$PI_LAUNCHER"
-trap - EXIT HUP INT TERM
-
-printf 'Installed %s:\n' "$INSTALL_LABEL"
-printf '  pi-rs: %s\n' "$PI_RS_LAUNCHER"
-printf '  pi:    %s -> %s\n' "$PI_LAUNCHER" "$PI_RS_LAUNCHER"
-printf '  entry: %s\n' "$NODE_ENTRY"
-printf '  NAPI:  %s\n' "$NATIVE_BINDING"
 "$PI_LAUNCHER" --version
+
+if [ "$WITH_DAEMON" -eq 1 ]; then
+  install_daemon_binary
+fi

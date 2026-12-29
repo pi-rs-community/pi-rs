@@ -3192,8 +3192,6 @@ dependencies = [
  "pi-coding-tools",
  "pi-contract",
  "pi-core",
- "pi-daemon",
- "pi-daemon-cli",
  "pi-js-package-manager",
  "pi-js-plugin",
  "pi-markdown",
@@ -3263,6 +3261,7 @@ dependencies = [
  "pi-rpc",
  "pi-session",
  "pi-session-jsonl",
+ "pi-session-sqlite",
  "pi-settings",
  "pi-test-support",
  "pi-tui-kit",
@@ -3301,7 +3300,6 @@ dependencies = [
  "pi-plugin-mcp",
  "pi-plugin-memory",
  "pi-plugin-memory-hermes",
- "pi-plugin-schedule",
  "pi-plugin-session-search",
  "pi-plugin-session-transfer",
  "pi-plugin-starline",
@@ -3310,6 +3308,7 @@ dependencies = [
  "pi-plugin-workspace",
  "pi-provider-catalog",
  "pi-provider-core",
+ "pi-rpc",
  "pi-session",
  "pi-session-jsonl",
  "pi-session-sqlite",
@@ -3320,6 +3319,7 @@ dependencies = [
  "pi-tui-sdk",
  "pi-wire-openai",
  "pi-workspace",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -3455,6 +3455,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-daemon-bin"
+version = "1.0.6"
+dependencies = [
+ "async-trait",
+ "clap",
+ "dotenvy",
+ "pi-coding",
+ "pi-daemon",
+ "pi-daemon-cli",
+ "pi-js-plugin",
+ "pi-tui-runtime",
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "pi-daemon-cli"
 version = "1.0.6"
 dependencies = [
@@ -3576,6 +3592,14 @@ dependencies = [
  "serde_stacker",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "pi-launcher"
+version = "1.0.6"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

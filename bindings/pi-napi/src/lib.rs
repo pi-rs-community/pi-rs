@@ -712,3 +712,78 @@ fn native_host(dispatch: DispatchFunction) -> Arc<NativePiHost> {
         hook_states: Arc::new(RwLock::new(HashMap::new())),
     })
 }
+
+/// Pure C entrypoint invoked directly by the ~50 KB thin native `pi` launcher (`apps/pi-launcher`)
+/// so single-session non-JS runs never boot Node while sharing the single compiled Rust core library.
+///
+/// # Safety
+/// `argv` must be either null (when `argc <= 0`) or point to `argc` valid NUL-terminated C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pi_rs_native_main(
+    argc: std::ffi::c_int,
+    argv: *const *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    let outcome = std::panic::catch_unwind(|| {
+        dotenvy::dotenv().ok();
+        let mut arguments = Vec::new();
+        if argc > 1 && !argv.is_null() {
+            for index in 1..argc {
+                // SAFETY: Caller guarantees `argv[index]` is in-bounds and NUL-terminated.
+                let ptr = unsafe { *argv.offset(index as isize) };
+                if !ptr.is_null() {
+                    // SAFETY: `ptr` is a valid NUL-terminated C string.
+                    let text = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                        .to_string_lossy()
+                        .into_owned();
+                    arguments.push(text);
+                }
+            }
+        }
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(8 * 1024 * 1024)
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("pi: failed to initialize Tokio runtime: {err}");
+                return 1;
+            }
+        };
+        let handle = runtime.handle().clone();
+        // Run root CLI future on an 8 MiB stack thread matching standalone `pi` and `run_pi`.
+        let join = std::thread::Builder::new()
+            .name("pi-native-main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                handle.block_on(Box::pin(pi_cli::run_from_args_with_exit_code(arguments)))
+            });
+        let result = match join {
+            Ok(handle) => match handle.join() {
+                Ok(res) => res,
+                Err(_) => {
+                    eprintln!("pi: native CLI thread panicked");
+                    return 1;
+                }
+            },
+            Err(err) => {
+                eprintln!("pi: failed to spawn native CLI thread: {err}");
+                return 1;
+            }
+        };
+        match result {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("pi: {err}");
+                1
+            }
+        }
+    });
+    match outcome {
+        Ok(code) => code,
+        Err(_) => {
+            eprintln!("pi: fatal internal panic");
+            1
+        }
+    }
+}

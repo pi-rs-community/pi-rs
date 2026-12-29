@@ -1,7 +1,9 @@
 [workspace]
 members = [
     "apps/pi-cli",
+    "apps/pi-daemon",
     "apps/pi-eval",
+    "apps/pi-launcher",
     "crates/pi",
     "crates/pi-core",
     "crates/pi-macros",

@@ -19,9 +19,11 @@ pub mod install;
 #[cfg(feature = "loader")]
 #[allow(unsafe_code)]
 pub mod loader;
+#[cfg(all(feature = "loader", feature = "channel-abi"))]
+pub use loader::NativeChannelPluginFactory;
 #[cfg(feature = "loader")]
 pub use loader::{
-    LoadedNativePlugins, NativeChannelPluginFactory, NativePluginDescriptor,
-    NativePluginDiagnostic, NativePluginDiscovery, NativePluginError, NativePluginFactory,
-    NativePluginLoader, NativePluginLoaderOptions, NativePlugins, NativeProviderPluginFactory,
+    LoadedNativePlugins, NativePluginDescriptor, NativePluginDiagnostic, NativePluginDiscovery,
+    NativePluginError, NativePluginFactory, NativePluginLoader, NativePluginLoaderOptions,
+    NativePlugins, NativeProviderPluginFactory,
 };

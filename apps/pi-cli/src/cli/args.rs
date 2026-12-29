@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use pi_daemon_cli::DaemonCommand;
 
 #[derive(Debug, Parser)]
 #[command(name = "pi", version, about = "Pi coding agent for the terminal")]
@@ -312,55 +311,10 @@ pub enum CliCommand {
         #[arg(long)]
         force: bool,
     },
-    /// Manage the single-owner Always-On background daemon (`daemon.sock`).
-    Daemon {
-        #[command(subcommand)]
-        command: DaemonCommand,
-    },
     /// Inspect and maintain the unified read-only Wiki memory library and Dreaming runs (works with or without a running daemon).
     Memory {
         #[command(subcommand)]
         command: MemoryCommand,
-    },
-    /// Approve a deferred unattended daemon tool call and resume its sleeping session.
-    Approve {
-        /// Identifier of the pending approval (`PendingApproval.approval_id`).
-        approval_id: String,
-        /// Also persist the suggested safe rule into global `settings.json` `permissions.allow`.
-        #[arg(long, alias = "remember")]
-        session: bool,
-        /// Render the approval resolution as machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Reject a deferred unattended daemon tool call and resume its sleeping session.
-    Reject {
-        /// Identifier of the pending approval (`PendingApproval.approval_id`).
-        approval_id: String,
-        /// Optional rejection reason forwarded to the resumed session.
-        #[arg(long)]
-        reason: Option<String>,
-        /// Dismiss the approval as rejected without waking the sleeping session.
-        #[arg(long)]
-        silent: bool,
-        /// Render the rejection resolution as machine-readable JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Attach a lightweight console to a background daemon session or take over its worktree locally.
-    Attach {
-        /// Session ID, ID prefix, `latest`, or `<channel>:<conversation>[:<thread>]`. Omit to pick interactively.
-        #[arg(value_name = "SESSION_OR_THREAD")]
-        target: Option<String>,
-        /// Release the daemon session lease and resume the session locally in-process inside its worktree.
-        #[arg(long)]
-        takeover: bool,
-        /// Remote Gateway WebSocket URL (`ws://...` or `wss://.../v1/ws`) instead of local `daemon.sock`.
-        #[arg(long, value_name = "WS_URL")]
-        url: Option<String>,
-        /// Remote Gateway device bearer token or one-time WebSocket ticket (`wst_...`).
-        #[arg(long, env = "PI_REMOTE_TOKEN", hide_env_values = true)]
-        token: Option<String>,
     },
 }
 

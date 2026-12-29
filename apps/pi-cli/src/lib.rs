@@ -11,9 +11,9 @@ use std::sync::Arc;
 use cli::{
     AuthCommand, Cli, CliCommand, JS_HOST_EXEC_GUARD_ENV, OutputMode,
     ensure_javascript_host_available, evaluate_noninteractive_project_trust,
-    prepare_session_launch, resolve_app_config, resolve_daemon_js_host_exec_plan,
-    resolve_js_host_exec_plan, resolve_mux_js_host_exec_plan, resolve_project_trust_with_js_host,
-    split_extension_flags, try_exec_js_host,
+    prepare_session_launch, resolve_app_config, resolve_js_host_exec_plan,
+    resolve_mux_js_host_exec_plan, resolve_project_trust_with_js_host, split_extension_flags,
+    try_exec_js_host, try_forward_daemon_argv,
 };
 use commands::curator::CuratorDispatch;
 use modes::{
@@ -35,7 +35,36 @@ pub use pi_coding::execute_compat_tool;
 
 /// Runs the native CLI and preserves command-specific process exit codes.
 pub async fn run_from_env_with_exit_code() -> Result<i32, String> {
-    run_with_exit_code(Cli::parse_pi(), None, BTreeMap::new()).await
+    let arguments: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    run_from_args_with_exit_code(arguments).await
+}
+
+/// Runs the native CLI from an explicit argument vector (`argv[1..]`) and preserves exit codes.
+/// Used by both standalone `pi` and the thin native launcher via `pi_rs_native_main`.
+pub async fn run_from_args_with_exit_code(arguments: Vec<String>) -> Result<i32, String> {
+    if let Some(result) = try_forward_daemon_argv(&arguments) {
+        return result;
+    }
+    let cli = match Cli::try_parse_pi_from(arguments) {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            print!("{error}");
+            return Ok(0);
+        }
+        Err(error) => {
+            eprint!("{error}");
+            return Ok(error.exit_code());
+        }
+    };
+    run_with_exit_code(cli, None, BTreeMap::new()).await
 }
 
 /// Runs the product as a Node-hosted application. `arguments` excludes the
@@ -52,6 +81,9 @@ pub async fn run_with_js_host_and_exit_code(
     arguments: Vec<String>,
     js_host: Arc<dyn JsPluginHost>,
 ) -> Result<i32, String> {
+    if let Some(result) = try_forward_daemon_argv(&arguments) {
+        return result;
+    }
     let (arguments, extension_flag_values) = split_extension_flags(arguments);
     let cli = match Cli::try_parse_pi_from(arguments) {
         Ok(cli) => cli,
@@ -79,7 +111,7 @@ fn completed_with_exit_code(code: i32) -> Result<(), String> {
 }
 
 async fn run_with_exit_code(
-    mut cli: Cli,
+    cli: Cli,
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
 ) -> Result<i32, String> {
@@ -89,66 +121,8 @@ async fn run_with_exit_code(
     if let Some(CliCommand::Doctor { json }) = &cli.command {
         return commands::doctor::run(&cli, *json).await;
     }
-    if let Some(CliCommand::Daemon { command }) = &cli.command {
-        if matches!(
-            command,
-            pi_daemon_cli::DaemonCommand::Start { .. } | pi_daemon_cli::DaemonCommand::Run { .. }
-        ) && let Some(plan) = resolve_daemon_js_host_exec_plan(
-            cli.no_extensions,
-            js_host.is_some(),
-            std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
-        ) {
-            return try_exec_js_host(&plan);
-        }
-        return commands::daemon::run_daemon(&cli, command, js_host.clone()).await;
-    }
     if let Some(CliCommand::Memory { command }) = &cli.command {
         return commands::memory::run_memory(&cli, command).await;
-    }
-    if let Some(CliCommand::Approve {
-        approval_id,
-        session,
-        json,
-    }) = &cli.command
-    {
-        return commands::daemon::run_approve(&cli, approval_id, *session, *json).await;
-    }
-    if let Some(CliCommand::Reject {
-        approval_id,
-        reason,
-        silent,
-        json,
-    }) = &cli.command
-    {
-        return commands::daemon::run_reject(&cli, approval_id, reason.as_deref(), *silent, *json)
-            .await;
-    }
-    if let Some(CliCommand::Attach {
-        target,
-        takeover,
-        url,
-        token,
-    }) = cli.command.clone()
-    {
-        match commands::daemon::run_attach(
-            &cli,
-            target.as_deref(),
-            takeover,
-            url.as_deref(),
-            token.as_deref(),
-        )
-        .await?
-        {
-            pi_daemon_cli::AttachExit::Detached => return Ok(0),
-            pi_daemon_cli::AttachExit::Takeover(resume_target) => {
-                cli.command = None;
-                cli.prompt.clear();
-                cli.workspace = None;
-                cli.session_id = None;
-                cli.session = resume_target.storage_key.map(std::path::PathBuf::from);
-                cli.cwd = Some(resume_target.worktree_path.unwrap_or(resume_target.cwd));
-            }
-        }
     }
     if let Some(CliCommand::Auth {
         command: command @ AuthCommand::Check { .. },
