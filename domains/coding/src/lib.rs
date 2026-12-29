@@ -11,6 +11,7 @@ mod generation;
 mod host;
 pub mod mcp_cli;
 pub mod memory_cli;
+pub mod mux;
 pub mod plugins;
 mod prompt;
 mod raw_json;

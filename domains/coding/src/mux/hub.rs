@@ -49,6 +49,10 @@ pub enum SessionHubEvent {
         session_id: Arc<str>,
         reason: String,
     },
+    SessionParked {
+        session_id: Arc<str>,
+        updated_at_ms: i64,
+    },
 }
 
 /// Linearizable catch-up plan returned atomically when a client subscribes to a session.
@@ -245,6 +249,13 @@ impl SessionBroadcastHub {
         let _ = self.tx.send(SessionHubEvent::SessionClosed {
             session_id: Arc::clone(&self.session_id),
             reason: reason.into(),
+        });
+    }
+
+    pub fn publish_parked(&self, updated_at_ms: i64) {
+        let _ = self.tx.send(SessionHubEvent::SessionParked {
+            session_id: Arc::clone(&self.session_id),
+            updated_at_ms,
         });
     }
 

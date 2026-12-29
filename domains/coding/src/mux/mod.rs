@@ -1,0 +1,3852 @@
+//! Multi-session interactive coding pool (`CodingSessionPool`) and shared JSON-RPC 2.0
+//! session multiplexing engine used by both `pi --mode jsonrpc-mux` and `pi-daemon`.
+
+pub mod confinement;
+pub mod history;
+pub mod hub;
+pub mod preview;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use pi::SessionManager;
+use pi::session::{
+    CreateSessionOptions, ForkOptions, ForkPosition, OpenSessionOptions, PluginContextBinding,
+    Session, SessionEntry, SessionGenerationOverlay, SessionRepository, SessionSource,
+    SessionStore,
+};
+use pi_agent::permissions::{
+    InteractivePermissionController, OwnerPermissionMode, PermissionRuleSet,
+};
+use pi_contract::{PresentationMode, SessionExecutionOrigin};
+use pi_core::{ContentBlock, Message, ThinkingLevel};
+use pi_js_plugin::JsPluginHost;
+use pi_rpc::schema::RpcEventFrame;
+use pi_rpc::ui::{RpcChannelReceiver, RpcChannelSender, RpcConnection, RpcUiBridge};
+use pi_session_jsonl::{JsonlSessionRepo, decode_jsonl_bytes, jsonl_metadata};
+use pi_session_sqlite::{LeaseHolderKind, SessionLease, SqliteSessionRepo};
+use pi_settings::SettingsManager;
+use pi_workspace::CodingContextExt as _;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, RwLock, oneshot, watch};
+use uuid::Uuid;
+
+use crate::{
+    Config, CreateSessionOptionsWorkspaceExt as _, EphemeralMcpServer, ProductSessionFactory,
+    ProjectTrustService, SessionHeaderWorkspaceExt as _, jsonl_session_options,
+    load_coding_workspace, resolve_configured_session_dir,
+};
+
+pub use confinement::{
+    TransportTrust, canonicalize_allowed_roots, ensure_dir_within_allowed_roots,
+    enforce_local_only_parameters, is_canonical_path_allowed, validate_workspace_preset_allowed,
+};
+pub use history::{
+    ColdSessionHistory, ColdSessionModel, LeaseContentionInfo, project_cold_history_from_state,
+};
+pub use hub::{
+    MAX_RING_BYTES, MAX_RING_EVENTS, SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent,
+    SubscribePlan,
+};
+pub use preview::{discover_jsonl_files, file_mtime_ms};
+
+/// Default idle eviction TTL for daemon-hosted interactive sessions (30 minutes).
+pub const DEFAULT_INTERACTIVE_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Default timeout for internal snapshot / RPC queries executed against an interactive session.
+const INTERNAL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+const INTERACTIVE_SQLITE_LEASE_TTL_MS: i64 = 60_000;
+
+/// Errors surfaced by [`CodingSessionPool`].
+#[derive(Debug, thiserror::Error)]
+pub enum MuxError {
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("session not found: {0}")]
+    NotFound(String),
+    #[error(
+        "session {session_id} is currently leased by {holder_kind}:{holder_id} (pid {pid}) until {expires_at_ms}"
+    )]
+    LeasedElsewhere {
+        session_id: String,
+        holder_kind: String,
+        holder_id: String,
+        pid: u32,
+        expires_at_ms: i64,
+    },
+    #[error("storage error: {0}")]
+    Storage(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Distinguishes interactive coding sessions from background Always-On channel sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionProfile {
+    Interactive,
+    Background,
+}
+
+/// Distinguishes standard top-level coding sessions from isolated Sidecar threads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    #[default]
+    Main,
+    Sidecar,
+}
+
+/// Metadata summary for a background Always-On session supplied by [`BackgroundSessionBridge`].
+#[derive(Debug, Clone)]
+pub struct BackgroundSessionSummary {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub worktree_path: Option<PathBuf>,
+    pub workspace: Option<String>,
+    pub branch: Option<String>,
+    pub session_jsonl_path: PathBuf,
+    pub is_running: bool,
+    pub in_memory: bool,
+    pub pending_approvals: usize,
+    pub updated_at_ms: i64,
+}
+
+/// Release outcome when taking over or deleting a session leased by a background daemon runner.
+#[derive(Debug, Clone)]
+pub struct BackgroundLeaseRelease {
+    pub session_id: String,
+    pub session_jsonl_path: PathBuf,
+}
+
+/// Optional integration bridge implemented by `pi-daemon` to surface Always-On background
+/// channel sessions and daemon-only plugins (such as `SchedulePlugin`) alongside `CodingSessionPool`.
+#[async_trait]
+pub trait BackgroundSessionBridge: Send + Sync {
+    async fn list_background_sessions(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<BackgroundSessionSummary>, MuxError>;
+
+    fn is_session_leased_in_background(&self, session_id: &str) -> bool;
+
+    async fn release_background_lease(
+        &self,
+        session_id: &str,
+    ) -> Result<BackgroundLeaseRelease, MuxError>;
+
+    fn extra_jsonl_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    fn generation_overlay(&self, _config: &Config) -> SessionGenerationOverlay {
+        SessionGenerationOverlay::default()
+    }
+}
+
+/// Result returned when an isolated Sidecar session is promoted to a main session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromoteSidecarResult {
+    pub session_id: String,
+    pub session_kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jsonl_path: Option<PathBuf>,
+}
+
+/// Request payload to create a new interactive coding session in [`CodingSessionPool`].
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMuxSessionRequest {
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub workspace_preset: Option<String>,
+    #[serde(default)]
+    pub additional_directories: Vec<PathBuf>,
+    #[serde(default)]
+    pub working_directory_override: Option<PathBuf>,
+    #[serde(default)]
+    pub permission_mode: Option<OwnerPermissionMode>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub trust_override: Option<bool>,
+    #[serde(default)]
+    pub session_kind: SessionKind,
+    #[serde(default, alias = "parentSessionId")]
+    pub isolated_parent_session_id: Option<String>,
+    /// Ephemeral in-memory session (never written to `sessions.db` or disk).
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// Local-only ephemeral MCP servers (rejected on `TransportTrust::RemoteConfined`).
+    #[serde(skip)]
+    pub ephemeral_mcp_servers: Vec<EphemeralMcpServer>,
+    /// Local-only extra JS extension paths (rejected on `TransportTrust::RemoteConfined`).
+    #[serde(skip)]
+    pub extensions: Vec<PathBuf>,
+}
+
+impl CreateMuxSessionRequest {
+    pub fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            ..Self::default()
+        }
+    }
+}
+
+/// Request payload to subscribe to (and lazily hydrate) a session in [`CodingSessionPool`].
+#[derive(Debug, Clone, Default)]
+pub struct SubscribeMuxSessionRequest {
+    pub session_id: String,
+    pub epoch: Option<u64>,
+    pub from_seq_exclusive: Option<u64>,
+    pub ephemeral_mcp_servers: Vec<EphemeralMcpServer>,
+    pub system_prompt: Option<String>,
+    pub trust_override: Option<bool>,
+    pub extensions: Vec<PathBuf>,
+}
+
+impl SubscribeMuxSessionRequest {
+    pub fn for_id(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Request payload for server-side session search across `sessions.db` and legacy `.jsonl` files.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveSessionSearchRequest {
+    pub query: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub workspaces: Vec<PathBuf>,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    #[serde(default = "default_max_lines_per_session")]
+    pub max_lines_per_session: usize,
+}
+
+fn default_search_limit() -> usize {
+    50
+}
+
+fn default_max_lines_per_session() -> usize {
+    5
+}
+
+/// Single matched excerpt within a session search result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveSessionSearchHit {
+    pub role: String,
+    pub text: String,
+    pub match_start: usize,
+    pub match_end: usize,
+}
+
+/// Per-session hits returned by [`CodingSessionPool::search_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveSessionSearchSessionHits {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub updated_at_ms: i64,
+    pub hits: Vec<InteractiveSessionSearchHit>,
+}
+
+/// Aggregated response returned by [`CodingSessionPool::search_sessions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveSessionSearchResponse {
+    pub sessions: Vec<InteractiveSessionSearchSessionHits>,
+    pub matches: usize,
+    pub truncated: bool,
+}
+
+/// Result returned by multi-client-safe [`CodingSessionPool::fork_or_clone_session`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkOrCloneResult {
+    pub session_id: String,
+    pub epoch: u64,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub cancelled: bool,
+}
+
+/// Full point-in-time state returned when a subscriber needs a snapshot sync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractiveSessionSnapshot {
+    pub session_id: String,
+    pub profile: SessionProfile,
+    #[serde(default)]
+    pub session_kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jsonl_path: Option<PathBuf>,
+    pub state: Value,
+    pub messages: Value,
+    #[serde(default)]
+    pub pending_permissions: Vec<Value>,
+    #[serde(default)]
+    pub pending_extension_ui: Vec<Value>,
+}
+
+/// Unified session summary merging live interactive sessions, optional background daemon sessions,
+/// SQLite `sessions.db` rows, and un-imported v4 JSONL files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedSessionSummary {
+    pub session_id: String,
+    pub profile: SessionProfile,
+    pub cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_user_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jsonl_path: Option<PathBuf>,
+    pub is_running: bool,
+    pub in_memory: bool,
+    pub active_subscribers: usize,
+    pub pending_approvals: usize,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_worktree: Option<bool>,
+}
+
+/// RAII subscription counter guard for tracking attached clients per session.
+pub struct SubscriberGuard {
+    counter: Arc<AtomicUsize>,
+    last_active_at: Arc<Mutex<Instant>>,
+}
+
+impl Drop for SubscriberGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        *self
+            .last_active_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+}
+
+type PendingRpcResponses = Arc<Mutex<HashMap<String, oneshot::Sender<(Value, u64)>>>>;
+
+/// One live interactive coding session hosted in-memory inside [`CodingSessionPool`].
+pub struct InteractiveSessionEntry {
+    pub session_id: String,
+    session_kind: SessionKind,
+    ephemeral: bool,
+    parent_session_id: Option<String>,
+    cwd: PathBuf,
+    workspace_preset: Option<String>,
+    jsonl_path: Option<PathBuf>,
+    owner_manager: SessionManager,
+    session: Session,
+    rpc_sender: RpcChannelSender,
+    rpc_ui: Arc<RpcUiBridge>,
+    permissions: Arc<InteractivePermissionController>,
+    hub: Arc<SessionBroadcastHub>,
+    pending_responses: PendingRpcResponses,
+    shutdown_tx: watch::Sender<bool>,
+    rpc_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    pump_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    active_subscribers: Arc<AtomicUsize>,
+    last_active_at: Arc<Mutex<Instant>>,
+    readiness_rx: watch::Receiver<bool>,
+    _sqlite_lease: Option<SessionLease>,
+}
+
+impl InteractiveSessionEntry {
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn session_kind(&self) -> SessionKind {
+        self.session_kind
+    }
+
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral
+    }
+
+    pub fn parent_session_id(&self) -> Option<&str> {
+        self.parent_session_id.as_deref()
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn workspace_preset(&self) -> Option<&str> {
+        self.workspace_preset.as_deref()
+    }
+
+    pub fn jsonl_path(&self) -> Option<&Path> {
+        self.jsonl_path.as_deref()
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn permissions(&self) -> &Arc<InteractivePermissionController> {
+        &self.permissions
+    }
+
+    pub fn ui_bridge(&self) -> &Arc<RpcUiBridge> {
+        &self.rpc_ui
+    }
+
+    pub fn hub(&self) -> &Arc<SessionBroadcastHub> {
+        &self.hub
+    }
+
+    pub fn active_subscribers(&self) -> usize {
+        self.active_subscribers.load(Ordering::Acquire)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.session.is_idle()
+    }
+
+    pub fn has_pending_interactions(&self) -> bool {
+        let pending = self.rpc_ui.pending_requests_snapshot();
+        !pending.permissions.is_empty() || !pending.extension_ui.is_empty()
+    }
+
+    pub fn idle_for(&self) -> Duration {
+        self.last_active_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .elapsed()
+    }
+
+    pub fn touch(&self) {
+        *self
+            .last_active_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Awaits background generation readiness (for example async MCP/JS handshakes) before
+    /// starting a turn or executing an unknown slash command.
+    pub async fn wait_until_ready(&self) {
+        let mut rx = self.readiness_rx.clone();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    pub fn acquire_subscriber_guard(&self) -> SubscriberGuard {
+        self.active_subscribers.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        SubscriberGuard {
+            counter: Arc::clone(&self.active_subscribers),
+            last_active_at: Arc::clone(&self.last_active_at),
+        }
+    }
+
+    /// Sends one standard `pi-rpc` JSON command and awaits its correlated response frame.
+    pub async fn send_rpc_command(
+        &self,
+        command: Value,
+        timeout: Duration,
+    ) -> Result<Value, MuxError> {
+        let (response, _seq) = self.send_rpc_command_with_seq(command, timeout).await?;
+        Ok(response)
+    }
+
+    /// Sends one standard `pi-rpc` JSON command and returns both the response AND the exact
+    /// linearizable [`SessionBroadcastHub`] `seq` at the moment the response passed through
+    /// the ordered FIFO RPC output pump.
+    pub async fn send_rpc_command_with_seq(
+        &self,
+        mut command: Value,
+        timeout: Duration,
+    ) -> Result<(Value, u64), MuxError> {
+        if command
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| matches!(t, "prompt" | "steer" | "follow_up"))
+        {
+            self.wait_until_ready().await;
+        }
+        self.touch();
+        let Some(obj) = command.as_object_mut() else {
+            return Err(MuxError::InvalidInput(
+                "RPC command payload must be a JSON object".to_owned(),
+            ));
+        };
+        let wire_id = format!("rgw_{}", Uuid::now_v7());
+        obj.insert("id".to_owned(), Value::String(wire_id.clone()));
+
+        let (tx, rx) = oneshot::channel();
+        {
+            self.pending_responses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(wire_id.clone(), tx);
+        }
+
+        if let Err(err) = self.rpc_sender.send_json(&command) {
+            self.pending_responses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&wire_id);
+            return Err(MuxError::Storage(format!(
+                "failed sending RPC command to session {}: {err}",
+                self.session_id
+            )));
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok((mut response, hub_seq))) => {
+                if let Some(map) = response.as_object_mut() {
+                    map.remove("id");
+                }
+                self.touch();
+                Ok((response, hub_seq))
+            }
+            Ok(Err(_)) => Err(MuxError::Storage(format!(
+                "interactive session {} closed before answering RPC command",
+                self.session_id
+            ))),
+            Err(_) => {
+                self.pending_responses
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&wire_id);
+                Err(MuxError::Storage(format!(
+                    "RPC command timed out after {}s on session {}",
+                    timeout.as_secs(),
+                    self.session_id
+                )))
+            }
+        }
+    }
+
+    /// Sends a fire-and-forget raw RPC frame (`permission_response` or `extension_ui_response`)
+    /// only when it matches a live pending interaction on [`RpcUiBridge`], and notifies sibling
+    /// subscribers that the prompt has been resolved.
+    pub fn send_rpc_raw(&self, payload: Value, actor_device: &str) -> Result<(), MuxError> {
+        self.touch();
+        let msg_type = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        if !matches!(msg_type, "permission_response" | "extension_ui_response") {
+            return Err(MuxError::PermissionDenied(format!(
+                "raw RPC frames only allow `permission_response` or `extension_ui_response` (got `{msg_type}`)"
+            )));
+        }
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                MuxError::PermissionDenied(format!(
+                    "`{msg_type}` requires a non-empty pending interaction `id`"
+                ))
+            })?;
+        if !self.rpc_ui.has_pending_interaction(msg_type, id) {
+            return Err(MuxError::PermissionDenied(format!(
+                "no pending `{msg_type}` interaction with id `{id}` on session {}",
+                self.session_id
+            )));
+        }
+        let interaction_id = id.to_owned();
+
+        self.rpc_sender.send_json(&payload).map_err(|err| {
+            MuxError::Storage(format!(
+                "failed sending raw RPC frame to session {}: {err}",
+                self.session_id
+            ))
+        })?;
+
+        self.hub
+            .publish_interaction_resolved(interaction_id, actor_device.to_owned());
+        Ok(())
+    }
+
+    /// Captures a linearizable `pi-rpc`-compatible snapshot whose `(epoch, seq)` is recorded
+    /// atomically in FIFO order inside the session's RPC output pump at the exact moment
+    /// `get_messages` passes through (zero skipped or duplicated events across `(seq, live]`).
+    pub async fn snapshot(&self) -> Result<(u64, u64, InteractiveSessionSnapshot), MuxError> {
+        let (state_resp, _) = self
+            .send_rpc_command_with_seq(json!({"type": "get_state"}), INTERNAL_RPC_TIMEOUT)
+            .await?;
+        let (messages_resp, seq) = self
+            .send_rpc_command_with_seq(json!({"type": "get_messages"}), INTERNAL_RPC_TIMEOUT)
+            .await?;
+        let pending = self.rpc_ui.pending_requests_snapshot();
+        let epoch = self.hub.epoch();
+
+        Ok((
+            epoch,
+            seq,
+            InteractiveSessionSnapshot {
+                session_id: self.session_id.clone(),
+                profile: SessionProfile::Interactive,
+                session_kind: self.session_kind,
+                parent_session_id: self.parent_session_id.clone(),
+                cwd: self.cwd.clone(),
+                workspace_preset: self.workspace_preset.clone(),
+                jsonl_path: self.jsonl_path.clone(),
+                state: state_resp.get("data").cloned().unwrap_or(Value::Null),
+                messages: messages_resp
+                    .get("data")
+                    .and_then(|d| d.get("messages"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new())),
+                pending_permissions: pending.permissions,
+                pending_extension_ui: pending.extension_ui,
+            },
+        ))
+    }
+
+    /// Gracefully terminates the hosted RPC loop, closes the managed session (running
+    /// `session_shutdown` hooks and releasing the SQLite lease), and fails any waiting callers.
+    pub async fn shutdown(&self, reason: &str) {
+        let _ = self.shutdown_tx.send(true);
+        self.session.abort();
+        self.session.abort_shell();
+        let rpc_handle = self
+            .rpc_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut handle) = rpc_handle {
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        let pump_handle = self
+            .pump_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = pump_handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+        {
+            let mut pending = self
+                .pending_responses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.clear();
+        }
+        let _ = self.owner_manager.close_session(&self.session).await;
+        self.hub.publish_closed(reason);
+    }
+
+    /// Parks an idle session cleanly, emitting `session/parked` instead of `session_closed`
+    /// and releasing its SQLite lease so other processes can acquire it without contention.
+    pub async fn park(&self, updated_at_ms: i64) {
+        let _ = self.shutdown_tx.send(true);
+        let rpc_handle = self
+            .rpc_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut handle) = rpc_handle {
+            if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        let pump_handle = self
+            .pump_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = pump_handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+        {
+            let mut pending = self
+                .pending_responses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.clear();
+        }
+        let _ = self.owner_manager.close_session(&self.session).await;
+        self.hub.publish_parked(updated_at_ms);
+    }
+}
+
+impl Drop for InteractiveSessionEntry {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self
+            .rpc_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+        if let Some(handle) = self
+            .pump_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedJsonlPreview {
+    size: u64,
+    mtime_ms: i64,
+    preview: preview::JsonlSummaryPreview,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSqlitePreview {
+    modified_at_ms: i64,
+    title: Option<String>,
+    first_user_message: Option<String>,
+    message_count: usize,
+    size_bytes: u64,
+}
+
+/// Configuration for opening a [`CodingSessionPool`].
+#[derive(Clone)]
+pub struct CodingSessionPoolOptions {
+    pub base_config: Config,
+    pub settings: Option<SettingsManager>,
+    pub project_trust: Option<ProjectTrustService>,
+    pub budget_service: Option<Arc<pi_plugin_budget::BudgetService>>,
+    pub js_plugin_host: Option<Arc<dyn JsPluginHost>>,
+    pub mcp_oauth_host: Option<Arc<dyn pi_mcp::McpOAuthHost>>,
+    pub background: Option<Arc<dyn BackgroundSessionBridge>>,
+    pub lease_holder_kind: LeaseHolderKind,
+    pub lease_holder_id: String,
+    pub lease_ttl_ms: i64,
+    pub idle_ttl: Duration,
+    pub sidecar_sessions_dir: Option<PathBuf>,
+}
+
+impl CodingSessionPoolOptions {
+    /// Creates options configured for a parent-bound local `pi --mode jsonrpc-mux` server
+    /// with a unique per-process lease holder id (`mux-<pid>-<uuid_v7>`).
+    pub fn local_mux(base_config: Config) -> Self {
+        let holder_id = format!("mux-{}-{}", std::process::id(), Uuid::now_v7());
+        Self {
+            base_config,
+            settings: None,
+            project_trust: None,
+            budget_service: None,
+            js_plugin_host: None,
+            mcp_oauth_host: None,
+            background: None,
+            lease_holder_kind: LeaseHolderKind::Cli,
+            lease_holder_id: holder_id,
+            lease_ttl_ms: INTERACTIVE_SQLITE_LEASE_TTL_MS,
+            idle_ttl: Duration::from_secs(2),
+            sidecar_sessions_dir: None,
+        }
+    }
+}
+
+/// Shared multi-session interactive coding pool backed by `<agent_dir>/sessions.db` (SQLite WAL)
+/// and legacy `.jsonl` fallback, powering both `pi --mode jsonrpc-mux` and `pi-daemon`.
+pub struct CodingSessionPool {
+    base_config: Config,
+    sessions_dir: PathBuf,
+    sidecar_sessions_dir: PathBuf,
+    legacy_daemon_sidecar_dir: PathBuf,
+    project_trust: ProjectTrustService,
+    settings: SettingsManager,
+    budget_service: Option<Arc<pi_plugin_budget::BudgetService>>,
+    js_plugin_host: Option<Arc<dyn JsPluginHost>>,
+    mcp_oauth_host: Option<Arc<dyn pi_mcp::McpOAuthHost>>,
+    background: Option<Arc<dyn BackgroundSessionBridge>>,
+    lease_holder_kind: LeaseHolderKind,
+    lease_holder_id: String,
+    lease_ttl_ms: i64,
+    idle_ttl: Duration,
+    epoch_counter: AtomicU64,
+    live_count: AtomicUsize,
+    sessions: RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>,
+    background_hubs: RwLock<HashMap<String, Arc<SessionBroadcastHub>>>,
+    active_session_notify: Arc<Notify>,
+    change_generation: AtomicU64,
+    sqlite_repo: Option<Arc<SqliteSessionRepo>>,
+    preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
+    sqlite_preview_cache: Mutex<HashMap<String, CachedSqlitePreview>>,
+    open_lock: tokio::sync::Mutex<()>,
+}
+
+impl CodingSessionPool {
+    /// Opens a [`CodingSessionPool`] from explicit options.
+    pub fn open(options: CodingSessionPoolOptions) -> Result<Self, MuxError> {
+        let base_config = options.base_config;
+        let settings = options
+            .settings
+            .unwrap_or_else(|| SettingsManager::new(&base_config.agent_dir));
+        let initial_settings = settings.load(&base_config.settings_context(false));
+        let default_trust = initial_settings.default_project_trust();
+        let sessions_dir =
+            resolve_configured_session_dir(&initial_settings, &base_config.agent_dir)
+                .unwrap_or_else(|| base_config.agent_dir.join("sessions"));
+        let sidecar_sessions_dir = options
+            .sidecar_sessions_dir
+            .unwrap_or_else(|| base_config.agent_dir.join("sidecar-sessions"));
+        let legacy_daemon_sidecar_dir = base_config
+            .agent_dir
+            .join("daemon")
+            .join("sidecar-sessions");
+
+        let project_trust = match options.project_trust {
+            Some(trust) => trust,
+            None => ProjectTrustService::new(
+                &base_config.agent_dir,
+                base_config.trust_override,
+                false,
+                default_trust,
+            )
+            .map_err(|err| MuxError::InvalidInput(err.to_string()))?
+            .0,
+        };
+
+        let sqlite_repo = SqliteSessionRepo::open_with_lease_owner(
+            base_config.agent_dir.join("sessions.db"),
+            Some(&sessions_dir),
+            options.lease_holder_kind.clone(),
+            &options.lease_holder_id,
+            options.lease_ttl_ms,
+        )
+        .ok();
+
+        Ok(Self {
+            base_config,
+            sessions_dir,
+            sidecar_sessions_dir,
+            legacy_daemon_sidecar_dir,
+            project_trust,
+            settings,
+            budget_service: options.budget_service,
+            js_plugin_host: options.js_plugin_host,
+            mcp_oauth_host: options.mcp_oauth_host,
+            background: options.background,
+            lease_holder_kind: options.lease_holder_kind,
+            lease_holder_id: options.lease_holder_id,
+            lease_ttl_ms: options.lease_ttl_ms,
+            idle_ttl: options.idle_ttl,
+            epoch_counter: AtomicU64::new(1),
+            live_count: AtomicUsize::new(0),
+            sessions: RwLock::new(HashMap::new()),
+            background_hubs: RwLock::new(HashMap::new()),
+            active_session_notify: Arc::new(Notify::new()),
+            change_generation: AtomicU64::new(1),
+            sqlite_repo,
+            preview_cache: Mutex::new(HashMap::new()),
+            sqlite_preview_cache: Mutex::new(HashMap::new()),
+            open_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Convenience constructor for local `pi --mode jsonrpc-mux` hosting.
+    pub fn open_local(base_config: Config) -> Result<Self, MuxError> {
+        Self::open(CodingSessionPoolOptions::local_mux(base_config))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_local_for_test(root: &Path) -> Result<Self, MuxError> {
+        let mut config = Config::new(root.to_path_buf(), root.to_path_buf());
+        config.discover_extensions = false;
+        config.load_mcp_config = false;
+        config.discover_native_plugins = false;
+        config.offline = true;
+        config.trust_override = Some(true);
+        Self::open_local(config)
+    }
+
+    pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
+        self.idle_ttl = idle_ttl;
+        self
+    }
+
+    pub fn base_config(&self) -> &Config {
+        &self.base_config
+    }
+
+    pub fn has_js_plugin_host(&self) -> bool {
+        self.js_plugin_host.is_some() && self.base_config.discover_extensions
+    }
+
+    pub fn sessions_dir(&self) -> &Path {
+        &self.sessions_dir
+    }
+
+    pub fn sidecar_sessions_dir(&self) -> &Path {
+        &self.sidecar_sessions_dir
+    }
+
+    pub fn settings(&self) -> &SettingsManager {
+        &self.settings
+    }
+
+    pub fn project_trust(&self) -> &ProjectTrustService {
+        &self.project_trust
+    }
+
+    pub fn sqlite_repo(&self) -> &SqliteSessionRepo {
+        self.sqlite_repo
+            .as_deref()
+            .expect("SQLite session repository unavailable")
+    }
+
+    pub fn sqlite_repo_opt(&self) -> Option<&Arc<SqliteSessionRepo>> {
+        self.sqlite_repo.as_ref()
+    }
+
+    pub fn lease_holder_id(&self) -> &str {
+        &self.lease_holder_id
+    }
+
+    pub fn active_session_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.active_session_notify)
+    }
+
+    pub fn live_session_count(&self) -> usize {
+        self.live_count.load(Ordering::Acquire)
+    }
+
+    pub fn change_generation(&self) -> u64 {
+        self.change_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_change_generation(&self) {
+        self.change_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub async fn active_session_count(&self) -> usize {
+        self.sessions.read().await.len()
+    }
+
+    pub async fn background_hub_for_session(&self, session_id: &str) -> Arc<SessionBroadcastHub> {
+        if let Some(existing) = self.background_hubs.read().await.get(session_id).cloned() {
+            return existing;
+        }
+        let mut hubs = self.background_hubs.write().await;
+        Arc::clone(hubs.entry(session_id.to_owned()).or_insert_with(|| {
+            let epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel);
+            Arc::new(SessionBroadcastHub::new(session_id, epoch))
+        }))
+    }
+
+    pub async fn publish_background_event(&self, frame: &RpcEventFrame) -> u64 {
+        let hub = self.background_hub_for_session(&frame.session_id).await;
+        hub.publish_rpc_v2_event(frame.event.clone())
+    }
+
+    pub async fn get_live_session(&self, session_id: &str) -> Option<Arc<InteractiveSessionEntry>> {
+        self.sessions.read().await.get(session_id).cloned()
+    }
+
+    pub async fn find_session_with_pending_interaction(
+        &self,
+        interaction_id: &str,
+    ) -> Option<(Arc<InteractiveSessionEntry>, &'static str)> {
+        let map = self.sessions.read().await;
+        for entry in map.values() {
+            if entry
+                .ui_bridge()
+                .has_pending_interaction("permission_response", interaction_id)
+            {
+                return Some((Arc::clone(entry), "permission_response"));
+            }
+            if entry
+                .ui_bridge()
+                .has_pending_interaction("extension_ui_response", interaction_id)
+            {
+                return Some((Arc::clone(entry), "extension_ui_response"));
+            }
+        }
+        None
+    }
+
+    fn map_sqlite_open_error(&self, session_id: &str, err: impl std::fmt::Display) -> MuxError {
+        if let Some(ref repo) = self.sqlite_repo
+            && let Ok(Some(active)) = repo.active_lease(session_id)
+        {
+            let (own_kind, own_id, own_pid) = repo.lease_owner_identity();
+            if !(active.holder_kind == *own_kind
+                && active.holder_id == own_id
+                && active.pid == own_pid)
+            {
+                return MuxError::LeasedElsewhere {
+                    session_id: active.session_id,
+                    holder_kind: active.holder_kind.as_str().to_owned(),
+                    holder_id: active.holder_id,
+                    pid: active.pid,
+                    expires_at_ms: active.expires_at_ms,
+                };
+            }
+        }
+        MuxError::Storage(err.to_string())
+    }
+
+    fn lease_contention_for(&self, session_id: &str) -> Option<LeaseContentionInfo> {
+        let repo = self.sqlite_repo.as_ref()?;
+        let active = repo.active_lease(session_id).ok()??;
+        let (own_kind, own_id, own_pid) = repo.lease_owner_identity();
+        if active.holder_kind == *own_kind && active.holder_id == own_id && active.pid == own_pid {
+            None
+        } else {
+            Some(LeaseContentionInfo::from(active))
+        }
+    }
+
+    /// Reads full session history directly from SQLite WAL readers (or `.jsonl` fallback / live
+    /// memory if already loaded) with **zero Agent instantiation** and **zero write lease**.
+    pub async fn get_cold_history(
+        &self,
+        session_id: &str,
+        include_tree: bool,
+    ) -> Result<ColdSessionHistory, MuxError> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Err(MuxError::InvalidInput(
+                "session id must not be empty".to_owned(),
+            ));
+        }
+
+        // 1. Live in-memory session fast path.
+        if let Some(entry) = self.get_live_session(trimmed).await {
+            let doc = entry
+                .session()
+                .history()
+                .shared_document()
+                .map_err(|err| MuxError::Storage(err.to_string()))?;
+            let state = entry.session().history();
+            let messages = entry
+                .session()
+                .context_messages()
+                .map_err(|err| MuxError::Storage(err.to_string()))?
+                .into_iter()
+                .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+                .collect::<Vec<_>>();
+            let snapshot = entry.session().snapshot();
+            let model = Some(ColdSessionModel {
+                provider: snapshot.agent.provider_id.to_string(),
+                id: snapshot.agent.model_id.to_string(),
+            });
+            let thinking_level = Some(format!("{:?}", snapshot.agent.thinking_level).to_lowercase());
+            let permission_mode = Some(entry.permissions().mode().as_str().to_owned());
+            let fork_messages = doc
+                .entries
+                .iter()
+                .filter_map(|record| {
+                    preview::user_entry_text(record)
+                        .map(|text| json!({ "entryId": record.id, "text": text }))
+                })
+                .collect::<Vec<_>>();
+            let leaf_id = state.leaf_id();
+            let tree = include_tree.then(|| {
+                Value::Array(
+                    doc.entries
+                        .iter()
+                        .map(|r| json!({ "id": r.id, "parentId": r.parent_id, "timestamp": r.timestamp_ms }))
+                        .collect(),
+                )
+            });
+            let stats = {
+                let mut tmp = history::project_cold_history_from_state(
+                    &doc.header,
+                    &pi::session::SessionState::new(),
+                    entry.cwd(),
+                    entry.jsonl_path(),
+                    permission_mode.clone(),
+                    false,
+                    true,
+                    None,
+                )?;
+                // Compute stats directly from the live document.
+                let (_, msg_count, _) = preview::extract_doc_preview_and_stats(&doc);
+                if let Some(obj) = tmp.stats.as_object_mut() {
+                    obj.insert("totalMessages".to_owned(), json!(msg_count));
+                }
+                tmp.stats
+            };
+            let workspace = doc
+                .header
+                .extra
+                .get("cwd")
+                .and_then(|_| None);
+            return Ok(ColdSessionHistory {
+                session_id: entry.session_id.clone(),
+                cwd: entry.cwd.clone(),
+                workspace_preset: entry.workspace_preset.clone(),
+                workspace,
+                name: snapshot.name.filter(|s| !s.trim().is_empty()),
+                model,
+                thinking_level,
+                permission_mode,
+                messages,
+                fork_messages,
+                tree,
+                leaf_id,
+                stats,
+                is_live: true,
+                leased_elsewhere: None,
+            });
+        }
+
+        let leased_elsewhere = self.lease_contention_for(trimmed);
+        let default_permission_mode = self
+            .settings
+            .load(&self.base_config.settings_context(false))
+            .effective()
+            .permissions
+            .default_mode
+            .clone();
+
+        // 2. Read-only SQLite WAL path (zero lease, zero Agent boot).
+        if let Some(ref repo) = self.sqlite_repo {
+            match repo.load_readonly_state(trimmed) {
+                Ok((header, state)) => {
+                    return history::project_cold_history_from_state(
+                        &header,
+                        &state,
+                        &self.base_config.cwd,
+                        None,
+                        default_permission_mode,
+                        include_tree,
+                        false,
+                        leased_elsewhere,
+                    );
+                }
+                Err(pi::HistoryError::NotFound(_)) => {}
+                Err(err) => return Err(MuxError::Storage(err.to_string())),
+            }
+        }
+
+        // 3. Fallback to legacy `.jsonl` or sidecar `.jsonl` file on disk.
+        let path = self.resolve_session_jsonl_path(trimmed)?;
+        let bytes = fs::read(&path)?;
+        let decoded = decode_jsonl_bytes(Arc::from(bytes))
+            .map_err(|err| MuxError::Storage(err.to_string()))?;
+        let (header, state, _repair) = decoded.into_parts();
+        history::project_cold_history_from_state(
+            &header,
+            &state,
+            &self.base_config.cwd,
+            Some(&path),
+            default_permission_mode,
+            include_tree,
+            false,
+            leased_elsewhere,
+        )
+    }
+
+    /// Creates a new interactive coding session, enforcing [`TransportTrust`] confinement and
+    /// local-only parameter restrictions.
+    pub async fn create_session(
+        &self,
+        req: CreateMuxSessionRequest,
+        trust: &TransportTrust,
+    ) -> Result<Arc<InteractiveSessionEntry>, MuxError> {
+        confinement::enforce_local_only_parameters(
+            trust,
+            !req.ephemeral_mcp_servers.is_empty(),
+            !req.extensions.is_empty(),
+            req.system_prompt.is_some(),
+            req.trust_override.is_some(),
+            req.working_directory_override.is_some(),
+        )?;
+
+        let allowed_roots = trust.allowed_roots();
+        let canonical_allowed = confinement::canonicalize_allowed_roots(allowed_roots);
+
+        let raw_cwd = req
+            .working_directory_override
+            .as_deref()
+            .unwrap_or(req.cwd.as_path());
+        let cwd = if !allowed_roots.is_empty() {
+            confinement::ensure_dir_within_allowed_roots(raw_cwd, allowed_roots, &canonical_allowed)?
+        } else {
+            canonicalize_existing_dir(raw_cwd)?
+        };
+        if !allowed_roots.is_empty() {
+            for dir in &req.additional_directories {
+                confinement::ensure_dir_within_allowed_roots(
+                    dir,
+                    allowed_roots,
+                    &canonical_allowed,
+                )?;
+            }
+            if let Some(ref preset) = req.workspace_preset {
+                confinement::validate_workspace_preset_allowed(
+                    &self.base_config.agent_dir,
+                    preset,
+                    allowed_roots,
+                    &canonical_allowed,
+                )?;
+            }
+        }
+
+        let _guard = self.open_lock.lock().await;
+
+        let mut config = self.base_config.clone();
+        config.cwd = cwd.clone();
+        config.workspace_preset = req.workspace_preset.clone();
+        config.additional_dirs = req.additional_directories.clone();
+        if let Some(ref model) = req.model {
+            apply_model_override(&mut config, model)?;
+        }
+        if let Some(ref thinking) = req.thinking_level
+            && let Some(parsed) = parse_thinking_level(thinking)
+        {
+            config.thinking = Some(parsed);
+        }
+        if let Some(ref system_prompt) = req.system_prompt {
+            config.system_prompt = Some(system_prompt.clone());
+        }
+        if let Some(trust_override) = req.trust_override {
+            config.trust_override = Some(trust_override);
+        }
+        for mcp in &req.ephemeral_mcp_servers {
+            config.ephemeral_mcp_servers.push(mcp.clone());
+        }
+        for ext in &req.extensions {
+            let ext_str = ext.to_string_lossy().into_owned();
+            if !config.extensions.contains(&ext_str) {
+                config.extensions.push(ext_str);
+            }
+        }
+
+        let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
+        let rpc_ui = connection.ui_bridge();
+        let permissions =
+            self.build_permission_controller(&config, req.permission_mode, Arc::clone(&rpc_ui));
+        let manager = self.build_session_manager(
+            config.clone(),
+            Arc::clone(&rpc_ui),
+            Arc::clone(&permissions),
+        );
+
+        let session_kind = req.session_kind;
+        let ephemeral = req.ephemeral;
+        let parent_session_id = req
+            .isolated_parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let (mut create_opts, jsonl_path) = if ephemeral {
+            (
+                CreateSessionOptions::ephemeral()
+                    .with_cwd(&cwd)
+                    .map_err(|err| MuxError::InvalidInput(err.to_string()))?,
+                None,
+            )
+        } else if session_kind == SessionKind::Sidecar
+            && let (Some(repo), Some(parent_id)) = (&self.sqlite_repo, &parent_session_id)
+        {
+            let sid = Uuid::now_v7().to_string();
+            let journal = repo.deferred_isolated_journal(parent_id, &sid);
+            (
+                CreateSessionOptions::journal(journal)
+                    .session_id(sid)
+                    .with_cwd(&cwd)
+                    .map_err(|err| MuxError::InvalidInput(err.to_string()))?,
+                None,
+            )
+        } else if session_kind == SessionKind::Main && self.sqlite_repo.is_some() {
+            (
+                CreateSessionOptions::repository()
+                    .with_cwd(&cwd)
+                    .map_err(|err| MuxError::InvalidInput(err.to_string()))?,
+                None,
+            )
+        } else {
+            let storage_root = match session_kind {
+                SessionKind::Main => &self.sessions_dir,
+                SessionKind::Sidecar => &self.sidecar_sessions_dir,
+            };
+            let repo = JsonlSessionRepo::new(storage_root);
+            let target = repo
+                .allocate_new(&cwd)
+                .map_err(|err| MuxError::Storage(err.to_string()))?;
+            let opts = jsonl_session_options(&target.path)
+                .map_err(|err| MuxError::Storage(err.to_string()))?
+                .with_cwd(&cwd)
+                .map_err(|err| MuxError::InvalidInput(err.to_string()))?;
+            (opts, Some(target.path))
+        };
+
+        if let Some(ref parent_id) = parent_session_id {
+            create_opts.parent_session_id = Some(parent_id.clone());
+        }
+        if session_kind == SessionKind::Sidecar {
+            let meta_map = create_opts.metadata.get_or_insert_with(Default::default);
+            meta_map.insert("pi-rs.session-kind".to_owned(), json!("sidecar"));
+            if let Some(ref parent_id) = parent_session_id {
+                meta_map.insert("pi-rs.parent-session-id".to_owned(), json!(parent_id));
+            }
+        }
+        if req.workspace_preset.is_some() || !req.additional_directories.is_empty() {
+            let resolved = load_coding_workspace(&config).map_err(MuxError::InvalidInput)?;
+            create_opts = create_opts
+                .with_workspace(&resolved.spec)
+                .map_err(|err| MuxError::InvalidInput(err.to_string()))?;
+        }
+        if let Some(ref bg) = self.background {
+            create_opts.generation_overlay = bg.generation_overlay(&config);
+        }
+
+        let session = manager
+            .create_session(create_opts)
+            .await
+            .map_err(|err| MuxError::Storage(err.to_string()))?;
+
+        let entry = self.spawn_hosted_entry(
+            manager,
+            session,
+            session_kind,
+            ephemeral,
+            parent_session_id,
+            cwd,
+            req.workspace_preset,
+            jsonl_path,
+            connection,
+            rpc_sender,
+            rpc_receiver,
+            rpc_ui,
+            permissions,
+        );
+        self.sessions
+            .write()
+            .await
+            .insert(entry.session_id.clone(), Arc::clone(&entry));
+        self.live_count.fetch_add(1, Ordering::AcqRel);
+        self.bump_change_generation();
+        Ok(entry)
+    }
+
+    /// Validates that `session_id_or_path` has all roots within `allowed_roots`.
+    pub async fn ensure_session_allowed(
+        &self,
+        session_id_or_path: &str,
+        allowed_roots: &[PathBuf],
+        allow_missing: bool,
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let trimmed = session_id_or_path.trim();
+        if trimmed.is_empty() {
+            return Err(MuxError::InvalidInput(
+                "session id must not be empty".to_owned(),
+            ));
+        }
+        let canonical_allowed = confinement::canonicalize_allowed_roots(allowed_roots);
+
+        if let Some(entry) = self.get_live_session(trimmed).await {
+            return self.validate_live_entry_allowed(&entry, allowed_roots, &canonical_allowed);
+        }
+
+        if let Some(ref bg) = self.background {
+            let now_ms = pi_core::time::unix_timestamp_ms();
+            if let Ok(bg_list) = bg.list_background_sessions(now_ms).await
+                && let Some(item) = bg_list.into_iter().find(|s| s.session_id == trimmed)
+            {
+                confinement::ensure_dir_within_allowed_roots(
+                    &item.cwd,
+                    allowed_roots,
+                    &canonical_allowed,
+                )?;
+                if let Some(ref wt) = item.worktree_path {
+                    confinement::ensure_dir_within_allowed_roots(
+                        wt,
+                        allowed_roots,
+                        &canonical_allowed,
+                    )?;
+                }
+                if let Some(ref preset) = item.workspace {
+                    confinement::validate_workspace_preset_allowed(
+                        &self.base_config.agent_dir,
+                        preset,
+                        allowed_roots,
+                        &canonical_allowed,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+
+        if let Some(ref repo) = self.sqlite_repo
+            && let Ok(Some((sum, _))) = repo.find_by_id_including_isolated(trimmed).await
+        {
+            return self.validate_sqlite_summary_allowed(&sum, allowed_roots, &canonical_allowed);
+        }
+
+        let jsonl_path = match self.resolve_session_jsonl_path(trimmed) {
+            Ok(path) => path,
+            Err(_) if allow_missing => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let meta =
+            jsonl_metadata(&jsonl_path).map_err(|err| MuxError::Storage(err.to_string()))?;
+        self.validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)
+    }
+
+    fn validate_sqlite_summary_allowed(
+        &self,
+        sum: &pi::session::SessionSummary,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let target_cwd = preview::extract_summary_cwd(sum)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.base_config.cwd.clone());
+        confinement::ensure_dir_within_allowed_roots(&target_cwd, allowed_roots, canonical_allowed)?;
+        let parsed_meta = sum
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        if let Some(ref meta_val) = parsed_meta {
+            if let Some(preset) = meta_val
+                .get("pi-rs.workspace-preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                confinement::validate_workspace_preset_allowed(
+                    &self.base_config.agent_dir,
+                    preset,
+                    allowed_roots,
+                    canonical_allowed,
+                )?;
+            }
+            if let Some(roots) = meta_val
+                .get("pi-rs.workspace")
+                .and_then(|ws| ws.get("roots"))
+                .and_then(Value::as_array)
+            {
+                for root in roots {
+                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
+                        confinement::ensure_dir_within_allowed_roots(
+                            Path::new(path_str),
+                            allowed_roots,
+                            canonical_allowed,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_live_entry_allowed(
+        &self,
+        entry: &InteractiveSessionEntry,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        confinement::ensure_dir_within_allowed_roots(entry.cwd(), allowed_roots, canonical_allowed)?;
+        if let Ok(active_cwd) = entry.session().catalog().env().require_cwd() {
+            confinement::ensure_dir_within_allowed_roots(
+                &active_cwd,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        if let Some(preset) = entry.workspace_preset() {
+            confinement::validate_workspace_preset_allowed(
+                &self.base_config.agent_dir,
+                preset,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_jsonl_meta_allowed(
+        &self,
+        meta: &pi_session_jsonl::JsonlSessionMetadata,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let target_cwd = meta
+            .cwd
+            .as_deref()
+            .unwrap_or(self.base_config.cwd.as_path());
+        confinement::ensure_dir_within_allowed_roots(target_cwd, allowed_roots, canonical_allowed)?;
+        let parsed_meta = meta
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        if let Some(ref meta_val) = parsed_meta {
+            if let Some(preset) = meta_val
+                .get("pi-rs.workspace-preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                confinement::validate_workspace_preset_allowed(
+                    &self.base_config.agent_dir,
+                    preset,
+                    allowed_roots,
+                    canonical_allowed,
+                )?;
+            }
+            if let Some(roots) = meta_val
+                .get("pi-rs.workspace")
+                .and_then(|ws| ws.get("roots"))
+                .and_then(Value::as_array)
+            {
+                for root in roots {
+                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
+                        confinement::ensure_dir_within_allowed_roots(
+                            Path::new(path_str),
+                            allowed_roots,
+                            canonical_allowed,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens an already-live or cold session (SQLite first, legacy `.jsonl` fallback) using
+    /// [`SubscribeMuxSessionRequest`] and [`TransportTrust`].
+    pub async fn open_or_get_session(
+        &self,
+        req: SubscribeMuxSessionRequest,
+        trust: &TransportTrust,
+    ) -> Result<Arc<InteractiveSessionEntry>, MuxError> {
+        confinement::enforce_local_only_parameters(
+            trust,
+            !req.ephemeral_mcp_servers.is_empty(),
+            !req.extensions.is_empty(),
+            req.system_prompt.is_some(),
+            req.trust_override.is_some(),
+            false,
+        )?;
+
+        let trimmed = req.session_id.trim();
+        if trimmed.is_empty() {
+            return Err(MuxError::InvalidInput(
+                "session id must not be empty".to_owned(),
+            ));
+        }
+        let allowed_roots = trust.allowed_roots();
+        let canonical_allowed = if allowed_roots.is_empty() {
+            Vec::new()
+        } else {
+            confinement::canonicalize_allowed_roots(allowed_roots)
+        };
+        if let Some(existing) = self.get_live_session(trimmed).await {
+            self.validate_live_entry_allowed(&existing, allowed_roots, &canonical_allowed)?;
+            existing.touch();
+            return Ok(existing);
+        }
+
+        let _guard = self.open_lock.lock().await;
+        if let Some(existing) = self.sessions.read().await.get(trimmed).cloned() {
+            self.validate_live_entry_allowed(&existing, allowed_roots, &canonical_allowed)?;
+            existing.touch();
+            return Ok(existing);
+        }
+
+        if let Some(ref bg) = self.background
+            && bg.is_session_leased_in_background(trimmed)
+        {
+            return Err(MuxError::InvalidInput(format!(
+                "session `{trimmed}` is currently leased by background daemon runner; call takeover first"
+            )));
+        }
+
+        // 1. Try SQLite repository first (including isolated SQLite sidecars).
+        let is_explicit_jsonl = Path::new(trimmed)
+            .extension()
+            .and_then(|e| e.to_str())
+            == Some("jsonl");
+        let sqlite_found = if !is_explicit_jsonl
+            && let Some(ref repo) = self.sqlite_repo
+        {
+            repo.find_by_id_including_isolated(trimmed)
+                .await
+                .map_err(|err| {
+                    MuxError::Storage(format!("SQLite session lookup failed for `{trimmed}`: {err}"))
+                })?
+        } else {
+            None
+        };
+
+        if let Some((sum, isolated_parent_key)) = sqlite_found {
+            self.validate_sqlite_summary_allowed(&sum, allowed_roots, &canonical_allowed)?;
+            let parsed_meta = sum
+                .metadata
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+            let cwd = preview::extract_summary_cwd(&sum)
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| self.base_config.cwd.clone());
+            let workspace_preset = parsed_meta
+                .as_ref()
+                .and_then(|v| v.get("pi-rs.workspace-preset"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let session_kind = if isolated_parent_key.is_some()
+                || parsed_meta
+                    .as_ref()
+                    .and_then(|v| v.get("pi-rs.session-kind"))
+                    .and_then(Value::as_str)
+                    == Some("sidecar")
+            {
+                SessionKind::Sidecar
+            } else {
+                SessionKind::Main
+            };
+            let parent_session_id = sum
+                .parent_session_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    parsed_meta
+                        .as_ref()
+                        .and_then(|v| v.get("pi-rs.parent-session-id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                });
+
+            let mut config = self.base_config.clone();
+            config.cwd = cwd.clone();
+            config.workspace_preset = workspace_preset.clone();
+            if let Some(ref system_prompt) = req.system_prompt {
+                config.system_prompt = Some(system_prompt.clone());
+            }
+            if let Some(trust_override) = req.trust_override {
+                config.trust_override = Some(trust_override);
+            }
+            for mcp in &req.ephemeral_mcp_servers {
+                config.ephemeral_mcp_servers.push(mcp.clone());
+            }
+            for ext in &req.extensions {
+                let ext_str = ext.to_string_lossy().into_owned();
+                if !config.extensions.contains(&ext_str) {
+                    config.extensions.push(ext_str);
+                }
+            }
+
+            let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
+            let rpc_ui = connection.ui_bridge();
+            let permissions = self.build_permission_controller(&config, None, Arc::clone(&rpc_ui));
+            let open_opts = OpenSessionOptions {
+                generation_overlay: self
+                    .background
+                    .as_ref()
+                    .map(|bg| bg.generation_overlay(&config))
+                    .unwrap_or_default(),
+                ..OpenSessionOptions::default()
+            };
+            let manager =
+                self.build_session_manager(config, Arc::clone(&rpc_ui), Arc::clone(&permissions));
+
+            let session = manager
+                .open_session(sum.id.clone(), open_opts)
+                .await
+                .map_err(|err| self.map_sqlite_open_error(&sum.id, err))?;
+
+            let entry = self.spawn_hosted_entry(
+                manager,
+                session,
+                session_kind,
+                false,
+                parent_session_id,
+                cwd,
+                workspace_preset,
+                None,
+                connection,
+                rpc_sender,
+                rpc_receiver,
+                rpc_ui,
+                permissions,
+            );
+            self.sessions
+                .write()
+                .await
+                .insert(entry.session_id.clone(), Arc::clone(&entry));
+            self.live_count.fetch_add(1, Ordering::AcqRel);
+            self.bump_change_generation();
+            return Ok(entry);
+        }
+
+        // 2. Fallback to legacy `.jsonl` file resolution.
+        let jsonl_path = self.resolve_session_jsonl_path(trimmed)?;
+        let meta =
+            jsonl_metadata(&jsonl_path).map_err(|err| MuxError::Storage(err.to_string()))?;
+        self.validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)?;
+        let cwd = meta
+            .cwd
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.base_config.cwd.clone());
+        let parsed_meta = meta
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        let workspace_preset = parsed_meta
+            .as_ref()
+            .and_then(|v| v.get("pi-rs.workspace-preset"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let canonical_sidecar_roots = self.canonical_sidecar_roots();
+        let canonical_jsonl = fs::canonicalize(&jsonl_path).unwrap_or_else(|_| jsonl_path.clone());
+        let session_kind = match parsed_meta
+            .as_ref()
+            .and_then(|v| v.get("pi-rs.session-kind"))
+            .and_then(Value::as_str)
+        {
+            Some("sidecar") => SessionKind::Sidecar,
+            Some("main") => SessionKind::Main,
+            _ if canonical_sidecar_roots
+                .iter()
+                .any(|root| canonical_jsonl.starts_with(root)) =>
+            {
+                SessionKind::Sidecar
+            }
+            _ => SessionKind::Main,
+        };
+        let parent_session_id = meta
+            .parent_session_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                parsed_meta
+                    .as_ref()
+                    .and_then(|v| v.get("pi-rs.parent-session-id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+
+        let mut config = self.base_config.clone();
+        config.cwd = cwd.clone();
+        config.workspace_preset = workspace_preset.clone();
+        if let Some(ref system_prompt) = req.system_prompt {
+            config.system_prompt = Some(system_prompt.clone());
+        }
+        if let Some(trust_override) = req.trust_override {
+            config.trust_override = Some(trust_override);
+        }
+        for mcp in &req.ephemeral_mcp_servers {
+            config.ephemeral_mcp_servers.push(mcp.clone());
+        }
+        for ext in &req.extensions {
+            let ext_str = ext.to_string_lossy().into_owned();
+            if !config.extensions.contains(&ext_str) {
+                config.extensions.push(ext_str);
+            }
+        }
+
+        let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
+        let rpc_ui = connection.ui_bridge();
+        let permissions = self.build_permission_controller(&config, None, Arc::clone(&rpc_ui));
+        let open_opts = OpenSessionOptions {
+            generation_overlay: self
+                .background
+                .as_ref()
+                .map(|bg| bg.generation_overlay(&config))
+                .unwrap_or_default(),
+            ..OpenSessionOptions::default()
+        };
+        let manager =
+            self.build_session_manager(config, Arc::clone(&rpc_ui), Arc::clone(&permissions));
+
+        let session = manager
+            .open_session(&jsonl_path, open_opts)
+            .await
+            .map_err(|err| MuxError::Storage(err.to_string()))?;
+
+        let entry = self.spawn_hosted_entry(
+            manager,
+            session,
+            session_kind,
+            false,
+            parent_session_id,
+            cwd,
+            workspace_preset,
+            Some(jsonl_path),
+            connection,
+            rpc_sender,
+            rpc_receiver,
+            rpc_ui,
+            permissions,
+        );
+        self.sessions
+            .write()
+            .await
+            .insert(entry.session_id.clone(), Arc::clone(&entry));
+        self.live_count.fetch_add(1, Ordering::AcqRel);
+        self.bump_change_generation();
+        Ok(entry)
+    }
+
+    pub async fn takeover_background_session(
+        &self,
+        session_id: &str,
+        trust: &TransportTrust,
+    ) -> Result<Arc<InteractiveSessionEntry>, MuxError> {
+        let trimmed = session_id.trim();
+        let allowed_roots = trust.allowed_roots();
+        if !allowed_roots.is_empty() {
+            self.ensure_session_allowed(trimmed, allowed_roots, false)
+                .await?;
+        }
+        let Some(ref bg) = self.background else {
+            return Err(MuxError::InvalidInput(
+                "no background daemon runner attached to take over from".to_owned(),
+            ));
+        };
+        let release = bg.release_background_lease(trimmed).await?;
+        self.open_or_get_session(
+            SubscribeMuxSessionRequest::for_id(release.session_jsonl_path.to_string_lossy()),
+            trust,
+        )
+        .await
+    }
+
+    pub async fn release_session(&self, session_id: &str) -> bool {
+        if let Some(entry) = self.sessions.write().await.remove(session_id) {
+            self.live_count.fetch_sub(1, Ordering::AcqRel);
+            entry.shutdown("released").await;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Lists persistent Sidecar threads associated with `parent_session_id` across SQLite
+    /// `isolated_parent_key` rows, legacy `sidecar-sessions/*.jsonl` files, and live memory.
+    pub async fn list_sidecars(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<UnifiedSessionSummary>, MuxError> {
+        let parent = parent_session_id.trim();
+        if parent.is_empty() {
+            return Err(MuxError::InvalidInput(
+                "parentSessionId must not be empty".to_owned(),
+            ));
+        }
+
+        let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
+
+        // 1. Persisted SQLite isolated children.
+        if let Some(ref repo) = self.sqlite_repo
+            && let Ok(children) = repo.list_isolated_children(parent).await
+        {
+            for sum in children {
+                let unified = self.summary_from_sqlite_row(repo, &sum).await;
+                by_id.insert(unified.session_id.clone(), unified);
+            }
+        }
+
+        // 2. Legacy `<agent_dir>/sidecar-sessions/*.jsonl` and `<agent_dir>/daemon/sidecar-sessions/*.jsonl`.
+        for root in [&self.sidecar_sessions_dir, &self.legacy_daemon_sidecar_dir] {
+            for path in discover_jsonl_files(root) {
+                let Ok(meta) = jsonl_metadata(&path) else {
+                    continue;
+                };
+                if by_id.contains_key(&meta.id) {
+                    continue;
+                }
+                let parsed_meta = meta
+                    .metadata
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                let meta_parent = meta
+                    .parent_session_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        parsed_meta
+                            .as_ref()
+                            .and_then(|v| v.get("pi-rs.parent-session-id"))
+                            .and_then(Value::as_str)
+                    });
+                if meta_parent != Some(parent) {
+                    continue;
+                }
+                let cwd = meta
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| self.base_config.cwd.clone());
+                let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+                let preview = self.cached_jsonl_preview(&path);
+                let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
+                by_id.insert(
+                    meta.id.clone(),
+                    UnifiedSessionSummary {
+                        session_id: meta.id,
+                        profile: SessionProfile::Interactive,
+                        cwd: cwd.clone(),
+                        title: preview.name,
+                        first_user_message: preview.first_user_message,
+                        workspace_preset: preview.workspace_preset,
+                        branch: None,
+                        jsonl_path: Some(path),
+                        is_running: false,
+                        in_memory: false,
+                        active_subscribers: 0,
+                        pending_approvals: 0,
+                        updated_at_ms,
+                        message_count: None,
+                        size_bytes,
+                        storage_kind: Some("jsonl".to_owned()),
+                        is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
+                    },
+                );
+            }
+        }
+
+        // 3. Live in-memory sidecar sessions.
+        let now_ms = pi_core::time::unix_timestamp_ms();
+        {
+            let map = self.sessions.read().await;
+            for entry in map.values() {
+                if entry.session_kind != SessionKind::Sidecar
+                    || entry.parent_session_id.as_deref() != Some(parent)
+                {
+                    continue;
+                }
+                let existing = by_id.get(&entry.session_id);
+                let pending = entry.rpc_ui.pending_requests_snapshot();
+                let updated_at_ms = entry
+                    .jsonl_path
+                    .as_deref()
+                    .and_then(file_mtime_ms)
+                    .unwrap_or(now_ms);
+                let title = entry
+                    .session
+                    .snapshot()
+                    .name
+                    .map(|raw| raw.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| existing.and_then(|item| item.title.clone()));
+                let first_user_message = existing
+                    .and_then(|item| item.first_user_message.clone())
+                    .or_else(|| preview::first_user_message_from_session(&entry.session));
+                let storage_kind = if entry.jsonl_path.is_some() {
+                    "jsonl"
+                } else {
+                    "sqlite"
+                };
+                by_id.insert(
+                    entry.session_id.clone(),
+                    UnifiedSessionSummary {
+                        session_id: entry.session_id.clone(),
+                        profile: SessionProfile::Interactive,
+                        cwd: entry.cwd.clone(),
+                        title,
+                        first_user_message,
+                        workspace_preset: entry.workspace_preset.clone(),
+                        branch: None,
+                        jsonl_path: entry.jsonl_path.clone(),
+                        is_running: !entry.is_idle(),
+                        in_memory: true,
+                        active_subscribers: entry.active_subscribers(),
+                        pending_approvals: pending.permissions.len() + pending.extension_ui.len(),
+                        updated_at_ms,
+                        message_count: existing.and_then(|e| e.message_count),
+                        size_bytes: existing.and_then(|e| e.size_bytes),
+                        storage_kind: Some(storage_kind.to_owned()),
+                        is_worktree: Some(preview::is_git_worktree_dir(&entry.cwd)),
+                    },
+                );
+            }
+        }
+
+        let mut list: Vec<UnifiedSessionSummary> = by_id.into_values().collect();
+        list.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(list)
+    }
+
+    /// Promotes an isolated Sidecar session (`sessionKind: "sidecar"`) into a top-level main
+    /// session (either clearing `isolated_parent_key` in `sessions.db` or moving a legacy `.jsonl`).
+    pub async fn promote_sidecar_session(
+        &self,
+        session_id: &str,
+    ) -> Result<PromoteSidecarResult, MuxError> {
+        let _guard = self.open_lock.lock().await;
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Err(MuxError::InvalidInput(
+                "session id must not be empty".to_owned(),
+            ));
+        }
+
+        // Inspect live entry without dropping it until we know whether it is SQLite- or JSONL-backed.
+        let (live_jsonl_path, cwd_hint, live_is_sqlite) = {
+            let guard = self.sessions.read().await;
+            if let Some(entry) = guard.get(trimmed) {
+                (
+                    entry.jsonl_path.clone(),
+                    Some(entry.cwd.clone()),
+                    entry.jsonl_path.is_none() && !entry.ephemeral,
+                )
+            } else {
+                (None, None, false)
+            }
+        };
+
+        // 1. SQLite sidecar promotion path.
+        if let Some(ref repo) = self.sqlite_repo {
+            let in_sqlite = repo
+                .find_by_id_including_isolated(trimmed)
+                .await
+                .map_err(|err| MuxError::Storage(err.to_string()))?
+                .is_some();
+            if in_sqlite || live_is_sqlite {
+                let unmaterialized_header = if live_is_sqlite && !in_sqlite {
+                    self.sessions
+                        .read()
+                        .await
+                        .get(trimmed)
+                        .and_then(|entry| entry.session().history().shared_document().ok())
+                        .map(|doc| doc.header.clone())
+                } else {
+                    None
+                };
+                if let Some(entry) = self.sessions.write().await.remove(trimmed) {
+                    self.live_count.fetch_sub(1, Ordering::AcqRel);
+                    entry.shutdown("session_promoted").await;
+                }
+                if let Some(header) = unmaterialized_header {
+                    repo.insert_header_as_main(&header)
+                        .await
+                        .map_err(|err| MuxError::Storage(err.to_string()))?;
+                } else {
+                    let promoted = repo
+                        .promote_isolated(trimmed)
+                        .await
+                        .map_err(|err| MuxError::Storage(err.to_string()))?;
+                    if !promoted {
+                        return Err(MuxError::InvalidInput(format!(
+                            "sidecar session `{trimmed}` has no persisted journal to promote yet"
+                        )));
+                    }
+                }
+                self.sqlite_preview_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(trimmed);
+                self.bump_change_generation();
+                return Ok(PromoteSidecarResult {
+                    session_id: trimmed.to_owned(),
+                    session_kind: SessionKind::Main,
+                    jsonl_path: None,
+                });
+            }
+        }
+
+        // 2. Legacy `.jsonl` sidecar promotion path.
+        let src_path = match live_jsonl_path {
+            Some(p) if p.is_file() => p,
+            _ => self.resolve_session_jsonl_path(trimmed)?,
+        };
+        if !src_path.is_file() {
+            return Err(MuxError::InvalidInput(format!(
+                "sidecar session `{trimmed}` has no persisted journal to promote yet"
+            )));
+        }
+
+        if let Some(entry) = self.sessions.write().await.remove(trimmed) {
+            self.live_count.fetch_sub(1, Ordering::AcqRel);
+            entry.shutdown("session_promoted").await;
+        }
+
+        let canonical_main_root =
+            fs::canonicalize(&self.sessions_dir).unwrap_or_else(|_| self.sessions_dir.clone());
+        let canonical_src = fs::canonicalize(&src_path).unwrap_or_else(|_| src_path.clone());
+        if canonical_src.starts_with(&canonical_main_root) {
+            rewrite_session_kind_metadata(&canonical_src, SessionKind::Main)?;
+            if let Some(ref repo) = self.sqlite_repo {
+                let _ = repo.sync_jsonl_file(&canonical_src);
+            }
+            self.bump_change_generation();
+            return Ok(PromoteSidecarResult {
+                session_id: trimmed.to_owned(),
+                session_kind: SessionKind::Main,
+                jsonl_path: Some(canonical_src),
+            });
+        }
+
+        let meta = jsonl_metadata(&src_path).map_err(|err| MuxError::Storage(err.to_string()))?;
+        let cwd = meta
+            .cwd
+            .or(cwd_hint)
+            .unwrap_or_else(|| self.base_config.cwd.clone());
+        let target_template = JsonlSessionRepo::new(&self.sessions_dir)
+            .allocate_new(&cwd)
+            .map_err(|err| MuxError::Storage(err.to_string()))?;
+        let dest_dir = target_template.path.parent().unwrap_or(&self.sessions_dir);
+        fs::create_dir_all(dest_dir)?;
+        let file_name = src_path
+            .file_name()
+            .ok_or_else(|| MuxError::InvalidInput("invalid sidecar jsonl filename".to_owned()))?;
+        let mut dest_path = dest_dir.join(file_name);
+        if dest_path.exists() {
+            let stem = src_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sidecar");
+            let suffix = Uuid::new_v4().simple().to_string();
+            dest_path = dest_dir.join(format!("{stem}-promoted-{}.jsonl", &suffix[..8]));
+        }
+
+        if fs::rename(&src_path, &dest_path).is_err() {
+            fs::copy(&src_path, &dest_path)?;
+            let _ = fs::remove_file(&src_path);
+        }
+        rewrite_session_kind_metadata(&dest_path, SessionKind::Main)?;
+        if let Some(ref repo) = self.sqlite_repo {
+            let _ = repo.sync_jsonl_file(&dest_path);
+        }
+        self.preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&src_path);
+        self.bump_change_generation();
+
+        Ok(PromoteSidecarResult {
+            session_id: trimmed.to_owned(),
+            session_kind: SessionKind::Main,
+            jsonl_path: Some(dest_path),
+        })
+    }
+
+    pub async fn delete_session(&self, session_id: &str) -> Result<bool, MuxError> {
+        let _guard = self.open_lock.lock().await;
+        let trimmed = session_id.trim();
+        let mut path_to_remove: Option<PathBuf> = None;
+        let mut had_live_entry = false;
+
+        if let Some(entry) = self.sessions.write().await.remove(trimmed) {
+            self.live_count.fetch_sub(1, Ordering::AcqRel);
+            had_live_entry = true;
+            path_to_remove = entry.jsonl_path.clone();
+            entry.shutdown("session_deleted").await;
+        }
+        if let Some(ref bg) = self.background
+            && let Ok(release) = bg.release_background_lease(trimmed).await
+        {
+            had_live_entry = true;
+            path_to_remove = Some(release.session_jsonl_path);
+        }
+        if path_to_remove.is_none()
+            && let Ok(found) = self.resolve_session_jsonl_path(trimmed)
+        {
+            path_to_remove = Some(found);
+        }
+
+        if let Some(ref path) = path_to_remove {
+            self.preview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(path);
+        }
+        self.sqlite_preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(trimmed);
+
+        let mut deleted_any = had_live_entry;
+        if let Some(ref repo) = self.sqlite_repo {
+            match repo.delete(trimmed).await {
+                Ok(true) => deleted_any = true,
+                Ok(false) => {}
+                Err(err) => {
+                    return Err(MuxError::Storage(format!(
+                        "SQLite session delete failed for `{trimmed}`: {err}"
+                    )));
+                }
+            }
+        }
+        if let Some(path) = path_to_remove
+            && path.exists()
+        {
+            fs::remove_file(&path)?;
+            deleted_any = true;
+        }
+        if deleted_any {
+            self.bump_change_generation();
+        }
+        Ok(deleted_any)
+    }
+
+    pub async fn get_session_summary(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<UnifiedSessionSummary>, MuxError> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(entry) = self.get_live_session(trimmed).await {
+            let pending = entry.rpc_ui.pending_requests_snapshot();
+            let updated_at_ms = entry
+                .jsonl_path
+                .as_deref()
+                .and_then(file_mtime_ms)
+                .unwrap_or(now_ms);
+            let title = entry
+                .session
+                .snapshot()
+                .name
+                .map(|raw| raw.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let (first_user, msg_count, size_bytes) = entry
+                .session
+                .history()
+                .shared_document()
+                .ok()
+                .map(|doc| {
+                    let (first, count, bytes) = preview::extract_doc_preview_and_stats(&doc);
+                    (first, Some(count), Some(bytes))
+                })
+                .unwrap_or_else(|| {
+                    (
+                        preview::first_user_message_from_session(&entry.session),
+                        None,
+                        None,
+                    )
+                });
+            let storage_kind = if entry.jsonl_path.is_some() {
+                "jsonl"
+            } else {
+                "sqlite"
+            };
+            return Ok(Some(UnifiedSessionSummary {
+                session_id: entry.session_id.clone(),
+                profile: SessionProfile::Interactive,
+                cwd: entry.cwd.clone(),
+                title,
+                first_user_message: first_user,
+                workspace_preset: entry.workspace_preset.clone(),
+                branch: None,
+                jsonl_path: entry.jsonl_path.clone(),
+                is_running: !entry.is_idle(),
+                in_memory: true,
+                active_subscribers: entry.active_subscribers(),
+                pending_approvals: pending.permissions.len() + pending.extension_ui.len(),
+                updated_at_ms,
+                message_count: msg_count,
+                size_bytes,
+                storage_kind: Some(storage_kind.to_owned()),
+                is_worktree: Some(preview::is_git_worktree_dir(&entry.cwd)),
+            }));
+        }
+
+        if let Some(ref bg) = self.background
+            && let Ok(bg_sessions) = bg.list_background_sessions(now_ms).await
+            && let Some(item) = bg_sessions.into_iter().find(|s| s.session_id == trimmed)
+        {
+            let preview = self.cached_jsonl_preview(&item.session_jsonl_path);
+            let bg_cwd = item.worktree_path.unwrap_or(item.cwd);
+            return Ok(Some(UnifiedSessionSummary {
+                session_id: item.session_id,
+                profile: SessionProfile::Background,
+                cwd: bg_cwd.clone(),
+                title: preview.name,
+                first_user_message: preview.first_user_message,
+                workspace_preset: item.workspace.or(preview.workspace_preset),
+                branch: item.branch,
+                jsonl_path: Some(item.session_jsonl_path),
+                is_running: item.is_running,
+                in_memory: item.in_memory,
+                active_subscribers: 0,
+                pending_approvals: item.pending_approvals,
+                updated_at_ms: item.updated_at_ms,
+                message_count: None,
+                size_bytes: None,
+                storage_kind: Some("jsonl".to_owned()),
+                is_worktree: Some(preview::is_git_worktree_dir(&bg_cwd)),
+            }));
+        }
+
+        if let Some(ref repo) = self.sqlite_repo
+            && let Ok(Some((sum, _))) = repo.find_by_id_including_isolated(trimmed).await
+        {
+            return Ok(Some(self.summary_from_sqlite_row(repo, &sum).await));
+        }
+
+        if let Ok(path) = self.resolve_session_jsonl_path(trimmed)
+            && let Ok(meta) = jsonl_metadata(&path)
+        {
+            let cwd = meta
+                .cwd
+                .clone()
+                .unwrap_or_else(|| self.base_config.cwd.clone());
+            let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+            let preview = self.cached_jsonl_preview(&path);
+            let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
+            return Ok(Some(UnifiedSessionSummary {
+                session_id: meta.id,
+                profile: SessionProfile::Interactive,
+                cwd: cwd.clone(),
+                title: preview.name,
+                first_user_message: preview.first_user_message,
+                workspace_preset: preview.workspace_preset,
+                branch: None,
+                jsonl_path: Some(path),
+                is_running: false,
+                in_memory: false,
+                active_subscribers: 0,
+                pending_approvals: 0,
+                updated_at_ms,
+                message_count: None,
+                size_bytes,
+                storage_kind: Some("jsonl".to_owned()),
+                is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
+            }));
+        }
+
+        Ok(None)
+    }
+
+    pub async fn rename_session_cold_or_live(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> Result<(), MuxError> {
+        let trimmed_id = session_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(MuxError::InvalidInput(
+                "session id must not be empty".to_owned(),
+            ));
+        }
+        let normalized_name = name.trim();
+        if let Some(entry) = self.get_live_session(trimmed_id).await {
+            let resp = entry
+                .send_rpc_command(
+                    json!({ "type": "set_session_name", "name": normalized_name }),
+                    INTERNAL_RPC_TIMEOUT,
+                )
+                .await?;
+            if resp.get("success").and_then(Value::as_bool) == Some(false) {
+                let msg = resp
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("set_session_name failed");
+                return Err(MuxError::InvalidInput(msg.to_owned()));
+            }
+            return Ok(());
+        }
+
+        let _guard = self.open_lock.lock().await;
+        if let Some(ref repo) = self.sqlite_repo {
+            match repo.open(trimmed_id).await {
+                Ok(opened) => {
+                    let store =
+                        SessionStore::from_opened(opened, tokio::runtime::Handle::current())
+                            .map_err(|err| MuxError::Storage(err.to_string()))?;
+                    let opt_name =
+                        (!normalized_name.is_empty()).then(|| normalized_name.to_owned());
+                    store
+                        .set_name_with_entry(opt_name)
+                        .await
+                        .map_err(|err| MuxError::Storage(err.to_string()))?;
+                    self.sqlite_preview_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(trimmed_id);
+                    return Ok(());
+                }
+                Err(pi::HistoryError::NotFound(_)) => {}
+                Err(other) => {
+                    return Err(self.map_sqlite_open_error(trimmed_id, other));
+                }
+            }
+        }
+
+        Err(MuxError::NotFound(format!(
+            "session `{trimmed_id}` not found"
+        )))
+    }
+
+    pub async fn search_sessions(
+        &self,
+        req: InteractiveSessionSearchRequest,
+    ) -> Result<InteractiveSessionSearchResponse, MuxError> {
+        let query = req.query.trim();
+        if query.is_empty() {
+            return Err(MuxError::InvalidInput(
+                "search query must not be empty".to_owned(),
+            ));
+        }
+        let limit = if req.limit == 0 { 50 } else { req.limit };
+        let max_lines = if req.max_lines_per_session == 0 {
+            5
+        } else {
+            req.max_lines_per_session
+        };
+        let compiled_regex = if req.regex {
+            Some(
+                regex::RegexBuilder::new(query)
+                    .case_insensitive(!req.case_sensitive)
+                    .build()
+                    .map_err(|e| MuxError::InvalidInput(format!("invalid regex `{query}`: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let needle_lower = if req.case_sensitive {
+            query.to_owned()
+        } else {
+            query.to_lowercase()
+        };
+        let canonical_workspaces: Vec<PathBuf> = req
+            .workspaces
+            .iter()
+            .map(|ws| fs::canonicalize(ws).unwrap_or_else(|_| ws.clone()))
+            .collect();
+        let role_filter = req.role.as_deref().map(str::to_ascii_lowercase);
+
+        struct SearchCandidate {
+            session_id: String,
+            cwd: PathBuf,
+            updated_at_ms: i64,
+            jsonl_path: Option<PathBuf>,
+            title_hint: Option<String>,
+            live: Option<Arc<InteractiveSessionEntry>>,
+        }
+
+        let mut candidates_by_id: HashMap<String, SearchCandidate> = HashMap::new();
+        let matches_workspace = |cwd: &Path| -> bool {
+            if canonical_workspaces.is_empty() {
+                return true;
+            }
+            let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            canonical_workspaces.iter().any(|ws| ws == &canon)
+        };
+
+        if let Some(ref repo) = self.sqlite_repo
+            && let Ok(sql_summaries) = repo.list().await
+        {
+            for sum in sql_summaries {
+                let parsed_meta = sum
+                    .metadata
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                if parsed_meta
+                    .as_ref()
+                    .and_then(|v| v.get("pi-rs.session-kind"))
+                    .and_then(Value::as_str)
+                    == Some("sidecar")
+                {
+                    continue;
+                }
+                let cwd = preview::extract_summary_cwd(&sum)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.base_config.cwd.clone());
+                if !matches_workspace(&cwd) {
+                    continue;
+                }
+                candidates_by_id.insert(
+                    sum.id.clone(),
+                    SearchCandidate {
+                        session_id: sum.id,
+                        cwd,
+                        updated_at_ms: sum.modified_at as i64,
+                        jsonl_path: None,
+                        title_hint: None,
+                        live: None,
+                    },
+                );
+            }
+        }
+
+        for path in discover_jsonl_files(&self.sessions_dir) {
+            let Ok(meta) = jsonl_metadata(&path) else {
+                continue;
+            };
+            if candidates_by_id.contains_key(&meta.id) {
+                continue;
+            }
+            let cwd = meta
+                .cwd
+                .clone()
+                .unwrap_or_else(|| self.base_config.cwd.clone());
+            if !matches_workspace(&cwd) {
+                continue;
+            }
+            let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+            let preview = self.cached_jsonl_preview(&path);
+            candidates_by_id.insert(
+                meta.id.clone(),
+                SearchCandidate {
+                    session_id: meta.id,
+                    cwd,
+                    updated_at_ms,
+                    jsonl_path: Some(path),
+                    title_hint: preview.name.or(preview.first_user_message),
+                    live: None,
+                },
+            );
+        }
+
+        let now_ms = pi_core::time::unix_timestamp_ms();
+        {
+            let map = self.sessions.read().await;
+            for entry in map.values() {
+                if entry.session_kind == SessionKind::Sidecar || entry.ephemeral {
+                    continue;
+                }
+                if !matches_workspace(&entry.cwd) {
+                    continue;
+                }
+                let updated_at_ms = entry
+                    .jsonl_path
+                    .as_deref()
+                    .and_then(file_mtime_ms)
+                    .unwrap_or(now_ms);
+                let title_hint = entry
+                    .session
+                    .snapshot()
+                    .name
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                candidates_by_id.insert(
+                    entry.session_id.clone(),
+                    SearchCandidate {
+                        session_id: entry.session_id.clone(),
+                        cwd: entry.cwd.clone(),
+                        updated_at_ms,
+                        jsonl_path: entry.jsonl_path.clone(),
+                        title_hint,
+                        live: Some(Arc::clone(entry)),
+                    },
+                );
+            }
+        }
+
+        let mut candidates: Vec<SearchCandidate> = candidates_by_id.into_values().collect();
+        candidates.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+
+        let mut sessions_out = Vec::new();
+        let mut total_matches = 0usize;
+        let mut truncated = false;
+        const GLOBAL_MAX_MATCHES: usize = 2_000;
+
+        for cand in candidates {
+            let doc_opt = if let Some(ref live) = cand.live {
+                live.session
+                    .history()
+                    .shared_document()
+                    .ok()
+                    .map(|arc| (*arc).clone())
+            } else if let Some(ref repo) = self.sqlite_repo
+                && cand.jsonl_path.is_none()
+                && let Ok(doc) = repo.read_document(&cand.session_id).await
+            {
+                Some(doc)
+            } else if let Some(ref path) = cand.jsonl_path {
+                pi_session_jsonl::read_jsonl(path).ok()
+            } else {
+                None
+            };
+            let Some(doc) = doc_opt else {
+                continue;
+            };
+
+            let doc_title = cand.title_hint.or_else(|| {
+                doc.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| preview::extract_doc_preview_and_stats(&doc).0)
+            });
+
+            let mut hits = Vec::new();
+            let mut hit_cap_reached = false;
+            for rec in &doc.entries {
+                let SessionEntry::Message(m) = rec.entry.as_ref() else {
+                    continue;
+                };
+                let Some(std_msg) = m.message.as_standard() else {
+                    continue;
+                };
+                let (role, text) = match std_msg {
+                    Message::User(u) => (
+                        "user",
+                        u.content
+                            .iter()
+                            .filter_map(|b| match b {
+                                ContentBlock::Text(t) => Some(t.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    Message::Assistant(a) => (
+                        "assistant",
+                        a.content
+                            .iter()
+                            .filter_map(|b| match b {
+                                ContentBlock::Text(t) => Some(t.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    _ => continue,
+                };
+                if let Some(ref want_role) = role_filter
+                    && want_role != "any"
+                    && want_role != role
+                {
+                    continue;
+                }
+                for line in text.lines() {
+                    let matched_span = if let Some(ref re) = compiled_regex {
+                        re.find(line).map(|m| (m.start(), m.end()))
+                    } else if req.case_sensitive {
+                        line.find(&needle_lower)
+                            .map(|start| (start, start + needle_lower.len()))
+                    } else {
+                        preview::find_case_insensitive_span(line, &needle_lower)
+                    };
+                    if let Some((match_start, match_end)) = matched_span {
+                        if hits.len() >= max_lines
+                            || total_matches >= GLOBAL_MAX_MATCHES
+                            || sessions_out.len() >= limit
+                        {
+                            truncated = true;
+                            hit_cap_reached = true;
+                            break;
+                        }
+                        let (excerpt, adj_start, adj_end) =
+                            preview::clip_search_excerpt(line, match_start, match_end, 160);
+                        hits.push(InteractiveSessionSearchHit {
+                            role: role.to_owned(),
+                            text: excerpt,
+                            match_start: adj_start,
+                            match_end: adj_end,
+                        });
+                        total_matches += 1;
+                    }
+                }
+                if hit_cap_reached {
+                    break;
+                }
+            }
+
+            if !hits.is_empty() {
+                sessions_out.push(InteractiveSessionSearchSessionHits {
+                    session_id: cand.session_id,
+                    cwd: cand.cwd,
+                    title: doc_title,
+                    updated_at_ms: cand.updated_at_ms,
+                    hits,
+                });
+            }
+            if truncated && (total_matches >= GLOBAL_MAX_MATCHES || sessions_out.len() >= limit) {
+                break;
+            }
+        }
+
+        Ok(InteractiveSessionSearchResponse {
+            sessions: sessions_out,
+            matches: total_matches,
+            truncated,
+        })
+    }
+
+    pub async fn fork_or_clone_session(
+        &self,
+        source_session_id: &str,
+        entry_id: Option<&str>,
+        extra_extensions: &[PathBuf],
+        trust: &TransportTrust,
+    ) -> Result<ForkOrCloneResult, MuxError> {
+        let mut sub_req = SubscribeMuxSessionRequest::for_id(source_session_id);
+        sub_req.extensions = extra_extensions.to_vec();
+        let source_entry = self.open_or_get_session(sub_req, trust).await?;
+
+        let (target_entry_id, position, selected_text) = match entry_id {
+            Some(eid) => {
+                let text = source_entry
+                    .session()
+                    .history()
+                    .get_entry(eid)
+                    .and_then(|rec| preview::user_entry_text(&rec));
+                (eid.to_owned(), ForkPosition::Before, text)
+            }
+            None => {
+                let leaf = source_entry
+                    .session()
+                    .history()
+                    .leaf_id()
+                    .ok_or_else(|| {
+                        MuxError::InvalidInput(
+                            "Cannot clone session: no current entry selected".to_owned(),
+                        )
+                    })?;
+                (leaf, ForkPosition::At, None)
+            }
+        };
+
+        let Some(ref repo) = self.sqlite_repo else {
+            return Err(MuxError::Storage(
+                "SQLite session repository unavailable for multi-client fork/clone".to_owned(),
+            ));
+        };
+
+        let doc = source_entry
+            .session()
+            .history()
+            .shared_document()
+            .map_err(|err| MuxError::Storage(err.to_string()))?;
+        let new_id = Uuid::now_v7().to_string();
+        let mut target_header = pi::session::SessionHeader::new(new_id);
+        target_header.parent_session_id = Some(source_entry.session_id.clone());
+        target_header
+            .set_cwd(&source_entry.cwd)
+            .map_err(|err| MuxError::InvalidInput(err.to_string()))?;
+        if let Some(ref meta) = doc.header.metadata {
+            if let Ok(mut meta_val) = serde_json::from_str::<Value>(meta.get())
+                && let Some(obj) = meta_val.as_object_mut()
+                && obj
+                    .get("pi.coding-agent.parentSession")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.ends_with(".jsonl"))
+            {
+                obj.remove("pi.coding-agent.parentSession");
+                if !obj.is_empty()
+                    && let Ok(raw) = RawValue::from_string(meta_val.to_string())
+                {
+                    target_header.metadata = Some(Arc::from(raw));
+                }
+            } else {
+                target_header.metadata = Some(Arc::clone(meta));
+            }
+        }
+
+        let prepared = source_entry
+            .session()
+            .history()
+            .prepare_fork(
+                target_header,
+                &ForkOptions::Branch {
+                    entry_id: Some(target_entry_id),
+                    position: Some(position),
+                },
+            )
+            .map_err(|err| MuxError::InvalidInput(err.to_string()))?;
+
+        let staged = repo
+            .fork(prepared)
+            .await
+            .map_err(|err| MuxError::Storage(err.to_string()))?;
+        let opened_fork = staged.commit();
+
+        let mut config = self.base_config.clone();
+        config.cwd = source_entry.cwd().to_path_buf();
+        config.workspace_preset = source_entry.workspace_preset().map(ToOwned::to_owned);
+        for ext in extra_extensions {
+            let ext_str = ext.to_string_lossy().into_owned();
+            if !config.extensions.contains(&ext_str) {
+                config.extensions.push(ext_str);
+            }
+        }
+        let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
+        let rpc_ui = connection.ui_bridge();
+        let permissions = self.build_permission_controller(&config, None, Arc::clone(&rpc_ui));
+        let open_opts = OpenSessionOptions {
+            generation_overlay: self
+                .background
+                .as_ref()
+                .map(|bg| bg.generation_overlay(&config))
+                .unwrap_or_default(),
+            ..OpenSessionOptions::default()
+        };
+        let manager =
+            self.build_session_manager(config, Arc::clone(&rpc_ui), Arc::clone(&permissions));
+        let new_session = manager
+            .open_session(SessionSource::Opened(opened_fork), open_opts)
+            .await
+            .map_err(|err| MuxError::Storage(err.to_string()))?;
+
+        let new_entry = self.spawn_hosted_entry(
+            manager,
+            new_session,
+            SessionKind::Main,
+            false,
+            Some(source_entry.session_id.clone()),
+            source_entry.cwd.clone(),
+            source_entry.workspace_preset.clone(),
+            None,
+            connection,
+            rpc_sender,
+            rpc_receiver,
+            rpc_ui,
+            permissions,
+        );
+        let fork_id = new_entry.session_id.clone();
+        let epoch = new_entry.hub().epoch();
+        let seq = new_entry.hub().current_seq();
+        self.sessions
+            .write()
+            .await
+            .insert(fork_id.clone(), new_entry);
+        self.live_count.fetch_add(1, Ordering::AcqRel);
+        self.bump_change_generation();
+
+        Ok(ForkOrCloneResult {
+            session_id: fork_id,
+            epoch,
+            seq,
+            text: selected_text,
+            cancelled: false,
+        })
+    }
+
+    async fn summary_from_sqlite_row(
+        &self,
+        repo: &SqliteSessionRepo,
+        sum: &pi::session::SessionSummary,
+    ) -> UnifiedSessionSummary {
+        let cwd = preview::extract_summary_cwd(sum)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.base_config.cwd.clone());
+        let parsed_meta = sum
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        let workspace_preset = parsed_meta
+            .as_ref()
+            .and_then(|v| v.get("pi-rs.workspace-preset"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let modified_at_ms = sum.modified_at as i64;
+        let cached = self
+            .sqlite_preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&sum.id)
+            .filter(|c| c.modified_at_ms == modified_at_ms)
+            .cloned();
+        let (title, first_user_message, message_count, size_bytes) = if let Some(hit) = cached {
+            (
+                hit.title,
+                hit.first_user_message,
+                Some(hit.message_count),
+                Some(hit.size_bytes),
+            )
+        } else {
+            match repo.read_document(&sum.id).await {
+                Ok(doc) => {
+                    let (first_user, count, bytes) = preview::extract_doc_preview_and_stats(&doc);
+                    let title = doc
+                        .name
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    self.sqlite_preview_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            sum.id.clone(),
+                            CachedSqlitePreview {
+                                modified_at_ms,
+                                title: title.clone(),
+                                first_user_message: first_user.clone(),
+                                message_count: count,
+                                size_bytes: bytes,
+                            },
+                        );
+                    (title, first_user, Some(count), Some(bytes))
+                }
+                Err(_) => (None, None, None, None),
+            }
+        };
+        UnifiedSessionSummary {
+            session_id: sum.id.clone(),
+            profile: SessionProfile::Interactive,
+            cwd: cwd.clone(),
+            title,
+            first_user_message,
+            workspace_preset,
+            branch: None,
+            jsonl_path: None,
+            is_running: false,
+            in_memory: false,
+            active_subscribers: 0,
+            pending_approvals: 0,
+            updated_at_ms: modified_at_ms,
+            message_count,
+            size_bytes,
+            storage_kind: Some("sqlite".to_owned()),
+            is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
+        }
+    }
+
+    /// Lists sessions filtered by optional workspace roots and optional profile.
+    pub async fn list_sessions(
+        &self,
+        workspace_filters: Option<&[PathBuf]>,
+        profile: Option<SessionProfile>,
+        _include_stats: bool,
+    ) -> Result<Vec<UnifiedSessionSummary>, MuxError> {
+        let now_ms = pi_core::time::unix_timestamp_ms();
+        let mut sessions = self
+            .list_unified_sessions_filtered(now_ms, workspace_filters.unwrap_or(&[]), None)
+            .await?;
+        if let Some(wanted) = profile {
+            sessions.retain(|s| s.profile == wanted);
+        }
+        Ok(sessions)
+    }
+
+    pub async fn list_unified_sessions(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<UnifiedSessionSummary>, MuxError> {
+        self.list_unified_sessions_filtered(now_ms, &[], None).await
+    }
+
+    pub async fn list_unified_sessions_filtered(
+        &self,
+        now_ms: i64,
+        workspace_filters: &[PathBuf],
+        limit: Option<usize>,
+    ) -> Result<Vec<UnifiedSessionSummary>, MuxError> {
+        let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
+        let canonical_filters: Vec<PathBuf> = workspace_filters
+            .iter()
+            .map(|ws| fs::canonicalize(ws).unwrap_or_else(|_| ws.clone()))
+            .collect();
+        let matches_ws = |cwd: &Path| -> bool {
+            if canonical_filters.is_empty() {
+                return true;
+            }
+            let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            canonical_filters.iter().any(|f| f == &canon)
+        };
+
+        // 1. Persisted top-level SQLite sessions (`isolated_parent_key IS NULL`).
+        if let Some(ref repo) = self.sqlite_repo
+            && let Ok(sql_summaries) = repo.list().await
+        {
+            let mut filtered_sql: Vec<pi::session::SessionSummary> = sql_summaries
+                .into_iter()
+                .filter(|sum| {
+                    let parsed_meta = sum
+                        .metadata
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                    if parsed_meta
+                        .as_ref()
+                        .and_then(|v| v.get("pi-rs.session-kind"))
+                        .and_then(Value::as_str)
+                        == Some("sidecar")
+                    {
+                        return false;
+                    }
+                    let cwd = preview::extract_summary_cwd(sum)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| self.base_config.cwd.clone());
+                    matches_ws(&cwd)
+                })
+                .collect();
+            filtered_sql.sort_by(|a, b| {
+                (b.modified_at as i64)
+                    .cmp(&(a.modified_at as i64))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            if let Some(max) = limit
+                && max > 0
+            {
+                filtered_sql.truncate(max);
+            }
+            for sum in filtered_sql {
+                let unified = self.summary_from_sqlite_row(repo, &sum).await;
+                by_id.insert(unified.session_id.clone(), unified);
+            }
+        }
+
+        // 2. Un-imported legacy `.jsonl` files.
+        for path in discover_jsonl_files(&self.sessions_dir) {
+            let Ok(meta) = jsonl_metadata(&path) else {
+                continue;
+            };
+            if by_id.contains_key(&meta.id) {
+                continue;
+            }
+            let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+            let cwd = meta
+                .cwd
+                .clone()
+                .unwrap_or_else(|| self.base_config.cwd.clone());
+            if !matches_ws(&cwd) {
+                continue;
+            }
+            let preview = self.cached_jsonl_preview(&path);
+            let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
+            by_id.insert(
+                meta.id.clone(),
+                UnifiedSessionSummary {
+                    session_id: meta.id,
+                    profile: SessionProfile::Interactive,
+                    cwd: cwd.clone(),
+                    title: preview.name,
+                    first_user_message: preview.first_user_message,
+                    workspace_preset: preview.workspace_preset,
+                    branch: None,
+                    jsonl_path: Some(path),
+                    is_running: false,
+                    in_memory: false,
+                    active_subscribers: 0,
+                    pending_approvals: 0,
+                    updated_at_ms,
+                    message_count: None,
+                    size_bytes,
+                    storage_kind: Some("jsonl".to_owned()),
+                    is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
+                },
+            );
+        }
+
+        // 3. Optional background Always-On sessions from `pi-daemon`.
+        if let Some(ref bg) = self.background
+            && let Ok(bg_sessions) = bg.list_background_sessions(now_ms).await
+        {
+            for item in bg_sessions {
+                let preview = self.cached_jsonl_preview(&item.session_jsonl_path);
+                let existing = by_id.get(&item.session_id);
+                let title = preview
+                    .name
+                    .or_else(|| existing.and_then(|e| e.title.clone()));
+                let first_user_message = preview
+                    .first_user_message
+                    .or_else(|| existing.and_then(|e| e.first_user_message.clone()));
+                let workspace_preset = item
+                    .workspace
+                    .or(preview.workspace_preset)
+                    .or_else(|| existing.and_then(|e| e.workspace_preset.clone()));
+                let bg_cwd = item.worktree_path.unwrap_or(item.cwd);
+                by_id.insert(
+                    item.session_id.clone(),
+                    UnifiedSessionSummary {
+                        session_id: item.session_id,
+                        profile: SessionProfile::Background,
+                        cwd: bg_cwd.clone(),
+                        title,
+                        first_user_message,
+                        workspace_preset,
+                        branch: item.branch,
+                        jsonl_path: Some(item.session_jsonl_path),
+                        is_running: item.is_running,
+                        in_memory: item.in_memory,
+                        active_subscribers: 0,
+                        pending_approvals: item.pending_approvals,
+                        updated_at_ms: item.updated_at_ms,
+                        message_count: existing.and_then(|e| e.message_count),
+                        size_bytes: existing.and_then(|e| e.size_bytes),
+                        storage_kind: existing
+                            .and_then(|e| e.storage_kind.clone())
+                            .or_else(|| Some("jsonl".to_owned())),
+                        is_worktree: Some(preview::is_git_worktree_dir(&bg_cwd)),
+                    },
+                );
+            }
+        }
+
+        // 4. Live in-memory interactive sessions (skip ephemeral & sidecar threads).
+        {
+            let map = self.sessions.read().await;
+            for entry in map.values() {
+                if entry.session_kind == SessionKind::Sidecar || entry.ephemeral {
+                    continue;
+                }
+                if !matches_ws(&entry.cwd) {
+                    continue;
+                }
+                let pending = entry.rpc_ui.pending_requests_snapshot();
+                let updated_at_ms = entry
+                    .jsonl_path
+                    .as_deref()
+                    .and_then(file_mtime_ms)
+                    .unwrap_or(now_ms);
+                let existing = by_id.get(&entry.session_id);
+                let title = entry
+                    .session
+                    .snapshot()
+                    .name
+                    .map(|raw| raw.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| existing.and_then(|item| item.title.clone()));
+                let first_user_message = existing
+                    .and_then(|item| item.first_user_message.clone())
+                    .or_else(|| preview::first_user_message_from_session(&entry.session));
+                let workspace_preset = entry
+                    .workspace_preset
+                    .clone()
+                    .or_else(|| existing.and_then(|item| item.workspace_preset.clone()));
+                let branch = existing.and_then(|item| item.branch.clone());
+                let (live_msgs, live_bytes) = entry
+                    .session
+                    .history()
+                    .shared_document()
+                    .ok()
+                    .map(|doc| {
+                        let (_, count, bytes) = preview::extract_doc_preview_and_stats(&doc);
+                        (Some(count), Some(bytes))
+                    })
+                    .unwrap_or((
+                        existing.and_then(|e| e.message_count),
+                        existing.and_then(|e| e.size_bytes),
+                    ));
+                let storage_kind = if entry.jsonl_path.is_some() {
+                    "jsonl"
+                } else {
+                    "sqlite"
+                };
+                by_id.insert(
+                    entry.session_id.clone(),
+                    UnifiedSessionSummary {
+                        session_id: entry.session_id.clone(),
+                        profile: SessionProfile::Interactive,
+                        cwd: entry.cwd.clone(),
+                        title,
+                        first_user_message,
+                        workspace_preset,
+                        branch,
+                        jsonl_path: entry.jsonl_path.clone(),
+                        is_running: !entry.is_idle(),
+                        in_memory: true,
+                        active_subscribers: entry.active_subscribers(),
+                        pending_approvals: pending.permissions.len() + pending.extension_ui.len(),
+                        updated_at_ms,
+                        message_count: live_msgs,
+                        size_bytes: live_bytes,
+                        storage_kind: Some(storage_kind.to_owned()),
+                        is_worktree: Some(preview::is_git_worktree_dir(&entry.cwd)),
+                    },
+                );
+            }
+        }
+
+        let mut list: Vec<UnifiedSessionSummary> = by_id.into_values().collect();
+        list.sort_by(|a, b| {
+            b.is_running
+                .cmp(&a.is_running)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(list)
+    }
+
+    pub async fn evict_idle_sessions(&self) -> usize {
+        let mut to_evict = Vec::new();
+        {
+            let map = self.sessions.read().await;
+            for (id, entry) in map.iter() {
+                if entry.active_subscribers() == 0
+                    && entry.is_idle()
+                    && !entry.has_pending_interactions()
+                    && entry.idle_for() >= self.idle_ttl
+                {
+                    to_evict.push(id.clone());
+                }
+            }
+        }
+        let mut evicted = Vec::new();
+        if !to_evict.is_empty() {
+            let mut map = self.sessions.write().await;
+            for id in to_evict {
+                let should_evict = map.get(&id).is_some_and(|entry| {
+                    entry.active_subscribers() == 0
+                        && entry.is_idle()
+                        && !entry.has_pending_interactions()
+                        && entry.idle_for() >= self.idle_ttl
+                });
+                if should_evict && let Some(removed) = map.remove(&id) {
+                    self.live_count.fetch_sub(1, Ordering::AcqRel);
+                    evicted.push(removed);
+                }
+            }
+        }
+        let count = evicted.len();
+        for removed in evicted {
+            removed.shutdown("idle_evicted").await;
+        }
+        count
+    }
+
+    pub async fn shutdown_all(&self) {
+        let entries: Vec<Arc<InteractiveSessionEntry>> = self
+            .sessions
+            .write()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        self.live_count.store(0, Ordering::Release);
+        for entry in entries {
+            entry.shutdown("pool_stopping").await;
+        }
+        if let Some(ref repo) = self.sqlite_repo {
+            let _ = repo.flush().await;
+        }
+    }
+
+    fn cached_jsonl_preview(&self, path: &Path) -> preview::JsonlSummaryPreview {
+        let Ok(meta) = fs::metadata(path) else {
+            return preview::JsonlSummaryPreview::default();
+        };
+        let size = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+
+        {
+            let cache = self
+                .preview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.get(path)
+                && entry.size == size
+                && entry.mtime_ms == mtime_ms
+            {
+                return entry.preview.clone();
+            }
+        }
+
+        let scanned = preview::scan_jsonl_summary_preview(path);
+        let mut cache = self
+            .preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedJsonlPreview {
+                size,
+                mtime_ms,
+                preview: scanned.clone(),
+            },
+        );
+        scanned
+    }
+
+    fn build_permission_controller(
+        &self,
+        config: &Config,
+        requested_mode: Option<OwnerPermissionMode>,
+        rpc_ui: Arc<RpcUiBridge>,
+    ) -> Arc<InteractivePermissionController> {
+        let trusted = config.trust_override.unwrap_or_else(|| {
+            self.project_trust
+                .evaluate_resource_access(&config.cwd)
+                .is_ok_and(|eval| matches!(eval, crate::ProjectTrustEvaluation::Known(true)))
+        });
+        let loaded = self.settings.load(&config.settings_context(trusted));
+        let perms = &loaded.effective().permissions;
+        let settings_mode = perms
+            .default_mode
+            .as_deref()
+            .and_then(|raw| raw.parse::<OwnerPermissionMode>().ok());
+        let initial_mode = requested_mode
+            .or(settings_mode)
+            .unwrap_or(OwnerPermissionMode::Default);
+        let initial_rules = PermissionRuleSet {
+            deny: perms.deny.clone(),
+            ask: perms.ask.clone(),
+            allow: perms.allow.clone(),
+        };
+        Arc::new(
+            InteractivePermissionController::new(initial_mode, initial_rules)
+                .with_approver(rpc_ui)
+                .with_fail_closed_without_ui(false),
+        )
+    }
+
+    fn build_session_manager(
+        &self,
+        config: Config,
+        rpc_ui: Arc<RpcUiBridge>,
+        permissions: Arc<InteractivePermissionController>,
+    ) -> SessionManager {
+        let project_trust = if config.trust_override != self.base_config.trust_override {
+            let default_trust = self
+                .settings
+                .load(&config.settings_context(false))
+                .default_project_trust();
+            ProjectTrustService::new(
+                &config.agent_dir,
+                config.trust_override,
+                false,
+                default_trust,
+            )
+            .map(|(trust, _)| trust)
+            .unwrap_or_else(|_| self.project_trust.clone())
+        } else {
+            self.project_trust.clone()
+        };
+
+        let mut factory = ProductSessionFactory::new(config, project_trust, self.settings.clone())
+            .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new())
+            .with_plugin_ui_bridge(rpc_ui.clone())
+            .with_permission_controller(permissions)
+            .with_generation_binding(move |generation| {
+                if generation.catalog().execution_origin() == SessionExecutionOrigin::User {
+                    rpc_ui.bind_generation(generation);
+                }
+            });
+        if let Some(ref repo) = self.sqlite_repo {
+            factory = factory.with_sqlite_repo(Arc::clone(repo));
+        }
+        if let Some(ref budget) = self.budget_service {
+            factory = factory.with_budget_service(Arc::clone(budget));
+        }
+        if let Some(ref js_host) = self.js_plugin_host {
+            factory = factory.with_js_plugin_host(Arc::clone(js_host));
+        }
+        if let Some(ref oauth) = self.mcp_oauth_host {
+            factory = factory.with_mcp_oauth_host(Arc::clone(oauth));
+        }
+        SessionManager::new(factory)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_hosted_entry(
+        &self,
+        owner_manager: SessionManager,
+        session: Session,
+        session_kind: SessionKind,
+        ephemeral: bool,
+        parent_session_id: Option<String>,
+        cwd: PathBuf,
+        workspace_preset: Option<String>,
+        jsonl_path: Option<PathBuf>,
+        connection: RpcConnection,
+        rpc_sender: RpcChannelSender,
+        mut rpc_receiver: RpcChannelReceiver,
+        rpc_ui: Arc<RpcUiBridge>,
+        permissions: Arc<InteractivePermissionController>,
+    ) -> Arc<InteractiveSessionEntry> {
+        let session_id = session.id().to_string();
+        let epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel);
+        let hub = Arc::new(SessionBroadcastHub::new(session_id.clone(), epoch));
+        let pending_responses: PendingRpcResponses = Arc::new(Mutex::new(HashMap::new()));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (_ready_tx, readiness_rx) = watch::channel(true);
+
+        let rpc_session = session.clone();
+        let rpc_perms = Some(Arc::clone(&permissions));
+        let rpc_task = tokio::spawn(async move {
+            let shutdown_fut = async move {
+                while !*shutdown_rx.borrow_and_update() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let _ = pi_rpc::rpc::run_connection_with_options(
+                rpc_session,
+                pi_plugin_session_transfer::export::export_html,
+                connection,
+                shutdown_fut,
+                rpc_perms,
+            )
+            .await;
+        });
+
+        let pump_hub = Arc::clone(&hub);
+        let pump_pending = Arc::clone(&pending_responses);
+        let pump_last_active = Arc::new(Mutex::new(Instant::now()));
+        let pump_touch = Arc::clone(&pump_last_active);
+        let pump_task = tokio::spawn(async move {
+            #[derive(Deserialize)]
+            struct ShallowHead<'a> {
+                #[serde(default, rename = "type")]
+                kind: Option<&'a str>,
+                #[serde(default)]
+                id: Option<&'a str>,
+            }
+            while let Some(raw_frame) = rpc_receiver.recv_raw().await {
+                *pump_touch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+                let Ok(raw_str) = String::from_utf8(raw_frame) else {
+                    continue;
+                };
+                if let Ok(head) = serde_json::from_str::<ShallowHead<'_>>(&raw_str)
+                    && head.kind == Some("response")
+                    && let Some(id) = head.id
+                {
+                    let waiter = pump_pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(id);
+                    if let Some(tx) = waiter {
+                        if let Ok(value) = serde_json::from_str::<Value>(&raw_str) {
+                            let _ = tx.send((value, pump_hub.current_seq()));
+                        }
+                        continue;
+                    }
+                }
+                if let Ok(raw_val) = RawValue::from_string(raw_str) {
+                    pump_hub.publish_raw_json(Arc::from(raw_val));
+                }
+            }
+            pump_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            pump_hub.publish_closed("rpc_ended");
+        });
+
+        // SQLite-backed sessions acquire and renew their own lease inside `SqliteJournal`.
+        // Only acquire an auxiliary pool lease for legacy JSONL-backed interactive sessions.
+        let sqlite_lease = if !ephemeral && jsonl_path.is_some() {
+            self.sqlite_repo.as_ref().and_then(|repo| {
+                repo.acquire_lease(
+                    &session_id,
+                    self.lease_holder_kind.clone(),
+                    &self.lease_holder_id,
+                    self.lease_ttl_ms,
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
+        self.active_session_notify.notify_waiters();
+
+        Arc::new(InteractiveSessionEntry {
+            session_id,
+            session_kind,
+            ephemeral,
+            parent_session_id,
+            cwd,
+            workspace_preset,
+            jsonl_path,
+            owner_manager,
+            session,
+            rpc_sender,
+            rpc_ui,
+            permissions,
+            hub,
+            pending_responses,
+            shutdown_tx,
+            rpc_task: Mutex::new(Some(rpc_task)),
+            pump_task: Mutex::new(Some(pump_task)),
+            active_subscribers: Arc::new(AtomicUsize::new(0)),
+            last_active_at: pump_last_active,
+            readiness_rx,
+            _sqlite_lease: sqlite_lease,
+        })
+    }
+
+    fn canonical_sidecar_roots(&self) -> Vec<PathBuf> {
+        vec![
+            fs::canonicalize(&self.sidecar_sessions_dir)
+                .unwrap_or_else(|_| self.sidecar_sessions_dir.clone()),
+            fs::canonicalize(&self.legacy_daemon_sidecar_dir)
+                .unwrap_or_else(|_| self.legacy_daemon_sidecar_dir.clone()),
+        ]
+    }
+
+    fn resolve_session_jsonl_path(&self, session_id_or_path: &str) -> Result<PathBuf, MuxError> {
+        let mut allowed_roots = vec![
+            fs::canonicalize(&self.sessions_dir).unwrap_or_else(|_| self.sessions_dir.clone()),
+            fs::canonicalize(&self.sidecar_sessions_dir)
+                .unwrap_or_else(|_| self.sidecar_sessions_dir.clone()),
+            fs::canonicalize(&self.legacy_daemon_sidecar_dir)
+                .unwrap_or_else(|_| self.legacy_daemon_sidecar_dir.clone()),
+        ];
+        if let Some(ref bg) = self.background {
+            for root in bg.extra_jsonl_roots() {
+                allowed_roots.push(fs::canonicalize(&root).unwrap_or(root));
+            }
+        }
+
+        let candidate = PathBuf::from(session_id_or_path);
+        if candidate.is_file()
+            && candidate.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+        {
+            let canonical = fs::canonicalize(&candidate)?;
+            if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+                return Err(MuxError::InvalidInput(
+                    "session path must reside inside the daemon or coding sessions directory"
+                        .to_owned(),
+                ));
+            }
+            return Ok(canonical);
+        }
+
+        for root in &allowed_roots {
+            for path in discover_jsonl_files(root) {
+                if let Ok(meta) = jsonl_metadata(&path)
+                    && meta.id == session_id_or_path
+                {
+                    return Ok(path);
+                }
+            }
+        }
+        Err(MuxError::NotFound(format!(
+            "session `{session_id_or_path}` not found"
+        )))
+    }
+}
+
+fn canonicalize_existing_dir(path: &Path) -> Result<PathBuf, MuxError> {
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        MuxError::InvalidInput(format!(
+            "project directory {} is not accessible: {err}",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(MuxError::InvalidInput(format!(
+            "project path {} is not a directory",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+fn apply_model_override(config: &mut Config, raw: &str) -> Result<(), MuxError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some((provider, model)) = trimmed.split_once('/') {
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return Err(MuxError::InvalidInput(format!(
+                "invalid model spec `{raw}` (expected `provider/model`)"
+            )));
+        }
+        config.provider = provider.to_owned();
+        config.model = Some(model.to_owned());
+    } else {
+        config.model = Some(trimmed.to_owned());
+    }
+    Ok(())
+}
+
+fn parse_thinking_level(raw: &str) -> Option<ThinkingLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(ThinkingLevel::Off),
+        "minimal" => Some(ThinkingLevel::Minimal),
+        "low" => Some(ThinkingLevel::Low),
+        "medium" => Some(ThinkingLevel::Medium),
+        "high" => Some(ThinkingLevel::High),
+        "xhigh" | "max" => Some(ThinkingLevel::XHigh),
+        _ => None,
+    }
+}
+
+fn rewrite_session_kind_metadata(path: &Path, kind: SessionKind) -> Result<(), MuxError> {
+    let raw = fs::read(path)?;
+    let (first_line, rest) = match raw.iter().position(|&b| b == b'\n') {
+        Some(idx) => (&raw[..idx], &raw[idx..]),
+        None => (&raw[..], &[][..]),
+    };
+    let Ok(mut header) = serde_json::from_slice::<Value>(first_line) else {
+        return Ok(());
+    };
+    let Some(obj) = header.as_object_mut() else {
+        return Ok(());
+    };
+    let meta_entry = obj
+        .entry("metadata")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(meta_map) = meta_entry.as_object_mut() {
+        match kind {
+            SessionKind::Main => {
+                meta_map.remove("pi-rs.session-kind");
+            }
+            SessionKind::Sidecar => {
+                meta_map.insert("pi-rs.session-kind".to_owned(), json!("sidecar"));
+            }
+        }
+    }
+    let mut updated =
+        serde_json::to_vec(&header).map_err(|err| MuxError::Storage(err.to_string()))?;
+    updated.extend_from_slice(rest);
+    let tmp = path.with_extension(format!("jsonl.promote.{}", Uuid::now_v7()));
+    fs::write(&tmp, &updated)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pi::session::{SessionHeader, SessionState};
+    use pi_core::{AssistantMessage, ContentBlock, Message, ToolCall, UserMessage};
+
+    fn sample_ephemeral_mcp() -> EphemeralMcpServer {
+        EphemeralMcpServer::new("pie_browser", r#"{"url":"http://127.0.0.1:19999/mcp"}"#)
+    }
+
+    async fn seed_sqlite_session_with_legacy_schedule_tool(agent_dir: &Path) -> String {
+        let repo = SqliteSessionRepo::open_with_lease_owner(
+            agent_dir.join("sessions.db"),
+            None,
+            LeaseHolderKind::Cli,
+            "seed-cli",
+            60_000,
+        )
+        .unwrap();
+        let sid = Uuid::now_v7().to_string();
+        let mut header = SessionHeader::new(sid.clone());
+        header.created_at = 1_000;
+        header.extra.insert(
+            "cwd".to_owned(),
+            Arc::from(RawValue::from_string(serde_json::to_string(&agent_dir).unwrap()).unwrap()),
+        );
+        let mut journal = repo.create(&header).await.unwrap();
+        let mut state = SessionState::new();
+        let (_uid, user_batch) = state
+            .prepare_append_message(Message::User(Arc::new(UserMessage::text(
+                "remind me tomorrow",
+                1_001,
+            ))))
+            .unwrap();
+        let user_muts = user_batch.mutations().to_vec();
+        state.apply(user_batch);
+
+        let args_raw =
+            Arc::from(RawValue::from_string(r#"{"action":"create","prompt":"ping"}"#.to_owned()).unwrap());
+        let mut assistant: AssistantMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [],
+            "api": "openai-completions",
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "usage": {
+                "input": 10,
+                "output": 5,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 15,
+                "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0 }
+            },
+            "stopReason": "toolUse",
+            "timestamp": 1002
+        }))
+        .unwrap();
+        assistant.content.push(ContentBlock::ToolCall(Box::new(
+            ToolCall::new("call_sched_1", "schedule", args_raw),
+        )));
+        let (_aid, asst_batch) = state
+            .prepare_append_message(Message::Assistant(Arc::new(assistant)))
+            .unwrap();
+        let asst_muts = asst_batch.mutations().to_vec();
+        state.apply(asst_batch);
+
+        let mut backlog = Vec::new();
+        backlog.extend(user_muts);
+        backlog.extend(asst_muts);
+        journal.materialize(&header, &backlog).await.unwrap();
+        drop(journal);
+        repo.flush().await.unwrap();
+        sid
+    }
+
+    #[tokio::test]
+    async fn cold_history_reads_sqlite_without_acquiring_lease_or_booting_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
+        let sid = seed_sqlite_session_with_legacy_schedule_tool(dir.path()).await;
+
+        let history = pool.get_cold_history(&sid, true).await.unwrap();
+        assert_eq!(history.session_id, sid);
+        assert!(!history.is_live);
+        assert_eq!(pool.live_session_count(), 0);
+        assert!(pool.sqlite_repo().active_lease(&sid).unwrap().is_none());
+        assert!(
+            history
+                .messages
+                .iter()
+                .any(|m| m.to_string().contains("schedule")),
+            "historical schedule tool call must be preserved verbatim"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_confined_rejects_local_only_session_parameters() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
+        let trust = TransportTrust::RemoteConfined {
+            allowed_roots: vec![dir.path().to_path_buf()],
+        };
+
+        let mut req_mcp = CreateMuxSessionRequest::new(dir.path().to_path_buf());
+        req_mcp.ephemeral_mcp_servers.push(sample_ephemeral_mcp());
+        assert!(matches!(
+            pool.create_session(req_mcp, &trust).await,
+            Err(MuxError::PermissionDenied(_))
+        ));
+
+        let mut req_ext = CreateMuxSessionRequest::new(dir.path().to_path_buf());
+        req_ext.extensions.push(dir.path().join("ext.ts"));
+        assert!(matches!(
+            pool.create_session(req_ext, &trust).await,
+            Err(MuxError::PermissionDenied(_))
+        ));
+
+        let mut req_prompt = CreateMuxSessionRequest::new(dir.path().to_path_buf());
+        req_prompt.system_prompt = Some("custom".to_owned());
+        assert!(matches!(
+            pool.create_session(req_prompt, &trust).await,
+            Err(MuxError::PermissionDenied(_))
+        ));
+
+        let mut req_trust = CreateMuxSessionRequest::new(dir.path().to_path_buf());
+        req_trust.trust_override = Some(true);
+        assert!(matches!(
+            pool.create_session(req_trust, &trust).await,
+            Err(MuxError::PermissionDenied(_))
+        ));
+
+        let mut sub_req = SubscribeMuxSessionRequest::for_id("any-session");
+        sub_req.ephemeral_mcp_servers.push(sample_ephemeral_mcp());
+        assert!(matches!(
+            pool.open_or_get_session(sub_req, &trust).await,
+            Err(MuxError::PermissionDenied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn sqlite_sidecar_stays_hidden_from_main_list_until_promoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
+        let main = pool
+            .create_session(
+                CreateMuxSessionRequest::new(dir.path().to_path_buf()),
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .unwrap();
+        let mut sc_req = CreateMuxSessionRequest::new(dir.path().to_path_buf());
+        sc_req.session_kind = SessionKind::Sidecar;
+        sc_req.isolated_parent_session_id = Some(main.session_id.clone());
+        let sc = pool
+            .create_session(sc_req, &TransportTrust::LocalTrusted)
+            .await
+            .unwrap();
+
+        let main_list = pool
+            .list_sessions(None, Some(SessionProfile::Interactive), true)
+            .await
+            .unwrap();
+        assert!(main_list.iter().all(|s| s.session_id != sc.session_id));
+        let sidecars = pool.list_sidecars(&main.session_id).await.unwrap();
+        assert_eq!(sidecars.len(), 1);
+        assert_eq!(sidecars[0].session_id, sc.session_id);
+
+        let promoted = pool.promote_sidecar_session(&sc.session_id).await.unwrap();
+        assert_eq!(promoted.session_kind, SessionKind::Main);
+        let main_list_after = pool
+            .list_sessions(None, Some(SessionProfile::Interactive), true)
+            .await
+            .unwrap();
+        assert!(
+            main_list_after
+                .iter()
+                .any(|s| s.session_id == promoted.session_id)
+        );
+    }
+}

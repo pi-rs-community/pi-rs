@@ -45,12 +45,14 @@ pi-plugin-starline = { workspace = true, optional = true }
 pi-plugin-tidy = { workspace = true, optional = true }
 pi-plugin-tool-search.workspace = true
 pi-plugin-workspace.workspace = true
+pi-rpc.workspace = true
 pi-session-jsonl.workspace = true
 pi-session-sqlite.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry = { workspace = true, features = ["flight-recorder"] }
 pi-workspace = { workspace = true, features = ["plugin"] }
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.21.0"

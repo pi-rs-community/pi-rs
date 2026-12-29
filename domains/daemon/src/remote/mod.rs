@@ -926,7 +926,10 @@ async fn sessions_create_handler(
         .create_session(req)
         .await
         .map_err(daemon_err_to_api)?;
-    let (epoch, seq, snapshot) = entry.snapshot().await.map_err(daemon_err_to_api)?;
+    let (epoch, seq, snapshot) = entry
+        .snapshot()
+        .await
+        .map_err(|err| daemon_err_to_api(crate::interactive::mux_err_to_daemon(err)))?;
     Ok(Json(OpenSessionResponse {
         session_id: entry.session_id().to_owned(),
         epoch,
@@ -968,7 +971,10 @@ async fn session_takeover_handler(
         .takeover_background_session_confined(&session_id, &state.allowed_roots)
         .await
         .map_err(daemon_err_to_api)?;
-    let (epoch, seq, snapshot) = entry.snapshot().await.map_err(daemon_err_to_api)?;
+    let (epoch, seq, snapshot) = entry
+        .snapshot()
+        .await
+        .map_err(|err| daemon_err_to_api(crate::interactive::mux_err_to_daemon(err)))?;
     Ok(Json(OpenSessionResponse {
         session_id: entry.session_id().to_owned(),
         epoch,

@@ -153,6 +153,147 @@ impl SqliteSessionRepo {
         format!("{}/{session_id}", self.db_key_prefix)
     }
 
+    pub fn lease_owner_identity(&self) -> (&LeaseHolderKind, &str, u32) {
+        (
+            &self.lease_owner.holder_kind,
+            &self.lease_owner.holder_id,
+            self.lease_owner.pid,
+        )
+    }
+
+    pub fn active_lease(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionLeaseInfo>, HistoryError> {
+        self.inspect_lease(session_id)
+    }
+
+    pub async fn flush(&self) -> Result<(), HistoryError> {
+        self.writer.barrier_sync().await
+    }
+
+    pub fn deferred_isolated_journal(
+        &self,
+        parent_session_id: &str,
+        session_id: &str,
+    ) -> Box<dyn SessionJournal> {
+        let parent_key = self.resolve_sqlite_key(parent_session_id);
+        let child_key = Self::isolated_storage_key(&parent_key, session_id);
+        Box::new(SqliteJournal::deferred(
+            self.clone_arc(),
+            child_key,
+            Some(parent_key),
+        ))
+    }
+
+    pub async fn list_isolated_children(
+        &self,
+        parent_session_id: &str,
+    ) -> Result<Vec<SessionSummary>, HistoryError> {
+        let parent_key = self.resolve_sqlite_key(parent_session_id);
+        let parent_id = parent_session_id.to_owned();
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
+                            source_format, parent_session_id, session_file,
+                            metadata_json, wire_fields_json
+                     FROM sessions
+                     WHERE isolated_parent_key = ?1
+                        OR (parent_session_id = ?2 AND isolated_parent_key IS NOT NULL)
+                     ORDER BY updated_at_ms DESC, session_id ASC",
+                )
+                .map_err(|err| sqlite_err("failed to prepare isolated children query", err))?;
+            let mut rows = stmt
+                .query(params![parent_key, parent_id])
+                .map_err(|err| sqlite_err("failed to execute isolated children query", err))?;
+            let mut summaries = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .map_err(|err| sqlite_err("failed to step isolated children row", err))?
+            {
+                summaries.push(decode_summary_row_fast(row)?);
+            }
+            Ok(summaries)
+        })
+    }
+
+    pub async fn find_by_id_including_isolated(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(SessionSummary, Option<String>)>, HistoryError> {
+        let query_once = || {
+            self.with_reader(|conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
+                                source_format, parent_session_id, session_file,
+                                metadata_json, wire_fields_json, isolated_parent_key
+                         FROM sessions
+                         WHERE session_id = ?1
+                         ORDER BY updated_at_ms DESC
+                         LIMIT 1",
+                    )
+                    .map_err(|err| sqlite_err("failed to prepare find_by_id_any", err))?;
+                let mut rows = stmt
+                    .query(params![session_id])
+                    .map_err(|err| sqlite_err("failed to query find_by_id_any", err))?;
+                match rows
+                    .next()
+                    .map_err(|err| sqlite_err("failed to step find_by_id_any", err))?
+                {
+                    Some(row) => {
+                        let summary = decode_summary_row_fast(row)?;
+                        let isolated_parent: Option<String> = row
+                            .get(9)
+                            .map_err(|err| sqlite_err("isolated_parent_key", err))?;
+                        Ok(Some((summary, isolated_parent)))
+                    }
+                    None => Ok(None),
+                }
+            })
+        };
+        if let Some(found) = query_once()? {
+            return Ok(Some(found));
+        }
+        self.sync_legacy_if_configured()?;
+        query_once()
+    }
+
+    pub async fn promote_isolated(&self, session_id: &str) -> Result<bool, HistoryError> {
+        let new_storage_key = self.storage_key_for(session_id);
+        let now = unix_timestamp_ms();
+        self.writer
+            .promote_isolated(session_id.to_owned(), new_storage_key, now)
+            .await
+    }
+
+    /// Materializes an unpersisted header directly as a top-level main session (used when
+    /// promoting an empty deferred SQLite sidecar before its first turn).
+    pub async fn insert_header_as_main(&self, header: &SessionHeader) -> Result<(), HistoryError> {
+        let mut promoted_header = header.clone();
+        let mut meta_val: serde_json::Value = promoted_header
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw.get()).ok())
+            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+        if let Some(obj) = meta_val.as_object_mut() {
+            obj.insert(
+                "pi-rs.session-kind".to_owned(),
+                serde_json::Value::String("main".to_owned()),
+            );
+            if let Ok(raw) = RawValue::from_string(meta_val.to_string()) {
+                promoted_header.metadata = Some(Arc::from(raw));
+            }
+        }
+        let storage_key = self.storage_key_for(&promoted_header.id);
+        let now = unix_timestamp_ms();
+        let insert =
+            prepare_session_insert(&promoted_header, storage_key, None, None, now, &[])?;
+        self.writer.insert_session(insert, true).await?;
+        Ok(())
+    }
+
     pub fn isolated_storage_key(parent_key: &str, child_session_id: &str) -> String {
         format!("{parent_key}/isolated/{child_session_id}")
     }
@@ -462,7 +603,9 @@ impl SqliteSessionRepo {
         }
     }
 
-    fn load_readonly_state(
+    /// Loads a session header and replayed [`SessionState`] via a read-only WAL connection
+    /// without acquiring any cross-process write lease or mutating storage.
+    pub fn load_readonly_state(
         &self,
         locator: &str,
     ) -> Result<(SessionHeader, SessionState), HistoryError> {

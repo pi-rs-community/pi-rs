@@ -24,6 +24,7 @@ pub(crate) fn app_config(agent_dir: &std::path::Path, model: Option<&str>) -> Co
         session_path: agent_dir.join("session.jsonl"),
         model: model.map(str::to_string),
         thinking: None,
+        system_prompt: None,
         fallback_model: "gpt-4o-mini".to_string(),
         base_url: "https://fallback.example/v1".to_string(),
         api_key: None,

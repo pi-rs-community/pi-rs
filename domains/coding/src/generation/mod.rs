@@ -197,6 +197,13 @@ impl ProductSessionFactory {
         Ok(repo)
     }
 
+    /// Supplies a shared [`SqliteSessionRepo`] (with caller-owned lease identity) to be reused
+    /// across all sessions created or opened by this factory.
+    pub fn with_sqlite_repo(mut self, repo: Arc<SqliteSessionRepo>) -> Self {
+        self.sqlite_repo = Arc::new(Mutex::new(Some(repo)));
+        self
+    }
+
     /// Configures this factory for native-only daemon hosting: when JavaScript extensions
     /// are configured without an embedded [`JsPluginHost`], skips JavaScript extension
     /// execution with a one-time startup diagnostic warning instead of failing session creation.

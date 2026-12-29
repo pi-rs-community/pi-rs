@@ -823,7 +823,7 @@ async fn handle_ws_jsonrpc_request(
             let resp = entry
                 .send_rpc_command(cmd_json, WS_RPC_COMMAND_TIMEOUT)
                 .await
-                .map_err(daemon_err_to_jsonrpc)?;
+                .map_err(|e| daemon_err_to_jsonrpc(crate::interactive::mux_err_to_daemon(e)))?;
             if resp.get("success").and_then(Value::as_bool) == Some(false) {
                 let msg = resp
                     .get("error")
@@ -1163,6 +1163,18 @@ async fn ws_subscribe_session(
                         }
                         break;
                     }
+                    Ok(SessionHubEvent::SessionParked { updated_at_ms, .. }) => {
+                        if let Ok(bytes) = encode_notification_ndjson(
+                            "session/parked",
+                            &json!({
+                                "sessionId": sid_arc.as_ref(),
+                                "updatedAtMs": updated_at_ms,
+                            }),
+                        ) {
+                            let _ = out_clone.enqueue_raw(bytes, None).await;
+                        }
+                        break;
+                    }
                     Ok(SessionHubEvent::InteractionResolved { .. }) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if let Ok(mut snap) = runner_clone
@@ -1258,7 +1270,9 @@ async fn ws_subscribe_session(
                     return enqueue_jsonrpc_result(
                         out_queue,
                         req_id,
-                        Err(daemon_err_to_jsonrpc(err)),
+                        Err(daemon_err_to_jsonrpc(crate::interactive::mux_err_to_daemon(
+                            err,
+                        ))),
                     )
                     .await;
                 }
@@ -1385,6 +1399,18 @@ async fn ws_subscribe_session(
                             "epoch": epoch,
                             "seq": last_sent_seq,
                             "reason": reason,
+                        }),
+                    ) {
+                        let _ = out_clone.enqueue_raw(bytes, None).await;
+                    }
+                    break;
+                }
+                Ok(SessionHubEvent::SessionParked { updated_at_ms, .. }) => {
+                    if let Ok(bytes) = encode_notification_ndjson(
+                        "session/parked",
+                        &json!({
+                            "sessionId": sid_arc.as_ref(),
+                            "updatedAtMs": updated_at_ms,
                         }),
                     ) {
                         let _ = out_clone.enqueue_raw(bytes, None).await;
@@ -1567,7 +1593,7 @@ async fn ws_handle_approval_method(
                 build_v1_permission_payload(approval_id, decision),
                 conn_actor,
             )
-            .map_err(daemon_err_to_jsonrpc)?;
+            .map_err(|e| daemon_err_to_jsonrpc(crate::interactive::mux_err_to_daemon(e)))?;
         return Ok(json!({ "resolved": true, "approvalId": approval_id }));
     }
 

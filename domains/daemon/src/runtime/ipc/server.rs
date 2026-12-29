@@ -1218,10 +1218,12 @@ async fn dispatch_daemon_namespace(
                 } else {
                     RpcPermissionDecision::AllowOnce
                 };
-                entry.send_rpc_raw(
-                    build_v1_permission_response_payload(approval_id, dec),
-                    conn_actor,
-                )?;
+                entry
+                    .send_rpc_raw(
+                        build_v1_permission_response_payload(approval_id, dec),
+                        conn_actor,
+                    )
+                    .map_err(crate::interactive::mux_err_to_daemon)?;
                 return Ok(json!({ "resolved": true }));
             }
 
@@ -1271,10 +1273,12 @@ async fn dispatch_daemon_namespace(
                 } else {
                     RpcPermissionDecision::Dismiss { reason }
                 };
-                entry.send_rpc_raw(
-                    build_v1_permission_response_payload(approval_id, dec),
-                    conn_actor,
-                )?;
+                entry
+                    .send_rpc_raw(
+                        build_v1_permission_response_payload(approval_id, dec),
+                        conn_actor,
+                    )
+                    .map_err(crate::interactive::mux_err_to_daemon)?;
                 return Ok(json!({ "resolved": true }));
             }
 
@@ -1321,13 +1325,15 @@ async fn dispatch_daemon_namespace(
                 && let Some((entry, "permission_response")) =
                     mgr.find_session_with_pending_interaction(approval_id).await
             {
-                entry.send_rpc_raw(
-                    build_v1_permission_response_payload(
-                        approval_id,
-                        RpcPermissionDecision::Revise { instruction },
-                    ),
-                    conn_actor,
-                )?;
+                entry
+                    .send_rpc_raw(
+                        build_v1_permission_response_payload(
+                            approval_id,
+                            RpcPermissionDecision::Revise { instruction },
+                        ),
+                        conn_actor,
+                    )
+                    .map_err(crate::interactive::mux_err_to_daemon)?;
                 return Ok(json!({ "resolved": true }));
             }
 
@@ -1716,8 +1722,14 @@ async fn handle_ipc_subscribe_session(
                 let (snap_epoch, snap_seq, interactive_snap) = match entry.snapshot().await {
                     Ok(s) => s,
                     Err(err) => {
-                        return send_res(out_queue, req_id, Err(daemon_error_to_jsonrpc(err)))
-                            .await;
+                        return send_res(
+                            out_queue,
+                            req_id,
+                            Err(daemon_error_to_jsonrpc(
+                                crate::interactive::mux_err_to_daemon(err),
+                            )),
+                        )
+                        .await;
                     }
                 };
                 let state_obj = &interactive_snap.state;
@@ -1829,6 +1841,18 @@ async fn handle_ipc_subscribe_session(
                                 }
                             }
                             Ok(SessionHubEvent::SessionClosed { .. }) => break,
+                            Ok(SessionHubEvent::SessionParked { updated_at_ms, .. }) => {
+                                if let Ok(bytes) = pi_rpc::jsonrpc::encode_notification_ndjson(
+                                    "session/parked",
+                                    &json!({
+                                        "sessionId": sid_arc.as_ref(),
+                                        "updatedAtMs": updated_at_ms,
+                                    }),
+                                ) {
+                                    let _ = out_clone.enqueue_raw(bytes, None).await;
+                                }
+                                break;
+                            }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 if let Ok((resync_epoch, resync_seq, resync_snap)) =
                                     entry_clone.snapshot().await
@@ -1990,7 +2014,8 @@ async fn handle_ipc_subscribe_session(
                                 break;
                             }
                         }
-                        Ok(SessionHubEvent::SessionClosed { .. }) => break,
+                        Ok(SessionHubEvent::SessionClosed { .. })
+                        | Ok(SessionHubEvent::SessionParked { .. }) => break,
                         Ok(SessionHubEvent::InteractionResolved { .. }) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             if let Ok(mut resync_snap) = host_clone
@@ -2157,7 +2182,7 @@ async fn dispatch_daemon_session_command(
                 let resp = entry
                     .send_rpc_command(payload, Duration::from_secs(30))
                     .await
-                    .map_err(daemon_error_to_rpc)?;
+                    .map_err(|e| daemon_error_to_rpc(crate::interactive::mux_err_to_daemon(e)))?;
                 if resp.get("success").and_then(Value::as_bool) == Some(false) {
                     let msg = resp
                         .get("error")
@@ -2228,7 +2253,7 @@ async fn dispatch_daemon_session_command(
                         Duration::from_secs(30),
                     )
                     .await
-                    .map_err(daemon_error_to_rpc)?;
+                    .map_err(|e| daemon_error_to_rpc(crate::interactive::mux_err_to_daemon(e)))?;
                 if resp.get("success").and_then(Value::as_bool) == Some(false) {
                     let msg = resp
                         .get("error")
@@ -2345,7 +2370,7 @@ async fn dispatch_daemon_session_command(
                 let resp = entry
                     .send_rpc_command(cmd_json, Duration::from_secs(30))
                     .await
-                    .map_err(daemon_error_to_rpc)?;
+                    .map_err(|e| daemon_error_to_rpc(crate::interactive::mux_err_to_daemon(e)))?;
                 if resp.get("success").and_then(Value::as_bool) == Some(false) {
                     let msg = resp
                         .get("error")

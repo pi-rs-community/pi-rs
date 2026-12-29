@@ -127,6 +127,12 @@ enum WriteCommand {
         pid: u32,
         reply: Reply<bool>,
     },
+    PromoteIsolated {
+        session_id: String,
+        new_storage_key: String,
+        updated_at_ms: i64,
+        reply: Reply<bool>,
+    },
     BarrierSync {
         reply: Reply<()>,
     },
@@ -374,6 +380,24 @@ impl SqliteWriterHandle {
         });
     }
 
+    pub(crate) async fn promote_isolated(
+        &self,
+        session_id: String,
+        new_storage_key: String,
+        updated_at_ms: i64,
+    ) -> Result<bool, HistoryError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCommand::PromoteIsolated {
+                session_id,
+                new_storage_key,
+                updated_at_ms,
+                reply: Reply::Async(tx),
+            })
+            .map_err(|_| writer_closed_err())?;
+        rx.await.map_err(|_| writer_closed_err())?
+    }
+
     pub(crate) async fn barrier_sync(&self) -> Result<(), HistoryError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -481,6 +505,7 @@ fn fail_command(cmd: WriteCommand, err: HistoryError) {
         WriteCommand::AcquireLease { reply, .. } => reply.send(Err(err)),
         WriteCommand::RenewLease { reply, .. } => reply.send(Err(err)),
         WriteCommand::ReleaseLease { reply, .. } => reply.send(Err(err)),
+        WriteCommand::PromoteIsolated { reply, .. } => reply.send(Err(err)),
         WriteCommand::BarrierSync { reply } => reply.send(Err(err)),
     }
 }
@@ -547,6 +572,15 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
             reply,
         } => match exec_release_lease(conn, &session_id, &holder_kind, &holder_id, pid) {
             Ok(released) => ok_reply(reply, released),
+            Err(err) => err_reply(reply, err),
+        },
+        WriteCommand::PromoteIsolated {
+            session_id,
+            new_storage_key,
+            updated_at_ms,
+            reply,
+        } => match exec_promote_isolated(conn, &session_id, &new_storage_key, updated_at_ms) {
+            Ok(promoted) => ok_reply(reply, promoted),
             Err(err) => err_reply(reply, err),
         },
         WriteCommand::BarrierSync { reply } => ok_reply(reply, ()),
@@ -903,6 +937,87 @@ fn exec_release_lease(
             params![session_id, holder_kind.as_str(), holder_id, pid],
         )
         .map_err(|err| sqlite_err("failed to release session_leases", err))?;
+    Ok(changed > 0)
+}
+
+fn exec_promote_isolated(
+    conn: &Connection,
+    session_id: &str,
+    new_storage_key: &str,
+    updated_at_ms: i64,
+) -> Result<bool, HistoryError> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT header_json, metadata_json FROM sessions WHERE session_id = ?1 LIMIT 1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| sqlite_err("failed to lookup session for promote_isolated", err))?;
+    let Some((header_json, metadata_json)) = row else {
+        return Ok(false);
+    };
+
+    let mut header_val: serde_json::Value = serde_json::from_str(&header_json).map_err(|err| {
+        HistoryError::InvalidPayload(format!("failed to parse header_json for promotion: {err}"))
+    })?;
+    if let Some(obj) = header_val.as_object_mut() {
+        let meta_entry = obj
+            .entry("metadata".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if !meta_entry.is_object() {
+            *meta_entry = serde_json::Value::Object(Default::default());
+        }
+        if let Some(meta_obj) = meta_entry.as_object_mut() {
+            meta_obj.insert(
+                "pi-rs.session-kind".to_owned(),
+                serde_json::Value::String("main".to_owned()),
+            );
+        }
+    }
+    let updated_header_json = serde_json::to_string(&header_val).map_err(|err| {
+        HistoryError::InvalidPayload(format!(
+            "failed to serialize header_json for promotion: {err}"
+        ))
+    })?;
+
+    let mut meta_val: serde_json::Value = metadata_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+    if !meta_val.is_object() {
+        meta_val = serde_json::Value::Object(Default::default());
+    }
+    if let Some(meta_obj) = meta_val.as_object_mut() {
+        meta_obj.insert(
+            "pi-rs.session-kind".to_owned(),
+            serde_json::Value::String("main".to_owned()),
+        );
+    }
+    let updated_metadata_json = serde_json::to_string(&meta_val).map_err(|err| {
+        HistoryError::InvalidPayload(format!(
+            "failed to serialize metadata_json for promotion: {err}"
+        ))
+    })?;
+
+    let changed = conn
+        .execute(
+            "UPDATE sessions
+             SET storage_key = ?2,
+                 isolated_parent_key = NULL,
+                 header_json = ?3,
+                 metadata_json = ?4,
+                 updated_at_ms = MAX(updated_at_ms, ?5)
+             WHERE session_id = ?1",
+            params![
+                session_id,
+                new_storage_key,
+                updated_header_json,
+                updated_metadata_json,
+                updated_at_ms
+            ],
+        )
+        .map_err(|err| sqlite_err("failed to promote isolated session", err))?;
     Ok(changed > 0)
 }
 

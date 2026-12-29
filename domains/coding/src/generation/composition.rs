@@ -729,6 +729,9 @@ impl GenerationComponents<'_> {
         resources.project_trusted = project_trusted && config.discover_prompt_resources;
         resources.load_context_files = config.discover_prompt_resources;
         resources.discover_prompt_files = config.discover_prompt_resources;
+        if let Some(prompt) = config.system_prompt.as_deref() {
+            resources.system_prompt = Some(prompt.to_owned());
+        }
 
         let background_tasks_enabled = self.background_tasks.is_some();
         let mut active_tools = initial_configured_tools(
