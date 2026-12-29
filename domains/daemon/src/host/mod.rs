@@ -234,6 +234,7 @@ pub struct DaemonSessionRunner {
     sqlite_lease_repo: Option<Arc<pi_coding::SqliteSessionRepo>>,
     owner_manager: SessionManager,
     guest_manager: SessionManager,
+    schedule_enabled: Option<bool>,
     idle_ttl: Duration,
     timer_ticker: Option<GlobalTimerTicker>,
     channel_driver: Option<Arc<ChannelPluginDriver>>,
@@ -502,6 +503,7 @@ impl DaemonSessionRunner {
             sqlite_lease_repo,
             owner_manager,
             guest_manager,
+            schedule_enabled: None,
             idle_ttl: DEFAULT_DAEMON_SESSION_IDLE_TTL,
             timer_ticker: None,
             channel_driver: None,
@@ -542,6 +544,11 @@ impl DaemonSessionRunner {
 
     pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
         self.idle_ttl = idle_ttl;
+        self
+    }
+
+    pub fn with_schedule_enabled(mut self, enabled: bool) -> Self {
+        self.schedule_enabled = Some(enabled);
         self
     }
 
@@ -1839,6 +1846,7 @@ impl DaemonSessionRunner {
             use_subagent_origin,
             settings: &self.settings,
             owner_config: &self.owner_config,
+            schedule_enabled: self.schedule_enabled,
             outbox: &self.outbox,
             worktrees: &self.worktrees,
             channel_driver: self.channel_driver.as_ref(),
@@ -2312,6 +2320,7 @@ struct GenerationOverlayParts<'a> {
     use_subagent_origin: bool,
     settings: &'a SettingsManager,
     owner_config: &'a Config,
+    schedule_enabled: Option<bool>,
     outbox: &'a DurableOutbox,
     worktrees: &'a ManagedWorktreeService,
     channel_driver: Option<&'a Arc<ChannelPluginDriver>>,
@@ -2336,7 +2345,9 @@ fn build_generation_overlay_from_parts(
     let effective_features = parts.owner_config.effective_features(effective_settings);
     let auto_resize_images = effective_settings.images.auto_resize;
     let has_hashline = effective_features.hashline;
-    let has_schedule = effective_features.schedule;
+    let has_schedule = parts
+        .schedule_enabled
+        .unwrap_or(effective_settings.features.schedule);
     let bash_options = BashToolOptions::new(
         effective_settings
             .shell_path

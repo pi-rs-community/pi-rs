@@ -279,7 +279,6 @@ impl Config {
             hashline: self.features.hashline && requested.hashline,
             memory: self.features.memory && requested.memory,
             subagents: self.features.subagents && requested.subagents,
-            schedule: self.features.schedule && requested.schedule,
             skills: self.features.skills && requested.skills,
             prompt_templates: self.features.prompt_templates && requested.prompt_templates,
             session_transfer: self.features.session_transfer && requested.session_transfer,

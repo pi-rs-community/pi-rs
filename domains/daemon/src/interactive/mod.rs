@@ -916,6 +916,7 @@ impl InteractiveSessionManager {
                 .with_workspace(&resolved.spec)
                 .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
         }
+        create_opts.generation_overlay = self.schedule_overlay(&config);
 
         let session = manager
             .create_session(create_opts)
@@ -1296,11 +1297,15 @@ impl InteractiveSessionManager {
             let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
             let rpc_ui = connection.ui_bridge();
             let permissions = self.build_permission_controller(&config, None, Arc::clone(&rpc_ui));
+            let open_opts = OpenSessionOptions {
+                generation_overlay: self.schedule_overlay(&config),
+                ..OpenSessionOptions::default()
+            };
             let manager =
                 self.build_session_manager(config, Arc::clone(&rpc_ui), Arc::clone(&permissions));
 
             let session = manager
-                .open_session(sum.id.clone(), OpenSessionOptions::default())
+                .open_session(sum.id.clone(), open_opts)
                 .await
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
@@ -1388,11 +1393,15 @@ impl InteractiveSessionManager {
         let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
         let rpc_ui = connection.ui_bridge();
         let permissions = self.build_permission_controller(&config, None, Arc::clone(&rpc_ui));
+        let open_opts = OpenSessionOptions {
+            generation_overlay: self.schedule_overlay(&config),
+            ..OpenSessionOptions::default()
+        };
         let manager =
             self.build_session_manager(config, Arc::clone(&rpc_ui), Arc::clone(&permissions));
 
         let session = manager
-            .open_session(&jsonl_path, OpenSessionOptions::default())
+            .open_session(&jsonl_path, open_opts)
             .await
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
@@ -2196,13 +2205,14 @@ impl InteractiveSessionManager {
         let (connection, rpc_sender, rpc_receiver) = RpcConnection::channel_pair();
         let rpc_ui = connection.ui_bridge();
         let permissions = self.build_permission_controller(&config, None, Arc::clone(&rpc_ui));
+        let open_opts = OpenSessionOptions {
+            generation_overlay: self.schedule_overlay(&config),
+            ..OpenSessionOptions::default()
+        };
         let manager =
             self.build_session_manager(config, Arc::clone(&rpc_ui), Arc::clone(&permissions));
         let new_session = manager
-            .open_session(
-                SessionSource::Opened(opened_fork),
-                OpenSessionOptions::default(),
-            )
+            .open_session(SessionSource::Opened(opened_fork), open_opts)
             .await
             .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
 
@@ -2681,6 +2691,26 @@ impl InteractiveSessionManager {
                 .with_approver(rpc_ui)
                 .with_fail_closed_without_ui(false),
         )
+    }
+
+    fn schedule_overlay(&self, config: &Config) -> pi::session::SessionGenerationOverlay {
+        let trusted = self
+            .project_trust
+            .evaluate_resource_access(&config.cwd)
+            .is_ok_and(|eval| matches!(eval, pi_coding::ProjectTrustEvaluation::Known(true)));
+        let loaded = self.settings.load(&config.settings_context(trusted));
+        if !loaded.effective().features.schedule {
+            return pi::session::SessionGenerationOverlay::default();
+        }
+        let options = pi_plugin_schedule::ScheduleOptions::new(
+            &config.cwd,
+            &config.agent_dir,
+            trusted,
+        )
+        .with_daemon_socket_probe(config.agent_dir.join("daemon").join("daemon.sock"));
+        pi::session::SessionGenerationOverlay::new().with_plugin(move || {
+            Arc::new(pi_plugin_schedule::SchedulePlugin::new(options.clone()))
+        })
     }
 
     fn build_session_manager(

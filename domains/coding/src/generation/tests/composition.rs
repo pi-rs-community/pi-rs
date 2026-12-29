@@ -356,11 +356,27 @@ fn tool_search_is_registered_inactive_without_mcp_and_can_be_selected_explicitly
 }
 
 #[test]
-fn product_runtime_registers_schedule_without_creating_storage() {
-    let directory = tempfile::tempdir().unwrap();
+fn coding_runtime_omits_schedule_and_tolerates_legacy_schedule_setting() {
+    let directory = tempfile::tempdir().expect("tempdir");
     let config = app_config(directory.path(), None);
-    let mut settings = GenerationSettings::default();
-    settings.values.features.schedule = true;
+    std::fs::create_dir_all(&config.agent_dir).expect("mkdir agent_dir");
+    std::fs::write(
+        config.agent_dir.join("settings.json"),
+        r#"{"features":{"schedule":true,"subagents":true}}"#,
+    )
+    .expect("write settings");
+    let manager = pi_settings::SettingsManager::new(&config.agent_dir);
+    let loaded = manager.load(&pi_settings::SettingsContext::new(&config.cwd, false));
+    assert!(
+        loaded.diagnostics().is_empty(),
+        "legacy features.schedule must not emit parse errors: {:?}",
+        loaded.diagnostics()
+    );
+
+    let settings = GenerationSettings {
+        values: loaded.effective().clone(),
+        ..GenerationSettings::default()
+    };
     let runtime = build_runtime_with_codex_credentials(
         &config,
         &settings,
@@ -371,9 +387,9 @@ fn product_runtime_registers_schedule_without_creating_storage() {
         Some(pi_wire_openai::CodexCredentials::default()),
     )
     .unwrap();
-    assert!(runtime.active_tools().iter().any(|tool| tool == "schedule"));
+    assert!(!runtime.active_tools().iter().any(|tool| tool == "schedule"));
     assert!(
-        runtime
+        !runtime
             .command_specs()
             .iter()
             .any(|command| command.name == "schedule")
@@ -1207,7 +1223,6 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
     empty_base_all_features.values.features.hashline = true;
     empty_base_all_features.values.features.subagents = true;
     empty_base_all_features.values.features.memory = true;
-    empty_base_all_features.values.features.schedule = true;
     let default_memory_runtime =
         build_runtime_with_first_party_memory(&config, &empty_base_all_features)
             .await
@@ -1229,7 +1244,6 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "skills_list",
             "skill_manage",
             "wiki_note_save",
-            "schedule",
         ]
     );
     assert!(
@@ -1274,7 +1288,6 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
             "skill_view",
             "skills_list",
             "skill_manage",
-            "schedule",
         ]
     );
     assert!(

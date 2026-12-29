@@ -27,12 +27,11 @@ const SUBAGENT_TOOLS: &[&str] = &[
 ];
 const SKILL_NAME: &str = "sdk-feature-skill";
 
-fn feature_values(features: &Features) -> [bool; 7] {
+fn feature_values(features: &Features) -> [bool; 6] {
     [
         features.hashline,
         features.memory,
         features.subagents,
-        features.schedule,
         features.skills,
         features.prompt_templates,
         features.session_transfer,
@@ -47,7 +46,6 @@ fn write_features(path: &Path, features: Features) {
             "hashline": features.hashline,
             "memory": features.memory,
             "subagents": features.subagents,
-            "schedule": features.schedule,
             "skills": features.skills,
             "promptTemplates": features.prompt_templates,
             "sessionTransfer": features.session_transfer,
@@ -145,7 +143,6 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
         (&["hashline_edit"][..], features.hashline),
         (MEMORY_TOOLS, features.memory),
         (SUBAGENT_TOOLS, features.subagents),
-        (&["schedule"][..], features.schedule),
     ] {
         for name in names {
             assert_eq!(tools.contains(*name), enabled, "registered tool {name}");
@@ -198,7 +195,6 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
             &["subagents:interrupt", "subagents:followup"][..],
             features.subagents,
         ),
-        (&["schedule"][..], features.schedule),
         (&["skill:sdk-feature-skill"][..], features.skills),
         (&["sdk-feature-prompt"][..], features.prompt_templates),
         (
@@ -216,7 +212,6 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
         ("memory-hermes", features.memory),
         ("subagents", features.subagents),
         ("session-transfer", features.session_transfer),
-        ("schedule", features.schedule),
     ];
     let plugins = catalog.plugin_order();
     let actual = plugins
@@ -282,13 +277,13 @@ async fn projected_prompt(session: &Session) -> String {
 
 #[test]
 fn features_default_and_all_enable_every_feature_and_none_disables_every_feature() {
-    assert_eq!(feature_values(&Features::default()), [true; 7]);
-    assert_eq!(feature_values(&Features::all()), [true; 7]);
-    assert_eq!(feature_values(&Features::none()), [false; 7]);
+    assert_eq!(feature_values(&Features::default()), [true; 6]);
+    assert_eq!(feature_values(&Features::all()), [true; 6]);
+    assert_eq!(feature_values(&Features::none()), [false; 6]);
     let root = tempfile::tempdir().unwrap();
     assert_eq!(
         feature_values(&fixture_config(root.path()).features),
-        [true; 7]
+        [true; 6]
     );
 }
 
@@ -348,10 +343,6 @@ async fn each_feature_can_be_enabled_without_enabling_the_others() {
         },
         Features {
             subagents: true,
-            ..Features::none()
-        },
-        Features {
-            schedule: true,
             ..Features::none()
         },
         Features {

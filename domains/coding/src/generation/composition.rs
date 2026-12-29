@@ -38,7 +38,6 @@ use pi_plugin_memory::{
     WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin, WikiMemoryStore, load_memory_profile,
 };
 use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
-use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_plugin_session_search::SessionSearchPlugin;
 use pi_plugin_session_transfer::SessionTransferPlugin;
 use pi_plugin_tool_search::ToolSearchPlugin;
@@ -73,7 +72,6 @@ enum FeatureToolActivation {
     SessionSearch,
     Skills,
     WikiMemory,
-    Schedule,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -91,12 +89,11 @@ impl FeatureToolActivation {
             Self::SessionSearch => features.memory,
             Self::Skills => features.skills && features.memory,
             Self::WikiMemory => memory.wiki_note_save,
-            Self::Schedule => features.schedule,
         }
     }
 }
 
-const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 16] = [
+const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 15] = [
     ("hashline_edit", FeatureToolActivation::Hashline),
     ("spawn_agent", FeatureToolActivation::Subagents),
     ("send_message", FeatureToolActivation::Subagents),
@@ -112,7 +109,6 @@ const FEATURE_DEFAULT_TOOLS: [(&str, FeatureToolActivation); 16] = [
     ("skills_list", FeatureToolActivation::Skills),
     ("skill_manage", FeatureToolActivation::Skills),
     (WIKI_NOTE_SAVE_TOOL_NAME, FeatureToolActivation::WikiMemory),
-    ("schedule", FeatureToolActivation::Schedule),
 ];
 
 fn is_ordinary_builtin_tool(name: &str, background_tasks_enabled: bool) -> bool {
@@ -576,13 +572,6 @@ impl GenerationComponents<'_> {
         }
         if features.session_transfer && !self.is_subagent {
             builder = builder.plugin_factory(SessionTransferPlugin::default);
-        }
-        if features.schedule && (!self.is_subagent || overlay_allows_any(&["schedule"])) {
-            builder = builder.plugin_factory({
-                let options = ScheduleOptions::new(&config.cwd, &config.agent_dir, project_trusted)
-                    .with_daemon_socket_probe(config.agent_dir.join("daemon").join("daemon.sock"));
-                move || SchedulePlugin::new(options.clone())
-            });
         }
         let coding_toolset = CodingToolset::new()
             .with_auto_resize_images(settings.values.images.auto_resize)

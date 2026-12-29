@@ -221,10 +221,9 @@ impl FeaturesPlugin {
     }
 }
 
-const LABELS: [&str; 7] = [
+const LABELS: [&str; 6] = [
     "Memory — persistent recall and session search",
     "Subagents — delegate work to other agents",
-    "Schedule — run tasks at scheduled times",
     "Skills — discover and invoke skills",
     "Prompt templates — reusable prompt commands",
     "Session transfer — export, import and share",
@@ -232,9 +231,9 @@ const LABELS: [&str; 7] = [
 ];
 
 struct FeaturesEditor {
-    initial: [bool; 7],
-    selected: [bool; 7],
-    allowed: [bool; 7],
+    initial: [bool; 6],
+    selected: [bool; 6],
+    allowed: [bool; 6],
     focused: usize,
     scope: SettingsScope,
     project_overrides: bool,
@@ -250,7 +249,6 @@ impl FeaturesEditor {
         let initial = [
             settings.memory,
             settings.subagents,
-            settings.schedule,
             settings.skills,
             settings.prompt_templates,
             settings.session_transfer,
@@ -262,7 +260,6 @@ impl FeaturesEditor {
             allowed: [
                 allowed.memory,
                 allowed.subagents,
-                allowed.schedule,
                 allowed.skills,
                 allowed.prompt_templates,
                 allowed.session_transfer,
@@ -282,11 +279,11 @@ impl FeaturesEditor {
         FeatureSettingsPatch {
             memory: changed(0),
             subagents: changed(1),
-            schedule: changed(2),
-            skills: changed(3),
-            prompt_templates: changed(4),
-            session_transfer: changed(5),
-            hashline: changed(6),
+            schedule: None,
+            skills: changed(2),
+            prompt_templates: changed(3),
+            session_transfer: changed(4),
+            hashline: changed(5),
         }
     }
 }

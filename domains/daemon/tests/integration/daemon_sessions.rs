@@ -671,10 +671,10 @@ async fn timer_wake_defers_for_approval_survives_idle_eviction_and_resumes_on_ow
     cfg.discover_extensions = false;
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
-    cfg.features.schedule = true;
 
     let base_runner = DaemonSessionRunner::new(cfg, store)
         .unwrap()
+        .with_schedule_enabled(true)
         .with_idle_ttl(Duration::ZERO);
     let ticker = GlobalTimerTicker::new(Arc::new(base_runner.timer_source()), inbox.clone());
     let runner = base_runner.with_timer_ticker(ticker.clone());
@@ -1283,9 +1283,10 @@ async fn entering_untrusted_repo_from_personal_home_does_not_inherit_project_tru
     cfg.discover_extensions = false;
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
-    cfg.features.schedule = true;
 
-    let runner = DaemonSessionRunner::new(cfg, store).unwrap();
+    let runner = DaemonSessionRunner::new(cfg, store)
+        .unwrap()
+        .with_schedule_enabled(true);
 
     inbox
         .admit(
@@ -1598,10 +1599,10 @@ async fn warm_cached_thread_denies_background_cron_creation_then_reopens_as_user
     cfg.discover_extensions = false;
     cfg.load_mcp_config = false;
     cfg.features = Features::none();
-    cfg.features.schedule = true;
 
     let runner = DaemonSessionRunner::new(cfg, store)
         .unwrap()
+        .with_schedule_enabled(true)
         .with_idle_ttl(std::time::Duration::from_secs(300));
 
     // 1. Background Alert on `owner_dm`: standing Cron creation MUST be hard-Denied with 0 PendingApprovals.

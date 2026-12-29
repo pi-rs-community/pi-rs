@@ -132,7 +132,6 @@ fn toggle_all(ui: &SelectionUi) {
         Toggle("Hashline"),
         Toggle("Memory"),
         Toggle("Subagents"),
-        Toggle("Schedule"),
         Toggle("Skills"),
         Toggle("Prompt templates"),
         Toggle("Session transfer"),
@@ -226,7 +225,6 @@ async fn selector_chooses_project_scope_and_patches_only_edited_flags() {
             hashline: false,
             memory: false,
             subagents: false,
-            schedule: false,
             skills: false,
             ..Features::all()
         },
@@ -282,7 +280,7 @@ async fn selector_cannot_enable_host_disabled_features_or_persist_them_as_overri
         serde_json::from_slice(&fs::read(pi.agent_dir().join("settings.json")).unwrap()).unwrap();
     assert_eq!(
         saved,
-        json!({"features": {"hashline":true, "memory":true, "subagents":false, "schedule":true, "skills":true, "promptTemplates":true, "sessionTransfer":true}})
+        json!({"features": {"hashline":true, "memory":true, "subagents":false, "skills":true, "promptTemplates":true, "sessionTransfer":true}})
     );
     assert!(ui.screens.lock().unwrap()[0][0].starts_with("[ ] Memory"));
     assert!(ui.screens.lock().unwrap()[0][0].contains("disabled by host"));

@@ -60,7 +60,7 @@ members = [
     "domains/coding/plugins/features/pi-plugin-codemode",
     "domains/coding/plugins/features/pi-plugin-session-transfer",
     "domains/coding/plugins/features/pi-plugin-memory-hermes",
-    "domains/coding/plugins/features/pi-plugin-schedule",
+    "domains/daemon/plugins/features/pi-plugin-schedule",
     "tests/cli-integration",
 ]
 resolver = "2"
@@ -172,7 +172,7 @@ pi-plugin-workspace = { path = "domains/coding/plugins/features/pi-plugin-worksp
 pi-plugin-codemode = { path = "domains/coding/plugins/features/pi-plugin-codemode" }
 pi-plugin-session-transfer = { path = "domains/coding/plugins/features/pi-plugin-session-transfer" }
 pi-plugin-memory-hermes = { path = "domains/coding/plugins/features/pi-plugin-memory-hermes" }
-pi-plugin-schedule = { path = "domains/coding/plugins/features/pi-plugin-schedule" }
+pi-plugin-schedule = { path = "domains/daemon/plugins/features/pi-plugin-schedule" }
 
 [profile.release]
 # Optimize release artifacts for binary size (`opt-level = "s"` + thin LTO, which

@@ -237,11 +237,12 @@ impl Plugin for DaemonSessionPlugin {
 
         if !is_dream && self.has_schedule {
             let dyn_schedule = DaemonDynamicScheduleTool::new(Arc::clone(&self.state))?;
-            context.register_tool_override(Arc::new(DaemonBoundTool::new(
+            context.register_tool(Arc::new(DaemonBoundTool::new(
                 Arc::new(dyn_schedule),
                 Arc::clone(&self.state),
                 PathArgMode::None,
-            )));
+            )))?;
+            context.register_tool_presenter(Arc::new(pi_plugin_schedule::SchedulePresenter));
         }
 
         Ok(())

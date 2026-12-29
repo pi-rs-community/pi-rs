@@ -101,8 +101,7 @@ pub fn jsonl_session_options_with_sync_policy(
 
 /// Returns an immutable [`pi::plugin::PresentationRegistry`] populated with all first-party
 /// built-in coding and feature tool presenters (`read`, `write`, `edit`, `hashline_edit`, `bash`,
-/// `powershell`, `grep`, `find`, `ls`, `codemode`, `schedule`, `tool_search`, and Hermes
-/// memory/skill tools).
+/// `powershell`, `grep`, `find`, `ls`, `codemode`, `tool_search`, and Hermes memory/skill tools).
 ///
 /// Live runtime generations register these automatically via each tool plugin; this helper
 /// lets standalone frontends, history viewers, benchmarks, and tests render coding tool cards
@@ -117,10 +116,6 @@ pub fn builtin_tool_presenters() -> pi::plugin::PresentationRegistry {
         (
             PluginId::new("codemode"),
             Arc::new(pi_plugin_codemode::CodemodePresenter) as Arc<dyn ToolPresenter>,
-        ),
-        (
-            PluginId::new("schedule"),
-            Arc::new(pi_plugin_schedule::SchedulePresenter),
         ),
         (
             PluginId::new("memory-hermes"),
