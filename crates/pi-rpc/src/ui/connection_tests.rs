@@ -1729,3 +1729,68 @@ async fn prompt_invalid_model_override_fails_without_mutating_permission_mode_or
         .unwrap();
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn prompt_runtime_model_failure_rolls_back_permission_mode_and_emits_no_change_event() {
+    let (connection, mut input, mut output) = connection(8192);
+    let bridge = connection.ui_bridge();
+    let (manager, session) = managed_with_turns(
+        bridge,
+        0,
+        vec![ScriptedTurn::Text("must not run".into())],
+        None,
+    )
+    .await;
+
+    let permissions = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        pi_agent::permissions::OwnerPermissionMode::Default,
+        pi_agent::permissions::PermissionRuleSet::default(),
+    ));
+    let running = tokio::spawn(crate::rpc::run_connection_with_options(
+        session.clone(),
+        export_html,
+        connection,
+        std::future::pending::<()>(),
+        Some(permissions.clone()),
+    ));
+
+    // Close the session so `set_thinking_level` fails at runtime after upfront validation passes.
+    session.close().await.unwrap();
+
+    input
+        .write_all(
+            b"{\"id\":\"p-rt-fail\",\"type\":\"prompt\",\"message\":\"should rollback\",\"permissionMode\":\"bypass\",\"thinkingLevel\":\"high\"}\n",
+        )
+        .await
+        .unwrap();
+
+    let mut emitted_perm_change = false;
+    loop {
+        let frame = record(&mut output).await;
+        if frame["type"] == "permission_mode_changed" {
+            emitted_perm_change = true;
+        }
+        if frame["type"] == "response" && frame["id"] == "p-rt-fail" {
+            assert_eq!(frame["success"], false);
+            break;
+        }
+    }
+
+    assert_eq!(
+        permissions.mode(),
+        pi_agent::permissions::OwnerPermissionMode::Default,
+        "runtime override failure must roll back permissionMode to Default"
+    );
+    assert!(
+        !emitted_perm_change,
+        "failed prompt override must not emit permission_mode_changed"
+    );
+
+    input.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    manager.shutdown().await.unwrap();
+}

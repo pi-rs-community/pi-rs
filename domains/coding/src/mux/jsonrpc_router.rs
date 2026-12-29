@@ -833,6 +833,12 @@ impl CodingMuxDispatcher {
             pi_rpc::schema::RpcCommand::AddPermissionRule { persist: true, .. }
                 | pi_rpc::schema::RpcCommand::RemovePermissionRule { persist: true, .. }
         );
+        if persist_rule_change && !self.trust.is_local_trusted() {
+            return Err(JsonRpcError::new(
+                JsonRpcErrorCode::PermissionDenied,
+                "persisted permission rule mutations require a local trusted connection",
+            ));
+        }
         let resp = entry
             .send_rpc_command(cmd_json, MUX_RPC_COMMAND_TIMEOUT)
             .await
@@ -845,6 +851,7 @@ impl CodingMuxDispatcher {
             return Err(JsonRpcError::new(JsonRpcErrorCode::InternalError, msg));
         }
         if persist_rule_change {
+            self.pool.sync_watcher_settings_stamp();
             self.pool
                 .notify_catalog_changed(vec![super::CatalogKind::Config], None, Some(target_id))
                 .await;
@@ -922,6 +929,9 @@ impl CodingMuxDispatcher {
                             });
                             if let Some(dir) = event.cwd {
                                 params["cwd"] = json!(dir.to_string_lossy());
+                            }
+                            if !event.parked_session_ids.is_empty() {
+                                params["parkedSessionIds"] = json!(event.parked_session_ids);
                             }
                             if let Ok(bytes) =
                                 encode_notification_ndjson("catalog/changed", &params)

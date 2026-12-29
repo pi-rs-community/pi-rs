@@ -59,6 +59,7 @@ pub struct CatalogChangedEvent {
     pub kinds: Vec<CatalogKind>,
     pub cwd: Option<PathBuf>,
     pub revision: u64,
+    pub parked_session_ids: Vec<String>,
 }
 
 enum WatcherCmd {
@@ -66,6 +67,7 @@ enum WatcherCmd {
         cwd: PathBuf,
         extra_dirs: Vec<PathBuf>,
     },
+    SyncGlobalSettingsStamp,
     Shutdown,
 }
 
@@ -116,6 +118,13 @@ impl CatalogWatcher {
         let _ = self
             .cmd_tx
             .send(WatcherCmd::RegisterWorkspace { cwd, extra_dirs });
+    }
+
+    /// Updates the watcher's baseline `FileStamp` for `<agent_dir>/settings.json` after an
+    /// internal write-through mutation so the delayed OS event does not echo back as an
+    /// external edit.
+    pub(crate) fn sync_global_settings_stamp(&self) {
+        let _ = self.cmd_tx.send(WatcherCmd::SyncGlobalSettingsStamp);
     }
 
     pub(crate) fn watched_dir_count(&self) -> usize {
@@ -274,12 +283,37 @@ impl WatcherState {
             if canon_extra == self.agent_dir || canon_extra == canon_dot_pi {
                 continue;
             }
+            if self
+                .watched_dirs
+                .get(&canon_extra)
+                .is_some_and(|roles| roles.contains(&DirRole::Commands(None)))
+            {
+                continue;
+            }
             let scope = if canon_extra.starts_with(&self.agent_dir) {
                 None
             } else {
                 Some(entry.canonical_cwd.clone())
             };
-            collect_non_recursive_command_dirs(&canon_extra, scope, &mut seen_inodes, &mut desired);
+            let is_container_root = canon_extra
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| matches!(name, "skills" | "prompts"));
+            if is_container_root {
+                collect_non_recursive_command_dirs(
+                    &canon_extra,
+                    scope,
+                    &mut seen_inodes,
+                    &mut desired,
+                );
+            } else if canon_extra.is_dir() {
+                if let Some(inode) = dir_inode_key(&canon_extra)
+                    && !seen_inodes.insert(inode)
+                {
+                    continue;
+                }
+                desired.push((canon_extra, DirRole::Commands(scope)));
+            }
         }
 
         let old_ws = std::mem::take(&mut entry.watched_entries);
@@ -507,6 +541,13 @@ impl WatcherState {
         map
     }
 
+    fn sync_global_settings_stamp(&mut self) {
+        let settings_path = self.agent_dir.join("settings.json");
+        let stamp = FileStamp::of(&settings_path);
+        self.model_stamps.insert(settings_path.clone(), stamp);
+        self.config_stamps.insert(settings_path, stamp);
+    }
+
     fn verify_and_update_stamps(
         &mut self,
         cwd: Option<&Path>,
@@ -606,6 +647,9 @@ async fn run_watcher_actor<F, Fut>(
                 match cmd {
                     Some(WatcherCmd::RegisterWorkspace { cwd, extra_dirs }) => {
                         state.register_workspace(cwd, extra_dirs);
+                    }
+                    Some(WatcherCmd::SyncGlobalSettingsStamp) => {
+                        state.sync_global_settings_stamp();
                     }
                     Some(WatcherCmd::Shutdown) | None => break,
                 }
@@ -737,6 +781,42 @@ mod tests {
         assert_eq!(
             state.watch_mutations, after_first,
             "refresh_global_watches with unchanged dirs must not unwatch/re-watch agent_dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_workspace_watches_does_not_mis_scope_global_symlinked_skill_or_watch_child_subdirs() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        let proj = dir.path().join("proj");
+        let ext_skill = dir.path().join("skillshare/ext-skill");
+        std::fs::create_dir_all(agent.join("skills")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(ext_skill.join("references")).unwrap();
+        std::fs::write(ext_skill.join("SKILL.md"), "---\nname: ext-skill\n---\nbody\n").unwrap();
+        symlink(&ext_skill, agent.join("skills/ext-skill")).unwrap();
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut state = WatcherState::new(agent.clone(), None, count);
+        state.register_workspace(proj.clone(), vec![ext_skill.clone()]);
+
+        let canon_ext = std::fs::canonicalize(&ext_skill).unwrap();
+        let canon_refs = std::fs::canonicalize(ext_skill.join("references")).unwrap();
+        let roles = state
+            .watched_dirs
+            .get(&canon_ext)
+            .expect("global symlinked skill must remain watched");
+        assert_eq!(
+            roles,
+            &vec![DirRole::Commands(None)],
+            "global symlinked skill must NOT gain project-scoped DirRole::Commands(Some(proj))"
+        );
+        assert!(
+            !state.watched_dirs.contains_key(&canon_refs),
+            "leaf skill references/ subdir must NOT be added to watched_dirs"
         );
     }
 }

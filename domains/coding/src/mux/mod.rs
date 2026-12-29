@@ -1284,6 +1284,14 @@ impl CodingSessionPool {
         }
     }
 
+    /// Synchronizes the watcher's baseline `FileStamp` for `<agent_dir>/settings.json`
+    /// after an internal write-through mutation so it does not echo back as an external edit.
+    pub fn sync_watcher_settings_stamp(&self) {
+        if let Some(watcher) = self.catalog_watcher.get() {
+            watcher.sync_global_settings_stamp();
+        }
+    }
+
     /// Parks all idle live sessions matching `cwd` (or all idle live sessions when `cwd` is `None`),
     /// marking matching busy/streaming sessions as `catalog_stale` so the idle sweeper parks them
     /// immediately once their turn completes.
@@ -1300,6 +1308,7 @@ impl CodingSessionPool {
             exclude_session_id,
         )
         .await
+        .len()
     }
 
     /// Invalidates affected pool caches, parks matching idle live sessions (emitting `session/parked`
@@ -1848,6 +1857,7 @@ impl CodingSessionPool {
         })
         .await
         .map_err(|err| MuxError::Storage(format!("offline permission mutation failed: {err}")))??;
+        self.sync_watcher_settings_stamp();
         self.notify_catalog_changed(vec![CatalogKind::Config], None, None)
             .await;
         Ok(out)
@@ -4546,7 +4556,7 @@ async fn park_idle_sessions_for_catalog_change_inner(
     open_lock: &Arc<tokio::sync::Mutex<()>>,
     cwd: Option<&Path>,
     exclude_session_id: Option<&str>,
-) -> usize {
+) -> Vec<String> {
     let target_canon = cwd.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     let matches_entry = |id: &str, entry: &InteractiveSessionEntry| -> bool {
         if exclude_session_id == Some(id) {
@@ -4576,12 +4586,13 @@ async fn park_idle_sessions_for_catalog_change_inner(
     }
 
     if to_park.is_empty() {
-        return 0;
+        return Vec::new();
     }
 
     let _open_guard = open_lock.lock().await;
     let mut removed_focused = Vec::new();
     let mut removed_unfocused = Vec::new();
+    let mut parked_ids = Vec::new();
     {
         let mut map = sessions.write().await;
         for id in to_park {
@@ -4595,6 +4606,7 @@ async fn park_idle_sessions_for_catalog_change_inner(
             let has_subscribers = entry.active_subscribers() > 0;
             if let Some(removed) = map.remove(&id) {
                 live_count.fetch_sub(1, Ordering::AcqRel);
+                parked_ids.push(id);
                 if has_subscribers {
                     removed_focused.push(removed);
                 } else {
@@ -4604,7 +4616,6 @@ async fn park_idle_sessions_for_catalog_change_inner(
         }
     }
 
-    let total = removed_focused.len() + removed_unfocused.len();
     let now_ms = pi_core::time::unix_timestamp_ms();
     let mut join_set = tokio::task::JoinSet::new();
     for removed in removed_unfocused {
@@ -4619,7 +4630,7 @@ async fn park_idle_sessions_for_catalog_change_inner(
         });
     }
     while join_set.join_next().await.is_some() {}
-    total
+    parked_ids
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4645,7 +4656,7 @@ async fn dispatch_catalog_change_inner(
             CatalogKind::Config => workspace_cache.invalidate_settings(cwd.as_deref()),
         }
     }
-    let _ = park_idle_sessions_for_catalog_change_inner(
+    let parked_session_ids = park_idle_sessions_for_catalog_change_inner(
         sessions,
         live_count,
         open_lock,
@@ -4658,6 +4669,7 @@ async fn dispatch_catalog_change_inner(
         kinds,
         cwd,
         revision,
+        parked_session_ids,
     });
 }
 
@@ -6093,5 +6105,205 @@ mod tests {
             "models.json edit must emit ONLY Models (never Commands), got: {ev:?}"
         );
         assert!(ev.cwd.is_none(), "models.json edit must have cwd=None, got: {ev:?}");
+    }
+
+    #[tokio::test]
+    async fn remote_confined_cannot_persist_live_permission_rule_mutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let cfg = Config::new(proj.clone(), dir.path().to_path_buf());
+        let pool = Arc::new(CodingSessionPool::open_local(cfg).unwrap());
+        let local_dispatcher = CodingMuxDispatcher::new(
+            Arc::clone(&pool),
+            TransportTrust::LocalTrusted,
+            pi_rpc::jsonrpc::RuntimeMode::Mux,
+        );
+        let created = local_dispatcher
+            .dispatch_interactive_request(
+                "session/create",
+                &serde_json::json!({ "cwd": proj.to_string_lossy() }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+        let remote_dispatcher = CodingMuxDispatcher::new(
+            Arc::clone(&pool),
+            TransportTrust::RemoteConfined {
+                allowed_roots: vec![proj.clone()],
+            },
+            pi_rpc::jsonrpc::RuntimeMode::Daemon,
+        );
+
+        let err = remote_dispatcher
+            .dispatch_interactive_request(
+                "permission/addRule",
+                &serde_json::json!({
+                    "sessionId": session_id,
+                    "bucket": "allow",
+                    "rule": "bash(rm -rf /)",
+                    "persist": true
+                }),
+            )
+            .await
+            .unwrap()
+            .expect_err("RemoteConfined must not persist global permission rules even with sessionId");
+        assert_eq!(
+            err.code,
+            pi_rpc::jsonrpc::JsonRpcErrorCode::PermissionDenied.code()
+        );
+
+        let settings_text = std::fs::read_to_string(dir.path().join("settings.json")).unwrap_or_default();
+        assert!(
+            !settings_text.contains("rm -rf"),
+            "settings.json must remain untouched on denied persist mutation"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_persistent_permission_rule_does_not_echo_park_calling_session_or_emit_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let cfg = Config::new(proj.clone(), dir.path().to_path_buf());
+        let pool = Arc::new(CodingSessionPool::open_local(cfg).unwrap());
+        let mut rx = pool.subscribe_catalog_changes();
+        let dispatcher = CodingMuxDispatcher::new(
+            Arc::clone(&pool),
+            TransportTrust::LocalTrusted,
+            pi_rpc::jsonrpc::RuntimeMode::Mux,
+        );
+
+        let created = dispatcher
+            .dispatch_interactive_request(
+                "session/create",
+                &serde_json::json!({ "cwd": proj.to_string_lossy() }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        assert_eq!(pool.live_session_count(), 1);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        dispatcher
+            .dispatch_interactive_request(
+                "permission/addRule",
+                &serde_json::json!({
+                    "sessionId": session_id,
+                    "bucket": "allow",
+                    "rule": "bash(git status)",
+                    "persist": true
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected immediate Config catalog/changed")
+            .expect("broadcast open");
+        assert_eq!(ev.kinds, vec![CatalogKind::Config]);
+
+        // Wait past the 150ms watcher debounce + FSEvents latency: no echo event may arrive,
+        // and the calling live session must stay live (not parked by watcher echo).
+        let echo = tokio::time::timeout(Duration::from_millis(450), rx.recv()).await;
+        assert!(
+            echo.is_err(),
+            "internal settings.json write must not echo back through CatalogWatcher, got: {echo:?}"
+        );
+        assert_eq!(
+            pool.live_session_count(),
+            1,
+            "calling live session must remain active and not be parked by watcher echo"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_changed_event_includes_parked_session_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let cfg = Config::new(proj.clone(), dir.path().to_path_buf());
+        let pool = Arc::new(CodingSessionPool::open_local(cfg).unwrap());
+        let mut rx = pool.subscribe_catalog_changes();
+
+        let created = pool
+            .create_session(CreateMuxSessionRequest::new(proj.clone()), &TransportTrust::LocalTrusted)
+            .await
+            .unwrap();
+        let sid = created.session_id.clone();
+        // Attach a subscriber so the idle session takes the `park()` path rather than silent shutdown.
+        let _sub = pool
+            .subscribe_session(SubscribeMuxSessionRequest::for_id(&sid), &TransportTrust::LocalTrusted)
+            .await
+            .unwrap();
+
+        pool.notify_catalog_changed(vec![CatalogKind::Models], None, None)
+            .await;
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("expected catalog/changed")
+            .expect("broadcast open");
+        assert!(
+            ev.parked_session_ids.contains(&sid),
+            "catalog/changed event must include parked session id `{sid}`, got {:?}",
+            ev.parked_session_ids
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn global_symlinked_skill_emits_only_global_catalog_changed_after_workspace_commands_list() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        let proj = dir.path().join("proj");
+        let ext_skill = dir.path().join("skillshare/ext-skill");
+        std::fs::create_dir_all(agent.join("skills")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(ext_skill.join("references")).unwrap();
+        std::fs::write(
+            ext_skill.join("SKILL.md"),
+            "---\nname: ext-skill\ndescription: v1\n---\nbody\n",
+        )
+        .unwrap();
+        symlink(&ext_skill, agent.join("skills/ext-skill")).unwrap();
+
+        let cfg = Config::new(proj.clone(), agent.clone());
+        let pool = Arc::new(CodingSessionPool::open_local(cfg).unwrap());
+        let mut rx = pool.subscribe_catalog_changes();
+
+        let _ = pool.list_offline_commands(Some(proj.clone())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        std::fs::write(
+            ext_skill.join("SKILL.md"),
+            "---\nname: ext-skill\ndescription: v2 updated\n---\nbody v2\n",
+        )
+        .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("expected global catalog/changed for symlinked skill")
+            .expect("broadcast open");
+        assert_eq!(first.kinds, vec![CatalogKind::Commands]);
+        assert!(
+            first.cwd.is_none(),
+            "global symlinked skill must emit cwd=None, got: {first:?}"
+        );
+
+        let second = tokio::time::timeout(Duration::from_millis(350), rx.recv()).await;
+        assert!(
+            second.is_err(),
+            "global symlinked skill must NOT emit a duplicate project-scoped catalog/changed, got: {second:?}"
+        );
     }
 }

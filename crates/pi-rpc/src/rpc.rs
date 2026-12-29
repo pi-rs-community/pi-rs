@@ -1574,59 +1574,80 @@ async fn apply_prompt_sticky_overrides(
         None
     };
 
-    // 2. Apply in dependency order: permissionMode -> model -> thinkingLevel.
-    if let (Some(mode), Some(ctrl)) = (permission_mode, permissions) {
+    // 2. Apply in dependency order (permissionMode -> model -> thinkingLevel) with
+    // full rollback and deferred notification so runtime failures never leave partial
+    // mutations or emit spurious `permissionModeChanged` events.
+    let applied_permission = if let (Some(mode), Some(ctrl)) = (permission_mode, permissions) {
         let previous = ctrl.set_mode(mode);
-        if previous != mode
-            && let Some(output) = event_output
-        {
-            if output.protocol_mode() == crate::v1_compat::RpcProtocolMode::JsonRpc {
-                if let Some(b) = ui_bridge {
-                    let _ = b.drain_pending_events();
-                }
-                let (sid, epoch, seq) = ui_bridge.map_or_else(
-                    || (Arc::from(session.id()), 0, 0),
-                    |b| b.current_session_identity_and_next_seq(),
-                );
-                if let Ok(bytes) = crate::jsonrpc::encode_notification_ndjson(
-                    "session/permissionModeChanged",
-                    &json!({
-                        "sessionId": sid,
-                        "epoch": epoch,
-                        "seq": seq,
-                        "mode": mode.as_str(),
-                        "previousMode": previous.as_str(),
-                    }),
-                ) {
-                    let _ = output.enqueue_raw_nowait(bytes);
-                }
-            } else {
-                let _ = output.enqueue(json!({
-                    "type": "permission_mode_changed",
-                    "mode": mode.as_str(),
-                    "previousMode": previous.as_str(),
-                }));
-            }
-        }
-    }
+        Some((ctrl, previous, mode))
+    } else {
+        None
+    };
 
+    let mut applied_previous_model = None;
     if let Some((provider, model_id)) = resolved_model {
         let current = session.snapshot().agent;
         if current.provider_id != provider || current.model_id != model_id {
-            session
+            if let Err(error) = session
                 .config()
                 .set_model_with_hooks(provider, model_id)
                 .await
-                .map_err(|error| error.to_string())?;
+            {
+                if let Some((ctrl, previous, _)) = applied_permission {
+                    ctrl.set_mode(previous);
+                }
+                return Err(error.to_string());
+            }
+            applied_previous_model = Some((current.provider_id, current.model_id));
         }
     }
 
-    if let Some(level) = thinking_level {
-        session
-            .config()
-            .set_thinking_level(level)
-            .await
-            .map_err(|error| error.to_string())?;
+    if let Some(level) = thinking_level
+        && let Err(error) = session.config().set_thinking_level(level).await
+    {
+        if let Some((ctrl, previous, _)) = applied_permission {
+            ctrl.set_mode(previous);
+        }
+        if let Some((prev_provider, prev_model_id)) = applied_previous_model {
+            let _ = session
+                .config()
+                .set_model_with_hooks(prev_provider, prev_model_id)
+                .await;
+        }
+        return Err(error.to_string());
+    }
+
+    if let Some((_, previous, mode)) = applied_permission
+        && previous != mode
+        && let Some(output) = event_output
+    {
+        if output.protocol_mode() == crate::v1_compat::RpcProtocolMode::JsonRpc {
+            if let Some(b) = ui_bridge {
+                let _ = b.drain_pending_events();
+            }
+            let (sid, epoch, seq) = ui_bridge.map_or_else(
+                || (Arc::from(session.id()), 0, 0),
+                |b| b.current_session_identity_and_next_seq(),
+            );
+            if let Ok(bytes) = crate::jsonrpc::encode_notification_ndjson(
+                "session/permissionModeChanged",
+                &json!({
+                    "sessionId": sid,
+                    "epoch": epoch,
+                    "seq": seq,
+                    "mode": mode.as_str(),
+                    "previousMode": previous.as_str(),
+                }),
+            ) {
+                let _ = output.enqueue_raw_nowait(bytes);
+            }
+        } else {
+            let _ = output.enqueue(json!({
+                "type": "permission_mode_changed",
+                "mode": mode.as_str(),
+                "previousMode": previous.as_str(),
+            }));
+        }
     }
 
     Ok(())
