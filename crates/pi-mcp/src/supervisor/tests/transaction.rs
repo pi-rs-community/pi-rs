@@ -10,19 +10,19 @@ async fn invoke(inventory: &ConnectionInventory) {
         vec![],
     )
     .unwrap();
-    let (_, registry) = pi_contract::RegistriesBuilder::new()
+    let (_, registry) = pi_plugin::RegistriesBuilder::new()
         .register_plugins(vec![pool.plugin()])
         .unwrap();
     let tool = registry.tool("mcp__server__echo").unwrap();
     let result = tool
         .execute(
-            pi_contract::ToolContext::standalone(pi_core::AbortHandle::new().1),
+            pi_plugin::ToolContext::standalone(pi_core::AbortHandle::new().1),
             "call".into(),
             Arc::from(
                 serde_json::value::to_raw_value(&json!({}))
                     .expect("test arguments serialize as JSON"),
             ),
-            pi_contract::ToolUpdateSink::channel().0,
+            pi_plugin::ToolUpdateSink::channel().0,
         )
         .await
         .unwrap();

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 
 struct ConfiguredPlugin(String);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ConfiguredPlugin {
     type Options = String;
 
@@ -19,7 +19,7 @@ impl Plugin for ConfiguredPlugin {
 
 struct HostPlugin;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for HostPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("host")

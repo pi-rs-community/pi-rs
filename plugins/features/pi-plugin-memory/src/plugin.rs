@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, InputContext, InputEvent, InputPatch, NoticeLevel, Plugin, PluginError,
     PrepareError, RegisterContext, SessionCompactEvent, SessionExecutionOrigin,
@@ -387,13 +387,13 @@ impl WikiMemoryPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for WikiMemoryPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(WIKI_MEMORY_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         if self.store.config().allow_online_inbox_notes {
             context.register_tool(Arc::new(WikiNoteSaveTool::new(Arc::clone(&self.store))))?;
         }
@@ -619,7 +619,7 @@ mod tests {
     use super::*;
     use crate::config::WikiMemoryConfig;
     use crate::inbox_notes::save_inbox_note;
-    use pi_contract::{
+    use pi_plugin::{
         AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver,
     };
     use pi_core::{

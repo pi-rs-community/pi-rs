@@ -6,7 +6,7 @@
 use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::sync::{Arc, Mutex};
 
-use pi_contract::EphemeralCompactionOptions;
+use pi_plugin::EphemeralCompactionOptions;
 use pi_core::{
     AbortSignal, AgentContext, ContentBlock, CustomMessageContent, Message, ModelSelection,
     StopReason, ThinkingLevel, Usage, UserMessage,

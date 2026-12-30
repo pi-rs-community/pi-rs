@@ -1,4 +1,4 @@
-use pi_contract::{ToolResult, ToolResultPatch};
+use pi_plugin::{ToolResult, ToolResultPatch};
 use pi_core::json::parse_raw_value;
 
 #[test]

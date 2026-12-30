@@ -1,4 +1,4 @@
-use pi_contract::PresentationMode;
+use pi_plugin::PresentationMode;
 
 use pi_cli::test_support::Cli;
 use pi_cli::test_support::{CliMode, finish_run};

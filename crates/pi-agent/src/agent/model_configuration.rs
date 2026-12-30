@@ -46,7 +46,7 @@ impl AgentTurnControl for LiveModelTurnControl {
     async fn dispatch_turn_end(
         &self,
         run_id: RunId,
-        event: pi_contract::TurnEndEvent,
+        event: pi_plugin::TurnEndEvent,
         signal: AbortSignal,
     ) -> Result<bool, AgentTurnControlError> {
         self.previous.dispatch_turn_end(run_id, event, signal).await

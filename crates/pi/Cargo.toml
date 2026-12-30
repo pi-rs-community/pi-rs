@@ -34,7 +34,7 @@ futures.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
 pi-macros.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-wire-anthropic = { workspace = true, optional = true }
 pi-wire-cloud = { workspace = true, optional = true }
 pi-wire-openai = { workspace = true, optional = true }

@@ -189,7 +189,7 @@ impl pi_provider_core::ProviderPlugin for PayloadHook {
         &self,
         _: pi_provider_core::ProviderPluginContext,
         event: pi_provider_core::BeforeProviderRequestEvent,
-    ) -> Result<Option<Arc<RawValue>>, pi_contract::PluginError> {
+    ) -> Result<Option<Arc<RawValue>>, pi_plugin::PluginError> {
         let mut payload = value(&event.payload);
         assert!(payload.get("max_output_tokens").is_none());
         payload["max_output_tokens"] = json!(77);

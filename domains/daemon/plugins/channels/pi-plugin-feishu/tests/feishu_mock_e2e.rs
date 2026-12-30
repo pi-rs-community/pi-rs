@@ -38,7 +38,7 @@ use base64::Engine as _;
 use futures::stream;
 use pi_channel_sdk::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory};
 use pi_coding::{Config, Features};
-use pi_contract::PrepareContext;
+use pi_plugin::PrepareContext;
 use pi_daemon::{
     DaemonIpcClient, DaemonRuntime, DaemonRuntimeConfig, DaemonSessionHost, DaemonSessionRunner,
     DaemonStore, DurableInbox, DurableOutbox, OwnerPermissionMode, PairingService,

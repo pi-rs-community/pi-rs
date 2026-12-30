@@ -3,7 +3,7 @@ use super::context::ContextActivation;
 use super::{Generation, ShellExecutionOptions};
 use crate::{AgentMessage, SessionEntry, SessionError, next_unique_id, now_ms};
 use async_trait::async_trait;
-use pi_contract::{UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest};
+use pi_plugin::{UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest};
 use pi_core::AbortHandle;
 use pi_shell::{ShellChunk, ShellError, ShellRequest, ShellResult};
 use std::path::{Path, PathBuf};

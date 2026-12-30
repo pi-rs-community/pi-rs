@@ -352,7 +352,7 @@ pub fn render_stock_tool_item(
                 Err(err) => serde_json::json!({ "error": err }),
             });
         let preferences = app.host.ui_settings.presentation_preferences();
-        let pres_ctx = pi_contract::ToolPresentationContext {
+        let pres_ctx = pi_plugin::ToolPresentationContext {
             tool_call_id: id,
             tool_name: name,
             args: &parsed_args,
@@ -374,7 +374,7 @@ pub fn render_stock_tool_item(
         };
         if let Some(mut doc) = app.host.presenters.present_tool(&pres_ctx) {
             if unframed {
-                doc.frame = pi_contract::FrameStyle::Plain;
+                doc.frame = pi_plugin::FrameStyle::Plain;
                 doc.icon = None;
             }
             let scroll_spec = if expanded && !unframed {
@@ -515,7 +515,7 @@ pub fn render_stock_custom_message_item(
         .unwrap_or("custom");
     if app.host.presenters.has_message_presenter(custom_type) {
         let preferences = app.host.ui_settings.presentation_preferences();
-        let pres_ctx = pi_contract::MessagePresentationContext {
+        let pres_ctx = pi_plugin::MessagePresentationContext {
             custom_type,
             entry,
             fallback,
@@ -1064,7 +1064,7 @@ pub fn transcript_item_lines(
     working_elapsed_seconds: u64,
 ) -> Vec<Line<'static>> {
     let mut app = crate::model::state::App::for_test();
-    app.host.presenters = std::sync::Arc::new(pi_contract::PresentationRegistry::default());
+    app.host.presenters = std::sync::Arc::new(pi_plugin::PresentationRegistry::default());
     app.transcript.items.clear();
     app.transcript.items.push(item.clone());
     app.viewport.animation_frame = animation_frame;

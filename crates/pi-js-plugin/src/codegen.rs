@@ -500,7 +500,7 @@ mod tests {
         JsGenerationRequest, JsHookBatchInvocation, JsInvocation, JsInvocationKind,
         JsProjectTrustDecision, JsProjectTrustOutcome, JsProjectTrustRequest,
     };
-    use pi_contract::PresentationMode;
+    use pi_plugin::PresentationMode;
     use std::collections::BTreeSet;
 
     fn schema_property_keys<T: JsonSchema>() -> BTreeSet<String> {

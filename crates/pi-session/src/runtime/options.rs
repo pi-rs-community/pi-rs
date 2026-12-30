@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use globset::GlobBuilder;
 use pi_agent::PiRuntime;
-use pi_contract::ScopedModel;
+use pi_plugin::ScopedModel;
 use pi_core::{ModelId, ModelSelection, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use serde_json::value::RawValue;
 
@@ -1085,7 +1085,7 @@ mod tests {
             fn register(
                 &self,
                 context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-            ) -> pi_contract::Result<()> {
+            ) -> pi_plugin::Result<()> {
                 let mut model = ModelSpec::new("scripted", "sparse", "Sparse", "test");
                 model.reasoning = true;
                 for level in ["minimal", "low", "medium"] {

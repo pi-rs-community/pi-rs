@@ -4,7 +4,7 @@ use std::time::Instant;
 use pi_channel_sdk::{
     ChannelDeliveryError, ChannelLogLevel, LiveProgressTarget, RunProgressStage, RunProgressView,
 };
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use serde_json::json;
 
 use super::cardkit::{is_cardkit_permission_error, resolve_destination, serialize_card_json};

@@ -9,7 +9,7 @@ use crate::support::{
     truncate_lines_by_bytes,
 };
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,
@@ -90,12 +90,12 @@ impl ToolPresenter for LsPresenter {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for LsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("ls-tool")
     }
-    fn register(&self, c: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         c.register_tool(Arc::new(LsTool))?;
         c.register_tool_presenter(Arc::new(LsPresenter));
         Ok(())

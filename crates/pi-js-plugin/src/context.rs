@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use pi_contract::{
+use pi_plugin::{
     CompactOptions, ForkOptions, ForkPosition, NavigateTreeOptions, NewSessionOptions, NoticeLevel,
     SendMessageOptions, SendUserMessageOptions,
 };
-pub use pi_contract::{
+pub use pi_plugin::{
     MessageDelivery, PluginContextError, PluginContextHandle, PluginContextReplacement,
     PluginContextScope, PresentationMode,
 };
@@ -71,11 +71,11 @@ pub enum ExtensionContextQuery {
 )]
 pub enum ExtensionContextNotification {
     UiNotification {
-        notification: pi_contract::UiNotification,
+        notification: pi_plugin::UiNotification,
     },
     UiCommand {
         owner: String,
-        command: pi_contract::UiCommand,
+        command: pi_plugin::UiCommand,
     },
     Abort,
     Compact {
@@ -143,7 +143,7 @@ pub enum ExtensionContextNotification {
 )]
 pub enum ExtensionContextRequest {
     UiDialog {
-        request: pi_contract::UiDialogRequest,
+        request: pi_plugin::UiDialogRequest,
         #[serde(default)]
         timeout_ms: Option<u64>,
     },
@@ -152,7 +152,7 @@ pub enum ExtensionContextRequest {
         message: String,
     },
     UiExchange {
-        frame: pi_contract::UiSurfaceFrame,
+        frame: pi_plugin::UiSurfaceFrame,
     },
     WaitForIdle,
     SendMessage {
@@ -299,8 +299,8 @@ pub fn execute_context_query(
                         (
                             "exposure".to_string(),
                             json!(match info.discovery.exposure {
-                                pi_contract::ToolExposure::Direct => "direct",
-                                pi_contract::ToolExposure::Deferred => "deferred",
+                                pi_plugin::ToolExposure::Direct => "direct",
+                                pi_plugin::ToolExposure::Deferred => "deferred",
                             }),
                         ),
                     ]);
@@ -607,7 +607,7 @@ mod tests {
 
     use async_trait::async_trait;
 
-    use pi_contract::{
+    use pi_plugin::{
         ModelsContextAccess, PluginContext, PluginContextEpoch, SessionContextAccess,
         UiContextAccess,
     };
@@ -707,7 +707,7 @@ mod tests {
     }
 
     struct DialogContext {
-        requests: Mutex<Vec<(pi_contract::UiDialogRequest, Option<u64>)>>,
+        requests: Mutex<Vec<(pi_plugin::UiDialogRequest, Option<u64>)>>,
     }
 
     impl ModelsContextAccess for DialogContext {}
@@ -717,25 +717,25 @@ mod tests {
     impl UiContextAccess for DialogContext {
         async fn ui_dialog(
             &self,
-            request: pi_contract::UiDialogRequest,
+            request: pi_plugin::UiDialogRequest,
             timeout_ms: Option<u64>,
-        ) -> Result<Option<pi_contract::UiDialogResponse>, PluginContextError> {
+        ) -> Result<Option<pi_plugin::UiDialogResponse>, PluginContextError> {
             self.requests
                 .lock()
                 .unwrap()
                 .push((request.clone(), timeout_ms));
             Ok(Some(match request {
-                pi_contract::UiDialogRequest::Confirm { .. } => {
-                    pi_contract::UiDialogResponse::Confirmed(true)
+                pi_plugin::UiDialogRequest::Confirm { .. } => {
+                    pi_plugin::UiDialogResponse::Confirmed(true)
                 }
-                pi_contract::UiDialogRequest::Select { options, .. } => {
-                    pi_contract::UiDialogResponse::Value(options[1].clone())
+                pi_plugin::UiDialogRequest::Select { options, .. } => {
+                    pi_plugin::UiDialogResponse::Value(options[1].clone())
                 }
-                pi_contract::UiDialogRequest::Input { .. } => {
-                    pi_contract::UiDialogResponse::Value(String::new())
+                pi_plugin::UiDialogRequest::Input { .. } => {
+                    pi_plugin::UiDialogResponse::Value(String::new())
                 }
-                pi_contract::UiDialogRequest::Editor { .. } => {
-                    pi_contract::UiDialogResponse::Cancelled
+                pi_plugin::UiDialogRequest::Editor { .. } => {
+                    pi_plugin::UiDialogResponse::Cancelled
                 }
             }))
         }
@@ -786,7 +786,7 @@ mod tests {
 
         let unsupported = PluginContextEpoch::new(Arc::new(ReplacementTarget));
         let request = ExtensionContextRequest::UiDialog {
-            request: pi_contract::UiDialogRequest::Input {
+            request: pi_plugin::UiDialogRequest::Input {
                 title: "Name".into(),
                 placeholder: None,
             },
@@ -878,7 +878,7 @@ mod tests {
         }
 
         impl ModelsContextAccess for QueryFixture {
-            fn model(&self) -> pi_contract::PluginContextResult<Option<pi_core::ModelSpec>> {
+            fn model(&self) -> pi_plugin::PluginContextResult<Option<pi_core::ModelSpec>> {
                 Ok(self.model.clone())
             }
         }
@@ -887,9 +887,9 @@ mod tests {
         impl SessionContextAccess for QueryFixture {
             fn all_tool_infos(
                 &self,
-            ) -> pi_contract::PluginContextResult<Vec<pi_contract::ToolInfo>> {
+            ) -> pi_plugin::PluginContextResult<Vec<pi_plugin::ToolInfo>> {
                 Ok(vec![
-                    pi_contract::ToolInfo {
+                    pi_plugin::ToolInfo {
                         spec: pi_core::ToolSpec {
                             name: "read".into(),
                             label: "read".into(),
@@ -901,14 +901,14 @@ mod tests {
                             prompt_snippet: None,
                             prompt_guidelines: Vec::new(),
                         },
-                        discovery: pi_contract::ToolDiscovery {
-                            origin: pi_contract::ToolOrigin::Local,
-                            exposure: pi_contract::ToolExposure::Direct,
+                        discovery: pi_plugin::ToolDiscovery {
+                            origin: pi_plugin::ToolOrigin::Local,
+                            exposure: pi_plugin::ToolExposure::Direct,
                             namespace: None,
                         },
-                        replay: pi_contract::ToolReplay::Safe,
+                        replay: pi_plugin::ToolReplay::Safe,
                     },
-                    pi_contract::ToolInfo {
+                    pi_plugin::ToolInfo {
                         spec: pi_core::ToolSpec {
                             name: "mcp__docs__search".into(),
                             label: "mcp__docs__search".into(),
@@ -920,24 +920,24 @@ mod tests {
                             prompt_snippet: None,
                             prompt_guidelines: Vec::new(),
                         },
-                        discovery: pi_contract::ToolDiscovery {
-                            origin: pi_contract::ToolOrigin::Mcp,
-                            exposure: pi_contract::ToolExposure::Deferred,
-                            namespace: Some(pi_contract::ToolNamespace {
+                        discovery: pi_plugin::ToolDiscovery {
+                            origin: pi_plugin::ToolOrigin::Mcp,
+                            exposure: pi_plugin::ToolExposure::Deferred,
+                            namespace: Some(pi_plugin::ToolNamespace {
                                 name: "mcp__docs".into(),
                                 aliases: Vec::new(),
                                 description: Some("Docs server".into()),
                                 instructions: None,
                             }),
                         },
-                        replay: pi_contract::ToolReplay::Never,
+                        replay: pi_plugin::ToolReplay::Never,
                     },
                 ])
             }
 
             fn pending_messages(
                 &self,
-            ) -> pi_contract::PluginContextResult<(Vec<String>, Vec<String>)> {
+            ) -> pi_plugin::PluginContextResult<(Vec<String>, Vec<String>)> {
                 Ok((
                     vec!["steer-1".into()],
                     vec!["follow-1".into(), "follow-2".into()],
@@ -1042,7 +1042,7 @@ mod tests {
 
             async fn append_entries(
                 &self,
-                entries: Vec<pi_contract::CustomEntryInput>,
+                entries: Vec<pi_plugin::CustomEntryInput>,
             ) -> Result<Vec<String>, PluginContextError> {
                 tokio::task::yield_now().await;
                 self.events

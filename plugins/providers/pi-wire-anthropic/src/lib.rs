@@ -20,7 +20,7 @@ use messages::{
     AnthropicMode, AnthropicSessionAffinityFormat, AnthropicStreamOptions, build_request_with_env,
     compatibility_with_base_url, stream_with_options,
 };
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, Environment, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_provider_core::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
@@ -257,7 +257,7 @@ impl ProviderPlugin for AnthropicPlugin {
         Some(Arc::new(AnthropicAuthFlow))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(anthropic_shared_models())?;
         Ok(())

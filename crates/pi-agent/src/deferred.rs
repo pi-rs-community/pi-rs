@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{
     AbortHandle, AbortSignal, AssistantMessage, DeferredHandle, ModelCost, ModelSpec, StopReason,
     StreamEvent,

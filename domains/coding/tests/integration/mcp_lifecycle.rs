@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
 use pi_coding::{Config, Features, ProductSessionFactory, ProjectTrustService};
-use pi_contract::{
+use pi_plugin::{
     ContextParts, EphemeralSessionRequest, Plugin, PluginContextScope, ToolContext, ToolUpdateSink,
 };
 use pi_core::{AbortHandle, ContentBlock, Message, ModelId, PluginId, ProviderId, TextContent};
@@ -416,7 +416,7 @@ async fn invoke(session: &Session, expected_connection: &str) {
         .unwrap();
     assert_eq!(
         outcome.status,
-        pi_contract::EphemeralSessionStatus::Completed,
+        pi_plugin::EphemeralSessionStatus::Completed,
         "{outcome:?}"
     );
     let result = outcome
@@ -559,7 +559,7 @@ async fn reload_reuses_transport_but_new_same_path_resume_and_fork_replace_it() 
 
 struct DuplicateCandidate(bool);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for DuplicateCandidate {
     fn id(&self) -> PluginId {
         PluginId::new(if self.0 { "mcp" } else { "lifecycle-overlay" })

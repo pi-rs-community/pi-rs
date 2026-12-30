@@ -25,7 +25,7 @@ pub(crate) mod tui;
 
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, MessageEndEvent, MessageEndPatch,
     ModelSelectEvent, Plugin, PluginError, PluginId, PrepareContext, PrepareResult,
     RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionCompactEvent,
@@ -136,7 +136,7 @@ impl StarlinePlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for StarlinePlugin {
     type Options = serde_json::Value;
 
@@ -152,7 +152,7 @@ impl Plugin for StarlinePlugin {
         if let Some(store) = FileStarlineSettingsStore::from_env(context.env()) {
             let stored = store
                 .get_effective()
-                .map_err(pi_contract::PrepareError::initialization)?;
+                .map_err(pi_plugin::PrepareError::initialization)?;
             let merged = store::merge_settings_values(stored.as_ref(), options_overlay.as_ref());
             let mut config = StarlineConfig::from_settings(merged.as_ref());
             let explicit_enabled = merged
@@ -175,7 +175,7 @@ impl Plugin for StarlinePlugin {
         Ok(Some(Self::new(config)))
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_command_with_completions(
             Arc::new(command::StarlineCommand::new(
                 Arc::clone(&self.runtime_state),
@@ -325,7 +325,7 @@ impl Plugin for StarlinePlugin {
                         .saturating_add(assistant.usage.cache_read)
                         .saturating_add(assistant.usage.cache_write)
                 };
-                (tokens > 0).then_some(pi_contract::ContextUsage {
+                (tokens > 0).then_some(pi_plugin::ContextUsage {
                     tokens: Some(tokens),
                     context_window: 0,
                     percent: None,

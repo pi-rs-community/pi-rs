@@ -225,7 +225,7 @@ async fn final_source_drop_cancels_refresh_with_retained_executable_views() {
         vec![],
     )
     .unwrap();
-    let (_, registry) = pi_contract::RegistriesBuilder::new()
+    let (_, registry) = pi_plugin::RegistriesBuilder::new()
         .register_plugins(vec![pool.plugin()])
         .unwrap();
     let source = generation(supervisor.clone());

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{
     AnyModelSpec, ClassifierModelSpec, ImageModelSpec, ModelCost, ModelInput, ModelSpec, PluginId,
     ProviderId,
@@ -685,7 +685,7 @@ impl ProviderPlugin for RadiusPlugin {
         PluginId::new(format!("{}-provider", self.id))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         for model in &self.models {
             context.register_model(model.clone())?;

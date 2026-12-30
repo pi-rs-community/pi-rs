@@ -7,7 +7,7 @@ members = [
     "crates/pi",
     "crates/pi-core",
     "crates/pi-macros",
-    "crates/pi-contract",
+    "crates/pi-plugin",
     "crates/pi-provider-core",
     "crates/pi-tui-sdk",
     "crates/pi-markdown",
@@ -115,7 +115,7 @@ uuid = "1.18.1"
 pi = { path = "crates/pi" }
 pi-core = { path = "crates/pi-core" }
 pi-macros = { path = "crates/pi-macros" }
-pi-contract = { path = "crates/pi-contract" }
+pi-plugin = { path = "crates/pi-plugin" }
 pi-provider-core = { path = "crates/pi-provider-core" }
 pi-tui-sdk = { path = "crates/pi-tui-sdk" }
 pi-markdown = { path = "crates/pi-markdown" }
@@ -166,7 +166,7 @@ pi-plugin-schedule = { path = "domains/daemon/plugins/features/pi-plugin-schedul
 [profile.release]
 # Optimize release artifacts for binary size (`opt-level = "s"` + thin LTO, which
 # preserves per-crate `opt-level = 3` hot-crate codegen better than fat LTO here)
-# while keeping default `panic = "unwind"` because plugin isolation (`pi-contract`,
+# while keeping default `panic = "unwind"` because plugin isolation (`pi-plugin`,
 # `pi-macros`), session observers, MCP/subagent supervisors, and NAPI rely on
 # `catch_unwind`.
 opt-level = "s"

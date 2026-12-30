@@ -6,7 +6,7 @@ use crate::{
     ProviderAvailability, ProviderId, ProviderPlugin, ProviderPluginDriver, RegistriesBuilder,
     Result,
 };
-use pi_contract::{Plugin, PluginDriver};
+use pi_plugin::{Plugin, PluginDriver};
 
 #[cfg(test)]
 mod tests;

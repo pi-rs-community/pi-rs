@@ -7,8 +7,8 @@
 extern crate self as pi_channel_sdk;
 
 #[doc(hidden)]
-pub use pi_contract::__plugin_async_trait;
-pub use pi_contract::{
+pub use pi_plugin::__plugin_async_trait;
+pub use pi_plugin::{
     AbortHandle, AbortSignal, Environment, FrameStyle, PluginError, PluginId, PrepareContext,
     PrepareError, PrepareResult, Presentation, SemanticColor, StatusIcon, StreamEvent, ViewBlock,
     ViewLine, ViewSpan, ViewStyle,

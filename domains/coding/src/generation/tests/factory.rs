@@ -8,7 +8,7 @@ use pi::session::{
     self as pi_session, PluginContextBinding, Session, SessionGenerationFactory,
     SessionGenerationOverlay, SessionGenerationRequest, SessionManager,
 };
-use pi_contract::PresentationMode;
+use pi_plugin::PresentationMode;
 use pi_core::ProviderId;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginHost, JsProviderOAuthManifest, JsResourceDiscoverReason,
@@ -144,7 +144,7 @@ fn has_mcp_manager(session: &Session) -> bool {
 }
 
 async fn register_disabled_runtime_mcp(session: &Session, extension: &Path, name: &str) {
-    let context = session.plugin_context(pi_contract::PluginContextScope::Base);
+    let context = session.plugin_context(pi_plugin::PluginContextScope::Base);
     pi_js_plugin::execute_context_notification(
         &context,
         pi_js_plugin::ExtensionContextNotification::RegisterMcpServer {
@@ -354,15 +354,15 @@ async fn shared_factory_binds_plugin_context_to_each_managed_session() {
     let first_id = first.id();
     let second_id = second.id();
 
-    let context = pi_contract::CommandContextParts::new(
-        first.plugin_context(pi_contract::PluginContextScope::Command),
+    let context = pi_plugin::CommandContextParts::new(
+        first.plugin_context(pi_plugin::PluginContextScope::Command),
     );
     let replacement = context
         .session
-        .create(pi_contract::NewSessionOptions::default())
+        .create(pi_plugin::NewSessionOptions::default())
         .await
         .unwrap();
-    let pi_contract::SessionReplacement::Replaced(replacement) = replacement else {
+    let pi_plugin::SessionReplacement::Replaced(replacement) = replacement else {
         panic!("new session should replace the first managed handle");
     };
 
@@ -796,7 +796,7 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
             .all(|command| command.name != "mcp")
     );
 
-    let context = session.plugin_context(pi_contract::PluginContextScope::Base);
+    let context = session.plugin_context(pi_plugin::PluginContextScope::Base);
     pi_js_plugin::execute_context_notification(
         &context,
         pi_js_plugin::ExtensionContextNotification::RegisterMcpServer {
@@ -904,7 +904,7 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
         "fork replacement must not import the prior live scope's runtime MCP overlay"
     );
 
-    let context = session.plugin_context(pi_contract::PluginContextScope::Base);
+    let context = session.plugin_context(pi_plugin::PluginContextScope::Base);
     pi_js_plugin::execute_context_notification(
         &context,
         pi_js_plugin::ExtensionContextNotification::UnregisterMcpServer {
@@ -988,7 +988,7 @@ async fn invalid_runtime_extension_mcp_mutation_preserves_generation_and_is_not_
         .await
         .unwrap();
     let original = session.current_generation();
-    let context = session.plugin_context(pi_contract::PluginContextScope::Base);
+    let context = session.plugin_context(pi_plugin::PluginContextScope::Base);
     pi_js_plugin::execute_context_notification(
         &context,
         pi_js_plugin::ExtensionContextNotification::RegisterMcpServer {
@@ -1379,7 +1379,7 @@ async fn custom_stream_provider_without_base_url_and_oauth_refresh_run_through_s
         .await
         .unwrap();
 
-    let plugin_ctx = session.plugin_context(pi_contract::PluginContextScope::Base);
+    let plugin_ctx = session.plugin_context(pi_plugin::PluginContextScope::Base);
     let is_oauth = pi_js_plugin::execute_context_query(
         &plugin_ctx,
         pi_js_plugin::ExtensionContextQuery::IsUsingOAuth {
@@ -1526,7 +1526,7 @@ async fn isolated_subagent_sessions_do_not_inherit_tui_presentation_or_ui_bridge
     let child = manager
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: pi_session::SessionGenerationOverlay::new()
-                .with_execution_origin(pi_contract::SessionExecutionOrigin::Subagent),
+                .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
             ..crate::CreateSessionOptionsWorkspaceExt::with_cwd(
                 crate::jsonl_session_options(agent_dir.join("child.jsonl")).unwrap(),
                 &project,
@@ -1536,14 +1536,14 @@ async fn isolated_subagent_sessions_do_not_inherit_tui_presentation_or_ui_bridge
         .await
         .unwrap();
 
-    let parent_ui = parent.plugin_context(pi_contract::PluginContextScope::Command);
+    let parent_ui = parent.plugin_context(pi_plugin::PluginContextScope::Command);
     assert_eq!(
         parent_ui.access_for_adapter().unwrap().mode().unwrap(),
         PresentationMode::Tui
     );
     assert!(parent_ui.access_for_adapter().unwrap().has_ui().unwrap());
 
-    let child_ui = child.plugin_context(pi_contract::PluginContextScope::Command);
+    let child_ui = child.plugin_context(pi_plugin::PluginContextScope::Command);
     assert_eq!(
         child_ui.access_for_adapter().unwrap().mode().unwrap(),
         PresentationMode::Print
@@ -1679,7 +1679,7 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
     let catalog = session.catalog().command_catalog();
     let prompt_names: Vec<&str> = catalog
         .iter()
-        .filter(|entry| entry.metadata.source == pi_contract::CommandSource::Prompt)
+        .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Prompt)
         .map(|entry| entry.spec.name.as_str())
         .collect();
     assert!(prompt_names.contains(&"keep"));
@@ -1695,7 +1695,7 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
     // Cross-source coexistence: both Extension(/features) and Prompt(/features) exist in catalog.
     assert!(catalog.iter().any(|entry| {
         entry.spec.name == "features"
-            && entry.metadata.source == pi_contract::CommandSource::Extension
+            && entry.metadata.source == pi_plugin::CommandSource::Extension
     }));
 
     // Verify sourceInfo on CLI prompt and package prompt.
@@ -1706,7 +1706,7 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
     assert_eq!(cli_entry.metadata.source_info.source, "cli");
     assert_eq!(
         cli_entry.metadata.source_info.scope,
-        pi_contract::CommandSourceScope::Temporary
+        pi_plugin::CommandSourceScope::Temporary
     );
     let pkg_entry = catalog
         .iter()
@@ -1714,11 +1714,11 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
         .unwrap();
     assert_eq!(
         pkg_entry.metadata.source_info.origin,
-        pi_contract::CommandSourceOrigin::Package
+        pi_plugin::CommandSourceOrigin::Package
     );
     assert_eq!(
         pkg_entry.metadata.source_info.scope,
-        pi_contract::CommandSourceScope::User
+        pi_plugin::CommandSourceScope::User
     );
 
     // Verify StartupResourceDiagnostic winner/loser for collision + MissingPath for missing CLI path.
@@ -1780,7 +1780,7 @@ async fn prompt_template_discovery_overrides_cli_flags_and_cross_source_coexiste
             .catalog()
             .command_catalog()
             .into_iter()
-            .filter(|entry| entry.metadata.source == pi_contract::CommandSource::Prompt)
+            .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Prompt)
             .map(|entry| entry.spec.name)
             .collect();
         assert_eq!(
@@ -1991,7 +1991,7 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
     let catalog = session.catalog().command_catalog();
     let skill_entries: std::collections::HashMap<String, _> = catalog
         .iter()
-        .filter(|entry| entry.metadata.source == pi_contract::CommandSource::Skill)
+        .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Skill)
         .map(|entry| (entry.spec.name.clone(), entry.clone()))
         .collect();
     assert!(skill_entries.contains_key("skill:keep"));
@@ -2013,7 +2013,7 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
     );
     assert_eq!(
         settings_win.metadata.source_info.scope,
-        pi_contract::CommandSourceScope::Project
+        pi_plugin::CommandSourceScope::Project
     );
 
     let user_wins = &skill_entries["skill:user-wins-pkg"];
@@ -2025,24 +2025,24 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
     );
     assert_eq!(
         user_wins.metadata.source_info.scope,
-        pi_contract::CommandSourceScope::User
+        pi_plugin::CommandSourceScope::User
     );
 
     let cfg_pkg_entry = &skill_entries["skill:cfg-pkg"];
     assert_eq!(
         cfg_pkg_entry.metadata.source_info.origin,
-        pi_contract::CommandSourceOrigin::Package
+        pi_plugin::CommandSourceOrigin::Package
     );
     assert_eq!(
         cfg_pkg_entry.metadata.source_info.scope,
-        pi_contract::CommandSourceScope::User
+        pi_plugin::CommandSourceScope::User
     );
 
     let cli_only_entry = &skill_entries["skill:cli-only"];
     assert_eq!(cli_only_entry.metadata.source_info.source, "cli");
     assert_eq!(
         cli_only_entry.metadata.source_info.scope,
-        pi_contract::CommandSourceScope::Temporary
+        pi_plugin::CommandSourceScope::Temporary
     );
 
     // Verify StartupResourceEntry scopes and structured `[Skill warnings]` diagnostics.
@@ -2124,7 +2124,7 @@ async fn skills_precedence_overrides_no_skills_and_enable_skill_commands_match_l
             .catalog()
             .command_catalog()
             .into_iter()
-            .filter(|entry| entry.metadata.source == pi_contract::CommandSource::Skill)
+            .filter(|entry| entry.metadata.source == pi_plugin::CommandSource::Skill)
             .map(|entry| entry.spec.name)
             .collect();
         names.sort();
@@ -2385,7 +2385,7 @@ async fn new_session_allocates_deferred_sibling_file_and_preserves_ephemeral() {
         .unwrap();
     let initial_id = session.id();
     session
-        .new_session(pi_contract::NewSessionOptions::default())
+        .new_session(pi_plugin::NewSessionOptions::default())
         .await
         .unwrap();
     let next_path = session
@@ -2418,7 +2418,7 @@ async fn new_session_allocates_deferred_sibling_file_and_preserves_ephemeral() {
         .unwrap();
     let ephemeral_id = ephemeral.id();
     ephemeral
-        .new_session(pi_contract::NewSessionOptions::default())
+        .new_session(pi_plugin::NewSessionOptions::default())
         .await
         .unwrap();
     assert_ne!(ephemeral.id(), ephemeral_id);
@@ -2749,7 +2749,7 @@ async fn background_shells_enabled_only_for_user_tui_and_rpc_modes() {
     let subagent_session = manager
         .create_session(pi_session::CreateSessionOptions {
             generation_overlay: SessionGenerationOverlay::new()
-                .with_execution_origin(pi_contract::SessionExecutionOrigin::Subagent),
+                .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
             ..crate::CreateSessionOptionsWorkspaceExt::with_cwd(
                 pi_session::CreateSessionOptions::ephemeral(),
                 &project,
@@ -2863,7 +2863,7 @@ async fn product_session_factory_defaults_repository_sessions_to_sqlite_wal_stor
 
     // 3. /new on a repository-backed session stays repository-backed in SQLite.
     session
-        .new_session(pi_contract::NewSessionOptions::default())
+        .new_session(pi_plugin::NewSessionOptions::default())
         .await
         .unwrap();
     assert_ne!(session.id(), first_id);

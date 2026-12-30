@@ -7,7 +7,7 @@ use pi_agent::permissions::{
     InteractiveApprovalRisk, OwnerPermissionMode,
 };
 use pi_agent::{AgentOptions, PiRuntime};
-use pi_contract::{UiDialogRequest, UiDialogResponse, UiNotification};
+use pi_plugin::{UiDialogRequest, UiDialogResponse, UiNotification};
 use pi_core::{AbortHandle, Message, ModelSpec, StopReason, StreamEvent, UserMessage};
 use pi_rpc::codegen::{generate_jsonrpc_json_schema, generate_jsonrpc_typescript};
 use pi_rpc::jsonrpc::{

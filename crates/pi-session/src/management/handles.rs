@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use pi_agent::QueueMode;
-use pi_contract::{
+use pi_plugin::{
     IsolatedFollowUpReceipt, IsolatedMessageReceipt, IsolatedSessionId, IsolatedSessionOptions,
     IsolatedSessionOutcome, IsolatedSessionRequest, IsolatedSessionTurnId, PluginContextError,
 };
@@ -61,7 +61,7 @@ impl<'a> SessionConfig<'a> {
         self.session.current().auto_retry_enabled()
     }
 
-    pub fn scoped_models(&self) -> Vec<pi_contract::ScopedModel> {
+    pub fn scoped_models(&self) -> Vec<pi_plugin::ScopedModel> {
         self.session.current().scoped_models()
     }
 
@@ -392,7 +392,7 @@ impl<'a> IsolatedSessions<'a> {
         }
         let parent = self.session.current();
         let initial_context = match request.options.context {
-            pi_contract::IsolatedContextMode::Fresh => {
+            pi_plugin::IsolatedContextMode::Fresh => {
                 if request.options.fork_point.is_some() || request.options.fork_turns.is_some() {
                     return Err(SessionManagerError::InvalidIsolatedRequest(
                         "fresh context cannot use an isolated fork point or fork turn limit".into(),
@@ -400,7 +400,7 @@ impl<'a> IsolatedSessions<'a> {
                 }
                 None
             }
-            pi_contract::IsolatedContextMode::Fork => {
+            pi_plugin::IsolatedContextMode::Fork => {
                 if request.options.fork_turns == Some(0) {
                     return Err(SessionManagerError::InvalidIsolatedRequest(
                         "fork turn limit must be positive".into(),
@@ -470,7 +470,7 @@ impl<'a> IsolatedSessions<'a> {
                 target,
                 existing: ExistingSessionPolicy::Reject,
                 generation_overlay: SessionGenerationOverlay::default()
-                    .with_execution_origin(pi_contract::SessionExecutionOrigin::Subagent)
+                    .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent)
                     .with_allowed_tools(allowed_tools),
                 initial_state: Some(initial_state),
                 initial_context,
@@ -632,7 +632,7 @@ impl<'a> IsolatedSessions<'a> {
                     target: SessionTarget::Reuse { log },
                     existing: ExistingSessionPolicy::Reject,
                     generation_overlay: SessionGenerationOverlay::default()
-                        .with_execution_origin(pi_contract::SessionExecutionOrigin::Subagent)
+                        .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent)
                         .with_allowed_tools(allowed_tools),
                     initial_state: None,
                     initial_context: None,
@@ -860,7 +860,7 @@ impl<'a> IsolatedSessions<'a> {
     pub(crate) fn subscribe_progress(
         &self,
         id: &IsolatedSessionId,
-    ) -> Result<pi_contract::IsolatedSessionProgressSubscription, PluginContextError> {
+    ) -> Result<pi_plugin::IsolatedSessionProgressSubscription, PluginContextError> {
         let observation = self.observe(id)?;
         Ok(super::isolated::spawn_progress_subscription(
             self.session.downgrade(),
@@ -885,7 +885,7 @@ fn isolated_tool_scope(parent: &Generation, selected: &[String]) -> Vec<String> 
         .into_iter()
         .filter(|tool| {
             selected.contains(&tool.spec.name)
-                || tool.discovery.exposure == pi_contract::ToolExposure::Deferred
+                || tool.discovery.exposure == pi_plugin::ToolExposure::Deferred
         })
         .map(|tool| tool.spec.name)
         .collect()

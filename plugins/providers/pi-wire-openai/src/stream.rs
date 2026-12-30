@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{
     ModelId, ModelSpec, ResponseMetadataPatch, StopReason, StreamEvent, ToolCallId, Usage,
 };

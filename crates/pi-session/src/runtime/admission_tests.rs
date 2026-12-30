@@ -7,7 +7,7 @@ struct BlockingFirstResponse {
     seen: AtomicUsize,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for BlockingFirstResponse {
     fn id(&self) -> PluginId {
         PluginId::new("blocking-first-response")
@@ -103,7 +103,7 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
     session
         .queue_user_input(
             "second prompt",
-            pi_contract::InputStreamingBehavior::FollowUp,
+            pi_plugin::InputStreamingBehavior::FollowUp,
         )
         .await
         .unwrap();
@@ -130,17 +130,17 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
 
 struct InputOrderPlugin(Arc<Mutex<Vec<String>>>);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for InputOrderPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("input-order")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for source in [
-            pi_contract::CommandSource::Extension,
-            pi_contract::CommandSource::Skill,
-            pi_contract::CommandSource::Prompt,
+            pi_plugin::CommandSource::Extension,
+            pi_plugin::CommandSource::Skill,
+            pi_plugin::CommandSource::Prompt,
         ] {
             context.register_command(Arc::new(InputOrderCommand(source)))?;
         }
@@ -149,35 +149,35 @@ impl Plugin for InputOrderPlugin {
 
     async fn input(
         &self,
-        _context: pi_contract::InputContext,
-        event: pi_contract::InputEvent,
-    ) -> Result<pi_contract::InputPatch, PluginError> {
+        _context: pi_plugin::InputContext,
+        event: pi_plugin::InputEvent,
+    ) -> Result<pi_plugin::InputPatch, PluginError> {
         self.0.lock().unwrap().push(event.text.clone());
         Ok(match event.text.as_str() {
-            "rewrite" => pi_contract::InputPatch::Transform {
+            "rewrite" => pi_plugin::InputPatch::Transform {
                 text: "/skill:order rewritten".into(),
                 images: None,
             },
-            "extension-from-hook" => pi_contract::InputPatch::Transform {
+            "extension-from-hook" => pi_plugin::InputPatch::Transform {
                 text: "/order-extension untouched".into(),
                 images: None,
             },
-            "/order-prompt intercepted" => pi_contract::InputPatch::Handled,
-            _ => pi_contract::InputPatch::Continue,
+            "/order-prompt intercepted" => pi_plugin::InputPatch::Handled,
+            _ => pi_plugin::InputPatch::Continue,
         })
     }
 }
 
-struct InputOrderCommand(pi_contract::CommandSource);
+struct InputOrderCommand(pi_plugin::CommandSource);
 
 #[async_trait]
 impl Command for InputOrderCommand {
     fn spec(&self) -> CommandSpec {
         CommandSpec {
             name: match self.0 {
-                pi_contract::CommandSource::Extension => "order-extension",
-                pi_contract::CommandSource::Skill => "skill:order",
-                pi_contract::CommandSource::Prompt => "order-prompt",
+                pi_plugin::CommandSource::Extension => "order-extension",
+                pi_plugin::CommandSource::Skill => "skill:order",
+                pi_plugin::CommandSource::Prompt => "order-prompt",
             }
             .into(),
             description: "Checks command and input ordering".into(),
@@ -185,14 +185,14 @@ impl Command for InputOrderCommand {
         }
     }
 
-    fn metadata(&self) -> Option<pi_contract::CommandMetadata> {
-        Some(pi_contract::CommandMetadata {
+    fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
+        Some(pi_plugin::CommandMetadata {
             source: self.0,
-            source_info: pi_contract::CommandSourceInfo {
+            source_info: pi_plugin::CommandSourceInfo {
                 path: "input-order".into(),
                 source: "test".into(),
-                scope: pi_contract::CommandSourceScope::Temporary,
-                origin: pi_contract::CommandSourceOrigin::TopLevel,
+                scope: pi_plugin::CommandSourceScope::Temporary,
+                origin: pi_plugin::CommandSourceOrigin::TopLevel,
                 base_dir: None,
                 changelog_path: None,
             },
@@ -205,16 +205,16 @@ impl Command for InputOrderCommand {
         arguments: String,
     ) -> Result<CommandOutcome, CommandError> {
         Ok(CommandOutcome::TransformInput(match self.0 {
-            pi_contract::CommandSource::Extension => format!("/skill:order {arguments}"),
-            pi_contract::CommandSource::Skill => format!("/order-prompt {arguments}"),
-            pi_contract::CommandSource::Prompt => format!("expanded {arguments}"),
+            pi_plugin::CommandSource::Extension => format!("/skill:order {arguments}"),
+            pi_plugin::CommandSource::Skill => format!("/order-prompt {arguments}"),
+            pi_plugin::CommandSource::Prompt => format!("expanded {arguments}"),
         }))
     }
 }
 
 #[tokio::test]
 async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
-    use pi_contract::InputStreamingBehavior;
+    use pi_plugin::InputStreamingBehavior;
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let runtime = PiRuntime::builder()
         .plugin(InputOrderPlugin(inputs.clone()))
@@ -316,9 +316,9 @@ async fn resource_commands_expand_after_input_hooks_across_submission_paths() {
     session.shutdown().await;
 }
 
-struct RpcInputProbe(Arc<Mutex<Vec<pi_contract::InputEvent>>>);
+struct RpcInputProbe(Arc<Mutex<Vec<pi_plugin::InputEvent>>>);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for RpcInputProbe {
     fn id(&self) -> PluginId {
         PluginId::new("rpc-input-probe")
@@ -326,28 +326,28 @@ impl Plugin for RpcInputProbe {
 
     async fn input(
         &self,
-        _context: pi_contract::InputContext,
-        event: pi_contract::InputEvent,
-    ) -> Result<pi_contract::InputPatch, PluginError> {
+        _context: pi_plugin::InputContext,
+        event: pi_plugin::InputEvent,
+    ) -> Result<pi_plugin::InputPatch, PluginError> {
         let handled = event.text == "handled";
         let rewrite = event.text == "rewrite";
         self.0.lock().unwrap().push(event);
         Ok(if handled {
-            pi_contract::InputPatch::Handled
+            pi_plugin::InputPatch::Handled
         } else if rewrite {
-            pi_contract::InputPatch::Transform {
+            pi_plugin::InputPatch::Transform {
                 text: "rewritten".into(),
                 images: None,
             }
         } else {
-            pi_contract::InputPatch::Continue
+            pi_plugin::InputPatch::Continue
         })
     }
 }
 
 #[tokio::test]
 async fn explicit_streaming_policy_runs_commands_and_rpc_input_hooks_before_rejection() {
-    use pi_contract::{InputSource, InputStreamingBehavior};
+    use pi_plugin::{InputSource, InputStreamingBehavior};
     let calls = Arc::new(AtomicUsize::new(0));
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let runtime = PiRuntime::builder()

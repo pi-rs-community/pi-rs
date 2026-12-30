@@ -15,7 +15,7 @@ pub use ranker::{
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     FrameStyle, Plugin, Presentation, PresentationDensity, PresentationIconSet, RegisterContext,
     SemanticColor, StyleColor, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan, ViewStyle,
@@ -174,13 +174,13 @@ fn extract_result_text(ctx: &ToolPresentationContext<'_>) -> String {
         .unwrap_or_default()
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ToolSearchPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("tool-search")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(tool_search_tool())?;
         context.register_tool_presenter(Arc::new(ToolSearchPresenter));
         Ok(())
@@ -196,7 +196,7 @@ struct CachedCorpusEntry {
     name: String,
     description: String,
     parameters: Arc<RawValue>,
-    namespace: Option<pi_contract::ToolNamespace>,
+    namespace: Option<pi_plugin::ToolNamespace>,
 }
 
 struct CachedSearchCorpus {
@@ -205,7 +205,7 @@ struct CachedSearchCorpus {
 }
 
 impl CachedSearchCorpus {
-    fn matches(&self, candidates: &[pi_contract::ToolInfo]) -> bool {
+    fn matches(&self, candidates: &[pi_plugin::ToolInfo]) -> bool {
         self.entries.len() == candidates.len()
             && self
                 .entries
@@ -220,7 +220,7 @@ impl CachedSearchCorpus {
                 })
     }
 
-    fn build(candidates: &[pi_contract::ToolInfo]) -> Self {
+    fn build(candidates: &[pi_plugin::ToolInfo]) -> Self {
         let documents = candidates
             .iter()
             .map(|tool| create_tool_search_document(&tool.spec, tool.discovery.namespace.as_ref()))
@@ -248,8 +248,8 @@ struct ToolSearchTool {
 
 #[async_trait]
 impl Tool for ToolSearchTool {
-    fn replay_policy(&self) -> pi_contract::ToolReplay {
-        pi_contract::ToolReplay::Safe
+    fn replay_policy(&self) -> pi_plugin::ToolReplay {
+        pi_plugin::ToolReplay::Safe
     }
 
     fn model_only(&self) -> bool {

@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_contract::PresentationIconSet;
+use pi_plugin::PresentationIconSet;
 use pi_tui_sdk::style::{Modifier, Style};
 use pi_tui_sdk::text::{Line, Span};
 use pi_tui_sdk::{
@@ -91,7 +91,7 @@ impl MessageWidgetRenderer for TidyMessageWidgetRenderer {
             if label.has_text() || !trimmed_body.is_empty() {
                 let border_color = label
                     .tone
-                    .map(|tone| pi_contract::StyleColor::semantic(tone.semantic_color()))
+                    .map(|tone| pi_plugin::StyleColor::semantic(tone.semantic_color()))
                     .unwrap_or_else(|| {
                         message_border_color(&cfg.message_border_colors, MessageColorKind::Custom)
                     });

@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 pi-core.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-coding-tools.workspace = true
 pi-workspace = { workspace = true, features = ["plugin"] }
 serde.workspace = true

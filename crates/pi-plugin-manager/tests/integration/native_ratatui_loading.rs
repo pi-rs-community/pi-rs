@@ -9,8 +9,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use pi_agent::PiRuntime;
-use pi_contract::prelude::async_trait;
-use pi_contract::{
+use pi_plugin::prelude::async_trait;
+use pi_plugin::{
     CommandContext, CommandOutcome, ModelsContextAccess, NoticeLevel, PluginContextEpoch,
     PluginContextResult, PresentationMode, SessionContextAccess, UiCommand, UiContextAccess,
     UiInteraction, UiSurfaceEvent, UiSurfaceFrame,
@@ -118,7 +118,7 @@ impl UiContextAccess for InteractiveTestUiHost {
             region_id: "demo-counter".to_string(),
             node_id: node_id.to_string(),
             event: UiInteraction::Activate,
-            snapshot: pi_contract::UiSurfaceSnapshot::default(),
+            snapshot: pi_plugin::UiSurfaceSnapshot::default(),
         })
     }
 }

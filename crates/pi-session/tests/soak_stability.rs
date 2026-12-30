@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::{
+use pi_plugin::{
     Plugin, RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult,
     SessionPluginContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
@@ -39,7 +39,7 @@ impl pi_provider_core::ProviderPlugin for SoakCatalog {
     fn register(
         &self,
         context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-    ) -> pi_contract::Result<()> {
+    ) -> pi_plugin::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.context_window = 100_000;
         model.max_tokens = 256;
@@ -91,13 +91,13 @@ struct SoakPlugin {
     compactions: Arc<AtomicUsize>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for SoakPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("soak-plugin")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(ChaosEchoTool))
     }
 

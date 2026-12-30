@@ -3,7 +3,7 @@
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
-use pi_contract::{PluginContext, PluginContextEpoch, PrepareContext, RegistriesBuilder};
+use pi_plugin::{PluginContext, PluginContextEpoch, PrepareContext, RegistriesBuilder};
 use pi_core::Environment;
 
 use super::builder::{PluginSource, PreparedPluginEntry, ProviderPluginSource, ToolSelection};
@@ -20,7 +20,7 @@ pub(crate) struct RuntimeBlueprint {
     pub(crate) supplemental_diagnostics: Vec<ResourceDiagnostic>,
     pub(crate) completion_retry_policy: Option<CompletionRetryPolicy>,
     pub(crate) plugin_context: Arc<dyn PluginContext>,
-    pub(crate) execution_origin: pi_contract::SessionExecutionOrigin,
+    pub(crate) execution_origin: pi_plugin::SessionExecutionOrigin,
     pub(crate) allowed_tools: Option<Vec<String>>,
     pub(crate) env: Environment,
     #[cfg(feature = "ratatui")]
@@ -193,7 +193,7 @@ pub(crate) fn assemble_prompt(
     prompt: &PreparedSystemPrompt,
     active_tools: &[String],
     env: &Environment,
-    registries: &pi_contract::FrozenRegistries,
+    registries: &pi_plugin::FrozenRegistries,
 ) -> Result<PromptOutput, RuntimeError> {
     let loadout = registries
         .prepare_tool_loadout(active_tools)

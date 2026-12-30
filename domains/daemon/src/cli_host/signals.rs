@@ -379,7 +379,7 @@ mod tests {
         PrivateDaemonDir, SignalRouter,
     };
     use pi_channel_sdk::ChannelPluginDriver;
-    use pi_contract::PrepareContext;
+    use pi_plugin::PrepareContext;
     use serde_json::json;
 
     use super::super::daemon::ChannelDiscoveryConfig;

@@ -12,7 +12,7 @@ widgets = ["dep:crossterm", "dep:ratatui", "dep:ratatui-textarea"]
 
 [dependencies]
 crossterm = { version = "0.29", optional = true }
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-core.workspace = true
 pi-markdown.workspace = true
 pi-tui-sdk.workspace = true

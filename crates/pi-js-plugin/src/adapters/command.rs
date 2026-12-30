@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::{Command, CommandContext, CommandError, CommandOutcome, CommandSpec};
+use pi_plugin::{Command, CommandContext, CommandError, CommandOutcome, CommandSpec};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -13,7 +13,7 @@ use crate::manifest::{JsCommandManifest, JsInvocationKind};
 pub(crate) struct JsCommand {
     callback_id: String,
     spec: CommandSpec,
-    source_info: Option<pi_contract::CommandSourceInfo>,
+    source_info: Option<pi_plugin::CommandSourceInfo>,
     lease: Arc<JsGenerationLease>,
 }
 
@@ -45,11 +45,11 @@ impl Command for JsCommand {
         self.spec.clone()
     }
 
-    fn metadata(&self) -> Option<pi_contract::CommandMetadata> {
+    fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
         self.source_info
             .clone()
-            .map(|source_info| pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Extension,
+            .map(|source_info| pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Extension,
                 source_info,
             })
     }

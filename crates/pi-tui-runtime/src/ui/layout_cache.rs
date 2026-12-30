@@ -143,7 +143,7 @@ fn item_dynamic_stamp(
         {
             let item_running = matches!(state, ToolState::Pending | ToolState::Running);
             let uses_activities = app.host.presenters.tool_presenter_uses_activities(name)
-                || pi_contract::ActivityLookup::by_tool_call(&app.session.activities, id).is_some();
+                || pi_plugin::ActivityLookup::by_tool_call(&app.session.activities, id).is_some();
             if !item_running && !uses_activities {
                 return if has_stamp {
                     meta_hasher.finish().max(1)

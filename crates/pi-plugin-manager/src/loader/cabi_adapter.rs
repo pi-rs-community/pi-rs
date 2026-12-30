@@ -14,8 +14,8 @@ use pi_channel_sdk::{
     LiveProgressTarget, OutboundDelivery, OutboundReceipt, RunProgressView, ThreadContextMessage,
     ThreadKey,
 };
-use pi_contract::prelude::async_trait;
-use pi_contract::{
+use pi_plugin::prelude::async_trait;
+use pi_plugin::{
     AgentBeforeSettleEvent, AgentEndEvent, AgentHookInterests, AgentPluginContext,
     AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent, BeforeAgentStartPatch,
     BoundaryResult, Command, CommandContext, CommandError, CommandOutcome, CommandSpec,
@@ -623,7 +623,7 @@ impl Plugin for CAbiPluginAdapter {
         )
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for tool in &self.describe.tools {
             let discovery = tool.discovery.clone().into_discovery();
             context.register_tool_with_discovery(
@@ -1459,7 +1459,7 @@ impl ProviderPlugin for CAbiProviderPluginAdapter {
         PluginId::new(&self.describe.id)
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         for desc in &self.describe.providers {
             context.register_provider(Arc::new(CAbiProviderAdapter {
                 instance: Arc::clone(&self.instance),

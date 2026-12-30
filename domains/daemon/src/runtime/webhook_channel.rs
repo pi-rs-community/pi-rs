@@ -13,7 +13,7 @@ use pi_channel_sdk::{
     InboxReceipt, LiveProgressTarget, OutboundDelivery, OutboundReceipt, ReplyPolicy,
     RunProgressView, ThreadContextMessage, ThreadKey,
 };
-use pi_contract::{AbortSignal, PluginError, PrepareContext, PrepareError, PrepareResult};
+use pi_plugin::{AbortSignal, PluginError, PrepareContext, PrepareError, PrepareResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpListener;

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     BoundaryResult, BoundaryState, CommandOutcome, CommandSpec, InputSource,
     InputStreamingBehavior, NoticeLevel, PluginContextError, PresentationMode, SessionIdentity,
     SessionShutdownReason, SessionStartReason, SessionSwitchReason, ToolDiscovery, ToolExposure,
@@ -814,7 +814,7 @@ pub enum PluginInvokeOp {
         model: Box<ModelSpec>,
         #[serde(default)]
         previous_model: Option<Box<ModelSpec>>,
-        source: pi_contract::ModelSelectSource,
+        source: pi_plugin::ModelSelectSource,
     },
     HookThinkingLevelSelect {
         #[serde(default)]
@@ -859,7 +859,7 @@ pub enum PluginInvokeOp {
         #[serde(default)]
         env: BTreeMap<String, serde_json::Value>,
         entry_id: String,
-        position: pi_contract::SessionForkPosition,
+        position: pi_plugin::SessionForkPosition,
     },
     HookSessionShutdown {
         #[serde(default)]

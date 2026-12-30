@@ -345,7 +345,7 @@ impl AgentHook {
 /// The exact runtime callbacks implemented by an `Plugin`.
 ///
 /// Plugin authors normally do not construct this value themselves. The
-/// `#[pi_contract::plugin]` and `#[pi_plugin_manager::native_plugin]` attributes derive
+/// `#[pi_plugin::plugin]` and `#[pi_plugin_manager::native_plugin]` attributes derive
 /// it from the callback methods present on the trait implementation and also
 /// expand async callbacks without a companion `#[async_trait]` attribute.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -375,12 +375,12 @@ impl AgentHookInterests {
     }
 }
 
-/// Implement with `#[pi_contract::plugin]`; the attribute derives hook
+/// Implement with `#[pi_plugin::plugin]`; the attribute derives hook
 /// interests and supplies the async-trait expansion.
 #[async_trait]
 pub trait Plugin: Send + Sync {
     /// Typed construction inputs, excluded from the runtime trait object.
-    /// `#[pi_contract::plugin]` supplies `()` when this type is omitted.
+    /// `#[pi_plugin::plugin]` supplies `()` when this type is omitted.
     type Options: serde::de::DeserializeOwned + Send + Sync + 'static
     where
         Self: Sized;
@@ -405,7 +405,7 @@ pub trait Plugin: Send + Sync {
 
     fn id(&self) -> PluginId;
 
-    /// Declares the Agent callbacks this plugin implements. Use `#[pi_contract::plugin]`
+    /// Declares the Agent callbacks this plugin implements. Use `#[pi_plugin::plugin]`
     /// so this stays synchronized with the implementation.
     fn hook_interests(&self) -> AgentHookInterests;
 

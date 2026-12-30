@@ -3,7 +3,7 @@ use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
 use pi_agent::{Agent, AgentConfigurationPatch, AgentOptions, AgentRuntime};
-use pi_contract::{Plugin, RegistriesBuilder};
+use pi_plugin::{Plugin, RegistriesBuilder};
 use pi_core::{AgentEvent, Message};
 use pi_provider_core::ProviderPlugin;
 use pi_test_support::{
@@ -127,7 +127,7 @@ async fn tool_loadout_changes_are_declared_once_in_transcript_and_native_events(
 
 struct HiddenTool(std::sync::atomic::AtomicBool);
 #[async_trait::async_trait]
-impl pi_contract::Tool for HiddenTool {
+impl pi_plugin::Tool for HiddenTool {
     fn spec(&self) -> pi_core::ToolSpec {
         pi_core::ToolSpec {
             name: "hidden".into(),
@@ -141,8 +141,8 @@ impl pi_contract::Tool for HiddenTool {
             prompt_guidelines: Vec::new(),
         }
     }
-    fn prepare_loadout(&self, _: &pi_contract::ToolLoadout) -> pi_contract::ToolLoadoutChanges {
-        pi_contract::ToolLoadoutChanges {
+    fn prepare_loadout(&self, _: &pi_plugin::ToolLoadout) -> pi_plugin::ToolLoadoutChanges {
+        pi_plugin::ToolLoadoutChanges {
             descriptions: [("hidden".into(), "prepared description".into())].into(),
             hidden_declarations: if self.0.load(std::sync::atomic::Ordering::SeqCst) {
                 vec!["hidden".into()]
@@ -153,21 +153,21 @@ impl pi_contract::Tool for HiddenTool {
     }
     async fn execute(
         &self,
-        _: pi_contract::ToolContext,
+        _: pi_plugin::ToolContext,
         _: pi_core::ToolCallId,
         _: Arc<RawValue>,
-        _: pi_contract::ToolUpdateSink,
-    ) -> Result<pi_core::ToolResult, pi_contract::ToolError> {
+        _: pi_plugin::ToolUpdateSink,
+    ) -> Result<pi_core::ToolResult, pi_plugin::ToolError> {
         unreachable!("this test only declares tools")
     }
 }
 struct ToolPlugin(Arc<HiddenTool>);
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ToolPlugin {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("tool-declarations")
     }
-    fn register(&self, context: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(self.0.clone())
     }
 }

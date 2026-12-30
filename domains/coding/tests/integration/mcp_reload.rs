@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use axum::response::IntoResponse;
 use pi_coding::{Config, Pi};
-use pi_contract::{ContextParts, EphemeralSessionRequest, PluginContextScope};
+use pi_plugin::{ContextParts, EphemeralSessionRequest, PluginContextScope};
 use pi_core::{AbortHandle, ContentBlock, CustomMessage, CustomMessageContent, TextContent};
 use pi_session::Session;
 use serde_json::{Value, json};
@@ -276,7 +276,7 @@ impl McpFixture {
             .unwrap();
         assert_eq!(
             outcome.status,
-            pi_contract::EphemeralSessionStatus::Completed,
+            pi_plugin::EphemeralSessionStatus::Completed,
             "{outcome:?}"
         );
         let result = outcome

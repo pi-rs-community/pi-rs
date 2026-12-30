@@ -11,7 +11,7 @@ use crate::support::{
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::{WalkBuilder, WalkState};
-use pi_contract::{
+use pi_plugin::{
     Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,
@@ -120,12 +120,12 @@ impl ToolPresenter for FindPresenter {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for FindPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("find-tool")
     }
-    fn register(&self, c: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         c.register_tool(Arc::new(FindTool))?;
         c.register_tool_presenter(Arc::new(FindPresenter));
         Ok(())

@@ -12,6 +12,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 futures = "0.3.31"
-pi-contract = { path = "../../../../crates/pi-contract" }
+pi-plugin = { path = "../../../../crates/pi-plugin" }
 pi-plugin-manager = { path = "../../../../crates/pi-plugin-manager", default-features = false, features = ["provider-abi"] }
 pi-provider-core = { path = "../../../../crates/pi-provider-core" }

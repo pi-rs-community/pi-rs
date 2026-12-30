@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_contract::{ActivityStatus, PresentationIconSet};
+use pi_plugin::{ActivityStatus, PresentationIconSet};
 use pi_tui_sdk::style::Modifier;
 use pi_tui_sdk::text::{Line, Span};
 use pi_tui_sdk::{

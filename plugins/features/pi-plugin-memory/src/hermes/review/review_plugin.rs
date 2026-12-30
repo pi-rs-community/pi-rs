@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use pi_contract::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallPatch};
+use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallPatch};
 use pi_core::PluginId;
 
 use super::execution::{HermesRunKind, HermesRunLease, HermesRunState, HermesRuns};
@@ -43,7 +43,7 @@ impl HermesReviewPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for HermesReviewPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("memory-hermes-review")

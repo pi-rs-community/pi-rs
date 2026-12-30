@@ -1,6 +1,6 @@
 //! Frontend-agnostic [`Presentation`] IR presenter for `schedule`.
 
-use pi_contract::{
+use pi_plugin::{
     FrameStyle, Presentation, PresentationDensity, PresentationIconSet, SemanticColor, StatusIcon,
     StyleColor, ToolPresentationContext, ToolPresenter, TreeNode, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde_json::{Value, json, value::RawValue};
 
@@ -15,7 +15,7 @@ use crate::hermes::{parse_json, raw_json};
 pub(super) fn register(
     context: &mut RegisterContext<'_>,
     coordinator: Arc<MemoryCoordinator>,
-) -> pi_contract::Result<()> {
+) -> pi_plugin::Result<()> {
     for spec in coordinator.tool_specs() {
         context.register_tool(Arc::new(ExternalMemoryTool {
             spec,

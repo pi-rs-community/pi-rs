@@ -16,7 +16,7 @@ use pi_channel_sdk::{
     ChannelCapabilities, ChannelPlugin, ChannelRuntimeContext, InboundEnvelope, InboundKind,
     InboxAdmitError, InboxReceipt, InboxSink,
 };
-use pi_contract::{AbortHandle, PrepareContext};
+use pi_plugin::{AbortHandle, PrepareContext};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify};

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{AbortSignal, ProviderId, ResponseMetadata, StreamEvent};
 use pi_provider_core::{
@@ -342,7 +342,7 @@ fn map_transport_error(error: TransportError) -> ProviderError {
 mod tests {
     use std::sync::Mutex;
 
-    use pi_contract::PluginError;
+    use pi_plugin::PluginError;
     use pi_core::PluginId;
     use pi_provider_core::{
         AfterProviderResponseEvent, BeforeProviderHeadersEvent, BeforeProviderRequestEvent,

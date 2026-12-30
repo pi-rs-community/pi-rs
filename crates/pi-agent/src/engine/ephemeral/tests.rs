@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, EphemeralSessionRequest,
     EphemeralSessionStatus, Plugin, PluginError, ProviderError, RegisterContext, Tool, ToolContext,
     ToolError, ToolUpdateSink,
@@ -86,12 +86,12 @@ struct ProbePlugin {
     hooks: Arc<AtomicUsize>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ProbePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("probe")
     }
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(ProbeTool {
             name: "allowed",
             calls: Arc::clone(&self.allowed),
@@ -212,7 +212,7 @@ async fn ephemeral_session_pins_its_generation_without_blocking_reload() {
     let scripted = ScriptedProviderPlugin::scripted([ScriptedTurn::WaitForAbort]);
     let provider = scripted.provider();
     let runtime = PiRuntime::builder().provider(scripted).build().unwrap();
-    let old_context = runtime.plugin_context_handle(pi_contract::PluginContextScope::Base);
+    let old_context = runtime.plugin_context_handle(pi_plugin::PluginContextScope::Base);
     let (abort, signal) = AbortHandle::new();
     let mut run = Box::pin(runtime.run_ephemeral(request(&[]), signal));
     tokio::select! {
@@ -228,7 +228,7 @@ async fn ephemeral_session_pins_its_generation_without_blocking_reload() {
     assert_eq!(run.await.unwrap().status, EphemeralSessionStatus::Aborted);
     assert!(matches!(
         old_context.access_for_adapter(),
-        Err(pi_contract::PluginContextError::Retired)
+        Err(pi_plugin::PluginContextError::Retired)
     ));
 }
 
@@ -434,13 +434,13 @@ fn compaction_request() -> EphemeralSessionRequest {
     let mut input = request(&[]);
     input.inherit_history = true;
     input.system_prompt = None;
-    input.compaction = Some(pi_contract::EphemeralCompactionOptions {
+    input.compaction = Some(pi_plugin::EphemeralCompactionOptions {
         threshold_tokens: 1_000,
         retained_head_messages: 2,
         retained_tail_messages: 1,
         retained_tail_tokens: 200,
         max_summary_tokens: 2_000,
-        ..pi_contract::EphemeralCompactionOptions::default()
+        ..pi_plugin::EphemeralCompactionOptions::default()
     });
     input
 }
@@ -701,7 +701,7 @@ async fn cancellation_and_reload_during_summary_keep_parent_generation_and_histo
             })
             .build()
             .unwrap();
-        let old_context = runtime.plugin_context_handle(pi_contract::PluginContextScope::Base);
+        let old_context = runtime.plugin_context_handle(pi_plugin::PluginContextScope::Base);
         let (abort, signal) = AbortHandle::new();
         let mut request = compaction_request();
         if mode == "timeout" {
@@ -727,7 +727,7 @@ async fn cancellation_and_reload_during_summary_keep_parent_generation_and_histo
         assert_eq!(runtime.agent().state().messages.as_ref(), &history);
         assert!(matches!(
             old_context.access_for_adapter(),
-            Err(pi_contract::PluginContextError::Retired)
+            Err(pi_plugin::PluginContextError::Retired)
         ));
         assert_eq!(
             provider.observed.lock().unwrap().len(),
@@ -909,7 +909,7 @@ impl ProviderPlugin for AuthPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("in-memory-auth-adapter")
     }
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())
     }
     async fn before_provider_headers(

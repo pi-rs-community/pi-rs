@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_agent::{PiRuntime, PiRuntimeBuilder};
-use pi_contract::{
+use pi_plugin::{
     ModelSelectEvent, ModelSelectSource, Plugin, PluginError, SessionPluginContext,
     ThinkingLevelSelectEvent, UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest,
     UserBashResult,
@@ -42,7 +42,7 @@ struct BashPlugin {
     calls: Arc<Mutex<Vec<(String, UserBashEvent)>>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for BashPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.name)
@@ -272,7 +272,7 @@ impl ProviderPlugin for ModelCatalog {
         PluginId::new("model-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         let mut reasoning = ModelSpec::new("scripted", "reasoning", "Reasoning", "scripted");
         reasoning.reasoning = true;
         context.register_model(reasoning)?;
@@ -285,7 +285,7 @@ struct ModelObserver {
     events: Arc<Mutex<Vec<ModelSelectEvent>>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ModelObserver {
     fn id(&self) -> PluginId {
         PluginId::new("model-observer")
@@ -382,7 +382,7 @@ struct ThinkingObserver {
     release: Arc<tokio::sync::Notify>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ThinkingObserver {
     fn id(&self) -> PluginId {
         PluginId::new("thinking-observer")

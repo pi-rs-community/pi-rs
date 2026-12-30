@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use pi_contract::{ContextUsage, ModelsContext, SessionContext};
+use pi_plugin::{ContextUsage, ModelsContext, SessionContext};
 use pi_core::{ContextBudget, Message, ModelSpec, ThinkingLevel};
 
 use crate::config::StarlineConfig;

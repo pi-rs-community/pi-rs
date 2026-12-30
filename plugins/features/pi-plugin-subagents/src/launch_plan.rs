@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use pi_contract::{IsolatedSessionOptions, ToolContext, ToolError};
+use pi_plugin::{IsolatedSessionOptions, ToolContext, ToolError};
 use pi_core::{ModelSelection, ModelSpec};
 
 use crate::profiles::SubagentProfile;

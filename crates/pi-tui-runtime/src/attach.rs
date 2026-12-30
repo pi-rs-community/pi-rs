@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
-use pi_contract::FrozenRegistries;
+use pi_plugin::FrozenRegistries;
 use pi_core::{ContentBlock, Message, ToolCallId, Usage};
 use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 use pi_tui_sdk::{TuiFrozenRegistriesExt, TuiLifecycleEvent};

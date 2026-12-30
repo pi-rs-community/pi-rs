@@ -241,7 +241,7 @@ const fn is_activity_segment(segment: StarlineSegment) -> bool {
 }
 
 fn activity_row_action(row: &ActivityRow, key: TuiKeyCode) -> Option<PopoverAction> {
-    use pi_contract::ActivityStatus;
+    use pi_plugin::ActivityStatus;
     let safe_task_id = !row.id.is_empty() && !row.id.chars().any(char::is_whitespace);
     let is_bg_task = matches!(row.kind.as_str(), "shell" | "codemode");
     match key {

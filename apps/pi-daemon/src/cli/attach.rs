@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pi_contract::FrozenRegistries;
+use pi_plugin::FrozenRegistries;
 use pi_tui_runtime::{AttachExit, RpcClientSessionPort, run_attached};
 
 /// Connection options for `pi attach`.

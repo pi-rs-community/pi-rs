@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     RegisterContext, Tool, ToolContext, ToolDiscovery, ToolError, ToolExposure, ToolNamespace,
     ToolUpdateSink,
@@ -28,18 +28,18 @@ pub(super) struct McpToolPlugin {
     pub(super) pool: McpToolSet,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for McpToolPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("mcp")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for tool in &self.pool.inner.tools {
             context.register_tool_with_discovery(
                 tool.clone(),
                 ToolDiscovery {
-                    origin: pi_contract::ToolOrigin::Mcp,
+                    origin: pi_plugin::ToolOrigin::Mcp,
                     exposure: if matches!(
                         tool.server.policy.exposure_for(&tool.remote_name),
                         McpExposure::Deferred | McpExposure::Codemode
@@ -196,7 +196,7 @@ impl McpToolSet {
             server.resources_visible() && server.policy.exposure == McpExposure::Direct
         });
         ToolDiscovery {
-            origin: pi_contract::ToolOrigin::Mcp,
+            origin: pi_plugin::ToolOrigin::Mcp,
             exposure: if direct {
                 ToolExposure::Direct
             } else {

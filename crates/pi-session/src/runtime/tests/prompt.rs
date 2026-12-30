@@ -509,7 +509,7 @@ async fn abort_cancels_retry_backoff_without_starting_another_provider_call() {
 #[tokio::test]
 async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_provisioned_entry_ids()
  {
-    use pi_contract::{
+    use pi_plugin::{
         AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock,
         ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
     };
@@ -613,13 +613,13 @@ async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_p
         shared_log: Arc<Mutex<Option<SessionStore>>>,
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for IntentProbePlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("intent-probe")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_tool(Arc::new(SafeInspectTool {
                 observed_in_flight: Arc::clone(&self.observed_in_flight),
                 shared_log: Arc::clone(&self.shared_log),

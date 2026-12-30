@@ -7,7 +7,7 @@ use crate::bash::{
 };
 use crate::support::{execution, json_value, raw_json, require_str};
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Plugin, Presentation, RegisterContext, Tool, ToolCapabilities, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink,
 };
@@ -98,13 +98,13 @@ struct ConfiguredPowerShellTool {
     options: PowerShellToolOptions,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for PowerShellPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("powershell-tool")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(PowerShellTool))?;
         context.register_tool_presenter(Arc::new(PowerShellPresenter));
         Ok(())
@@ -116,13 +116,13 @@ impl Plugin for PowerShellPlugin {
 /// When `background_tasks` is enabled, this plugin shares a [`BackgroundTaskRegistry`] with
 /// [`crate::support::background::BackgroundTasksPlugin`], which owns `session_start`/`session_shutdown`,
 /// `bg_task`, and `/tasks` registrations.
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ConfiguredPowerShellPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("powershell-tool")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(ConfiguredPowerShellTool {
             options: self.options.clone(),
         }))?;
@@ -660,7 +660,7 @@ mod tests {
     fn configured_powershell_nested_spec_omits_background() {
         let registry = Arc::new(BackgroundTaskRegistry::new());
         let options = PowerShellToolOptions::default().with_background_tasks(true, registry);
-        let (_, registries) = pi_contract::RegistriesBuilder::new()
+        let (_, registries) = pi_plugin::RegistriesBuilder::new()
             .register_plugins(vec![Arc::new(ConfiguredPowerShellPlugin::new(options))])
             .unwrap();
 

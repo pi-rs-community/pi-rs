@@ -332,17 +332,17 @@ impl UiSettingsState {
         }
     }
 
-    pub fn presentation_preferences(&self) -> pi_contract::PresentationPreferences {
-        pi_contract::PresentationPreferences {
+    pub fn presentation_preferences(&self) -> pi_plugin::PresentationPreferences {
+        pi_plugin::PresentationPreferences {
             density: match self.presentation_density {
                 PresentationDensitySetting::Comfortable => {
-                    pi_contract::PresentationDensity::Comfortable
+                    pi_plugin::PresentationDensity::Comfortable
                 }
-                PresentationDensitySetting::Compact => pi_contract::PresentationDensity::Compact,
+                PresentationDensitySetting::Compact => pi_plugin::PresentationDensity::Compact,
             },
             icon_set: match self.presentation_icon_set {
-                PresentationIconSetSetting::Unicode => pi_contract::PresentationIconSet::Unicode,
-                PresentationIconSetSetting::Ascii => pi_contract::PresentationIconSet::Ascii,
+                PresentationIconSetSetting::Unicode => pi_plugin::PresentationIconSet::Unicode,
+                PresentationIconSetSetting::Ascii => pi_plugin::PresentationIconSet::Ascii,
             },
         }
     }

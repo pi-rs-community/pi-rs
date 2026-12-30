@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 pi-core.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 futures.workspace = true
 # Native Ratatui plugins share `ratatui_core::{Buffer, Cell, Style, Line, Span}` with their host
 # across the Rust ABI. `ratatui` enables `underline-color` and `layout-cache` on `ratatui-core`,

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_contract::{PluginContextError, PluginContextScope, PluginError, PluginId};
+use pi_plugin::{PluginContextError, PluginContextScope, PluginError, PluginId};
 use pi_core::{
     AbortHandle, ClassifierAnswer, ClassifierModelSpec, ClassifierQuestion, ContentBlock,
     ImageContent, ImageModelSpec, ModelSpec, TextContent, Usage,
@@ -165,7 +165,7 @@ impl ProviderPlugin for FixturePlugin {
         PluginId::new("typed-fixture")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_model(ModelSpec::new("typed", "same", "Chat", "chat"))?;
         let mut classifier = ClassifierModelSpec::new(

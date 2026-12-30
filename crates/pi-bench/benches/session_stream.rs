@@ -7,7 +7,7 @@ use pi_bench::{
     BenchConfig, BenchResult, BenchmarkReport, CountingAlloc, fixture_hash, measure,
     measure_with_setup, parameter_map,
 };
-use pi_contract::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{
     Message, ModelId, PluginId, ProviderId, ResponseMetadata, StopReason, StreamEvent, ToolCall,
     ToolCallId, ToolExecutionMode, ToolResult, ToolSpec, Usage, UserMessage,
@@ -209,13 +209,13 @@ impl Tool for LargePayloadTool {
 
 struct LargePayloadPlugin(Arc<str>);
 
-#[pi_contract::plugin]
-impl pi_contract::Plugin for LargePayloadPlugin {
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for LargePayloadPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("bench-large-payload")
     }
 
-    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         registry.register_tool(Arc::new(LargePayloadTool(Arc::clone(&self.0))))
     }
 }

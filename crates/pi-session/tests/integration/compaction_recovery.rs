@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use crate::raw_json;
 
 use pi_agent::PiRuntime;
-use pi_contract::Plugin;
+use pi_plugin::Plugin;
 use pi_core::{Message, ModelSpec, PluginId, StopReason, StreamEvent, Usage};
 use pi_session::{
     AutoRetrySettings, CompactionEntry, CompactionReason, CompactionSettings,
@@ -24,7 +24,7 @@ impl pi_provider_core::ProviderPlugin for Catalog {
     fn register(
         &self,
         context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-    ) -> pi_contract::Result<()> {
+    ) -> pi_plugin::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.context_window = 100_000;
         model.max_tokens = 100;
@@ -37,7 +37,7 @@ struct SummaryHook {
     cancel: bool,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for SummaryHook {
     fn id(&self) -> PluginId {
         PluginId::new("recovery-summary")
@@ -45,13 +45,13 @@ impl Plugin for SummaryHook {
 
     async fn input(
         &self,
-        _: pi_contract::InputContext,
-        event: pi_contract::InputEvent,
-    ) -> Result<pi_contract::InputPatch, PluginError> {
+        _: pi_plugin::InputContext,
+        event: pi_plugin::InputEvent,
+    ) -> Result<pi_plugin::InputPatch, PluginError> {
         Ok(if event.text == "handled input" {
-            pi_contract::InputPatch::Handled
+            pi_plugin::InputPatch::Handled
         } else {
-            pi_contract::InputPatch::Continue
+            pi_plugin::InputPatch::Continue
         })
     }
 
@@ -526,7 +526,7 @@ async fn cancellation_from_compaction_start_prevents_hooks_and_summary_requests(
 
 struct AbortOnAssistantEndPlugin(Mutex<Option<WeakSession>>);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for AbortOnAssistantEndPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("abort-on-assistant-end")
@@ -534,16 +534,16 @@ impl Plugin for AbortOnAssistantEndPlugin {
 
     async fn message_end(
         &self,
-        _context: pi_contract::AgentPluginContext,
-        event: pi_contract::MessageEndEvent,
-    ) -> Result<pi_contract::MessageEndPatch, PluginError> {
+        _context: pi_plugin::AgentPluginContext,
+        event: pi_plugin::MessageEndEvent,
+    ) -> Result<pi_plugin::MessageEndPatch, PluginError> {
         if matches!(event.message, Message::Assistant(_))
             && let Some(weak) = self.0.lock().unwrap().as_ref()
             && let Some(session) = weak.upgrade()
         {
             session.abort();
         }
-        Ok(pi_contract::MessageEndPatch::default())
+        Ok(pi_plugin::MessageEndPatch::default())
     }
 }
 
@@ -561,16 +561,16 @@ async fn abort_at_message_end_never_starts_post_run_compaction() {
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let abort_plugin = Arc::new(AbortOnAssistantEndPlugin(Mutex::new(None)));
     struct SharedAbortPlugin(Arc<AbortOnAssistantEndPlugin>);
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for SharedAbortPlugin {
         fn id(&self) -> PluginId {
             self.0.id()
         }
         async fn message_end(
             &self,
-            context: pi_contract::AgentPluginContext,
-            event: pi_contract::MessageEndEvent,
-        ) -> Result<pi_contract::MessageEndPatch, PluginError> {
+            context: pi_plugin::AgentPluginContext,
+            event: pi_plugin::MessageEndEvent,
+        ) -> Result<pi_plugin::MessageEndPatch, PluginError> {
             self.0.message_end(context, event).await
         }
     }
@@ -619,7 +619,7 @@ struct PausedSummary {
     cancel: bool,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for PausedSummary {
     fn id(&self) -> PluginId {
         PluginId::new("paused-summary")

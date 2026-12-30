@@ -17,7 +17,7 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, Message, PluginId, ProviderId, ResponseMetadata,
@@ -37,7 +37,7 @@ use serde_json::{Value, json, value::RawValue};
 mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_contract::ProviderError;
+    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
     use serde_json::value::RawValue;
 
@@ -127,7 +127,7 @@ impl ProviderPlugin for GooglePlugin {
         PluginId::new("google-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(catalog::google_shared_models())?;
         Ok(())

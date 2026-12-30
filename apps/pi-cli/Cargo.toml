@@ -26,7 +26,7 @@ futures.workspace = true
 pi-acp.workspace = true
 pi-agent = { workspace = true, features = ["ratatui"] }
 pi-coding = { workspace = true, features = ["ratatui"] }
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-core.workspace = true
 pi-js-plugin = { workspace = true, features = ["package-manager"] }
 pi-markdown.workspace = true

@@ -6,8 +6,8 @@
 extern crate self as pi_provider_core;
 
 #[doc(hidden)]
-pub use pi_contract::__plugin_async_trait;
-pub use pi_contract::{
+pub use pi_plugin::__plugin_async_trait;
+pub use pi_plugin::{
     AbortHandle, AbortSignal, AnyModelSpec, ClassifierContext, ClassifierModelSpec,
     ClassifierOptions, ClassifierResult, CoreError, DeferredHandle, Environment, FrozenRegistries,
     ImageModelSpec, ImagesContext, ImagesOptions, ImagesResult, Message, ModelId, ModelSpec,

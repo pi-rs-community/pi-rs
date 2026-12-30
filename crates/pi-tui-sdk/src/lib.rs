@@ -9,7 +9,7 @@
 
 extern crate self as pi_tui_sdk;
 
-pub use pi_contract::{
+pub use pi_plugin::{
     AbortHandle, AbortSignal, ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus,
     AgentEvent, CoreError, EmptyActivityLookup, Environment, FrameStyle, FrozenRegistries,
     MessagePresentationContext, MessagePresenter, NoticeLevel, PluginContextError,

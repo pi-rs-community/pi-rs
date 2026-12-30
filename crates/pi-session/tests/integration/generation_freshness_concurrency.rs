@@ -2,7 +2,7 @@
 //! as a normal run, without adopting explicit reload's permission to abort work.
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
 };
 use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
@@ -48,7 +48,7 @@ struct Control {
     providers: Mutex<Vec<Arc<ScriptedProvider>>>,
 }
 struct PauseInput(Arc<Control>);
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for PauseInput {
     fn id(&self) -> PluginId {
         PluginId::new("pause-input")

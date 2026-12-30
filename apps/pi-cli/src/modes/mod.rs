@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustPromptRequest, ProjectTrustService};
-use pi_contract::PresentationMode;
+use pi_plugin::PresentationMode;
 use pi_core::{ContentBlock, Message};
 use pi_session::{PluginContextBinding, Session, SessionInput, SessionObservation, SessionUpdate};
 use tokio::sync::mpsc;
@@ -198,7 +198,7 @@ pub struct CodingToolPreviewProvider {
 
 enum PreviewRegistrySource {
     LiveSession(Session),
-    Fixed(Arc<pi_contract::FrozenRegistries>),
+    Fixed(Arc<pi_plugin::FrozenRegistries>),
 }
 
 impl CodingToolPreviewProvider {
@@ -208,13 +208,13 @@ impl CodingToolPreviewProvider {
         }
     }
 
-    pub fn from_registries(registries: Arc<pi_contract::FrozenRegistries>) -> Self {
+    pub fn from_registries(registries: Arc<pi_plugin::FrozenRegistries>) -> Self {
         Self {
             source: PreviewRegistrySource::Fixed(registries),
         }
     }
 
-    fn lookup_tool(&self, tool_name: &str) -> Option<Arc<dyn pi_contract::Tool>> {
+    fn lookup_tool(&self, tool_name: &str) -> Option<Arc<dyn pi_plugin::Tool>> {
         match &self.source {
             PreviewRegistrySource::LiveSession(session) => {
                 session.catalog().registries().tool(tool_name)
@@ -245,8 +245,8 @@ impl pi_tui_runtime::ToolPreviewProvider for CodingToolPreviewProvider {
             Ok(Some(diff)) => Some(Ok(diff)),
             Ok(None) => None,
             Err(
-                pi_contract::ToolError::Execution(msg)
-                | pi_contract::ToolError::InvalidArguments(msg),
+                pi_plugin::ToolError::Execution(msg)
+                | pi_plugin::ToolError::InvalidArguments(msg),
             ) => Some(Err(msg)),
             Err(other) => Some(Err(other.to_string())),
         }

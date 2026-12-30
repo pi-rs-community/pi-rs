@@ -21,7 +21,7 @@ base64 = { workspace = true, optional = true }
 chrono = "0.4.45"
 fs2 = "0.4.3"
 pi-core.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-plugin-skills = { workspace = true, optional = true }
 pi-provider-core = { workspace = true, optional = true }
 pi-session.workspace = true

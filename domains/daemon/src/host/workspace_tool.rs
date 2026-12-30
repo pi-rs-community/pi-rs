@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
-use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_daemon_store::{
     AccessProfile, DaemonHomeMemory, OwnerPermissionMode, PermissionConfig, RunOutboxContext,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pi_channel_sdk::{LiveProgressTarget, RunProgressStage, RunProgressView, ThreadKey};
-use pi_contract::{
+use pi_plugin::{
     AbortHandle, AbortSignal, FrameStyle, Presentation, SemanticColor, StatusIcon, ViewBlock,
     ViewLine, ViewSpan, ViewStyle,
 };

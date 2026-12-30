@@ -1,6 +1,6 @@
 //! Regressions for the Rust callback and runtime-generation handoff.
 
-use pi_contract::{ProviderError, RegistriesBuilder};
+use pi_plugin::{ProviderError, RegistriesBuilder};
 use pi_core::{AbortHandle, ResponseMetadata, ResponseMetadataPatch};
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};

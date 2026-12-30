@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_stream::stream;
 use futures::StreamExt;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, ContentMetadata, Environment, ImageContent, Message, ModelSpec,
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 pub(crate) mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_contract::ProviderError;
+    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
     use serde_json::value::RawValue;
 

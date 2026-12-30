@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, Plugin, PluginError, ToolCallBlock, ToolCallEvent, ToolCallPatch,
     TurnStartEvent,
 };
@@ -43,7 +43,7 @@ impl MaxTurnsPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for MaxTurnsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-max-turns")

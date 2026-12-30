@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
 use async_trait::async_trait;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ModelSpec, PluginId, ProviderId};
 use pi_provider_core::{HttpTransport, ReqwestTransport};
 use pi_provider_core::{
@@ -129,7 +129,7 @@ impl ProviderPlugin for XAiPlugin {
         Some(Arc::new(XAiAuthFlow))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(xai_shared_models())?;
         Ok(())

@@ -5,7 +5,7 @@ use pi_agent::{
     AgentOptions, CompletionRetryPolicy, PiRuntime, PiRuntimeBuilder, QueueMode,
     ResourceDiagnostic, RuntimeError, SystemPrompt,
 };
-use pi_contract::{Plugin, PluginContext, PresentationMode};
+use pi_plugin::{Plugin, PluginContext, PresentationMode};
 use pi_core::{Environment, ModelSelection, ThinkingBudgets, ThinkingLevel};
 use pi_provider_core::ProviderPlugin;
 use pi_session::{

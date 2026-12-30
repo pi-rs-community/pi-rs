@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde_json::{Value, json, value::RawValue};
 

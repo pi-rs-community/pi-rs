@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::responses;
 use async_trait::async_trait;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
 use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header, post_json_with_provider_hooks,
@@ -23,7 +23,7 @@ use pi_provider_core::{
 mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_contract::ProviderError;
+    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
     use serde_json::value::RawValue;
 
@@ -174,7 +174,7 @@ impl ProviderPlugin for AzureOpenAiPlugin {
         PluginId::new("azure-openai-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_provider(self.canonical_provider.clone())?;
         context.register_shared_models(catalog::azure_canonical_and_compat_shared_models())?;

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_agent::PiRuntime;
-use pi_contract::{AgentPluginContext, BeforeAgentStartEvent, CommandOutcome, Plugin};
+use pi_plugin::{AgentPluginContext, BeforeAgentStartEvent, CommandOutcome, Plugin};
 use pi_core::{AbortHandle, ModelId, PluginId, ProviderId, RunId};
 use pi_test_support::ScriptedProviderPlugin;
 
@@ -1091,7 +1091,7 @@ fn domain_contributed_project_and_user_roots_respect_trust_and_scope() {
             .get(shared.file_path().unwrap())
             .unwrap()
             .scope,
-        pi_contract::CommandSourceScope::User
+        pi_plugin::CommandSourceScope::User
     );
 
     // Trusted project: both load with accurate Project and User scopes even from a nested cwd.
@@ -1109,7 +1109,7 @@ fn domain_contributed_project_and_user_roots_respect_trust_and_scope() {
             .get(release.file_path().unwrap())
             .unwrap()
             .scope,
-        pi_contract::CommandSourceScope::Project
+        pi_plugin::CommandSourceScope::Project
     );
 }
 
@@ -1357,12 +1357,12 @@ async fn skill_tools_support_list_lazy_view_manage_crud_and_content_validation()
     let view_tool = regs.tool(SKILL_VIEW_TOOL_NAME).expect("skill_view");
     let manage_tool = regs.tool(SKILL_MANAGE_TOOL_NAME).expect("skill_manage");
 
-    let call_tool = |tool: Arc<dyn pi_contract::Tool>, id: &str, args: serde_json::Value| {
+    let call_tool = |tool: Arc<dyn pi_plugin::Tool>, id: &str, args: serde_json::Value| {
         let (_abort, signal) = AbortHandle::new();
-        let ctx = pi_contract::ToolContext::standalone(signal);
+        let ctx = pi_plugin::ToolContext::standalone(signal);
         let raw = Arc::from(serde_json::value::to_raw_value(&args).unwrap());
         let call_id = pi_core::ToolCallId::new(id);
-        let (sink, _rx) = pi_contract::ToolUpdateSink::channel();
+        let (sink, _rx) = pi_plugin::ToolUpdateSink::channel();
         async move { tool.execute(ctx, call_id, raw, sink).await.unwrap() }
     };
     let text_of = |res: &pi_core::ToolResult| -> String {
@@ -1546,12 +1546,12 @@ async fn skill_manage_rejects_intermediate_symlinks_and_respects_explicit_scope(
     let regs = runtime.registries();
     let manage = regs.tool(SKILL_MANAGE_TOOL_NAME).expect("skill_manage");
     let view = regs.tool(SKILL_VIEW_TOOL_NAME).expect("skill_view");
-    let call_tool = |tool: Arc<dyn pi_contract::Tool>, id: &str, args: serde_json::Value| {
+    let call_tool = |tool: Arc<dyn pi_plugin::Tool>, id: &str, args: serde_json::Value| {
         let (_abort, signal) = AbortHandle::new();
-        let ctx = pi_contract::ToolContext::standalone(signal);
+        let ctx = pi_plugin::ToolContext::standalone(signal);
         let raw = Arc::from(serde_json::value::to_raw_value(&args).unwrap());
         let call_id = pi_core::ToolCallId::new(id);
-        let (sink, _rx) = pi_contract::ToolUpdateSink::channel();
+        let (sink, _rx) = pi_plugin::ToolUpdateSink::channel();
         async move { tool.execute(ctx, call_id, raw, sink).await.unwrap() }
     };
 

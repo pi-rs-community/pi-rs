@@ -24,7 +24,7 @@ use serde_json::Value;
 #[derive(Serialize)]
 pub(super) struct BoundaryBeforeSettleEventRef<'a> {
     #[serde(flatten)]
-    pub(super) state: &'a pi_contract::BoundaryState,
+    pub(super) state: &'a pi_plugin::BoundaryState,
     #[serde(rename = "type")]
     pub(super) event_type: &'static str,
 }
@@ -33,7 +33,7 @@ pub(super) struct BoundaryBeforeSettleEventRef<'a> {
 #[serde(rename_all = "camelCase")]
 pub(super) struct BoundaryTurnEventRef<'a> {
     #[serde(flatten)]
-    pub(super) state: &'a pi_contract::BoundaryState,
+    pub(super) state: &'a pi_plugin::BoundaryState,
     #[serde(rename = "type")]
     pub(super) event_type: &'static str,
     pub(super) turn_index: u64,

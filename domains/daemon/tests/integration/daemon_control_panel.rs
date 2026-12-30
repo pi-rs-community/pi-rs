@@ -1547,7 +1547,7 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelRuntimeContext,
         OutboundDelivery, OutboundReceipt,
     };
-    use pi_contract::AbortSignal;
+    use pi_plugin::AbortSignal;
     use pi_daemon::{
         DaemonRuntime, DaemonRuntimeConfig, DurableOutbox, SignalConfig, SignalRouter,
     };
@@ -1582,7 +1582,7 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
             &self,
             runtime: ChannelRuntimeContext,
             cancel: AbortSignal,
-        ) -> Result<(), pi_contract::PluginError> {
+        ) -> Result<(), pi_plugin::PluginError> {
             *self.runtime.lock().unwrap() = Some(runtime);
             self.started.notify_waiters();
             cancel.wait().await;
@@ -2111,7 +2111,7 @@ async fn test_panel_displays_wiki_revision_and_handles_dream_apply_discard_rollb
             &self,
             runtime: ChannelRuntimeContext,
             cancel: AbortSignal,
-        ) -> Result<(), pi_contract::PluginError> {
+        ) -> Result<(), pi_plugin::PluginError> {
             *self.runtime.lock().unwrap() = Some(runtime);
             self.started_notify.notify_waiters();
             cancel.wait().await;

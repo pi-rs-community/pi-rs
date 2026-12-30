@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use pi_contract::PresentationMode;
+use pi_plugin::PresentationMode;
 use pi_core::{AssistantMessage, Message, StreamEvent, ToolExecutionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -299,7 +299,7 @@ pub enum JsHostOperation {
 mod wire_tests {
     use std::sync::Arc;
 
-    use pi_contract::{AgentHook, PresentationMode};
+    use pi_plugin::{AgentHook, PresentationMode};
     use pi_core::{StreamEvent, ToolExecutionMode};
     use serde_json::json;
 
@@ -611,7 +611,7 @@ pub struct JsCommandManifest {
     #[serde(default)]
     pub argument_hint: Option<String>,
     #[serde(default)]
-    pub source_info: Option<pi_contract::CommandSourceInfo>,
+    pub source_info: Option<pi_plugin::CommandSourceInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -629,7 +629,7 @@ pub struct JsToolManifest {
     #[serde(default)]
     pub prompt_guidelines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub namespace: Option<pi_contract::ToolNamespace>,
+    pub namespace: Option<pi_plugin::ToolNamespace>,
     #[serde(default)]
     pub execution_mode: ToolExecutionMode,
 }
@@ -736,7 +736,7 @@ pub enum JsInvocationKind {
 }
 
 pub type JsProviderStreamSink =
-    Arc<dyn Fn(Result<StreamEvent, pi_contract::ProviderError>) + Send + Sync>;
+    Arc<dyn Fn(Result<StreamEvent, pi_plugin::ProviderError>) + Send + Sync>;
 
 pub(crate) fn is_batched_agent_observer(name: &str) -> bool {
     matches!(

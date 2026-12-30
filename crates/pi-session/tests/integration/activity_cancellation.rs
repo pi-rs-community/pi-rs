@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use pi_agent::AgentLoopStop;
 use pi_agent::PiRuntime;
-use pi_contract::Plugin;
+use pi_plugin::Plugin;
 use pi_core::PluginId;
 use pi_session::{
     CompactionEntry, CompactionSettings, PluginError, Session, SessionBeforeCompactEvent,
@@ -17,7 +17,7 @@ struct BlockingCompactionNotification {
     release: Arc<Notify>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for BlockingCompactionNotification {
     fn id(&self) -> PluginId {
         PluginId::new("blocking-compaction-notification")

@@ -11,7 +11,7 @@ use pi_channel_sdk::{
     ChannelDeliveryError, ChannelLogLevel, ChannelLogSink, LiveProgressTarget, RunProgressView,
     ThreadKey,
 };
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::FeishuOptions;

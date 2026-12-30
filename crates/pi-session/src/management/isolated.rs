@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use pi_agent::{AgentLoopStop, AgentStateSnapshot};
-use pi_contract::{
+use pi_plugin::{
     IsolatedFollowUpReceipt, IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionId,
     IsolatedSessionOutcome, IsolatedSessionProgressEvent, IsolatedSessionProgressSnapshot,
     IsolatedSessionProgressSubscription, IsolatedSessionStop, IsolatedSessionTurnId,

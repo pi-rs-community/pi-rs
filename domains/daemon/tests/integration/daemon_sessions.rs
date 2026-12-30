@@ -2680,7 +2680,7 @@ impl pi_js_plugin::JsCallbackDispatcher for ShutdownCountingJsHost {
     async fn invoke(
         &self,
         invocation: pi_js_plugin::JsInvocation,
-        _context: pi_contract::PluginContextHandle,
+        _context: pi_plugin::PluginContextHandle,
     ) -> Result<Value, pi_js_plugin::JsCallbackError> {
         if invocation.callback_id == "cb-session-shutdown" {
             self.shutdown_count
@@ -2827,7 +2827,7 @@ async fn displaced_signal_handoff_closes_session_in_owner_manager() {
     use pi_channel_sdk::{
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundReceipt,
     };
-    use pi_contract::{AbortSignal, Environment, PrepareContext};
+    use pi_plugin::{AbortSignal, Environment, PrepareContext};
     use pi_daemon::{OutboxDispatcher, OutboxEnqueueRequest, OutboxTarget, SignalHandoffMetadata};
 
     struct FixedReceiptChannel;
@@ -2841,7 +2841,7 @@ async fn displaced_signal_handoff_closes_session_in_owner_manager() {
             &self,
             _ctx: pi_channel_sdk::ChannelRuntimeContext,
             _signal: AbortSignal,
-        ) -> Result<(), pi_contract::PluginError> {
+        ) -> Result<(), pi_plugin::PluginError> {
             Ok(())
         }
         async fn deliver(

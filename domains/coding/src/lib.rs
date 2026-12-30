@@ -139,11 +139,11 @@ pub fn builtin_tool_presenters() -> pi::plugin::PresentationRegistry {
 
 /// Returns a frozen registry catalog populated with the built-in [`pi_coding_tools::CodingToolset`]
 /// (including `hashline_edit` and `powershell`) for standalone preview/inspection callers.
-pub fn builtin_tool_registries() -> std::sync::Arc<pi_contract::FrozenRegistries> {
+pub fn builtin_tool_registries() -> std::sync::Arc<pi_plugin::FrozenRegistries> {
     let toolset = pi_coding_tools::CodingToolset::new()
         .with_hashline(true)
         .with_powershell(true);
-    let (_driver, registries) = pi_contract::RegistriesBuilder::new()
+    let (_driver, registries) = pi_plugin::RegistriesBuilder::new()
         .register_plugins(vec![std::sync::Arc::new(toolset)])
         .expect("builtin CodingToolset registers without conflicts");
     std::sync::Arc::new(registries)
@@ -157,7 +157,7 @@ pub fn builtin_tui_registries(
     agent_dir: &std::path::Path,
     cwd: &std::path::Path,
     project_trusted: bool,
-) -> std::sync::Arc<pi_contract::FrozenRegistries> {
+) -> std::sync::Arc<pi_plugin::FrozenRegistries> {
     use std::sync::Arc;
 
     let toolset = pi_coding_tools::CodingToolset::new()
@@ -177,7 +177,7 @@ pub fn builtin_tui_registries(
                 project_trusted,
             ));
             let plugin = Arc::new(pi_plugin_tidy::TidyPlugin::from_store(store)?);
-            let core: Arc<dyn pi_contract::Plugin> = plugin.clone();
+            let core: Arc<dyn pi_plugin::Plugin> = plugin.clone();
             let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = plugin;
             Ok::<_, String>(Some((core, tui)))
         })
@@ -188,7 +188,7 @@ pub fn builtin_tui_registries(
                 project_trusted,
             ));
             let plugin = Arc::new(pi_plugin_starline::StarlinePlugin::from_store(store)?);
-            let core: Arc<dyn pi_contract::Plugin> = plugin.clone();
+            let core: Arc<dyn pi_plugin::Plugin> = plugin.clone();
             let tui: Arc<dyn pi_tui_sdk::TuiPlugin> = plugin;
             Ok::<_, String>(Some((core, tui)))
         });
@@ -215,8 +215,8 @@ pub async fn execute_compat_tool(
         .map_err(|error| format!("invalid tool input JSON: {error}"))?;
     let spec = WorkspaceSpec::from_cwd(cwd.to_path_buf());
     let (_abort, signal) = pi_core::AbortHandle::new();
-    let ctx = pi_contract::ToolContext::standalone(signal).with_env(workspace_environment(spec));
-    let (updates, _rx) = pi_contract::ToolUpdateSink::channel();
+    let ctx = pi_plugin::ToolContext::standalone(signal).with_env(workspace_environment(spec));
+    let (updates, _rx) = pi_plugin::ToolUpdateSink::channel();
     let result = tool
         .execute(ctx, pi_core::ToolCallId::new("compat"), args, updates)
         .await

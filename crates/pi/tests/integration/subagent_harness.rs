@@ -17,7 +17,7 @@ impl ProviderPlugin for TestModelCatalogPlugin {
         PluginId::new("test-model-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.reasoning = true;
         context.register_model(model)
@@ -87,11 +87,11 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let probe_reg = agent_runtime.registries();
     let spawn_tool = probe_reg.tool("spawn_agent").unwrap().clone();
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
-    let context = pi_contract::ToolContext::with_plugin_context(
+    let context = pi_plugin::ToolContext::with_plugin_context(
         pi_core::AbortHandle::new().1,
-        pi_contract::ContextParts::new(root.plugin_context(pi_contract::PluginContextScope::Base)),
+        pi_plugin::ContextParts::new(root.plugin_context(pi_plugin::PluginContextScope::Base)),
     );
-    let (sink, _) = pi_contract::ToolUpdateSink::channel();
+    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
     let spawned = spawn_tool
         .execute(
             context.clone(),
@@ -106,7 +106,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         .unwrap()
         .to_string();
 
-    let (sink, _) = pi_contract::ToolUpdateSink::channel();
+    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
     let mut settled_wait = wait_tool
         .execute(
             context.clone(),
@@ -121,7 +121,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
             tool_details(&settled_wait)["messages"][0]["message"],
             "SDK_CHILD_PING"
         );
-        let (sink, _) = pi_contract::ToolUpdateSink::channel();
+        let (sink, _) = pi_plugin::ToolUpdateSink::channel();
         settled_wait = wait_tool
             .execute(
                 context,
@@ -174,13 +174,13 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let probe_reg = agent_runtime.registries();
     let followup_tool = probe_reg.tool("followup_task").unwrap().clone();
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
-    let context = pi_contract::ToolContext::with_plugin_context(
+    let context = pi_plugin::ToolContext::with_plugin_context(
         pi_core::AbortHandle::new().1,
-        pi_contract::ContextParts::new(
-            reopened.plugin_context(pi_contract::PluginContextScope::Base),
+        pi_plugin::ContextParts::new(
+            reopened.plugin_context(pi_plugin::PluginContextScope::Base),
         ),
     );
-    let (sink, _) = pi_contract::ToolUpdateSink::channel();
+    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
     followup_tool
         .execute(
             context.clone(),
@@ -190,7 +190,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
         )
         .await
         .unwrap();
-    let (sink, _) = pi_contract::ToolUpdateSink::channel();
+    let (sink, _) = pi_plugin::ToolUpdateSink::channel();
     let completed = wait_tool
         .execute(
             context,

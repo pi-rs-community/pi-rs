@@ -2300,7 +2300,7 @@ mod tests {
         // `ApprovalGatePlugin`, then resolve it locally so `list_pending_approvals` omits it.
         let gate = pi_daemon_store::ApprovalGatePlugin::new(runner.approvals().clone())
             .with_session_id("secret-bg-1");
-        let (driver, _) = pi_contract::RegistriesBuilder::new()
+        let (driver, _) = pi_plugin::RegistriesBuilder::new()
             .register_plugins(vec![Arc::new(gate)])
             .unwrap();
         let (_abort, signal) = pi_core::AbortHandle::new();
@@ -2332,7 +2332,7 @@ mod tests {
             .tool_call(
                 &pi_core::RunId::new("run-secret"),
                 &signal,
-                pi_contract::ToolCallEvent {
+                pi_plugin::ToolCallEvent {
                     assistant_message: Arc::new(assistant_msg),
                     tool_call: pi_core::ToolCall::new("call-secret", "bash", Arc::clone(&raw_args)),
                     validated_args: raw_args,

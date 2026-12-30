@@ -12,7 +12,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::response::IntoResponse;
 use pi_agent::AgentLoopStop;
 use pi_coding::{Config, Features, Pi};
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, Plugin, PluginError, RegisterContext, ToolCallEvent, ToolCallPatch,
 };
 use pi_core::{ContentBlock, Message, PluginId};
@@ -147,13 +147,13 @@ impl CrashAndCountProbeState {
 #[derive(Clone)]
 struct CrashAndCountPlugin(Arc<CrashAndCountProbeState>);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for CrashAndCountPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("safe-replay-e2e-probe")
     }
 
-    fn register(&self, _context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, _context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         Ok(())
     }
 

@@ -612,7 +612,7 @@ fn auto_scrollbar_reserves_rightmost_column_with_trackless_hairline_thumb() {
     struct FrameBorderPlugin;
 
     impl TuiPlugin for FrameBorderPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
             ctx.register_transcript_middleware(std::sync::Arc::new(FrameBorderMiddleware));
             Ok(())
         }
@@ -1041,7 +1041,7 @@ fn composer_cjk_backspace_force_updates_trailing_half_and_supports_multiline_edi
 
 #[test]
 fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_update_flush() {
-    use pi_contract::{
+    use pi_plugin::{
         UiNode, UiNodeKind, UiRegion, UiRegionPlacement, UiSurfaceFrame, UiSurfaceSnapshot,
     };
 
@@ -1163,7 +1163,7 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
                     id: "model-line".into(),
                     kind: UiNodeKind::Text {
                         text: "Model: custom".into(),
-                        tone: pi_contract::UiTone::Muted,
+                        tone: pi_plugin::UiTone::Muted,
                     },
                 },
                 overlay: None,
@@ -1250,7 +1250,7 @@ fn ime_hardware_cursor_parks_at_composer_and_extension_inputs_after_always_updat
 
 #[test]
 fn deleting_wide_cjk_in_custom_editor_emits_unreversed_trailing_cell_for_xtermjs() {
-    use pi_contract::{
+    use pi_plugin::{
         UiNode, UiNodeKind, UiRegion, UiRegionPlacement, UiSurfaceFrame, UiSurfaceSnapshot,
     };
 

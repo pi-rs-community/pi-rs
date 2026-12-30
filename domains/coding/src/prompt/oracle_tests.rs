@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pi_contract::{PluginDriver, RegistriesBuilder, Tool};
+use pi_plugin::{PluginDriver, RegistriesBuilder, Tool};
 use pi_plugin_codemode::{CodemodeOptions, ConfiguredCodemodePlugin};
 use serde_json::{Value, json};
 

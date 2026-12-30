@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use pi_contract::{ActivityLookup, ActivitySnapshot, ActivityStatus};
+use pi_plugin::{ActivityLookup, ActivitySnapshot, ActivityStatus};
 use pi_core::ToolCallId;
 use pi_tui_sdk::style::Style;
 use pi_tui_sdk::{

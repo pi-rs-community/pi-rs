@@ -12,7 +12,7 @@ use libloading::{Library, Symbol};
 use pi_agent::PiRuntimeBuilder;
 #[cfg(feature = "channel-abi")]
 use pi_channel_sdk::ChannelPlugin;
-use pi_contract::{Plugin, PrepareContext};
+use pi_plugin::{Plugin, PrepareContext};
 use pi_plugin_abi::{
     CSlice, PI_C_ABI_VERSION_V1, PI_PLUGIN_VTABLE_SYMBOL, PluginVTableFnV1, PluginVTableV1,
 };
@@ -1184,7 +1184,7 @@ artifact = "plugin.dylib"
             envelopes: Mutex<Vec<InboundEnvelope>>,
         }
 
-        #[pi_contract::prelude::async_trait]
+        #[pi_plugin::prelude::async_trait]
         impl InboxSink for RecordingInbox {
             async fn admit(
                 &self,
@@ -1286,7 +1286,7 @@ greeting = "booted-from-cdylib"
                 move |ctx: &PrepareContext| {
                     factory
                         .create(ctx)
-                        .map_err(|err| pi_contract::PrepareError::initialization(err.to_string()))
+                        .map_err(|err| pi_plugin::PrepareError::initialization(err.to_string()))
                 }
             }),
         )

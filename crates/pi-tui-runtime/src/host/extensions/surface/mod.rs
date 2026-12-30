@@ -6,7 +6,7 @@ use std::{
 };
 
 use crossterm::event::Event;
-use pi_contract::{
+use pi_plugin::{
     UiCommand, UiHostOperation, UiHostRequest, UiProductCommand, UiRegionPlacement,
     UiSurfaceCommand, UiSurfaceEvent, UiSurfaceFrame, UiSurfaceSnapshot,
 };
@@ -276,7 +276,7 @@ impl ExtensionSurface {
         self.graphics.borrow_mut().prepare(buffer)
     }
     #[cfg(any(test, feature = "test-support"))]
-    pub fn push_region(&mut self, region: pi_contract::UiRegion) {
+    pub fn push_region(&mut self, region: pi_plugin::UiRegion) {
         self.frame.regions.push(region);
     }
     pub fn set_palette(&self, palette: UiPalette) {
@@ -372,7 +372,7 @@ impl ExtensionSurface {
     pub fn accepts(&self, owner: &str) -> bool {
         self.owners.accepts(owner)
     }
-    pub fn region_snapshots(&self) -> Vec<pi_contract::UiRegionSnapshot> {
+    pub fn region_snapshots(&self) -> Vec<pi_plugin::UiRegionSnapshot> {
         self.owners.snapshots()
     }
     pub fn retire(&mut self, owner: String) {
@@ -404,10 +404,10 @@ impl ExtensionSurface {
                 && item
                     .presentation
                     .as_ref()
-                    .is_some_and(pi_contract::Presentation::contains_spinner)
+                    .is_some_and(pi_plugin::Presentation::contains_spinner)
         })
     }
-    pub fn transcript_presentation(&self, index: usize) -> Option<&pi_contract::Presentation> {
+    pub fn transcript_presentation(&self, index: usize) -> Option<&pi_plugin::Presentation> {
         self.frame
             .transcript
             .iter()
@@ -472,7 +472,7 @@ impl ExtensionSurface {
         for region in &self.frame.regions {
             if region.placement == UiRegionPlacement::Footer
                 && region.id == "_statuses"
-                && let pi_contract::UiNodeKind::Text { text, .. } = &region.root.kind
+                && let pi_plugin::UiNodeKind::Text { text, .. } = &region.root.kind
             {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
@@ -507,7 +507,7 @@ impl ExtensionSurface {
             .sum::<usize>()
             .min(usize::from(max)) as u16
     }
-    pub fn startup_areas(&self, columns: u16, rows: u16) -> Vec<pi_contract::UiSurfaceArea> {
+    pub fn startup_areas(&self, columns: u16, rows: u16) -> Vec<pi_plugin::UiSurfaceArea> {
         use UiRegionPlacement as P;
         let theme = self.theme.borrow();
         let mut row = 0;
@@ -536,7 +536,7 @@ impl ExtensionSurface {
                 })
                 .sum::<usize>()
                 .min(usize::from(rows.saturating_sub(row))) as u16;
-            let area = pi_contract::UiSurfaceArea {
+            let area = pi_plugin::UiSurfaceArea {
                 placement,
                 row,
                 column: 0,
@@ -585,7 +585,7 @@ impl Drop for ExtensionSurface {
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use pi_contract::{
+    use pi_plugin::{
         UiInteraction, UiMultiSelectAction, UiMultiSelectOption, UiMultiSelectRequest,
         UiMultiSelectResponse, UiNode, UiNodeKind, UiRegion,
     };
@@ -674,7 +674,7 @@ mod tests {
             }
         ));
         upper_frame.revision = 2;
-        upper_frame.regions[0].overlay = Some(pi_contract::UiOverlayOptions {
+        upper_frame.regions[0].overlay = Some(pi_plugin::UiOverlayOptions {
             hidden: true,
             ..Default::default()
         });
@@ -725,7 +725,7 @@ mod tests {
         let mut surface = ExtensionSurface::default();
         let _lower = mount(&mut surface, description("lower", 1, input()));
         let mut passive = description("passive", 1, input());
-        passive.regions[0].overlay = Some(pi_contract::UiOverlayOptions {
+        passive.regions[0].overlay = Some(pi_plugin::UiOverlayOptions {
             non_capturing: true,
             modal: false,
             ..Default::default()
@@ -772,7 +772,7 @@ mod tests {
                 "lower".into(),
                 UiCommand::Surface(UiSurfaceCommand::Unfocus {
                     region_id: "dialog".into(),
-                    target: Some(pi_contract::UiFocusTarget::App),
+                    target: Some(pi_plugin::UiFocusTarget::App),
                 }),
             ),
             &UiSurfaceSnapshot::default(),
@@ -801,7 +801,7 @@ mod tests {
         for id in ["passive", "target"] {
             let mut region = frame.regions[0].clone();
             region.id = id.into();
-            region.overlay = Some(pi_contract::UiOverlayOptions {
+            region.overlay = Some(pi_plugin::UiOverlayOptions {
                 non_capturing: true,
                 modal: false,
                 ..Default::default()
@@ -815,7 +815,7 @@ mod tests {
                     "owner".into(),
                     UiCommand::Surface(UiSurfaceCommand::Unfocus {
                         region_id: source.into(),
-                        target: Some(pi_contract::UiFocusTarget::Region {
+                        target: Some(pi_plugin::UiFocusTarget::Region {
                             region_id: target.into(),
                         }),
                     }),
@@ -863,7 +863,7 @@ mod tests {
         first.try_recv().unwrap();
         surface.input(key(KeyCode::Enter), &UiSurfaceSnapshot::default());
         frame.revision = 2;
-        frame.regions[0].overlay = Some(pi_contract::UiOverlayOptions {
+        frame.regions[0].overlay = Some(pi_plugin::UiOverlayOptions {
             hidden: true,
             ..Default::default()
         });
@@ -979,7 +979,7 @@ mod tests {
                         id: "heading".into(),
                         kind: UiNodeKind::Text {
                             text: "选择环境".into(),
-                            tone: pi_contract::UiTone::Accent,
+                            tone: pi_plugin::UiTone::Accent,
                         },
                     },
                     UiNode {
@@ -1022,7 +1022,7 @@ mod tests {
                     )),
                 },
             );
-            frame.regions[0].overlay = Some(pi_contract::UiOverlayOptions {
+            frame.regions[0].overlay = Some(pi_plugin::UiOverlayOptions {
                 width: Some(40),
                 modal,
                 ..Default::default()
@@ -1226,12 +1226,12 @@ mod tests {
                             initial_value: "pr".into(),
                             placeholder: String::new(),
                             completions: vec![
-                                pi_contract::UiCompletion {
+                                pi_plugin::UiCompletion {
                                     value: "production".into(),
                                     label: "Production".into(),
                                     description: None,
                                 },
-                                pi_contract::UiCompletion {
+                                pi_plugin::UiCompletion {
                                     value: "preview".into(),
                                     label: "Preview".into(),
                                     description: None,

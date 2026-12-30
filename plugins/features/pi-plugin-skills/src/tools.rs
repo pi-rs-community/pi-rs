@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     FrameStyle, Presentation, PresentationDensity, PresentationIconSet, SemanticColor, StatusIcon,
     StyleColor, Tool, ToolContext, ToolError, ToolPresentationContext, ToolPresenter,
     ToolUpdateSink, ViewBlock, ViewLine, ViewSpan, ViewStyle,

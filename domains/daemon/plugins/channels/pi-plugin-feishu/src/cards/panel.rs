@@ -2,7 +2,7 @@ use pi_channel_sdk::{
     ApprovalAction, ControlPanel, ControlPanelButton, ControlPanelRow, OutboundActionButton,
     OutboundButtonStyle, OutboundLevel, RunProgressStage, ThreadKey,
 };
-use pi_contract::Presentation;
+use pi_plugin::Presentation;
 use serde_json::{Map, Value, json};
 
 use super::MAX_CARD_MARKDOWN_BYTES;

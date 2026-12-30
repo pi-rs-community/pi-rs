@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::support::execution;
-use pi_contract::ToolError;
+use pi_plugin::ToolError;
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization as _;
 

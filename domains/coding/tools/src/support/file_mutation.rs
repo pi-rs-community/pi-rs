@@ -5,7 +5,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use pi_contract::ToolError;
+use pi_plugin::ToolError;
 use tokio::sync::oneshot;
 
 #[derive(Default)]

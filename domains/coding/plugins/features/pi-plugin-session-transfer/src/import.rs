@@ -33,7 +33,7 @@ impl PreparedImport {
     }
 }
 
-impl pi_contract::PreparedSessionSwitch for PreparedImport {
+impl pi_plugin::PreparedSessionSwitch for PreparedImport {
     fn path(&self) -> &Path {
         &self.path
     }
@@ -42,10 +42,10 @@ impl pi_contract::PreparedSessionSwitch for PreparedImport {
         &self.log
     }
 
-    fn validate_publication(&self) -> pi_contract::PluginContextResult<()> {
+    fn validate_publication(&self) -> pi_plugin::PluginContextResult<()> {
         self.guard
             .validate_publication()
-            .map_err(|error| pi_contract::PluginContextError::Failed(error.to_string()))
+            .map_err(|error| pi_plugin::PluginContextError::Failed(error.to_string()))
     }
 
     fn commit(self: Box<Self>) {

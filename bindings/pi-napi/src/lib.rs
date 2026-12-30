@@ -11,7 +11,7 @@ use napi::Status;
 use napi::bindgen_prelude::{Buffer, FnArgs, Promise};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use pi_contract::ToolUpdateSink;
+use pi_plugin::ToolUpdateSink;
 use pi_core::ToolUpdate;
 use pi_js_plugin::{
     ExtensionContextNotification, ExtensionContextQuery, ExtensionContextRequest,
@@ -106,7 +106,7 @@ type DispatchFunction =
 pub struct NativeExtensionContext {
     handle: RwLock<PluginContextHandle>,
     updates: Option<ToolUpdateSink>,
-    bash_output: Option<pi_contract::BashOutputSink>,
+    bash_output: Option<pi_plugin::BashOutputSink>,
     provider_stream: Option<JsProviderStreamSink>,
     pending_requests: pending_requests::PendingRequests,
 }
@@ -254,7 +254,7 @@ impl NativeExtensionContext {
                 "provider stream sink is unavailable for this callback".to_string(),
             )
         })?;
-        sink(Err(pi_contract::ProviderError::Failure(message)));
+        sink(Err(pi_plugin::ProviderError::Failure(message)));
         Ok(())
     }
 }
@@ -341,7 +341,7 @@ impl NativePiHost {
         operation: JsHostOperation,
         context: Option<PluginContextHandle>,
         updates: Option<ToolUpdateSink>,
-        bash_output: Option<pi_contract::BashOutputSink>,
+        bash_output: Option<pi_plugin::BashOutputSink>,
         provider_stream: Option<JsProviderStreamSink>,
     ) -> Result<String, JsCallbackError> {
         let operation = self.encode(&operation)?;
@@ -394,7 +394,7 @@ impl NativePiHost {
         operation: JsHostOperation,
         context: Option<PluginContextHandle>,
         updates: Option<ToolUpdateSink>,
-        bash_output: Option<pi_contract::BashOutputSink>,
+        bash_output: Option<pi_plugin::BashOutputSink>,
         provider_stream: Option<JsProviderStreamSink>,
     ) -> Result<Value, JsCallbackError> {
         let response = self
@@ -506,7 +506,7 @@ impl JsCallbackDispatcher for NativePiHost {
         &self,
         invocation: JsInvocation,
         context: PluginContextHandle,
-        output: pi_contract::BashOutputSink,
+        output: pi_plugin::BashOutputSink,
     ) -> Result<Value, JsCallbackError> {
         self.request_with_channels(
             JsHostOperation::Invoke { invocation },

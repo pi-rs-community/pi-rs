@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, IsolatedSessionOptions,
     NoticeLevel, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };

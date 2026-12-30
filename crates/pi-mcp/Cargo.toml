@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 pi-core.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-shell.workspace = true
 async-trait.workspace = true
 base64.workspace = true

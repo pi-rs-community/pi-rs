@@ -19,7 +19,7 @@ use crate::{AcpOptions, AcpServer, internal_error};
 
 struct PatchArguments;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for PatchArguments {
     fn id(&self) -> PluginId {
         PluginId::new("patch-arguments")

@@ -217,7 +217,7 @@ impl ProviderCallContext {
     }
 }
 
-pub use pi_contract::ProviderError;
+pub use pi_plugin::ProviderError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderAvailability {

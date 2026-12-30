@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NewSessionOptions,
     NoticeLevel, SessionReplacement, UiCompletion,
 };
@@ -446,7 +446,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    use pi_contract::{
+    use pi_plugin::{
         ModelsContextAccess, PluginContextEpoch, PluginContextResult, PluginContextScope,
         SessionContextAccess, UiContextAccess, UiDialogRequest, UiDialogResponse,
     };
@@ -525,10 +525,10 @@ mod tests {
             &self,
             scope: PluginContextScope,
             options: NewSessionOptions,
-        ) -> PluginContextResult<pi_contract::PluginContextReplacement> {
+        ) -> PluginContextResult<pi_plugin::PluginContextReplacement> {
             self.created.lock().unwrap().push(options);
             if self.cancel_switch {
-                return Ok(pi_contract::PluginContextReplacement {
+                return Ok(pi_plugin::PluginContextReplacement {
                     cancelled: true,
                     context: None,
                 });
@@ -536,8 +536,8 @@ mod tests {
             let next = self
                 .next
                 .as_ref()
-                .ok_or_else(|| pi_contract::PluginContextError::Failed("no next epoch".into()))?;
-            Ok(pi_contract::PluginContextReplacement {
+                .ok_or_else(|| pi_plugin::PluginContextError::Failed("no next epoch".into()))?;
+            Ok(pi_plugin::PluginContextReplacement {
                 cancelled: false,
                 context: Some(next.handle(scope)),
             })
@@ -594,7 +594,7 @@ mod tests {
             .workspaces_file(&workspaces_file)
             .configured_workspaces(doc.workspaces().to_vec());
 
-        let (_, frozen) = pi_contract::RegistriesBuilder::new()
+        let (_, frozen) = pi_plugin::RegistriesBuilder::new()
             .register_plugins(vec![Arc::new(plugin)])
             .unwrap();
         let completions = frozen.command_completions();

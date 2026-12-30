@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     ActivityId, ActivitySnapshot, ActivityStatus, Command, CommandContext, CommandError,
     CommandOutcome, CommandSpec, FrameStyle, MessagePresentationContext, MessagePresenter,
     NoticeLevel, PluginError, Presentation, RegisterContext, ScopeContext, SemanticColor,
@@ -1122,13 +1122,13 @@ impl BackgroundTasksPlugin {
     }
 }
 
-#[pi_contract::plugin]
-impl pi_contract::Plugin for BackgroundTasksPlugin {
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for BackgroundTasksPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("background-tasks")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(BackgroundTaskTool::new(Arc::clone(
             &self.registry,
         ))))?;

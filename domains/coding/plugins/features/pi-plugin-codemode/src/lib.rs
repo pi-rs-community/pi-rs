@@ -32,7 +32,7 @@ use pi_coding_tools::support::background::{
     INITIAL_TAIL_MAX_BYTES, INITIAL_TAIL_MAX_LINES, PREVIEW_TAIL_MAX_BYTES, PREVIEW_TAIL_MAX_LINES,
     SETTLED_TAIL_MAX_BYTES, SETTLED_TAIL_MAX_LINES, bound_tail, truncate_single_line, unix_now_ms,
 };
-use pi_contract::{
+use pi_plugin::{
     ActivityStatus, AgentPluginContext, AgentSettledEvent, DetachedNestedGuard, ModelsContext,
     NestedToolExecutor, NestedToolResult, NoticeLevel, Plugin, PluginError, RegisterContext,
     ScopeContext, SessionContext, SessionExecutionOrigin, Tool, ToolContext, ToolError,
@@ -108,13 +108,13 @@ static ORPHAN_PRUNE_TRACKER: std::sync::LazyLock<OrphanPruneTracker> =
 #[derive(Debug, Default)]
 pub struct CodemodePlugin;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for CodemodePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("codemode")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(codemode_tool())?;
         context.register_tool_presenter(Arc::new(CodemodePresenter));
         Ok(())
@@ -156,13 +156,13 @@ impl ConfiguredCodemodePlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ConfiguredCodemodePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("codemode")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(CodemodeTool::new(
             self.options.clone(),
             self.replay_store.clone(),
@@ -235,7 +235,7 @@ impl CodemodeTool {
         }
     }
 
-    fn cached_catalog(&self, tools: &[pi_contract::ToolInfo]) -> Result<Arc<Catalog>, ToolError> {
+    fn cached_catalog(&self, tools: &[pi_plugin::ToolInfo]) -> Result<Arc<Catalog>, ToolError> {
         let fingerprint = tool_infos_fingerprint(tools);
         if let Some((cached_fp, cached)) = self
             .catalog_cache
@@ -256,7 +256,7 @@ impl CodemodeTool {
     }
 }
 
-fn hash_tool_infos(infos: &[pi_contract::ToolInfo], hasher: &mut std::hash::DefaultHasher) {
+fn hash_tool_infos(infos: &[pi_plugin::ToolInfo], hasher: &mut std::hash::DefaultHasher) {
     infos.len().hash(hasher);
     for info in infos {
         info.spec.name.hash(hasher);
@@ -282,7 +282,7 @@ fn hash_tool_infos(infos: &[pi_contract::ToolInfo], hasher: &mut std::hash::Defa
     }
 }
 
-fn tool_infos_fingerprint(infos: &[pi_contract::ToolInfo]) -> u64 {
+fn tool_infos_fingerprint(infos: &[pi_plugin::ToolInfo]) -> u64 {
     let mut hasher = std::hash::DefaultHasher::new();
     hash_tool_infos(infos, &mut hasher);
     hasher.finish()
@@ -1959,7 +1959,7 @@ async fn resolve_live_context_parts(
 ) -> Result<(SessionContext, ModelsContext), ToolError> {
     if let Some(scope) = scope_ctx {
         let parts = scope.resolve_live().await.map_err(|error| match error {
-            pi_contract::PluginContextError::Retired => ToolError::Aborted,
+            pi_plugin::PluginContextError::Retired => ToolError::Aborted,
             other => ToolError::Execution(other.to_string()),
         })?;
         return Ok((parts.session, parts.models));

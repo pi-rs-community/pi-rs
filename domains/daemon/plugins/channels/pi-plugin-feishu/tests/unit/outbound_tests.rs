@@ -14,7 +14,7 @@ use pi_channel_sdk::{
     LiveProgressTarget, OutboundAttachment, OutboundAttachmentKind, OutboundButtonStyle,
     OutboundDelivery, OutboundLevel, RunProgressStage, RunProgressView, ThreadKey,
 };
-use pi_contract::AbortHandle;
+use pi_plugin::AbortHandle;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;

@@ -29,7 +29,7 @@ pub use pi_agent::{
     PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt, SystemPromptFactory,
     SystemPromptRenderer,
 };
-pub use pi_contract::{Plugin, Tool, ToolContext, ToolError, ToolResult};
+pub use pi_plugin::{Plugin, Tool, ToolContext, ToolError, ToolResult};
 pub use pi_core::{
     Environment, EnvironmentBuilder, ModelId, ModelSelection, ProviderId, ThinkingLevel, Usage,
 };
@@ -60,7 +60,7 @@ pub mod core {
 
 /// Low-level plugin contracts, contexts, and registries for custom domain hosts.
 pub mod plugin {
-    pub use pi_contract::*;
+    pub use pi_plugin::*;
 }
 
 /// Vendor-neutral provider contracts, transport, SSE, OAuth, and credential primitives.
@@ -124,7 +124,7 @@ pub mod prelude {
 #[doc(hidden)]
 pub mod __macro_support {
     pub use async_trait::async_trait;
-    pub use pi_contract::{Tool, ToolContext, ToolError, ToolUpdateSink};
+    pub use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
     pub use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
     pub use serde_json::value::RawValue;
 

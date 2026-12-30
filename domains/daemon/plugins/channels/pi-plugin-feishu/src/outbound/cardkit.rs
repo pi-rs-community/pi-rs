@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pi_channel_sdk::{ChannelDeliveryError, ChannelLogLevel, ThreadKey};
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;

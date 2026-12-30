@@ -8,7 +8,7 @@ use pi_channel_sdk::{
 };
 use pi_coding_tools::CodingToolset;
 use pi_coding_tools::bash::BashToolOptions;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
     ToolCallBlock, ToolCallEvent, ToolCallPatch,
@@ -138,13 +138,13 @@ pub(super) struct DaemonSessionPlugin {
     pub(super) bash_options: BashToolOptions,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for DaemonSessionPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(DAEMON_SESSION_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         let is_dream = pi_daemon_store::is_dream_thread(&self.bound_thread);
 
         if !is_dream {
@@ -494,7 +494,7 @@ impl DaemonLiveApprovalGatePlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for DaemonLiveApprovalGatePlugin {
     fn id(&self) -> PluginId {
         self.inner.id()

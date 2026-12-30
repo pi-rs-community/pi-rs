@@ -1,14 +1,14 @@
 //! Shared, frontend-agnostic [`Presentation`] helpers for built-in coding tools.
 //!
-//! Pure data helpers built strictly on [`pi_contract`] presentation IR—zero terminal, ANSI,
+//! Pure data helpers built strictly on [`pi_plugin`] presentation IR—zero terminal, ANSI,
 //! or Ratatui dependencies—so every coding tool plugin (`read`, `write`, `edit`, `hashline_edit`,
-//! `bash`, `powershell`, `grep`, `find`, `ls`) owns its own [`pi_contract::ToolPresenter`] while
+//! `bash`, `powershell`, `grep`, `find`, `ls`) owns its own [`pi_plugin::ToolPresenter`] while
 //! sharing consistent path formatting, truncation warnings, preview budgets, and theme slots.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pi_contract::{
+use pi_plugin::{
     ActivitySnapshot, ActivityStatus, FrameStyle, Presentation, PresentationDensity, SemanticColor,
     StyleColor, ToolPresentationContext, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
@@ -867,7 +867,7 @@ pub fn present_shell_tool(ctx: &ToolPresentationContext<'_>, prompt: &str) -> Pr
 mod tests {
     use std::sync::Arc;
 
-    use pi_contract::{
+    use pi_plugin::{
         ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, EmptyActivityLookup,
         FrameStyle, PresentationPreferences, SemanticColor, StyleColor, ToolPresentationContext,
         ViewBlock,

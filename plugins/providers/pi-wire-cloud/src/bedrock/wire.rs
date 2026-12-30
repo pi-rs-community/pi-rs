@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use async_stream::stream;
 use base64::Engine;
 use futures::StreamExt;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, ContentMetadata, Environment, Message, ModelCost, ModelSpec,
@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 pub(crate) mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_contract::ProviderError;
+    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
     use serde_json::value::RawValue;
 

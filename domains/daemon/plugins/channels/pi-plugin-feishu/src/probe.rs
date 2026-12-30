@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use serde::{Deserialize, Serialize};
 use url::Url;
 

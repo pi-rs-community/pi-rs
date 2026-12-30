@@ -10,7 +10,7 @@ use pi_channel_sdk::{
     ChannelRuntimeContext, InboundEnvelope, InboundKind, LiveProgressTarget, OutboundDelivery,
     OutboundReceipt, ReplyPolicy, RunProgressView, ThreadContextMessage, ThreadKey,
 };
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
 

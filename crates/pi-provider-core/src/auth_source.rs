@@ -111,15 +111,15 @@ impl CredentialSource for AuthCredentialSource {
     async fn check(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<ProviderCredential>, pi_contract::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         if signal.is_aborted() {
-            return Err(pi_contract::ProviderError::Aborted);
+            return Err(pi_plugin::ProviderError::Aborted);
         }
         if let Some(credential) = self.configured_credential()? {
             return Ok(Some(credential));
         }
         let stored = self.repository.read(&self.provider).map_err(|_| {
-            pi_contract::ProviderError::Failure(format!(
+            pi_plugin::ProviderError::Failure(format!(
                 "Credential store read failed for {}",
                 self.provider
             ))
@@ -149,7 +149,7 @@ impl CredentialSource for AuthCredentialSource {
     async fn resolve(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<ProviderCredential>, pi_contract::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         if let Some(credential) = self.configured_credential()? {
             return Ok(Some(credential));
         }
@@ -159,10 +159,10 @@ impl CredentialSource for AuthCredentialSource {
         // the caller aborts. Cancellation still interrupts waiting for the lock.
         let task = tokio::spawn(async move { source.resolve_stored(&lock_signal).await });
         let credential = tokio::select! {
-            _ = signal.wait() => return Err(pi_contract::ProviderError::Aborted),
+            _ = signal.wait() => return Err(pi_plugin::ProviderError::Aborted),
             result = task => result
-                .map_err(|error| pi_contract::ProviderError::Failure(error.to_string()))?
-                .map_err(pi_contract::ProviderError::Failure)?,
+                .map_err(|error| pi_plugin::ProviderError::Failure(error.to_string()))?
+                .map_err(pi_plugin::ProviderError::Failure)?,
         };
         Ok(credential.and_then(|value| {
             let secret = source_secret(&value)?;
@@ -195,13 +195,13 @@ impl CredentialSource for AuthCredentialSource {
 impl AuthCredentialSource {
     fn configured_credential(
         &self,
-    ) -> Result<Option<ProviderCredential>, pi_contract::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         if self.explicit.is_none()
             && self.precedence == CredentialPrecedence::StoredFirst
             && self
                 .repository
                 .read(&self.provider)
-                .map_err(pi_contract::ProviderError::Failure)?
+                .map_err(pi_plugin::ProviderError::Failure)?
                 .as_ref()
                 .and_then(source_secret)
                 .is_some()
@@ -211,7 +211,7 @@ impl AuthCredentialSource {
         let cloudflare = if self.provider.starts_with("cloudflare-") {
             self.repository
                 .read(&self.provider)
-                .map_err(pi_contract::ProviderError::Failure)?
+                .map_err(pi_plugin::ProviderError::Failure)?
         } else {
             None
         };
@@ -237,7 +237,7 @@ impl AuthCredentialSource {
                 let stored = self
                     .repository
                     .read(&self.provider)
-                    .map_err(pi_contract::ProviderError::Failure)?;
+                    .map_err(pi_plugin::ProviderError::Failure)?;
                 let domain = self
                     .lookup_env("GITHUB_COPILOT_ENTERPRISE_DOMAIN")
                     .or_else(|| {

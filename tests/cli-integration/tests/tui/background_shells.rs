@@ -9,7 +9,7 @@ struct DetachProbeTool {
 }
 
 #[async_trait::async_trait]
-impl pi_contract::Tool for DetachProbeTool {
+impl pi_plugin::Tool for DetachProbeTool {
     fn spec(&self) -> pi_core::ToolSpec {
         pi_core::ToolSpec {
             name: "detach_probe".to_string(),
@@ -29,11 +29,11 @@ impl pi_contract::Tool for DetachProbeTool {
 
     async fn execute(
         &self,
-        context: pi_contract::ToolContext,
+        context: pi_plugin::ToolContext,
         _tool_call_id: ToolCallId,
         _args: Arc<serde_json::value::RawValue>,
-        _updates: pi_contract::ToolUpdateSink,
-    ) -> Result<pi_core::ToolResult, pi_contract::ToolError> {
+        _updates: pi_plugin::ToolUpdateSink,
+    ) -> Result<pi_core::ToolResult, pi_plugin::ToolError> {
         self.started.notify_one();
         tokio::select! {
             _ = context.detach_signal().wait() => {
@@ -43,7 +43,7 @@ impl pi_contract::Tool for DetachProbeTool {
             }
             _ = context.signal().wait() => {
                 self.aborted.store(true, Ordering::SeqCst);
-                Err(pi_contract::ToolError::Aborted)
+                Err(pi_plugin::ToolError::Aborted)
             }
         }
     }
@@ -55,13 +55,13 @@ struct DetachProbePlugin {
     aborted: Arc<AtomicBool>,
 }
 
-#[pi_contract::plugin]
-impl pi_contract::Plugin for DetachProbePlugin {
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for DetachProbePlugin {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("detach-probe-test")
     }
 
-    fn register(&self, ctx: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, ctx: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
         ctx.register_tool(Arc::new(DetachProbeTool {
             started: Arc::clone(&self.started),
             detached: Arc::clone(&self.detached),
@@ -251,7 +251,7 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
     use pi_coding_tools::bash::{
         BackgroundTaskRegistry, BackgroundTasksPlugin, BashToolOptions, ConfiguredBashPlugin,
     };
-    use pi_contract::{ActivityStatus, PluginContext, PresentationMode};
+    use pi_plugin::{ActivityStatus, PluginContext, PresentationMode};
     use pi_core::ToolCall;
     use pi_session::{
         PiPluginContext, PluginContextBinding, SessionError, SessionGenerationFactory,
@@ -269,7 +269,7 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
         fn register(
             &self,
             context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+        ) -> pi_plugin::Result<()> {
             context.register_model(ModelSpec::new("scripted", "test", "Test", "scripted"))
         }
     }
@@ -636,7 +636,7 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
     use pi_agent::AgentOptions;
     use pi_coding::CreateSessionOptionsWorkspaceExt;
     use pi_coding_tools::bash::{BackgroundTaskRegistry, BackgroundTasksPlugin};
-    use pi_contract::{
+    use pi_plugin::{
         ActivityStatus, PluginContext, PresentationMode, Tool, ToolContext, ToolError,
         ToolUpdateSink,
     };
@@ -660,7 +660,7 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
         fn register(
             &self,
             context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+        ) -> pi_plugin::Result<()> {
             context.register_model(ModelSpec::new("scripted", "test", "Test", "scripted"))
         }
     }
@@ -739,16 +739,16 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
         release: Arc<Notify>,
     }
 
-    #[pi_contract::plugin]
-    impl pi_contract::Plugin for TestToolsPlugin {
+    #[pi_plugin::plugin]
+    impl pi_plugin::Plugin for TestToolsPlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("cm-e2e-tools")
         }
 
         fn register(
             &self,
-            context: &mut pi_contract::RegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+            context: &mut pi_plugin::RegisterContext<'_>,
+        ) -> pi_plugin::Result<()> {
             context.register_tool(Arc::new(GateStepTool {
                 entered: Arc::clone(&self.entered),
                 release: Arc::clone(&self.release),

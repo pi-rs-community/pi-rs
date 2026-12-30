@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
-use pi_contract::{
+use pi_plugin::{
     AgentBeforeSettleEvent, AgentEndEvent, AgentPluginContext, AgentSettledEvent, AgentStartEvent,
     BeforeAgentStartEvent, CommandContext, CommandContextParts, ContextEvent, ContextParts,
     FrozenRegistries, InputContext, InputEvent, InputPatch, MessageEndEvent, MessageStartEvent,
@@ -237,13 +237,13 @@ struct GuestPluginContext {
     bridge: HostBridge,
 }
 
-#[pi_contract::prelude::async_trait]
+#[pi_plugin::prelude::async_trait]
 impl SessionContextAccess for GuestPluginContext {}
 
-#[pi_contract::prelude::async_trait]
+#[pi_plugin::prelude::async_trait]
 impl ModelsContextAccess for GuestPluginContext {}
 
-#[pi_contract::prelude::async_trait]
+#[pi_plugin::prelude::async_trait]
 impl UiContextAccess for GuestPluginContext {
     fn ui_surface_snapshot(&self) -> PluginContextResult<UiSurfaceSnapshot> {
         decode_host_ok(self.bridge.call_sync(&HostCallSyncOp::UiSurfaceSnapshot)?)
@@ -490,7 +490,7 @@ where
                 reaches_tools: tool.as_ref().is_some_and(|t| t.reaches_tools()),
             });
         }
-        let completions_map: std::collections::HashMap<String, Vec<pi_contract::UiCompletion>> =
+        let completions_map: std::collections::HashMap<String, Vec<pi_plugin::UiCompletion>> =
             frozen
                 .command_completions()
                 .into_iter()
@@ -573,7 +573,7 @@ unsafe extern "C" fn plugin_invoke_sync_ffi(instance: *mut c_void, op_json: CSli
                 };
                 match tool.validate_arguments(&json_value_to_raw(&args)) {
                     Ok(()) => CResult::ok_json("{}"),
-                    Err(pi_contract::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
+                    Err(pi_plugin::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
                     Err(err) => CResult::error(err.to_string()),
                 }
             }
@@ -680,8 +680,8 @@ async fn dispatch_plugin_op(
             let _ = fwd_task.await;
             match res {
                 Ok(result) => ok_json(&ToolResultWire::from(&result)),
-                Err(pi_contract::ToolError::Aborted) => CResult::aborted(),
-                Err(pi_contract::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
+                Err(pi_plugin::ToolError::Aborted) => CResult::aborted(),
+                Err(pi_plugin::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
                 Err(err) => CResult::error(err.to_string()),
             }
         }
@@ -697,8 +697,8 @@ async fn dispatch_plugin_op(
             let ctx = ToolContext::with_plugin_context(signal, parts);
             match tool.prepare_arguments(&ctx, json_value_to_raw(&args)).await {
                 Ok(prepared) => CResult::ok_json(prepared.get().to_string()),
-                Err(pi_contract::ToolError::Aborted) => CResult::aborted(),
-                Err(pi_contract::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
+                Err(pi_plugin::ToolError::Aborted) => CResult::aborted(),
+                Err(pi_plugin::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
                 Err(err) => CResult::error(err.to_string()),
             }
         }
@@ -708,7 +708,7 @@ async fn dispatch_plugin_op(
             };
             match tool.validate_arguments(&json_value_to_raw(&args)) {
                 Ok(()) => CResult::ok_json("{}"),
-                Err(pi_contract::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
+                Err(pi_plugin::ToolError::InvalidArguments(m)) => CResult::invalid_options(m),
                 Err(err) => CResult::error(err.to_string()),
             }
         }
@@ -731,8 +731,8 @@ async fn dispatch_plugin_op(
             let ctx = CommandContext::with_plugin_context(signal, cmd_parts);
             match cmd.execute(ctx, arguments).await {
                 Ok(outcome) => ok_json(&CommandOutcomeWire::from(outcome)),
-                Err(pi_contract::CommandError::Aborted) => CResult::aborted(),
-                Err(pi_contract::CommandError::InvalidArguments(m)) => CResult::invalid_options(m),
+                Err(pi_plugin::CommandError::Aborted) => CResult::aborted(),
+                Err(pi_plugin::CommandError::InvalidArguments(m)) => CResult::invalid_options(m),
                 Err(err) => CResult::error(err.to_string()),
             }
         }
@@ -1220,7 +1220,7 @@ async fn dispatch_plugin_op(
             };
             match plugin.user_bash(&ctx, &event).await {
                 Ok(Some(UserBashOverride::Result(result))) => ok_json(&Some(result)),
-                Ok(_) => ok_json(&Option::<pi_contract::UserBashResult>::None),
+                Ok(_) => ok_json(&Option::<pi_plugin::UserBashResult>::None),
                 Err(err) => CResult::error(err.to_string()),
             }
         }
@@ -1652,7 +1652,7 @@ mod channel_guest {
         bridge: HostBridge,
     }
 
-    #[pi_contract::prelude::async_trait]
+    #[pi_plugin::prelude::async_trait]
     impl InboxSink for GuestInboxSink {
         async fn admit(&self, envelope: InboundEnvelope) -> Result<InboxReceipt, InboxAdmitError> {
             let res = self

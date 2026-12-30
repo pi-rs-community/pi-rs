@@ -1,5 +1,5 @@
 use super::invalid;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{ClassifierContext, ClassifierModelSpec, ClassifierQuestion};
 use serde_json::{Value, json};
 

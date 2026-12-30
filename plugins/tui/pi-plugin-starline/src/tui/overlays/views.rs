@@ -1,6 +1,6 @@
 //! Picker row builders and detail-view line formatters for [`super::PillPopoverOverlay`].
 
-use pi_contract::ActivityStatus;
+use pi_plugin::ActivityStatus;
 use pi_tui_sdk::chrome::truncate_width;
 use pi_tui_sdk::style::Modifier;
 use pi_tui_sdk::text::{Line, Span};

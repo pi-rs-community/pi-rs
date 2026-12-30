@@ -190,7 +190,7 @@ async fn eligible_pickers_prefer_pending_oauth_and_keep_cancellation_read_only()
         .await
         .unwrap(),
     };
-    let completions = pi_contract::CommandCompletions {
+    let completions = pi_plugin::CommandCompletions {
         name: "mcp".into(),
         items: command.argument_completions(),
     };

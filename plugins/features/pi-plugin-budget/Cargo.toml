@@ -25,7 +25,7 @@ async-trait.workspace = true
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 pi-core.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["abi"] }
 rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
 schemars.workspace = true

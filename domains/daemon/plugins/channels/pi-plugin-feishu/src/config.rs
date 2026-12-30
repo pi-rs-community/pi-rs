@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use pi_contract::PrepareError;
+use pi_plugin::PrepareError;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;

@@ -60,12 +60,12 @@ pub(crate) fn plugin_impl(args: TokenStream, item: TokenStream) -> TokenStream {
             .into();
     }
     let mut implementation = parse_macro_input!(item as ItemImpl);
-    match inject_agent_hook_interests(&mut implementation, quote!(::pi_contract)) {
+    match inject_agent_hook_interests(&mut implementation, quote!(::pi_plugin)) {
         Ok(_) => {
             inject_default_options(&mut implementation);
             ensure_async_trait(
                 &mut implementation,
-                quote!(::pi_contract::__plugin_async_trait),
+                quote!(::pi_plugin::__plugin_async_trait),
             );
             quote!(#implementation).into()
         }
@@ -194,7 +194,7 @@ fn expand_export(
         ));
     }
     let hook_mask_expr = if matches!(kind, PluginKind::Plugin) {
-        inject_agent_hook_interests(implementation, quote!(::pi_contract))?
+        inject_agent_hook_interests(implementation, quote!(::pi_plugin))?
     } else {
         quote!(0_u64)
     };
@@ -213,8 +213,8 @@ fn expand_export(
         .id
         .map_or_else(|| quote!(env!("CARGO_PKG_NAME")), |id| quote!(#id));
     implementation.items.push(ImplItem::Fn(parse_quote! {
-        fn id(&self) -> ::pi_contract::PluginId {
-            ::pi_contract::PluginId::new(__PI_PLUGIN_ID)
+        fn id(&self) -> ::pi_plugin::PluginId {
+            ::pi_plugin::PluginId::new(__PI_PLUGIN_ID)
         }
     }));
     if matches!(kind, PluginKind::Channel)
@@ -252,16 +252,16 @@ fn expand_export(
         }
         implementation.items.push(ImplItem::Fn(parse_quote! {
             fn prepare(
-                _context: &::pi_contract::PrepareContext,
+                _context: &::pi_plugin::PrepareContext,
                 _options: Self::Options,
-            ) -> ::pi_contract::PrepareResult<Option<Self>> {
+            ) -> ::pi_plugin::PrepareResult<Option<Self>> {
                 Ok(Some(<Self as ::core::default::Default>::default()))
             }
         }));
     }
     inject_default_options(implementation);
     let async_trait_path = match kind {
-        PluginKind::Plugin => quote!(::pi_contract::__plugin_async_trait),
+        PluginKind::Plugin => quote!(::pi_plugin::__plugin_async_trait),
         PluginKind::Provider => quote!(::pi_provider_core::__plugin_async_trait),
         PluginKind::Channel => quote!(::pi_channel_sdk::__plugin_async_trait),
     };

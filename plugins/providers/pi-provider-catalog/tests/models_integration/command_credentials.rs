@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{ProviderError, RegistriesBuilder};
+use pi_plugin::{ProviderError, RegistriesBuilder};
 use pi_core::{AbortHandle, AbortSignal, ModelId, ProviderId, ThinkingLevel};
 use pi_provider_catalog::models::{ModelsPlugin, ModelsPluginOptions};
 use pi_provider_core::{HttpResponse, HttpTransport, TransportError};

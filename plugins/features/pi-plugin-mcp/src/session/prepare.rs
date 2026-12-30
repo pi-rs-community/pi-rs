@@ -23,7 +23,7 @@ pub struct ProgrammaticMcpInput<'a> {
 }
 
 pub struct PreparedMcpSessionGeneration {
-    pub plugin: Option<Arc<dyn pi_contract::Plugin>>,
+    pub plugin: Option<Arc<dyn pi_plugin::Plugin>>,
     pub freshness: Option<Arc<dyn GenerationFreshness>>,
     pub tool_selection: BTreeMap<String, ToolSelectionAvailability>,
     pub selection_binding: McpToolSelectionBinding,

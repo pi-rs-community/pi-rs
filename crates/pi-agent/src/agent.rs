@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use pi_contract::{
+use pi_plugin::{
     AgentHook, BeforeAgentStartEvent, FrozenRegistries, PluginDriver, RunSystemPrompt,
     SystemPromptResolver,
 };
@@ -370,7 +370,7 @@ impl AgentRuntime {
     #[must_use]
     pub fn with_terminal_permission_gate(
         mut self,
-        gate: Option<Arc<dyn pi_contract::TerminalPermissionGate>>,
+        gate: Option<Arc<dyn pi_plugin::TerminalPermissionGate>>,
     ) -> Self {
         self.registries = Arc::new(self.registries.with_terminal_permission_gate(gate));
         self
@@ -378,7 +378,7 @@ impl AgentRuntime {
 
     pub fn terminal_permission_gate(
         &self,
-    ) -> Option<&Arc<dyn pi_contract::TerminalPermissionGate>> {
+    ) -> Option<&Arc<dyn pi_plugin::TerminalPermissionGate>> {
         self.registries.terminal_permission_gate()
     }
 
@@ -1414,7 +1414,7 @@ impl Agent {
                 }
             }
         } else {
-            pi_contract::BeforeAgentStartPatch {
+            pi_plugin::BeforeAgentStartPatch {
                 prompt_contributions: Vec::new(),
                 system_prompt: prompt_state
                     .as_ref()
@@ -1666,7 +1666,7 @@ mod queue_edit_tests {
     fn test_agent() -> Agent {
         Agent::new(
             AgentOptions::default(),
-            Arc::new(pi_contract::RegistriesBuilder::default().freeze()),
+            Arc::new(pi_plugin::RegistriesBuilder::default().freeze()),
             Arc::new(PluginDriver::new(Vec::new()).unwrap()),
         )
     }
@@ -1812,7 +1812,7 @@ mod queue_edit_tests {
         let provider = provider_plugin.provider();
         let provider_plugins: Vec<Arc<dyn pi_provider_core::ProviderPlugin>> =
             vec![provider_plugin];
-        let (plugins, provider_plugins, registries) = pi_contract::RegistriesBuilder::new()
+        let (plugins, provider_plugins, registries) = pi_plugin::RegistriesBuilder::new()
             .register_plugin_sets(Vec::new(), provider_plugins)
             .unwrap();
         let options = AgentOptions::default();

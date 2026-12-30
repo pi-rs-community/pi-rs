@@ -1,4 +1,4 @@
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     ContentMetadata, DeferredHandle, ModelId, ModelSpec, ProviderId, ResponseMetadataPatch,

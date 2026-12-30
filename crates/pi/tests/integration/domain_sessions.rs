@@ -7,7 +7,7 @@ use pi::{
     AgentHarness, CreateSessionOptions, InMemorySessionRepository, SessionOptions,
     SessionRepository,
 };
-use pi_contract::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{
     ContentBlock, Message, ModelId, ModelSelection, PluginId, ProviderId, ToolCall, ToolCallId,
     ToolExecutionMode, ToolResult, ToolSpec,
@@ -87,13 +87,13 @@ struct OrdersPlugin {
     lookups: Arc<Mutex<Vec<LookupObservation>>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for OrdersPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("orders")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(OrderLookup {
             generation: self.generation,
             lookups: Arc::clone(&self.lookups),

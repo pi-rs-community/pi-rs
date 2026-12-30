@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     AgentActivityOutcome, AgentHook, BoundaryContextPreview, SessionBoundaryDraft,
     SessionBoundaryDraftView, TurnEndEvent,
 };

@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
 };
 use pi_core::{AbortHandle, Message, PluginId, RunId, UserMessage};
@@ -174,7 +174,7 @@ fn generation(dispatcher: Arc<Dispatcher>, plugins: &[(&str, &[&str])]) -> JsPlu
 }
 
 struct NativeContext;
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for NativeContext {
     fn id(&self) -> PluginId {
         PluginId::new("native")

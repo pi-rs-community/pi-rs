@@ -7,7 +7,7 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub enum SdkSource {
-    /// A pi-rs checkout or its crates/pi-contract directory.
+    /// A pi-rs checkout or its crates/pi-plugin directory.
     Path(PathBuf),
     /// Full commit hash, never a moving branch or tag.
     GitRevision(String),
@@ -61,33 +61,33 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
     }
     let (workspace_root, revision, local_lockfile) = match &options.sdk {
         SdkSource::Path(path) => {
-            let root = if path.join("crates/pi-contract/Cargo.toml").is_file() {
+            let root = if path.join("crates/pi-plugin/Cargo.toml").is_file() {
                 path.clone()
             } else if path.join("Cargo.toml").is_file()
                 && path
                     .parent()
                     .and_then(Path::parent)
-                    .is_some_and(|anc| anc.join("crates/pi-contract/Cargo.toml").is_file())
+                    .is_some_and(|anc| anc.join("crates/pi-plugin/Cargo.toml").is_file())
             {
                 path.parent().and_then(Path::parent).unwrap().to_path_buf()
             } else {
                 return Err(invalid(
-                    "--sdk must point to a pi-rs workspace or its crates/pi-contract crate",
+                    "--sdk must point to a pi-rs workspace or its crates/pi-plugin crate",
                 ));
             };
             let root = io(&root, root.canonicalize())?;
             let contract_manifest: toml::Value = toml::from_str(&String::from_utf8_lossy(
-                &super::read(&root.join("crates/pi-contract/Cargo.toml"))?,
+                &super::read(&root.join("crates/pi-plugin/Cargo.toml"))?,
             ))
             .map_err(|e| invalid(e.to_string()))?;
             if contract_manifest
                 .get("package")
                 .and_then(|v| v.get("name"))
                 .and_then(toml::Value::as_str)
-                != Some("pi-contract")
+                != Some("pi-plugin")
             {
                 return Err(invalid(
-                    "--sdk must point to a pi-rs workspace or its crates/pi-contract crate",
+                    "--sdk must point to a pi-rs workspace or its crates/pi-plugin crate",
                 ));
             }
             let lockfile = root.join("Cargo.lock");
@@ -111,10 +111,10 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
     };
     let mut deps = toml::Table::new();
     deps.insert(
-        "pi-contract".into(),
+        "pi-plugin".into(),
         sdk_dep_entry(
             workspace_root.as_deref(),
-            "crates/pi-contract",
+            "crates/pi-plugin",
             revision,
             None,
             &[],
@@ -188,15 +188,15 @@ pub fn new_plugin(options: &NewOptions) -> Result<PathBuf> {
     io(&source_dir, std::fs::create_dir(&source_dir))?;
     let lib_rs = match options.kind {
         PluginKind::Plugin => format!(
-            "use pi_contract::prelude::*;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin_manager::native_plugin]\nimpl Plugin for MyPlugin {{}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n    }}\n}}\n",
+            "use pi_plugin::prelude::*;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin_manager::native_plugin]\nimpl Plugin for MyPlugin {{}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n    }}\n}}\n",
             options.name,
         ),
         PluginKind::Provider => format!(
-            "use pi_contract::prelude::*;\nuse pi_provider_core::ProviderPlugin;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin_manager::native_provider]\nimpl ProviderPlugin for MyPlugin {{}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n    }}\n}}\n",
+            "use pi_plugin::prelude::*;\nuse pi_provider_core::ProviderPlugin;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin_manager::native_provider]\nimpl ProviderPlugin for MyPlugin {{}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n    }}\n}}\n",
             options.name,
         ),
         PluginKind::Channel => format!(
-            "use pi_channel_sdk::{{ChannelDeliveryError, ChannelPlugin, OutboundDelivery, OutboundReceipt}};\nuse pi_contract::prelude::*;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin_manager::channel]\nimpl ChannelPlugin for MyPlugin {{\n    async fn deliver(\n        &self,\n        _item: OutboundDelivery,\n        _signal: AbortSignal,\n    ) -> std::result::Result<OutboundReceipt, ChannelDeliveryError> {{\n        Ok(OutboundReceipt::default())\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n        assert_eq!(MyPlugin.channel_id(), {:?});\n    }}\n}}\n",
+            "use pi_channel_sdk::{{ChannelDeliveryError, ChannelPlugin, OutboundDelivery, OutboundReceipt}};\nuse pi_plugin::prelude::*;\n\n#[derive(Default)]\npub struct MyPlugin;\n\n#[pi_plugin_manager::channel]\nimpl ChannelPlugin for MyPlugin {{\n    async fn deliver(\n        &self,\n        _item: OutboundDelivery,\n        _signal: AbortSignal,\n    ) -> std::result::Result<OutboundReceipt, ChannelDeliveryError> {{\n        Ok(OutboundReceipt::default())\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn exports_expected_identity() {{\n        assert_eq!(MyPlugin.id().as_str(), {:?});\n        assert_eq!(MyPlugin.channel_id(), {:?});\n    }}\n}}\n",
             options.name, options.name,
         ),
     };
@@ -275,7 +275,7 @@ mod tests {
             let manifest: toml::Value =
                 toml::from_str(&std::fs::read_to_string(path.join("Cargo.toml")).unwrap()).unwrap();
             assert_eq!(
-                manifest["dependencies"]["pi-contract"]["rev"].as_str(),
+                manifest["dependencies"]["pi-plugin"]["rev"].as_str(),
                 Some("a".repeat(40).as_str())
             );
             let expected_feature = match kind {

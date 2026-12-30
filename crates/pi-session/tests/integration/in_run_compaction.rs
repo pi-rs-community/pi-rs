@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi_agent::{AgentLoopTurnUpdate, AgentOptions, FnTurnControl};
 use pi_agent::{PiRuntime, SystemPrompt};
-use pi_contract::Plugin;
+use pi_plugin::Plugin;
 use pi_core::{
     ContentBlock, Message, ModelId, PluginId, ProviderId, ResponseMetadata, StopReason,
     StreamEvent, ToolCall, Usage,
@@ -48,7 +48,7 @@ fn text_turn_with_usage(text: &str, input_tokens: u64) -> ScriptedTurn {
 
 struct DeterministicCompaction;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for DeterministicCompaction {
     fn id(&self) -> PluginId {
         PluginId::new("deterministic-compaction")

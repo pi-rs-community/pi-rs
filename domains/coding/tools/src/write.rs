@@ -10,7 +10,7 @@ use crate::support::{
     with_file_mutation_queue,
 };
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,
@@ -106,12 +106,12 @@ impl ToolPresenter for WritePresenter {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for WritePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("write-tool")
     }
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(WriteTool))?;
         context.register_tool_presenter(Arc::new(WritePresenter));
         Ok(())

@@ -1,4 +1,4 @@
-//! Generic fallback presentation for tools without a registered [`pi_contract::ToolPresenter`]
+//! Generic fallback presentation for tools without a registered [`pi_plugin::ToolPresenter`]
 //! (such as arbitrary MCP or custom tools) and `!`/`!!` interactive shell cards.
 //!
 //! Built-in coding tools (`read`, `write`, `edit`, `hashline_edit`, `bash`, `powershell`,

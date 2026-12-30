@@ -29,7 +29,7 @@ impl JsOAuthCredentialSource {
     async fn resolve_credential_with_secret(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<ProviderCredential>, pi_contract::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         let client = self.client.clone();
         let refresh_callback_id = self.oauth.refresh_token_callback_id.clone();
         let provider = self.provider.clone();
@@ -50,7 +50,7 @@ impl JsOAuthCredentialSource {
             oauth_from_json(refreshed, &provider)
         })
         .await
-        .map_err(pi_contract::ProviderError::Failure)?;
+        .map_err(pi_plugin::ProviderError::Failure)?;
 
         let Some(cred @ StoredCredential::Oauth { .. }) = stored else {
             return Ok(None);
@@ -63,7 +63,7 @@ impl JsOAuthCredentialSource {
             self.client
                 .invoke_oauth_get_api_key(callback_id, oauth_to_json(&cred))
                 .await
-                .map_err(|error| pi_contract::ProviderError::Failure(error.message))?
+                .map_err(|error| pi_plugin::ProviderError::Failure(error.message))?
         } else {
             cred.secret().unwrap_or_default().to_string()
         };
@@ -83,12 +83,12 @@ impl CredentialSource for JsOAuthCredentialSource {
     async fn check(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<ProviderCredential>, pi_contract::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         if signal.is_aborted() {
-            return Err(pi_contract::ProviderError::Aborted);
+            return Err(pi_plugin::ProviderError::Aborted);
         }
         let stored = read_stored_credential(&self.agent_dir, &self.provider)
-            .map_err(pi_contract::ProviderError::Failure)?;
+            .map_err(pi_plugin::ProviderError::Failure)?;
         Ok(stored.and_then(|value| match value {
             StoredCredential::Oauth { access, extra, .. } if !access.trim().is_empty() => {
                 Some(ProviderCredential {
@@ -104,7 +104,7 @@ impl CredentialSource for JsOAuthCredentialSource {
     async fn resolve(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<ProviderCredential>, pi_contract::ProviderError> {
+    ) -> Result<Option<ProviderCredential>, pi_plugin::ProviderError> {
         self.resolve_credential_with_secret(signal).await
     }
 }
@@ -114,7 +114,7 @@ impl JsProviderCredentialResolver for JsOAuthCredentialSource {
     async fn resolve_api_key(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<Option<String>, pi_contract::ProviderError> {
+    ) -> Result<Option<String>, pi_plugin::ProviderError> {
         Ok(self
             .resolve_credential_with_secret(signal)
             .await?
@@ -124,7 +124,7 @@ impl JsProviderCredentialResolver for JsOAuthCredentialSource {
     async fn is_available(
         &self,
         signal: &pi_core::AbortSignal,
-    ) -> Result<bool, pi_contract::ProviderError> {
+    ) -> Result<bool, pi_plugin::ProviderError> {
         Ok(CredentialSource::check(self, signal).await?.is_some())
     }
 }

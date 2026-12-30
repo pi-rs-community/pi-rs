@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, MessageEndEvent,
     MessageEndPatch, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool, ToolContext,
     ToolDiscovery, ToolError, ToolExposure, ToolNamespace, ToolResultEvent, ToolResultPatch,
@@ -31,13 +31,13 @@ struct DiscoveryPlugin {
     result_error: bool,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for DiscoveryPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("discovery-fixture")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for name in ["discover", "ordinary"] {
             context.register_tool(Arc::new(DiscoveryTool {
                 name,
@@ -442,7 +442,7 @@ struct BreakJournal {
     fail_writes: Arc<AtomicBool>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for BreakJournal {
     fn id(&self) -> PluginId {
         PluginId::new("break-discovery-journal")

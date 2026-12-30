@@ -17,7 +17,7 @@ mod tool;
 
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin,
     PluginError, RegisterContext,
 };
@@ -35,7 +35,7 @@ pub use crate::catalog::{SubagentCatalogError, SubagentLoaderOptions, SubagentPr
 pub use crate::profiles::{SubagentProfile, SystemPromptMode};
 pub use crate::runtime::SubagentRuntime;
 pub use crate::skills::SubagentSkillPromptProjector;
-use pi_contract::{
+use pi_plugin::{
     NoticeLevel, SessionExecutionOrigin, SessionPluginContext, SessionShutdownEvent,
     SessionStartEvent,
 };
@@ -141,13 +141,13 @@ impl Default for SubagentsPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for SubagentsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("subagents")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for kind in [
             AgentToolKind::Spawn,
             AgentToolKind::SendMessage,
@@ -167,8 +167,8 @@ impl Plugin for SubagentsPlugin {
         }
         commands::register_commands(context, &self.runtime)?;
         let presenter = Arc::new(presentation::SubagentPresenter::new(self.runtime.clone()));
-        let tool_presenter: Arc<dyn pi_contract::ToolPresenter> = presenter.clone();
-        let message_presenter: Arc<dyn pi_contract::MessagePresenter> = presenter;
+        let tool_presenter: Arc<dyn pi_plugin::ToolPresenter> = presenter.clone();
+        let message_presenter: Arc<dyn pi_plugin::MessagePresenter> = presenter;
         context.register_tool_presenter(tool_presenter);
         context.register_message_presenter(message_presenter);
         Ok(())
@@ -278,8 +278,8 @@ impl Plugin for SubagentsPlugin {
     async fn context(
         &self,
         context: AgentPluginContext,
-        event: pi_contract::ContextEvent,
-    ) -> Result<pi_contract::ContextPatch, PluginError> {
+        event: pi_plugin::ContextEvent,
+    ) -> Result<pi_plugin::ContextPatch, PluginError> {
         let session_id = context.session.id()?;
         let assignment = self.runtime.assignment_for_session(&session_id);
         if assignment.is_none() {
@@ -290,10 +290,10 @@ impl Plugin for SubagentsPlugin {
             if consumed.is_empty()
                 || !collaboration::has_consumed_projections(&event.messages, &consumed)
             {
-                return Ok(pi_contract::ContextPatch::default());
+                return Ok(pi_plugin::ContextPatch::default());
             }
             let messages = Arc::unwrap_or_clone(event.messages);
-            return Ok(pi_contract::ContextPatch {
+            return Ok(pi_plugin::ContextPatch {
                 messages: Some(collaboration::remove_consumed_projections(
                     messages, &consumed,
                 )),
@@ -302,7 +302,7 @@ impl Plugin for SubagentsPlugin {
         let (run_id, _) = assignment.expect("checked Some above");
         let messages = Arc::unwrap_or_clone(event.messages);
         let messages = fork_context::project_inherited_messages(messages, &run_id);
-        Ok(pi_contract::ContextPatch {
+        Ok(pi_plugin::ContextPatch {
             messages: Some(
                 self.runtime
                     .project_collaboration_context(&session_id, messages),
@@ -380,7 +380,7 @@ mod tests {
     async fn before_agent_start_respects_prior_hook_active_tools() {
         struct DropSpawnAgentHook;
 
-        #[pi_contract::plugin]
+        #[pi_plugin::plugin]
         impl Plugin for DropSpawnAgentHook {
             fn id(&self) -> PluginId {
                 PluginId::new("drop-spawn-agent")
@@ -410,7 +410,7 @@ mod tests {
         let provider = scripted.provider();
         let binding = pi_session::PluginContextBinding::new();
         let access = Arc::new(pi_session::PiPluginContext::new(
-            pi_contract::PresentationMode::Print,
+            pi_plugin::PresentationMode::Print,
             binding.clone(),
         ));
         let runtime = pi_agent::PiRuntime::builder()

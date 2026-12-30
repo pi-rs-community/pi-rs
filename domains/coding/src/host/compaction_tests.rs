@@ -9,7 +9,7 @@ use pi::session::{
     CompactionEntry, CompactionReason, CompactionSettings, ModelChangeEntry, Session, SessionEntry,
     SessionHeader,
 };
-use pi_contract::{
+use pi_plugin::{
     Plugin, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionPluginContext,
 };
 use pi_core::{
@@ -27,7 +27,7 @@ type Preparations = Arc<Mutex<Vec<SessionBeforeCompactEvent>>>;
 
 struct Capture(Preparations);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for Capture {
     fn id(&self) -> PluginId {
         "compaction-settings-capture".into()
@@ -37,7 +37,7 @@ impl Plugin for Capture {
         &self,
         _context: &SessionPluginContext,
         event: &SessionBeforeCompactEvent,
-    ) -> Result<Option<SessionBeforeCompactResult>, pi_contract::PluginError> {
+    ) -> Result<Option<SessionBeforeCompactResult>, pi_plugin::PluginError> {
         self.0.lock().unwrap().push(event.clone());
         Ok(Some(SessionBeforeCompactResult {
             cancel: false,
@@ -64,7 +64,7 @@ impl ProviderPlugin for Catalog {
         "compaction-settings-catalog".into()
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         for (id, window) in [("small", 4000), ("family/big", 10000)] {
             let mut model = ModelSpec::new("scripted", id, id, "scripted");
             model.context_window = window;

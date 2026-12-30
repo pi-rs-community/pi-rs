@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use pi_channel_sdk::ThreadKey;
-use pi_contract::AbortHandle;
+use pi_plugin::AbortHandle;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;

@@ -47,7 +47,7 @@ accidental complexity:
 
 ### Boundaries
 
-- Dependencies point inward. `pi-core` owns foundational values; `pi-contract` owns executable
+- Dependencies point inward. `pi-core` owns foundational values; `pi-plugin` owns executable
   contracts (`Plugin`, `Tool`, `Command`, `Presentation` IR, `FrozenRegistries`), not product policy,
   filesystem discovery, vendor routing, session storage, or terminal setup/event-loop ownership.
 - Terminal setup, alternate-screen control, raw input decoding, clipboard/OSC emission, and the
@@ -60,7 +60,7 @@ accidental complexity:
 
 ### Plugins and reload
 
-- Use one `pi_contract::Plugin` instance for Agent/tool/command and Session lifecycle callbacks.
+- Use one `pi_plugin::Plugin` instance for Agent/tool/command and Session lifecycle callbacks.
   Keep provider/catalog plugins (`pi_provider_core::ProviderPlugin`) independent.
 - Registration happens while building a generation. Registries are immutable after publication,
   duplicate identities fail construction, and hooks run in registration order.

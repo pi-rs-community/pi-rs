@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use pi::{
     AgentHarness, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
 };
-use pi_contract::{
+use pi_plugin::{
     Plugin, RegisterContext, SessionPluginContext, SessionShutdownEvent, Tool, ToolContext,
     ToolError, ToolUpdateSink,
 };
@@ -26,13 +26,13 @@ struct OrdersPlugin {
     shutdowns: Arc<AtomicUsize>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for OrdersPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("orders")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(ReserveOrder))
     }
 
@@ -40,7 +40,7 @@ impl Plugin for OrdersPlugin {
         &self,
         _context: &SessionPluginContext,
         _event: &SessionShutdownEvent,
-    ) -> Result<(), pi_contract::PluginError> {
+    ) -> Result<(), pi_plugin::PluginError> {
         self.shutdowns.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -355,7 +355,7 @@ async fn timed_out_provider_is_drained_before_manager_shutdown() {
 
 struct RemoveWorkspace;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for RemoveWorkspace {
     fn id(&self) -> PluginId {
         PluginId::new("remove-workspace")
@@ -363,16 +363,16 @@ impl Plugin for RemoveWorkspace {
 
     async fn before_agent_start(
         &self,
-        context: pi_contract::AgentPluginContext,
-        _event: pi_contract::BeforeAgentStartEvent,
-    ) -> Result<pi_contract::BeforeAgentStartPatch, pi_contract::PluginError> {
+        context: pi_plugin::AgentPluginContext,
+        _event: pi_plugin::BeforeAgentStartEvent,
+    ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
         let workspace = context
             .env()
             .metadata::<std::path::PathBuf>("eval.workspace")
             .unwrap()
             .unwrap();
         std::fs::remove_dir_all(workspace).unwrap();
-        Ok(pi_contract::BeforeAgentStartPatch::default())
+        Ok(pi_plugin::BeforeAgentStartPatch::default())
     }
 }
 
@@ -420,13 +420,13 @@ struct CancellationProbe {
 
 struct CancellationPlugin(Arc<CancellationProbe>);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for CancellationPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("cancellation-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(BlockingOrder(Arc::clone(&self.0))))
     }
 
@@ -434,7 +434,7 @@ impl Plugin for CancellationPlugin {
         &self,
         context: &SessionPluginContext,
         _event: &SessionShutdownEvent,
-    ) -> Result<(), pi_contract::PluginError> {
+    ) -> Result<(), pi_plugin::PluginError> {
         self.0.shutdowns.fetch_add(1, Ordering::SeqCst);
         self.0.shutdown_started.notify_one();
         let workspace = context
@@ -811,9 +811,9 @@ async fn max_turns_resets_before_invoke_command_step() {
     struct SubmitCommand;
 
     #[async_trait]
-    impl pi_contract::Command for SubmitCommand {
-        fn spec(&self) -> pi_contract::CommandSpec {
-            pi_contract::CommandSpec {
+    impl pi_plugin::Command for SubmitCommand {
+        fn spec(&self) -> pi_plugin::CommandSpec {
+            pi_plugin::CommandSpec {
                 name: "follow".into(),
                 description: "Submit a follow-up prompt".into(),
                 argument_hint: None,
@@ -822,22 +822,22 @@ async fn max_turns_resets_before_invoke_command_step() {
 
         async fn execute(
             &self,
-            _context: pi_contract::CommandContext,
+            _context: pi_plugin::CommandContext,
             arguments: String,
-        ) -> Result<pi_contract::CommandOutcome, pi_contract::CommandError> {
-            Ok(pi_contract::CommandOutcome::TransformInput(arguments))
+        ) -> Result<pi_plugin::CommandOutcome, pi_plugin::CommandError> {
+            Ok(pi_plugin::CommandOutcome::TransformInput(arguments))
         }
     }
 
     struct FollowCommandPlugin;
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for FollowCommandPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("follow-command")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_command(Arc::new(SubmitCommand))?;
             context.register_tool(Arc::new(ReserveOrder))
         }

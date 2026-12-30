@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pi_contract::Plugin;
+use pi_plugin::Plugin;
 use serde::{Deserialize, Serialize};
 
 use crate::EvalGrader;

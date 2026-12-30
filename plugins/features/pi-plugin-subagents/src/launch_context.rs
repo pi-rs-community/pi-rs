@@ -1,7 +1,7 @@
 //! One launch policy for both single children and workflow nodes. A batch pins
 //! its fork source on first use, before any child or parent continuation runs.
 
-use pi_contract::{
+use pi_plugin::{
     IsolatedContextMode, IsolatedForkPoint, IsolatedSessionOptions, ToolContext, ToolError,
 };
 use serde::{Deserialize, Deserializer};
@@ -94,7 +94,7 @@ impl<'a> LaunchContext<'a> {
 mod tests {
     use super::*;
 
-    use pi_contract::{ModelsContextAccess, SessionContextAccess, UiContextAccess};
+    use pi_plugin::{ModelsContextAccess, SessionContextAccess, UiContextAccess};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -108,7 +108,7 @@ mod tests {
     impl SessionContextAccess for Access {
         fn isolated_fork_point(
             &self,
-        ) -> pi_contract::PluginContextResult<Option<IsolatedForkPoint>> {
+        ) -> pi_plugin::PluginContextResult<Option<IsolatedForkPoint>> {
             let index = self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.available.then(|| IsolatedForkPoint {
                 parent_session_id: "parent".into(),
@@ -128,7 +128,7 @@ mod tests {
                 available,
                 reads: AtomicUsize::new(0),
             });
-            let epoch = pi_contract::PluginContextEpoch::new(access.clone());
+            let epoch = pi_plugin::PluginContextEpoch::new(access.clone());
             let (_, signal) = pi_core::AbortHandle::new();
             let context = ToolContext::with_plugin_context(signal, epoch.context());
             let mut batch = LaunchContext::new(&context);

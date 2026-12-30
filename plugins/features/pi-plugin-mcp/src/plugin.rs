@@ -3,7 +3,7 @@ mod manager;
 
 use crate::{McpLibrary, McpScope, McpServerRow, McpServerState};
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, CommandContext,
     CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin, PluginError, RegisterContext,
 };
@@ -19,12 +19,12 @@ pub(crate) struct McpProductPlugin {
     pub(crate) needs_codemode: bool,
     pub(crate) needs_tool_search: bool,
 }
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for McpProductPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("mcp")
     }
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         self.pool.plugin().register(context)?;
         if self.library.register_tool_search() && self.pool.needs_tool_search() {
             context.register_tool(pi_plugin_tool_search::tool_search_tool())?;
@@ -43,8 +43,8 @@ impl Plugin for McpProductPlugin {
 
     async fn session_start(
         &self,
-        context: &pi_contract::SessionPluginContext,
-        _event: &pi_contract::SessionStartEvent,
+        context: &pi_plugin::SessionPluginContext,
+        _event: &pi_plugin::SessionStartEvent,
     ) -> Result<(), PluginError> {
         // Publication is irrevocable before any fallible UI/activation callback.
         self.library.publish_generation();
@@ -106,11 +106,11 @@ impl Plugin for McpProductPlugin {
 
     async fn session_shutdown(
         &self,
-        _context: &pi_contract::SessionPluginContext,
-        event: &pi_contract::SessionShutdownEvent,
+        _context: &pi_plugin::SessionPluginContext,
+        event: &pi_plugin::SessionShutdownEvent,
     ) -> Result<(), PluginError> {
         self.library
-            .shutdown_generation(event.reason == pi_contract::SessionShutdownReason::Reload)
+            .shutdown_generation(event.reason == pi_plugin::SessionShutdownReason::Reload)
             .await
             .map_err(|error| PluginError::Failure(error.to_string()))
     }
@@ -132,7 +132,7 @@ struct McpCommand {
     pool: McpToolSet,
 }
 
-struct SemanticOAuthPrompt(pi_contract::UiContext);
+struct SemanticOAuthPrompt(pi_plugin::UiContext);
 #[async_trait]
 impl pi_mcp::McpOAuthPrompt for SemanticOAuthPrompt {
     fn show_authorization_url(&self, url: &str) -> Result<(), String> {
@@ -565,7 +565,7 @@ mod tests {
     mod inventory;
     mod management;
     use super::*;
-    use pi_contract::{
+    use pi_plugin::{
         ModelsContextAccess, PluginContextEpoch, PluginContextResult, SessionContextAccess,
         SessionExecutionOrigin, SessionIdentity, SessionPluginContext, SessionStartEvent,
         SessionStartReason, UiContextAccess,
@@ -574,7 +574,7 @@ mod tests {
 
     struct ManagerAccess {
         answers: Mutex<std::collections::VecDeque<Option<usize>>>,
-        dialogs: Mutex<Vec<pi_contract::UiDialogRequest>>,
+        dialogs: Mutex<Vec<pi_plugin::UiDialogRequest>>,
         notices: Mutex<Vec<String>>,
         old: Mutex<Option<PluginContextEpoch>>,
         next: Option<PluginContextEpoch>,
@@ -605,10 +605,10 @@ mod tests {
         }
         async fn ui_dialog(
             &self,
-            request: pi_contract::UiDialogRequest,
+            request: pi_plugin::UiDialogRequest,
             _: Option<u64>,
-        ) -> PluginContextResult<Option<pi_contract::UiDialogResponse>> {
-            let pi_contract::UiDialogRequest::Select { options, .. } = &request else {
+        ) -> PluginContextResult<Option<pi_plugin::UiDialogResponse>> {
+            let pi_plugin::UiDialogRequest::Select { options, .. } = &request else {
                 panic!("expected selector")
             };
             let answer = self
@@ -617,8 +617,8 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .expect("expected dialog")
-                .map(|index| pi_contract::UiDialogResponse::Value(options[index].clone()))
-                .unwrap_or(pi_contract::UiDialogResponse::Cancelled);
+                .map(|index| pi_plugin::UiDialogResponse::Value(options[index].clone()))
+                .unwrap_or(pi_plugin::UiDialogResponse::Cancelled);
             self.dialogs.lock().unwrap().push(request);
             Ok(Some(answer))
         }
@@ -627,15 +627,15 @@ mod tests {
     impl SessionContextAccess for ManagerAccess {
         async fn reload(
             &self,
-            scope: pi_contract::PluginContextScope,
-        ) -> PluginContextResult<pi_contract::PluginContextReplacement> {
+            scope: pi_plugin::PluginContextScope,
+        ) -> PluginContextResult<pi_plugin::PluginContextReplacement> {
             self.reloads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let next = self.next.as_ref().ok_or_else(|| {
-                pi_contract::PluginContextError::Failed("candidate failed".into())
+                pi_plugin::PluginContextError::Failed("candidate failed".into())
             })?;
             self.old.lock().unwrap().take().unwrap().retire();
-            Ok(pi_contract::PluginContextReplacement {
+            Ok(pi_plugin::PluginContextReplacement {
                 cancelled: false,
                 context: Some(next.handle(scope)),
             })
@@ -706,7 +706,7 @@ mod tests {
             if changed {
                 assert!(matches!(
                     context.ui.is_available(),
-                    Err(pi_contract::PluginContextError::Retired)
+                    Err(pi_plugin::PluginContextError::Retired)
                 ));
                 assert_eq!(next_access.notices.lock().unwrap().len(), 1);
                 let value: serde_json::Value = serde_json::from_str(&content).unwrap();

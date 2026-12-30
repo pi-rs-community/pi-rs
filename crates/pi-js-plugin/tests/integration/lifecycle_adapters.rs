@@ -2,14 +2,14 @@ use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BoundaryState,
     CommandContext, CommandOutcome, InputEvent, InputPatch, InputSource, InputStreamingBehavior,
     MessageEndEvent, MessageUpdateEvent, ModelsContextAccess, PluginContext, PluginContextEpoch,
     PluginContextError, PluginContextHandle, PresentationMode, RegistriesBuilder,
     SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
 };
-use pi_contract::{
+use pi_plugin::{
     SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
     SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
     SessionStartReason, SessionSwitchReason, TreePreparation,
@@ -404,8 +404,8 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 env,
             ),
         )
@@ -417,7 +417,7 @@ async fn dynamic_hook_snapshots_replace_the_frozen_manifest_callbacks() {
             .agent_end(
                 &RunId::new(run),
                 &signal,
-                pi_contract::AgentEndEvent {
+                pi_plugin::AgentEndEvent {
                     messages: Vec::new(),
                 },
             )
@@ -534,7 +534,7 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
     assert!(
         generation.plugins()[0]
             .session_hook_interests()
-            .contains(pi_contract::SessionHook::BeforeSwitch)
+            .contains(pi_plugin::SessionHook::BeforeSwitch)
     );
     let (_, signal) = AbortHandle::new();
 
@@ -573,8 +573,8 @@ async fn dynamic_provider_and_session_hooks_need_no_frozen_callback_manifest() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 env,
             ),
         )
@@ -696,8 +696,8 @@ async fn before_agent_start_exposes_pi_prompt_and_images_to_javascript() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 env,
             ),
         )
@@ -926,8 +926,8 @@ async fn turn_metadata_and_message_end_replacement_match_pi() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1009,8 +1009,8 @@ async fn agent_settled_is_active_and_isolates_callback_failures() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1093,8 +1093,8 @@ async fn observer_hooks_share_one_generation_batch_and_one_compact_stream_encodi
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1248,21 +1248,21 @@ impl JsCallbackDispatcher for BoundaryDispatcher {
 #[test]
 fn boundary_draft_constructors_keep_javascript_wire_objects() {
     let drafts = vec![
-        pi_contract::SessionBoundaryDraft::custom(CustomEntry {
+        pi_plugin::SessionBoundaryDraft::custom(CustomEntry {
             custom_type: "fixture".into(),
             data: Some(raw_json(json!({"answer": 42}))),
         }),
-        pi_contract::SessionBoundaryDraft::custom_message(CustomMessageEntry {
+        pi_plugin::SessionBoundaryDraft::custom_message(CustomMessageEntry {
             custom_type: "notice".into(),
             content: CustomMessageContent::Text("hello".into()),
             display: true,
             details: None,
         }),
-        pi_contract::SessionBoundaryDraft::context_edit(ContextEditEntry {
+        pi_plugin::SessionBoundaryDraft::context_edit(ContextEditEntry {
             target_id: "entry-1".into(),
             replacement: None,
         }),
-        pi_contract::SessionBoundaryDraft::compaction(pi_contract::BoundaryCompaction {
+        pi_plugin::SessionBoundaryDraft::compaction(pi_plugin::BoundaryCompaction {
             summary: "summary".into(),
             first_kept_entry_id: None,
             details: None,
@@ -1395,8 +1395,8 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         boundary: Some(BoundaryState {
             entries: Vec::new(),
             continue_run: false,
-            context: pi_contract::BoundaryContextPreview::default(),
-            outcome: pi_contract::AgentActivityOutcome::Completed,
+            context: pi_plugin::BoundaryContextPreview::default(),
+            outcome: pi_plugin::AgentActivityOutcome::Completed,
         }),
         message_entry_id: Some("message-entry".to_string()),
         tool_result_entry_ids: vec!["tool-entry".to_string()],
@@ -1448,8 +1448,8 @@ async fn deep_lifecycle_values_cross_the_javascript_adapter() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1565,8 +1565,8 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
         .register_plugin_sets_with_context(
             generation.plugins(),
             Vec::new(),
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 env,
             ),
         )
@@ -1577,17 +1577,17 @@ async fn boundary_callbacks_rebuild_previews_between_handlers_and_sources() {
             &RunId::new("run"),
             &signal,
             None,
-            pi_contract::AgentActivityOutcome::Completed,
+            pi_plugin::AgentActivityOutcome::Completed,
             |entries| {
                 if entries.iter().any(|entry| {
                     matches!(
                         entry.view(),
-                        pi_contract::SessionBoundaryDraftView::ContextEdit(_)
+                        pi_plugin::SessionBoundaryDraftView::ContextEdit(_)
                     )
                 }) {
                     return Err("unknown target".into());
                 }
-                Ok(pi_contract::BoundaryContextPreview {
+                Ok(pi_plugin::BoundaryContextPreview {
                     can_continue: !entries.is_empty(),
                     ..Default::default()
                 })

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, ContextUsage,
     EmptyActivityLookup, ScopedModel,
 };
@@ -214,8 +214,8 @@ fn sample_env(runtime_env: &Environment) -> TuiLayoutEnv<'_> {
         animation_frame: 0,
         now_ms: 10_000,
         activities: &EmptyActivityLookup,
-        density: pi_contract::PresentationDensity::Comfortable,
-        icon_set: pi_contract::PresentationIconSet::Unicode,
+        density: pi_plugin::PresentationDensity::Comfortable,
+        icon_set: pi_plugin::PresentationIconSet::Unicode,
         active_provider: "openai-compatible",
         active_model: "gpt-5.6-sol",
         expand_hint: "ctrl+o",
@@ -847,8 +847,8 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
         fn open_overlay(
             &self,
             mut overlay: Box<dyn pi_tui_sdk::ErasedTuiOverlay>,
-            _signal: pi_contract::AbortSignal,
-        ) -> pi_contract::PluginContextResult<()> {
+            _signal: pi_plugin::AbortSignal,
+        ) -> pi_plugin::PluginContextResult<()> {
             overlay.cancel();
             Ok(())
         }
@@ -863,7 +863,7 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
     let mut headless_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     headless_builder
         .register_plugin(
-            pi_contract::PluginId::new("starline"),
+            pi_plugin::PluginId::new("starline"),
             &headless,
             pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
@@ -873,7 +873,7 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
         "unavailable overlay launcher must not mark Starline TUI active"
     );
     assert!(
-        !headless.probes_allowed(Some(pi_contract::SessionExecutionOrigin::User)),
+        !headless.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::User)),
         "background probes must stay suppressed outside interactive TUI"
     );
 
@@ -881,15 +881,15 @@ fn starline_register_tui_only_marks_tui_active_and_allows_probes_when_launcher_i
     let mut interactive_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     interactive_builder
         .register_plugin(
-            pi_contract::PluginId::new("starline"),
+            pi_plugin::PluginId::new("starline"),
             &interactive,
             pi_tui_sdk::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
         )
         .unwrap();
     assert!(interactive.ui_state.is_tui_active());
-    assert!(interactive.probes_allowed(Some(pi_contract::SessionExecutionOrigin::User)));
+    assert!(interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::User)));
     assert!(
-        !interactive.probes_allowed(Some(pi_contract::SessionExecutionOrigin::Subagent)),
+        !interactive.probes_allowed(Some(pi_plugin::SessionExecutionOrigin::Subagent)),
         "managed subagent sessions must never spawn Starline background probes"
     );
 }

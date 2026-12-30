@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use pi_agent::PiRuntime;
-use pi_contract::SessionDispatchContext;
+use pi_plugin::SessionDispatchContext;
 
 use super::configuration::clamp_thinking_for_model;
 use super::context::{ContextUpdates, restore_runtime_context_with_request};

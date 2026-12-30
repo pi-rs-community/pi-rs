@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use pi_contract::{
+use pi_plugin::{
     ModelsContextAccess, PluginContextEpoch, PluginContextError, PluginContextResult,
     PluginContextScope, SessionContextAccess, UiCommand, UiContextAccess,
 };
@@ -22,7 +22,7 @@ impl UiContextAccess for RecordingUi {
 #[tokio::test]
 async fn javascript_notifications_preserve_commands_and_reject_retired_generations() {
     let fixtures: Value = serde_json::from_str(include_str!(
-        "../../../pi-contract/tests/fixtures/ui-commands.json"
+        "../../../pi-plugin/tests/fixtures/ui-commands.json"
     ))
     .unwrap();
     let access = Arc::new(RecordingUi::default());

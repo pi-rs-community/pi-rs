@@ -85,7 +85,7 @@ fn build_runtime_with_codex_credentials(
         catalog_config: Some(&catalog_config),
         runtime_scope: catalog_config.runtime_scope(),
         project_trusted,
-        context: Arc::new(pi_contract::UnavailablePluginContext),
+        context: Arc::new(pi_plugin::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
         dynamic_providers,
         builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -136,7 +136,7 @@ async fn build_runtime_with_first_party_memory(
         catalog_config: Some(&catalog_config),
         runtime_scope: catalog_config.runtime_scope(),
         project_trusted: false,
-        context: Arc::new(pi_contract::UnavailablePluginContext),
+        context: Arc::new(pi_plugin::UnavailablePluginContext),
         overlay: &SessionGenerationOverlay::default(),
         dynamic_providers: None,
         builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -200,7 +200,7 @@ async fn prepared_memory_is_retained_by_both_runtime_and_session_registrations()
                     catalog_config: Some(&catalog_config),
                     runtime_scope: catalog_config.runtime_scope(),
                     project_trusted: false,
-                    context: Arc::new(pi_contract::UnavailablePluginContext),
+                    context: Arc::new(pi_plugin::UnavailablePluginContext),
                     overlay: &SessionGenerationOverlay::default(),
                     dynamic_providers: None,
                     builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -1310,17 +1310,17 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
 #[test]
 fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_enabled() {
     use async_trait::async_trait;
-    use pi_contract::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
+    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
     use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 
     struct OverlayToolPlugin;
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for OverlayToolPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("overlay-tool-plugin")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_tool(Arc::new(OverlayTool))
         }
     }
@@ -1386,7 +1386,7 @@ fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_ena
             catalog_config: Some(&catalog_config),
             runtime_scope: catalog_config.runtime_scope(),
             project_trusted: false,
-            context: Arc::new(pi_contract::UnavailablePluginContext),
+            context: Arc::new(pi_plugin::UnavailablePluginContext),
             overlay: &overlay,
             dynamic_providers: None,
             builtin_providers: BuiltinProviderSet::prepare_with_overrides(
@@ -1722,7 +1722,7 @@ fn ratatui_builtin_tidy_and_starline_yield_to_js_commands_when_disabled() {
         async fn invoke(
             &self,
             _invocation: pi_js_plugin::JsInvocation,
-            _context: pi_contract::PluginContextHandle,
+            _context: pi_plugin::PluginContextHandle,
         ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
             Ok(serde_json::Value::Null)
         }
@@ -1938,7 +1938,7 @@ fn bg_task_activates_only_with_detachable_base_tools_or_explicit_selection() {
             catalog_config: Some(&catalog_config),
             runtime_scope: catalog_config.runtime_scope(),
             project_trusted: false,
-            context: Arc::new(pi_contract::UnavailablePluginContext),
+            context: Arc::new(pi_plugin::UnavailablePluginContext),
             overlay: &SessionGenerationOverlay::default(),
             dynamic_providers: None,
             builtin_providers: pi::providers::catalog::BuiltinProviderSet::prepare_with_overrides(

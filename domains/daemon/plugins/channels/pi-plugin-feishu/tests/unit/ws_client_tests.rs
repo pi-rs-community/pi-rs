@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
-use pi_contract::AbortHandle;
+use pi_plugin::AbortHandle;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;

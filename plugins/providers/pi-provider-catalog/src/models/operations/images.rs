@@ -1,4 +1,4 @@
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{
     ContentBlock, ImageContent, ImageModelSpec, ImagesContext, ImagesOptions, ModelCost,
     ModelInput, TextContent, Usage,

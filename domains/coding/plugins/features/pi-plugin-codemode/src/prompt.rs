@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use pi_coding_tools::support::background::BackgroundTaskRegistry;
-use pi_contract::{ToolExposure, ToolInfo};
+use pi_plugin::{ToolExposure, ToolInfo};
 
 use crate::CODEMODE_TOOL_NAME;
 use crate::declarations::{character_count, describe_script_call, identifier, sample};
@@ -247,7 +247,7 @@ pub(crate) fn prepare_descriptions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_contract::{ToolDiscovery, ToolNamespace};
+    use pi_plugin::{ToolDiscovery, ToolNamespace};
     use pi_core::{ToolExecutionMode, ToolSpec};
     use serde_json::json;
 

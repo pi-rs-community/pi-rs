@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 const GENERIC_PACKAGES: &[&str] = &[
     "pi-core",
-    "pi-contract",
+    "pi-plugin",
     "pi-provider-core",
     "pi-tui-sdk",
     "pi-agent",
@@ -17,7 +17,7 @@ const GENERIC_PACKAGES: &[&str] = &[
     "pi-session",
     "pi-eval",
 ];
-const FORBIDDEN_PI_CONTRACT_NORMAL_DEPS: &[&str] = &[
+const FORBIDDEN_PI_PLUGIN_NORMAL_DEPS: &[&str] = &[
     "regex",
     "ratatui-core",
     "ratatui-widgets",
@@ -484,7 +484,7 @@ fn wiki_memory_plugin_has_no_domain_or_daemon_dependencies() {
 }
 
 #[test]
-fn pi_contract_is_zero_bloat_and_pi_plugin_is_deleted() {
+fn pi_plugin_is_zero_bloat_and_pi_contract_is_deleted() {
     let metadata = load_workspace_metadata();
     let workspace_names = metadata
         .packages
@@ -494,15 +494,15 @@ fn pi_contract_is_zero_bloat_and_pi_plugin_is_deleted() {
         .collect::<HashSet<_>>();
 
     assert!(
-        !workspace_names.contains("pi-plugin"),
-        "legacy monolith crate `pi-plugin` must be completely deleted"
+        !workspace_names.contains("pi-contract"),
+        "legacy alias crate `pi-contract` must be renamed back to `pi-plugin`"
     );
     assert!(
         !workspace_names.contains("pi-provider"),
         "legacy `pi-provider` must be renamed/merged into `pi-provider-core`"
     );
     for required in [
-        "pi-contract",
+        "pi-plugin",
         "pi-provider-core",
         "pi-tui-sdk",
         "pi-channel-sdk",
@@ -513,15 +513,15 @@ fn pi_contract_is_zero_bloat_and_pi_plugin_is_deleted() {
         );
     }
 
-    let contract_roots =
-        named_workspace_packages(&metadata, &["pi-contract"]).expect("locate pi-contract");
-    let violations = trace_dependency_violations(&metadata, &contract_roots, false, |package| {
-        FORBIDDEN_PI_CONTRACT_NORMAL_DEPS.contains(&package.name.as_str())
+    let plugin_roots =
+        named_workspace_packages(&metadata, &["pi-plugin"]).expect("locate pi-plugin");
+    let violations = trace_dependency_violations(&metadata, &plugin_roots, false, |package| {
+        FORBIDDEN_PI_PLUGIN_NORMAL_DEPS.contains(&package.name.as_str())
     })
-    .expect("trace pi-contract transitive normal dependencies");
+    .expect("trace pi-plugin transitive normal dependencies");
     assert!(
         violations.is_empty(),
-        "pi-contract must remain zero-bloat without heavy transitive normal deps:\n{}",
+        "pi-plugin must remain zero-bloat without heavy transitive normal deps:\n{}",
         violations.join("\n")
     );
 

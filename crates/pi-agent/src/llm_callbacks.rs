@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use pi_contract::{FrozenRegistries, ProviderError};
+use pi_plugin::{FrozenRegistries, ProviderError};
 use pi_core::{AbortSignal, AssistantMessage, Message, ProviderId};
 use pi_provider_core::{ProviderCallContext, ProviderRequest, ProviderStream};
 

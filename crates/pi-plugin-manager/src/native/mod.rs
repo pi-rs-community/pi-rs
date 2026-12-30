@@ -12,7 +12,7 @@ pub use pi_plugin_abi::{
     PI_PLUGIN_VTABLE_SYMBOL, PluginKindV1, PluginVTableFnV1, PluginVTableV1,
 };
 
-use pi_contract::PrepareError;
+use pi_plugin::PrepareError;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 pub use serde_json::Value as PluginOptionsValue;

@@ -10,7 +10,7 @@ use pi_channel_sdk::{
     InboundKind, OutboundDelivery, OutboundLevel, OutboundReceipt, ReplyPolicy,
     ThreadContextMessage, ThreadKey,
 };
-use pi_contract::{
+use pi_plugin::{
     AbortHandle, AbortSignal, Environment, Tool, ToolCallId, ToolContext, ToolUpdateSink,
 };
 use serde_json::json;

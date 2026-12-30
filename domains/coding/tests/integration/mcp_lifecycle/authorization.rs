@@ -40,7 +40,7 @@ async fn terminal_mcp_auth_publishes_on_next_idle_without_touching_another_live_
         .unwrap();
     assert_eq!(
         outcome.status,
-        pi_contract::EphemeralSessionStatus::Completed,
+        pi_plugin::EphemeralSessionStatus::Completed,
         "{outcome:?}"
     );
     let results = outcome

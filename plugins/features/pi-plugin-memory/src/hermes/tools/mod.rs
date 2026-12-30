@@ -5,7 +5,7 @@ mod memory;
 
 use std::sync::Arc;
 
-use pi_contract::{RegisterContext, ToolError};
+use pi_plugin::{RegisterContext, ToolError};
 use pi_core::ToolResult;
 use serde_json::Value;
 
@@ -20,7 +20,7 @@ pub(crate) fn register(
     core_memory: Arc<CoreMemoryStore>,
     coordinator: Arc<MemoryCoordinator>,
     runs: Arc<HermesRuns>,
-) -> pi_contract::Result<()> {
+) -> pi_plugin::Result<()> {
     context.register_tool(Arc::new(memory::MemoryTool::new(core_memory, runs)))?;
     external::register(context, coordinator)?;
     context.register_tool_presenter(Arc::new(crate::hermes::presentation::HermesMemoryPresenter));

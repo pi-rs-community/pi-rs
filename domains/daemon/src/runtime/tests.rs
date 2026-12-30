@@ -3,7 +3,7 @@ mod supervisor_tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use pi_contract::AbortHandle;
+    use pi_plugin::AbortHandle;
 
     use super::super::supervisor::*;
     use crate::DaemonError;
@@ -433,7 +433,7 @@ mod webhook_channel_tests {
         let drop_receipt: InboxReceipt = serde_json::from_str(&drop_body).unwrap();
         assert!(drop_receipt.ignored);
 
-        let (_abort, signal) = pi_contract::AbortHandle::new();
+        let (_abort, signal) = pi_plugin::AbortHandle::new();
         let history_after_drop = driver
             .read_thread_context(&webhook_thread, 50, signal.clone())
             .await
@@ -478,7 +478,7 @@ mod webhook_channel_tests {
             });
         }
         plugin.seed_thread_context(webhook_thread.clone(), overflow);
-        let (_abort2, signal2) = pi_contract::AbortHandle::new();
+        let (_abort2, signal2) = pi_plugin::AbortHandle::new();
         let bounded = driver
             .read_thread_context(&webhook_thread, MAX_WEBHOOK_THREAD_HISTORY + 50, signal2)
             .await
@@ -1480,7 +1480,7 @@ mod engine_tests {
                 &self,
                 runtime: pi_channel_sdk::ChannelRuntimeContext,
                 cancel: AbortSignal,
-            ) -> Result<(), pi_contract::PluginError> {
+            ) -> Result<(), pi_plugin::PluginError> {
                 runtime.log(
                     ChannelLogLevel::Info,
                     "feishu.ws",
@@ -1640,7 +1640,7 @@ mod engine_tests {
                 &self,
                 runtime: pi_channel_sdk::ChannelRuntimeContext,
                 cancel: AbortSignal,
-            ) -> Result<(), pi_contract::PluginError> {
+            ) -> Result<(), pi_plugin::PluginError> {
                 *self.runtime_capture.lock().unwrap() = Some(runtime);
                 self.started.notify_waiters();
                 cancel.wait().await;

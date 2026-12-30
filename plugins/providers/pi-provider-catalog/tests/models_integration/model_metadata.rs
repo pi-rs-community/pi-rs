@@ -2,7 +2,7 @@ use pi_provider_core::ProviderFrozenRegistriesExt;
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::Arc;
 
-use pi_contract::RegistriesBuilder;
+use pi_plugin::RegistriesBuilder;
 use pi_core::{ModelId, ProviderId};
 use pi_provider_catalog::models::{ModelsPlugin, ModelsPluginOptions};
 use serde_json::{Value, json};

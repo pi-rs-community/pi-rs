@@ -6,7 +6,7 @@ use crate::raw_json;
 use axum::{Json, Router, extract::State, routing::post};
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::PluginId;
+use pi_plugin::PluginId;
 use pi_core::{Message, ModelSpec, StopReason, SystemMessage, ThinkingLevel, Usage, UserMessage};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_session::{Session, SessionHeader, SessionOptions, SessionPersistenceConfig};
@@ -19,7 +19,7 @@ impl ProviderPlugin for FixtureProvider {
     fn id(&self) -> PluginId {
         "history-fixture".into()
     }
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(Arc::new(
             OpenAiResponsesCompatibleProvider::new(
                 OpenAiCompatibleConfig::new(&self.0, "sk-fixture").provider_id("history-fixture"),

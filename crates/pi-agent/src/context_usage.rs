@@ -1,4 +1,4 @@
-use pi_contract::{FrozenRegistries, ToolOrigin};
+use pi_plugin::{FrozenRegistries, ToolOrigin};
 use pi_core::{
     ContentBlock, ContextCategory, ContextCategoryUsage, ContextRequestUsage, ContextUsageItem,
     CustomMessageContent, Message, PromptContribution,

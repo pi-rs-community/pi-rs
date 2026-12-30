@@ -76,7 +76,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_shell_sanitizes_streams_while_bash_tool_preserves_raw_output() {
-        use pi_contract::{Tool, ToolUpdateSink};
+        use pi_plugin::{Tool, ToolUpdateSink};
         use pi_core::{AbortHandle, ContentBlock, ToolCallId};
         use std::sync::{Arc, Mutex};
 

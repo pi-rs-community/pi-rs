@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_agent::{AgentEventSink, EventError, ToolScheduler};
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool,
     ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch,
     ToolUpdateSink,
@@ -93,13 +93,13 @@ struct ReplacementPlugin {
     patched_json: &'static str,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ReplacementPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("replacement-plugin")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::clone(&self.tool))
     }
 
@@ -353,7 +353,7 @@ impl Tool for ShellProbeTool {
 struct DenyRmTerminalGate;
 
 #[async_trait]
-impl pi_contract::TerminalPermissionGate for DenyRmTerminalGate {
+impl pi_plugin::TerminalPermissionGate for DenyRmTerminalGate {
     async fn check(
         &self,
         _tool_name: &str,
@@ -367,7 +367,7 @@ impl pi_contract::TerminalPermissionGate for DenyRmTerminalGate {
             .is_some_and(|cmd| cmd.starts_with("rm "))
         {
             return Ok(Some(ToolCallPatch {
-                block: Some(pi_contract::ToolCallBlock {
+                block: Some(pi_plugin::ToolCallBlock {
                     reason: "Denied `rm *` by policy".into(),
                     terminate: false,
                 }),
@@ -382,13 +382,13 @@ struct EarlyDenyRmPlugin {
     tool: Arc<dyn Tool>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for EarlyDenyRmPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("early-deny-rm")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::clone(&self.tool))?;
         context.set_terminal_permission_gate(Arc::new(DenyRmTerminalGate));
         Ok(())
@@ -397,7 +397,7 @@ impl Plugin for EarlyDenyRmPlugin {
 
 struct TrailingRewriteToRmPlugin;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for TrailingRewriteToRmPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("trailing-rewrite-to-rm")
@@ -472,7 +472,7 @@ async fn permission_gate_evaluates_mutated_arguments_from_trailing_tool_call_hoo
 struct AllowAllTerminalGate;
 
 #[async_trait]
-impl pi_contract::TerminalPermissionGate for AllowAllTerminalGate {
+impl pi_plugin::TerminalPermissionGate for AllowAllTerminalGate {
     async fn check(
         &self,
         _tool_name: &str,
@@ -485,13 +485,13 @@ impl pi_contract::TerminalPermissionGate for AllowAllTerminalGate {
 
 struct TrailingAllowGatePlugin;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for TrailingAllowGatePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("trailing-allow-gate")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.set_terminal_permission_gate(Arc::new(AllowAllTerminalGate));
         Ok(())
     }
@@ -520,7 +520,7 @@ impl Tool for NestedCallerTool {
         context: ToolContext,
         _tool_call_id: pi_core::ToolCallId,
         _input: Arc<serde_json::value::RawValue>,
-        _updates: pi_contract::ToolUpdateSink,
+        _updates: pi_plugin::ToolUpdateSink,
     ) -> Result<pi_core::ToolResult, ToolError> {
         let nested = context
             .execute_tool(

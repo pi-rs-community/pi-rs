@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pi_contract::{ProviderError, Result};
+use pi_plugin::{ProviderError, Result};
 use pi_core::{PluginId, ProviderId};
 use pi_provider_core::{HttpTransport, ReqwestTransport};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
@@ -628,7 +628,7 @@ mod tests {
     use super::*;
     use pi_agent::AgentOptions;
     use pi_agent::{PiRuntime, SystemPrompt};
-    use pi_contract::RegistriesBuilder;
+    use pi_plugin::RegistriesBuilder;
     use pi_core::{ModelId, ModelInput};
     use pi_wire_anthropic::AnthropicPlugin;
 

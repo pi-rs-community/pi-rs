@@ -879,7 +879,7 @@ async fn ipc_trigger_dream_and_channels_json_dreaming_config_hot_reload() {
 
     let channels_path_for_reload = channels_path.clone();
     let dreaming_for_reload = Arc::clone(&shared_dreaming);
-    let reload_fn = Arc::new(move |_ctx: &pi_contract::PrepareContext| {
+    let reload_fn = Arc::new(move |_ctx: &pi_plugin::PrepareContext| {
         let raw = fs::read_to_string(&channels_path_for_reload).map_err(|e| e.to_string())?;
         let parsed: TestChannelsFile = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         *dreaming_for_reload.write().unwrap() = parsed.daemon.dreaming;
@@ -890,14 +890,14 @@ async fn ipc_trigger_dream_and_channels_json_dreaming_config_hot_reload() {
     impl<F> DaemonReloadController for ClosureReload<F>
     where
         F: Fn(
-                &pi_contract::PrepareContext,
+                &pi_plugin::PrepareContext,
             ) -> Result<Vec<pi_channel_sdk::ChannelPluginFactory>, String>
             + Send
             + Sync,
     {
         fn stage_reload(
             &self,
-            prepare: &pi_contract::PrepareContext,
+            prepare: &pi_plugin::PrepareContext,
         ) -> Result<StagedDaemonReload, String> {
             Ok(StagedDaemonReload {
                 channel_factories: Some((self.0)(prepare)?),
@@ -914,7 +914,7 @@ async fn ipc_trigger_dream_and_channels_json_dreaming_config_hot_reload() {
         None,
         DaemonRuntimeConfig {
             reload_controller: Some(Arc::new(ClosureReload(
-                move |ctx: &pi_contract::PrepareContext| reload_fn(ctx),
+                move |ctx: &pi_plugin::PrepareContext| reload_fn(ctx),
             ))),
             ..DaemonRuntimeConfig::default()
         },

@@ -2,7 +2,7 @@
 //! Load the resulting library with `pi --native-plugin /absolute/path/to/libnative_ui.dylib`
 //! (use `.so` on Linux or `.dll` on Windows), then run `/rust-ui`.
 
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use std::sync::Arc;
 
 #[derive(Default)]

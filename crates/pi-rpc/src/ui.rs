@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use pi_agent::permissions::{
     InteractiveApprovalDecision, InteractiveApprovalPrompt, InteractiveApprovalRequest,
 };
-use pi_contract::{AbortSignal, NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
+use pi_plugin::{AbortSignal, NoticeLevel, UiDialogRequest, UiDialogResponse, UiNotification};
 use pi_session::{GenerationHandle, PluginUiBridge};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1032,7 +1032,7 @@ mod connection_tests;
 mod tests {
     use super::*;
 
-    use pi_contract::{
+    use pi_plugin::{
         PluginContextEpoch, PluginContextError, PresentationMode, UiWidgetPlacement,
     };
     use pi_session::{PiPluginContext, PluginContextBinding};

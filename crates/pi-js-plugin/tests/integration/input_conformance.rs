@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginDriver, RegistriesBuilder,
 };
 use pi_core::{AbortHandle, ImageContent};

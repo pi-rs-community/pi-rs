@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::{PluginContext, PresentationMode};
+use pi_plugin::{PluginContext, PresentationMode};
 use pi_core::{ModelId, ProviderId};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
 use pi_session::{
@@ -400,7 +400,7 @@ struct BackgroundFactory {
     providers: Arc<Mutex<Vec<Arc<ScriptedProvider>>>>,
     tool_calls: Vec<pi_core::ToolCall>,
     chain_depth: Option<u32>,
-    origin: pi_contract::SessionExecutionOrigin,
+    origin: pi_plugin::SessionExecutionOrigin,
 }
 
 #[async_trait]
@@ -488,14 +488,14 @@ async fn run_background_schedule_calls(
         providers: providers.clone(),
         tool_calls,
         chain_depth,
-        origin: pi_contract::SessionExecutionOrigin::Subagent,
+        origin: pi_plugin::SessionExecutionOrigin::Subagent,
     };
     let manager = SessionManager::new(factory);
     let session = manager
         .create_session(
             deferred_options(cwd).overlay(
                 pi_session::SessionGenerationOverlay::new()
-                    .with_execution_origin(pi_contract::SessionExecutionOrigin::Subagent),
+                    .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
             ),
         )
         .await

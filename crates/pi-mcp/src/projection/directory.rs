@@ -77,9 +77,9 @@ pub fn render_servers_section<'a>(
 }
 
 pub fn prompt_patch(
-    event: pi_contract::BeforeAgentStartEvent,
+    event: pi_plugin::BeforeAgentStartEvent,
     section: Option<&str>,
-) -> pi_contract::BeforeAgentStartPatch {
+) -> pi_plugin::BeforeAgentStartPatch {
     let contributions = match section {
         Some(text) => vec![pi_core::PromptContribution {
             category: pi_core::ContextCategory::McpTools,
@@ -90,40 +90,40 @@ pub fn prompt_patch(
     };
     if let Some(state) = &event.prompt_state {
         if let Ok(Some(next_state)) = state.set_section("mcp_servers", section) {
-            return pi_contract::BeforeAgentStartPatch {
+            return pi_plugin::BeforeAgentStartPatch {
                 prompt_state: Some(next_state),
                 prompt_contributions: if state.is_explicitly_forced() {
                     Vec::new()
                 } else {
                     contributions
                 },
-                ..pi_contract::BeforeAgentStartPatch::default()
+                ..pi_plugin::BeforeAgentStartPatch::default()
             };
         }
         if state.is_explicitly_forced() {
-            return pi_contract::BeforeAgentStartPatch::default();
+            return pi_plugin::BeforeAgentStartPatch::default();
         }
         let Some(text) = section else {
-            return pi_contract::BeforeAgentStartPatch::default();
+            return pi_plugin::BeforeAgentStartPatch::default();
         };
-        return pi_contract::BeforeAgentStartPatch {
+        return pi_plugin::BeforeAgentStartPatch {
             prompt_state: Some(
                 state.with_transient_suffix(format!("<mcp_servers>\n{text}\n</mcp_servers>")),
             ),
             prompt_contributions: contributions,
-            ..pi_contract::BeforeAgentStartPatch::default()
+            ..pi_plugin::BeforeAgentStartPatch::default()
         };
     }
     let Some(text) = section else {
-        return pi_contract::BeforeAgentStartPatch::default();
+        return pi_plugin::BeforeAgentStartPatch::default();
     };
-    pi_contract::BeforeAgentStartPatch {
+    pi_plugin::BeforeAgentStartPatch {
         prompt_contributions: contributions,
         system_prompt: Some(format!(
             "{}\n\n<mcp_servers>\n{text}\n</mcp_servers>",
             event.system_prompt
         )),
-        ..pi_contract::BeforeAgentStartPatch::default()
+        ..pi_plugin::BeforeAgentStartPatch::default()
     }
 }
 
@@ -244,13 +244,13 @@ mod tests {
     #[test]
     fn non_section_prompt_state_uses_transient_suffix_without_explicit_force() {
         struct PlainResolver;
-        impl pi_contract::SystemPromptResolver for PlainResolver {
+        impl pi_plugin::SystemPromptResolver for PlainResolver {
             fn render(
                 &self,
                 active_tools: &[String],
                 _options: Option<&std::sync::Arc<serde_json::value::RawValue>>,
-            ) -> Result<pi_contract::RenderedSystemPrompt, String> {
-                Ok(pi_contract::RenderedSystemPrompt {
+            ) -> Result<pi_plugin::RenderedSystemPrompt, String> {
+                Ok(pi_plugin::RenderedSystemPrompt {
                     text: "base prompt".into(),
                     options: std::sync::Arc::from(
                         serde_json::value::RawValue::from_string("{}".into()).unwrap(),
@@ -266,9 +266,9 @@ mod tests {
         }
 
         let state =
-            pi_contract::RunSystemPrompt::new(std::sync::Arc::new(PlainResolver), &[]).unwrap();
+            pi_plugin::RunSystemPrompt::new(std::sync::Arc::new(PlainResolver), &[]).unwrap();
         let patch = prompt_patch(
-            pi_contract::BeforeAgentStartEvent {
+            pi_plugin::BeforeAgentStartEvent {
                 system_prompt: state.text().into(),
                 prompt_state: Some(state),
                 input_messages: Vec::new(),

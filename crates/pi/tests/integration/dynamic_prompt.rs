@@ -250,7 +250,7 @@ async fn frozen_prompt_inputs_survive_tool_changes_and_turns_until_reload() {
     );
     let child = session
         .children()
-        .launch(pi_contract::IsolatedSessionRequest::new(
+        .launch(pi_plugin::IsolatedSessionRequest::new(
             pi_core::CustomMessageContent::Text("Inherit the selected domain capability.".into()),
         ))
         .await

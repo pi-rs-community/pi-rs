@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures::FutureExt;
-use pi_contract::session::SharedSessionRecord;
-use pi_contract::{
+use pi_plugin::session::SharedSessionRecord;
+use pi_plugin::{
     ActivityId, ActivitySnapshot, ActivityStatus, IsolatedMessageDelivery, IsolatedSessionHandle,
     IsolatedSessionOutcome, IsolatedSessionProgressEvent, IsolatedSessionRequest,
     IsolatedSessionStop, IsolatedSessionTurnHandle, IsolatedToolProgressStatus,
@@ -4104,7 +4104,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_begin_launch_during_checkpoint_releases_budget_and_writes_tombstone() {
         use async_trait::async_trait;
-        use pi_contract::{
+        use pi_plugin::{
             CustomEntryInput, ModelsContextAccess, PluginContextEpoch, PluginContextResult,
             SessionContextAccess, UiContextAccess,
         };
@@ -4212,7 +4212,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use async_trait::async_trait;
-        use pi_contract::{
+        use pi_plugin::{
             CustomEntryInput, IsolatedSessionId, ModelsContextAccess, PluginContextEpoch,
             PluginContextResult, PluginContextScope, SessionContextAccess, UiContextAccess,
         };
@@ -4396,7 +4396,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use async_trait::async_trait;
-        use pi_contract::{
+        use pi_plugin::{
             CustomEntryInput, IsolatedSessionId, ModelsContextAccess, PluginContextEpoch,
             PluginContextResult, PluginContextScope, SessionContextAccess, UiContextAccess,
         };
@@ -4543,7 +4543,7 @@ mod tests {
     #[tokio::test]
     async fn close_owner_and_drain_monitors_allows_aborted_turn_to_record_usage() {
         use async_trait::async_trait;
-        use pi_contract::{
+        use pi_plugin::{
             CustomEntryInput, IsolatedSessionId, IsolatedSessionTurnId, ModelsContextAccess,
             PluginContextEpoch, PluginContextResult, PluginContextScope, SessionContextAccess,
             UiContextAccess,
@@ -4704,7 +4704,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use async_trait::async_trait;
-        use pi_contract::{
+        use pi_plugin::{
             CustomEntryInput, CustomEntryReceipt, IsolatedSessionId, IsolatedSessionTurnId,
             ModelsContextAccess, PluginContextEpoch, PluginContextResult, PluginContextScope,
             SessionContextAccess, UiContextAccess,

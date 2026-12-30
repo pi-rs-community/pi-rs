@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use pi_contract::{PrepareContext, ToolContext, ToolUpdateSink};
+use pi_plugin::{PrepareContext, ToolContext, ToolUpdateSink};
 use pi_core::{AbortHandle, ToolCallId};
 use pi_plugin_abi::{
     CAbortSignal, CResult, CSlice, CStreamSink, HostVTableV1, PI_C_ABI_VERSION_V1,
@@ -54,7 +54,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-pi-contract = {{ path = {:?} }}
+pi-plugin = {{ path = {:?} }}
 pi-core = {{ path = {:?} }}
 pi-plugin-manager = {{ path = {:?}, default-features = false, features = ["abi"] }}
 tokio = {{ version = "1.54.2", features = ["rt-multi-thread", "time"] }}
@@ -62,7 +62,7 @@ serde_json = "1.0.157"
 
 [workspace]
 "#,
-        workspace.join("crates/pi-contract"),
+        workspace.join("crates/pi-plugin"),
         workspace.join("crates/pi-core"),
         workspace.join("crates/pi-plugin-manager"),
     );
@@ -74,7 +74,7 @@ serde_json = "1.0.157"
 
     let lib_rs = format!(
         r##"use std::sync::Arc;
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use serde_json::value::RawValue;
 
 pub struct CabiV1Fixture;
@@ -374,7 +374,7 @@ async fn c_abi_v1_plugin_survives_additive_schema_evolution_catches_panic_and_re
     let profile = sec_tool.security_profile(&sec_args);
     assert_eq!(
         profile.effect,
-        pi_contract::ToolEffect::Network,
+        pi_plugin::ToolEffect::Network,
         "CAbiToolAdapter must forward Tool::security_profile across C-ABI v1"
     );
     assert_eq!(profile.commands, vec!["fetch".to_string()]);
@@ -394,13 +394,13 @@ async fn c_abi_v1_plugin_survives_additive_schema_evolution_catches_panic_and_re
     assert!(
         !raw_plugin
             .session_hook_interests()
-            .contains(pi_contract::SessionHook::BeforeCompact),
+            .contains(pi_plugin::SessionHook::BeforeCompact),
         "unsupported session_before_compact must be masked out of CAbiPluginAdapter::session_hook_interests"
     );
     assert!(
         raw_plugin
             .hook_interests()
-            .contains(pi_contract::AgentHook::BeforeAgentStart),
+            .contains(pi_plugin::AgentHook::BeforeAgentStart),
         "supported before_agent_start hook must be advertised"
     );
     drop(raw_plugin);
@@ -408,30 +408,30 @@ async fn c_abi_v1_plugin_survives_additive_schema_evolution_catches_panic_and_re
     // 1d. Cross-module HostVTableV1::call_host async waker cloning/waking across cdylib
     {
         struct DelayedConfirmHost;
-        impl pi_contract::SessionContextAccess for DelayedConfirmHost {}
-        impl pi_contract::ModelsContextAccess for DelayedConfirmHost {}
-        #[pi_contract::prelude::async_trait]
-        impl pi_contract::UiContextAccess for DelayedConfirmHost {
-            fn has_ui(&self) -> std::result::Result<bool, pi_contract::PluginContextError> {
+        impl pi_plugin::SessionContextAccess for DelayedConfirmHost {}
+        impl pi_plugin::ModelsContextAccess for DelayedConfirmHost {}
+        #[pi_plugin::prelude::async_trait]
+        impl pi_plugin::UiContextAccess for DelayedConfirmHost {
+            fn has_ui(&self) -> std::result::Result<bool, pi_plugin::PluginContextError> {
                 Ok(false)
             }
-            fn has_confirm(&self) -> std::result::Result<bool, pi_contract::PluginContextError> {
+            fn has_confirm(&self) -> std::result::Result<bool, pi_plugin::PluginContextError> {
                 Ok(true)
             }
             async fn ui_confirm(
                 &self,
                 _title: String,
                 _message: String,
-            ) -> std::result::Result<Option<bool>, pi_contract::PluginContextError> {
+            ) -> std::result::Result<Option<bool>, pi_plugin::PluginContextError> {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 Ok(Some(true))
             }
         }
-        let epoch = pi_contract::PluginContextEpoch::new(std::sync::Arc::new(DelayedConfirmHost));
-        let handle = epoch.handle(pi_contract::PluginContextScope::Base);
+        let epoch = pi_plugin::PluginContextEpoch::new(std::sync::Arc::new(DelayedConfirmHost));
+        let handle = epoch.handle(pi_plugin::PluginContextScope::Base);
         let (_a, sig) = AbortHandle::new();
         let (up, _rx) = ToolUpdateSink::channel();
-        let parts = pi_contract::ContextParts::new(handle);
+        let parts = pi_plugin::ContextParts::new(handle);
         let host_out = host_call_tool
             .execute(
                 ToolContext::with_plugin_context(sig, parts),

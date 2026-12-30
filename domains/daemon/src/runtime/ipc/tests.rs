@@ -7,7 +7,7 @@ use pi_channel_sdk::{
     ChannelPluginDriver, ChannelPluginFactory, ChannelPrincipal, InboundEnvelope, InboundKind,
     ReplyPolicy, ThreadKey,
 };
-use pi_contract::PrepareError;
+use pi_plugin::PrepareError;
 use pi_core::Message;
 use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 
@@ -319,7 +319,7 @@ async fn ipc_supports_atomic_reload_rollback_live_session_subscription_and_takeo
     impl DaemonReloadController for ReloadToggle {
         fn stage_reload(
             &self,
-            _ctx: &pi_contract::PrepareContext,
+            _ctx: &pi_plugin::PrepareContext,
         ) -> Result<StagedDaemonReload, String> {
             let factories = if *self.0.lock().unwrap() {
                 vec![ChannelPluginFactory::new(|_ctx| {
@@ -1188,7 +1188,7 @@ impl pi_channel_sdk::ChannelPlugin for NoProgressChannelPlugin {
     async fn deliver(
         &self,
         _item: pi_channel_sdk::OutboundDelivery,
-        _signal: pi_contract::AbortSignal,
+        _signal: pi_plugin::AbortSignal,
     ) -> Result<pi_channel_sdk::OutboundReceipt, pi_channel_sdk::ChannelDeliveryError> {
         Ok(pi_channel_sdk::OutboundReceipt::default())
     }
@@ -1197,7 +1197,7 @@ impl pi_channel_sdk::ChannelPlugin for NoProgressChannelPlugin {
         &self,
         _target: &pi_channel_sdk::LiveProgressTarget,
         _snapshot: &pi_channel_sdk::RunProgressView,
-        _signal: pi_contract::AbortSignal,
+        _signal: pi_plugin::AbortSignal,
     ) -> Result<(), pi_channel_sdk::ChannelDeliveryError> {
         self.progress_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1653,7 +1653,7 @@ impl pi_channel_sdk::ChannelPlugin for SlowTerminalChannelPlugin {
     async fn deliver(
         &self,
         _item: pi_channel_sdk::OutboundDelivery,
-        _signal: pi_contract::AbortSignal,
+        _signal: pi_plugin::AbortSignal,
     ) -> Result<pi_channel_sdk::OutboundReceipt, pi_channel_sdk::ChannelDeliveryError> {
         Ok(pi_channel_sdk::OutboundReceipt::default())
     }
@@ -1662,7 +1662,7 @@ impl pi_channel_sdk::ChannelPlugin for SlowTerminalChannelPlugin {
         &self,
         target: &pi_channel_sdk::LiveProgressTarget,
         snapshot: &pi_channel_sdk::RunProgressView,
-        signal: pi_contract::AbortSignal,
+        signal: pi_plugin::AbortSignal,
     ) -> Result<(), pi_channel_sdk::ChannelDeliveryError> {
         self.in_progress_notify.notify_waiters();
         tokio::time::sleep(self.delay).await;
@@ -2384,7 +2384,7 @@ async fn ipc_list_signals_set_paused_and_atomic_signal_reload_rollback() {
     impl DaemonReloadController for SignalReloadController {
         fn stage_reload(
             &self,
-            _ctx: &pi_contract::PrepareContext,
+            _ctx: &pi_plugin::PrepareContext,
         ) -> Result<StagedDaemonReload, String> {
             let factories = if self.fail_channel.load(Ordering::Acquire) {
                 vec![ChannelPluginFactory::new(|_ctx| {

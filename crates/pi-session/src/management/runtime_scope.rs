@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_agent::{LiveSchedulerTarget, LiveTargetError, LiveTargetResolver};
-use pi_contract::{
+use pi_plugin::{
     ActivityId, ActivitySnapshot, ContextParts, DEFAULT_SCOPE_RELOAD_TIMEOUT, PluginContextError,
     PluginContextResult, ScopeContext, ScopeContextAccess,
 };

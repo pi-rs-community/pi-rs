@@ -23,7 +23,7 @@ pi-session-store = { workspace = true, features = ["sqlite"] }
 pi-js-plugin.workspace = true
 pi-media.workspace = true
 pi-channel-sdk.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-coding-tools.workspace = true
 pi-plugin-budget = { workspace = true, features = ["sqlite"] }
 pi-plugin-feishu.workspace = true

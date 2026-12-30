@@ -1,4 +1,4 @@
-use pi_contract::{AgentPluginContext, PluginError, ToolCallBlock, ToolCallEvent, ToolCallPatch};
+use pi_plugin::{AgentPluginContext, PluginError, ToolCallBlock, ToolCallEvent, ToolCallPatch};
 use pi_workspace::{CodingContextExt, WorkspaceSnapshot};
 
 use crate::config::WorkspaceConfig;

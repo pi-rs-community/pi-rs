@@ -10,7 +10,7 @@ use crate::{
     PluginDiagnosticObserver, PluginDiagnosticSubscription, PluginError, PluginId, Provider,
     ProviderHook, ProviderId, Result, StoredCredential,
 };
-use pi_contract::{
+use pi_plugin::{
     ContextParts, ModelsContext, PluginContextEpoch, PluginContextHandle, PluginDiagnosticSink,
     SessionContext, UiContext, catch_async_unwind, hook_panic_error,
 };

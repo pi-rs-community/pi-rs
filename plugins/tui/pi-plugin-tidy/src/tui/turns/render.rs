@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_contract::PresentationIconSet;
+use pi_plugin::PresentationIconSet;
 use pi_tui_sdk::style::Style;
 use pi_tui_sdk::text::{Line, Span};
 use pi_tui_sdk::{

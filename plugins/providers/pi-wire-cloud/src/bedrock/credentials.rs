@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::AbortSignal;
 use serde::Deserialize;
 use tokio::sync::Mutex;

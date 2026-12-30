@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use pi_contract::{Plugin, RegisterContext, ToolPresenter};
+use pi_plugin::{Plugin, RegisterContext, ToolPresenter};
 use pi_core::PluginId;
 
 pub mod bash;
@@ -207,13 +207,13 @@ impl CodingToolset {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for CodingToolset {
     fn id(&self) -> PluginId {
         PluginId::new("coding-tools")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         read::ConfiguredReadPlugin::new(self.auto_resize_images)
             .with_hashline(self.hashline)
             .register(context)?;

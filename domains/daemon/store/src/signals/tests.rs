@@ -7,7 +7,7 @@ use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
     InboundKind, OutboundDelivery, OutboundLevel, OutboundReceipt, ThreadKey,
 };
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use serde_json::json;
 
 use super::*;

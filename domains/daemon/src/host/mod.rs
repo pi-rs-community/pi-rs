@@ -34,8 +34,8 @@ use pi_coding::{
     jsonl_session_options,
 };
 use pi_coding_tools::bash::BashToolOptions;
-use pi_contract::PresentationMode;
-use pi_contract::SessionExecutionOrigin;
+use pi_plugin::PresentationMode;
+use pi_plugin::SessionExecutionOrigin;
 use pi_daemon_store::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, AutoClassifierConfig,
     DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, DREAM_SESSION_FILENAME, DaemonError, DaemonHomeMemory,

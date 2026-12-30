@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
 };
 use pi_core::time::unix_timestamp_ms as now_ms;
@@ -406,7 +406,7 @@ struct EvalPromptPlugin {
     capture: Arc<Mutex<PromptCapture>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for EvalPromptPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-system-prompt")

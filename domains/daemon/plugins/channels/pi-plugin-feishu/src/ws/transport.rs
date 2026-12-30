@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use futures::SinkExt;
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 
 #[derive(Default)]
 struct NativeDeclarativeUiDemoPlugin;

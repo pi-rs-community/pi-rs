@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     PluginId, SessionExecutionOrigin, ToolCallBlock, ToolCallEvent, ToolCallPatch,
 };
@@ -152,7 +152,7 @@ struct AnalyzerSandboxPlugin {
     allowed_candidate_path: PathBuf,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for AnalyzerSandboxPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi.memory-wiki.dreaming.analyzer-sandbox")
@@ -304,7 +304,7 @@ impl OrganizerSandboxPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for OrganizerSandboxPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi.memory-wiki.dreaming.organizer-sandbox")

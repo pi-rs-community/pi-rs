@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel,
     RegisterContext,
 };
@@ -22,7 +22,7 @@ pub(crate) struct CommandServices {
 pub(crate) fn register(
     context: &mut RegisterContext<'_>,
     services: CommandServices,
-) -> pi_contract::Result<()> {
+) -> pi_plugin::Result<()> {
     let mut kinds = vec![
         Kind::Memory,
         Kind::Consolidate,

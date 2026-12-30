@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use pi_contract::{
+use pi_plugin::{
     IsolatedSessionOutcome, IsolatedSessionRequest, NoticeLevel, PluginContextError,
     SessionExecutionOrigin,
 };

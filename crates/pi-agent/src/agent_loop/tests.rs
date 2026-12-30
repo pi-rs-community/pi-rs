@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Tool, ToolCallBlock, ToolCallPatch, ToolContext, ToolError, ToolResultPatch, ToolUpdateSink,
 };
 use pi_core::{ToolCall, ToolCallId, ToolSpec, UsageCost};
@@ -1165,7 +1165,7 @@ mod agent_loop_continue_with_agent_message {
 
 mod cooperative_suspension {
     use super::*;
-    use pi_contract::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
+    use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
     use pi_core::{PluginId, SuspendHandle, SuspendKind, SuspendReason};
 
     struct QueuesFixture {
@@ -1238,7 +1238,7 @@ mod cooperative_suspension {
         reason: SuspendReason,
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for SuspendSpecificTool {
         fn id(&self) -> PluginId {
             PluginId::new("suspend-specific-tool")

@@ -193,14 +193,14 @@ pub async fn execute_app_action(
             true
         }
         A::ExternalEditor => {
-            app.host.pending_host_op = Some(pi_contract::UiHostOperation::ExternalEditor {
+            app.host.pending_host_op = Some(pi_plugin::UiHostOperation::ExternalEditor {
                 text: app.composer.input.expand_text(),
                 command: None,
             });
             true
         }
         A::Suspend => {
-            app.host.pending_host_op = Some(pi_contract::UiHostOperation::Suspend);
+            app.host.pending_host_op = Some(pi_plugin::UiHostOperation::Suspend);
             true
         }
         A::PauseRun => {

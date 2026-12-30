@@ -4,7 +4,7 @@ use pi_channel_sdk::{
     ChannelDeliveryError, ChannelLogLevel, ChannelPluginDriver, OutboundAttachment, OutboundLevel,
     ThreadKey,
 };
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -118,7 +118,7 @@ impl OutboxDispatcher {
         driver: &ChannelPluginDriver,
         now_ms: i64,
     ) -> Result<DispatchReport, DaemonError> {
-        let (_abort, signal) = pi_contract::AbortHandle::new();
+        let (_abort, signal) = pi_plugin::AbortHandle::new();
         self.dispatch_due_with_signal(driver, now_ms, signal).await
     }
 

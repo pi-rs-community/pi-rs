@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;

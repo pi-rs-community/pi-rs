@@ -1,6 +1,6 @@
 //! Product bridge from generation capabilities into the interactive extension frontend.
 use async_trait::async_trait;
-use pi_contract::{UiCommand, UiSurfaceEvent, UiSurfaceFrame, UiSurfaceSnapshot};
+use pi_plugin::{UiCommand, UiSurfaceEvent, UiSurfaceFrame, UiSurfaceSnapshot};
 use std::sync::{Arc, RwLock};
 
 pub enum SurfaceRequest {
@@ -46,15 +46,15 @@ impl PluginUiService {
 
 #[async_trait]
 impl PluginUiBridge for PluginUiService {
-    fn notification(&self, notification: pi_contract::UiNotification) -> Result<bool, String> {
+    fn notification(&self, notification: pi_plugin::UiNotification) -> Result<bool, String> {
         match notification {
-            pi_contract::UiNotification::Status { key, text } => self
+            pi_plugin::UiNotification::Status { key, text } => self
                 .surfaces
                 .send(SurfaceRequest::Status { key, text })
                 .map(|()| true)
                 .map_err(|_| "extension UI closed".into()),
-            pi_contract::UiNotification::Notify { message, level } => {
-                self.notify(level.unwrap_or(pi_contract::NoticeLevel::Info), message)
+            pi_plugin::UiNotification::Notify { message, level } => {
+                self.notify(level.unwrap_or(pi_plugin::NoticeLevel::Info), message)
             }
             _ => Ok(false),
         }
@@ -141,7 +141,7 @@ mod tests {
     fn status_notification_forwards_to_surface_receiver() {
         let (ui, mut receiver) = PluginUiService::channel();
         assert_eq!(
-            ui.notification(pi_contract::UiNotification::Status {
+            ui.notification(pi_plugin::UiNotification::Status {
                 key: "alpha".into(),
                 text: Some("ok".into()),
             }),

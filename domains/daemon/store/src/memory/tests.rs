@@ -7,7 +7,7 @@ use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundLevel,
     OutboundReceipt, ThreadKey,
 };
-use pi_contract::{AbortHandle, Tool, ToolContext, ToolUpdateSink};
+use pi_plugin::{AbortHandle, Tool, ToolContext, ToolUpdateSink};
 use pi_core::{Environment, ToolCallId};
 use serde_json::json;
 
@@ -48,7 +48,7 @@ impl ChannelPlugin for ScriptedChannel {
     async fn deliver(
         &self,
         item: OutboundDelivery,
-        _signal: pi_contract::AbortSignal,
+        _signal: pi_plugin::AbortSignal,
     ) -> Result<OutboundReceipt, ChannelDeliveryError> {
         if let Some(outcome) = self.outcomes.lock().unwrap().pop_front() {
             if outcome.is_ok() {

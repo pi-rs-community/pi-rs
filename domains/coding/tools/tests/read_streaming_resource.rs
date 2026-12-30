@@ -6,7 +6,7 @@ use std::{
 };
 
 use pi_coding_tools::read::ReadTool;
-use pi_contract::{Tool, ToolUpdateSink};
+use pi_plugin::{Tool, ToolUpdateSink};
 use pi_core::{AbortHandle, ContentBlock, ToolCallId};
 use serde_json::json;
 

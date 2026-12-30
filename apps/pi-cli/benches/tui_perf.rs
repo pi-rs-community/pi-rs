@@ -14,7 +14,7 @@ static ALLOC: CountingAlloc = CountingAlloc::new();
 use pi_cli::bench_support::{
     TranscriptBenchHarness, discover_session_choices_count, latest_context_usage_tokens,
 };
-use pi_contract::PluginId;
+use pi_plugin::PluginId;
 use pi_core::{
     AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason, TextContent,
     ToolCallId, ToolResultMessage, Usage, UserMessage,

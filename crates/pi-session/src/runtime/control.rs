@@ -13,16 +13,16 @@ impl AgentTurnControl for SessionTurnControl {
     async fn dispatch_turn_end(
         &self,
         run_id: pi_core::RunId,
-        event: pi_contract::TurnEndEvent,
+        event: pi_plugin::TurnEndEvent,
         signal: pi_core::AbortSignal,
     ) -> Result<bool, AgentTurnControlError> {
         let Some(session) = self.session.upgrade() else {
             return Ok(false);
         };
         let outcome = match event.message.stop_reason {
-            StopReason::Aborted => pi_contract::AgentActivityOutcome::Aborted,
-            StopReason::Error => pi_contract::AgentActivityOutcome::Error,
-            _ => pi_contract::AgentActivityOutcome::Completed,
+            StopReason::Aborted => pi_plugin::AgentActivityOutcome::Aborted,
+            StopReason::Error => pi_plugin::AgentActivityOutcome::Error,
+            _ => pi_plugin::AgentActivityOutcome::Completed,
         };
         let resume = session
             .run_boundary(&run_id, Some(event), outcome, &signal)

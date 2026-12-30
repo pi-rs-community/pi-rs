@@ -11,7 +11,7 @@ use pi_coding_tools::ls::{LsPresenter, LsTool};
 use pi_coding_tools::read::{ReadPresenter, ReadTool};
 use pi_coding_tools::support::resolve_to_cwd;
 use pi_coding_tools::write::{WritePresenter, WriteTool};
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError, Plugin,
     PluginError, PluginId, RegisterContext, SessionCompactEvent, SessionPluginContext,
     ToolCallEvent, ToolCallPatch, ToolResultEvent, ToolResultPatch,
@@ -211,13 +211,13 @@ impl WorkspacePlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for WorkspacePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi.workspace")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         if self.config.confine_to_roots && self.config.enable_bash {
             return Err(CoreError::Plugin(PluginError::Registration(
                 "cannot enable bash tool on a confined WorkspacePlugin because shell commands are not path-sandboxed"
@@ -611,11 +611,11 @@ mod tests {
             "/app/src",
         )
         .unwrap();
-        let epoch = pi_contract::PluginContextEpoch::with_env(
-            Arc::new(pi_contract::UnavailablePluginContext),
+        let epoch = pi_plugin::PluginContextEpoch::with_env(
+            Arc::new(pi_plugin::UnavailablePluginContext),
             workspace_environment(spec.snapshot()),
         );
-        let driver = pi_contract::PluginDriver::new_with_context(
+        let driver = pi_plugin::PluginDriver::new_with_context(
             vec![Arc::new(WorkspacePlugin::new())],
             epoch,
         )

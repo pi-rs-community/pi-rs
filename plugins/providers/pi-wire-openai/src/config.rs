@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::ProviderId;
 
 #[derive(Debug, Clone)]

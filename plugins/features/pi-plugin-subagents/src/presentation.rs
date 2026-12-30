@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     ActivityId, ActivitySnapshot, ActivityStatus, FrameStyle, MessagePresentationContext,
     MessagePresenter, Presentation, PresentationDensity, PresentationIconSet,
     PresentationPreferences, SemanticColor, StatusIcon, StyleColor, ToolPresentationContext,
@@ -180,7 +180,7 @@ impl SubagentPresenter {
         &self,
         agent_id: Option<&str>,
         tool_call_id: Option<&ToolCallId>,
-        activities: &dyn pi_contract::ActivityLookup,
+        activities: &dyn pi_plugin::ActivityLookup,
         profile_hint: &str,
         task_hint: &str,
     ) -> Option<AgentView> {
@@ -211,7 +211,7 @@ impl SubagentPresenter {
     fn resolve_target_role(
         &self,
         target: &str,
-        activities: &dyn pi_contract::ActivityLookup,
+        activities: &dyn pi_plugin::ActivityLookup,
     ) -> String {
         if target == "parent" {
             return "parent".to_string();

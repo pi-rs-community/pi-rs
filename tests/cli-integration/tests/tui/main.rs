@@ -8,7 +8,7 @@ mod transcript_and_layout;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pi_coding::ProjectTrustService;
-use pi_contract::CommandSpec;
+use pi_plugin::CommandSpec;
 use pi_core::{
     AgentEvent, ContentBlock, Message, ModelId, ModelSpec, ProviderId, StopReason, ToolCallId,
 };

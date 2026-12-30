@@ -133,7 +133,7 @@ impl RunFlags {
 /// Generation-scoped configuration and policy inputs of one `Generation`.
 pub(super) struct SessionConfigState {
     pub(super) model_switch: ModelSwitchPolicy,
-    pub(super) scoped_models: Vec<pi_contract::ScopedModel>,
+    pub(super) scoped_models: Vec<pi_plugin::ScopedModel>,
     pub(super) settings_writer: Option<Arc<dyn SessionSettingsWriter>>,
     pub(super) compaction_settings: Arc<RwLock<CompactionSettings>>,
     pub(super) compaction_settings_resolver: Option<Arc<dyn CompactionSettingsResolver>>,

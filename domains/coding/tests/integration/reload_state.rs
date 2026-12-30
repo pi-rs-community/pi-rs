@@ -5,7 +5,7 @@ use crate::raw_json;
 use async_trait::async_trait;
 use pi_agent::QueueMode;
 use pi_coding::{Config, Pi};
-use pi_contract::{
+use pi_plugin::{
     Plugin, RegisterContext, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_core::{
@@ -256,13 +256,13 @@ async fn reload_keeps_the_explicit_model_selected_when_resuming_a_session() {
 
 struct ReloadTools(Vec<String>);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ReloadTools {
     fn id(&self) -> PluginId {
         PluginId::new("reload-tools")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for name in &self.0 {
             context.register_tool(Arc::new(ReloadTool(name.clone())))?;
         }

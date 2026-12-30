@@ -596,7 +596,7 @@ mod tests {
         registrations: Arc<AtomicUsize>,
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for RegistrationOnlyPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("registration-only")
@@ -627,7 +627,7 @@ mod tests {
         }
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for MessageUpdateProbe {
         fn id(&self) -> PluginId {
             PluginId::new(self.id)
@@ -646,7 +646,7 @@ mod tests {
         }
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for InputPlugin {
         fn id(&self) -> PluginId {
             PluginId::new(self.id)
@@ -815,7 +815,7 @@ mod tests {
 
     struct PanickingAgentPlugin;
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for PanickingAgentPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("panicking-agent")

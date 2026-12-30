@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use fs2::FileExt;
-use pi_contract::IsolatedSessionOptions;
+use pi_plugin::IsolatedSessionOptions;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

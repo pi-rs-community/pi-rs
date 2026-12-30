@@ -205,7 +205,7 @@ mod safe_replay_recovery_tests {
 
     use pi_agent::AgentOptions;
     use pi_agent::PiRuntime;
-    use pi_contract::{
+    use pi_plugin::{
         AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock,
         ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
     };
@@ -285,13 +285,13 @@ mod safe_replay_recovery_tests {
         deny_tool: Option<&'static str>,
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for RecoveryTestPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("recovery-test-plugin")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             for (name, replay, mode, calls, seen_args) in &self.tools {
                 context.register_tool(Arc::new(CountingTool {
                     name,
@@ -1647,7 +1647,7 @@ mod deferred_redemption_tests {
     #[tokio::test]
     async fn manual_abort_during_stream_or_tool_can_continue_stopped_in_place_and_across_reopen() {
         use crate::test_raw_json;
-        use pi_contract::{
+        use pi_plugin::{
             Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink,
         };
         use pi_core::{ToolCall, ToolResult};
@@ -1824,12 +1824,12 @@ mod deferred_redemption_tests {
             runs: Arc<AtomicUsize>,
             entered: Arc<Notify>,
         }
-        #[pi_contract::plugin]
+        #[pi_plugin::plugin]
         impl Plugin for ToolPlugin {
             fn id(&self) -> PluginId {
                 PluginId::new("manual-stop-tool-plugin")
             }
-            fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+            fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
                 ctx.register_tool(Arc::new(BlockingSideEffectTool {
                     runs: Arc::clone(&self.runs),
                     entered: Arc::clone(&self.entered),
@@ -1903,7 +1903,7 @@ mod deferred_redemption_tests {
     #[tokio::test]
     async fn main_session_safepoint_suspend_persists_across_reopen_and_resumes_in_place() {
         use crate::test_raw_json;
-        use pi_contract::{Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink};
+        use pi_plugin::{Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink};
         use pi_core::{ToolCall, ToolCallId};
         use serde_json::json;
 
@@ -1958,13 +1958,13 @@ mod deferred_redemption_tests {
             runs: Arc<AtomicUsize>,
         }
 
-        #[pi_contract::plugin]
+        #[pi_plugin::plugin]
         impl Plugin for GatedToolPlugin {
             fn id(&self) -> PluginId {
                 PluginId::new("gated-suspend-tool")
             }
 
-            fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+            fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
                 context.register_tool(Arc::new(GatedTool {
                     entered: Arc::clone(&self.entered),
                     release: Arc::clone(&self.release),

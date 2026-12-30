@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 pub mod background;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Presentation, SessionExecutionOrigin, Tool, ToolCapabilities, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink,
 };
@@ -124,25 +124,25 @@ struct ConfiguredBashTool {
     options: BashToolOptions,
 }
 
-#[pi_contract::plugin]
-impl pi_contract::Plugin for BashPlugin {
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for BashPlugin {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("bash-tool")
     }
-    fn register(&self, context: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(std::sync::Arc::new(BashTool))?;
         context.register_tool_presenter(std::sync::Arc::new(BashPresenter));
         Ok(())
     }
 }
 
-#[pi_contract::plugin]
-impl pi_contract::Plugin for ConfiguredBashPlugin {
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for ConfiguredBashPlugin {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("bash-tool")
     }
 
-    fn register(&self, context: &mut pi_contract::RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(std::sync::Arc::new(ConfiguredBashTool {
             options: self.options.clone(),
         }))?;
@@ -440,7 +440,7 @@ pub async fn execute_shell_tool(
                             combined_handle.detach();
                         }
                         Err(message) => {
-                            let _ = ui_ctx.notify(pi_contract::NoticeLevel::Warning, message);
+                            let _ = ui_ctx.notify(pi_plugin::NoticeLevel::Warning, message);
                         }
                     }
                 }
@@ -578,8 +578,8 @@ fn session_environment(
     let session_id = match context.session.id() {
         Ok(id) => id,
         Err(
-            pi_contract::PluginContextError::Unbound
-            | pi_contract::PluginContextError::Unavailable(_),
+            pi_plugin::PluginContextError::Unbound
+            | pi_plugin::PluginContextError::Unavailable(_),
         ) => {
             return Ok(environment);
         }
@@ -737,7 +737,7 @@ fn format_size(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_contract::{
+    use pi_plugin::{
         ModelsContextAccess, PluginContextEpoch, PluginContextResult, SessionContextAccess,
         UiContextAccess,
     };

@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use pi_contract::{
+use pi_plugin::{
     CommandCatalogEntry, CommandSource, CommandSourceInfo, CommandSourceScope, CommandSpec,
 };
 use pi_core::ModelSpec;

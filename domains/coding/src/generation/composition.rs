@@ -1018,7 +1018,7 @@ pub(super) fn additional_active_tools(
     reload_registered_tools: Option<&[String]>,
     reload_added_base_tools: &[String],
 ) -> Vec<String> {
-    if runtime.execution_origin() != pi_contract::SessionExecutionOrigin::User {
+    if runtime.execution_origin() != pi_plugin::SessionExecutionOrigin::User {
         return Vec::new();
     }
     runtime

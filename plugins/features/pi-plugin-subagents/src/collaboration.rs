@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use pi_contract::session::{SessionEntry, SessionRecord};
+use pi_plugin::session::{SessionEntry, SessionRecord};
 use pi_core::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -266,7 +266,7 @@ mod tests {
     #[test]
     fn consumed_records_include_agent_message_stored_in_wire_message_entry() {
         let agent_msg =
-            pi_contract::session::AgentMessage::from_message(Message::custom(CustomMessage {
+            pi_plugin::session::AgentMessage::from_message(Message::custom(CustomMessage {
                 custom_type: "agent_message".into(),
                 content: CustomMessageContent::Text("already delivered".into()),
                 display: true,

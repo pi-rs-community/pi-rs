@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pi_contract::IsolatedContextMode;
+use pi_plugin::IsolatedContextMode;
 use pi_core::ThinkingLevel;
 use pi_core::xml::escape_xml;
 use serde::{Deserialize, Serialize};

@@ -1,6 +1,6 @@
 //! Logical operations over frozen callable views and exact connection owners.
 
-use pi_contract::{ToolContext, ToolUpdateSink};
+use pi_plugin::{ToolContext, ToolUpdateSink};
 use pi_core::{ContentBlock, TextContent, ToolSpec, ToolUpdate};
 use serde_json::value::RawValue;
 use std::sync::Arc;
@@ -249,7 +249,7 @@ impl RequestOperation<'_> {
         }
         match self.context.session.tools() {
             Ok(specs) => Ok(Some(specs)),
-            Err(pi_contract::PluginContextError::Unbound) => Ok(None),
+            Err(pi_plugin::PluginContextError::Unbound) => Ok(None),
             Err(_) => Err(McpRequestError::Control(OperationError::AuthorityRetired)),
         }
     }

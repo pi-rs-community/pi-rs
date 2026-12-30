@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     SessionBoundaryDraft, SessionBoundaryDraftView, SessionEntryKind, SessionEntryView,
     SessionSnapshot, SessionTreeWireNode,
 };

@@ -1,4 +1,4 @@
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use pi_provider_core::ProviderPlugin;
 use schemars::JsonSchema;
 use serde::Deserialize;

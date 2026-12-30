@@ -23,7 +23,7 @@ native = ["dep:pi-plugin-manager"]
 base64.workspace = true
 futures.workspace = true
 pi-channel-sdk.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["channel-abi"] }
 reqwest = { workspace = true, features = ["multipart"] }
 rustls.workspace = true

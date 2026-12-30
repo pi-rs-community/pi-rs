@@ -1772,7 +1772,7 @@ mod approval_gate_tests {
     use pi_agent::AgentOptions;
     use pi_agent::PiRuntime;
     use pi_channel_sdk::{ApprovalAction, OutboundLevel, ThreadKey};
-    use pi_contract::{
+    use pi_plugin::{
         AbortSignal, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
     };
     use pi_core::{
@@ -1806,7 +1806,7 @@ mod approval_gate_tests {
             PluginId::new("scripted-provider")
         }
 
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_provider(self.provider.clone())
         }
     }
@@ -1860,13 +1860,13 @@ mod approval_gate_tests {
         tools: Vec<Arc<dyn Tool>>,
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for MockToolsPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("mock-daemon-tools")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             for tool in &self.tools {
                 context.register_tool(Arc::clone(tool))?;
             }
@@ -3644,7 +3644,7 @@ mod approval_gate_tests {
             AsyncRiskClassifier, AutoClassifierConfig, DeterministicPolicyOutcome,
             RiskClassificationRequest,
         };
-        use pi_contract::AgentPluginContext;
+        use pi_plugin::AgentPluginContext;
 
         // 1. Deterministic fast-path vs NeedsAutoClassifier checks.
         let policy = UnattendedPolicy::new().with_permission_config(

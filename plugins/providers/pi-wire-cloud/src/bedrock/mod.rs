@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
 use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header, read_error_response,
@@ -143,7 +143,7 @@ impl ProviderPlugin for AmazonBedrockPlugin {
         PluginId::new("amazon-bedrock-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(catalog::amazon_bedrock_shared_models())?;
         Ok(())

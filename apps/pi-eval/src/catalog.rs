@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use crate::coding::{CodingEvalCase, CodingEvalSystemPrompt, CodingEvalVariant};
-use pi_contract::{
+use pi_plugin::{
     DirectCompletionRequest, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_core::{
@@ -236,10 +236,10 @@ fn native_plugin_case() -> EvalCase {
 Before implementing, read these authoritative local guides completely:\n\
 - {}\n\
 - {}\n\n\
-Use the pi-contract and pi-plugin-manager crates from this exact checkout at `{}`. Do not install the plugin globally and do not modify files outside `.pi/plugins/native-hello`.",
+Use the pi-plugin and pi-plugin-manager crates from this exact checkout at `{}`. Do not install the plugin globally and do not modify files outside `.pi/plugins/native-hello`.",
         root.join("crates/pi-plugin-manager/docs/native.md").display(),
         root.join("crates/pi-plugin-manager/docs/authoring.md").display(),
-        root.join("crates/pi-contract").display(),
+        root.join("crates/pi-plugin").display(),
     )))
     .step(EvalStep::Reload)
     .step(EvalStep::Prompt(
@@ -252,7 +252,7 @@ Use the pi-contract and pi-plugin-manager crates from this exact checkout at `{}
             "native_hello",
             "Native hello, Bob!",
         )
-        .required_source("pi_contract"),
+        .required_source("pi_plugin"),
     )
     .active_tools(["read", "write", "edit", "bash", "grep", "find", "ls"])
     .limits(EvalLimits {
@@ -430,13 +430,13 @@ fn expected_model_probe() -> serde_json::Value {
 #[derive(Debug, Clone, Default)]
 struct ModelProbePlugin;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ModelProbePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-model-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(ModelProbeTool))
     }
 }
@@ -522,13 +522,13 @@ impl Tool for ModelProbeTool {
 #[derive(Debug, Clone, Default)]
 struct NativeProviderProbePlugin;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for NativeProviderProbePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-native-provider-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(NativeProviderProbeTool))
     }
 }
@@ -679,13 +679,13 @@ struct ProviderProbePlugin {
     fixture: AcmeFixtureServer,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ProviderProbePlugin {
     fn id(&self) -> PluginId {
         PluginId::new("pi-eval-provider-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(ProviderProbeTool {
             fixture: self.fixture.clone(),
         }))

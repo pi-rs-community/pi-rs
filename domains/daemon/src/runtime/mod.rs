@@ -21,7 +21,7 @@ use pi_channel_sdk::{
     InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink, OutboundLevel,
     ReplyPolicy, ThreadKey,
 };
-use pi_contract::{AbortHandle, AbortSignal, PrepareContext};
+use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
 use pi_daemon_store::{
     AdmitOutcome, ApprovalService, DEFAULT_RETENTION_MS, DaemonError, DaemonLogWriter, DaemonStore,
     DreamOutcomeStatus, DreamingState, DurableInbox, DurableOutbox, GlobalTimerTicker, InboxClaim,

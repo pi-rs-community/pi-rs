@@ -304,7 +304,7 @@ impl pi_provider_core::ProviderPlugin for Catalog {
     fn register(
         &self,
         context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-    ) -> pi_contract::Result<()> {
+    ) -> pi_plugin::Result<()> {
         let mut model = ModelSpec::new("scripted", "test", "Test", "scripted");
         model.context_window = 100_000;
         model.max_tokens = 256;

@@ -685,7 +685,7 @@ dependencies = [
 name = "native-fixture-agent"
 version = "0.1.0"
 dependencies = [
- "pi-contract",
+ "pi-plugin",
  "pi-plugin-manager",
 ]
 
@@ -693,7 +693,7 @@ dependencies = [
 name = "native-fixture-provider"
 version = "0.1.0"
 dependencies = [
- "pi-contract",
+ "pi-plugin",
  "pi-plugin-manager",
  "pi-provider-core",
  "schemars",
@@ -704,7 +704,7 @@ dependencies = [
 name = "native-fixture-session"
 version = "0.1.0"
 dependencies = [
- "pi-contract",
+ "pi-plugin",
  "pi-plugin-manager",
 ]
 
@@ -755,7 +755,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "pi-contract"
+name = "pi-plugin"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -798,7 +798,7 @@ version = "0.1.0"
 name = "pi-plugin-manager"
 version = "0.1.0"
 dependencies = [
- "pi-contract",
+ "pi-plugin",
  "pi-core",
  "pi-macros",
  "pi-plugin-abi",
@@ -824,7 +824,7 @@ dependencies = [
  "futures-core",
  "httpdate",
  "memchr",
- "pi-contract",
+ "pi-plugin",
  "pi-core",
  "pi-macros",
  "reqwest",

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel,
     PresentationMode, UiNotification,
 };

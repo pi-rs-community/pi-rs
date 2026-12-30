@@ -3,7 +3,7 @@ use super::thread_card_text::extract_interactive_card_text;
 pub(crate) use super::thread_card_text::extract_interactive_card_title_and_body;
 
 use pi_channel_sdk::{ChannelDeliveryError, ChannelPrincipal, ThreadContextMessage, ThreadKey};
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;

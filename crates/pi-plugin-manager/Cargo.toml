@@ -29,7 +29,7 @@ required-features = ["channel-abi"]
 default = ["install", "loader"]
 abi = [
   "dep:pi-core",
-  "dep:pi-contract",
+  "dep:pi-plugin",
   "dep:pi-macros",
   "dep:pi-plugin-abi",
   "dep:schemars",
@@ -49,7 +49,7 @@ futures = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 pi-agent = { workspace = true, optional = true }
 pi-channel-sdk = { workspace = true, optional = true }
-pi-contract = { workspace = true, optional = true }
+pi-plugin = { workspace = true, optional = true }
 pi-core = { workspace = true, optional = true }
 pi-macros = { workspace = true, optional = true }
 pi-plugin-abi = { workspace = true, optional = true }

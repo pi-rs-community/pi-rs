@@ -95,7 +95,7 @@ async fn manual_compaction_uses_active_model_reasoning_without_a_reserve_based_o
         fn register(
             &self,
             context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+        ) -> pi_plugin::Result<()> {
             let mut model = pi_core::ModelSpec::new("scripted", "limited", "Limited", "test");
             model.reasoning = false;
             model.max_tokens = 32;

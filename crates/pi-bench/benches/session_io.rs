@@ -13,7 +13,7 @@ use pi_bench::{
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc::new();
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BoundaryResult, Plugin, PluginError, RegisterContext, Tool, ToolContext,
     ToolError, ToolUpdateSink, TurnEndEvent,
 };
@@ -610,7 +610,7 @@ fn runtime(_cwd: &Path) -> BenchResult<PiRuntime> {
 
 struct BoundaryHook(String);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for BoundaryHook {
     fn id(&self) -> PluginId {
         PluginId::new(&self.0)
@@ -670,13 +670,13 @@ struct BenchToolsPlugin {
     replay: ToolReplay,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for BenchToolsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("bench-tools")
     }
 
-    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         registry.register_tool(Arc::new(BenchParallelTool {
             replay: self.replay,
         }))?;

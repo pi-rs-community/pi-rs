@@ -262,7 +262,7 @@ mod tests {
         calls: Arc<Mutex<Vec<&'static str>>>,
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for SwitchPlugin {
         fn id(&self) -> PluginId {
             PluginId::new(self.id)
@@ -379,7 +379,7 @@ mod tests {
         calls: Arc<Mutex<Vec<SessionPluginContext>>>,
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for StartPlugin {
         fn id(&self) -> PluginId {
             self.id.into()

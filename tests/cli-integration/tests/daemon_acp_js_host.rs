@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use pi_coding::{Config, ProductSessionFactory, ProjectTrustService};
-use pi_contract::PluginContextHandle;
+use pi_plugin::PluginContextHandle;
 use pi_js_plugin::{
     JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsCommandManifest,
     JsGenerationManifest, JsGenerationRequest, JsInvocation, JsInvocationKind, JsPluginHost,

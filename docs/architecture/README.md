@@ -10,7 +10,7 @@ and session spine.
 
 | Document | Scope |
 | --- | --- |
-| [Engine & Contracts](engine.md) | `pi-core`, `pi-contract`, `pi-agent`, `pi-shell`, `StreamAssembler`, `ShellLexer`, generation swaps |
+| [Engine & Contracts](engine.md) | `pi-core`, `pi-plugin`, `pi-agent`, `pi-shell`, `StreamAssembler`, `ShellLexer`, generation swaps |
 | [Session & Storage](session.md) | `pi-session-core`, `pi-session`, `pi-session-store` (`sqlite` WAL + leases & `jsonl` Pi v4 codec), compaction |
 | [Daemon, RPC v2 & ACP](daemon-rpc.md) | `pi-rpc` v2 framing, `EventRingBuffer` cursors, `pi-daemon`, `pi-acp`, channel plugins, remote attach |
 | [TUI & Rendering](tui.md) | `pi-tui-sdk`, `pi-tui-kit`, `pi-markdown`, `pi-tui-runtime`, `apps/pi-cli`, `Presentation` IR, `Tidy`/`Starline` |
@@ -53,7 +53,7 @@ Core Platform & Session Spine
   crates/pi-session + crates/pi-session-store (`sqlite`, `jsonl`) + crates/pi-session-core
   crates/pi-agent (AgentEngine, StreamAssembler, ShellLexer, permission policy)
   crates/pi-provider-core (HttpTransport, ReqwestTransport, ModelRuntime)
-  crates/pi-contract (Plugin, Tool, Command, Presentation IR, FrozenRegistries)
+  crates/pi-plugin (Plugin, Tool, Command, Presentation IR, FrozenRegistries)
   crates/pi-core (foundational types, messages, JSON RawValue, AbortSignal, frontmatter)
 ```
 

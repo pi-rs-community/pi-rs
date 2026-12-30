@@ -6,7 +6,7 @@ use pi_channel_sdk::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
     InboundKind, OutboundLevel,
 };
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     RegisterContext, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext, ToolError,
     ToolUpdateSink,
@@ -552,13 +552,13 @@ impl GuestSessionPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for GuestSessionPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(GUEST_SESSION_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         if let Some(ref driver) = self.channel_driver {
             context.register_tool(Arc::new(GuestThreadContextTool::new(
                 Arc::clone(driver),

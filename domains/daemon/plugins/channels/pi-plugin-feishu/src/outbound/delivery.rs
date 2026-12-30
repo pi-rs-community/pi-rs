@@ -4,7 +4,7 @@ use pi_channel_sdk::{
     ChannelDeliveryError, OutboundAttachment, OutboundAttachmentKind, OutboundDelivery,
     OutboundLevel, OutboundReceipt,
 };
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use serde_json::json;
 
 use super::cardkit::{current_unix_ms, resolve_destination, serialize_card_json};

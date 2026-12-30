@@ -1,10 +1,10 @@
 use crate::{SubagentRuntime, SubagentsPlugin};
-use pi_contract::{Plugin, PluginId, SessionPluginContext, SessionShutdownEvent};
+use pi_plugin::{Plugin, PluginId, SessionPluginContext, SessionShutdownEvent};
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use pi_contract::{SessionIdentity, SessionShutdownReason};
+    use pi_plugin::{SessionIdentity, SessionShutdownReason};
 
     use super::*;
     use crate::profiles::builtin_profile;

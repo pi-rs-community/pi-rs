@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pi_contract::{NestedToolExecutor, ToolDiscovery, ToolInfo};
+use pi_plugin::{NestedToolExecutor, ToolDiscovery, ToolInfo};
 use pi_core::AbortSignal;
 use tokio::sync::Barrier;
 
@@ -821,7 +821,7 @@ fn catalog_normalizes_names_and_exposes_namespace_instructions() {
     tools[0].spec.name = "read-file".into();
     tools[1].spec.name = "read_file".into();
     tools[2].spec.name = "read.file".into();
-    tools[0].discovery.namespace = Some(pi_contract::ToolNamespace {
+    tools[0].discovery.namespace = Some(pi_plugin::ToolNamespace {
         name: "files".into(),
         aliases: Vec::new(),
         description: Some("file search".into()),
@@ -905,7 +905,7 @@ fn codemode_loadout_changes_actual_registered_declarations_without_mutating_the_
     });
     let context = fake_context(signal, executor);
     let registry = |mode| {
-        let mut builder = pi_contract::RegistriesBuilder::new();
+        let mut builder = pi_plugin::RegistriesBuilder::new();
         builder
             .register_tool(
                 PluginId::new("codemode"),
@@ -1643,7 +1643,7 @@ mod codemode_replay_tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use pi_contract::{
+    use pi_plugin::{
         ModelsContextAccess, NestedToolExecutor, NestedToolResult, PluginContextEpoch,
         PluginContextResult, SessionContextAccess, SessionEntryKind, SessionEntryView,
         SessionSnapshot, ToolContext, ToolDiscovery, ToolError, ToolInfo, ToolUpdateSink,
@@ -1705,7 +1705,7 @@ mod codemode_replay_tests {
             tools: Vec<ToolInfo>,
             executor: Arc<dyn NestedToolExecutor>,
         ) -> ToolContext {
-            let trait_access: Arc<dyn pi_contract::PluginContext> = self.clone();
+            let trait_access: Arc<dyn pi_plugin::PluginContext> = self.clone();
             let epoch = PluginContextEpoch::new(trait_access);
             ToolContext::with_plugin_context(signal, epoch.context())
                 .with_run_id(RunId::new(run_id))
@@ -2380,7 +2380,7 @@ mod background_detach_tests {
     use pi_coding_tools::support::background::{
         BACKGROUND_TASK_SETTLED_CUSTOM_TYPE, BackgroundTaskRegistry,
     };
-    use pi_contract::{
+    use pi_plugin::{
         ActivityId, ActivitySnapshot, ActivityStatus, ContextParts, DetachedNestedGuard,
         ModelsContextAccess, NestedToolExecutor, NestedToolResult, NoticeLevel, PluginContextEpoch,
         PluginContextError, PluginContextResult, PluginContextScope, ScopeContext,
@@ -2498,7 +2498,7 @@ mod background_detach_tests {
             dir: PathBuf,
         ) -> (PluginContextEpoch, ContextParts, Arc<BgSessionState>) {
             let state = Arc::new(BgSessionState::default());
-            let access: Arc<dyn pi_contract::PluginContext> = Arc::new(Self {
+            let access: Arc<dyn pi_plugin::PluginContext> = Arc::new(Self {
                 id: id.into(),
                 dir,
                 state: Arc::clone(&state),
@@ -3460,7 +3460,7 @@ async fn three_parent_codemode_calls_awaiting_child_codemode_do_not_deadlock() {
         }
     }
 
-    let spawn_subagent_info = pi_contract::ToolInfo {
+    let spawn_subagent_info = pi_plugin::ToolInfo {
         spec: ToolSpec {
             name: "spawn_subagent".into(),
             label: "spawn_subagent".into(),
@@ -3472,7 +3472,7 @@ async fn three_parent_codemode_calls_awaiting_child_codemode_do_not_deadlock() {
             prompt_snippet: None,
             prompt_guidelines: Vec::new(),
         },
-        discovery: pi_contract::ToolDiscovery::default(),
+        discovery: pi_plugin::ToolDiscovery::default(),
         replay: ToolReplay::Never,
     };
 

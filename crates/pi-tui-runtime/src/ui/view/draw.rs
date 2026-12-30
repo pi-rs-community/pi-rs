@@ -87,7 +87,7 @@ pub fn draw_with_areas_and_cursor_mode(
 fn draw_stacked_region_slot(
     frame: &mut ratatui::Frame<'_>,
     app: &App,
-    ext_placement: pi_contract::UiRegionPlacement,
+    ext_placement: pi_plugin::UiRegionPlacement,
     tui_placement: pi_tui_sdk::TuiRegionPlacement,
     area: Rect,
 ) {
@@ -121,7 +121,7 @@ pub fn draw_with_areas_and_cursor_mode_into_surface(
     show_hardware_cursor: bool,
     surface_out: Option<&mut ScreenTextSurface>,
 ) -> UiAreas {
-    use pi_contract::UiRegionPlacement as P;
+    use pi_plugin::UiRegionPlacement as P;
     use pi_tui_sdk::TuiRegionPlacement as RP;
 
     let root = frame.area();

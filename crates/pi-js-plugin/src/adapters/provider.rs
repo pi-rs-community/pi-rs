@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use pi_contract::PluginError;
+use pi_plugin::PluginError;
 use pi_core::PluginId;
 use pi_provider_core::{
     AfterProviderResponseEvent, BeforeProviderHeadersEvent, BeforeProviderRequestEvent,

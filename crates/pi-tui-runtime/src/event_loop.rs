@@ -808,8 +808,8 @@ async fn run_loop(
                                     .finish_host_operation(&owner, id, result, &snapshot);
                             }
                             Effect::Product { owner, command } => match command {
-                                pi_contract::UiProductCommand::AppAction { action } => {
-                                    use pi_contract::UiAppAction as A;
+                                pi_plugin::UiProductCommand::AppAction { action } => {
+                                    use pi_plugin::UiAppAction as A;
                                     match action {
                                         A::Clear => {
                                             app.host.extension_surface.forward(Event::Key(
@@ -960,19 +960,19 @@ async fn run_loop(
                                         }
                                     }
                                 }
-                                pi_contract::UiProductCommand::EditorText { text, append } => {
+                                pi_plugin::UiProductCommand::EditorText { text, append } => {
                                     if !append {
                                         app.composer.input = ComposerInput::default();
                                     }
                                     app.composer.input.insert_str(text);
                                 }
-                                pi_contract::UiProductCommand::ToolsExpanded { expanded } => {
+                                pi_plugin::UiProductCommand::ToolsExpanded { expanded } => {
                                     set_tools_expanded(&mut app, expanded);
                                 }
-                                pi_contract::UiProductCommand::Title { title } => {
+                                pi_plugin::UiProductCommand::Title { title } => {
                                     extensions::host::set_title(&title)?;
                                 }
-                                pi_contract::UiProductCommand::Theme { name } => {
+                                pi_plugin::UiProductCommand::Theme { name } => {
                                     if name.trim().eq_ignore_ascii_case(theme::SYSTEM_THEME_NAME) {
                                         palette = detected_palette;
                                     } else if let Some(next) = extensions::host::theme(&name) {
@@ -983,15 +983,15 @@ async fn run_loop(
                                         detected_palette.terminal_appearance,
                                     );
                                 }
-                                pi_contract::UiProductCommand::Progress { active } => {
+                                pi_plugin::UiProductCommand::Progress { active } => {
                                     terminal.set_progress(&owner, active)?;
                                 }
-                                pi_contract::UiProductCommand::ProgramStatus {
+                                pi_plugin::UiProductCommand::ProgramStatus {
                                     state,
                                     text,
                                     progress,
                                 } => terminal.set_program_status(&owner, state, text, progress)?,
-                                pi_contract::UiProductCommand::Submit { text } => {
+                                pi_plugin::UiProductCommand::Submit { text } => {
                                     app.composer.input = ComposerInput::default();
                                     app.composer.input.insert_str(text);
                                     submit_editor(
@@ -1199,7 +1199,7 @@ struct InputLoopCtx<'a> {
     surface: &'a mut ScreenTextSurface,
     surface_dirty: &'a mut bool,
     transcript_viewport_height: &'a mut u16,
-    surface_snapshot: &'a std::sync::RwLock<pi_contract::UiSurfaceSnapshot>,
+    surface_snapshot: &'a std::sync::RwLock<pi_plugin::UiSurfaceSnapshot>,
     palette: &'a mut UiPalette,
     detected_palette: &'a mut UiPalette,
     live_palette_slots: &'a mut [Option<RgbColor>; 16],
@@ -1332,7 +1332,7 @@ async fn process_terminal_input_batch(
     use crossterm::event::{MouseButton, MouseEventKind};
 
     let mut outcome = InputBatchOutcome::default();
-    let mut cached_snapshot: Option<pi_contract::UiSurfaceSnapshot> = None;
+    let mut cached_snapshot: Option<pi_plugin::UiSurfaceSnapshot> = None;
     let mut pending_mouse: Option<crossterm::event::MouseEvent> = None;
     let mut pending_chars = String::new();
     let mut peeked: Option<(Option<std::io::Result<input::InputPacket>>, bool)> = None;
@@ -1688,7 +1688,7 @@ struct PostEventContext<'a> {
     session: &'a Session,
     clipboard: &'a mut SystemClipboard,
     external_editor: Option<&'a str>,
-    surface_snapshot: &'a std::sync::RwLock<pi_contract::UiSurfaceSnapshot>,
+    surface_snapshot: &'a std::sync::RwLock<pi_plugin::UiSurfaceSnapshot>,
     agent_dir: &'a Path,
     login_sender: &'a tokio::sync::mpsc::UnboundedSender<login_dialog::LoginUiEvent>,
     generation_status_override: &'a mut Option<String>,
@@ -1725,7 +1725,7 @@ async fn sync_post_event_state(
     let session: &Session = session;
     let clipboard: &mut SystemClipboard = clipboard;
     let external_editor: Option<&str> = *external_editor;
-    let surface_snapshot: &std::sync::RwLock<pi_contract::UiSurfaceSnapshot> = surface_snapshot;
+    let surface_snapshot: &std::sync::RwLock<pi_plugin::UiSurfaceSnapshot> = surface_snapshot;
     let agent_dir: &Path = agent_dir;
     let login_sender: &tokio::sync::mpsc::UnboundedSender<login_dialog::LoginUiEvent> =
         login_sender;

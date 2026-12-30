@@ -15,7 +15,7 @@ futures.workspace = true
 futures-core.workspace = true
 httpdate = "1.0.3"
 memchr.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-core.workspace = true
 pi-macros.workspace = true
 reqwest = { workspace = true, features = ["stream"] }

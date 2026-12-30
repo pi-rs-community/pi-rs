@@ -1,6 +1,6 @@
 use std::fs;
 
-use pi_contract::PresentationMode;
+use pi_plugin::PresentationMode;
 use pi_settings::SettingsManager;
 
 use pi_cli::test_support::{Cli, resolve_app_config};

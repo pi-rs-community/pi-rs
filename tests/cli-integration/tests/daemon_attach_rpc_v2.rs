@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pi_channel_sdk::{ChannelPluginDriver, ChannelPluginFactory, ThreadKey};
 use pi_coding::Config;
-use pi_contract::PrepareContext;
+use pi_plugin::PrepareContext;
 use pi_core::{Message, UserMessage};
 use pi_daemon::{
     CreateInteractiveSessionRequest, DaemonError, DaemonHandoffReport, DaemonRuntime,

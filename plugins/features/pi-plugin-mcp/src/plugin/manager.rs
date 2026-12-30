@@ -14,11 +14,11 @@ pub(super) enum Action {
 }
 
 impl McpCommand {
-    pub(super) fn argument_completions(&self) -> Vec<pi_contract::UiCompletion> {
+    pub(super) fn argument_completions(&self) -> Vec<pi_plugin::UiCompletion> {
         let actions = ["login", "logout", "reconnect"];
         let mut completions = actions
             .iter()
-            .map(|action| pi_contract::UiCompletion {
+            .map(|action| pi_plugin::UiCompletion {
                 value: format!("{action} "),
                 label: (*action).into(),
                 description: None,
@@ -29,7 +29,7 @@ impl McpCommand {
                 self.rows
                     .iter()
                     .filter(|row| row.enabled && (action == "reconnect" || row.supports_oauth))
-                    .map(|row| pi_contract::UiCompletion {
+                    .map(|row| pi_plugin::UiCompletion {
                         value: format!("{action} {}", row.name),
                         label: row.name.clone(),
                         description: Some(self.server_state(row).as_str().into()),

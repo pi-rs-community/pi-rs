@@ -1,4 +1,4 @@
-use pi_contract::{AgentPluginContext, BeforeAgentStartEvent};
+use pi_plugin::{AgentPluginContext, BeforeAgentStartEvent};
 use pi_core::{ContentBlock, Message};
 use pi_plugin_skills::{
     SkillCatalog, SkillPromptProjection, SkillPromptProjector, SkillPromptSelection,

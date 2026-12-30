@@ -1,7 +1,7 @@
 fn standalone_nested(
     cwd: &std::path::Path,
     signal: pi_core::AbortSignal,
-) -> pi_contract::ToolContext {
+) -> pi_plugin::ToolContext {
     pi_coding_tools::support::standalone_tool_context(cwd, signal).with_nested(true)
 }
 
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ImageFormat, Rgba, RgbaImage};
 use pi_coding_tools::read::{ConfiguredReadPlugin, ReadTool};
-use pi_contract::{
+use pi_plugin::{
     ModelsContextAccess, PluginContextEpoch, PluginContextResult, RegistriesBuilder,
     SessionContextAccess, Tool, ToolContext, ToolUpdateSink, UiContextAccess,
 };

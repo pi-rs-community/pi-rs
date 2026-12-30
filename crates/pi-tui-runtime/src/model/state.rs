@@ -12,7 +12,7 @@ use crate::ports::{
     TrustPromptRequest as ProjectTrustPromptRequest,
 };
 use crate::workspace_meta::assistant_text;
-use pi_contract::CommandSpec;
+use pi_plugin::CommandSpec;
 use pi_core::{AgentEvent, Message, ModelSpec, StopReason, StreamEvent, ThinkingLevel, ToolCallId};
 use pi_session::{
     AgentSessionEvent, AgentSessionSnapshot, CacheMissTracker, QueueSnapshot, Session,
@@ -733,8 +733,8 @@ pub struct SessionMirror {
     pub is_suspending: bool,
     pub suspended: Option<pi_core::SuspendReason>,
     pub command_specs: Vec<CommandSpec>,
-    pub command_catalog: Vec<pi_contract::CommandCatalogEntry>,
-    pub command_completions: Vec<pi_contract::CommandCompletions>,
+    pub command_catalog: Vec<pi_plugin::CommandCatalogEntry>,
+    pub command_completions: Vec<pi_plugin::CommandCompletions>,
     pub model_specs: Vec<ModelSpec>,
     pub registered_plugins: RegisteredPluginInventory,
     pub session_choices: Vec<SessionChoice>,
@@ -832,7 +832,7 @@ pub struct ViewportState {
 pub struct HostUiState {
     pub extension_surface: extensions::ExtensionSurface,
     pub auth_port: Arc<dyn AuthPort>,
-    pub presenters: Arc<pi_contract::PresentationRegistry>,
+    pub presenters: Arc<pi_plugin::PresentationRegistry>,
     pub tui_registry: Arc<pi_tui_sdk::TuiRegistry>,
     pub plugin_overlay: Option<Box<dyn pi_tui_sdk::ErasedTuiOverlay>>,
     pub plugin_overlay_signal: Option<pi_core::AbortSignal>,
@@ -849,7 +849,7 @@ pub struct HostUiState {
     pub last_tui_region_areas: RefCell<Vec<(pi_tui_sdk::TuiRegionPlacement, String, Rect)>>,
     pub last_plugin_popover_area: Cell<Rect>,
     pub last_plugin_bottom_pane_area: Cell<Rect>,
-    pub pending_host_op: Option<pi_contract::UiHostOperation>,
+    pub pending_host_op: Option<pi_plugin::UiHostOperation>,
     pub agent_dir: Option<PathBuf>,
     pub theme_override: Option<Arc<theme::Theme>>,
     pub theme_file_stamp: Option<theme::ThemeFileStamp>,
@@ -1263,7 +1263,7 @@ impl App {
             host: HostUiState {
                 extension_surface: extensions::ExtensionSurface::default(),
                 auth_port: Arc::new(NoopAuthPort),
-                presenters: Arc::new(pi_contract::PresentationRegistry::default()),
+                presenters: Arc::new(pi_plugin::PresentationRegistry::default()),
                 tui_registry: Arc::new(pi_tui_sdk::TuiRegistry::default()),
                 plugin_overlay: None,
                 plugin_overlay_signal: None,
@@ -2806,7 +2806,7 @@ impl App {
                 self.transcript.meta.insert(
                     idx,
                     TranscriptItemMeta {
-                        is_error: matches!(level, pi_contract::NoticeLevel::Error),
+                        is_error: matches!(level, pi_plugin::NoticeLevel::Error),
                         ..Default::default()
                     },
                 );

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::stream;
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use pi_provider_core::{Provider, ProviderCallContext, ProviderPlugin, ProviderRegisterContext, ProviderRequest, ProviderStream};
 
 const PROVIDER_ID: &str = "eval-custom";

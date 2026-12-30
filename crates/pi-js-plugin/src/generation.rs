@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{Command, Plugin, PluginContextHandle, ToolUpdateSink};
+use pi_plugin::{Command, Plugin, PluginContextHandle, ToolUpdateSink};
 use pi_core::{AbortSignal, AssistantMessage, AssistantStreamId, Message, PluginId, StreamEvent};
 use pi_provider_core::{Provider, ProviderPlugin};
 use serde_json::{Value, json};
@@ -26,9 +26,9 @@ pub trait JsProviderCredentialResolver: Send + Sync {
     async fn resolve_api_key(
         &self,
         signal: &AbortSignal,
-    ) -> Result<Option<String>, pi_contract::ProviderError>;
+    ) -> Result<Option<String>, pi_plugin::ProviderError>;
 
-    async fn is_available(&self, signal: &AbortSignal) -> Result<bool, pi_contract::ProviderError> {
+    async fn is_available(&self, signal: &AbortSignal) -> Result<bool, pi_plugin::ProviderError> {
         Ok(self.resolve_api_key(signal).await?.is_some())
     }
 }
@@ -91,7 +91,7 @@ pub trait JsCallbackDispatcher: Send + Sync {
         &self,
         invocation: JsInvocation,
         context: PluginContextHandle,
-        _output: pi_contract::BashOutputSink,
+        _output: pi_plugin::BashOutputSink,
     ) -> Result<Value, JsCallbackError> {
         self.invoke(invocation, context).await
     }
@@ -678,8 +678,8 @@ impl JsProviderCallbackClient {
                 callback_id,
                 kind,
                 payload,
-                pi_contract::PluginContextEpoch::unavailable()
-                    .handle(pi_contract::PluginContextScope::Base),
+                pi_plugin::PluginContextEpoch::unavailable()
+                    .handle(pi_plugin::PluginContextScope::Base),
                 None,
             )
             .await
@@ -735,7 +735,7 @@ impl JsCallbackDispatcher for HostCallbackDispatcher {
         &self,
         invocation: JsInvocation,
         context: PluginContextHandle,
-        output: pi_contract::BashOutputSink,
+        output: pi_plugin::BashOutputSink,
     ) -> Result<Value, JsCallbackError> {
         self.host
             .invoke_with_bash_output(invocation, context, output)

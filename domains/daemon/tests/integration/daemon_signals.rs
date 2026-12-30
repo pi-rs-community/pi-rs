@@ -11,7 +11,7 @@ use pi_channel_sdk::{
     ReplyPolicy, ThreadContextMessage, ThreadKey,
 };
 use pi_coding::{Config, Features};
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use pi_daemon::{
     DaemonSessionHost, DaemonSessionRunner, DaemonStore, DurableInbox, DurableOutbox,
     OutboxDispatcher, OutboxTarget, PairingService, PrivateDaemonDir, SignalRouter,

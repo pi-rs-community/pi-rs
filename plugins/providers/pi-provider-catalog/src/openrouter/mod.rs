@@ -14,7 +14,7 @@ pub use oauth::{
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
 use pi_provider_core::{HttpTransport, ReqwestTransport};
 use pi_provider_core::{
@@ -111,7 +111,7 @@ impl ProviderPlugin for OpenRouterPlugin {
         Some(Arc::new(crate::auth_flows::OpenRouterAuthFlow))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(&self.models)?;
         Ok(())

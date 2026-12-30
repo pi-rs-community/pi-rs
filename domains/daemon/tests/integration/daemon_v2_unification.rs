@@ -7,7 +7,7 @@ use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundLevel,
     OutboundReceipt, ThreadKey,
 };
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use pi_daemon::remote::tls_auto::{
     ensure_self_signed_tls, extract_spki_sha256_fingerprint, parse_cert_metadata,
 };

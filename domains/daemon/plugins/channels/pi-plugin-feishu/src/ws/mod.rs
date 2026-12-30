@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
-use pi_contract::{AbortSignal, PluginError};
+use pi_plugin::{AbortSignal, PluginError};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_tungstenite::connect_async;

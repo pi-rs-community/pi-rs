@@ -16,7 +16,7 @@ use crate::StarlinePlugin;
 use self::footer::{StarlineEditorHint, StarlineFooterRegion};
 
 impl TuiPlugin for StarlinePlugin {
-    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
         let launcher = ctx.overlay_launcher();
         let repaint = ctx.repaint_handle();
         if launcher.is_available() {

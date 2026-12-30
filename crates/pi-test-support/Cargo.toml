@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-provider-core.workspace = true
 async-trait.workspace = true
 futures.workspace = true

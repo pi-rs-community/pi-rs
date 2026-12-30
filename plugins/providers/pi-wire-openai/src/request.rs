@@ -18,7 +18,7 @@ use crate::responses::PromptCacheKeyMode;
 pub(crate) mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_contract::ProviderError;
+    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
     use serde_json::value::RawValue;
 
@@ -272,14 +272,14 @@ impl ResolvedOpenAiCompletionsCompat {
 }
 
 #[cfg(test)]
-pub(crate) fn request_body(request: &ProviderRequest) -> Result<Value, pi_contract::ProviderError> {
+pub(crate) fn request_body(request: &ProviderRequest) -> Result<Value, pi_plugin::ProviderError> {
     request_body_with_env(request, None)
 }
 
 pub(crate) fn request_body_with_env(
     request: &ProviderRequest,
     env: Option<&Environment>,
-) -> Result<Value, pi_contract::ProviderError> {
+) -> Result<Value, pi_plugin::ProviderError> {
     let compat = ResolvedOpenAiCompletionsCompat::for_request(request);
     let retention = resolve_cache_retention(request.cache_retention, env);
     let (mut messages, top_level_tools) = build_messages_and_tools(request, &compat)?;
@@ -514,7 +514,7 @@ fn find_last_non_additive_system_change(systems: &[&SystemMessage]) -> Option<us
 fn build_messages_and_tools(
     request: &ProviderRequest,
     compat: &ResolvedOpenAiCompletionsCompat,
-) -> Result<(Vec<Value>, Vec<ToolSpec>), pi_contract::ProviderError> {
+) -> Result<(Vec<Value>, Vec<ToolSpec>), pi_plugin::ProviderError> {
     let provider_name = request
         .model_spec
         .as_ref()
@@ -633,7 +633,7 @@ fn build_messages_and_tools(
         &request.tools,
         compat.supports_open_ai_grammar_tools,
     )
-    .map_err(pi_contract::ProviderError::Protocol)?;
+    .map_err(pi_plugin::ProviderError::Protocol)?;
 
     let mut system_index = 0usize;
     for (position, message) in transformed.iter().enumerate() {
@@ -770,7 +770,7 @@ fn assistant_message(
     request: &ProviderRequest,
     compat: &ResolvedOpenAiCompletionsCompat,
     grammar: &BTreeMap<String, String>,
-) -> Result<Option<Value>, pi_contract::ProviderError> {
+) -> Result<Option<Value>, pi_plugin::ProviderError> {
     let text = message
         .content
         .iter()
@@ -805,12 +805,12 @@ fn assistant_message(
     let calls = tool_call_blocks.iter().map(|call| {
         if let Some(property) = grammar.get(&call.name) {
             let arguments = raw_value(&call.arguments)?;
-            let input = arguments.get(property).and_then(Value::as_str).ok_or_else(|| pi_contract::ProviderError::Protocol(format!("Grammar tool call \"{}\" requires argument \"{property}\" to be a string.", call.name)))?;
+            let input = arguments.get(property).and_then(Value::as_str).ok_or_else(|| pi_plugin::ProviderError::Protocol(format!("Grammar tool call \"{}\" requires argument \"{property}\" to be a string.", call.name)))?;
             Ok(json!({"id":call.id.as_str(),"type":"custom","custom":{"name":call.name,"input":input}}))
         } else {
             Ok(json!({"id":call.id.as_str(),"type":"function","function":{"name":call.name,"arguments":call.arguments.get()}}))
         }
-    }).collect::<Result<Vec<_>, pi_contract::ProviderError>>()?;
+    }).collect::<Result<Vec<_>, pi_plugin::ProviderError>>()?;
     let mut value = json!({
         "role": "assistant",
         "content": if compat.requires_assistant_after_tool_result
@@ -914,17 +914,17 @@ fn assistant_tool_bridge() -> Value {
 fn tool_value(
     tool: &ToolSpec,
     compat: &ResolvedOpenAiCompletionsCompat,
-) -> Result<Value, pi_contract::ProviderError> {
+) -> Result<Value, pi_plugin::ProviderError> {
     if let Some(grammar) =
         pi_provider_core::resolve_grammar_sampling(tool, compat.supports_open_ai_grammar_tools)
-            .map_err(pi_contract::ProviderError::Protocol)?
+            .map_err(pi_plugin::ProviderError::Protocol)?
     {
         return Ok(
             json!({"type":"custom","custom":{"name":tool.name,"description":tool.description,"format":{"type":"grammar","grammar":{"syntax":grammar.format,"definition":grammar.definition}}}}),
         );
     }
     let strict = pi_provider_core::resolve_json_schema_sampling(tool, compat.supports_strict_mode)
-        .map_err(pi_contract::ProviderError::Protocol)?;
+        .map_err(pi_plugin::ProviderError::Protocol)?;
     let parameters = raw_value(&tool.parameters)?;
     let mut function = json!({"name":tool.name,"description":tool.description,"parameters":strict.as_ref().unwrap_or(&parameters)});
     if compat.supports_strict_mode {
@@ -933,9 +933,9 @@ fn tool_value(
     Ok(json!({"type":"function","function":function}))
 }
 
-fn raw_value(value: &serde_json::value::RawValue) -> Result<Value, pi_contract::ProviderError> {
+fn raw_value(value: &serde_json::value::RawValue) -> Result<Value, pi_plugin::ProviderError> {
     serde_json::from_str(value.get())
-        .map_err(|error| pi_contract::ProviderError::Protocol(error.to_string()))
+        .map_err(|error| pi_plugin::ProviderError::Protocol(error.to_string()))
 }
 
 fn user_content(blocks: &[ContentBlock]) -> Value {

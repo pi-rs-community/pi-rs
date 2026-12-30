@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{ClassifierAnswer, ClassifierContext, ClassifierQuestion};
 use serde_json::{Value, json};
 

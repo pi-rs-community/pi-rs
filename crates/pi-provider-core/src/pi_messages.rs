@@ -15,7 +15,7 @@ use crate::{
 use async_stream::try_stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{
     AbortSignal, ContentBlock, ContentMetadata, Message, ProviderId, ResponseMetadata,
     ResponseMetadataPatch, StopReason, StreamEvent, SystemMessage, TextContent, ThinkingLevel,
@@ -1072,8 +1072,8 @@ mod tests {
             Arc::new(
                 crate::ProviderPluginDriver::new_with_context(
                     Vec::new(),
-                    pi_contract::PluginContextEpoch::with_env(
-                        Arc::new(pi_contract::UnavailablePluginContext),
+                    pi_plugin::PluginContextEpoch::with_env(
+                        Arc::new(pi_plugin::UnavailablePluginContext),
                         env,
                     ),
                 )

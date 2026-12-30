@@ -16,7 +16,7 @@ async-trait.workspace = true
 clap = { version = "4.5", features = ["derive", "env"] }
 dotenvy.workspace = true
 pi-coding = { workspace = true, features = ["ratatui"] }
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-daemon.workspace = true
 pi-daemon-store.workspace = true
 pi-js-plugin.workspace = true

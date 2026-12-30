@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use agent_client_protocol::Client;
 use agent_client_protocol::v1::{ConnectionTo, schema as acp};
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, Plugin, PluginError, PluginId, ToolCallBlock, ToolCallEvent, ToolCallPatch,
 };
 use pi_session::SessionGenerationOverlay;
@@ -50,7 +50,7 @@ impl PermissionGate {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for PermissionGate {
     fn id(&self) -> PluginId {
         PluginId::new("acp-tool-permissions")
@@ -129,7 +129,7 @@ impl PendingPermission {
         mut self,
         connection: &ConnectionTo<Client>,
         session_id: acp::SessionId,
-        tool_origins: &std::collections::HashMap<String, pi_contract::ToolOrigin>,
+        tool_origins: &std::collections::HashMap<String, pi_plugin::ToolOrigin>,
     ) -> agent_client_protocol::Result<()> {
         if self.response.is_closed() || Instant::now() >= self.deadline {
             return Ok(());

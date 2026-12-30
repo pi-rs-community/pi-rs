@@ -7,7 +7,7 @@ use crate::{
     Agent, AgentLoopStop, AgentLoopTurnUpdate, AgentOptions, AgentRuntime, AgentTurnContext,
     FnTurnControl,
 };
-use pi_contract::{
+use pi_plugin::{
     EphemeralSessionOutcome, EphemeralSessionRequest, EphemeralSessionStatus, PluginDriver,
 };
 use pi_core::{AbortSignal, Message, ModelSelection, Usage};
@@ -66,8 +66,8 @@ impl PiRuntime {
         // registrations stay in the immutable parent generation.
         let plugins = PluginDriver::new_with_context(
             request.plugins,
-            pi_contract::PluginContextEpoch::with_env(
-                Arc::new(pi_contract::UnavailablePluginContext),
+            pi_plugin::PluginContextEpoch::with_env(
+                Arc::new(pi_plugin::UnavailablePluginContext),
                 self.env().clone(),
             ),
         )

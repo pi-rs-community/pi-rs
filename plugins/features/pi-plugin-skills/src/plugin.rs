@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, CommandContext,
     CommandError, CommandOutcome, CommandSpec, Plugin, PluginError, RegisterContext,
 };
@@ -149,7 +149,7 @@ impl SkillsPlugin {
         self.catalog.diagnostics()
     }
 
-    pub fn source_info(&self, skill: &SkillInfo) -> pi_contract::CommandSourceInfo {
+    pub fn source_info(&self, skill: &SkillInfo) -> pi_plugin::CommandSourceInfo {
         self.catalog.source_info(skill)
     }
 
@@ -184,9 +184,9 @@ impl SkillCommand {
 
 #[async_trait]
 impl Command for SkillCommand {
-    fn metadata(&self) -> Option<pi_contract::CommandMetadata> {
-        Some(pi_contract::CommandMetadata {
-            source: pi_contract::CommandSource::Skill,
+    fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
+        Some(pi_plugin::CommandMetadata {
+            source: pi_plugin::CommandSource::Skill,
             source_info: self.catalog.source_info(self.skill()),
         })
     }
@@ -272,13 +272,13 @@ fn options_match_skill_revision(raw_json: &str, revision: u64) -> bool {
     false
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for SkillsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("skills")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         if let Some(roots) = &self.tool_roots {
             context.register_tool(Arc::new(SkillsListTool::new(
                 self.catalog.clone(),

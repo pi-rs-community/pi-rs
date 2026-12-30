@@ -2,7 +2,7 @@
 use super::execution::HermesRuns;
 use super::transport;
 use crate::hermes::config::HermesMemoryConfig;
-use pi_contract::SessionSnapshot;
+use pi_plugin::SessionSnapshot;
 use pi_core::{AbortHandle, AbortSignal};
 use pi_session::SessionPluginContext;
 use std::{sync::Arc, time::Duration};
@@ -41,7 +41,7 @@ pub(crate) async fn flush_if_due(
     };
     for error in errors {
         let _ = context.ui.notify(
-            pi_contract::NoticeLevel::Warning,
+            pi_plugin::NoticeLevel::Warning,
             format!("⚠️ Memory review: {error}"),
         );
     }

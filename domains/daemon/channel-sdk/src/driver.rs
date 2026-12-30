@@ -11,7 +11,7 @@ use super::types::{
     ThreadKey,
 };
 use crate::{AbortHandle, AbortSignal, PluginId, PrepareContext, PrepareError, PrepareResult};
-use pi_contract::{catch_async_unwind, catch_sync_unwind};
+use pi_plugin::{catch_async_unwind, catch_sync_unwind};
 
 type BoxedChannelPluginFactory =
     Box<dyn FnOnce(&PrepareContext) -> PrepareResult<Option<Arc<dyn ChannelPlugin>>> + Send>;

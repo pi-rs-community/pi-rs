@@ -327,7 +327,7 @@ pub async fn run_effect(
         let requested = arguments.trim();
         let next = if requested.is_empty() {
             session
-                .new_session(pi_contract::NewSessionOptions::default())
+                .new_session(pi_plugin::NewSessionOptions::default())
                 .await
                 .map_err(|error| error.to_string())?
         } else {

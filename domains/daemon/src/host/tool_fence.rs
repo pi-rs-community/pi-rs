@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_channel_sdk::{ChannelPluginDriver, ThreadKey};
-use pi_contract::{
+use pi_plugin::{
     CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
     ToolUpdateSink,
 };
@@ -350,7 +350,7 @@ impl Tool for DaemonBoundTool {
         self.inner.spec()
     }
 
-    fn spec_for(&self, capabilities: pi_contract::ToolCapabilities) -> ToolSpec {
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
         self.inner.spec_for(capabilities)
     }
 
@@ -446,7 +446,7 @@ impl Tool for DaemonDynamicScheduleTool {
         self.prototype.spec()
     }
 
-    fn spec_for(&self, capabilities: pi_contract::ToolCapabilities) -> ToolSpec {
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
         self.prototype.spec_for(capabilities)
     }
 
@@ -506,7 +506,7 @@ impl Tool for DaemonDynamicThreadContextTool {
         self.prototype.spec()
     }
 
-    fn spec_for(&self, capabilities: pi_contract::ToolCapabilities) -> ToolSpec {
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
         self.prototype.spec_for(capabilities)
     }
 
@@ -564,7 +564,7 @@ impl Tool for DaemonDynamicWikiNoteSaveTool {
         self.prototype.spec()
     }
 
-    fn spec_for(&self, capabilities: pi_contract::ToolCapabilities) -> ToolSpec {
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
         self.prototype.spec_for(capabilities)
     }
 

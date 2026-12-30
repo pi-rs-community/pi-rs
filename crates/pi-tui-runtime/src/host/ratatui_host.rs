@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use pi_contract::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
+use pi_plugin::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
 use pi_core::AbortSignal;
 use pi_session::{Session, SessionEntry, SharedSessionRecord};
 use pi_tui_sdk::{

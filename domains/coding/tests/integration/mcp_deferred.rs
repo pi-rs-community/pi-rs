@@ -958,7 +958,7 @@ async fn auto_codemode_reload_and_resume_apply_policy_to_restored_selection() {
 
 #[tokio::test]
 async fn ready_mcp_child_discovery_respects_grants_across_reload_and_restore() {
-    use pi_contract::{IsolatedSessionOptions, IsolatedSessionRequest};
+    use pi_plugin::{IsolatedSessionOptions, IsolatedSessionRequest};
     use pi_core::CustomMessageContent;
 
     for (policy, entry) in [

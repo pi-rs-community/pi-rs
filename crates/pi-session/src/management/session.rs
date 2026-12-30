@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use pi_agent::AgentLoopOutcome;
 use pi_agent::PiRuntime;
-use pi_contract::{InputStreamingBehavior, IsolatedMessageReceipt, PluginContextError};
+use pi_plugin::{InputStreamingBehavior, IsolatedMessageReceipt, PluginContextError};
 use pi_core::{AbortSignal, CustomMessageInput, Message};
 #[cfg(test)]
 use tokio::sync::watch;
@@ -257,8 +257,8 @@ impl Session {
     /// Generation-bound capabilities for host and plugin adapters.
     pub fn plugin_context(
         &self,
-        scope: pi_contract::PluginContextScope,
-    ) -> pi_contract::PluginContextHandle {
+        scope: pi_plugin::PluginContextScope,
+    ) -> pi_plugin::PluginContextHandle {
         self.current().plugin_context(scope)
     }
 
@@ -828,7 +828,7 @@ impl Session {
             {
                 Ok(crate::PromptOutcome::Queued { .. }) => {
                     return Ok(IsolatedMessageReceipt {
-                        accepted_as: pi_contract::IsolatedMessageDelivery::Steer,
+                        accepted_as: pi_plugin::IsolatedMessageDelivery::Steer,
                         turn_id: None,
                     });
                 }
@@ -848,7 +848,7 @@ impl Session {
                 .await;
         });
         Ok(IsolatedMessageReceipt {
-            accepted_as: pi_contract::IsolatedMessageDelivery::Mailbox,
+            accepted_as: pi_plugin::IsolatedMessageDelivery::Mailbox,
             turn_id: None,
         })
     }
@@ -857,7 +857,7 @@ impl Session {
     /// factory's [`crate::SessionGenerationFactory::allocate_new_session`] port.
     pub async fn new_session(
         &self,
-        options: pi_contract::NewSessionOptions,
+        options: pi_plugin::NewSessionOptions,
     ) -> Result<SessionReplacement, SessionManagerError> {
         self.replace(SessionReplacementRequest::New { options })
             .await
@@ -889,7 +889,7 @@ impl Session {
 
     pub(crate) async fn resume_prepared_session(
         &self,
-        publication: Box<dyn pi_contract::PreparedSessionSwitch>,
+        publication: Box<dyn pi_plugin::PreparedSessionSwitch>,
     ) -> Result<SessionReplacement, SessionManagerError> {
         let path = publication.path().to_path_buf();
         let log = publication

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pi_contract::{ModelsContext, NestedToolResult, SessionContext, ToolContext, ToolError};
+use pi_plugin::{ModelsContext, NestedToolResult, SessionContext, ToolContext, ToolError};
 use pi_core::{
     AbortSignal, ClassifierContext, ClassifierOptions, ImagesContext, ImagesOptions, ModelId,
     ModelType, ProviderId, ToolCallId, ToolResult, Usage,

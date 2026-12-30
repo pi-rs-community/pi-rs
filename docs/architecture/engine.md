@@ -5,7 +5,7 @@
 | Crate | Purpose |
 | --- | --- |
 | `crates/pi-core` | Foundational domain values (`Message`, `ContentBlock`, `StreamEvent`, `ToolSpec`, `ModelSpec`, `AbortSignal`, `Environment`, `frontmatter`, `glob_overrides`, `json::RawValue`) |
-| `crates/pi-contract` | Executable extension contracts (`Plugin`, `Tool`, `Command`, `ToolPresenter`, `Presentation` IR, `RegistriesBuilder`, `FrozenRegistries`, `PluginDriver`) |
+| `crates/pi-plugin` | Executable extension contracts (`Plugin`, `Tool`, `Command`, `ToolPresenter`, `Presentation` IR, `RegistriesBuilder`, `FrozenRegistries`, `PluginDriver`) |
 | `crates/pi-provider-core` | Provider trait & catalog SPI (`Provider`, `ProviderPlugin`, `HttpTransport`, `ReqwestTransport`, `ModelCatalogBuilder`, immutable `ModelRuntime`) |
 | `crates/pi-agent` | `AgentEngine` (`PiRuntime` alias), `PiRuntimeBuilder`, `StreamAssembler`, `Agent` turn loop, declarative permission policy, single-pass `ShellLexer`, and `InteractivePermissionGate` |
 | `crates/pi-shell` | Cross-platform shell process capture, process-tree signal handling, and bounded temp output logs |

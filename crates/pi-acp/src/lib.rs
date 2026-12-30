@@ -283,17 +283,17 @@ struct AcpObservationSync {
     slot: ObservationSyncSlot,
 }
 
-#[pi_contract::plugin]
-impl pi_contract::Plugin for AcpObservationSync {
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for AcpObservationSync {
     fn id(&self) -> pi_core::PluginId {
         pi_core::PluginId::new("acp-observation-sync")
     }
 
     async fn before_agent_start(
         &self,
-        context: pi_contract::AgentPluginContext,
-        _event: pi_contract::BeforeAgentStartEvent,
-    ) -> Result<pi_contract::BeforeAgentStartPatch, pi_contract::PluginError> {
+        context: pi_plugin::AgentPluginContext,
+        _event: pi_plugin::BeforeAgentStartEvent,
+    ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
         let sender = self
             .slot
             .lock()
@@ -309,7 +309,7 @@ impl pi_contract::Plugin for AcpObservationSync {
                 }
             }
         }
-        Ok(pi_contract::BeforeAgentStartPatch::default())
+        Ok(pi_plugin::BeforeAgentStartPatch::default())
     }
 }
 
@@ -1128,7 +1128,7 @@ fn pi_content_to_acp(content: &PiContentBlock) -> Option<acp::ContentBlock> {
 
 fn project_event(
     event: &AgentSessionEvent,
-    tool_origins: &HashMap<String, pi_contract::ToolOrigin>,
+    tool_origins: &HashMap<String, pi_plugin::ToolOrigin>,
 ) -> Option<acp::SessionUpdate> {
     match event {
         AgentSessionEvent::Agent(event) => match event.as_ref() {
@@ -1196,7 +1196,7 @@ fn project_event(
     }
 }
 
-fn tool_origins_for(generation: &GenerationHandle) -> HashMap<String, pi_contract::ToolOrigin> {
+fn tool_origins_for(generation: &GenerationHandle) -> HashMap<String, pi_plugin::ToolOrigin> {
     generation
         .catalog()
         .tool_infos()
@@ -1208,7 +1208,7 @@ fn tool_origins_for(generation: &GenerationHandle) -> HashMap<String, pi_contrac
 fn handle_observation_update(
     update: SessionUpdate,
     observation: &SessionObservation,
-    tool_origins: &mut HashMap<String, pi_contract::ToolOrigin>,
+    tool_origins: &mut HashMap<String, pi_plugin::ToolOrigin>,
     connection: &ConnectionTo<agent_client_protocol::Client>,
     session_id: &acp::SessionId,
     permissions_enabled: bool,
@@ -1252,7 +1252,7 @@ async fn poll_observation_now(
 
 async fn drain_observation(
     observation: &mut SessionObservation,
-    tool_origins: &mut HashMap<String, pi_contract::ToolOrigin>,
+    tool_origins: &mut HashMap<String, pi_plugin::ToolOrigin>,
     connection: &ConnectionTo<agent_client_protocol::Client>,
     session_id: &acp::SessionId,
     permissions_enabled: bool,
@@ -1286,7 +1286,7 @@ fn send_projected_event(
     session_id: &acp::SessionId,
     event: &AgentSessionEvent,
     permissions_enabled: bool,
-    tool_origins: &HashMap<String, pi_contract::ToolOrigin>,
+    tool_origins: &HashMap<String, pi_plugin::ToolOrigin>,
 ) -> agent_client_protocol::Result<()> {
     if let Some(mut update) = project_event(event, tool_origins) {
         if permissions_enabled && let acp::SessionUpdate::ToolCall(call) = &mut update {
@@ -1318,8 +1318,8 @@ fn raw_json_value(raw: &RawValue) -> Value {
     serde_json::from_str(raw.get()).expect("validated raw JSON deserializes as a value")
 }
 
-pub(crate) fn tool_kind(name: &str, origin: Option<pi_contract::ToolOrigin>) -> acp::ToolKind {
-    if origin == Some(pi_contract::ToolOrigin::Mcp) {
+pub(crate) fn tool_kind(name: &str, origin: Option<pi_plugin::ToolOrigin>) -> acp::ToolKind {
+    if origin == Some(pi_plugin::ToolOrigin::Mcp) {
         return acp::ToolKind::Fetch;
     }
     let name = name.to_ascii_lowercase();
@@ -1460,17 +1460,17 @@ mod tests {
             "list_mcp_resources",
         ] {
             assert_eq!(
-                tool_kind(mcp_tool, Some(pi_contract::ToolOrigin::Mcp)),
+                tool_kind(mcp_tool, Some(pi_plugin::ToolOrigin::Mcp)),
                 acp::ToolKind::Fetch,
                 "MCP tool {mcp_tool} must report ToolKind::Fetch"
             );
         }
         assert_eq!(
-            tool_kind("read", Some(pi_contract::ToolOrigin::Local)),
+            tool_kind("read", Some(pi_plugin::ToolOrigin::Local)),
             acp::ToolKind::Read
         );
         assert_eq!(
-            tool_kind("mcp__local_imposter", Some(pi_contract::ToolOrigin::Local)),
+            tool_kind("mcp__local_imposter", Some(pi_plugin::ToolOrigin::Local)),
             acp::ToolKind::Other
         );
     }
@@ -1729,7 +1729,7 @@ mod tests {
     async fn stale_generation_refreshes_during_prompt_and_updates_tool_origins() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        use pi_contract::{
+        use pi_plugin::{
             Plugin, RegisterContext, Tool, ToolContext, ToolDiscovery, ToolError, ToolOrigin,
             ToolUpdateSink,
         };
@@ -1773,13 +1773,13 @@ mod tests {
 
         struct RefreshedMcpToolPlugin;
 
-        #[pi_contract::plugin]
+        #[pi_plugin::plugin]
         impl Plugin for RefreshedMcpToolPlugin {
             fn id(&self) -> PluginId {
                 PluginId::new("refreshed-mcp-tool")
             }
 
-            fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+            fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
                 context.register_tool_with_discovery(
                     Arc::new(RemoteReadTool),
                     ToolDiscovery {

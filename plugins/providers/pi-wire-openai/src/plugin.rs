@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{ModelSpec, PluginId};
 use pi_provider_core::HttpTransport;
 use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
@@ -147,7 +147,7 @@ impl ProviderPlugin for OpenAiCodexPlugin {
         Some(Arc::new(OpenAiCodexAuthFlow))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(openai_codex_shared_models())?;
         Ok(())
@@ -163,7 +163,7 @@ impl ProviderPlugin for OpenAiCodexCatalogPlugin {
         PluginId::new("openai-codex-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_shared_models(openai_codex_shared_models())?;
         Ok(())
     }
@@ -217,7 +217,7 @@ impl ProviderPlugin for OpenAiCompatiblePlugin {
         PluginId::new(format!("{}-provider", self.provider.id()))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())
     }
 }
@@ -295,7 +295,7 @@ impl ProviderPlugin for OpenAiPlugin {
         PluginId::new("openai-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(openai_shared_models())?;
         Ok(())

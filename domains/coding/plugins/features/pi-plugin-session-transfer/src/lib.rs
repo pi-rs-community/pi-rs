@@ -10,7 +10,7 @@ use std::sync::Arc;
 use self::export::{export_html_file, export_jsonl_file, resolve_user_path};
 use self::import::{PreparedImport, stage_session_import};
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin,
     RegisterContext, SessionReplacement,
 };
@@ -36,13 +36,13 @@ impl Default for SessionTransferPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for SessionTransferPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("session-transfer")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_command(Arc::new(ExportCommand))?;
         context.register_command(Arc::new(ImportCommand))?;
         context.register_command(Arc::new(ShareCommand {
@@ -388,7 +388,7 @@ mod tests {
 
     use pi_agent::AgentOptions;
     use pi_agent::{PiRuntime, SystemPrompt};
-    use pi_contract::{PluginContext, PresentationMode};
+    use pi_plugin::{PluginContext, PresentationMode};
     use pi_core::{Message, UserMessage};
     use pi_session::{
         GenerationHandle, PiPluginContext, PluginContextBinding, PluginUiBridge,
@@ -429,35 +429,35 @@ mod tests {
         fn ui_command(
             &self,
             _owner: String,
-            _command: pi_contract::UiCommand,
+            _command: pi_plugin::UiCommand,
         ) -> Result<(), String> {
             Ok(())
         }
         async fn surface_exchange(
             &self,
-            frame: pi_contract::UiSurfaceFrame,
-        ) -> Result<pi_contract::UiSurfaceEvent, String> {
-            let pi_contract::UiNodeKind::Panel { title, child } = &frame.regions[0].root.kind
+            frame: pi_plugin::UiSurfaceFrame,
+        ) -> Result<pi_plugin::UiSurfaceEvent, String> {
+            let pi_plugin::UiNodeKind::Panel { title, child } = &frame.regions[0].root.kind
             else {
                 panic!("expected dialog panel");
             };
-            let pi_contract::UiNodeKind::Column { children, .. } = &child.kind else {
+            let pi_plugin::UiNodeKind::Column { children, .. } = &child.kind else {
                 panic!("expected dialog content");
             };
-            let pi_contract::UiNodeKind::Text { text: message, .. } = &children[0].kind else {
+            let pi_plugin::UiNodeKind::Text { text: message, .. } = &children[0].kind else {
                 panic!("expected confirmation description");
             };
             self.requests
                 .lock()
                 .unwrap()
                 .push((title.into(), message.into()));
-            Ok(pi_contract::UiSurfaceEvent::Interaction {
+            Ok(pi_plugin::UiSurfaceEvent::Interaction {
                 region_id: "dialog".into(),
                 node_id: "value".into(),
-                event: pi_contract::UiInteraction::Submit {
+                event: pi_plugin::UiInteraction::Submit {
                     value: raw_json_value(&(if self.answer { 0 } else { 1 })),
                 },
-                snapshot: pi_contract::UiSurfaceSnapshot::default(),
+                snapshot: pi_plugin::UiSurfaceSnapshot::default(),
                 revision: frame.revision,
             })
         }
@@ -509,7 +509,7 @@ mod tests {
 
     struct LifecyclePlugin(Arc<RecordingLifecycle>);
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for LifecyclePlugin {
         fn id(&self) -> PluginId {
             PluginId::new("transfer-test-lifecycle")
@@ -1194,7 +1194,7 @@ mod tests {
             .unwrap()
             .take()
             .expect("resume candidate was not retained by the generation binding");
-        let error = pi_contract::SessionContextAccess::set_session_name(
+        let error = pi_plugin::SessionContextAccess::set_session_name(
             candidate_context.as_ref(),
             "must stay retired".to_string(),
         )
@@ -1203,7 +1203,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                pi_contract::PluginContextError::Failed(message)
+                pi_plugin::PluginContextError::Failed(message)
                     if message.contains("session journal writer is permanently closed")
             ),
             "restoring the prepared inode must not revive its retained candidate: {error:?}"

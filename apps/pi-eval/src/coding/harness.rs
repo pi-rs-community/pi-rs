@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pi_coding::{Config, Pi};
-use pi_contract::PresentationMode;
+use pi_plugin::PresentationMode;
 use pi_eval::{ArtifactStore, EvalError, EvalRun, EvalRunContext, EvalRunner, PreparedEvalTarget};
 use pi_js_plugin::JsPluginHost;
 

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_channel_sdk::ThreadKey;
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use serde::{Deserialize, Serialize};
 
 use crate::{DaemonError, OutboxTarget, SignalExecutionPolicy};

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream;
-use pi_contract::{
+use pi_plugin::{
     Plugin, ProviderError, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_core::time::unix_timestamp_ms as now_ms;
@@ -357,7 +357,7 @@ impl ProviderPlugin for ScriptedProviderPlugin {
         PluginId::new("scripted-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())
     }
 }
@@ -388,13 +388,13 @@ impl TestToolsPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for TestToolsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("test-tools")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(EchoTool))?;
         context.register_tool(Arc::new(DelayTool {
             completions: Arc::clone(&self.completions),

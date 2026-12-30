@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
 use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message as WsMessage;

@@ -25,7 +25,7 @@ use pi::session::{
 use pi_agent::permissions::{
     InteractivePermissionController, OwnerPermissionMode, PermissionRuleSet,
 };
-use pi_contract::{PresentationMode, SessionExecutionOrigin};
+use pi_plugin::{PresentationMode, SessionExecutionOrigin};
 use pi_core::{ContentBlock, Message, ThinkingLevel};
 use pi_js_plugin::JsPluginHost;
 use pi_rpc::schema::RpcEventFrame;
@@ -1581,7 +1581,7 @@ impl CodingSessionPool {
                     value: json!({
                         "name": name,
                         "description": description,
-                        "source": pi_contract::CommandSource::Extension,
+                        "source": pi_plugin::CommandSource::Extension,
                         "sourceInfo": Value::Null,
                     }),
                 });
@@ -1602,28 +1602,28 @@ impl CodingSessionPool {
                 for template in prompts_plugin.templates() {
                     let source_info = template.source_info.clone().unwrap_or_else(|| {
                         match template.file_path() {
-                            Some(path) => pi_contract::CommandSourceInfo {
+                            Some(path) => pi_plugin::CommandSourceInfo {
                                 path: path.to_string_lossy().into_owned(),
                                 source: "local".to_owned(),
                                 scope: match template.source().map(|s| s.kind) {
                                     Some(pi::prompts::PromptTemplateSourceKind::Project) => {
-                                        pi_contract::CommandSourceScope::Project
+                                        pi_plugin::CommandSourceScope::Project
                                     }
                                     Some(pi::prompts::PromptTemplateSourceKind::User) => {
-                                        pi_contract::CommandSourceScope::User
+                                        pi_plugin::CommandSourceScope::User
                                     }
                                     Some(pi::prompts::PromptTemplateSourceKind::Additional)
-                                    | None => pi_contract::CommandSourceScope::Temporary,
+                                    | None => pi_plugin::CommandSourceScope::Temporary,
                                 },
-                                origin: pi_contract::CommandSourceOrigin::TopLevel,
+                                origin: pi_plugin::CommandSourceOrigin::TopLevel,
                                 base_dir: None,
                                 changelog_path: None,
                             },
-                            None => pi_contract::CommandSourceInfo {
+                            None => pi_plugin::CommandSourceInfo {
                                 path: String::new(),
                                 source: "inline".to_owned(),
-                                scope: pi_contract::CommandSourceScope::Temporary,
-                                origin: pi_contract::CommandSourceOrigin::TopLevel,
+                                scope: pi_plugin::CommandSourceScope::Temporary,
+                                origin: pi_plugin::CommandSourceOrigin::TopLevel,
                                 base_dir: None,
                                 changelog_path: None,
                             },
@@ -1635,7 +1635,7 @@ impl CodingSessionPool {
                         value: json!({
                             "name": template.name,
                             "description": template.description,
-                            "source": pi_contract::CommandSource::Prompt,
+                            "source": pi_plugin::CommandSource::Prompt,
                             "sourceInfo": source_info,
                         }),
                     });
@@ -1660,7 +1660,7 @@ impl CodingSessionPool {
                         value: json!({
                             "name": name,
                             "description": skill.description,
-                            "source": pi_contract::CommandSource::Skill,
+                            "source": pi_plugin::CommandSource::Skill,
                             "sourceInfo": source_info,
                         }),
                     });

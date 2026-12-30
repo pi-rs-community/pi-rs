@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, RegisterContext,
 };
 use pi_core::{
@@ -41,7 +41,7 @@ pub struct PromptPathEntry {
     pub path: PathBuf,
     pub kind: PromptTemplateSourceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_info: Option<pi_contract::CommandSourceInfo>,
+    pub source_info: Option<pi_plugin::CommandSourceInfo>,
     #[serde(default)]
     pub report_missing: bool,
     #[serde(default)]
@@ -68,7 +68,7 @@ impl PromptPathEntry {
         }
     }
 
-    pub fn with_source_info(mut self, source_info: pi_contract::CommandSourceInfo) -> Self {
+    pub fn with_source_info(mut self, source_info: pi_plugin::CommandSourceInfo) -> Self {
         self.source_info = Some(source_info);
         self
     }
@@ -185,7 +185,7 @@ pub struct PromptTemplate {
     pub content: String,
     pub origin: PromptTemplateOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_info: Option<pi_contract::CommandSourceInfo>,
+    pub source_info: Option<pi_plugin::CommandSourceInfo>,
 }
 
 impl PromptTemplate {
@@ -231,7 +231,7 @@ impl PromptTemplate {
         self
     }
 
-    pub fn with_source_info(mut self, source_info: pi_contract::CommandSourceInfo) -> Self {
+    pub fn with_source_info(mut self, source_info: pi_plugin::CommandSourceInfo) -> Self {
         self.source_info = Some(source_info);
         self
     }
@@ -469,40 +469,40 @@ impl Command for PromptTemplateCommand {
         }
     }
 
-    fn metadata(&self) -> Option<pi_contract::CommandMetadata> {
+    fn metadata(&self) -> Option<pi_plugin::CommandMetadata> {
         if let Some(source_info) = &self.template.source_info {
-            return Some(pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Prompt,
+            return Some(pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
                 source_info: source_info.clone(),
             });
         }
         let source_info = match &self.template.origin {
-            PromptTemplateOrigin::Inline => pi_contract::CommandSourceInfo {
+            PromptTemplateOrigin::Inline => pi_plugin::CommandSourceInfo {
                 path: String::new(),
                 source: "inline".to_string(),
-                scope: pi_contract::CommandSourceScope::Temporary,
-                origin: pi_contract::CommandSourceOrigin::TopLevel,
+                scope: pi_plugin::CommandSourceScope::Temporary,
+                origin: pi_plugin::CommandSourceOrigin::TopLevel,
                 base_dir: None,
                 changelog_path: None,
             },
-            PromptTemplateOrigin::File { path, source } => pi_contract::CommandSourceInfo {
+            PromptTemplateOrigin::File { path, source } => pi_plugin::CommandSourceInfo {
                 path: path.to_string_lossy().into_owned(),
                 source: "local".to_string(),
                 scope: match source.kind {
-                    PromptTemplateSourceKind::Project => pi_contract::CommandSourceScope::Project,
-                    PromptTemplateSourceKind::User => pi_contract::CommandSourceScope::User,
+                    PromptTemplateSourceKind::Project => pi_plugin::CommandSourceScope::Project,
+                    PromptTemplateSourceKind::User => pi_plugin::CommandSourceScope::User,
                     PromptTemplateSourceKind::Additional => {
-                        pi_contract::CommandSourceScope::Temporary
+                        pi_plugin::CommandSourceScope::Temporary
                     }
                 },
-                origin: pi_contract::CommandSourceOrigin::TopLevel,
+                origin: pi_plugin::CommandSourceOrigin::TopLevel,
                 base_dir: (!source.root.as_os_str().is_empty())
                     .then(|| base_dir_for_root(&source.root)),
                 changelog_path: None,
             },
         };
-        Some(pi_contract::CommandMetadata {
-            source: pi_contract::CommandSource::Prompt,
+        Some(pi_plugin::CommandMetadata {
+            source: pi_plugin::CommandSource::Prompt,
             source_info,
         })
     }
@@ -521,13 +521,13 @@ impl Command for PromptTemplateCommand {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for PromptTemplatesPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("prompt-templates")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for template in &self.templates {
             context.register_command(Arc::new(PromptTemplateCommand {
                 template: template.clone(),
@@ -765,7 +765,7 @@ fn load_template(
 fn load_template_with_source_info(
     path: &Path,
     source: &PromptTemplateSource,
-    source_info_template: Option<&pi_contract::CommandSourceInfo>,
+    source_info_template: Option<&pi_plugin::CommandSourceInfo>,
 ) -> Result<PromptTemplate, PromptTemplateDiagnostic> {
     let raw = std::fs::read_to_string(path).map_err(|error| {
         diagnostic(
@@ -1464,21 +1464,21 @@ mod tests {
         let mut opts = options(root.path());
         opts.sourced_paths = vec![
             PromptPathEntry::new(&pkg_file, PromptTemplateSourceKind::User).with_source_info(
-                pi_contract::CommandSourceInfo {
+                pi_plugin::CommandSourceInfo {
                     path: String::new(),
                     source: "npm:@acme/prompts".to_string(),
-                    scope: pi_contract::CommandSourceScope::User,
-                    origin: pi_contract::CommandSourceOrigin::Package,
+                    scope: pi_plugin::CommandSourceScope::User,
+                    origin: pi_plugin::CommandSourceOrigin::Package,
                     base_dir: Some(root.path().join("pkg").to_string_lossy().into_owned()),
                     changelog_path: None,
                 },
             ),
             PromptPathEntry::new(&cli_file, PromptTemplateSourceKind::Additional).with_source_info(
-                pi_contract::CommandSourceInfo {
+                pi_plugin::CommandSourceInfo {
                     path: String::new(),
                     source: "cli".to_string(),
-                    scope: pi_contract::CommandSourceScope::Temporary,
-                    origin: pi_contract::CommandSourceOrigin::TopLevel,
+                    scope: pi_plugin::CommandSourceScope::Temporary,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
                     base_dir: None,
                     changelog_path: None,
                 },
@@ -1493,15 +1493,15 @@ mod tests {
 
         let catalog = runtime.command_catalog();
         let release = catalog.iter().find(|e| e.spec.name == "release").unwrap();
-        assert_eq!(release.metadata.source, pi_contract::CommandSource::Prompt);
+        assert_eq!(release.metadata.source, pi_plugin::CommandSource::Prompt);
         assert_eq!(release.metadata.source_info.source, "npm:@acme/prompts");
         assert_eq!(
             release.metadata.source_info.scope,
-            pi_contract::CommandSourceScope::User
+            pi_plugin::CommandSourceScope::User
         );
         assert_eq!(
             release.metadata.source_info.origin,
-            pi_contract::CommandSourceOrigin::Package
+            pi_plugin::CommandSourceOrigin::Package
         );
         assert_eq!(
             release.metadata.source_info.path,
@@ -1516,11 +1516,11 @@ mod tests {
         assert_eq!(cli.metadata.source_info.source, "cli");
         assert_eq!(
             cli.metadata.source_info.scope,
-            pi_contract::CommandSourceScope::Temporary
+            pi_plugin::CommandSourceScope::Temporary
         );
         assert_eq!(
             cli.metadata.source_info.origin,
-            pi_contract::CommandSourceOrigin::TopLevel
+            pi_plugin::CommandSourceOrigin::TopLevel
         );
         assert_eq!(cli.metadata.source_info.path, cli_file.to_string_lossy());
         assert_eq!(

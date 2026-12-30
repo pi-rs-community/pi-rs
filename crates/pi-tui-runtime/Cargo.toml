@@ -19,7 +19,7 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 futures.workspace = true
 image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 pi-agent = { workspace = true, features = ["ratatui"] }
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-core.workspace = true
 pi-markdown.workspace = true
 pi-media.workspace = true

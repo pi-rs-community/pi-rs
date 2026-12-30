@@ -8,7 +8,7 @@ use crate::support::{
     with_file_mutation_queue,
 };
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink,
 };
@@ -38,12 +38,12 @@ impl ToolPresenter for EditPresenter {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for EditPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("edit-tool")
     }
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(EditTool))?;
         context.register_tool_presenter(Arc::new(EditPresenter));
         Ok(())

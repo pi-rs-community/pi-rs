@@ -1,4 +1,4 @@
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]

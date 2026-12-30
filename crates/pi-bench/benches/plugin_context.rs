@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
 };
 use pi_core::{
@@ -19,7 +19,7 @@ use pi_js_plugin::{
 use serde_json::Value;
 
 struct NoopContext(usize);
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for NoopContext {
     fn id(&self) -> PluginId {
         PluginId::new(format!("context-{}", self.0))

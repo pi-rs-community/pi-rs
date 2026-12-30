@@ -872,7 +872,7 @@ mod tests {
 
     use async_trait::async_trait;
     use pi_agent::PiRuntime;
-    use pi_contract::ProviderError;
+    use pi_plugin::ProviderError;
     use pi_core::{
         AbortSignal, ModelCost, ModelId, ModelPromptCache, ModelSpec, PluginId, ProviderId,
         ResponseMetadata, StopReason, StreamEvent, ThinkingLevel, Usage, UsageCost,
@@ -1058,7 +1058,7 @@ mod tests {
             PluginId::new("warming-test-provider")
         }
 
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_provider(Arc::clone(&self.0) as Arc<dyn Provider>)?;
             context.register_model(claude_spec(true))?;
             Ok(())
@@ -1207,7 +1207,7 @@ mod tests {
             fn id(&self) -> PluginId {
                 PluginId::new("tiny-prompt-provider")
             }
-            fn register(&self, ctx: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+            fn register(&self, ctx: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
                 ctx.register_provider(Arc::new(TinyPromptProvider))?;
                 ctx.register_model(claude_spec(true))?;
                 Ok(())

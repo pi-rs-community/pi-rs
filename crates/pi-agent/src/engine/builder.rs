@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use pi_contract::{Plugin, PluginContext, PrepareContext};
+use pi_plugin::{Plugin, PluginContext, PrepareContext};
 use pi_core::Environment;
 use pi_provider_core::ProviderPlugin;
 
@@ -114,7 +114,7 @@ pub struct PiRuntimeBuilder {
     supplemental_diagnostics: Vec<ResourceDiagnostic>,
     completion_retry_policy: Option<CompletionRetryPolicy>,
     plugin_context: Arc<dyn PluginContext>,
-    execution_origin: pi_contract::SessionExecutionOrigin,
+    execution_origin: pi_plugin::SessionExecutionOrigin,
     allowed_tools: Option<Vec<String>>,
     #[cfg(feature = "ratatui")]
     tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher,
@@ -137,8 +137,8 @@ impl PiRuntimeBuilder {
             system_prompt: None,
             supplemental_diagnostics: Vec::new(),
             completion_retry_policy: None,
-            plugin_context: Arc::new(pi_contract::UnavailablePluginContext),
-            execution_origin: pi_contract::SessionExecutionOrigin::User,
+            plugin_context: Arc::new(pi_plugin::UnavailablePluginContext),
+            execution_origin: pi_plugin::SessionExecutionOrigin::User,
             allowed_tools: None,
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
@@ -146,7 +146,7 @@ impl PiRuntimeBuilder {
     }
 
     /// Transient host provenance. Plugins decide which policies apply to it.
-    pub fn execution_origin(mut self, origin: pi_contract::SessionExecutionOrigin) -> Self {
+    pub fn execution_origin(mut self, origin: pi_plugin::SessionExecutionOrigin) -> Self {
         self.execution_origin = origin;
         self
     }

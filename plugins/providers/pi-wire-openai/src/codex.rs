@@ -8,7 +8,7 @@ use crate::responses::{
 };
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ProviderId, StreamEvent};
 use pi_provider_core::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderRequest,
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_contract::ProviderError;
+    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
     use serde_json::value::RawValue;
 

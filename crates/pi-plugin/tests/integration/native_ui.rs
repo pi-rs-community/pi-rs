@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use pi_core::json::parse_raw_value;
 use serde::Serialize;
 use serde_json::value::RawValue;

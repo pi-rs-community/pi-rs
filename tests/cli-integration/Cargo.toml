@@ -16,7 +16,7 @@ pi-channel-sdk.workspace = true
 pi-cli = { path = "../../apps/pi-cli" }
 pi-coding = { workspace = true, features = ["ratatui"] }
 pi-coding-tools.workspace = true
-pi-contract.workspace = true
+pi-plugin.workspace = true
 pi-core.workspace = true
 pi-daemon.workspace = true
 pi-daemon-store.workspace = true

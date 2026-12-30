@@ -728,20 +728,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "pi-contract"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-core",
- "pi-core",
- "pi-macros",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "pi-core"
 version = "0.1.0"
 dependencies = [
@@ -759,7 +745,7 @@ name = "pi-eval-native-provider-fixture"
 version = "0.1.0"
 dependencies = [
  "futures",
- "pi-contract",
+ "pi-plugin",
  "pi-plugin-manager",
  "pi-provider-core",
 ]
@@ -774,6 +760,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-plugin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures-core",
+ "pi-core",
+ "pi-macros",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "pi-plugin-abi"
 version = "0.1.0"
 
@@ -781,9 +781,9 @@ version = "0.1.0"
 name = "pi-plugin-manager"
 version = "0.1.0"
 dependencies = [
- "pi-contract",
  "pi-core",
  "pi-macros",
+ "pi-plugin",
  "pi-plugin-abi",
  "pi-provider-core",
  "schemars",
@@ -807,9 +807,9 @@ dependencies = [
  "futures-core",
  "httpdate",
  "memchr",
- "pi-contract",
  "pi-core",
  "pi-macros",
+ "pi-plugin",
  "reqwest",
  "rustls",
  "serde",

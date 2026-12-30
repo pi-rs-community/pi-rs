@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use pi_contract::{ToolDiscovery, ToolInfo, ToolNamespace};
+use pi_plugin::{ToolDiscovery, ToolInfo, ToolNamespace};
 use pi_core::{ToolExecutionMode, ToolReplay, ToolSpec};
 use pi_plugin_tool_search::{
     Bm25Corpus, Bm25Ranker, ToolSearchDocument, create_tool_search_document,
@@ -253,7 +253,7 @@ fn namespace_matches(namespace: &ToolNamespace, query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_contract::ToolDiscovery;
+    use pi_plugin::ToolDiscovery;
     use pi_core::{ToolExecutionMode, ToolSpec};
 
     fn tool(name: &str, description: &str) -> ToolInfo {

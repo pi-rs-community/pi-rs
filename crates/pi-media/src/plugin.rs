@@ -1,7 +1,7 @@
 //! Domain-neutral policy hook that converts and resizes images returned by tools
 //! to match the active model's inline image limits.
 
-use pi_contract::{AgentPluginContext, Plugin, PluginError, ToolResultEvent, ToolResultPatch};
+use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolResultEvent, ToolResultPatch};
 use pi_core::{ContentBlock, PluginId};
 
 use crate::image::{ImagePolicy, is_image_pre_normalized, normalize_tool_result_images};
@@ -34,7 +34,7 @@ impl ToolResultImageNormalizer {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ToolResultImageNormalizer {
     fn id(&self) -> PluginId {
         self.plugin_id.clone()
@@ -110,7 +110,7 @@ impl Plugin for ToolResultImageNormalizer {
 #[cfg(test)]
 mod tests {
     use base64::Engine as _;
-    use pi_contract::{AgentHook, AgentHookInterests};
+    use pi_plugin::{AgentHook, AgentHookInterests};
 
     use super::*;
     use crate::image::process_image;

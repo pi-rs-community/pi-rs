@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::{
+use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, PluginContext,
     PresentationMode, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
@@ -482,13 +482,13 @@ impl Tool for EchoTool {
 
 struct EchoToolPlugin;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for EchoToolPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("echo-tool-plugin")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(EchoTool))?;
         Ok(())
     }
@@ -619,13 +619,13 @@ struct CheckpointPlugin {
     saw_durable_after_await: Arc<AtomicBool>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for CheckpointPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("checkpoint-plugin")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_command(Arc::new(CheckpointCommand {
             controller: self.controller.clone(),
             after_append: Arc::clone(&self.after_append),
@@ -719,7 +719,7 @@ struct SharedTurnEndGate {
     release: Arc<tokio::sync::Notify>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for SharedTurnEndGate {
     fn id(&self) -> PluginId {
         PluginId::new("shared-turn-end-gate")
@@ -727,14 +727,14 @@ impl Plugin for SharedTurnEndGate {
 
     async fn turn_end(
         &self,
-        _context: pi_contract::AgentPluginContext,
-        _event: pi_contract::TurnEndEvent,
-    ) -> Result<pi_contract::BoundaryResult, pi_contract::PluginError> {
+        _context: pi_plugin::AgentPluginContext,
+        _event: pi_plugin::TurnEndEvent,
+    ) -> Result<pi_plugin::BoundaryResult, pi_plugin::PluginError> {
         if self.armed.swap(false, Ordering::AcqRel) {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        Ok(pi_contract::BoundaryResult::default())
+        Ok(pi_plugin::BoundaryResult::default())
     }
 }
 
@@ -1301,13 +1301,13 @@ struct ReplayToolsPlugin {
     tools: Vec<Arc<dyn Tool>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ReplayToolsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("replay-tools-plugin")
     }
 
-    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, registry: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for tool in &self.tools {
             registry.register_tool(Arc::clone(tool))?;
         }

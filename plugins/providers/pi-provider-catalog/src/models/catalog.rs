@@ -69,7 +69,7 @@ pub(crate) fn builtin_compiled_specialized()
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use pi_contract::{RegistriesBuilder, Result};
+    use pi_plugin::{RegistriesBuilder, Result};
     use pi_core::{
         AbortHandle, AnyModelSpec, ClassifierContext, ClassifierOptions, ContentBlock,
         ImagesContext, ImagesOptions, ModelSpec, ModelType, PluginId, TextContent,

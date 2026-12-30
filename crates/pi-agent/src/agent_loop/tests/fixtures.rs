@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginError, RegisterContext,
     RegistriesBuilder, Tool, ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolResultEvent,
     ToolResultPatch, ToolUpdateSink,
@@ -388,13 +388,13 @@ impl TestLoop {
 
 struct ToolsPlugin(Vec<Arc<dyn Tool>>);
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ToolsPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("agent-loop-test-tools")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for tool in &self.0 {
             context.register_tool(tool.clone())?;
         }
@@ -413,7 +413,7 @@ pub struct Hooks {
     pub after: Option<Box<AfterToolHook>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for Hooks {
     fn id(&self) -> PluginId {
         PluginId::new("agent-loop-test-hooks")

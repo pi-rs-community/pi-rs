@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pi_contract::{
+use pi_plugin::{
     EphemeralSessionOutcome, EphemeralSessionRequest, ModelsContext, SessionContext, UiContext,
 };
 use pi_core::{AbortSignal, Message, UserMessage};
@@ -147,15 +147,15 @@ pub(crate) async fn finish_review(
     let summary = action_summary_with_mode(&outcome.messages, config.memory_notifications);
     if !summary.is_empty()
         && let Err(err) = ui.notify(
-            pi_contract::NoticeLevel::Info,
+            pi_plugin::NoticeLevel::Info,
             format!("💾 Self-improvement review: {summary}"),
         )
     {
         errors.push(format!("review notification failed: {err}"));
     }
     match &outcome.status {
-        pi_contract::EphemeralSessionStatus::Failed(err) => errors.push(err.clone()),
-        pi_contract::EphemeralSessionStatus::TimedOut => {
+        pi_plugin::EphemeralSessionStatus::Failed(err) => errors.push(err.clone()),
+        pi_plugin::EphemeralSessionStatus::TimedOut => {
             errors.push("Review timed out; completed writes are retained.".into())
         }
         _ => {}
@@ -166,7 +166,7 @@ pub(crate) async fn finish_review(
 fn compaction_options(
     model: &pi_core::ModelSpec,
     tuning: &crate::hermes::config::CompactionConfig,
-) -> Option<pi_contract::EphemeralCompactionOptions> {
+) -> Option<pi_plugin::EphemeralCompactionOptions> {
     let window = model.context_window;
     if window < 2 {
         return None;
@@ -197,7 +197,7 @@ fn compaction_options(
         } else {
             model.max_tokens
         });
-    Some(pi_contract::EphemeralCompactionOptions {
+    Some(pi_plugin::EphemeralCompactionOptions {
         threshold_tokens: threshold.max(1),
         retained_head_messages: tuning.protect_first,
         retained_tail_messages: tuning.protect_last,

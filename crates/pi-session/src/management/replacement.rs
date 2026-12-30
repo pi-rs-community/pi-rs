@@ -93,7 +93,7 @@ pub(crate) enum ResolvedSessionTransition {
         locator: String,
         storage_key: String,
         log: Option<SessionStore>,
-        publication: Option<Box<dyn pi_contract::PreparedSessionSwitch>>,
+        publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
     Fork {
         entry_id: String,
@@ -1017,7 +1017,7 @@ impl SessionSlot {
         target: SessionTarget,
         events: SessionReplacementEvents,
         initial_state: Option<SessionInitialState>,
-        publication: Option<Box<dyn pi_contract::PreparedSessionSwitch>>,
+        publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
         idle_only: bool,
     ) -> Result<(), SessionError> {
         let session_transition = if idle_only {

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use pi_contract::{ActivitySnapshot, ActivityStatus};
+use pi_plugin::{ActivitySnapshot, ActivityStatus};
 use pi_tui_sdk::{TuiLifecycleEvent, TuiOverlayLauncher, TuiResetReason};
 
 use crate::config::{StarlineConfig, StarlineSegment};

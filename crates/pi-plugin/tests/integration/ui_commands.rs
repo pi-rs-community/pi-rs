@@ -1,4 +1,4 @@
-use pi_contract::UiCommand;
+use pi_plugin::UiCommand;
 use serde::Deserialize;
 use serde_json::Value;
 

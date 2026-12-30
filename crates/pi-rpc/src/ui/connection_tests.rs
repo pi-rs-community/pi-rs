@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::{
+use pi_plugin::{
     Plugin, PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
 };
 use pi_core::PluginId;
@@ -47,7 +47,7 @@ struct StartupBurst {
     count: usize,
     shutdown: Option<Arc<Notify>>,
 }
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for StartupBurst {
     fn id(&self) -> PluginId {
         PluginId::new("startup-burst")
@@ -93,7 +93,7 @@ async fn managed_with_turns(
         let shutdown = shutdown.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_contract::PresentationMode::Rpc,
+                pi_plugin::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
             let runtime = PiRuntime::builder()
@@ -136,7 +136,7 @@ async fn record(reader: &mut BufReader<DuplexStream>) -> Value {
 #[tokio::test]
 async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
     struct Failing;
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for Failing {
         fn id(&self) -> PluginId {
             PluginId::new("bad-extension")
@@ -155,7 +155,7 @@ async fn startup_hook_failure_is_published_once_before_later_hooks_continue() {
         let bridge = bridge.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_contract::PresentationMode::Rpc,
+                pi_plugin::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
             let runtime = PiRuntime::builder()
@@ -533,7 +533,7 @@ async fn replacement_tail(cancel: bool) {
         entered: Arc<Notify>,
         release: Arc<Notify>,
     }
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for ShutdownPause {
         fn id(&self) -> PluginId {
             PluginId::new("shutdown-pause")
@@ -570,7 +570,7 @@ async fn replacement_tail(cancel: bool) {
         let shutdown_plugin = shutdown_plugin.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_contract::PresentationMode::Rpc,
+                pi_plugin::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
             let runtime = PiRuntime::builder()
@@ -756,9 +756,9 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
     struct BackgroundQuestion {
         starts: Arc<std::sync::atomic::AtomicUsize>,
         replaced: Arc<Notify>,
-        answer: tokio::sync::mpsc::UnboundedSender<Result<bool, pi_contract::PluginContextError>>,
+        answer: tokio::sync::mpsc::UnboundedSender<Result<bool, pi_plugin::PluginContextError>>,
     }
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for BackgroundQuestion {
         fn id(&self) -> PluginId {
             PluginId::new("background-question")
@@ -811,7 +811,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
         async move {
             let context = Arc::new(
                 pi_session::PiPluginContext::new(
-                    pi_contract::PresentationMode::Rpc,
+                    pi_plugin::PresentationMode::Rpc,
                     pi_session::PluginContextBinding::new(),
                 )
                 .with_ui_bridge(bridge.clone()),
@@ -886,7 +886,7 @@ async fn pending_ui_and_agent_writer_ack_retire_together_without_losing_the_old_
             .await
             .unwrap()
             .unwrap(),
-        Err(pi_contract::PluginContextError::Retired)
+        Err(pi_plugin::PluginContextError::Retired)
     ));
     assert!(old.is_closed());
     assert!(bridge.state.lock().unwrap().pending.is_empty());
@@ -1101,7 +1101,7 @@ async fn get_state_projects_workspace_metadata_when_present() {
         let bridge = bridge.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_contract::PresentationMode::Rpc,
+                pi_plugin::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
             let runtime = PiRuntime::builder()
@@ -1186,7 +1186,7 @@ async fn get_session_inspect_projects_prompt_sections_tools_and_inventory() {
         let bridge = bridge.clone();
         async move {
             let context = Arc::new(pi_session::PiPluginContext::new(
-                pi_contract::PresentationMode::Rpc,
+                pi_plugin::PresentationMode::Rpc,
                 pi_session::PluginContextBinding::new(),
             ));
             let prompt = pi_agent::SystemPrompt::dynamic(|_env: &pi_core::Environment| {
@@ -1312,7 +1312,7 @@ async fn rpc_bash_command_is_gated_by_permission_controller() {
     struct StubShell {
         executed: Arc<Mutex<Vec<String>>>,
     }
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for StubShell {
         fn id(&self) -> PluginId {
             PluginId::new("stub-shell")
@@ -1320,11 +1320,11 @@ async fn rpc_bash_command_is_gated_by_permission_controller() {
         async fn user_bash(
             &self,
             _: &SessionPluginContext,
-            event: &pi_contract::UserBashEvent,
-        ) -> Result<Option<pi_contract::UserBashOverride>, PluginError> {
+            event: &pi_plugin::UserBashEvent,
+        ) -> Result<Option<pi_plugin::UserBashOverride>, PluginError> {
             self.executed.lock().unwrap().push(event.command.clone());
-            Ok(Some(pi_contract::UserBashOverride::Result(
-                pi_contract::UserBashResult {
+            Ok(Some(pi_plugin::UserBashOverride::Result(
+                pi_plugin::UserBashResult {
                     output: format!("ran: {}", event.command),
                     exit_code: Some(0),
                     cancelled: false,
@@ -1346,7 +1346,7 @@ async fn rpc_bash_command_is_gated_by_permission_controller() {
         async move {
             let context = Arc::new(
                 pi_session::PiPluginContext::new(
-                    pi_contract::PresentationMode::Rpc,
+                    pi_plugin::PresentationMode::Rpc,
                     pi_session::PluginContextBinding::new(),
                 )
                 .with_ui_bridge(bridge.clone()),
@@ -1568,7 +1568,7 @@ async fn prompt_sticky_overrides_apply_permission_model_thinking_and_persist() {
         fn register(
             &self,
             context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+        ) -> pi_plugin::Result<()> {
             let mut spec = pi_core::ModelSpec::new("alt", "pro", "Alt Pro", "scripted");
             spec.reasoning = true;
             context.register_provider(self.0.clone())?;

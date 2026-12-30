@@ -106,7 +106,7 @@ pub mod anthropic {
             PluginId::new("anthropic-custom-endpoint-provider")
         }
 
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_provider(Arc::clone(&self.provider))
         }
     }
@@ -264,7 +264,7 @@ pub mod openai {
             PluginId::new("openai-provider")
         }
 
-        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_provider(Arc::clone(&self.provider))?;
             for model in openai_models() {
                 context.register_model(model)?;

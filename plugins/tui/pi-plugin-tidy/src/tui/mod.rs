@@ -50,7 +50,7 @@ impl TuiCopyFilter for TidyCopyFilter {
 }
 
 impl TuiPlugin for TidyPlugin {
-    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
         let launcher = ctx.overlay_launcher();
         if launcher.is_available() {
             self.ui_state.mark_tui_active();

@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
-use pi_contract::{ProviderError, RegistriesBuilder};
+use pi_plugin::{ProviderError, RegistriesBuilder};
 use pi_core::{AbortHandle, AbortSignal, AnyModelSpec, ModelCallStopReason, ModelType};
 use pi_provider_catalog::models::{ModelsPlugin, ModelsPluginOptions};
 use pi_provider_core::ProviderCallContext;

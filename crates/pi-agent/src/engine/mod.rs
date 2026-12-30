@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use futures::StreamExt;
-use pi_contract::{
+use pi_plugin::{
     AgentHook, AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec,
     ContextParts, InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
     PluginContextScope, PluginDiagnostic, ProviderError,
@@ -369,20 +369,20 @@ impl AgentEngine {
         &self.env
     }
 
-    pub fn execution_origin(&self) -> pi_contract::SessionExecutionOrigin {
+    pub fn execution_origin(&self) -> pi_plugin::SessionExecutionOrigin {
         self.blueprint.execution_origin
     }
 
     /// The immutable unified plugin set used by this generation's Agent and Session hooks.
-    pub fn plugin_driver(&self) -> Arc<pi_contract::PluginDriver> {
+    pub fn plugin_driver(&self) -> Arc<pi_plugin::PluginDriver> {
         Arc::clone(self.current_generation().agent.plugins())
     }
 
     /// Observe failures from both executable hook families in this generation.
     pub fn observe_plugin_diagnostics(
         &self,
-        observer: pi_contract::PluginDiagnosticObserver,
-    ) -> Vec<pi_contract::PluginDiagnosticSubscription> {
+        observer: pi_plugin::PluginDiagnosticObserver,
+    ) -> Vec<pi_plugin::PluginDiagnosticSubscription> {
         let generation = self.current_generation();
         vec![
             generation
@@ -424,11 +424,11 @@ impl AgentEngine {
         self.current_generation().agent.registries().model_specs()
     }
 
-    pub fn presenters(&self) -> Arc<pi_contract::PresentationRegistry> {
+    pub fn presenters(&self) -> Arc<pi_plugin::PresentationRegistry> {
         self.current_generation().agent.registries().presenters()
     }
 
-    pub fn registries(&self) -> Arc<pi_contract::FrozenRegistries> {
+    pub fn registries(&self) -> Arc<pi_plugin::FrozenRegistries> {
         Arc::clone(self.current_generation().agent.registries())
     }
 
@@ -542,14 +542,14 @@ impl AgentEngine {
         self.current_generation().agent.registries().command_specs()
     }
 
-    pub fn command_completions(&self) -> Vec<pi_contract::CommandCompletions> {
+    pub fn command_completions(&self) -> Vec<pi_plugin::CommandCompletions> {
         self.current_generation()
             .agent
             .registries()
             .command_completions()
     }
 
-    pub fn command_catalog(&self) -> Vec<pi_contract::CommandCatalogEntry> {
+    pub fn command_catalog(&self) -> Vec<pi_plugin::CommandCatalogEntry> {
         self.current_generation()
             .agent
             .registries()
@@ -563,7 +563,7 @@ impl AgentEngine {
             .all_tool_specs()
     }
 
-    pub fn tool_infos(&self) -> Vec<pi_contract::ToolInfo> {
+    pub fn tool_infos(&self) -> Vec<pi_plugin::ToolInfo> {
         self.current_generation().agent.registries().tool_infos()
     }
 
@@ -693,7 +693,7 @@ impl AgentEngine {
         let context =
             CommandContext::with_plugin_context(signal, runtime.plugins().command_context_parts());
         let args = arguments.to_string();
-        pi_contract::catch_async_unwind(|| command.execute(context, args))
+        pi_plugin::catch_async_unwind(|| command.execute(context, args))
             .await
             .map_err(|panic_msg| RuntimeError::Command {
                 command: name.to_string(),

@@ -17,7 +17,7 @@ mod tool;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pi_contract::{Plugin, RegisterContext};
+use pi_plugin::{Plugin, RegisterContext};
 use pi_core::PluginId;
 
 pub use index::{
@@ -58,13 +58,13 @@ impl SessionSearchPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for SessionSearchPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(SESSION_SEARCH_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(SessionSearchTool::new(Arc::clone(&self.index))))?;
         context.register_tool_presenter(Arc::new(SessionSearchPresenter));
         Ok(())

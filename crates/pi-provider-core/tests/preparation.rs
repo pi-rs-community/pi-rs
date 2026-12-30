@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use pi_provider_core::{ProviderPlugin, ProviderPluginDriver};
 
 struct ConfiguredProviderPlugin(String);

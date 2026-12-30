@@ -1,15 +1,15 @@
 use super::*;
 
 struct Catalog(Vec<ToolSpec>);
-impl pi_contract::SessionContextAccess for Catalog {
-    fn all_tools(&self) -> pi_contract::PluginContextResult<Vec<ToolSpec>> {
+impl pi_plugin::SessionContextAccess for Catalog {
+    fn all_tools(&self) -> pi_plugin::PluginContextResult<Vec<ToolSpec>> {
         Ok(self.0.clone())
     }
 }
-impl pi_contract::ModelsContextAccess for Catalog {}
-impl pi_contract::UiContextAccess for Catalog {}
+impl pi_plugin::ModelsContextAccess for Catalog {}
+impl pi_plugin::UiContextAccess for Catalog {}
 
-fn host_context(pool: &McpToolSet) -> (pi_contract::PluginContextEpoch, ToolContext) {
+fn host_context(pool: &McpToolSet) -> (pi_plugin::PluginContextEpoch, ToolContext) {
     let mut specs = pool
         .inner
         .tools
@@ -17,7 +17,7 @@ fn host_context(pool: &McpToolSet) -> (pi_contract::PluginContextEpoch, ToolCont
         .map(|tool| tool.spec())
         .collect::<Vec<_>>();
     specs.extend(pool.inner.resource_tools.iter().map(|tool| tool.spec()));
-    let epoch = pi_contract::PluginContextEpoch::new(Arc::new(Catalog(specs)));
+    let epoch = pi_plugin::PluginContextEpoch::new(Arc::new(Catalog(specs)));
     let (_, signal) = pi_core::AbortHandle::new();
     let context =
         ToolContext::with_plugin_context(signal, epoch.context()).with_run_id("frozen-run".into());
@@ -37,7 +37,7 @@ async fn nested_execution_remains_valid_with_empty_nested_catalog() {
         .iter()
         .find(|tool| tool.remote_name == "echo")
         .unwrap();
-    let (_, registry) = pi_contract::RegistriesBuilder::new()
+    let (_, registry) = pi_plugin::RegistriesBuilder::new()
         .register_plugins(vec![pool.plugin()])
         .unwrap();
     let scoped =
@@ -61,7 +61,7 @@ async fn retired_host_context_cannot_rebind_a_newly_granted_same_spec() {
     let (owner, _source, pool) = fixture.prepare().await;
     let (epoch, retired) = host_context(&pool);
     epoch.retire();
-    let (_, registry) = pi_contract::RegistriesBuilder::new()
+    let (_, registry) = pi_plugin::RegistriesBuilder::new()
         .register_plugins(vec![pool.plugin()])
         .unwrap();
     let original = pool
@@ -145,12 +145,12 @@ async fn explicit_closed_connection_keeps_existing_disconnect_diagnostic() {
 async fn ephemeral_context_uses_scoped_grants_without_parent_capabilities() {
     let fixture = Fixture::new(false).await;
     let (owner, _source, pool) = fixture.prepare().await;
-    let epoch = pi_contract::PluginContextEpoch::unavailable();
+    let epoch = pi_plugin::PluginContextEpoch::unavailable();
     let context = ToolContext::with_plugin_context(pi_core::AbortHandle::new().1, epoch.context())
         .with_run_id("ephemeral-run".into());
     assert!(matches!(
         context.session.tools(),
-        Err(pi_contract::PluginContextError::Unbound)
+        Err(pi_plugin::PluginContextError::Unbound)
     ));
     let name = pool
         .inner
@@ -160,7 +160,7 @@ async fn ephemeral_context_uses_scoped_grants_without_parent_capabilities() {
         .unwrap()
         .spec()
         .name;
-    let (_, registry) = pi_contract::RegistriesBuilder::new()
+    let (_, registry) = pi_plugin::RegistriesBuilder::new()
         .register_plugins(vec![pool.plugin()])
         .unwrap();
     let denied = registry.scope_tool_execution(&[], "ephemeral deny");
@@ -222,7 +222,7 @@ async fn ephemeral_context_cannot_bypass_retired_generation_or_missing_host_inve
     let error = invoke(&pool, "echo", context.clone()).await.unwrap_err();
     assert!(error.to_string().contains("retired"));
     assert_eq!(fixture.calls(), 0);
-    let empty = pi_contract::PluginContextEpoch::new(Arc::new(Catalog(vec![])));
+    let empty = pi_plugin::PluginContextEpoch::new(Arc::new(Catalog(vec![])));
     let missing = ToolContext::with_plugin_context(pi_core::AbortHandle::new().1, empty.context())
         .with_run_id("host-run".into());
     let error = invoke(&next_pool, "echo", missing).await.unwrap_err();

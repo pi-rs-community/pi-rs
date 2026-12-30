@@ -1,4 +1,4 @@
-//! Generic frontend renderer for [`pi_contract::Presentation`] IR and [`pi_contract::ActivitySnapshot`]s.
+//! Generic frontend renderer for [`pi_plugin::Presentation`] IR and [`pi_plugin::ActivitySnapshot`]s.
 //!
 //! Zero plugin-specific or subagent-specific hardcoding lives here: any feature plugin or
 //! third-party presenter middleware emits pure semantic [`Presentation`] values and background
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pi_contract::{
+use pi_plugin::{
     ActivityId, ActivityLookup, ActivitySnapshot, FrameStyle, Presentation, PresentationDensity,
     PresentationIconSet, PresentationPreferences, StatusIcon, TreeNode, ViewBlock, ViewLine,
 };
@@ -529,7 +529,7 @@ pub fn render_presentation_with_scroll(
 
 fn render_rail_presentation(
     doc: &Presentation,
-    rail_color: &pi_contract::StyleColor,
+    rail_color: &pi_plugin::StyleColor,
     ctx: &PresentationRenderCtx<'_>,
     scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
@@ -631,7 +631,7 @@ fn render_rail_presentation(
 
 fn render_boxed_presentation(
     doc: &Presentation,
-    bg: Option<&pi_contract::StyleColor>,
+    bg: Option<&pi_plugin::StyleColor>,
     ctx: &PresentationRenderCtx<'_>,
     scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {
@@ -745,7 +745,7 @@ fn render_plain_presentation(
 fn render_bordered_presentation(
     doc: &Presentation,
     title: Option<&str>,
-    border_color: &pi_contract::StyleColor,
+    border_color: &pi_plugin::StyleColor,
     ctx: &PresentationRenderCtx<'_>,
     scroll: Option<StockScrollViewportSpec>,
 ) -> RenderedTranscriptItem {

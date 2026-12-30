@@ -7,7 +7,7 @@ use crate::support::{
     snapshot_and_atomic_replace, spec,
 };
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink,
 };
@@ -67,12 +67,12 @@ struct Resolved {
     lines: Vec<String>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for HashlineEditPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("hashline-edit-tool")
     }
-    fn register(&self, c: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, c: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         c.register_tool(Arc::new(HashlineEditTool))?;
         c.register_tool_presenter(Arc::new(HashlineEditPresenter));
         Ok(())

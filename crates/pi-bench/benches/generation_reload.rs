@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pi_agent::{PiRuntime, PiRuntimeBuilder};
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
-use pi_contract::Plugin;
+use pi_plugin::Plugin;
 use pi_core::PluginId;
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -59,7 +59,7 @@ struct BenchPlugin {
     id: String,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for BenchPlugin {
     fn id(&self) -> PluginId {
         PluginId::new(self.id.clone())

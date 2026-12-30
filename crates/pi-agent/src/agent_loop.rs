@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderError};
+use pi_plugin::{FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderError};
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, AgentContext, AgentEvent, AssistantMessage, ContentBlock, DetachHandle, Message,
@@ -59,7 +59,7 @@ pub enum AgentLoopError {
 
 #[derive(Debug, Clone)]
 pub struct AgentLoopConfig {
-    pub prompt_state: Option<pi_contract::RunSystemPrompt>,
+    pub prompt_state: Option<pi_plugin::RunSystemPrompt>,
     /// Overrides the runtime's configured default for this run.
     pub stream_fn: Option<StreamFn>,
     pub convert_to_llm: ConvertToLlm,
@@ -129,7 +129,7 @@ pub trait AgentTurnControl: Send + Sync {
     async fn dispatch_turn_end(
         &self,
         _run_id: RunId,
-        _event: pi_contract::TurnEndEvent,
+        _event: pi_plugin::TurnEndEvent,
         _signal: AbortSignal,
     ) -> Result<bool, AgentTurnControlError> {
         Ok(false)
@@ -1038,11 +1038,11 @@ async fn stream_assistant_response(
     let provider_plugins = Arc::clone(&services.provider_plugins);
     let events = Arc::clone(&services.events);
 
-    let mut request_messages = if plugins.has_hooks(pi_contract::AgentHook::Context) {
+    let mut request_messages = if plugins.has_hooks(pi_plugin::AgentHook::Context) {
         let hook_span = services.telemetry.start_span::<HookSpan>(HookStart {
             lane_name: "main".to_string(),
             operation_id: Some(run_id.to_string()),
-            name: pi_contract::AgentHook::Context.as_str().to_string(),
+            name: pi_plugin::AgentHook::Context.as_str().to_string(),
             registration_id: None,
         });
         let res = plugins
@@ -1762,7 +1762,7 @@ async fn poll_deferred_until_settled(
         let elapsed_ms = u64::try_from(poll_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         match poll_result {
-            Err(pi_contract::ProviderError::Aborted) => {
+            Err(pi_plugin::ProviderError::Aborted) => {
                 cancel_deferred_best_effort(
                     provider.as_ref(),
                     &model_spec,
@@ -1818,9 +1818,9 @@ async fn poll_deferred_until_settled(
                 let err_text = error.to_string();
                 // Classify the provider's own text, not the Rust diagnostic prefix.
                 let provider_text = match &error {
-                    pi_contract::ProviderError::Failure(text)
-                    | pi_contract::ProviderError::Protocol(text) => text.as_str(),
-                    pi_contract::ProviderError::Aborted => err_text.as_str(),
+                    pi_plugin::ProviderError::Failure(text)
+                    | pi_plugin::ProviderError::Protocol(text) => text.as_str(),
+                    pi_plugin::ProviderError::Aborted => err_text.as_str(),
                 };
                 if transient_retries < MAX_TRANSIENT_POLL_RETRIES
                     && provider.classify_error(provider_text)

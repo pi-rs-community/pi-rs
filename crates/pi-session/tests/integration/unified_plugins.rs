@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     PluginId, PrepareContext, PrepareError, RegisterContext, SessionHook, SessionInfoChangedEvent,
     SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
@@ -48,7 +48,7 @@ impl UnifiedPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for UnifiedPlugin {
     type Options = Options;
 
@@ -90,7 +90,7 @@ impl Plugin for UnifiedPlugin {
         PluginId::new("unified-fixture")
     }
 
-    fn register(&self, _: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, _: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         self.record("register");
         Ok(())
     }

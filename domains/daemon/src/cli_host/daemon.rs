@@ -24,7 +24,7 @@ use pi_channel_sdk::{
     ThreadKey,
 };
 use pi_coding::{CodingHostContext, WorkspaceSpec, attach_coding_environment};
-use pi_contract::{AbortHandle, PrepareContext, PrepareError};
+use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_core::Environment;
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
@@ -1689,7 +1689,7 @@ async fn run_single_daemon_worker(
     remote: RemoteStartOptions,
     js_host: Option<Arc<dyn pi_js_plugin::JsPluginHost>>,
     active_engine_stop: Arc<Mutex<Option<AbortHandle>>>,
-    supervisor_signal: pi_contract::AbortSignal,
+    supervisor_signal: pi_plugin::AbortSignal,
     shared_log_writer: Arc<Mutex<Option<Arc<DaemonLogWriter>>>>,
 ) -> Result<(), DaemonError> {
     let agent_dir = config.agent_dir.clone();

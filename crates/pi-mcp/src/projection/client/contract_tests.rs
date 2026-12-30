@@ -403,7 +403,7 @@ async fn collision_names_remain_stable_when_list_order_or_exposure_changes() {
             .into_iter()
             .map(|tool| (tool.remote_name, tool.name))
             .collect();
-        let (_, registries) = pi_contract::RegistriesBuilder::new()
+        let (_, registries) = pi_plugin::RegistriesBuilder::new()
             .register_plugins(vec![pool.plugin()])
             .unwrap();
         if hide {

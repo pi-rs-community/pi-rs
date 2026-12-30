@@ -5,7 +5,7 @@ use std::{process::Command, sync::Arc};
 
 use async_trait::async_trait;
 use pi_agent::{Agent, AgentOptions, AgentRuntime};
-use pi_contract::{
+use pi_plugin::{
     Plugin, RegisterContext, RegistriesBuilder, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_core::{
@@ -120,13 +120,13 @@ impl Tool for NonStrictTool {
 
 struct NonStrictPlugin;
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for NonStrictPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("non-strict-builtins")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         for tool in strict_tools() {
             context.register_tool(Arc::new(NonStrictTool(tool)))?;
         }

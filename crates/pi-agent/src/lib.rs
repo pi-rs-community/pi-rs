@@ -35,7 +35,7 @@ pub use engine::{
 pub use event_dispatcher::{AgentEventListener, AgentEventSink, EventError};
 pub use llm_callbacks::{AssistantResponse, ConvertToLlm, StreamFn, TransformContext};
 pub use pending_queue::{PendingMessageQueue, QueueDestination, QueueMode};
-pub use pi_contract::TerminalPermissionGate;
+pub use pi_plugin::TerminalPermissionGate;
 pub use pi_core::AgentContext;
 pub use stream_assembler::{AssemblerError, StreamAssembler, StreamUpdate};
 pub use tool_scheduler::{
@@ -56,7 +56,7 @@ mod tranche2_engine_tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use pi_contract::{
+    use pi_plugin::{
         AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool,
         ToolCallEvent, ToolCallPatch, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
     };
@@ -196,7 +196,7 @@ mod tranche2_engine_tests {
 
             async fn execute(
                 &self,
-                _context: pi_contract::ToolContext,
+                _context: pi_plugin::ToolContext,
                 _tool_call_id: pi_core::ToolCallId,
                 _input: Arc<serde_json::value::RawValue>,
                 _updates: ToolUpdateSink,
@@ -213,13 +213,13 @@ mod tranche2_engine_tests {
             result_ptrs: Arc<Mutex<Vec<usize>>>,
         }
 
-        #[pi_contract::plugin]
+        #[pi_plugin::plugin]
         impl Plugin for PtrRecorderPlugin {
             fn id(&self) -> PluginId {
                 PluginId::new(self.id)
             }
 
-            fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+            fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
                 if self.register_tool {
                     ctx.register_tool(Arc::new(EchoTool))?;
                 }
@@ -396,7 +396,7 @@ mod tranche2_engine_tests {
                 request: ProviderRequest,
                 _ctx: ProviderCallContext,
                 _signal: pi_core::AbortSignal,
-            ) -> Result<ProviderStream, pi_contract::ProviderError> {
+            ) -> Result<ProviderStream, pi_plugin::ProviderError> {
                 let events = vec![
                     Ok(StreamEvent::start(ResponseMetadata::new(
                         ProviderId::new("multi"),
@@ -424,7 +424,7 @@ mod tranche2_engine_tests {
                 _options: ClassifierOptions,
                 _context: ProviderCallContext,
                 _signal: pi_core::AbortSignal,
-            ) -> Result<ClassifierResult, pi_contract::ProviderError> {
+            ) -> Result<ClassifierResult, pi_plugin::ProviderError> {
                 Ok(ClassifierResult::failure(
                     &model,
                     "classified".into(),
@@ -439,7 +439,7 @@ mod tranche2_engine_tests {
                 _options: ImagesOptions,
                 _context: ProviderCallContext,
                 _signal: pi_core::AbortSignal,
-            ) -> Result<ImagesResult, pi_contract::ProviderError> {
+            ) -> Result<ImagesResult, pi_plugin::ProviderError> {
                 Ok(ImagesResult::failure(
                     &model,
                     "generated".into(),
@@ -455,7 +455,7 @@ mod tranche2_engine_tests {
             fn id(&self) -> PluginId {
                 PluginId::new("multi-op-provider")
             }
-            fn register(&self, ctx: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+            fn register(&self, ctx: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
                 ctx.register_provider(Arc::new(MultiOpProvider))?;
                 ctx.register_model(pi_core::ModelSpec::new(
                     "multi",
@@ -480,7 +480,7 @@ mod tranche2_engine_tests {
         }
 
         struct NoopBeforeStartPlugin;
-        #[pi_contract::plugin]
+        #[pi_plugin::plugin]
         impl Plugin for NoopBeforeStartPlugin {
             fn id(&self) -> PluginId {
                 PluginId::new("noop-hook")
@@ -488,9 +488,9 @@ mod tranche2_engine_tests {
             async fn before_agent_start(
                 &self,
                 _ctx: AgentPluginContext,
-                _event: pi_contract::BeforeAgentStartEvent,
-            ) -> Result<pi_contract::BeforeAgentStartPatch, PluginError> {
-                Ok(pi_contract::BeforeAgentStartPatch::default())
+                _event: pi_plugin::BeforeAgentStartEvent,
+            ) -> Result<pi_plugin::BeforeAgentStartPatch, PluginError> {
+                Ok(pi_plugin::BeforeAgentStartPatch::default())
             }
         }
 

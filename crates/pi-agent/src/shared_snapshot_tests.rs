@@ -1,7 +1,7 @@
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, MessageEndEvent, MessageEndPatch, Plugin, PluginError, RegistriesBuilder,
 };
 use pi_core::{
@@ -92,7 +92,7 @@ struct ReplacingPlugin {
     before_replacement: Arc<Mutex<Option<Arc<Vec<Message>>>>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ReplacingPlugin {
     fn id(&self) -> PluginId {
         PluginId::new("snapshot-replacement")

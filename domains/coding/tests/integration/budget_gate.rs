@@ -6,7 +6,7 @@ use axum::response::IntoResponse;
 use pi_coding::{
     Config, Features, ProductSessionFactory, ProjectTrustService, jsonl_session_options,
 };
-use pi_contract::SessionExecutionOrigin;
+use pi_plugin::SessionExecutionOrigin;
 use pi_core::{Message, StopReason};
 use pi_plugin_budget::BudgetService;
 use pi_session::{PromptOutcome, SessionGenerationOverlay, SessionManager};

@@ -17,8 +17,8 @@ impl pi_provider_core::Provider for NoopOpenAiCompatibleProvider {
         _request: pi_provider_core::ProviderRequest,
         _context: pi_provider_core::ProviderCallContext,
         _signal: pi_core::AbortSignal,
-    ) -> Result<pi_provider_core::ProviderStream, pi_contract::ProviderError> {
-        Err(pi_contract::ProviderError::Failure(
+    ) -> Result<pi_provider_core::ProviderStream, pi_plugin::ProviderError> {
+        Err(pi_plugin::ProviderError::Failure(
             "noop test provider".to_string(),
         ))
     }
@@ -35,7 +35,7 @@ impl pi_provider_core::ProviderPlugin for NoopOpenAiCompatiblePlugin {
     fn register(
         &self,
         context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-    ) -> pi_contract::Result<()> {
+    ) -> pi_plugin::Result<()> {
         context.register_provider(Arc::new(NoopOpenAiCompatibleProvider))
     }
 }
@@ -395,22 +395,22 @@ fn vertical_navigation_prefers_command_suggestions_over_input_history() {
 #[tokio::test]
 async fn slash_commands_do_not_show_working_before_agent_execution() {
     struct Commands;
-    #[pi_contract::plugin]
-    impl pi_contract::Plugin for Commands {
+    #[pi_plugin::plugin]
+    impl pi_plugin::Plugin for Commands {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("command-feedback")
         }
         fn register(
             &self,
-            context: &mut pi_contract::RegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+            context: &mut pi_plugin::RegisterContext<'_>,
+        ) -> pi_plugin::Result<()> {
             context.register_command(Arc::new(LocalCommand(false)))?;
             context.register_command(Arc::new(LocalCommand(true)))
         }
     }
     struct LocalCommand(bool);
     #[async_trait::async_trait]
-    impl pi_contract::Command for LocalCommand {
+    impl pi_plugin::Command for LocalCommand {
         fn spec(&self) -> CommandSpec {
             CommandSpec {
                 name: if self.0 { "ask" } else { "inspect" }.into(),
@@ -420,13 +420,13 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
         }
         async fn execute(
             &self,
-            _: pi_contract::CommandContext,
+            _: pi_plugin::CommandContext,
             _: String,
-        ) -> Result<pi_contract::CommandOutcome, pi_contract::CommandError> {
+        ) -> Result<pi_plugin::CommandOutcome, pi_plugin::CommandError> {
             Ok(if self.0 {
-                pi_contract::CommandOutcome::TransformInput("hello".into())
+                pi_plugin::CommandOutcome::TransformInput("hello".into())
             } else {
-                pi_contract::CommandOutcome::Handled
+                pi_plugin::CommandOutcome::Handled
             })
         }
     }
@@ -930,85 +930,85 @@ fn slash_command_autocomplete_prefixes_non_builtin_source_tags_like_legacy_pi() 
         },
     ];
     let catalog = vec![
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: specs[0].clone(),
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Prompt,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "/repo/.pi/prompts/proj.md".to_string(),
                     source: "auto".to_string(),
-                    scope: pi_contract::CommandSourceScope::Project,
-                    origin: pi_contract::CommandSourceOrigin::TopLevel,
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
                     base_dir: Some("/repo/.pi".to_string()),
                     changelog_path: None,
                 },
             },
         },
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: specs[1].clone(),
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Prompt,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "/home/.pi/agent/prompts/user-cmd.md".to_string(),
                     source: "auto".to_string(),
-                    scope: pi_contract::CommandSourceScope::User,
-                    origin: pi_contract::CommandSourceOrigin::TopLevel,
+                    scope: pi_plugin::CommandSourceScope::User,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
                     base_dir: Some("/home/.pi/agent".to_string()),
                     changelog_path: None,
                 },
             },
         },
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: specs[2].clone(),
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Prompt,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "/tmp/cli-cmd.md".to_string(),
                     source: "cli".to_string(),
-                    scope: pi_contract::CommandSourceScope::Temporary,
-                    origin: pi_contract::CommandSourceOrigin::TopLevel,
+                    scope: pi_plugin::CommandSourceScope::Temporary,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
                     base_dir: Some("/tmp".to_string()),
                     changelog_path: None,
                 },
             },
         },
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: specs[3].clone(),
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Prompt,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "/pkg/prompts/pkg-npm.md".to_string(),
                     source: "npm:@acme/prompts".to_string(),
-                    scope: pi_contract::CommandSourceScope::User,
-                    origin: pi_contract::CommandSourceOrigin::Package,
+                    scope: pi_plugin::CommandSourceScope::User,
+                    origin: pi_plugin::CommandSourceOrigin::Package,
                     base_dir: Some("/pkg".to_string()),
                     changelog_path: None,
                 },
             },
         },
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: specs[4].clone(),
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Prompt,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "/git/prompts/pkg-git.md".to_string(),
                     source: "git:github.com/acme/prompts@v1".to_string(),
-                    scope: pi_contract::CommandSourceScope::Project,
-                    origin: pi_contract::CommandSourceOrigin::Package,
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::Package,
                     base_dir: Some("/git".to_string()),
                     changelog_path: None,
                 },
             },
         },
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: specs[5].clone(),
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Extension,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Extension,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "builtin:features".to_string(),
                     source: "builtin".to_string(),
-                    scope: pi_contract::CommandSourceScope::Temporary,
-                    origin: pi_contract::CommandSourceOrigin::TopLevel,
+                    scope: pi_plugin::CommandSourceScope::Temporary,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
                     base_dir: None,
                     changelog_path: None,
                 },
@@ -1075,43 +1075,43 @@ fn enable_skill_commands_setting_only_toggles_interactive_autocomplete_visibilit
         prompt_spec.clone(),
     ];
     app.session.command_catalog = vec![
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: skill_spec,
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Skill,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Skill,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "/project/.pi/skills/code-review/SKILL.md".to_string(),
                     source: "local".to_string(),
-                    scope: pi_contract::CommandSourceScope::Project,
-                    origin: pi_contract::CommandSourceOrigin::TopLevel,
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
                     base_dir: Some("/project/.pi/skills".to_string()),
                     changelog_path: None,
                 },
             },
         },
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: ext_skill_spec,
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Extension,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Extension,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "/project/.pi/extensions/ext.ts".to_string(),
                     source: "local".to_string(),
-                    scope: pi_contract::CommandSourceScope::Project,
-                    origin: pi_contract::CommandSourceOrigin::TopLevel,
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
                     base_dir: None,
                     changelog_path: None,
                 },
             },
         },
-        pi_contract::CommandCatalogEntry {
+        pi_plugin::CommandCatalogEntry {
             spec: prompt_spec,
-            metadata: pi_contract::CommandMetadata {
-                source: pi_contract::CommandSource::Prompt,
-                source_info: pi_contract::CommandSourceInfo {
+            metadata: pi_plugin::CommandMetadata {
+                source: pi_plugin::CommandSource::Prompt,
+                source_info: pi_plugin::CommandSourceInfo {
                     path: "/project/.pi/prompts/check.md".to_string(),
                     source: "local".to_string(),
-                    scope: pi_contract::CommandSourceScope::Project,
-                    origin: pi_contract::CommandSourceOrigin::TopLevel,
+                    scope: pi_plugin::CommandSourceScope::Project,
+                    origin: pi_plugin::CommandSourceOrigin::TopLevel,
                     base_dir: Some("/project/.pi/prompts".to_string()),
                     changelog_path: None,
                 },
@@ -1271,7 +1271,7 @@ fn usage_recorded_session_event_forwards_tui_lifecycle_event_to_regions() {
     }
 
     impl TuiPlugin for UsageObserverPlugin {
-        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register_tui(&self, ctx: &mut TuiRegisterContext<'_>) -> pi_plugin::Result<()> {
             ctx.register_tui_region(Arc::new(UsageObserverRegion {
                 recorded: Arc::clone(&self.recorded),
             }));
@@ -2487,26 +2487,26 @@ fn phase5_selectors_support_dynamic_border_search_scope_and_inline_trust() {
 
 #[test]
 fn phase5_extension_standard_dialog_mounts_inline_in_editor_with_dynamic_border() {
-    let frame = pi_contract::UiSurfaceFrame {
+    let frame = pi_plugin::UiSurfaceFrame {
         owner: "ext".into(),
         revision: 1,
-        regions: vec![pi_contract::UiRegion {
+        regions: vec![pi_plugin::UiRegion {
             id: "dialog".into(),
-            placement: pi_contract::UiRegionPlacement::Editor,
+            placement: pi_plugin::UiRegionPlacement::Editor,
             overlay: None,
-            root: pi_contract::UiNode::new(
+            root: pi_plugin::UiNode::new(
                 "dialog",
-                pi_contract::UiNodeKind::Panel {
+                pi_plugin::UiNodeKind::Panel {
                     title: "Pick target".into(),
-                    child: Box::new(pi_contract::UiNode::new(
+                    child: Box::new(pi_plugin::UiNode::new(
                         "body",
-                        pi_contract::UiNodeKind::Column {
+                        pi_plugin::UiNodeKind::Column {
                             gap: 1,
                             children: vec![
-                                pi_contract::UiNode::text("description", "Choose an option below"),
-                                pi_contract::UiNode::new(
+                                pi_plugin::UiNode::text("description", "Choose an option below"),
+                                pi_plugin::UiNode::new(
                                     "value",
-                                    pi_contract::UiNodeKind::Select {
+                                    pi_plugin::UiNodeKind::Select {
                                         options: vec!["Alpha".into(), "Beta".into()],
                                         initial_selected: 0,
                                     },
@@ -2524,7 +2524,7 @@ fn phase5_extension_standard_dialog_mounts_inline_in_editor_with_dynamic_border(
     let (tx, _rx) = tokio::sync::oneshot::channel();
     app.host
         .extension_surface
-        .exchange(frame, tx, &pi_contract::UiSurfaceSnapshot::default());
+        .exchange(frame, tx, &pi_plugin::UiSurfaceSnapshot::default());
     let screen = render_app(&app, 80, 24);
     assert!(screen.contains("Pick target"));
     assert!(screen.contains("→ Alpha"));
@@ -2810,7 +2810,7 @@ async fn coding_session_registers_dream_command_via_session_only_trust_and_works
 async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session() {
     use pi_agent::AgentOptions;
     use pi_agent::PiRuntime;
-    use pi_contract::{
+    use pi_plugin::{
         Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink,
     };
     use pi_core::{PluginId, ThinkingLevel, ToolReplay, ToolResult};
@@ -2888,12 +2888,12 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         }
     }
     struct TuiTools(Arc<AtomicUsize>);
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for TuiTools {
         fn id(&self) -> PluginId {
             PluginId::new("tui-safe-tools")
         }
-        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             ctx.register_tool(Arc::new(TuiSafeRead(Arc::clone(&self.0))))?;
             Ok(())
         }
@@ -2904,7 +2904,7 @@ async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session(
         fn id(&self) -> PluginId {
             PluginId::new("tui-model")
         }
-        fn register(&self, ctx: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, ctx: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
             ctx.register_model(ModelSpec::new("scripted", "m1", "M1", "scripted"))?;
             Ok(())
         }
@@ -3112,7 +3112,7 @@ async fn tui_pause_and_continue_banner_round_trip() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pi_agent::AgentOptions;
-    use pi_contract::{
+    use pi_plugin::{
         Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink,
     };
     use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode};
@@ -3168,12 +3168,12 @@ async fn tui_pause_and_continue_banner_round_trip() {
         runs: Arc<AtomicUsize>,
     }
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for PauseableTuiPlugin {
         fn id(&self) -> PluginId {
             PluginId::new("tui-pause-test-plugin")
         }
-        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             ctx.register_tool(Arc::new(PauseableTuiTool {
                 entered: Arc::clone(&self.entered),
                 release: Arc::clone(&self.release),

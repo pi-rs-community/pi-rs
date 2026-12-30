@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pi_contract::AgentHook;
+use pi_plugin::AgentHook;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_manager::native::NativePluginKind;
 
@@ -91,7 +91,7 @@ expected_project_trusted = {}
     assert_eq!(descriptors[0].kind, NativePluginKind::Plugin);
     assert_eq!(descriptors[1].kind, NativePluginKind::Plugin);
     assert_eq!(descriptors[2].kind, NativePluginKind::Provider);
-    let default_context = pi_contract::PrepareContext::new(
+    let default_context = pi_plugin::PrepareContext::new(
         pi_core::Environment::builder()
             .metadata("pi-rs.agent-dir", &agent_dir)
             .unwrap()
@@ -107,7 +107,7 @@ expected_project_trusted = {}
     assert!(plugin.hook_interests().contains(AgentHook::Input));
     assert!(!plugin.hook_interests().contains(AgentHook::Context));
     // Both families dispatch through the same native object and retain its state.
-    use pi_contract::{
+    use pi_plugin::{
         AgentPluginContext, BeforeAgentStartEvent, SessionIdentity, SessionPluginContext,
         SessionStartEvent, SessionStartReason,
     };
@@ -218,9 +218,9 @@ expected_project_trusted = "{}"
         options.project_trusted = project_trusted;
         options.explicit_paths.push(session_package.clone());
         let plugins = NativePluginLoader::new(options).discover().unwrap();
-        let mismatched = pi_contract::PrepareContext::default();
+        let mismatched = pi_plugin::PrepareContext::default();
         assert!(plugins.plugin_factories()[0].create(&mismatched).is_err());
-        let candidate_context = pi_contract::PrepareContext::new(
+        let candidate_context = pi_plugin::PrepareContext::new(
             pi_core::Environment::builder()
                 .metadata("pi-rs.workspace", &workspace_meta)
                 .unwrap()
@@ -271,7 +271,7 @@ expected_project_trusted = "{}"
     assert_eq!(second_build.descriptors()[0].kind, NativePluginKind::Plugin);
     assert_eq!(
         second_build.plugin_factories()[0]
-            .create(&pi_contract::PrepareContext::default())
+            .create(&pi_plugin::PrepareContext::default())
             .unwrap()
             .unwrap()
             .id()

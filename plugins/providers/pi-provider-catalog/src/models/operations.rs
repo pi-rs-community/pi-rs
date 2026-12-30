@@ -7,7 +7,7 @@ mod system_one;
 
 use std::collections::BTreeMap;
 
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{
     AbortSignal, ClassifierContext, ClassifierModelSpec, ClassifierOptions, ClassifierResult,
     ImageModelSpec, ImagesContext, ImagesOptions, ImagesResult, ModelCallStopReason, ModelCost,
@@ -23,7 +23,7 @@ use serde_json::Value;
 mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_contract::ProviderError;
+    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
     use serde_json::value::RawValue;
 

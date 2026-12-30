@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use pi_coding_tools::edit::EditTool;
 use pi_coding_tools::support::{json_value, raw_json, with_file_mutation_queue};
 use pi_coding_tools::write::WriteTool;
-use pi_contract::{Tool, ToolError, ToolUpdateSink};
+use pi_plugin::{Tool, ToolError, ToolUpdateSink};
 use pi_core::{AbortHandle, AbortSignal, ContentBlock, ToolCallId, ToolResult};
 use serde_json::{Value, json};
 

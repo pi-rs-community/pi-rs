@@ -5,7 +5,7 @@ use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use pi_contract::{
+use pi_plugin::{
     ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, Environment, Plugin,
     PrepareContext, PresentationDensity, PresentationIconSet, RegistriesBuilder,
 };
@@ -2142,8 +2142,8 @@ fn tidy_register_tui_only_marks_tui_active_when_overlay_launcher_is_available() 
         fn open_overlay(
             &self,
             mut overlay: Box<dyn pi_tui_sdk::ErasedTuiOverlay>,
-            _signal: pi_contract::AbortSignal,
-        ) -> pi_contract::PluginContextResult<()> {
+            _signal: pi_plugin::AbortSignal,
+        ) -> pi_plugin::PluginContextResult<()> {
             overlay.cancel();
             Ok(())
         }
@@ -2153,7 +2153,7 @@ fn tidy_register_tui_only_marks_tui_active_when_overlay_launcher_is_available() 
     let mut headless_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     headless_builder
         .register_plugin(
-            pi_contract::PluginId::new("tidy"),
+            pi_plugin::PluginId::new("tidy"),
             &headless,
             pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         )
@@ -2167,7 +2167,7 @@ fn tidy_register_tui_only_marks_tui_active_when_overlay_launcher_is_available() 
     let mut interactive_builder = pi_tui_sdk::TuiRegistryBuilder::new();
     interactive_builder
         .register_plugin(
-            pi_contract::PluginId::new("tidy"),
+            pi_plugin::PluginId::new("tidy"),
             &interactive,
             pi_tui_sdk::TuiOverlayLauncher::new(Arc::new(NoopOverlayHost)),
         )

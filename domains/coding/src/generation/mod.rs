@@ -26,7 +26,7 @@ use pi::session::{
     SessionPersistenceSnapshot, SessionRepository, SessionRuntimeInventory, SessionStartReason,
     default_allocate_new_session, validate_initial_model_scope,
 };
-use pi_contract::{PluginContext, PresentationMode};
+use pi_plugin::{PluginContext, PresentationMode};
 use pi_js_plugin::package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsResourceDiscoverReason,
@@ -480,7 +480,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
         }
 
         let execution_origin = generation_overlay.execution_origin();
-        let is_subagent = execution_origin == pi_contract::SessionExecutionOrigin::Subagent;
+        let is_subagent = execution_origin == pi_plugin::SessionExecutionOrigin::Subagent;
         let project_trusted = self
             .project_trust
             .resolve(&config.cwd)
@@ -720,10 +720,10 @@ impl SessionGenerationFactory for ProductSessionFactory {
                         base_tool_lease: Some(base_tool_lease),
                         #[cfg(feature = "ratatui")]
                         tui_overlay_launcher: match execution_origin {
-                            pi_contract::SessionExecutionOrigin::User => {
+                            pi_plugin::SessionExecutionOrigin::User => {
                                 self.tui_overlay_launcher.clone()
                             }
-                            pi_contract::SessionExecutionOrigin::Subagent => {
+                            pi_plugin::SessionExecutionOrigin::Subagent => {
                                 pi_tui_sdk::TuiOverlayLauncher::unavailable()
                             }
                         },
@@ -932,7 +932,7 @@ impl ProductSessionFactory {
         project_trusted: bool,
         reloading: bool,
         runtime_scope: LiveRuntimeScopeId,
-        execution_origin: pi_contract::SessionExecutionOrigin,
+        execution_origin: pi_plugin::SessionExecutionOrigin,
     ) -> Result<PreparedJavaScriptPhase, SessionError> {
         let js_packages = JsPackageManager::with_settings_context(
             config.javascript_resolve_request(project_trusted),
@@ -1044,8 +1044,8 @@ impl ProductSessionFactory {
                 output_pad: settings.values.output_pad,
                 show_images: settings.values.terminal.show_images,
                 mode: match execution_origin {
-                    pi_contract::SessionExecutionOrigin::User => self.presentation_mode,
-                    pi_contract::SessionExecutionOrigin::Subagent => PresentationMode::Print,
+                    pi_plugin::SessionExecutionOrigin::User => self.presentation_mode,
+                    pi_plugin::SessionExecutionOrigin::Subagent => PresentationMode::Print,
                 },
                 cwd: config.cwd.display().to_string(),
                 workspace: workspace_json,
@@ -1234,7 +1234,7 @@ impl ProductSessionFactory {
         config: &Config,
         settings: &GenerationSettings,
         runtime_scope: LiveRuntimeScopeId,
-        execution_origin: pi_contract::SessionExecutionOrigin,
+        execution_origin: pi_plugin::SessionExecutionOrigin,
         oauth_sources: BTreeMap<pi_core::ProviderId, Arc<JsOAuthCredentialSource>>,
         explicit_api_keys: BTreeMap<pi_core::ProviderId, String>,
     ) -> Arc<PiPluginContext> {
@@ -1243,8 +1243,8 @@ impl ProductSessionFactory {
         let mcp_mutation_access: Arc<dyn PluginMcpMutationAccess> =
             self.dynamic_mcp.scoped_access(runtime_scope);
         let presentation_mode = match execution_origin {
-            pi_contract::SessionExecutionOrigin::User => self.presentation_mode,
-            pi_contract::SessionExecutionOrigin::Subagent => PresentationMode::Print,
+            pi_plugin::SessionExecutionOrigin::User => self.presentation_mode,
+            pi_plugin::SessionExecutionOrigin::Subagent => PresentationMode::Print,
         };
         let plugin_context =
             PiPluginContext::new(presentation_mode, self.plugin_context_binding.clone())
@@ -1257,7 +1257,7 @@ impl ProductSessionFactory {
                 }))
                 .with_mcp_mutations(mcp_mutation_access);
         let plugin_context = match (execution_origin, &self.plugin_ui_bridge) {
-            (pi_contract::SessionExecutionOrigin::User, Some(bridge)) => {
+            (pi_plugin::SessionExecutionOrigin::User, Some(bridge)) => {
                 plugin_context.with_ui_bridge(Arc::clone(bridge))
             }
             _ => plugin_context,

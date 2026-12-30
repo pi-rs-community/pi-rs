@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use parking_lot::Mutex;
-use pi_contract::{
+use pi_plugin::{
     AgentEndEvent, AgentHook, AgentStartEvent, MessageEndEvent, MessageStartEvent,
     MessageUpdateEvent, PluginDriver, ToolExecutionEndEvent, ToolExecutionStartEvent,
     ToolExecutionUpdateEvent, TurnEndEvent, TurnStartEvent,
@@ -63,7 +63,7 @@ pub(crate) struct AgentEventDispatcher {
     run_id: RunId,
     turn_index: AtomicU64,
     turn_control: Arc<dyn crate::AgentTurnControl>,
-    registries: Arc<pi_contract::FrozenRegistries>,
+    registries: Arc<pi_plugin::FrozenRegistries>,
     telemetry: TelemetryContext,
 }
 
@@ -75,7 +75,7 @@ impl AgentEventDispatcher {
         plugins: Arc<PluginDriver>,
         run_id: RunId,
         turn_control: Arc<dyn crate::AgentTurnControl>,
-        registries: Arc<pi_contract::FrozenRegistries>,
+        registries: Arc<pi_plugin::FrozenRegistries>,
         telemetry: TelemetryContext,
     ) -> Self {
         Self {

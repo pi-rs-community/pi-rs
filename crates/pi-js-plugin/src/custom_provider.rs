@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures_core::Stream;
-use pi_contract::{PluginContextEpoch, PluginContextScope, ProviderError};
+use pi_plugin::{PluginContextEpoch, PluginContextScope, ProviderError};
 use pi_core::{
     AbortSignal, AnyModelSpec, ModelCost, ModelId, ModelInput, ModelSpec, ModelType, PluginId,
     ProviderId, StreamEvent,
@@ -420,7 +420,7 @@ impl ProviderPlugin for JsCustomProvidersPlugin {
         PluginId::new("js:custom-providers")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         for provider in &self.providers {
             context.register_provider_override(Arc::clone(provider) as Arc<dyn Provider>)?;
             if provider.has_models_array {

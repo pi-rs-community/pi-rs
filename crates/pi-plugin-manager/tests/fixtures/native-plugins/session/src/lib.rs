@@ -1,5 +1,5 @@
 use pi_plugin_manager::native::PluginOptionsValue;
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 
 pub struct FixtureSessionPlugin;
 

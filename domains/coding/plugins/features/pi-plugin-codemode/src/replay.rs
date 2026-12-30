@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use pi_contract::ToolError;
+use pi_plugin::ToolError;
 use pi_core::json::parse_raw_value;
 use pi_core::{ToolReplay, Usage};
 use serde::{Deserialize, Serialize};

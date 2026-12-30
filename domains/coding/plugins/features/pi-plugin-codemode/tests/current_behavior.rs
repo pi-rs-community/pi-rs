@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use base64::Engine;
-use pi_contract::{
+use pi_plugin::{
     ContextParts, ModelsContextAccess, NestedToolExecutor, NestedToolResult, PluginContextEpoch,
     PluginContextError, PluginContextResult, PluginContextScope, PluginDriver, RegistriesBuilder,
     SessionContextAccess, ToolContext, ToolDiscovery, ToolError, ToolInfo, ToolNamespace,

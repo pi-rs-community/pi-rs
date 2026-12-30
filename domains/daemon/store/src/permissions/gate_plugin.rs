@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use pi_channel_sdk::ThreadKey;
-use pi_contract::{
+use pi_plugin::{
     AbortSignal, AgentPluginContext, Plugin, PluginError, PluginId, SessionPluginContext,
     SessionStartEvent, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolCallSuspend,
 };
@@ -347,7 +347,7 @@ impl ApprovalGatePlugin {
                 let discovered: Vec<String> = infos
                     .into_iter()
                     .filter_map(|info| {
-                        (info.discovery.origin == pi_contract::ToolOrigin::Mcp
+                        (info.discovery.origin == pi_plugin::ToolOrigin::Mcp
                             && info.spec.execution_mode == pi_core::ToolExecutionMode::Parallel)
                             .then_some(info.spec.name)
                     })
@@ -436,7 +436,7 @@ impl ApprovalGatePlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ApprovalGatePlugin {
     fn id(&self) -> PluginId {
         PluginId::new(APPROVAL_GATE_PLUGIN_ID)

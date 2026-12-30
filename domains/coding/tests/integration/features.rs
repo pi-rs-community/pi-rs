@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::{json_value, raw_json};
 use pi_coding::{Config, Features, Pi};
-use pi_contract::BeforeAgentStartEvent;
+use pi_plugin::BeforeAgentStartEvent;
 use pi_core::PluginId;
 use pi_session::Session;
 use serde_json::json;
@@ -228,16 +228,16 @@ fn assert_feature_registrations(session: &Session, features: &Features) {
 
 // Observe the real ordered preparation hooks, then cancel before any provider I/O.
 struct PromptProbe;
-#[pi_contract::plugin]
-impl pi_contract::Plugin for PromptProbe {
+#[pi_plugin::plugin]
+impl pi_plugin::Plugin for PromptProbe {
     fn id(&self) -> PluginId {
         PluginId::new("feature-prompt-probe")
     }
     async fn before_agent_start(
         &self,
-        context: pi_contract::AgentPluginContext,
+        context: pi_plugin::AgentPluginContext,
         event: BeforeAgentStartEvent,
-    ) -> Result<pi_contract::BeforeAgentStartPatch, pi_contract::PluginError> {
+    ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
         context
             .session
             .append_entry(
@@ -293,7 +293,7 @@ async fn explicitly_enabled_features_retain_registrations_and_skill_prompt() {
     let (pi, session) = create_session(fixture_config(root.path())).await;
     assert_feature_registrations(&session, &Features::all());
     let initial_prompt = session
-        .plugin_context(pi_contract::PluginContextScope::Command)
+        .plugin_context(pi_plugin::PluginContextScope::Command)
         .access_for_adapter()
         .unwrap()
         .system_prompt()
@@ -366,7 +366,7 @@ async fn each_feature_can_be_enabled_without_enabling_the_others() {
         assert_feature_registrations(&session, &features);
         assert_eq!(
             session
-                .plugin_context(pi_contract::PluginContextScope::Command)
+                .plugin_context(pi_plugin::PluginContextScope::Command)
                 .access_for_adapter()
                 .unwrap()
                 .system_prompt()
@@ -1003,23 +1003,23 @@ async fn sections_and_transient_overlays_compose_across_hermes_subagents_mcp_and
     config.workspace = Some(workspace.clone());
 
     struct MidChainForceOverride(Arc<std::sync::atomic::AtomicBool>);
-    #[pi_contract::plugin]
-    impl pi_contract::Plugin for MidChainForceOverride {
+    #[pi_plugin::plugin]
+    impl pi_plugin::Plugin for MidChainForceOverride {
         fn id(&self) -> PluginId {
             PluginId::new("mid-chain-force-override")
         }
         async fn before_agent_start(
             &self,
-            _: pi_contract::AgentPluginContext,
+            _: pi_plugin::AgentPluginContext,
             _: BeforeAgentStartEvent,
-        ) -> Result<pi_contract::BeforeAgentStartPatch, pi_contract::PluginError> {
+        ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
             if self.0.load(std::sync::atomic::Ordering::SeqCst) {
-                Ok(pi_contract::BeforeAgentStartPatch {
+                Ok(pi_plugin::BeforeAgentStartPatch {
                     system_prompt: Some("EXACT_FORCED_OVERRIDE".into()),
                     ..Default::default()
                 })
             } else {
-                Ok(pi_contract::BeforeAgentStartPatch::default())
+                Ok(pi_plugin::BeforeAgentStartPatch::default())
             }
         }
     }

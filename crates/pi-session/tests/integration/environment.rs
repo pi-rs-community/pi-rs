@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::{
+use pi_plugin::{
     NewSessionOptions, Plugin, PluginId, RegisterContext, Tool, ToolContext, ToolError,
     ToolUpdateSink,
 };
@@ -45,13 +45,13 @@ struct ProbeOptions {
     observations: Arc<Mutex<Vec<(&'static str, TenantContext)>>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for Probe {
     type Options = ProbeOptions;
     fn prepare(
-        context: &pi_contract::PrepareContext,
+        context: &pi_plugin::PrepareContext,
         options: ProbeOptions,
-    ) -> Result<Option<Self>, pi_contract::PrepareError> {
+    ) -> Result<Option<Self>, pi_plugin::PrepareError> {
         let tenant = context
             .env()
             .get::<TenantContext>()
@@ -69,15 +69,15 @@ impl Plugin for Probe {
         PluginId::new("environment-probe")
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_tool(Arc::new(self.clone()))
     }
 
     async fn before_agent_start(
         &self,
-        context: pi_contract::AgentPluginContext,
-        _: pi_contract::BeforeAgentStartEvent,
-    ) -> Result<pi_contract::BeforeAgentStartPatch, pi_contract::PluginError> {
+        context: pi_plugin::AgentPluginContext,
+        _: pi_plugin::BeforeAgentStartEvent,
+    ) -> Result<pi_plugin::BeforeAgentStartPatch, pi_plugin::PluginError> {
         let tenant = context
             .env()
             .get::<TenantContext>()
@@ -89,9 +89,9 @@ impl Plugin for Probe {
 
     async fn session_start(
         &self,
-        context: &pi_contract::SessionPluginContext,
-        _: &pi_contract::SessionStartEvent,
-    ) -> Result<(), pi_contract::PluginError> {
+        context: &pi_plugin::SessionPluginContext,
+        _: &pi_plugin::SessionStartEvent,
+    ) -> Result<(), pi_plugin::PluginError> {
         let tenant = context
             .env()
             .get::<TenantContext>()
@@ -234,7 +234,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
             .unwrap()
             .overlay(
                 pi_session::SessionGenerationOverlay::new()
-                    .with_execution_origin(pi_contract::SessionExecutionOrigin::Subagent),
+                    .with_execution_origin(pi_plugin::SessionExecutionOrigin::Subagent),
             ),
         )
         .await
@@ -257,7 +257,7 @@ async fn environment_and_header_extensions_survive_execution_reload_resume_and_f
     assert_eq!(first.id(), "env-session");
     assert_eq!(
         first.catalog().execution_origin(),
-        pi_contract::SessionExecutionOrigin::Subagent
+        pi_plugin::SessionExecutionOrigin::Subagent
     );
     first.reload().await.unwrap();
     assert!(!first.history().is_materialized());

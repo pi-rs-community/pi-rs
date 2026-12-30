@@ -31,7 +31,7 @@ impl ProviderPlugin for ConfigurationCatalog {
         PluginId::new("configuration-catalog")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         let mut reasoning = ModelSpec::new("scripted", "reasoning", "Reasoning", "scripted");
         reasoning.reasoning = true;
         context.register_model(reasoning)?;

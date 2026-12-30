@@ -29,7 +29,7 @@ impl ProviderPlugin for ClassifyingProviderPlugin {
         PluginId::new("classifying-provider")
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(Arc::new(ClassifyingProvider))?;
         context.register_model(ModelSpec::new(
             "classifying",

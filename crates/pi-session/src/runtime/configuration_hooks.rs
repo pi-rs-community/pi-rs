@@ -2,7 +2,7 @@
 
 use super::Generation;
 use crate::{ModelCycleResult, SessionError};
-use pi_contract::{ModelSelectEvent, ModelSelectSource, ThinkingLevelSelectEvent};
+use pi_plugin::{ModelSelectEvent, ModelSelectSource, ThinkingLevelSelectEvent};
 use pi_core::{ModelId, ModelSpec, ProviderId, ThinkingLevel};
 
 impl Generation {

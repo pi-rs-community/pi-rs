@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ModelCost, ModelId, ProviderId, StreamEvent};
 #[cfg(test)]
 use pi_provider_core::ReqwestTransport;
@@ -1244,7 +1244,7 @@ mod tests {
                 transport.clone(),
             )
             .unwrap();
-            let (_, _, registries) = pi_contract::RegistriesBuilder::new()
+            let (_, _, registries) = pi_plugin::RegistriesBuilder::new()
                 .register_plugin_sets(Vec::new(), vec![Arc::new(builtin), Arc::new(models)])
                 .unwrap();
             let provider = registries.provider(&ProviderId::new("openai")).unwrap();

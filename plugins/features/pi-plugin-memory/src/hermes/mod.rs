@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use pi_contract::{
+use pi_plugin::{
     AgentEndEvent, AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, MessageEndEvent, MessageEndPatch, NoticeLevel, Plugin, PluginError,
     RegisterContext, SessionExecutionOrigin, ToolCallBlock, ToolCallEvent, ToolCallPatch,
@@ -82,14 +82,14 @@ pub struct HermesMemoryPlugin {
     config_warning_emitted: AtomicBool,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for HermesMemoryPlugin {
     type Options = HermesMemoryOptions;
 
     fn prepare(
-        context: &pi_contract::PrepareContext,
+        context: &pi_plugin::PrepareContext,
         options: Self::Options,
-    ) -> pi_contract::PrepareResult<Option<Self>> {
+    ) -> pi_plugin::PrepareResult<Option<Self>> {
         preparation::prepare(context, options)
     }
 
@@ -97,7 +97,7 @@ impl Plugin for HermesMemoryPlugin {
         PluginId::new(HERMES_MEMORY_PLUGIN_ID)
     }
 
-    fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
         commands::register(
             context,
             commands::CommandServices {
@@ -277,9 +277,9 @@ impl Plugin for HermesMemoryPlugin {
         &self,
         context: AgentPluginContext,
         event: TurnEndEvent,
-    ) -> Result<pi_contract::BoundaryResult, PluginError> {
+    ) -> Result<pi_plugin::BoundaryResult, PluginError> {
         if context.session.execution_origin()? != SessionExecutionOrigin::User {
-            return Ok(pi_contract::BoundaryResult::default());
+            return Ok(pi_plugin::BoundaryResult::default());
         }
         let final_reply =
             event.message.tool_calls().is_empty()
@@ -293,7 +293,7 @@ impl Plugin for HermesMemoryPlugin {
                 );
         self.review
             .record_assistant_turn(context.session.id()?, final_reply);
-        Ok(pi_contract::BoundaryResult::default())
+        Ok(pi_plugin::BoundaryResult::default())
     }
 
     async fn agent_settled(
@@ -585,7 +585,7 @@ fn latest_user_prompt(messages: &[pi_core::Message]) -> Option<String> {
 }
 
 fn snapshot_messages(
-    snapshot: &pi_contract::SessionSnapshot,
+    snapshot: &pi_plugin::SessionSnapshot,
 ) -> impl Iterator<Item = (String, String)> + '_ {
     snapshot.branch().iter().filter_map(|entry| {
         let msg = parse_json::<Value>(entry.raw())

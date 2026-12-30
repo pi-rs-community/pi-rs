@@ -74,7 +74,7 @@ impl CodingContextExt for Environment {
 mod plugin_support {
     use std::path::PathBuf;
 
-    use pi_contract::{
+    use pi_plugin::{
         AgentPluginContext, CommandContext, CommandSessionContext, InputContext,
         PluginContextHandle, PrepareContext, SessionContext, SessionPluginContext, ToolContext,
     };

@@ -13,7 +13,7 @@ async fn new_session_preserves_a_custom_model_outside_the_catalog() {
         fn register(
             &self,
             context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+        ) -> pi_plugin::Result<()> {
             context.register_model(pi_core::ModelSpec::new(
                 "scripted",
                 "registered",
@@ -56,7 +56,7 @@ async fn active_context_window_tracks_catalog_model_switches() {
         fn register(
             &self,
             context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+        ) -> pi_plugin::Result<()> {
             let mut small = pi_core::ModelSpec::new("scripted", "small", "Small", "test");
             small.context_window = 100;
             context.register_model(small)?;
@@ -101,7 +101,7 @@ async fn thinking_changes_and_model_switches_clamp_to_catalog_capabilities() {
         fn register(
             &self,
             context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-        ) -> pi_contract::Result<()> {
+        ) -> pi_plugin::Result<()> {
             let mut sparse = pi_core::ModelSpec::new("scripted", "sparse", "Sparse", "test");
             sparse.reasoning = true;
             sparse.thinking_level_map.insert("off".to_string(), None);

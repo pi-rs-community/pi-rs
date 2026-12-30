@@ -27,7 +27,7 @@ use pi_channel_sdk::{
     LiveProgressTarget, OutboundDelivery, OutboundReceipt, RunProgressView, ThreadContextMessage,
     ThreadKey,
 };
-use pi_contract::{
+use pi_plugin::{
     AbortSignal, PluginError, PluginId, PrepareContext, PrepareError, PrepareResult,
 };
 

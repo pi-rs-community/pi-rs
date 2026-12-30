@@ -2,7 +2,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pi_contract::AbortSignal;
+use pi_plugin::AbortSignal;
 use reqwest::Method;
 use serde_json::{Value, json};
 use url::Url;

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     ContextUsage, ModelsContextAccess, PluginContextEpoch, PluginContextError, PluginContextResult,
     ScopedModel, SessionContextAccess, UiContextAccess,
 };

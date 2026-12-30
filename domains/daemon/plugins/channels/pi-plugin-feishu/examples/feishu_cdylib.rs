@@ -8,7 +8,7 @@ use pi_channel_sdk::{
     LiveProgressTarget, OutboundDelivery, OutboundReceipt, RunProgressView, ThreadContextMessage,
     ThreadKey,
 };
-use pi_contract::prelude::*;
+use pi_plugin::prelude::*;
 use pi_plugin_feishu::{FeishuChannelPlugin, FeishuOptions};
 
 struct NativeFeishuChannelPlugin(FeishuChannelPlugin);

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_contract::ProviderError;
+use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ContentBlock, Message, PluginId, ProviderId};
 use pi_provider_core::{HttpTransport, ReqwestTransport, insert_header};
 use pi_provider_core::{
@@ -216,7 +216,7 @@ impl ProviderPlugin for GitHubCopilotPlugin {
         Some(Arc::new(crate::auth_flows::GitHubCopilotAuthFlow))
     }
 
-    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_contract::Result<()> {
+    fn register(&self, context: &mut ProviderRegisterContext<'_>) -> pi_plugin::Result<()> {
         context.register_provider(self.provider.clone())?;
         context.register_shared_models(catalog::github_copilot_shared_models())?;
         Ok(())

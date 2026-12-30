@@ -119,7 +119,7 @@ pub enum SessionManagerError {
 
 enum SessionReplacementRequest {
     New {
-        options: pi_contract::NewSessionOptions,
+        options: pi_plugin::NewSessionOptions,
     },
     Replace {
         options: Box<CreateSessionOptions>,
@@ -127,7 +127,7 @@ enum SessionReplacementRequest {
     Resume {
         locator: String,
         log: Option<SessionStore>,
-        publication: Option<Box<dyn pi_contract::PreparedSessionSwitch>>,
+        publication: Option<Box<dyn pi_plugin::PreparedSessionSwitch>>,
     },
     Fork {
         entry_id: String,

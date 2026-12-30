@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use pi_contract::{
+use pi_plugin::{
     AbortHandle, AgentPluginContext, ContextEvent, ContextPatch, Message, Plugin, PluginDriver,
     PluginError, PluginId, RunId, UserMessage,
 };
@@ -10,7 +10,7 @@ struct ContextProbe {
     events: Arc<Mutex<Vec<ContextEvent>>>,
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for ContextProbe {
     fn id(&self) -> PluginId {
         PluginId::new(format!("context-{}", self.index))

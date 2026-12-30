@@ -10,7 +10,7 @@ use crate::support::background::{
     SETTLED_TAIL_MAX_LINES, SlotReservation, bound_tail, unix_now_ms,
 };
 use crate::support::raw_json;
-use pi_contract::{ActivityStatus, SessionContext};
+use pi_plugin::{ActivityStatus, SessionContext};
 use pi_core::{ToolCallId, ToolResult};
 use pi_shell::DetachedShell;
 use serde_json::json;
@@ -182,7 +182,7 @@ mod tests {
         BACKGROUND_TASK_SETTLED_CUSTOM_TYPE, BackgroundTaskRegistry, BackgroundTaskTool,
         TasksCommand, read_log_tail,
     };
-    use pi_contract::{
+    use pi_plugin::{
         ActivityId, ActivitySnapshot, ActivityStatus, Command, ContextParts, ModelsContextAccess,
         NoticeLevel, PluginContextEpoch, PluginContextError, PluginContextResult,
         PluginContextScope, ScopeContext, ScopeContextAccess, SendMessageOptions,
@@ -376,7 +376,7 @@ mod tests {
             origin: Mutex::new(origin),
             ..Default::default()
         });
-        let access: Arc<dyn pi_contract::PluginContext> = Arc::new(MockSessionAccess {
+        let access: Arc<dyn pi_plugin::PluginContext> = Arc::new(MockSessionAccess {
             id: id.to_string(),
             state: Arc::clone(&state),
         });
@@ -1073,7 +1073,7 @@ mod tests {
     fn configured_bash_nested_spec_omits_background() {
         let registry = Arc::new(BackgroundTaskRegistry::new());
         let options = crate::bash::BashToolOptions::default().with_background_tasks(true, registry);
-        let (_, registries) = pi_contract::RegistriesBuilder::new()
+        let (_, registries) = pi_plugin::RegistriesBuilder::new()
             .register_plugins(vec![Arc::new(crate::bash::ConfiguredBashPlugin::new(
                 options,
             ))])
@@ -1103,10 +1103,10 @@ mod tests {
         );
 
         let tool = registries.tool("bash").expect("bash tool");
-        let sync_spec = tool.spec_for(pi_contract::ToolCapabilities::NONE);
+        let sync_spec = tool.spec_for(pi_plugin::ToolCapabilities::NONE);
         let sync_params: Value = serde_json::from_str(sync_spec.parameters.get()).unwrap();
         assert!(sync_params["properties"].get("background").is_none());
-        let bg_spec = tool.spec_for(pi_contract::ToolCapabilities::DETACH_BACKGROUND);
+        let bg_spec = tool.spec_for(pi_plugin::ToolCapabilities::DETACH_BACKGROUND);
         let bg_params: Value = serde_json::from_str(bg_spec.parameters.get()).unwrap();
         assert!(bg_params["properties"].get("background").is_some());
     }

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     AgentActivityOutcome, BoundaryContextPreview, PluginContextHandle, PluginDriver,
     RegistriesBuilder, SessionDispatchContext, SessionIdentity, ToolCallEvent, UserBashEvent,
 };
@@ -222,7 +222,7 @@ async fn tool_call_failure_propagates_without_an_extra_extension_error() {
         .unwrap_err();
     assert_eq!(error.diagnostic_message(), "fixture boom");
     assert!(
-        matches!(error, pi_contract::PluginError::Hook { ref plugin_id, source_path: Some(ref path), .. }
+        matches!(error, pi_plugin::PluginError::Hook { ref plugin_id, source_path: Some(ref path), .. }
         if plugin_id.as_str() == "bad" && path == "/extensions/bad.ts")
     );
     assert_eq!(*dispatcher.calls.lock().unwrap(), ["bad"]);

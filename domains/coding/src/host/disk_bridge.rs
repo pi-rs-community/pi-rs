@@ -905,7 +905,7 @@ pub(crate) fn load_offline_model_catalog_specs_from_snapshot(
     }
 
     let frozen =
-        match pi_contract::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0) {
+        match pi_plugin::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0) {
             Ok((_, _, frozen)) => frozen,
             Err(error) => {
                 diagnostics.push(error.to_string());

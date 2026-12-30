@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_contract::{
+use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch,
     IsolatedSessionRequest, Plugin, PluginError,
 };
@@ -60,7 +60,7 @@ impl pi_provider_core::Provider for PanickingProvider {
         _request: pi_provider_core::ProviderRequest,
         _context: pi_provider_core::ProviderCallContext,
         _signal: pi_core::AbortSignal,
-    ) -> Result<pi_provider_core::ProviderStream, pi_contract::ProviderError> {
+    ) -> Result<pi_provider_core::ProviderStream, pi_plugin::ProviderError> {
         panic!("isolated prompt panic fixture");
     }
 }
@@ -74,7 +74,7 @@ impl pi_provider_core::ProviderPlugin for PanickingProviderPlugin {
     fn register(
         &self,
         context: &mut pi_provider_core::ProviderRegisterContext<'_>,
-    ) -> pi_contract::Result<()> {
+    ) -> pi_plugin::Result<()> {
         context.register_provider(Arc::new(PanickingProvider))?;
         context.register_model(pi_core::ModelSpec::new(
             "scripted", "test", "Test", "scripted",
@@ -82,7 +82,7 @@ impl pi_provider_core::ProviderPlugin for PanickingProviderPlugin {
     }
 }
 
-#[pi_contract::plugin]
+#[pi_plugin::plugin]
 impl Plugin for LifecycleProbe {
     fn id(&self) -> PluginId {
         PluginId::new("isolated-lifecycle-probe")
@@ -610,7 +610,7 @@ async fn isolated_follow_up_tracks_generation_refresh_before_turn_admission() {
 
 #[tokio::test]
 async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
-    use pi_contract::{
+    use pi_plugin::{
         ActivityId, ActivitySnapshot, ActivityStatus, PluginContext, PresentationMode,
     };
     use pi_session::{AgentSessionEvent, PiPluginContext, PluginContextBinding};
@@ -665,7 +665,7 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
         detail: None,
     };
     let plugin_session =
-        pi_contract::ContextParts::new(owner.plugin_context(pi_contract::PluginContextScope::Base))
+        pi_plugin::ContextParts::new(owner.plugin_context(pi_plugin::PluginContextScope::Base))
             .session;
     plugin_session.publish_activity(activity.clone()).unwrap();
     assert_eq!(owner.snapshot().activities, vec![activity.clone()]);
@@ -690,7 +690,7 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
 
 #[tokio::test]
 async fn isolated_session_suspends_at_tool_safepoint_and_resumes_in_place() {
-    use pi_contract::{
+    use pi_plugin::{
         IsolatedSessionStop, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
     };
     use pi_core::{SuspendReason, ToolCall, ToolCallId, ToolResult, ToolSpec};
@@ -740,13 +740,13 @@ async fn isolated_session_suspends_at_tool_safepoint_and_resumes_in_place() {
 
     struct GatePlugin(Arc<GateTool>);
 
-    #[pi_contract::plugin]
+    #[pi_plugin::plugin]
     impl Plugin for GatePlugin {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("gate-tool-plugin")
         }
 
-        fn register(&self, context: &mut RegisterContext<'_>) -> pi_contract::Result<()> {
+        fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_tool(self.0.clone())
         }
     }

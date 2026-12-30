@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-extern crate self as pi_contract;
+extern crate self as pi_plugin;
 
 #[doc(hidden)]
 pub use async_trait::async_trait as __plugin_async_trait;

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_contract::{
+use pi_plugin::{
     BashOutputSink, ModelSelectEvent, ModelSelectSource, PluginContextHandle, PluginDriver,
     RegistriesBuilder, SessionDispatchContext, SessionIdentity, ThinkingLevelSelectEvent,
     UserBashEvent, UserBashOverride, UserBashRequest,

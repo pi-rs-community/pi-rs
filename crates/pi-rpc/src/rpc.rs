@@ -1756,7 +1756,7 @@ async fn handle_command(
                     map
                 });
             let replacement = session
-                .new_session(pi_contract::NewSessionOptions {
+                .new_session(pi_plugin::NewSessionOptions {
                     parent_session: None,
                     metadata,
                 })
@@ -2099,9 +2099,9 @@ async fn handle_command(
         RpcCommand::GetCommands { .. } => {
             let mut catalog = session.catalog().command_catalog();
             catalog.sort_by_key(|command| match command.metadata.source {
-                pi_contract::CommandSource::Extension => 0,
-                pi_contract::CommandSource::Prompt => 1,
-                pi_contract::CommandSource::Skill => 2,
+                pi_plugin::CommandSource::Extension => 0,
+                pi_plugin::CommandSource::Prompt => 1,
+                pi_plugin::CommandSource::Skill => 2,
             });
             let commands = catalog
                 .into_iter()
@@ -2351,8 +2351,8 @@ async fn start_prompt(
             .prompt_with_streaming_behavior_and_receipt(
                 session_input(message, images),
                 streaming_behavior.map(|behavior| match behavior {
-                    StreamingBehavior::Steer => pi_contract::InputStreamingBehavior::Steer,
-                    StreamingBehavior::FollowUp => pi_contract::InputStreamingBehavior::FollowUp,
+                    StreamingBehavior::Steer => pi_plugin::InputStreamingBehavior::Steer,
+                    StreamingBehavior::FollowUp => pi_plugin::InputStreamingBehavior::FollowUp,
                 }),
                 move |disposition| {
                     admitted.store(true, Ordering::Release);
@@ -2460,8 +2460,8 @@ async fn queue_message(
         .queue_user_input(
             input,
             match behavior {
-                StreamingBehavior::Steer => pi_contract::InputStreamingBehavior::Steer,
-                StreamingBehavior::FollowUp => pi_contract::InputStreamingBehavior::FollowUp,
+                StreamingBehavior::Steer => pi_plugin::InputStreamingBehavior::Steer,
+                StreamingBehavior::FollowUp => pi_plugin::InputStreamingBehavior::FollowUp,
             },
         )
         .await
@@ -2478,7 +2478,7 @@ fn session_error_message(error: pi_session::SessionError) -> String {
 }
 
 fn session_input(text: String, images: Vec<ImageContent>) -> SessionInput {
-    let input = SessionInput::new(text).with_source(pi_contract::InputSource::Rpc);
+    let input = SessionInput::new(text).with_source(pi_plugin::InputSource::Rpc);
     if images.is_empty() {
         input
     } else {
@@ -2777,12 +2777,12 @@ fn session_inspect_json(session: &Session) -> Result<Value, String> {
         .into_iter()
         .map(|info| {
             let origin = match info.discovery.origin {
-                pi_contract::ToolOrigin::Local => "local",
-                pi_contract::ToolOrigin::Mcp => "mcp",
+                pi_plugin::ToolOrigin::Local => "local",
+                pi_plugin::ToolOrigin::Mcp => "mcp",
             };
             let exposure = match info.discovery.exposure {
-                pi_contract::ToolExposure::Direct => "direct",
-                pi_contract::ToolExposure::Deferred => "deferred",
+                pi_plugin::ToolExposure::Direct => "direct",
+                pi_plugin::ToolExposure::Deferred => "deferred",
             };
             let is_active = active_set.contains(info.spec.name.as_str());
             let is_hidden = hidden_set.contains(info.spec.name.as_str());
