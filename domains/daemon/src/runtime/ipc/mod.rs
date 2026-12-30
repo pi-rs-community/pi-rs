@@ -1,6 +1,8 @@
 //! NDJSON control and live-event streaming IPC over `daemon.sock`.
 
 pub mod client;
+#[cfg(unix)]
+mod daemon_ops;
 pub mod protocol;
 #[cfg(unix)]
 pub(crate) mod server;

@@ -2100,3 +2100,259 @@ async fn ws_rejects_query_ticket_caps_pre_auth_connections_and_prunes_expired_bl
     interactive.shutdown_all().await;
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn ws_mux_enforces_scopes_and_allowed_roots_on_get_summary_search_delete_and_preserves_daemon_error_details()
+ {
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(sandbox.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let safe_dir = root.join("safe");
+    let secret_dir = root.join("secret");
+    for dir in [&agent_dir, &safe_dir, &secret_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let mock = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("safe turn reply"),
+        ScriptedTurn::Reply("secret turn reply"),
+    ])
+    .await;
+    write_models_json(&agent_dir, &mock.base_url);
+    let seed_cfg = base_coding_config(
+        &safe_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let (safe_sess_id, secret_sess_id) = {
+        let seed_mgr = InteractiveSessionManager::new_standalone(seed_cfg.clone()).unwrap();
+        let safe_entry = seed_mgr
+            .create_session(pi_daemon::CreateInteractiveSessionRequest {
+                cwd: safe_dir.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let safe_id = safe_entry.session_id().to_owned();
+        let _ = safe_entry
+            .send_rpc_command(
+                json!({ "type": "prompt", "message": "safe-needle-token" }),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        let secret_entry = seed_mgr
+            .create_session(pi_daemon::CreateInteractiveSessionRequest {
+                cwd: secret_dir.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let secret_id = secret_entry.session_id().to_owned();
+        let _ = secret_entry
+            .send_rpc_command(
+                json!({ "type": "prompt", "message": "secret-needle-token" }),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+        for entry in [&safe_entry, &secret_entry] {
+            for _ in 0..80 {
+                if entry.is_idle() && entry.session().snapshot().agent.messages.len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+        seed_mgr.shutdown_all().await;
+        (safe_id, secret_id)
+    };
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(seed_cfg).unwrap());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![safe_dir.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (_obs_id, obs_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Observer,
+        "Observer Tablet",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+    let obs_ticket = mint_ticket(&http, &base_url, &obs_token).await;
+    let (mut obs_ws, _) = connect_ws_first_frame_auth(&ws_url, &obs_ticket).await;
+
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Laptop",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+    let owner_ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut owner_ws, _) = connect_ws_first_frame_auth(&ws_url, &owner_ticket).await;
+
+    // 1. Observer (`SessionRead`) can call `session/getSummary` and `session/search` on `safe_dir`,
+    //    but `secret_dir` is blocked by `allowed_roots` (`-32003`) and omitted from `session/search`!
+    obs_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "sum-safe",
+                "method": "session/getSummary",
+                "params": { "sessionId": safe_sess_id }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let sum_safe = recv_ws_json(&mut obs_ws, Duration::from_secs(3)).await;
+    assert_eq!(sum_safe["result"]["found"], true, "{sum_safe}");
+    assert_eq!(sum_safe["result"]["sessionId"], safe_sess_id);
+
+    obs_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "sum-secret",
+                "method": "session/getSummary",
+                "params": { "sessionId": secret_sess_id }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let sum_secret = recv_ws_json(&mut obs_ws, Duration::from_secs(3)).await;
+    assert_eq!(sum_secret["error"]["code"], -32003, "{sum_secret}");
+
+    obs_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "search-needle",
+                "method": "session/search",
+                "params": { "query": "needle-token" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let search_res = recv_ws_json(&mut obs_ws, Duration::from_secs(3)).await;
+    let hits = search_res["result"]["sessions"].as_array().unwrap();
+    assert_eq!(
+        hits.len(),
+        1,
+        "secret_dir session must be excluded: {search_res}"
+    );
+    assert_eq!(hits[0]["sessionId"], safe_sess_id);
+
+    // 2. `session/delete` requires `RemoteScope::SessionWrite` (Observer -> `-32003`),
+    //    rejects out-of-root `secret-sess-1` even for Owner (`-32003`), and deletes `safe-sess-1` for Owner!
+    obs_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "del-obs",
+                "method": "session/delete",
+                "params": { "sessionId": safe_sess_id }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let del_obs = recv_ws_json(&mut obs_ws, Duration::from_secs(3)).await;
+    assert_eq!(del_obs["error"]["code"], -32003, "{del_obs}");
+
+    owner_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "del-secret",
+                "method": "session/delete",
+                "params": { "sessionId": secret_sess_id }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let del_secret = recv_ws_json(&mut owner_ws, Duration::from_secs(3)).await;
+    assert_eq!(del_secret["error"]["code"], -32003, "{del_secret}");
+
+    owner_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "del-safe",
+                "method": "session/delete",
+                "params": { "sessionId": safe_sess_id }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let del_safe = recv_ws_json(&mut owner_ws, Duration::from_secs(3)).await;
+    assert_eq!(del_safe["result"]["deleted"], true, "{del_safe}");
+
+    // 3. Structured `data.details.daemonError` parity with `daemon.sock` when `DaemonError::FatalStorage` occurs!
+    let corrupt_blob = gw_cfg_corrupt_blob_metadata(&agent_dir);
+    owner_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "blob-corrupt",
+                "method": "turn/prompt",
+                "params": {
+                    "sessionId": "nonexistent",
+                    "message": "check blob",
+                    "blobIds": [corrupt_blob]
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let blob_err = recv_ws_json(&mut owner_ws, Duration::from_secs(3)).await;
+    assert_eq!(blob_err["error"]["code"], -32603, "{blob_err}");
+    assert_eq!(
+        blob_err["error"]["data"]["details"]["daemonError"],
+        json!("fatal_storage"),
+        "WS mux must preserve structured data.details.daemonError matching daemon.sock: {blob_err}"
+    );
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}
+
+fn gw_cfg_corrupt_blob_metadata(agent_dir: &std::path::Path) -> String {
+    let blobs_dir = agent_dir.join("daemon").join("remote-blobs");
+    fs::create_dir_all(&blobs_dir).unwrap();
+    let blob_id = "blob_0123456789abcdef";
+    fs::write(blobs_dir.join(format!("{blob_id}.bin")), b"raw-bytes").unwrap();
+    fs::write(blobs_dir.join(format!("{blob_id}.json")), b"{corrupt-json").unwrap();
+    blob_id.to_owned()
+}

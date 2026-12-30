@@ -889,6 +889,83 @@ impl ChannelRuntimeContext {
     }
 }
 
+/// Single online diagnostic step reported by [`ChannelPlugin::doctor_probe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelDoctorStep {
+    pub name: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+/// Redacted online connectivity diagnostic returned by [`ChannelPlugin::doctor_probe`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelDoctorProbe {
+    pub check_id: &'static str,
+    pub ok: bool,
+    pub base_url: String,
+    pub bot_identity: Option<String>,
+    pub summary_pass: String,
+    pub summary_fail: String,
+    pub steps: Vec<ChannelDoctorStep>,
+}
+
+/// Validated, unpublished channel plugin instance plus redacted `pi daemon doctor` inspection lines.
+pub struct PreparedChannelAdapter {
+    pub channel_id: String,
+    pub plugin: Box<dyn ChannelPlugin>,
+    pub config_details: Vec<String>,
+    pub config_summary: String,
+}
+
+/// Outcome of loading one built-in [`ChannelAdapterDescriptor`] from `channels.json` / environment.
+pub enum ChannelConfigLoadOutcome {
+    Enabled(PreparedChannelAdapter),
+    Disabled {
+        unconfigured_file_summary: &'static str,
+        absent_env_summary: &'static str,
+    },
+}
+
+/// Environment variable lookup callback passed into [`ChannelAdapterDescriptor`] hooks.
+pub type ChannelEnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// Root JSON map parsed from `<agent-dir>/channels.json`.
+pub type ChannelsJsonRoot = serde_json::Map<String, serde_json::Value>;
+
+/// Function signature for loading a built-in channel adapter's configuration.
+pub type ChannelLoadConfigFn = fn(
+    agent_dir: &std::path::Path,
+    channels_root: Option<&ChannelsJsonRoot>,
+    file_present: bool,
+    get_env: ChannelEnvLookup<'_>,
+) -> std::result::Result<ChannelConfigLoadOutcome, String>;
+
+/// Function signature for extracting raw secret strings to redact from logs and doctor output.
+pub type ChannelExtractRawSecretsFn =
+    fn(channels_root: Option<&ChannelsJsonRoot>, get_env: ChannelEnvLookup<'_>) -> Vec<String>;
+
+/// Function signature for warning when an OS service relies on uninherited shell secret env vars.
+pub type ChannelServiceEnvWarningFn = fn(
+    channels_path: &std::path::Path,
+    channels_root: Option<&ChannelsJsonRoot>,
+    get_env: ChannelEnvLookup<'_>,
+) -> Option<String>;
+
+/// Static host descriptor letting `pi-daemon` discover, redact, doctor-probe, and reload
+/// built-in channel plugins without hardcoding vendor option structs in `cli_host`.
+#[derive(Clone, Copy)]
+pub struct ChannelAdapterDescriptor {
+    pub channel_id: &'static str,
+    pub online_check_id: &'static str,
+    pub display_name: &'static str,
+    pub load_config: ChannelLoadConfigFn,
+    pub extract_raw_secrets: ChannelExtractRawSecretsFn,
+    pub service_env_secret_warning: ChannelServiceEnvWarningFn,
+}
+
 /// Daemon-level singleton touchpoint plugin spanning `0..N` session sleep/wake cycles.
 ///
 /// Statically linked implementations use `#[pi_channel_sdk::channel_plugin]`, while external `cdylib`
@@ -923,6 +1000,26 @@ pub trait ChannelPlugin: Send + Sync {
 
     fn capabilities(&self) -> ChannelCapabilities {
         ChannelCapabilities::default()
+    }
+
+    /// Returns any sensitive secret values held by this channel instance so host loggers and
+    /// diagnostic reports can redact them automatically.
+    fn secret_values_to_redact(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Returns the conversation identifiers currently watched by this channel instance.
+    fn watch_conversations(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Merges daemon `SignalConfig` watch conversation identifiers into this channel's inbound
+    /// watch list before the generation starts.
+    fn merge_watch_conversations(&mut self, _conversations: &[String]) {}
+
+    /// Executes an optional online connectivity probe for `pi daemon doctor --online`.
+    async fn doctor_probe(&self, _cancel: AbortSignal) -> Option<ChannelDoctorProbe> {
+        None
     }
 
     /// Runs the channel's inbound listener/connection loop until `cancel` is signalled.

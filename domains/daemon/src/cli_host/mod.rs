@@ -3,10 +3,15 @@
 //! owned directly by `pi-daemon` with zero `clap` or TUI dependencies.
 
 mod daemon;
+mod doctor;
+mod doctor_budget;
 mod ops;
+mod pairing;
 pub mod qr;
 mod service;
+mod service_platform;
 mod signals;
+mod supervisor;
 
 use std::path::{Path, PathBuf};
 

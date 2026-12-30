@@ -9,6 +9,7 @@ pub mod protocol;
 pub mod tls_auto;
 pub mod workspace_api;
 pub mod ws;
+mod ws_workspace;
 
 pub use bonjour::BonjourAdvertisement;
 pub use tls_auto::{ensure_self_signed_tls, generate_self_signed_p256_pem};

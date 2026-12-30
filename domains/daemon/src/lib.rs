@@ -8,6 +8,7 @@
 pub mod cli_host;
 pub mod host;
 pub mod interactive;
+pub mod mux;
 pub mod remote;
 pub mod runtime;
 pub mod session_pool;

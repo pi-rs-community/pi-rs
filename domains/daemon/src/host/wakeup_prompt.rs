@@ -8,11 +8,6 @@ use pi_channel_sdk::{
 };
 use pi_coding_tools::CodingToolset;
 use pi_coding_tools::bash::BashToolOptions;
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
-    ToolCallBlock, ToolCallEvent, ToolCallPatch,
-};
 use pi_core::{ImageContent, PluginId};
 use pi_daemon_store::{
     ApprovalGatePlugin, CheckpointSaveTool, DaemonError, DurableOutbox, InboxClaim,
@@ -20,6 +15,11 @@ use pi_daemon_store::{
     SignalOutputTarget, SignalReplyPolicy, read_private_file_bounded,
 };
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
+use pi_plugin::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+    RegisterContext, RegistriesBuilder, SessionPluginContext, SessionStartEvent, Tool,
+    ToolCallBlock, ToolCallEvent, ToolCallPatch,
+};
 use pi_plugin_workspace::NamedWorkspacePreset;
 
 use super::tool_fence::{

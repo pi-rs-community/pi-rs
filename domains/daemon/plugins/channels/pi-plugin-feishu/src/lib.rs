@@ -3,6 +3,7 @@
 
 //! Pure-Rust native Feishu / Lark channel plugin for `pi-daemon`.
 
+mod adapter;
 pub(crate) mod auth;
 pub(crate) mod cards;
 mod config;
@@ -16,20 +17,20 @@ pub(crate) mod ws;
 pub(crate) use inbound::thread_context;
 pub(crate) use media as attachments;
 
+pub use adapter::feishu_channel_adapter;
 pub use config::{FeishuCardMode, FeishuOptions};
 pub use probe::{FeishuProbeReport, FeishuProbeStep, probe_connectivity};
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pi_channel_sdk::{
-    ChannelCapabilities, ChannelDeliveryError, ChannelPlugin, ChannelRuntimeContext,
-    LiveProgressTarget, OutboundDelivery, OutboundReceipt, RunProgressView, ThreadContextMessage,
-    ThreadKey,
+    ChannelCapabilities, ChannelDeliveryError, ChannelDoctorProbe, ChannelDoctorStep,
+    ChannelPlugin, ChannelRuntimeContext, LiveProgressTarget, OutboundDelivery, OutboundReceipt,
+    RunProgressView, ThreadContextMessage, ThreadKey,
 };
-use pi_plugin::{
-    AbortSignal, PluginError, PluginId, PrepareContext, PrepareError, PrepareResult,
-};
+use pi_plugin::{AbortSignal, PluginError, PluginId, PrepareContext, PrepareError, PrepareResult};
 
 use crate::auth::FeishuAuthClient;
 use crate::inbound::FeishuInboundRouter;
@@ -141,6 +142,81 @@ impl ChannelPlugin for FeishuChannelPlugin {
             attachments: true,
             control_panel: true,
         }
+    }
+
+    fn secret_values_to_redact(&self) -> Vec<String> {
+        let mut secrets = Vec::new();
+        if let Ok(resolved) = self.options.resolve_app_secret()
+            && !resolved.is_empty()
+        {
+            secrets.push(resolved);
+        }
+        secrets
+    }
+
+    fn watch_conversations(&self) -> Vec<String> {
+        self.options.watch_groups.clone()
+    }
+
+    fn merge_watch_conversations(&mut self, conversations: &[String]) {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut merged = Vec::new();
+        for group in self
+            .options
+            .watch_groups
+            .iter()
+            .chain(conversations.iter())
+            .map(|g| g.trim())
+            .filter(|g| !g.is_empty())
+        {
+            if seen.insert(group.to_owned()) {
+                merged.push(group.to_owned());
+            }
+        }
+        if self.options.watch_groups != merged {
+            self.options.watch_groups = merged;
+            self.inbound = FeishuInboundRouter::with_member_cache(
+                self.options.clone(),
+                self.auth.clone(),
+                self.attachments.clone(),
+                self.members.clone(),
+            );
+            self.outbound = FeishuOutbound::new(
+                self.options.clone(),
+                self.auth.clone(),
+                self.attachments.clone(),
+                self.inbound.clone(),
+            );
+        }
+    }
+
+    async fn doctor_probe(&self, cancel: AbortSignal) -> Option<ChannelDoctorProbe> {
+        let report = probe_connectivity(&self.options, cancel).await;
+        let summary_pass = format!(
+            "Feishu online probe passed ({}, bot_open_id: {})",
+            report.base_url,
+            report.bot_open_id.as_deref().unwrap_or("unknown")
+        );
+        let summary_fail = format!("Feishu online probe failed ({})", report.base_url);
+        let steps = report
+            .steps
+            .into_iter()
+            .map(|step| ChannelDoctorStep {
+                name: step.name,
+                ok: step.ok,
+                latency_ms: step.latency_ms,
+                detail: step.detail,
+            })
+            .collect();
+        Some(ChannelDoctorProbe {
+            check_id: "feishu_online",
+            ok: report.ok,
+            base_url: report.base_url,
+            bot_identity: report.bot_open_id,
+            summary_pass,
+            summary_fail,
+            steps,
+        })
     }
 
     async fn start(

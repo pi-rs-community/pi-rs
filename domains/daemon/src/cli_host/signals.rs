@@ -469,7 +469,7 @@ mod tests {
                 pi_plugin_memory::WikiMemoryConfig::default_for_agent_dir(&agent_dir).unwrap(),
             )),
             tracked_webhooks: Arc::new(Mutex::new(Vec::new())),
-            tracked_feishu: Arc::new(Mutex::new(Vec::new())),
+            tracked_channels: Arc::new(Mutex::new(Vec::new())),
             staged_reload: Arc::new(Mutex::new(None)),
             log_writer: None,
         };
@@ -479,9 +479,11 @@ mod tests {
             .build_initial_factories(&ctx)
             .expect("initial build");
         let driver = Arc::new(ChannelPluginDriver::prepare(&ctx, initial_factories).unwrap());
-        let initial_feishu = discovery.active_feishu_plugin().expect("feishu active");
+        let initial_feishu = discovery
+            .active_channel_plugin("feishu")
+            .expect("feishu active");
         assert_eq!(
-            initial_feishu.options().watch_groups,
+            initial_feishu.watch_conversations(),
             vec!["oc_explicit_only".to_owned(), "oc_group_alpha".to_owned()]
         );
 
@@ -622,10 +624,9 @@ mod tests {
         );
         assert_eq!(
             discovery
-                .active_feishu_plugin()
+                .active_channel_plugin("feishu")
                 .unwrap()
-                .options()
-                .watch_groups,
+                .watch_conversations(),
             vec!["oc_explicit_only".to_owned(), "oc_group_alpha".to_owned()]
         );
 
@@ -673,14 +674,13 @@ mod tests {
             );
             assert_eq!(
                 discovery
-                    .active_feishu_plugin()
+                    .active_channel_plugin("feishu")
                     .unwrap()
-                    .options()
-                    .watch_groups,
+                    .watch_conversations(),
                 vec!["oc_explicit_only".to_owned(), "oc_group_alpha".to_owned()]
             );
 
-            // Restore 0600 -> reload succeeds and syncs both SignalConfig and FeishuOptions.watch_groups.
+            // Restore 0600 -> reload succeeds and syncs both SignalConfig and channel watch conversations.
             fs::set_permissions(
                 agent_dir.join("signals.json"),
                 fs::Permissions::from_mode(0o600),
@@ -699,10 +699,9 @@ mod tests {
             );
             assert_eq!(
                 discovery
-                    .active_feishu_plugin()
+                    .active_channel_plugin("feishu")
                     .unwrap()
-                    .options()
-                    .watch_groups,
+                    .watch_conversations(),
                 vec!["oc_explicit_only".to_owned(), "oc_group_gamma".to_owned()]
             );
 
@@ -752,10 +751,9 @@ mod tests {
             );
             assert_eq!(
                 discovery
-                    .active_feishu_plugin()
+                    .active_channel_plugin("feishu")
                     .unwrap()
-                    .options()
-                    .watch_groups,
+                    .watch_conversations(),
                 vec!["oc_explicit_only".to_owned(), "oc_group_gamma".to_owned()]
             );
         }

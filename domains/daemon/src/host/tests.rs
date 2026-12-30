@@ -1462,11 +1462,11 @@ async fn workspace_enter_and_thread_context_enforce_signal_ceilings_and_restore_
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal,
         OutboundDelivery, OutboundReceipt, ThreadContextMessage, ThreadKey,
     };
-    use pi_plugin::{AbortHandle, AbortSignal, Tool, ToolCallId, ToolContext, ToolUpdateSink};
     use pi_daemon_store::{
         OwnerPermissionMode, PermissionConfig, SignalDispatch, SignalExecutionPolicy,
         SignalOutputTarget, SignalReplyPolicy, SignalWorkspaceAccess,
     };
+    use pi_plugin::{AbortHandle, AbortSignal, Tool, ToolCallId, ToolContext, ToolUpdateSink};
     use pi_plugin_workspace::WorkspaceSpec;
 
     struct TestChannel(Mutex<HashMap<ThreadKey, Vec<ThreadContextMessage>>>);

@@ -3962,3 +3962,270 @@ async fn scheduled_job_executes_in_non_preset_cwd_enforces_timeout_and_skips_unk
 
     runner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn ws_mux_session_list_returns_12_field_superset_filters_and_redacts_background_thread_keys()
+{
+    use pi_daemon::{
+        CreateInteractiveSessionRequest, DaemonStore, InteractiveSessionManager, PrivateDaemonDir,
+        RemoteAuthService, RemoteDevicePlatform, RemoteDeviceRole, RemoteGateway,
+        RemoteGatewayConfig,
+    };
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_a = root.join("repo-a");
+    let repo_b = root.join("repo-b");
+    let secret_repo = root.join("secret-repo");
+    for dir in [&agent_dir, &repo_a, &repo_b, &secret_repo] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let mock = MockOpenAiServer::start(vec![
+        ScriptedTurn::Reply("bg reply allowed"),
+        ScriptedTurn::Reply("bg reply secret"),
+    ])
+    .await;
+    write_models_json(&agent_dir, &mock.base_url);
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([
+            { "name": "alpha", "primaryRoot": repo_a },
+            { "name": "secret", "primaryRoot": secret_repo }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cfg = daemon_config(&repo_a, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let runner = Arc::new(DaemonSessionRunner::new(cfg, store).unwrap());
+
+    // Seed two background daemon sessions: one inside `repo_a` (allowed) and one in `secret_repo` (outside allowed_roots).
+    runner
+        .inbox()
+        .admit_trusted(
+            InboundEnvelope::new(
+                ThreadKey::new("timer", "oc_allowed_private_thread"),
+                ChannelPrincipal::new("timer:system").with_verified_owner(true),
+                InboundKind::TimerWake {
+                    job_id: "job-allowed".to_owned(),
+                    job_name: "Allowed Job".to_owned(),
+                    prompt: "allowed bg prompt".to_owned(),
+                    workspace_hint: None,
+                    chain_depth: 0,
+                    timeout_seconds: None,
+                    cwd: Some(repo_a.clone()),
+                    workspace: None,
+                    options: None,
+                },
+            ),
+            1_000,
+        )
+        .unwrap();
+    let _ = runner.execute_next_ready(1_000, 1).await.unwrap().unwrap();
+
+    runner
+        .inbox()
+        .admit_trusted(
+            InboundEnvelope::new(
+                ThreadKey::new("timer", "oc_secret_private_thread"),
+                ChannelPrincipal::new("timer:system").with_verified_owner(true),
+                InboundKind::TimerWake {
+                    job_id: "job-secret".to_owned(),
+                    job_name: "Secret Job".to_owned(),
+                    prompt: "secret bg prompt".to_owned(),
+                    workspace_hint: None,
+                    chain_depth: 0,
+                    timeout_seconds: None,
+                    cwd: Some(secret_repo.clone()),
+                    workspace: None,
+                    options: None,
+                },
+            ),
+            2_000,
+        )
+        .unwrap();
+    let _ = runner.execute_next_ready(2_000, 1).await.unwrap().unwrap();
+
+    let interactive =
+        Arc::new(InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner), None).unwrap());
+    let created_a = interactive
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_a.clone(),
+            ..CreateInteractiveSessionRequest::default()
+        })
+        .await
+        .unwrap();
+    let created_a_id = created_a.session_id().to_owned();
+    let _ = created_a
+        .send_rpc_command(
+            json!({ "type": "set_session_name", "name": "Alpha Interactive" }),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    let _created_b = interactive
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_b.clone(),
+            ..CreateInteractiveSessionRequest::default()
+        })
+        .await
+        .unwrap();
+
+    let auth = RemoteAuthService::new(runner.store().clone());
+    let mut gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    gw_cfg.allowed_roots = vec![repo_a.clone(), repo_b.clone()];
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let code = auth
+        .issue_pairing_code(RemoteDeviceRole::Owner, now_ms)
+        .unwrap();
+    let paired = auth
+        .redeem_pairing_code(
+            &code.code,
+            "Pie Desktop",
+            RemoteDevicePlatform::Macos,
+            now_ms + 1,
+        )
+        .unwrap()
+        .unwrap();
+    let dev = auth
+        .authenticate_bearer(&paired.device_token, now_ms + 2)
+        .unwrap()
+        .unwrap();
+    let ticket = auth.mint_ws_ticket(&dev, now_ms + 2).unwrap();
+
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let mut req = ws_url.as_str().into_client_request().unwrap();
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("pi-ticket.{}", ticket.ticket).parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    async fn recv_ws(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> Value {
+        use futures::StreamExt as _;
+        while let Some(Ok(msg)) = ws.next().await {
+            if let WsMsg::Text(t) = msg {
+                return serde_json::from_str::<Value>(&t).unwrap();
+            }
+        }
+        panic!("ws closed unexpectedly");
+    }
+    use futures::SinkExt as _;
+    ws.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recv_ws(&mut ws).await["id"], 1);
+
+    // 1. `session/list` with `workspaces`, `includeStats: true`, and `limit: 1` returns all 12+4 MuxSessionSummary fields.
+    ws.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "list-stats",
+            "method": "session/list",
+            "params": {
+                "workspaces": [repo_a],
+                "includeStats": true,
+                "profile": "interactive",
+                "limit": 1
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let list_resp = recv_ws(&mut ws).await;
+    let rows = list_resp["result"]["sessions"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "workspaces + limit + profile filter must apply: {list_resp}"
+    );
+    let row = &rows[0];
+    assert_eq!(row["sessionId"], created_a_id);
+    for required_key in [
+        "sessionId",
+        "name",
+        "title",
+        "firstUserMessage",
+        "cwd",
+        "workspacePreset",
+        "isIdle",
+        "isRunning",
+        "activeSubscribers",
+        "pendingApprovals",
+        "updatedAtMs",
+        "profile",
+        "messageCount",
+        "sizeBytes",
+        "storageKind",
+        "isWorktree",
+    ] {
+        assert!(
+            row.get(required_key).is_some(),
+            "/v1/ws session/list row missing `{required_key}`: {row}"
+        );
+    }
+
+    // 2. `profile: "background"` over `/v1/ws` returns ONLY `allowed_roots`-confined `UnifiedSessionItem` rows
+    //    and NEVER leaks `ThreadKey` (`oc_*`) or `sessionJsonlPath`!
+    ws.send(WsMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "list-bg",
+            "method": "session/list",
+            "params": { "profile": "background" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let bg_resp = recv_ws(&mut ws).await;
+    let bg_blob = bg_resp.to_string();
+    let bg_rows = bg_resp["result"]["sessions"].as_array().unwrap();
+    assert_eq!(
+        bg_rows.len(),
+        1,
+        "only allowed_roots background session may be visible over /v1/ws: {bg_resp}"
+    );
+    assert_eq!(bg_rows[0]["profile"], "background");
+    assert!(
+        !bg_blob.contains("oc_allowed_private_thread")
+            && !bg_blob.contains("oc_secret_private_thread")
+            && !bg_blob.contains("sessionJsonlPath")
+            && !bg_blob.contains("channelId"),
+        "/v1/ws background session/list must never leak IM ThreadKey or raw jsonl path: {bg_blob}"
+    );
+
+    gateway.shutdown().await;
+    interactive.shutdown_all().await;
+    runner.shutdown().await.unwrap();
+}
