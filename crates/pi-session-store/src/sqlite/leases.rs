@@ -68,16 +68,16 @@ impl SessionLease {
         }
     }
 
-    /// Asynchronously extends the expiration timestamp of this lease by `ttl_ms` without
-    /// blocking Tokio worker threads.
-    pub async fn renew_async(&mut self, ttl_ms: i64) -> Result<(), HistoryError> {
+    /// Asynchronously extends the expiration timestamp of this lease by `ttl_ms` from
+    /// current wall time without blocking Tokio worker threads.
+    pub async fn renew(&mut self, ttl_ms: i64) -> Result<(), HistoryError> {
         let Some(ref writer) = self.writer else {
             return Err(HistoryError::Storage(
                 "session lease already released".into(),
             ));
         };
         let expires_at_ms = writer
-            .renew_lease_async(
+            .renew_lease(
                 self.info.session_id.clone(),
                 self.info.holder_kind.clone(),
                 self.info.holder_id.clone(),
@@ -89,50 +89,19 @@ impl SessionLease {
         Ok(())
     }
 
-    /// Extends the expiration timestamp of this lease by `ttl_ms` from current wall time.
-    pub fn renew(&mut self, ttl_ms: i64) -> Result<(), HistoryError> {
-        let Some(ref writer) = self.writer else {
-            return Err(HistoryError::Storage(
-                "session lease already released".into(),
-            ));
-        };
-        let expires_at_ms = writer.renew_lease_sync(
-            self.info.session_id.clone(),
-            self.info.holder_kind.clone(),
-            self.info.holder_id.clone(),
-            self.info.pid,
-            ttl_ms,
-        )?;
-        self.info.expires_at_ms = expires_at_ms;
-        Ok(())
-    }
-
-    /// Asynchronously releases this lease without blocking Tokio worker threads.
-    pub async fn release_async(mut self) -> Result<bool, HistoryError> {
+    /// Asynchronously releases this lease and returns `Ok(true)` if the lease handle was active.
+    pub async fn release(mut self) -> Result<bool, HistoryError> {
         let Some(writer) = self.writer.take() else {
             return Ok(false);
         };
         writer
-            .release_lease_ref_async(
+            .release_lease_ref(
                 self.info.session_id.clone(),
                 self.info.holder_kind.clone(),
                 self.info.holder_id.clone(),
                 self.info.pid,
             )
             .await
-    }
-
-    /// Explicitly releases this lease and returns `Ok(true)` if the lease handle was active.
-    pub fn release(mut self) -> Result<bool, HistoryError> {
-        let Some(writer) = self.writer.take() else {
-            return Ok(false);
-        };
-        writer.release_lease_ref_sync(
-            self.info.session_id.clone(),
-            self.info.holder_kind.clone(),
-            self.info.holder_id.clone(),
-            self.info.pid,
-        )
     }
 }
 

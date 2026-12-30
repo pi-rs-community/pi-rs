@@ -580,7 +580,7 @@ impl SqliteWriterHandle {
         rx.recv().map_err(|_| writer_closed_err())?
     }
 
-    pub(crate) async fn acquire_lease_async(
+    pub(crate) async fn acquire_lease(
         &self,
         session_id: String,
         holder_kind: LeaseHolderKind,
@@ -628,51 +628,7 @@ impl SqliteWriterHandle {
         }
     }
 
-    pub(crate) fn acquire_lease_sync(
-        &self,
-        session_id: String,
-        holder_kind: LeaseHolderKind,
-        holder_id: String,
-        pid: u32,
-        ttl_ms: i64,
-    ) -> Result<SessionLeaseInfo, HistoryError> {
-        let key: LeaseRefKey = (
-            session_id.clone(),
-            holder_kind.as_str().to_owned(),
-            holder_id.clone(),
-            pid,
-        );
-        *self.local_lease_refs.lock().entry(key.clone()).or_insert(0) += 1;
-        let mut ref_guard = PendingAcquireRefGuard {
-            writer: self,
-            key,
-            holder_kind: holder_kind.clone(),
-            enqueued: false,
-            committed: false,
-        };
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.queue.enqueue_nonblocking(WriteCommand::AcquireLease {
-            session_id,
-            holder_kind,
-            holder_id,
-            pid,
-            ttl_ms,
-            reply: Reply::Sync(tx),
-        })?;
-        ref_guard.enqueued = true;
-        match rx.recv().map_err(|_| writer_closed_err())? {
-            Ok(info) => {
-                ref_guard.committed = true;
-                Ok(info)
-            }
-            Err(err) => {
-                ref_guard.enqueued = false;
-                Err(err)
-            }
-        }
-    }
-
-    pub(crate) async fn renew_lease_async(
+    pub(crate) async fn renew_lease(
         &self,
         session_id: String,
         holder_kind: LeaseHolderKind,
@@ -694,27 +650,7 @@ impl SqliteWriterHandle {
         rx.await.map_err(|_| writer_closed_err())?
     }
 
-    pub(crate) fn renew_lease_sync(
-        &self,
-        session_id: String,
-        holder_kind: LeaseHolderKind,
-        holder_id: String,
-        pid: u32,
-        ttl_ms: i64,
-    ) -> Result<i64, HistoryError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.queue.enqueue_nonblocking(WriteCommand::RenewLease {
-            session_id,
-            holder_kind,
-            holder_id,
-            pid,
-            ttl_ms,
-            reply: Reply::Sync(tx),
-        })?;
-        rx.recv().map_err(|_| writer_closed_err())?
-    }
-
-    pub(crate) async fn release_lease_ref_async(
+    pub(crate) async fn release_lease_ref(
         &self,
         session_id: String,
         holder_kind: LeaseHolderKind,
@@ -736,28 +672,6 @@ impl SqliteWriterHandle {
             })
             .await?;
         rx.await.map_err(|_| writer_closed_err())?
-    }
-
-    pub(crate) fn release_lease_ref_sync(
-        &self,
-        session_id: String,
-        holder_kind: LeaseHolderKind,
-        holder_id: String,
-        pid: u32,
-    ) -> Result<bool, HistoryError> {
-        if self.decrement_local_lease_ref(&session_id, &holder_kind, &holder_id, pid) {
-            return Ok(true);
-        }
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.queue.enqueue_nonblocking(WriteCommand::ReleaseLease {
-            session_id,
-            holder_kind,
-            holder_id,
-            pid,
-            in_flight: None,
-            reply: Reply::Sync(tx),
-        })?;
-        rx.recv().map_err(|_| writer_closed_err())?
     }
 
     pub(crate) fn release_lease_ref_detached(

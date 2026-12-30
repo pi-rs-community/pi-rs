@@ -349,7 +349,7 @@ impl SqliteSessionRepo {
     }
 
     async fn acquire_default_lease(&self, session_id: &str) -> Result<SessionLease, HistoryError> {
-        self.acquire_lease_with_pid_async(
+        self.acquire_lease_with_pid(
             session_id,
             self.lease_owner.holder_kind.clone(),
             &self.lease_owner.holder_id,
@@ -386,48 +386,7 @@ impl SqliteSessionRepo {
 
     /// Asynchronously acquires a durable cross-process lease in `session_leases` using
     /// `std::process::id()` without blocking Tokio worker threads.
-    pub async fn acquire_lease_async(
-        &self,
-        session_id: &str,
-        holder_kind: LeaseHolderKind,
-        holder_id: &str,
-        ttl_ms: i64,
-    ) -> Result<SessionLease, HistoryError> {
-        self.acquire_lease_with_pid_async(
-            session_id,
-            holder_kind,
-            holder_id,
-            std::process::id(),
-            ttl_ms,
-        )
-        .await
-    }
-
-    /// Asynchronously acquires a durable cross-process lease in `session_leases` with an
-    /// explicit PID without blocking Tokio worker threads.
-    pub async fn acquire_lease_with_pid_async(
-        &self,
-        session_id: &str,
-        holder_kind: LeaseHolderKind,
-        holder_id: &str,
-        pid: u32,
-        ttl_ms: i64,
-    ) -> Result<SessionLease, HistoryError> {
-        let info = self
-            .writer
-            .acquire_lease_async(
-                session_id.to_owned(),
-                holder_kind,
-                holder_id.to_owned(),
-                pid,
-                ttl_ms,
-            )
-            .await?;
-        Ok(SessionLease::new(info, Arc::clone(&self.writer)))
-    }
-
-    /// Acquires a durable cross-process lease in `session_leases` using `std::process::id()`.
-    pub fn acquire_lease(
+    pub async fn acquire_lease(
         &self,
         session_id: &str,
         holder_kind: LeaseHolderKind,
@@ -441,10 +400,12 @@ impl SqliteSessionRepo {
             std::process::id(),
             ttl_ms,
         )
+        .await
     }
 
-    /// Acquires a durable cross-process lease in `session_leases` with an explicit PID.
-    pub fn acquire_lease_with_pid(
+    /// Asynchronously acquires a durable cross-process lease in `session_leases` with an
+    /// explicit PID without blocking Tokio worker threads.
+    pub async fn acquire_lease_with_pid(
         &self,
         session_id: &str,
         holder_kind: LeaseHolderKind,
@@ -452,13 +413,16 @@ impl SqliteSessionRepo {
         pid: u32,
         ttl_ms: i64,
     ) -> Result<SessionLease, HistoryError> {
-        let info = self.writer.acquire_lease_sync(
-            session_id.to_owned(),
-            holder_kind,
-            holder_id.to_owned(),
-            pid,
-            ttl_ms,
-        )?;
+        let info = self
+            .writer
+            .acquire_lease(
+                session_id.to_owned(),
+                holder_kind,
+                holder_id.to_owned(),
+                pid,
+                ttl_ms,
+            )
+            .await?;
         Ok(SessionLease::new(info, Arc::clone(&self.writer)))
     }
 

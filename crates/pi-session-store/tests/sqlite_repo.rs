@@ -196,23 +196,26 @@ async fn sqlite_repo_lists_2000_sessions_under_2ms_and_auto_imports_legacy_jsonl
             1001,
             30_000,
         )
+        .await
         .unwrap();
     assert!(
         repo2
             .acquire_lease_with_pid("legacy-v4", LeaseHolderKind::Cli, "cli-b", 2002, 30_000)
+            .await
             .is_err(),
         "second process/holder must be excluded while active lease is held"
     );
-    lease1.renew(60_000).unwrap();
+    lease1.renew(60_000).await.unwrap();
     assert_eq!(
         repo.inspect_lease("legacy-v4").unwrap().unwrap().holder_id,
         "daemon-a"
     );
-    assert!(lease1.release().unwrap());
+    assert!(lease1.release().await.unwrap());
     assert!(repo.inspect_lease("legacy-v4").unwrap().is_none());
 
     let _lease2 = repo2
         .acquire_lease_with_pid("legacy-v4", LeaseHolderKind::Cli, "cli-b", 2002, 30_000)
+        .await
         .unwrap();
 }
 
@@ -322,6 +325,7 @@ async fn sqlite_repo_enforces_cross_holder_open_leases_and_delete_clears_lease()
             999_999,
             30_000,
         )
+        .await
         .unwrap();
 
     // Opening `leased-sess` for writing via `SessionRepository::open` MUST fail while daemon holds lease.
@@ -339,7 +343,7 @@ async fn sqlite_repo_enforces_cross_holder_open_leases_and_delete_clears_lease()
     assert_eq!(readonly_doc.messages().len(), 1);
 
     // Once daemon releases the lease (`--takeover`), CLI `open` succeeds and acquires a live CLI lease.
-    assert!(daemon_lease.release().unwrap());
+    assert!(daemon_lease.release().await.unwrap());
     let opened = repo_cli
         .open("leased-sess")
         .await
@@ -360,6 +364,7 @@ async fn sqlite_repo_enforces_cross_holder_open_leases_and_delete_clears_lease()
             888_888,
             30_000,
         )
+        .await
         .unwrap();
     assert!(repo_cli.delete(&storage_key).await.unwrap());
     assert!(
@@ -975,7 +980,7 @@ async fn dropping_session_lease_inside_tokio_runtime_does_not_block_worker() {
     journal.sync().await.unwrap();
 
     let lease = repo
-        .acquire_lease_with_pid_async(
+        .acquire_lease_with_pid(
             "separately-leased-sess",
             LeaseHolderKind::Daemon,
             "daemon-holder",

@@ -909,15 +909,6 @@ struct CachedJsonlPreview {
     preview: preview::JsonlSummaryPreview,
 }
 
-#[derive(Debug, Clone)]
-struct CachedSqlitePreview {
-    modified_at_ms: i64,
-    title: Option<String>,
-    first_user_message: Option<String>,
-    message_count: usize,
-    size_bytes: u64,
-}
-
 /// Configuration for opening a [`CodingSessionPool`].
 #[derive(Clone)]
 pub struct CodingSessionPoolOptions {
@@ -986,7 +977,6 @@ pub struct CodingSessionPool {
     change_generation: AtomicU64,
     sqlite_repo: Option<Arc<SqliteSessionRepo>>,
     preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
-    sqlite_preview_cache: Mutex<HashMap<String, CachedSqlitePreview>>,
     workspace_cache: Arc<crate::cache::WorkspaceGenerationCache>,
     catalog_events: tokio::sync::broadcast::Sender<CatalogChangedEvent>,
     catalog_revision: Arc<AtomicU64>,
@@ -1075,7 +1065,6 @@ impl CodingSessionPool {
             change_generation: AtomicU64::new(1),
             sqlite_repo,
             preview_cache: Mutex::new(HashMap::new()),
-            sqlite_preview_cache: Mutex::new(HashMap::new()),
             workspace_cache: Arc::new(crate::cache::WorkspaceGenerationCache::new()),
             catalog_events,
             catalog_revision: Arc::new(AtomicU64::new(0)),
@@ -2797,7 +2786,7 @@ impl CodingSessionPool {
                 if kind_str == Some("subagent") {
                     continue;
                 }
-                let unified = self.summary_from_sqlite_row(repo, &sum).await;
+                let unified = self.summary_from_sqlite_row(&sum);
                 if kind_str != Some("sidecar")
                     && is_subagent_first_message(unified.first_user_message.as_deref())
                 {
@@ -3003,10 +2992,6 @@ impl CodingSessionPool {
                         )));
                     }
                 }
-                self.sqlite_preview_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(trimmed);
                 self.bump_change_generation();
                 return Ok(PromoteSidecarResult {
                     session_id: trimmed.to_owned(),
@@ -3122,10 +3107,6 @@ impl CodingSessionPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(path);
         }
-        self.sqlite_preview_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(trimmed);
 
         let mut deleted_any = had_live_entry;
         if let Some(ref repo) = self.sqlite_repo {
@@ -3245,7 +3226,7 @@ impl CodingSessionPool {
         if let Some(ref repo) = self.sqlite_repo
             && let Ok(Some((sum, _))) = repo.find_by_id_including_isolated(trimmed).await
         {
-            return Ok(Some(self.summary_from_sqlite_row(repo, &sum).await));
+            return Ok(Some(self.summary_from_sqlite_row(&sum)));
         }
 
         if let Ok(path) = self.resolve_session_jsonl_path(trimmed)
@@ -3324,10 +3305,6 @@ impl CodingSessionPool {
                         .set_name_with_entry(opt_name)
                         .await
                         .map_err(|err| MuxError::Storage(err.to_string()))?;
-                    self.sqlite_preview_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(trimmed_id);
                     return Ok(());
                 }
                 Err(pi::HistoryError::NotFound(_)) => {}
@@ -3933,11 +3910,7 @@ impl CodingSessionPool {
         })
     }
 
-    async fn summary_from_sqlite_row(
-        &self,
-        repo: &SqliteSessionRepo,
-        sum: &pi::session::SessionSummary,
-    ) -> UnifiedSessionSummary {
+    fn summary_from_sqlite_row(&self, sum: &pi::session::SessionSummary) -> UnifiedSessionSummary {
         let cwd = preview::extract_summary_cwd(sum)
             .map(PathBuf::from)
             .unwrap_or_else(|| self.base_config.cwd.clone());
@@ -3953,62 +3926,12 @@ impl CodingSessionPool {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let modified_at_ms = sum.modified_at as i64;
-        let (title, first_user_message, message_count, size_bytes) = if sum.summary_projected {
-            (
-                sum.title.clone(),
-                sum.first_user_message.clone(),
-                Some(sum.message_count as usize),
-                Some(sum.size_bytes),
-            )
-        } else {
-            let cached = self
-                .sqlite_preview_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&sum.id)
-                .filter(|c| c.modified_at_ms == modified_at_ms)
-                .cloned();
-            if let Some(hit) = cached {
-                (
-                    hit.title,
-                    hit.first_user_message,
-                    Some(hit.message_count),
-                    Some(hit.size_bytes),
-                )
-            } else {
-                match repo.read_document(&sum.id).await {
-                    Ok(doc) => {
-                        let (first_user, count, bytes) =
-                            preview::extract_doc_preview_and_stats(&doc);
-                        let title = doc
-                            .name
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty());
-                        self.sqlite_preview_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(
-                                sum.id.clone(),
-                                CachedSqlitePreview {
-                                    modified_at_ms,
-                                    title: title.clone(),
-                                    first_user_message: first_user.clone(),
-                                    message_count: count,
-                                    size_bytes: bytes,
-                                },
-                            );
-                        (title, first_user, Some(count), Some(bytes))
-                    }
-                    Err(_) => (None, None, None, None),
-                }
-            }
-        };
         UnifiedSessionSummary {
             session_id: sum.id.clone(),
             profile: SessionProfile::Interactive,
             cwd: cwd.clone(),
-            title,
-            first_user_message,
+            title: sum.title.clone(),
+            first_user_message: sum.first_user_message.clone(),
             workspace_preset,
             branch: None,
             jsonl_path: None,
@@ -4017,8 +3940,8 @@ impl CodingSessionPool {
             active_subscribers: 0,
             pending_approvals: 0,
             updated_at_ms: modified_at_ms,
-            message_count,
-            size_bytes,
+            message_count: Some(sum.message_count as usize),
+            size_bytes: Some(sum.size_bytes),
             storage_kind: Some("sqlite".to_owned()),
             is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
         }
@@ -4159,7 +4082,7 @@ impl CodingSessionPool {
                 {
                     break;
                 }
-                let unified = self.summary_from_sqlite_row(repo, &sum).await;
+                let unified = self.summary_from_sqlite_row(&sum);
                 if is_subagent_first_message(unified.first_user_message.as_deref()) {
                     continue;
                 }
@@ -4664,7 +4587,7 @@ impl CodingSessionPool {
         // Only acquire an auxiliary pool lease for legacy JSONL-backed interactive sessions.
         let sqlite_lease = if !ephemeral && jsonl_path.is_some() {
             if let Some(ref repo) = self.sqlite_repo {
-                repo.acquire_lease_async(
+                repo.acquire_lease(
                     &session_id,
                     self.lease_holder_kind.clone(),
                     &self.lease_holder_id,
@@ -5354,6 +5277,7 @@ mod tests {
                 99999,
                 60_000,
             )
+            .await
             .unwrap();
 
         let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
@@ -6748,10 +6672,6 @@ mod tests {
             .await
             .unwrap();
 
-        pool.sqlite_preview_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
         pool.preview_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6822,7 +6742,9 @@ mod tests {
             "unexpected list result: {list_val}"
         );
 
-        // 4. Verify zero off-root transcripts were cached/scanned during confined list + search.
+        // 4. Verify zero off-root .jsonl transcripts were scanned into `preview_cache`, and
+        //    verify `session/list` projects SQLite summary fields (`firstUserMessage`, `messageCount`,
+        //    `sizeBytes`) directly from `SessionSummary` (`summary_from_sqlite_row` takes no repo handle).
         assert!(
             pool.preview_cache
                 .lock()
@@ -6830,16 +6752,28 @@ mod tests {
                 .is_empty(),
             "off-root .jsonl transcript must not be scanned into preview_cache"
         );
-        let sql_cached_keys: Vec<String> = pool
-            .sqlite_preview_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect();
+        let list_with_stats = dispatcher
+            .dispatch_interactive_request(
+                "session/list",
+                &json!({ "limit": 2, "includeStats": true }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let allowed_item = &list_with_stats["sessions"][0];
+        assert_eq!(allowed_item["sessionId"], "allowed-sess-1");
+        assert_eq!(allowed_item["messageCount"], 1);
         assert!(
-            sql_cached_keys.is_empty(),
-            "projected SQLite summaries must avoid loading transcripts into sqlite_preview_cache (got {sql_cached_keys:?})"
+            allowed_item["sizeBytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0),
+            "session/list must project non-zero sizeBytes from SQLite summary row: {allowed_item}"
+        );
+        assert!(
+            allowed_item["firstUserMessage"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("SECRET_TOKEN")),
+            "session/list must project firstUserMessage directly from SQLite summary row: {allowed_item}"
         );
     }
 

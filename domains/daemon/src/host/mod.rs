@@ -137,7 +137,7 @@ struct CachedDaemonSession {
     thread: ThreadKey,
     session: Session,
     kind: CachedSessionKind,
-    sqlite_lease: Option<Arc<Mutex<Option<pi_coding::SessionLease>>>>,
+    sqlite_lease: Option<Arc<tokio::sync::Mutex<Option<pi_coding::SessionLease>>>>,
     use_subagent_origin: bool,
     last_target: OutboxTarget,
     last_active_at: Instant,
@@ -1072,12 +1072,9 @@ impl DaemonSessionRunner {
             let _ = repo.sync_jsonl_file(jsonl_path);
         }
         if let Some(ref lease_slot) = entry.sqlite_lease
-            && let Some(lease) = lease_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
+            && let Some(lease) = lease_slot.lock().await.take()
         {
-            let _ = lease.release();
+            let _ = lease.release().await;
         }
     }
 
@@ -1205,12 +1202,9 @@ impl DaemonSessionRunner {
                 let _ = repo.sync_jsonl_file(jsonl_path);
             }
             if let Some(ref lease_slot) = entry.sqlite_lease
-                && let Some(lease) = lease_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
+                && let Some(lease) = lease_slot.lock().await.take()
             {
-                let _ = lease.release();
+                let _ = lease.release().await;
             }
         }
         owner_res.map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
@@ -1480,7 +1474,12 @@ impl DaemonSessionRunner {
         use_subagent_origin: bool,
         initial_signal_policy: Option<SignalExecutionPolicy>,
     ) -> Result<CachedDaemonSession, DaemonError> {
-        let stale_origin_entry = {
+        enum CacheLookup {
+            Hit(CachedDaemonSession),
+            StaleOrigin(CachedDaemonSession),
+            Miss,
+        }
+        let lookup = {
             let mut guard = self
                 .cache
                 .lock()
@@ -1488,19 +1487,28 @@ impl DaemonSessionRunner {
             if let Some(existing) = guard.get_mut(thread) {
                 if !existing.is_guest() && existing.use_subagent_origin == use_subagent_origin {
                     existing.last_active_at = Instant::now();
-                    if let Some(ref slot) = existing.sqlite_lease
-                        && let Some(ref mut lease) = *slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    {
-                        let _ = lease.renew(60_000);
+                    CacheLookup::Hit(existing.clone())
+                } else {
+                    match guard.remove(thread) {
+                        Some(evicted) => CacheLookup::StaleOrigin(evicted),
+                        None => CacheLookup::Miss,
                     }
-                    return Ok(existing.clone());
                 }
-                guard.remove(thread)
             } else {
-                None
+                CacheLookup::Miss
             }
+        };
+        let stale_origin_entry = match lookup {
+            CacheLookup::Hit(existing) => {
+                if let Some(ref slot) = existing.sqlite_lease
+                    && let Some(ref mut lease) = *slot.lock().await
+                {
+                    let _ = lease.renew(60_000).await;
+                }
+                return Ok(existing);
+            }
+            CacheLookup::StaleOrigin(evicted) => Some(evicted),
+            CacheLookup::Miss => None,
         };
         let inherited_diagnostics_reported = stale_origin_entry
             .as_ref()
@@ -1667,17 +1675,20 @@ impl DaemonSessionRunner {
 
         let session_id = session.id();
         let sqlite_lease = if let Some(ref repo) = self.sqlite_lease_repo {
-            match repo.acquire_lease(
-                &session_id,
-                pi_coding::LeaseHolderKind::Daemon,
-                "daemon",
-                60_000,
-            ) {
+            match repo
+                .acquire_lease(
+                    &session_id,
+                    pi_coding::LeaseHolderKind::Daemon,
+                    "daemon",
+                    60_000,
+                )
+                .await
+            {
                 Ok(lease) => {
                     if jsonl_path.exists() {
                         let _ = repo.sync_jsonl_file(&jsonl_path);
                     }
-                    Some(Arc::new(Mutex::new(Some(lease))))
+                    Some(Arc::new(tokio::sync::Mutex::new(Some(lease))))
                 }
                 Err(err) => {
                     let _ = self.owner_manager.close_session(&session).await;
