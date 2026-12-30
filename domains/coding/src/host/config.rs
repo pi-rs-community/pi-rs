@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use pi_core::ThinkingLevel;
-use pi_js_package_manager::ResolveRequest as JsResolveRequest;
+use pi_js_plugin::package_manager::ResolveRequest as JsResolveRequest;
 use serde_json::Value;
 
 use crate::Features;
@@ -216,7 +216,7 @@ pub struct Config {
     pub ephemeral_mcp_servers: Vec<EphemeralMcpServer>,
     /// Controls whether local JSONL session journals call `sync_data()` on every
     /// commit (`Strict`) or only at external side-effect / turn boundaries (`Boundary`).
-    pub session_sync_policy: pi_session_jsonl::SyncPolicy,
+    pub session_sync_policy: pi_session_store::SyncPolicy,
     pub extension_flag_values: BTreeMap<String, serde_json::Value>,
 }
 
@@ -269,7 +269,7 @@ impl Config {
             load_workspace_config: true,
             load_mcp_config: true,
             ephemeral_mcp_servers: Vec::new(),
-            session_sync_policy: pi_session_jsonl::SyncPolicy::Boundary,
+            session_sync_policy: pi_session_store::SyncPolicy::Boundary,
             extension_flag_values: BTreeMap::new(),
         }
     }

@@ -1,6 +1,12 @@
 mod catalog;
+pub mod coding;
 mod compare;
 mod exec;
+
+pub use coding::{
+    CodingEvalCase, CodingEvalHarness, CodingEvalOptions, CodingEvalSystemPrompt,
+    CodingEvalVariant, CodingFeatureFlag,
+};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +14,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use pi_coding::Config;
-use pi_coding_eval::CodingEvalHarness;
 use pi_eval::{ArtifactStore, EvalExecutionOutcome, EvalRun, summarize_comparisons};
 use pi_js_plugin::JsPluginHost;
 

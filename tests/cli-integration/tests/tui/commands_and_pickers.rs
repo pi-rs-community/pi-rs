@@ -877,7 +877,7 @@ async fn app_reads_skill_commands_from_the_active_runtime_generation() {
     let session = Session::create_standalone(
         runtime,
         pi_session::SessionPersistenceConfig::Journal(Box::new(
-            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+            pi_session_store::JsonlJournal::deferred(directory.path().join("session.jsonl"))
                 .unwrap(),
         )),
         Default::default(),
@@ -1307,7 +1307,7 @@ fn usage_recorded_session_event_forwards_tui_lifecycle_event_to_regions() {
 async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let opened = pi_session_jsonl::create_jsonl_journal(
+    let opened = pi_session_store::create_jsonl_journal(
         &path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("usage-resume"),
@@ -1383,7 +1383,7 @@ async fn resumed_app_restores_all_entry_usage_and_unknown_compacted_context() {
         .unwrap();
     let session = Session::open_standalone(
         runtime,
-        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+        pi_session_store::open_jsonl_journal(&path).await.unwrap(),
         Default::default(),
     )
     .await
@@ -1437,7 +1437,7 @@ async fn model_command_opens_models_from_the_active_runtime_registry() {
     let session = Session::create_standalone(
         runtime,
         pi_session::SessionPersistenceConfig::Journal(Box::new(
-            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+            pi_session_store::JsonlJournal::deferred(directory.path().join("session.jsonl"))
                 .unwrap(),
         )),
         Default::default(),
@@ -1472,7 +1472,7 @@ async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
     std::fs::create_dir_all(&other_cwd).unwrap();
 
     let current_path = sessions.join("current.jsonl");
-    let current_opened = pi_session_jsonl::create_jsonl_journal(
+    let current_opened = pi_session_store::create_jsonl_journal(
         &current_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("current"),
@@ -1495,7 +1495,7 @@ async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
         .unwrap();
 
     let previous_path = sessions.join("previous.jsonl");
-    let previous_opened = pi_session_jsonl::create_jsonl_journal(
+    let previous_opened = pi_session_store::create_jsonl_journal(
         &previous_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("previous"),
@@ -1521,7 +1521,7 @@ async fn resume_catalog_discovers_session_information_for_the_current_cwd() {
         .await
         .unwrap();
 
-    pi_session_jsonl::create_jsonl_journal(
+    pi_session_store::create_jsonl_journal(
         sessions.join("other.jsonl"),
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("other"),
@@ -1583,7 +1583,7 @@ async fn resume_session_catalog_isolates_same_cwd_workspace_presets_and_shows_al
                     .unwrap();
             }
             drop(
-                pi_session_jsonl::create_jsonl_journal(path, header, &[])
+                pi_session_store::create_jsonl_journal(path, header, &[])
                     .await
                     .unwrap(),
             );
@@ -1913,7 +1913,7 @@ async fn resume_scanner_handles_multibyte_cjk_at_128_and_256_byte_boundaries() {
     // both the `message_start + 128` slice boundary and the `256` head slice boundary.
     for pad in 0..80 {
         let candidate_path = sessions.join(format!("cjk-{pad}.jsonl"));
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             &candidate_path,
             pi_coding::SessionHeaderWorkspaceExt::with_cwd(
                 pi_session::SessionHeader::new(format!("cjk-{pad}")),

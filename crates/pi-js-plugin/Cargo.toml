@@ -1,23 +1,62 @@
 [package]
 name = "pi-js-plugin"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+package-manager = [
+    "dep:futures",
+    "dep:glob",
+    "dep:hex",
+    "dep:ignore",
+    "dep:node-semver",
+    "dep:path-clean",
+    "dep:pathdiff",
+    "dep:percent-encoding",
+    "dep:pi-settings",
+    "dep:sha2",
+    "dep:url",
+    "tokio/process",
+]
+
 [dependencies]
 pi-contract.workspace = true
 pi-provider-core.workspace = true
 async-trait.workspace = true
+futures = { workspace = true, optional = true }
 futures-core.workspace = true
+glob = { version = "0.3.3", optional = true }
+hex = { version = "0.4.3", optional = true }
+ignore = { version = "0.4.23", optional = true }
+node-semver = { version = "2.2.0", optional = true }
+path-clean = { version = "1.0.1", optional = true }
+pathdiff = { version = "0.2.3", optional = true }
+percent-encoding = { version = "2.3.2", optional = true }
 pi-core.workspace = true
+pi-settings = { workspace = true, optional = true }
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_stacker.workspace = true
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[[test]]
+name = "package_manager"
+path = "tests/package_manager/main.rs"
+required-features = ["package-manager"]
+
+[[test]]
+name = "package_manager_async_npm_cache"
+path = "tests/package_manager_async_npm_cache.rs"
+required-features = ["package-manager"]

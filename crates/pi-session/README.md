@@ -13,7 +13,7 @@ extensions. These features require a session; a standalone `Agent` has no durabl
 | Session Runtime | `src/store.rs`, `src/runtime/` | cancel-safe write-ahead async `SessionStore`, crate-private `Generation` (`LifecyclePhase`, `SessionLifecycle`, `RunFlags`, `SessionConfigState`), read-only `GenerationHandle` / `WeakGenerationHandle`, activity, delivery, configuration, context, compaction, provider-delegated error classification, and events |
 | Session Management | `src/management/` | `SessionManager`, `SessionManagerError`, `Session`, `WeakSession`, grouped borrow handles (`SessionConfig`, `SessionQueue`, `SessionNavigation`, `SessionCompaction`, `IsolatedSessions`), `RepositorySessionFactory`, `SessionReplacement`, child lifetime, and cross-generation observation |
 | Plugin Adapter | `src/plugin/` | `PiPluginContext`, `PluginContextBinding`, generation binding, and async/read model/session/UI capabilities |
-| Local JSONL Adapter | [`../pi-session-jsonl/`](../pi-session-jsonl/README.md) | optional local `.jsonl` async `JsonlJournal`, `JsonlSessionRepo`, and `stage_session_import` |
+| Local Storage Adapters | [`../pi-session-store/`](../pi-session-store/README.md) | optional local `.jsonl` (`jsonl` feature: `JsonlJournal`, `JsonlSessionRepo`, `stage_session_import`) and SQLite-WAL (`sqlite` feature: `SqliteJournal`, `SqliteSessionRepo`, `SessionLease`) adapters |
 
 `pi-session` is strictly zero-disk and re-exports `pi-session-core` at the `pi_session` crate root.
 Runtime depends on `pi-session-core` and executable `pi-plugin` contracts. Management composes
@@ -31,7 +31,7 @@ complete backlog to `SessionJournal::materialize(&header, &backlog)`; write fail
 without advancing in-memory state. Subsequent appends carry a `CommitDurability` hint (`Durable` for
 assistant responses, side-effecting tool boundaries, and operation completion; `Buffered` for
 intermediate turn/lifecycle records), and `SessionStore::sync()` flushes any buffered writes on
-graceful close or eviction (allowing storage adapters like `pi-session-jsonl`'s
+graceful close or eviction (allowing storage adapters like `pi-session-store`'s `jsonl`
 `SyncPolicy::Boundary` to coalesce `fsync` at turn boundaries while preserving process-crash
 durability). `SessionHistory` provides its read-only view, `SessionDocument`
 holds a complete history snapshot, and `SessionLocation` (`Ephemeral`, `Memory`, `File`, `Opaque`)

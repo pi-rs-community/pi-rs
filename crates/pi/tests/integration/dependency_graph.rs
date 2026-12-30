@@ -29,21 +29,22 @@ const FORBIDDEN_PI_CONTRACT_NORMAL_DEPS: &[&str] = &[
 const FORBIDDEN_SESSION_CORE_DISK_DEPS: &[&str] = &[
     "same-file",
     "tempfile",
-    "pi-session-jsonl",
-    "pi-session-sqlite",
+    "pi-session-store",
 ];
-const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] =
-    &["same-file", "pi-session-jsonl", "pi-session-sqlite"];
+const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] = &["same-file", "pi-session-store"];
 const SDK_FACADE_PACKAGES: &[&str] = &["pi", "pi-macros"];
 const DOMAIN_PRODUCTS: &[&str] = &[
     "pi-coding",
-    "pi-coding-eval",
     "pi-daemon",
     "pi-daemon-store",
-    "pi-channel-kit",
 ];
 const DAEMON_STORE_FORBIDDEN_CODING_DEPS: &[&str] = &["pi-coding", "pi-workspace"];
-const CODING_FORBIDDEN_DAEMON_DEPS: &[&str] = &["pi-daemon", "pi-daemon-store", "pi-channel-kit"];
+const CODING_FORBIDDEN_DAEMON_DEPS: &[&str] = &[
+    "pi-daemon",
+    "pi-daemon-store",
+    "pi-plugin-feishu",
+    "pi-plugin-schedule",
+];
 const PRODUCT_DIRECTORIES: &[&str] = &["domains", "apps", "plugins", "bindings", "packages"];
 const NON_PLUGIN_PRODUCT_DIRECTORIES: &[&str] = &["domains", "apps", "bindings", "packages"];
 
@@ -464,9 +465,8 @@ fn wiki_memory_plugin_has_no_domain_or_daemon_dependencies() {
             "pi-coding",
             "pi-daemon",
             "pi-daemon-store",
-            "pi-channel-kit",
+            "pi-channel-sdk",
             "pi-plugin-feishu",
-            "pi-plugin-memory-hermes",
         ],
     )
     .expect("forbidden packages must exist in workspace")
@@ -916,8 +916,8 @@ fn tranche_1_workspace_crate_ceiling_and_dag_depth_gate() {
     let metadata = load_workspace_metadata();
     let member_count = metadata.workspace_members.len();
     assert!(
-        member_count <= 64,
-        "Workspace crate count ceiling exceeded: found {member_count} members (expected <= 64; +2 for thin apps/pi-launcher and opt-in apps/pi-daemon)"
+        member_count <= 57,
+        "Workspace crate count ceiling exceeded: found {member_count} members (expected <= 57)"
     );
 
     let core_and_plugin_ids = metadata

@@ -1785,7 +1785,7 @@ mod approval_gate_tests {
         SessionGenerationFactory, SessionGenerationRequest, SessionManager, SessionOptions,
         SessionSource,
     };
-    use pi_session_jsonl::{JsonlJournal, open_jsonl_journal, read_jsonl_transcript};
+    use pi_session_store::{JsonlJournal, open_jsonl_journal, read_jsonl_transcript};
     use pi_test_support::{ScriptedProvider, ScriptedTurn, raw_json_value};
     use serde_json::{Value, json, value::RawValue};
 

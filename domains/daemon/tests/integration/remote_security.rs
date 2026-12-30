@@ -303,7 +303,7 @@ async fn allowed_roots_blocks_historical_sessions_additional_dirs_and_unpermitte
     let sessions_dir = agent_dir.join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
     let hist_jsonl = sessions_dir.join("historical-secret.jsonl");
-    pi_session_jsonl::create_jsonl_journal(
+    pi_session_store::create_jsonl_journal(
         &hist_jsonl,
         pi_session::SessionHeader::new("hist-secret-1")
             .with_cwd(&secret_dir)
@@ -488,7 +488,7 @@ async fn rpc_command_enforces_export_html_allowed_roots_switch_session_confineme
 
     // Create a `.jsonl` session file OUTSIDE `sessions_dir`.
     let outside_jsonl = secret_dir.join("outside.jsonl");
-    pi_session_jsonl::create_jsonl_journal(
+    pi_session_store::create_jsonl_journal(
         &outside_jsonl,
         pi_session::SessionHeader::new("outside-sess")
             .with_cwd(&secret_dir)
@@ -864,7 +864,7 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
     let sessions_dir = agent_dir.join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
     let hist_jsonl = sessions_dir.join("historical-secret.jsonl");
-    pi_session_jsonl::create_jsonl_journal(
+    pi_session_store::create_jsonl_journal(
         &hist_jsonl,
         pi_session::SessionHeader::new("hist-secret-1")
             .with_cwd(&secret_dir)
@@ -877,7 +877,7 @@ async fn out_of_root_historical_sessions_blocked_across_takeover_delete_promote_
     let sidecar_dir = agent_dir.join("daemon").join("sidecar-sessions");
     fs::create_dir_all(&sidecar_dir).unwrap();
     let sidecar_jsonl = sidecar_dir.join("sidecar-secret.jsonl");
-    pi_session_jsonl::create_jsonl_journal(
+    pi_session_store::create_jsonl_journal(
         &sidecar_jsonl,
         pi_session::SessionHeader::new("sidecar-secret-1")
             .with_cwd(&secret_dir)
@@ -1604,7 +1604,7 @@ async fn allowed_roots_filters_sessions_list_presets_and_blocks_switch_session_w
         .unwrap()
         .into(),
     );
-    pi_session_jsonl::create_jsonl_journal(&preset_escape_jsonl, preset_header, &[])
+    pi_session_store::create_jsonl_journal(&preset_escape_jsonl, preset_header, &[])
         .await
         .unwrap();
 
@@ -1630,7 +1630,7 @@ async fn allowed_roots_filters_sessions_list_presets_and_blocks_switch_session_w
         .unwrap()
         .into(),
     );
-    pi_session_jsonl::create_jsonl_journal(&roots_escape_jsonl, roots_header, &[])
+    pi_session_store::create_jsonl_journal(&roots_escape_jsonl, roots_header, &[])
         .await
         .unwrap();
 

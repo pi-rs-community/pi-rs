@@ -143,7 +143,7 @@ mod tests {
         let session = Session::create_standalone(
             runtime(directory.path(), [ScriptedTurn::Text("done".to_string())]),
             SessionPersistenceConfig::Journal(Box::new(
-                pi_session_jsonl::JsonlJournal::deferred(&path).unwrap(),
+                pi_session_store::JsonlJournal::deferred(&path).unwrap(),
             )),
             crate::host::settings::session_options(
                 &settings,
@@ -192,7 +192,7 @@ mod tests {
         drop(session);
         let reopened = Session::open_standalone(
             runtime(directory.path(), []),
-            pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+            pi_session_store::open_jsonl_journal(&path).await.unwrap(),
             Default::default(),
         )
         .await

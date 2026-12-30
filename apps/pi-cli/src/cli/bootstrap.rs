@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
-use pi_js_package_manager::PackageManager as JsPackageManager;
+use pi_js_plugin::package_manager::PackageManager as JsPackageManager;
 use pi_session::OpenedJournal;
-use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo};
+use pi_session_store::{ExactSessionIdResolution, JsonlSessionRepo};
 use pi_settings::SettingsManager;
 
 use super::Cli;
@@ -330,7 +330,7 @@ pub async fn prepare_session_launch(
     let resumed_journal = if let Some(opened) = sqlite_resumed {
         adopt_resumed_opened_journal(opened, cli, config).await?
     } else if session_exists {
-        let opened = pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+        let opened = pi_session_store::open_jsonl_journal_with_sync_policy(
             &config.session_path,
             config.session_sync_policy,
         )

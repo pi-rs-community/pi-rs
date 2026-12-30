@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pi::session::{SessionDocument, SessionEntry, SessionHeader, SessionRecord, SessionState};
 use pi_core::{ContentBlock, Message};
-use pi_session_sqlite::SessionLeaseInfo;
+use pi_session_store::SessionLeaseInfo;
 use pi_workspace::SessionHeaderWorkspaceExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

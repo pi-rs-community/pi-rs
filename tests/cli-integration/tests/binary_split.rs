@@ -81,7 +81,7 @@ fn pi_cli_dependency_tree_excludes_daemon_and_forwards_daemon_subcommands() {
     let stdout = String::from_utf8_lossy(&tree.stdout);
     for forbidden in [
         "pi-daemon",
-        "pi-daemon-cli",
+        "pi-daemon-bin",
         "pi-plugin-feishu",
         "pi-plugin-schedule",
         "pi-channel-sdk",

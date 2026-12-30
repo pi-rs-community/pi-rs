@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use pi_session_sqlite::{LeaseHolderKind, SqliteSessionRepo};
+use pi_session_store::{LeaseHolderKind, SqliteSessionRepo};
 use serde_json::{Value, json};
 
 fn repo_root() -> PathBuf {

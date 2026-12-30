@@ -26,6 +26,7 @@ import {
   AGENT_HOOKS,
   KNOWN_HOOKS,
   PROVIDER_HOOKS,
+  RETIRED_HOOKS,
   SESSION_HOOKS,
   callableSchema,
   callDynamic,
@@ -340,7 +341,7 @@ export function createExtensionApi({
           if (index !== -1) state.resourcesDiscoverHooks.splice(index, 1);
         };
       }
-      if (event === "project_trust") {
+      if (event === "project_trust" || RETIRED_HOOKS.has(event)) {
         return () => undefined;
       }
       const mcpServersChange = event === "mcp_servers_change";

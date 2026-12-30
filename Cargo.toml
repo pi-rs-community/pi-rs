@@ -16,25 +16,19 @@ members = [
     "crates/pi-media",
     "crates/pi-agent",
     "crates/pi-session-core",
-    "crates/pi-session-jsonl",
-    "crates/pi-session-sqlite",
+    "crates/pi-session-store",
     "crates/pi-session",
     "crates/pi-shell",
     "domains/coding/settings",
     "domains/coding/workspace",
     "domains/coding/tools",
     "domains/coding",
-    "domains/coding/eval",
     "domains/daemon",
-    "domains/daemon/cli",
     "domains/daemon/channel-sdk",
-    "domains/daemon/channel-kit",
     "domains/daemon/store",
     "domains/daemon/plugins/channels/pi-plugin-feishu",
-    "examples/order-agent",
     "crates/pi-plugin-abi",
     "crates/pi-plugin-manager",
-    "crates/pi-js-package-manager",
     "crates/pi-js-plugin",
     "crates/pi-test-support",
     "crates/pi-bench",
@@ -61,7 +55,6 @@ members = [
     "domains/coding/plugins/features/pi-plugin-workspace",
     "domains/coding/plugins/features/pi-plugin-codemode",
     "domains/coding/plugins/features/pi-plugin-session-transfer",
-    "domains/coding/plugins/features/pi-plugin-memory-hermes",
     "domains/daemon/plugins/features/pi-plugin-schedule",
     "tests/cli-integration",
 ]
@@ -70,7 +63,7 @@ resolver = "2"
 [workspace.package]
 version = "1.0.6"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "MIT"
 
 [workspace.dependencies]
@@ -129,21 +122,17 @@ pi-markdown = { path = "crates/pi-markdown" }
 pi-tui-kit = { path = "crates/pi-tui-kit" }
 pi-tui-runtime = { path = "crates/pi-tui-runtime" }
 pi-channel-sdk = { path = "domains/daemon/channel-sdk" }
-pi-channel-kit = { path = "domains/daemon/channel-kit" }
 pi-media = { path = "crates/pi-media" }
 pi-agent = { path = "crates/pi-agent" }
 pi-session-core = { path = "crates/pi-session-core" }
-pi-session-jsonl = { path = "crates/pi-session-jsonl" }
-pi-session-sqlite = { path = "crates/pi-session-sqlite" }
+pi-session-store = { path = "crates/pi-session-store" }
 pi-session = { path = "crates/pi-session" }
 pi-shell = { path = "crates/pi-shell" }
 pi-settings = { path = "domains/coding/settings" }
 pi-workspace = { path = "domains/coding/workspace" }
 pi-coding = { path = "domains/coding" }
-pi-coding-eval = { path = "domains/coding/eval" }
 pi-plugin-abi = { path = "crates/pi-plugin-abi" }
 pi-plugin-manager = { path = "crates/pi-plugin-manager" }
-pi-js-package-manager = { path = "crates/pi-js-package-manager" }
 pi-js-plugin = { path = "crates/pi-js-plugin" }
 pi-test-support = { path = "crates/pi-test-support" }
 pi-eval = { path = "crates/pi-eval" }
@@ -152,7 +141,6 @@ pi-rpc = { path = "crates/pi-rpc" }
 pi-acp = { path = "crates/pi-acp" }
 pi-mcp = { path = "crates/pi-mcp" }
 pi-daemon = { path = "domains/daemon" }
-pi-daemon-cli = { path = "domains/daemon/cli" }
 pi-daemon-store = { path = "domains/daemon/store" }
 pi-plugin-feishu = { path = "domains/daemon/plugins/channels/pi-plugin-feishu" }
 pi-plugin-budget = { path = "plugins/features/pi-plugin-budget" }
@@ -173,7 +161,6 @@ pi-coding-tools = { path = "domains/coding/tools" }
 pi-plugin-workspace = { path = "domains/coding/plugins/features/pi-plugin-workspace" }
 pi-plugin-codemode = { path = "domains/coding/plugins/features/pi-plugin-codemode" }
 pi-plugin-session-transfer = { path = "domains/coding/plugins/features/pi-plugin-session-transfer" }
-pi-plugin-memory-hermes = { path = "domains/coding/plugins/features/pi-plugin-memory-hermes" }
 pi-plugin-schedule = { path = "domains/daemon/plugins/features/pi-plugin-schedule" }
 
 [profile.release]
@@ -199,10 +186,7 @@ opt-level = 3
 [profile.release.package.pi-session-core]
 opt-level = 3
 
-[profile.release.package.pi-session-jsonl]
-opt-level = 3
-
-[profile.release.package.pi-session-sqlite]
+[profile.release.package.pi-session-store]
 opt-level = 3
 
 [profile.release.package.pi-plugin-skills]

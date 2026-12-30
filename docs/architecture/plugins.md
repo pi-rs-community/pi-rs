@@ -30,14 +30,13 @@ fingerprints (`BUILD_FINGERPRINT` / `RATATUI_LAYOUT_HASH` are removed).
 - **Rust-Authoritative `packages/pi`:** `compat/tools/*` delegate directly to Rust
   `pi_coding::execute_compat_tool`, protocol TS types are generated from Rust `schemars`
   (`packages/pi/src/protocol/generated.ts`) without redundant Zod re-validation on Rust frames, and
-  `crates/pi-js-package-manager` runs npm/git resolution asynchronously with bounded timeouts.
+  `crates/pi-js-plugin` (`package-manager` feature) runs npm/git resolution asynchronously with bounded timeouts.
 
 ## 3. Modular Memory Stack & Orthogonal Session Search
 
 | Crate | Role | Dependencies |
 | --- | --- | --- |
-| `plugins/features/pi-plugin-memory` | Default `"wiki"` provider (`wiki_note_save`, `/dream` staging) + shared 56-pattern `RegexSet` `MemorySecurityScanner` (NFKC + invisible Unicode + threat/secret blocking + prompt fencing) | Zero `rusqlite`, zero network |
-| `domains/coding/plugins/features/pi-plugin-memory-hermes` | Upgraded first-class `"hermes"` provider (`<= 6,000` prod LOC): bounded `MEMORY.md` / `USER.md` / `SOUL.md` / `STANDING.md`, atomic batch `memory` tool, approval queue, `ExternalMemoryProvider` over shared `pi_provider_core::ReqwestTransport`, non-blocking cancellable background `review/` | Zero `rusqlite`, zero `pi-coding-tools`, zero `pi-workspace` |
+| `plugins/features/pi-plugin-memory` | Default `"wiki"` provider (`wiki_note_save`, `/dream` staging) + shared 56-pattern `RegexSet` `MemorySecurityScanner` (NFKC + invisible Unicode + threat/secret blocking + prompt fencing); optional `hermes` feature adds the slimmed `"hermes"` provider (bounded `MEMORY.md` / `USER.md` / `SOUL.md` / `STANDING.md`, atomic batch `memory` tool, approval queue, `ExternalMemoryProvider` over shared `pi_provider_core::ReqwestTransport`, non-blocking cancellable background `review/`) | Zero `rusqlite`, zero `pi-coding-tools`, zero `pi-workspace` |
 | `plugins/features/pi-plugin-session-search` | Orthogonal SQLite FTS5 `session_search` tool (Browse / Discovery / Read / Scroll) incrementally indexing ONLY `SessionExecutionOrigin::User` entries from `<agent_dir>/sessions.db` into `<agent_dir>/cache/session-search-fts.db`; available under Wiki, Hermes, and memory-disabled modes | `rusqlite` bundled |
 
 ## 4. Lazy `SKILL.md` Loading & `WorkspaceGenerationCache`

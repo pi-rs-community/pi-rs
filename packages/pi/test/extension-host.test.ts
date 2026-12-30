@@ -1977,6 +1977,108 @@ test('still rejects unknown hook names as extension mistakes without aborting ge
   assert.match(manifest.diagnostics[0]?.message ?? '', /not a recognized Pi hook/)
 })
 
+test('treats retired legacy Pi session hooks as silent no-ops on startup and reload', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-rs-js-host-retired-hooks-'))
+  const extension = join(root, 'dual-compat.ts')
+  await writeFile(
+    extension,
+    `
+      export default function (pi: any) {
+        pi.on("session_start", () => undefined);
+        for (const retired of ["session_switch", "session_fork", "session_branch", "session_before_branch"]) {
+          const unsubscribe = pi.on(retired, () => undefined);
+          if (typeof unsubscribe !== "function") {
+            throw new Error("expected unsubscribe function for " + retired);
+          }
+          unsubscribe();
+          unsubscribe();
+        }
+      }
+    `,
+  )
+  const host = new ExtensionHost()
+
+  for (const reason of ['startup', 'reload'] as const) {
+    const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+      type: 'prepareGeneration',
+      request: {
+        projectTrusted: true,
+        extensionPaths: [extension],
+        mode: 'tui',
+        reason,
+      },
+    })))
+    assert.deepEqual(manifest.diagnostics, [])
+    assert.deepEqual(
+      manifest.sessionPlugins[0]?.hooks.map(hook => hook.name),
+      ['session_start'],
+    )
+  }
+
+  const invalidHandlerExt = join(root, 'invalid-retired-handler.ts')
+  await writeFile(invalidHandlerExt, 'export default pi => pi.on("session_switch", "not-a-function")')
+  const invalidManifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      extensionPaths: [invalidHandlerExt],
+      mode: 'print',
+    },
+  })))
+  assert.equal(invalidManifest.diagnostics.length, 1)
+  assert.equal(invalidManifest.diagnostics[0]?.status, 'error')
+  assert.match(invalidManifest.diagnostics[0]?.message ?? '', /expected a function/)
+})
+
+test('records non-fatal inactive diagnostics for recognized unwired Pi hooks without aborting reload', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-rs-js-host-inactive-hooks-'))
+  const extension = join(root, 'inactive-hooks.ts')
+  const hooks = [
+    'context_with_system',
+    'cache_warming_decision',
+    'provider_stream_event',
+    'ui_prompt_start',
+    'ui_prompt_end',
+  ]
+  await writeFile(
+    extension,
+    `
+      export default function (pi: any) {
+        pi.on("session_start", () => undefined);
+        for (const hook of ${JSON.stringify(hooks)}) {
+          const unsubscribe = pi.on(hook, () => undefined);
+          unsubscribe();
+        }
+      }
+    `,
+  )
+  const host = new ExtensionHost()
+  const manifest = parseGenerationManifest(await host.dispatch(JSON.stringify({
+    type: 'prepareGeneration',
+    request: {
+      projectTrusted: true,
+      extensionPaths: [extension],
+      mode: 'print',
+      reason: 'reload',
+    },
+  })))
+
+  assert.deepEqual(
+    manifest.sessionPlugins[0]?.hooks.map(hook => hook.name),
+    ['session_start'],
+  )
+  assert.deepEqual(
+    manifest.diagnostics.map(diagnostic => ({
+      feature: diagnostic.feature,
+      status: diagnostic.status,
+    })),
+    hooks.map(hook => ({
+      feature: `pi.on("${hook}")`,
+      status: 'inactive',
+    })),
+  )
+})
+
 test('before_agent_start preserves message injection and exposes the chained system prompt', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pi-rs-js-host-before-agent-start-'))
   const extension = join(root, 'before-agent-start.ts')

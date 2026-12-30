@@ -1074,7 +1074,7 @@ mod tests {
         ToolCall, Usage, UserMessage,
     };
     use pi_session_core::{SessionHeader, SessionRepository, SessionState};
-    use pi_session_sqlite::SqliteSessionRepo;
+    use pi_session_store::SqliteSessionRepo;
 
     #[tokio::test]
     async fn incremental_fts5_indexes_only_user_sessions_and_supports_all_four_shapes() {

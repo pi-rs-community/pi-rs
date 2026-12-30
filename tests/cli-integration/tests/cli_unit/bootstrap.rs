@@ -119,7 +119,7 @@ async fn default_startup_allocates_a_deferred_project_session() {
         agent_dir.to_str().unwrap(),
     ]);
     let mut config = resolve_app_config(&parsed).unwrap();
-    let target = pi_session_jsonl::JsonlSessionRepo::new(agent_dir.join("sessions"))
+    let target = pi_session_store::JsonlSessionRepo::new(agent_dir.join("sessions"))
         .allocate_new(&config.cwd)
         .unwrap();
 

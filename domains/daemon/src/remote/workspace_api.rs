@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine as _;
 use pi_daemon_store::DaemonError;
 use pi_plugin_workspace::{WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_spec};
-use pi_session_jsonl::jsonl_metadata;
+use pi_session_store::jsonl_metadata;
 use pi_workspace::git::{self as ws_git, GitWorkspaceError};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;

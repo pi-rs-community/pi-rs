@@ -22,7 +22,6 @@ native = ["dep:pi-plugin-manager"]
 [dependencies]
 base64.workspace = true
 futures.workspace = true
-pi-channel-kit.workspace = true
 pi-channel-sdk.workspace = true
 pi-contract.workspace = true
 pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["channel-abi"] }

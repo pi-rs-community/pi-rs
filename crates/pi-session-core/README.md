@@ -15,4 +15,4 @@ Pure, zero-disk, zero-tokio Pi v4 session state, context projection, recovery re
   - `SessionRepository`: async listing, deferred creation, opening, document reading, staged fork/import, isolated child namespaces (`create_child`, `open_child`, `validate_child_locator`), locator normalization, and deletion.
   - `InMemorySessionRepository`: complete zero-disk async reference implementation supporting deferred materialization, reopen, staged fork with rollback, and isolated child sessions.
 
-Hosts can implement `SessionJournal` and `SessionRepository` against SQLite, Postgres, S3, CBOR, or any custom storage without modifying `pi-session`. Local `.jsonl` file storage lives in [`crates/pi-session-jsonl`](../pi-session-jsonl/README.md).
+Hosts can implement `SessionJournal` and `SessionRepository` against SQLite, Postgres, S3, CBOR, or any custom storage without modifying `pi-session`. Local `.jsonl` and SQLite storage adapters live in [`crates/pi-session-store`](../pi-session-store/README.md).

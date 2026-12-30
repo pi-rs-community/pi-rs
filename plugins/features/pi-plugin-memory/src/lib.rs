@@ -10,6 +10,9 @@ pub mod dream_ops;
 pub mod dreaming;
 pub mod error;
 pub mod fs_guard;
+#[cfg(feature = "hermes")]
+#[allow(unreachable_pub)]
+pub mod hermes;
 pub mod inbox_notes;
 pub mod plugin;
 pub mod prompts;

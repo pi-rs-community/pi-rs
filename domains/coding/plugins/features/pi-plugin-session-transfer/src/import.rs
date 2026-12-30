@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub use pi_session::StagedJournal;
 use pi_session::{HistoryError, SessionStore, StagedPublicationGuard};
-pub use pi_session_jsonl::stage_session_import;
+pub use pi_session_store::stage_session_import;
 
 pub(crate) struct PreparedImport {
     path: PathBuf,

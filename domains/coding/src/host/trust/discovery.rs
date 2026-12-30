@@ -28,7 +28,7 @@ pub(super) fn has_trust_requiring_project_resources(cwd: &Path) -> Result<bool, 
 
     // Conservative trust probe: prompt whenever `.hermes/skills` exists at the Git root,
     // independent of whether Hermes memory is currently enabled in user settings.
-    if pi_plugin_memory_hermes::has_trust_requiring_project_skills(&cwd) {
+    if pi_plugin_memory::hermes::has_trust_requiring_project_skills(&cwd) {
         return Ok(true);
     }
     let git_root = cwd

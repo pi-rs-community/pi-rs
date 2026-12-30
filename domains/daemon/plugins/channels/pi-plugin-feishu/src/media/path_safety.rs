@@ -166,7 +166,7 @@ pub(super) fn persist_private_attachment(
     file_name: &str,
     bytes: &[u8],
 ) -> std::io::Result<PathBuf> {
-    pi_channel_kit::persist_private_file(root_dir, msg_dir, file_name, bytes)
+    pi_channel_sdk::kit::persist_private_file(root_dir, msg_dir, file_name, bytes)
 }
 
 pub(super) fn system_time_to_unix_ms(time: SystemTime) -> Option<i64> {

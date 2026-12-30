@@ -28,8 +28,7 @@ pi-agent = { workspace = true, features = ["ratatui"] }
 pi-coding = { workspace = true, features = ["ratatui"] }
 pi-contract.workspace = true
 pi-core.workspace = true
-pi-js-package-manager.workspace = true
-pi-js-plugin.workspace = true
+pi-js-plugin = { workspace = true, features = ["package-manager"] }
 pi-markdown.workspace = true
 pi-mcp.workspace = true
 pi-media.workspace = true
@@ -39,7 +38,7 @@ pi-plugin-session-transfer.workspace = true
 pi-provider-core.workspace = true
 pi-rpc.workspace = true
 pi-session.workspace = true
-pi-session-jsonl.workspace = true
+pi-session-store.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry = { workspace = true, features = ["flight-recorder"] }

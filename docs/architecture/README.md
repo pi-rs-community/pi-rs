@@ -11,7 +11,7 @@ and session spine.
 | Document | Scope |
 | --- | --- |
 | [Engine & Contracts](engine.md) | `pi-core`, `pi-contract`, `pi-agent`, `pi-shell`, `StreamAssembler`, `ShellLexer`, generation swaps |
-| [Session & Storage](session.md) | `pi-session-core`, `pi-session`, `pi-session-sqlite` (WAL + leases), `pi-session-jsonl` (Pi v4 codec), compaction |
+| [Session & Storage](session.md) | `pi-session-core`, `pi-session`, `pi-session-store` (`sqlite` WAL + leases & `jsonl` Pi v4 codec), compaction |
 | [Daemon, RPC v2 & ACP](daemon-rpc.md) | `pi-rpc` v2 framing, `EventRingBuffer` cursors, `pi-daemon`, `pi-acp`, channel plugins, remote attach |
 | [TUI & Rendering](tui.md) | `pi-tui-sdk`, `pi-tui-kit`, `pi-markdown`, `pi-tui-runtime`, `apps/pi-cli`, `Presentation` IR, `Tidy`/`Starline` |
 | [Plugins, JS Host & Memory](plugins.md) | Stable C-ABI v1 (`pi-plugin-abi`), slimmed NAPI JS host, `WorkspaceGenerationCache`, Wiki + Hermes memory, `session-search`, lazy `skills` |
@@ -24,8 +24,7 @@ enforced automatically by `crates/pi/tests/integration/dependency_graph.rs` and 
 
 ```text
 Frontends & Binaries
-  apps/pi-cli (thin terminal shell)
-  apps/pi-daemon-cli, apps/pi-eval-cli
+  apps/pi-cli (thin terminal shell), apps/pi-daemon (opt-in daemon CLI), apps/pi-eval (eval CLI), apps/pi-launcher
   bindings/pi-napi + packages/pi (optional Node/NAPI JS/TS extension host)
         │
         ▼
@@ -51,7 +50,7 @@ Plugin Ecosystem & Hosts
         ▼
 Core Platform & Session Spine
   crates/pi (domain-neutral SDK facade) + crates/pi-macros
-  crates/pi-session + crates/pi-session-sqlite + crates/pi-session-jsonl + crates/pi-session-core
+  crates/pi-session + crates/pi-session-store (`sqlite`, `jsonl`) + crates/pi-session-core
   crates/pi-agent (AgentEngine, StreamAssembler, ShellLexer, permission policy)
   crates/pi-provider-core (HttpTransport, ReqwestTransport, ModelRuntime)
   crates/pi-contract (Plugin, Tool, Command, Presentation IR, FrozenRegistries)
@@ -76,9 +75,9 @@ Core Platform & Session Spine
    exact compiler-fingerprint Rust-ABI lock-in.
 5. **SQLite-First Persistence with Pi v4 JSONL Interop:** `<agent_dir>/sessions.db` (WAL mode with
    writer leases) is the primary local session repository with lazy one-time auto-import of legacy
-   `.jsonl` files, while `pi-session-jsonl` preserves full Pi v4 `.jsonl` import/export fidelity.
-6. **Modular First-Class Memory & Lazy Skills:** Both `pi-plugin-memory` (Wiki, default) and
-   slimmed `pi-plugin-memory-hermes` (`<= 6k` prod LOC, zero `rusqlite`) share the `RegexSet`
+   `.jsonl` files, while `pi-session-store`'s `jsonl` feature preserves full Pi v4 `.jsonl` import/export fidelity.
+6. **Modular First-Class Memory & Lazy Skills:** Both Wiki (default) and slimmed Hermes (`hermes`
+   feature, `<= 6k` prod LOC, zero `rusqlite`) live in `pi-plugin-memory`, sharing the `RegexSet`
    `MemorySecurityScanner` and orthogonal `pi-plugin-session-search` (SQLite FTS5 indexing only
    `SessionExecutionOrigin::User` entries). `pi-plugin-skills` reads only the 4 KiB frontmatter
    prefix at discovery, lazy-loads Markdown bodies on demand, and shares `WorkspaceGenerationCache`

@@ -73,7 +73,7 @@ pub fn export_jsonl(session: &Session, requested_path: Option<&str>) -> Result<P
 
 /// Exports the active branch from an existing materialized session file.
 pub async fn export_jsonl_file(source: &Path, destination: &Path) -> Result<PathBuf, String> {
-    let opened = pi_session_jsonl::open_jsonl_journal(source)
+    let opened = pi_session_store::open_jsonl_journal(source)
         .await
         .map_err(|error| error.to_string())?;
     let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current())
@@ -178,7 +178,7 @@ pub fn export_html_to(session: &Session, destination: &Path) -> Result<PathBuf, 
 
 /// Renders an existing materialized session file as standalone HTML.
 pub fn export_html_file(source: &Path, destination: &Path) -> Result<PathBuf, String> {
-    let document = pi_session_jsonl::read_jsonl(source).map_err(|error| error.to_string())?;
+    let document = pi_session_store::read_jsonl(source).map_err(|error| error.to_string())?;
     let rendered = render_document_html(&document).map_err(|error| error.to_string())?;
     atomic_write(destination, rendered.as_bytes()).map_err(|error| error.to_string())?;
     Ok(destination.to_path_buf())
@@ -588,7 +588,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.jsonl");
         let destination = directory.path().join("portable.jsonl");
-        let journal = pi_session_jsonl::JsonlJournal::deferred(&source).unwrap();
+        let journal = pi_session_store::JsonlJournal::deferred(&source).unwrap();
         let log = SessionStore::deferred(
             SessionHeader::new("source")
                 .with_cwd(directory.path())
@@ -613,7 +613,7 @@ mod tests {
             .with_cwd(directory.path())
             .unwrap();
         source_header.parent_session_id = Some("parent-session".to_string());
-        let opened = pi_session_jsonl::create_jsonl_journal(&source_path, source_header, &[])
+        let opened = pi_session_store::create_jsonl_journal(&source_path, source_header, &[])
             .await
             .unwrap();
         let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current()).unwrap();
@@ -640,7 +640,7 @@ mod tests {
 
         assert_eq!(export_branch(&log, &export_path).unwrap(), export_path);
 
-        let document = pi_session_jsonl::read_jsonl(&export_path).unwrap();
+        let document = pi_session_store::read_jsonl(&export_path).unwrap();
         assert_eq!(document.header.id, log.header().id);
         assert_eq!(document.header.parent_session_id, None);
         assert_eq!(document.name.as_deref(), Some("portable name"));
@@ -660,7 +660,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let source_path = directory.path().join("source.jsonl");
         let export_path = directory.path().join("portable.jsonl");
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             &source_path,
             SessionHeader::new("source")
                 .with_cwd(directory.path())
@@ -683,7 +683,7 @@ mod tests {
 
         assert_eq!(export_branch(&log, &export_path).unwrap(), export_path);
 
-        let document = pi_session_jsonl::read_jsonl(&export_path).unwrap();
+        let document = pi_session_store::read_jsonl(&export_path).unwrap();
         assert!(document.entries.iter().any(|entry| entry.id == custom));
         assert_eq!(document.branch().unwrap().len(), 2);
     }
@@ -692,7 +692,7 @@ mod tests {
     async fn export_rejects_the_active_session_path() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             &path,
             SessionHeader::new("source")
                 .with_cwd(directory.path())
@@ -706,13 +706,13 @@ mod tests {
         let error = export_branch(&log, &path).unwrap_err();
 
         assert!(error.to_string().contains("active session file"));
-        assert!(pi_session_jsonl::read_jsonl(path).is_ok());
+        assert!(pi_session_store::read_jsonl(path).is_ok());
     }
 
     #[tokio::test]
     async fn html_export_renders_markdown_and_escapes_active_content() {
         let directory = tempfile::tempdir().unwrap();
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             directory.path().join("session.jsonl"),
             SessionHeader::new("html")
                 .with_cwd(directory.path())

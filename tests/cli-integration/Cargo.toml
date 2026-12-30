@@ -19,7 +19,6 @@ pi-coding-tools.workspace = true
 pi-contract.workspace = true
 pi-core.workspace = true
 pi-daemon.workspace = true
-pi-daemon-cli.workspace = true
 pi-daemon-store.workspace = true
 pi-js-plugin.workspace = true
 pi-markdown.workspace = true
@@ -34,8 +33,7 @@ pi-plugin-tidy = { workspace = true, features = ["ratatui"] }
 pi-provider-core.workspace = true
 pi-rpc.workspace = true
 pi-session.workspace = true
-pi-session-jsonl.workspace = true
-pi-session-sqlite.workspace = true
+pi-session-store = { workspace = true, features = ["sqlite"] }
 pi-settings.workspace = true
 pi-test-support.workspace = true
 pi-tui-kit = { workspace = true, features = ["widgets"] }

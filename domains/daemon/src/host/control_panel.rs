@@ -13,7 +13,7 @@ use pi_daemon_store::{
     SignalDispatch, SignalRuleStatusSnapshot, redact_sensitive_text,
 };
 use pi_plugin_workspace::resolve_preset_spec;
-use pi_session_jsonl::read_jsonl;
+use pi_session_store::read_jsonl;
 
 use super::DaemonSessionRunner;
 use super::dreaming_runner::DreamRunRequest;

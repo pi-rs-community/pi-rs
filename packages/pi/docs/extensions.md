@@ -42,6 +42,8 @@ retirement drops the registry and every callback it references.
 | Provider | `before_provider_headers` | Active after a built-in HTTP provider assembles its final headers and immediately before transport. Handlers mutate the shared header object in registration order, return values are ignored, and `null` deletes a header. |
 | Provider | `after_provider_response` | Active after an HTTP response arrives and before its body stream is consumed; status and response headers are observable. |
 | Session | `session_start`, `session_info_changed`, `session_before_switch`, `session_before_fork`, `session_before_compact`, `session_compact`, `session_compact_failed`, `session_shutdown`, `session_before_tree`, `session_tree` | Active through the session plugin lifecycle. |
+| Session (retired) | `session_switch`, `session_fork`, `session_branch`, `session_before_branch` | Retired upstream in favor of `session_start` / `session_before_fork`; accepted as silent no-ops for cross-version extension compatibility, matching `legacy/pi`. |
+| Unwired Pi hooks | `context_with_system`, `cache_warming_decision`, `provider_stream_event`, `ui_prompt_start`, `ui_prompt_end` | Recognized and inactive (non-fatal diagnostic, returns idempotent unsubscribe). |
 | Product/UI | `project_trust`, `resources_discover`, `model_select`, `thinking_level_select`, `user_bash` | Recognized and inactive. |
 
 Supported callbacks run in extension load order, then subscription order within each extension.

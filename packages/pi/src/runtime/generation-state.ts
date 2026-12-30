@@ -70,7 +70,35 @@ export const SESSION_HOOKS = new Set([
   "session_before_tree",
   "session_tree",
 ]);
-export const KNOWN_HOOKS = new Set([...AGENT_HOOKS, ...PROVIDER_HOOKS, ...SESSION_HOOKS]);
+/**
+ * Upstream Pi hooks retired in `legacy/pi` (for example, `session_switch` and `session_fork`
+ * were unified into `session_start` with `event.reason`). Dual-compatibility extensions
+ * register them alongside current hooks, and `legacy/pi` accepts them as silent no-ops.
+ */
+export const RETIRED_HOOKS = new Set([
+  "session_switch",
+  "session_fork",
+  "session_branch",
+  "session_before_branch",
+]);
+/**
+ * Current `legacy/pi` hooks recognized by the host but not yet wired into the native plugin
+ * runtime. Subscribing records a non-fatal `inactive` diagnostic instead of failing load.
+ */
+export const INACTIVE_HOOKS = new Set([
+  "context_with_system",
+  "cache_warming_decision",
+  "provider_stream_event",
+  "ui_prompt_start",
+  "ui_prompt_end",
+]);
+export const KNOWN_HOOKS = new Set([
+  ...AGENT_HOOKS,
+  ...PROVIDER_HOOKS,
+  ...SESSION_HOOKS,
+  ...INACTIVE_HOOKS,
+  ...RETIRED_HOOKS,
+]);
 
 export type HookHandler = (event: Record<string, unknown>, context: PiExtensionContext) => unknown | Promise<unknown>;
 

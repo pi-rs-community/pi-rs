@@ -87,8 +87,8 @@ On first use, configure credentials and choose a model from inside the TUI:
 
 ### Run from source
 
-Repository development requires Rust 1.100 or newer and Node.js 20 or newer. The repository pins
-Rust 1.100.1 through `rust-toolchain.toml`.
+Repository development requires Rust 1.101 or newer and Node.js 20 or newer. The repository pins
+Rust 1.101.0 through `rust-toolchain.toml`.
 
 ```bash
 git clone https://github.com/pi-rs-community/pi-rs.git
@@ -552,7 +552,7 @@ idle with no queued input and run in fresh isolated sessions without the parent 
 Global storage is the default; project storage requires trust. Both scopes run only jobs matching
 the open cwd. Closing all matching sessions stops execution; this is not an OS background service.
 Missed intervals coalesce rather than replaying a backlog, and uncertain interrupted attempts are
-not automatically retried. See [the scheduling guide](domains/coding/plugins/features/pi-plugin-schedule/README.md)
+not automatically retried. See [the scheduling guide](domains/daemon/plugins/features/pi-plugin-schedule/README.md)
 for time zones, limits, storage, and recovery behavior.
 
 ## Computer Use
@@ -695,9 +695,8 @@ Notes:
 | `plugins/features/pi-plugin-tool-images`   | Multimodal tool-result image conversion and model-profile resizing                             |
 | `domains/coding`                           | Coding defaults, resources, providers/tools and product generation assembly                    |
 | `crates/pi-eval`                           | Domain-neutral eval execution, grading, artifacts and comparisons                              |
-| `domains/coding/eval`                      | Coding eval configuration and isolated product preparation (`pi-coding-eval`)                  |
-| `apps/pi-eval`                             | Eval CLI, case catalog and result presentation                                                 |
-| `examples/order-agent`                     | Deterministic non-Coding SDK example                                                           |
+| `apps/pi-eval`                             | Coding eval configuration, CLI, case catalog, and result presentation                          |
+| `crates/pi/examples/order_agent.rs`        | Deterministic non-Coding SDK example                                                           |
 | `crates/pi-plugin`                         | Plugin contracts, preparation, typed contexts, generation drivers, and optional native exports |
 | `crates/pi-core`                           | Messages, models, tool data and shared session wire values                                     |
 | `crates/pi-media`                          | Shared image validation, resizing, and format conversion                                       |
@@ -714,8 +713,7 @@ Notes:
 | `apps/pi-cli/src/markdown`                 | TUI-owned Markdown parsing, streaming repair, syntax highlighting, and Ratatui rendering       |
 | `crates/pi-plugin-macros`                  | Static/native plugin procedural macros                                                         |
 | `crates/pi-plugin-manager`                 | Native loading, package installation/reconciliation, and optional build/publication tools      |
-| `crates/pi-js-package-manager`             | Pi-compatible JS/TS discovery and local/npm/git package management                             |
-| `crates/pi-js-plugin` / `bindings/pi-napi` | Typed JS lifecycle adapters and the Node/NAPI boundary                                         |
+| `crates/pi-js-plugin` / `bindings/pi-napi` | Typed JS lifecycle adapters, `package-manager` discovery/install feature, and the Node/NAPI boundary |
 | `packages/pi`                              | Node launcher, Pi extension discovery, Jiti loader, and callback generations                   |
 | `plugins/`                                 | Cross-domain LLM providers (`providers/*`) and generic agent features (`skills`, `prompts`, `subagents`, `mcp`) |
 | `domains/coding/plugins/`                  | Coding-specific plugins split into `core/` (filesystem/shell tools) and `features/` (`workspace`/Projects, `hashline-edit`, `codemode`, `memory-hermes`, `schedule`, `session-transfer`) |

@@ -1466,7 +1466,7 @@ impl DaemonSessionHost for DaemonSessionRunner {
         } else if summary.session_jsonl_path.is_file() {
             let jsonl_path = summary.session_jsonl_path.clone();
             tokio::task::spawn_blocking(move || {
-                let doc = pi_session_jsonl::read_jsonl(&jsonl_path)
+                let doc = pi_session_store::read_jsonl(&jsonl_path)
                     .map_err(|err| DaemonError::TransientStorage(err.to_string()))?;
                 doc.context()
                     .map(|ctx| ctx.runtime_messages())

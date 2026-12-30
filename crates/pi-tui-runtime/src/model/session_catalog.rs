@@ -276,7 +276,7 @@ pub fn discover_session_choices_for_workspace(
 }
 
 pub async fn rename_session_file(path: &Path, new_name: Option<String>) -> Result<(), String> {
-    let opened = pi_session_jsonl::open_jsonl_journal(path)
+    let opened = pi_session_store::open_jsonl_journal(path)
         .await
         .map_err(|error| error.to_string())?;
     let log = pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())

@@ -3141,22 +3141,13 @@ dependencies = [
  "pi-plugin-skills",
  "pi-rpc",
  "pi-session",
- "pi-session-jsonl",
+ "pi-session-store",
  "pi-test-support",
  "pi-workspace",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "pi-channel-kit"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
 ]
 
 [[package]]
@@ -3169,8 +3160,10 @@ dependencies = [
  "pi-macros",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3192,7 +3185,6 @@ dependencies = [
  "pi-coding-tools",
  "pi-contract",
  "pi-core",
- "pi-js-package-manager",
  "pi-js-plugin",
  "pi-markdown",
  "pi-mcp",
@@ -3207,7 +3199,7 @@ dependencies = [
  "pi-provider-core",
  "pi-rpc",
  "pi-session",
- "pi-session-jsonl",
+ "pi-session-store",
  "pi-settings",
  "pi-shell",
  "pi-telemetry",
@@ -3245,7 +3237,6 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-daemon",
- "pi-daemon-cli",
  "pi-daemon-store",
  "pi-js-plugin",
  "pi-markdown",
@@ -3260,8 +3251,7 @@ dependencies = [
  "pi-provider-core",
  "pi-rpc",
  "pi-session",
- "pi-session-jsonl",
- "pi-session-sqlite",
+ "pi-session-store",
  "pi-settings",
  "pi-test-support",
  "pi-tui-kit",
@@ -3290,7 +3280,6 @@ dependencies = [
  "pi-coding-tools",
  "pi-contract",
  "pi-core",
- "pi-js-package-manager",
  "pi-js-plugin",
  "pi-mcp",
  "pi-media",
@@ -3299,7 +3288,6 @@ dependencies = [
  "pi-plugin-manager",
  "pi-plugin-mcp",
  "pi-plugin-memory",
- "pi-plugin-memory-hermes",
  "pi-plugin-session-search",
  "pi-plugin-session-transfer",
  "pi-plugin-starline",
@@ -3310,8 +3298,7 @@ dependencies = [
  "pi-provider-core",
  "pi-rpc",
  "pi-session",
- "pi-session-jsonl",
- "pi-session-sqlite",
+ "pi-session-store",
  "pi-settings",
  "pi-shell",
  "pi-telemetry",
@@ -3328,21 +3315,6 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "pi-coding-eval"
-version = "1.0.6"
-dependencies = [
- "axum",
- "pi-coding",
- "pi-contract",
- "pi-eval",
- "pi-js-plugin",
- "pi-provider-core",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -3434,8 +3406,7 @@ dependencies = [
  "pi-provider-core",
  "pi-rpc",
  "pi-session",
- "pi-session-jsonl",
- "pi-session-sqlite",
+ "pi-session-store",
  "pi-settings",
  "pi-workspace",
  "regex",
@@ -3463,26 +3434,13 @@ dependencies = [
  "clap",
  "dotenvy",
  "pi-coding",
- "pi-daemon",
- "pi-daemon-cli",
- "pi-js-plugin",
- "pi-tui-runtime",
- "rustls",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-daemon-cli"
-version = "1.0.6"
-dependencies = [
- "async-trait",
- "clap",
  "pi-contract",
+ "pi-daemon",
  "pi-daemon-store",
+ "pi-js-plugin",
  "pi-rpc",
  "pi-tui-runtime",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -3503,7 +3461,7 @@ dependencies = [
  "pi-core",
  "pi-provider-core",
  "pi-session",
- "pi-session-jsonl",
+ "pi-session-store",
  "pi-test-support",
  "regex",
  "rusqlite",
@@ -3545,7 +3503,6 @@ dependencies = [
  "clap",
  "dotenvy",
  "pi-coding",
- "pi-coding-eval",
  "pi-contract",
  "pi-core",
  "pi-eval",
@@ -3559,10 +3516,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-js-package-manager"
+name = "pi-js-plugin"
 version = "1.0.6"
 dependencies = [
+ "async-trait",
  "futures",
+ "futures-core",
  "glob",
  "hex",
  "ignore",
@@ -3570,31 +3529,19 @@ dependencies = [
  "path-clean",
  "pathdiff",
  "percent-encoding",
+ "pi-contract",
+ "pi-core",
+ "pi-provider-core",
  "pi-settings",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "serde_stacker",
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "pi-js-plugin"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures-core",
- "pi-contract",
- "pi-core",
- "pi-provider-core",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "serde_stacker",
- "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -3689,19 +3636,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-order-agent-example"
-version = "0.1.0"
-dependencies = [
- "pi",
- "pi-core",
- "pi-test-support",
- "schemars 1.2.3",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "pi-plugin-abi"
 version = "0.1.0"
 
@@ -3758,7 +3692,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "futures",
- "pi-channel-kit",
  "pi-channel-sdk",
  "pi-coding",
  "pi-contract",
@@ -3841,13 +3774,20 @@ name = "pi-plugin-memory"
 version = "1.0.6"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "fs2",
+ "futures",
+ "pi-agent",
  "pi-contract",
  "pi-core",
+ "pi-plugin-skills",
+ "pi-provider-core",
  "pi-session",
+ "pi-test-support",
  "regex",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -3856,33 +3796,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "unicode-normalization",
- "uuid",
-]
-
-[[package]]
-name = "pi-plugin-memory-hermes"
-version = "1.0.6"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "chrono",
- "fs2",
- "futures",
- "pi-agent",
- "pi-contract",
- "pi-core",
- "pi-plugin-memory",
- "pi-plugin-skills",
- "pi-provider-core",
- "pi-session",
- "pi-test-support",
- "same-file",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
  "uuid",
 ]
 
@@ -3933,7 +3846,7 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-session-core",
- "pi-session-sqlite",
+ "pi-session-store",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3951,7 +3864,7 @@ dependencies = [
  "pi-contract",
  "pi-core",
  "pi-session",
- "pi-session-jsonl",
+ "pi-session-store",
  "pi-test-support",
  "pi-workspace",
  "pulldown-cmark",
@@ -4196,31 +4109,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "pi-session-jsonl"
-version = "1.0.6"
-dependencies = [
- "async-trait",
- "pi-core",
- "pi-session-core",
- "proptest",
- "same-file",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "pi-session-sqlite"
+name = "pi-session-store"
 version = "1.0.6"
 dependencies = [
  "async-trait",
  "parking_lot",
  "pi-core",
  "pi-session-core",
- "pi-session-jsonl",
+ "proptest",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
@@ -4316,7 +4214,7 @@ dependencies = [
  "pi-provider-core",
  "pi-rpc",
  "pi-session",
- "pi-session-jsonl",
+ "pi-session-store",
  "pi-settings",
  "pi-shell",
  "pi-test-support",

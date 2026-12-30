@@ -1,0 +1,45 @@
+[package]
+name = "pi-session-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["jsonl"]
+jsonl = ["dep:same-file", "dep:tempfile"]
+sqlite = ["jsonl", "dep:parking_lot", "dep:rusqlite"]
+
+[dependencies]
+async-trait.workspace = true
+parking_lot = { workspace = true, optional = true }
+pi-core.workspace = true
+pi-session-core.workspace = true
+rusqlite = { workspace = true, optional = true }
+same-file = { version = "1.0.6", optional = true }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
+tempfile = { version = "3.21.0", optional = true }
+tokio.workspace = true
+uuid = { workspace = true, features = ["v7"] }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[[test]]
+name = "current_import"
+path = "tests/current_import.rs"
+required-features = ["jsonl"]
+
+[[test]]
+name = "proptest_codec"
+path = "tests/proptest_codec.rs"
+required-features = ["jsonl"]
+
+[[test]]
+name = "sqlite_repo"
+path = "tests/sqlite_repo.rs"
+required-features = ["sqlite"]

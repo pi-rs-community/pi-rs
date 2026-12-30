@@ -16,12 +16,16 @@ async-trait.workspace = true
 clap = { version = "4.5", features = ["derive", "env"] }
 dotenvy.workspace = true
 pi-coding = { workspace = true, features = ["ratatui"] }
+pi-contract.workspace = true
 pi-daemon.workspace = true
-pi-daemon-cli.workspace = true
+pi-daemon-store.workspace = true
 pi-js-plugin.workspace = true
+pi-rpc.workspace = true
 pi-tui-runtime.workspace = true
 rustls.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }

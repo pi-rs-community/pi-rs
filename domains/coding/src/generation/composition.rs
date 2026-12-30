@@ -37,7 +37,7 @@ use pi_plugin_memory::{
     HERMES_MEMORY_PROVIDER_ID, MemorySecurityScanner, WIKI_MEMORY_PROVIDER_ID,
     WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin, WikiMemoryStore, load_memory_profile,
 };
-use pi_plugin_memory_hermes::{HermesMemoryPlugin, managed_skill_roots};
+use pi_plugin_memory::hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_session_search::SessionSearchPlugin;
 use pi_plugin_session_transfer::SessionTransferPlugin;
 use pi_plugin_tool_search::ToolSearchPlugin;
@@ -259,7 +259,7 @@ impl GenerationComponents<'_> {
         let skill_options =
             crate::skills::runtime_skill_options(config, settings, project_trusted, hermes_enabled);
         if features.skills && hermes_enabled {
-            skill_activity_observer = Some(pi_plugin_memory_hermes::curator::activity_observer(
+            skill_activity_observer = Some(pi_plugin_memory::hermes::curator::activity_observer(
                 managed_skill_roots(&config.agent_dir, &config.cwd, project_trusted),
             ));
         }
@@ -1259,25 +1259,25 @@ pub(super) fn skill_startup_diagnostic(diag: &SkillDiagnostic) -> StartupResourc
 }
 
 fn package_prompt_entry(
-    resource: &pi_js_package_manager::ResolvedPromptResource,
+    resource: &pi_js_plugin::package_manager::ResolvedPromptResource,
 ) -> PromptPathEntry {
     let (kind, scope) = match resource.scope {
-        pi_js_package_manager::ResolvedResourceScope::Workspace
-        | pi_js_package_manager::ResolvedResourceScope::Project => (
+        pi_js_plugin::package_manager::ResolvedResourceScope::Workspace
+        | pi_js_plugin::package_manager::ResolvedResourceScope::Project => (
             PromptTemplateSourceKind::Project,
             CommandSourceScope::Project,
         ),
-        pi_js_package_manager::ResolvedResourceScope::User => {
+        pi_js_plugin::package_manager::ResolvedResourceScope::User => {
             (PromptTemplateSourceKind::User, CommandSourceScope::User)
         }
-        pi_js_package_manager::ResolvedResourceScope::Temporary => (
+        pi_js_plugin::package_manager::ResolvedResourceScope::Temporary => (
             PromptTemplateSourceKind::Additional,
             CommandSourceScope::Temporary,
         ),
     };
     let origin = match resource.origin {
-        pi_js_package_manager::ResolvedResourceOrigin::Package => CommandSourceOrigin::Package,
-        pi_js_package_manager::ResolvedResourceOrigin::TopLevel => CommandSourceOrigin::TopLevel,
+        pi_js_plugin::package_manager::ResolvedResourceOrigin::Package => CommandSourceOrigin::Package,
+        pi_js_plugin::package_manager::ResolvedResourceOrigin::TopLevel => CommandSourceOrigin::TopLevel,
     };
     PromptPathEntry::new(&resource.path, kind).with_source_info(CommandSourceInfo {
         path: String::new(),
