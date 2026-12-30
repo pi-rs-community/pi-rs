@@ -11,7 +11,6 @@ async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
 chrono = "0.4.42"
-fs2 = "0.4.3"
 futures.workspace = true
 notify = "8.2.2"
 pi.workspace = true

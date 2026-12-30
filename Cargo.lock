@@ -1191,16 +1191,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
-]
-
-[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3272,7 +3262,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "fs2",
  "futures",
  "notify",
  "pi",
@@ -3369,7 +3358,6 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "chrono",
- "fs2",
  "futures",
  "notify",
  "pi",
@@ -3441,7 +3429,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "chrono-tz",
- "fs2",
  "pi-agent",
  "pi-channel-sdk",
  "pi-core",
@@ -3567,7 +3554,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "fs2",
  "futures",
  "http",
  "indexmap 2.15.0",
@@ -3719,7 +3705,6 @@ name = "pi-plugin-manager"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
- "fs2",
  "futures",
  "libloading",
  "pi-agent",
@@ -3750,7 +3735,6 @@ version = "1.0.6"
 dependencies = [
  "async-trait",
  "axum",
- "fs2",
  "futures",
  "http",
  "indexmap 2.15.0",
@@ -3780,7 +3764,6 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
- "fs2",
  "futures",
  "pi-agent",
  "pi-core",
@@ -3825,7 +3808,6 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "croner",
- "fs2",
  "pi-agent",
  "pi-core",
  "pi-plugin",
@@ -4134,7 +4116,7 @@ dependencies = [
 name = "pi-settings"
 version = "1.0.6"
 dependencies = [
- "fs2",
+ "pi-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -4310,7 +4292,6 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "dotenvy",
- "fs2",
  "futures",
  "pi-agent",
  "pi-core",
@@ -4333,7 +4314,6 @@ dependencies = [
 name = "pi-workspace"
 version = "0.1.0"
 dependencies = [
- "fs2",
  "pi-core",
  "pi-plugin",
  "pi-provider-core",

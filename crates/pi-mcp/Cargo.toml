@@ -11,7 +11,6 @@ pi-plugin.workspace = true
 pi-shell.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-fs2 = "0.4.3"
 futures.workspace = true
 memchr.workspace = true
 sha2.workspace = true

@@ -1,9 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
 use std::path::Path;
 
-use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 
 use crate::WikiMemoryError;
@@ -33,7 +31,7 @@ impl Drop for DreamRunLockGuard {
         // before closing the fd so an in-flight `posix_spawn`/`fork` on another thread that
         // temporarily duplicated parent fds prior to `FD_CLOEXEC` at `execve` cannot keep the
         // advisory lock alive past `Drop`.
-        let _ = self._file.unlock();
+        let _ = pi_core::fs_lock::unlock(&self._file);
     }
 }
 
@@ -135,22 +133,17 @@ pub fn try_acquire_dream_run_lock(
     store_dir: &Path,
 ) -> Result<Option<DreamRunLockGuard>, WikiMemoryError> {
     let file = open_dream_run_lock_file(store_dir)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(Some(DreamRunLockGuard { _file: file })),
-        Err(err) if is_lock_contention(&err) => Ok(None),
+    match pi_core::fs_lock::try_lock_exclusive(&file) {
+        Ok(true) => Ok(Some(DreamRunLockGuard { _file: file })),
+        Ok(false) => Ok(None),
         Err(err) => Err(WikiMemoryError::Io(err)),
     }
-}
-
-fn is_lock_contention(error: &std::io::Error) -> bool {
-    error.kind() == ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 /// Blockingly acquires `<store_dir>/.dream.lock` (`0600`).
 pub fn acquire_dream_run_lock(store_dir: &Path) -> Result<DreamRunLockGuard, WikiMemoryError> {
     let file = open_dream_run_lock_file(store_dir)?;
-    file.lock_exclusive().map_err(WikiMemoryError::Io)?;
+    pi_core::fs_lock::lock_exclusive(&file).map_err(WikiMemoryError::Io)?;
     Ok(DreamRunLockGuard { _file: file })
 }
 

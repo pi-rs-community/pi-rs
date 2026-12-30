@@ -3,8 +3,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use fs2::FileExt;
-
 use super::{ProjectTrustError, normalize_path};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,16 +109,16 @@ impl ProjectTrustStore {
                 path: lock_path.clone(),
                 source,
             })?;
-        file.lock_exclusive()
-            .map_err(|source| ProjectTrustError::Io {
-                path: lock_path.clone(),
-                source,
-            })?;
-        let result = operation();
-        let unlock_result = FileExt::unlock(&file).map_err(|source| ProjectTrustError::Io {
-            path: lock_path,
+        pi_core::fs_lock::lock_exclusive(&file).map_err(|source| ProjectTrustError::Io {
+            path: lock_path.clone(),
             source,
-        });
+        })?;
+        let result = operation();
+        let unlock_result =
+            pi_core::fs_lock::unlock(&file).map_err(|source| ProjectTrustError::Io {
+                path: lock_path,
+                source,
+            });
         let value = result?;
         unlock_result?;
         Ok(value)

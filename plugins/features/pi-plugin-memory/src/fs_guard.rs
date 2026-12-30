@@ -2,7 +2,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use fs2::FileExt;
 use tempfile::NamedTempFile;
 
 use crate::WikiMemoryError;
@@ -17,7 +16,7 @@ pub struct PublishLockGuard {
 
 impl Drop for PublishLockGuard {
     fn drop(&mut self) {
-        let _ = self._file.unlock();
+        let _ = pi_core::fs_lock::unlock(&self._file);
     }
 }
 
@@ -481,7 +480,7 @@ pub fn acquire_publish_lock(store_dir: &Path) -> Result<PublishLockGuard, WikiMe
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
     }
-    file.lock_exclusive()?;
+    pi_core::fs_lock::lock_exclusive(&file)?;
     Ok(PublishLockGuard { _file: file })
 }
 
@@ -578,10 +577,12 @@ mod tests {
             .write(true)
             .open(store_dir.join(PUBLISH_LOCK_FILENAME))
             .unwrap();
-        probe
-            .try_lock_exclusive()
-            .expect("dropping PublishLockGuard must explicitly unlock the OS file description");
-        let _ = probe.unlock();
+        assert!(
+            pi_core::fs_lock::try_lock_exclusive(&probe)
+                .expect("dropping PublishLockGuard must explicitly unlock the OS file description"),
+            "probe must acquire exclusive lock immediately after PublishLockGuard drop"
+        );
+        let _ = pi_core::fs_lock::unlock(&probe);
         drop(transient_child_dup);
     }
 }

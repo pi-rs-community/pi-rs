@@ -1421,7 +1421,7 @@ pub struct BoundDaemonRuntime {
     recovered_claims: usize,
     state: Arc<EngineSharedState>,
     // Field drop order is significant: `socket_cleanup` unlinks `daemon.sock` BEFORE `daemon_dir`
-    // releases the exclusive OS `fs2` lock on `daemon.lock`.
+    // releases the exclusive OS advisory lock on `daemon.lock`.
     socket_cleanup: SocketFileCleanupGuard,
     daemon_dir: PrivateDaemonDir,
 }

@@ -6,7 +6,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -253,7 +252,7 @@ impl ManagedWorktreeService {
             .write(true)
             .open(&lock_path)
             .map_err(|err| format!("failed to open {}: {err}", lock_path.display()))?;
-        file.lock_exclusive()
+        pi_core::fs_lock::lock_exclusive(&file)
             .map_err(|err| format!("failed to lock {}: {err}", lock_path.display()))?;
         Ok(file)
     }

@@ -12,7 +12,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use fs2::FileExt;
 use time::OffsetDateTime;
 
 use crate::{McpOAuthConfig, McpTransport};
@@ -214,7 +213,7 @@ impl Drop for LogLock {
     fn drop(&mut self) {
         // A concurrent fork may inherit the descriptor until exec. Closing our copy alone
         // would leave the lock alive there and spuriously drop other local writers' records.
-        let _ = FileExt::unlock(&self.0);
+        let _ = pi_core::fs_lock::unlock(&self.0);
     }
 }
 
@@ -227,7 +226,12 @@ fn append(path: &Path, line: &[u8]) -> std::io::Result<()> {
     }
     // A sibling lock serializes rotation against other processes. Never wait for a stuck writer.
     let lock = private_file(&path.with_extension("log.lock"), false)?;
-    lock.try_lock_exclusive()?;
+    if !pi_core::fs_lock::try_lock_exclusive(&lock)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "log lock contended",
+        ));
+    }
     let _lock = LogLock(lock);
     // Tighten permissions of pre-existing output too, before it can become the rotated file.
     let file = private_file(path, true)?;

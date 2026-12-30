@@ -259,7 +259,7 @@ impl McpLibrary {
             server: name.clone(),
             message,
         };
-        let source = self.source_path(&entry).map_err(&failed)?;
+        let source = self.source_path(&entry).map_err(failed)?;
         let auth_revision = match entry.config.transport() {
             Some(McpTransport::Http { headers, .. })
                 if !headers
@@ -269,7 +269,7 @@ impl McpLibrary {
                 if let Some(provider) = entry.config.auth_provider() {
                     provider_revisions.get(provider).copied().unwrap_or([0; 32])
                 } else {
-                    let identity = self.resolve_identity(entry.clone()).map_err(&failed)?;
+                    let identity = self.resolve_identity(entry.clone()).map_err(failed)?;
                     if let Some(batch) = oauth_revisions
                         && let McpTransport::Http { ref url, .. } = identity.transport
                         && let Some(&rev) = batch.get(&(identity.name.clone(), url.clone()))
@@ -281,7 +281,7 @@ impl McpLibrary {
                             vec![identity],
                         )
                         .oauth_revision()
-                        .map_err(&failed)?
+                        .map_err(failed)?
                     }
                 }
             }

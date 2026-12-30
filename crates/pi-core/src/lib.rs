@@ -8,6 +8,7 @@ mod detach;
 mod environment;
 mod events;
 pub mod frontmatter;
+pub mod fs_lock;
 pub mod glob_overrides;
 mod ids;
 pub mod json;

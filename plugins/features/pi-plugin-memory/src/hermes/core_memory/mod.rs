@@ -13,7 +13,6 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use fs2::FileExt;
 use crate::MemorySecurityScanner;
 
 use crate::hermes::config::{
@@ -392,7 +391,7 @@ impl CoreMemoryStore {
             .write(true)
             .truncate(false)
             .open(lock_path)?;
-        lock.lock_exclusive()?;
+        pi_core::fs_lock::lock_exclusive(&lock)?;
         let result = (|| {
             for attempt in 0..=MAX_EXTERNAL_WRITE_RETRIES {
                 let snapshot = match read_memory_snapshot(&path) {
@@ -441,7 +440,7 @@ impl CoreMemoryStore {
             }
             unreachable!()
         })();
-        FileExt::unlock(&lock)?;
+        pi_core::fs_lock::unlock(&lock)?;
         result
     }
 

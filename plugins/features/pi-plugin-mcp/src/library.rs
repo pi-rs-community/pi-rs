@@ -12,7 +12,6 @@ pub use supervised::McpServerReadiness;
 use view::{LibraryContext, PreparedLibraryView, SelectionActivation, SelectionInputs};
 
 use futures::future::join_all;
-use pi_plugin::Plugin;
 use pi_core::AbortSignal;
 use pi_mcp::config::{
     MAX_CONFIG_BYTES, McpConfigContext, McpConfigEntry, parse_document, parse_extension_entry,
@@ -22,6 +21,7 @@ use pi_mcp::{
     McpOAuthRedirect, McpOAuthSignIn, McpProviderTokenResolver, McpServerConfig, McpServerPolicy,
     McpToolSet, McpTransport,
 };
+use pi_plugin::Plugin;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -1077,7 +1077,7 @@ impl McpLibrary {
         let lock = options
             .open(parent.join(".mcp.json.lock"))
             .map_err(io_error)?;
-        fs2::FileExt::lock_exclusive(&lock).map_err(io_error)?;
+        pi_core::fs_lock::lock_exclusive(&lock).map_err(io_error)?;
         if revision(read_document(&path)?.as_deref()) != expected_revision {
             return Err("MCP configuration changed on disk; reload before saving".into());
         }

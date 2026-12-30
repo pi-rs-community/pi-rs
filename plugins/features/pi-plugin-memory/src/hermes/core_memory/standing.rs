@@ -9,13 +9,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use fs2::FileExt;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
+use crate::MemorySecurityScanner;
 use crate::hermes::config::char_len as js_len;
 use crate::hermes::config::{STANDING_MAX_CHARS, STANDING_MAX_ENTRIES};
-use crate::MemorySecurityScanner;
 
 fn scan_content(content: &str) -> Result<(), String> {
     MemorySecurityScanner::global().scan_content(content)
@@ -238,7 +237,7 @@ impl StandingInstructions {
             .write(true)
             .truncate(false)
             .open(lock_path)?;
-        lock.lock_exclusive()?;
+        pi_core::fs_lock::lock_exclusive(&lock)?;
         let result = (|| {
             let current = read(&self.path)?;
             let (next, message) = change(&current)?;
@@ -249,7 +248,7 @@ impl StandingInstructions {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
             Ok(message)
         })();
-        let unlock = lock.unlock();
+        let unlock = pi_core::fs_lock::unlock(&lock);
         match (result, unlock) {
             (Err(error), _) => Err(error),
             (Ok(_), Err(error)) => Err(error.into()),

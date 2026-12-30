@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use fs2::FileExt;
 use pi_plugin::ProviderError;
 use serde_json::Value;
 
@@ -249,9 +248,9 @@ async fn refresh_lock(path: &Path) -> Result<File, String> {
         .map_err(|error| error.to_string())?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     loop {
-        match lock.try_lock_exclusive() {
-            Ok(()) => return Ok(lock),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+        match pi_core::fs_lock::try_lock_exclusive(&lock) {
+            Ok(true) => return Ok(lock),
+            Ok(false) => {
                 if tokio::time::Instant::now() >= deadline {
                     return Err("timed out waiting for Codex token refresh lock".into());
                 }

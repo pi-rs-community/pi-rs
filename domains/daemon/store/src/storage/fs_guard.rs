@@ -2,8 +2,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
-use fs2::FileExt;
-
 use crate::DaemonError;
 
 /// Exclusive OS-locked private daemon directory (`<agent_dir>/daemon/`, mode `0700`).
@@ -41,9 +39,9 @@ impl PrivateDaemonDir {
 
         let lock_path = daemon_dir.join("daemon.lock");
         let lock_file = open_or_create_private_file(&lock_path, false)?;
-        match lock_file.try_lock_exclusive() {
-            Ok(()) => {}
-            Err(error) if is_lock_contention(&error) => {
+        match pi_core::fs_lock::try_lock_exclusive(&lock_file) {
+            Ok(true) => {}
+            Ok(false) => {
                 return Err(DaemonError::AlreadyRunning { lock_path });
             }
             Err(error) => return Err(DaemonError::Io(error)),
@@ -235,13 +233,8 @@ impl PrivateDaemonDir {
 
 impl Drop for PrivateDaemonDir {
     fn drop(&mut self) {
-        let _ = self.lock_file.unlock();
+        let _ = pi_core::fs_lock::unlock(&self.lock_file);
     }
-}
-
-fn is_lock_contention(error: &std::io::Error) -> bool {
-    error.kind() == ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {

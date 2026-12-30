@@ -19,7 +19,6 @@ ratatui = [
 
 [dependencies]
 async-trait.workspace = true
-fs2 = "0.4.3"
 notify = "8.2.2"
 pi.workspace = true
 pi-agent.workspace = true

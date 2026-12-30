@@ -38,14 +38,13 @@ abi = [
 ]
 provider-abi = ["abi", "dep:pi-provider-core"]
 channel-abi = ["abi", "dep:pi-channel-sdk"]
-install = ["dep:base64", "dep:fs2", "dep:futures", "dep:reqwest", "dep:ring", "dep:rustls", "dep:semver", "dep:tokio", "dep:url"]
+install = ["dep:base64", "dep:futures", "dep:reqwest", "dep:ring", "dep:rustls", "dep:semver", "dep:tokio", "dep:url"]
 loader = ["abi", "provider-abi", "dep:libloading", "dep:pi-agent", "dep:futures"]
 channel = ["loader", "channel-abi"]
 authoring = ["install", "loader", "dep:tempfile"]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
-fs2 = { version = "0.4.3", optional = true }
 futures = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 pi-agent = { workspace = true, optional = true }

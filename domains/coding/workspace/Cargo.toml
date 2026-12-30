@@ -12,7 +12,6 @@ plugin = ["dep:pi-plugin"]
 provider = ["plugin", "dep:pi-provider-core"]
 
 [dependencies]
-fs2 = "0.4.3"
 pi-core.workspace = true
 pi-plugin = { workspace = true, optional = true }
 pi-provider-core = { workspace = true, optional = true }

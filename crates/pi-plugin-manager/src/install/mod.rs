@@ -6,7 +6,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
-use fs2::FileExt;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, StreamExt};
 use semver::{Version, VersionReq};
@@ -1149,10 +1148,18 @@ impl StateGuard {
                 });
             }
         };
-        FileExt::try_lock_shared(&file).map_err(|source| PluginManagerError::Io {
+        if !pi_core::fs_lock::try_lock_shared(&file).map_err(|source| PluginManagerError::Io {
             path: path.into(),
             source,
-        })?;
+        })? {
+            return Err(PluginManagerError::Io {
+                path: path.into(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "plugin state lock contended",
+                ),
+            });
+        }
         Ok(Some(Self { file }))
     }
 
@@ -1170,18 +1177,17 @@ impl StateGuard {
                 path: path.to_path_buf(),
                 source,
             })?;
-        file.lock_exclusive()
-            .map_err(|source| PluginManagerError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        pi_core::fs_lock::lock_exclusive(&file).map_err(|source| PluginManagerError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Ok(Self { file })
     }
 }
 
 impl Drop for StateGuard {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        let _ = pi_core::fs_lock::unlock(&self.file);
     }
 }
 

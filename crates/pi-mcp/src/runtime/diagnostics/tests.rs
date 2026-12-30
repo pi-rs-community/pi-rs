@@ -94,7 +94,7 @@ fn unavailable_sink_and_busy_cross_process_lock_are_best_effort() {
     ServerLog::new(parent.join("mcp.log"), "test".into(), Redactor::default()).write_raw(&params);
     assert_eq!(fs::read_to_string(parent).unwrap(), "preserve");
     let lock = private_file(&dir.path().join("mcp.log.lock"), false).unwrap();
-    lock.lock_exclusive().unwrap();
+    pi_core::fs_lock::lock_exclusive(&lock).unwrap();
     ServerLog::new(
         dir.path().join("mcp.log"),
         "test".into(),

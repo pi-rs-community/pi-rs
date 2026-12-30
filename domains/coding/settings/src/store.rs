@@ -2,7 +2,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use fs2::FileExt;
 use serde_json::{Map, Value};
 
 use crate::{SettingsError, document};
@@ -275,7 +274,7 @@ impl FileGuard {
                 path: path.to_path_buf(),
                 source,
             })?;
-        file.lock_exclusive().map_err(|source| SettingsError::Io {
+        pi_core::fs_lock::lock_exclusive(&file).map_err(|source| SettingsError::Io {
             operation: "lock",
             path: path.to_path_buf(),
             source,
@@ -286,6 +285,6 @@ impl FileGuard {
 
 impl Drop for FileGuard {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.file);
+        let _ = pi_core::fs_lock::unlock(&self.file);
     }
 }

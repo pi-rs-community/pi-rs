@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use fs2::FileExt;
 use pi_plugin::IsolatedSessionOptions;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -554,11 +553,9 @@ impl Store {
             .read(true)
             .write(true)
             .open(self.root.join(format!("{id}.lock")))?;
-        match file.try_lock_exclusive() {
-            Ok(()) => Ok(Some(file)),
-            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                Ok(None)
-            }
+        match pi_core::fs_lock::try_lock_exclusive(&file) {
+            Ok(true) => Ok(Some(file)),
+            Ok(false) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -597,7 +594,7 @@ impl Store {
             .write(true)
             .open(self.root.join("store.lock"))?;
         // Short metadata transactions never hold this lock during agent work.
-        lock.lock_exclusive()?;
+        pi_core::fs_lock::lock_exclusive(&lock)?;
         let mut db = self.read()?;
         let jobs_path = self.root.join("jobs.json");
         let (result, mut dirty) = operation(&mut db)?;
@@ -863,7 +860,7 @@ mod tests {
             .write(true)
             .open(store_root.join("store.lock"))
             .unwrap();
-        store_lock.lock_exclusive().unwrap();
+        pi_core::fs_lock::lock_exclusive(&store_lock).unwrap();
 
         let listed = list_jobs(&store_root).unwrap();
         assert_eq!(listed.len(), 1);

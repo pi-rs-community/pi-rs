@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use fs2::FileExt;
 use pi_core::AbortSignal;
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationRequest,
@@ -599,7 +598,7 @@ fn with_file_bytes<T>(
     let lock = options
         .open(parent.join(".mcp-auth.json.lock"))
         .map_err(store_io)?;
-    lock.lock_exclusive().map_err(store_io)?;
+    pi_core::fs_lock::lock_exclusive(&lock).map_err(store_io)?;
     let current = read_auth_file_bytes(path)?;
     let (result, next) = operation(current.as_deref())?;
     if let Some(bytes) = next {

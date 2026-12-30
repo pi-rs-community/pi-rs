@@ -12,7 +12,6 @@ async-trait.workspace = true
 chrono = "0.4.42"
 chrono-tz = "0.10.4"
 croner = "5.0.2"
-fs2 = "0.4.3"
 pi-core.workspace = true
 pi-session.workspace = true
 pi-workspace = { workspace = true, features = ["plugin"] }

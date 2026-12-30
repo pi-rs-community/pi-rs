@@ -143,16 +143,15 @@ impl CredentialRepository for FileCredentialRepository {
         signal: &pi_core::AbortSignal,
         refresh: Box<dyn FnOnce(StoredCredential) -> OAuthRefreshFuture + Send>,
     ) -> Result<Option<StoredCredential>, String> {
-        use fs2::FileExt;
         let credential = read_stored_credential(&self.agent_dir, provider)?;
         if !needs_oauth_refresh(credential.as_ref()) {
             return Ok(credential);
         }
         let lock = open_lock(&self.agent_dir)?;
         loop {
-            match lock.try_lock_exclusive() {
-                Ok(()) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            match pi_core::fs_lock::try_lock_exclusive(&lock) {
+                Ok(true) => break,
+                Ok(false) => {
                     tokio::select! {
                         _ = signal.wait() => return Err("credential lock wait aborted".into()),
                         _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
@@ -198,9 +197,8 @@ pub fn modify_credentials<T>(
     agent_dir: &Path,
     update: impl FnOnce(&mut BTreeMap<String, StoredCredential>) -> T,
 ) -> Result<T, String> {
-    use fs2::FileExt;
     let lock = open_lock(agent_dir)?;
-    lock.lock_exclusive()
+    pi_core::fs_lock::lock_exclusive(&lock)
         .map_err(|error| format!("failed to lock credentials: {error}"))?;
     let mut credentials = read_credentials_uncached(&agent_dir.join("auth.json"))?;
     let result = update(&mut credentials);
