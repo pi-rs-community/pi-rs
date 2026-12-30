@@ -38,6 +38,12 @@ impl LeaseHolderKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedLease {
+    pub holder_id: String,
+    pub ttl_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLeaseInfo {
     pub session_id: String,
     pub holder_kind: LeaseHolderKind,

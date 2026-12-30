@@ -20,13 +20,13 @@ pub use jsonl::{
     comparable_path, create_jsonl_journal, create_jsonl_journal_with_sync_policy,
     decode_header_line, decode_jsonl_bytes, decode_jsonl_slice, decode_jsonl_transcript_bytes,
     decode_jsonl_transcript_slice, decode_mutation_raw, decode_session_record, encode_header_line,
-    encode_mutation_line, encode_mutations_jsonl, encode_session_jsonl,
-    isolated_session_directory, isolated_session_path, jsonl_metadata, normalize_entry_for_commit,
-    open_jsonl_journal, open_jsonl_journal_with_sync_policy, read_jsonl, read_jsonl_transcript,
-    stage_jsonl_fork, stage_session_import, validate_header, write_json_line,
-    write_mutations_jsonl,
+    encode_mutation_line, encode_mutations_jsonl, encode_session_jsonl, isolated_session_directory,
+    isolated_session_path, jsonl_metadata, normalize_entry_for_commit, open_jsonl_journal,
+    open_jsonl_journal_with_sync_policy, read_jsonl, read_jsonl_transcript, stage_jsonl_fork,
+    stage_session_import, validate_header, write_json_line, write_mutations_jsonl,
 };
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
-    LeaseHolderKind, SessionLease, SessionLeaseInfo, SqliteJournal, SqliteSessionRepo,
+    ExpectedLease, LeaseHolderKind, SessionLease, SessionLeaseInfo, SqliteJournal,
+    SqliteSessionRepo,
 };

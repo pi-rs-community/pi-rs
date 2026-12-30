@@ -570,7 +570,10 @@ async fn legacy_isolated_subdirectory_imports_as_isolated_child_excluded_from_li
 
     let (loaded_header, loaded_state) = repo.load_readonly_state("child-iso-1").unwrap();
     assert_eq!(loaded_header.id, "child-iso-1");
-    assert_eq!(loaded_state.context(&loaded_header).unwrap().messages.len(), 1);
+    assert_eq!(
+        loaded_state.context(&loaded_header).unwrap().messages.len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -587,7 +590,10 @@ async fn repairs_previously_misclassified_isolated_subagents_on_open() {
         for (sid, text) in [
             ("parent-repair-1", "normal user prompt"),
             ("child-imported", "<!-- pi-rs-agent:a1 -->\nimported child"),
-            ("child-untracked", "<!-- pi-rs-agent:a2 -->\nuntracked child"),
+            (
+                "child-untracked",
+                "<!-- pi-rs-agent:a2 -->\nuntracked child",
+            ),
         ] {
             let h = SessionHeader::new(sid);
             let mut journal = repo.create(&h).await.unwrap();
@@ -645,4 +651,149 @@ async fn repairs_previously_misclassified_isolated_subagents_on_open() {
             .id,
         "child-untracked"
     );
+}
+
+#[tokio::test]
+async fn stolen_lease_blocks_stale_writer_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sessions.db");
+
+    // 1. Open/materialize session with `repo_a` using a short 50ms lease TTL.
+    let repo_a = SqliteSessionRepo::open_with_lease_owner(
+        &db_path,
+        None,
+        LeaseHolderKind::Cli,
+        "writer-a",
+        50,
+    )
+    .unwrap();
+    let header = SessionHeader::new("fenced-sess");
+    let mut journal_a = repo_a.create(&header).await.unwrap();
+    let mut state_a = SessionState::new();
+    let (_, b1) = state_a
+        .prepare_append_message(Message::user(UserMessage::text("turn 1 from a", 10)))
+        .unwrap();
+    state_a.apply(b1.clone());
+    journal_a
+        .materialize(&header, b1.mutations())
+        .await
+        .unwrap();
+
+    // Legitimate single-owner expired-but-unstolen lease must still renew smoothly on append.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (_, b2_a) = state_a
+        .prepare_append_message(assistant_text("turn 1 reply from a", 20))
+        .unwrap();
+    journal_a
+        .append(b2_a.mutations(), CommitDurability::Buffered)
+        .await
+        .expect("expired but unstolen single-owner lease must renew atomically on append");
+    state_a.apply(b2_a);
+    assert_eq!(
+        repo_a
+            .inspect_lease("fenced-sess")
+            .unwrap()
+            .expect("append must refresh expires_at_ms")
+            .holder_id,
+        "writer-a"
+    );
+
+    // 2. Let `repo_a`'s lease expire again, then have `repo_b` take over the session.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let repo_b = SqliteSessionRepo::open_with_lease_owner(
+        &db_path,
+        None,
+        LeaseHolderKind::Cli,
+        "writer-b",
+        60_000,
+    )
+    .unwrap();
+    let opened_b = repo_b
+        .open("fenced-sess")
+        .await
+        .expect("repo_b must acquire expired lease");
+    let (header_b, mut state_b, _, mut journal_b) = opened_b.into_state_and_journal().unwrap();
+
+    // 3. Stale `journal_a.append(...)` MUST be fenced out with `HistoryError::Storage`.
+    let (_, stale_batch) = state_a
+        .prepare_append_message(Message::user(UserMessage::text("stale turn from a", 30)))
+        .unwrap();
+    let err = journal_a
+        .append(stale_batch.mutations(), CommitDurability::Durable)
+        .await
+        .expect_err("stale writer_a append must fail after writer_b took over lease");
+    assert!(
+        matches!(err, pi_session_core::HistoryError::Storage(_)),
+        "expected HistoryError::Storage fencing error, got {err:?}"
+    );
+    let sync_err = journal_a
+        .sync()
+        .await
+        .expect_err("stale writer_a sync must also fail after writer_b took over lease");
+    assert!(
+        matches!(sync_err, pi_session_core::HistoryError::Storage(_)),
+        "expected HistoryError::Storage on stale sync, got {sync_err:?}"
+    );
+
+    // 4. `repo_b` must still be able to append its own turn cleanly with uncorrupted sequence/entries.
+    let (_, b3_b) = state_b
+        .prepare_append_message(Message::user(UserMessage::text("turn 2 from b", 40)))
+        .unwrap();
+    journal_b
+        .append(b3_b.mutations(), CommitDurability::Durable)
+        .await
+        .expect("active lease owner writer_b must append cleanly");
+    state_b.apply(b3_b);
+    drop(journal_a);
+
+    let doc = repo_b.read_document(&header_b.id).await.unwrap();
+    let rendered = format!("{:?}", doc.messages());
+    assert!(rendered.contains("turn 1 from a"));
+    assert!(rendered.contains("turn 1 reply from a"));
+    assert!(rendered.contains("turn 2 from b"));
+    assert!(
+        !rendered.contains("stale turn from a"),
+        "stale writer mutation must never be persisted: {rendered}"
+    );
+
+    // 5. Even after `repo_b` drops `journal_b` (releasing the `session_leases` row),
+    //    stale `journal_a2` whose lease was previously stolen & released must STILL be fenced out.
+    drop(journal_b);
+    assert!(repo_b.inspect_lease("fenced-sess").unwrap().is_none());
+
+    let opened_a2 = repo_a.open("fenced-sess").await.unwrap();
+    let (_, mut state_a2, _, mut journal_a2) = opened_a2.into_state_and_journal().unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // `repo_b` briefly opens, appends a turn, and closes (deleting the lease row).
+    {
+        let opened_b2 = repo_b.open("fenced-sess").await.unwrap();
+        let (_, state_b2, _, mut journal_b2) = opened_b2.into_state_and_journal().unwrap();
+        let (_, b_turn) = state_b2
+            .prepare_append_message(assistant_text("ephemeral cli turn from b", 50))
+            .unwrap();
+        journal_b2
+            .append(b_turn.mutations(), CommitDurability::Durable)
+            .await
+            .unwrap();
+    }
+    assert!(repo_b.inspect_lease("fenced-sess").unwrap().is_none());
+
+    // Advance `state_a2` by two dummy turns in-memory so `seq` wouldn't even collide on the second turn,
+    // verifying fencing happens at the lease check rather than relying on `seq` PK collision.
+    let (_, dummy1) = state_a2
+        .prepare_append_message(assistant_text("skip-seq", 55))
+        .unwrap();
+    state_a2.apply(dummy1);
+    let (_, stale_non_colliding) = state_a2
+        .prepare_append_message(Message::user(UserMessage::text(
+            "non-colliding stale turn",
+            60,
+        )))
+        .unwrap();
+    let err2 = journal_a2
+        .append(stale_non_colliding.mutations(), CommitDurability::Durable)
+        .await
+        .expect_err("stale writer must fail even after thief closed and released lease row");
+    assert!(matches!(err2, pi_session_core::HistoryError::Storage(_)));
 }

@@ -8,13 +8,13 @@ use std::sync::{Arc, mpsc};
 use parking_lot::Mutex;
 use pi_core::time::unix_timestamp_ms;
 use pi_session_core::{
-    HistoryError, SESSION_SCHEMA_VERSION, SessionEntry, SessionFact, SessionHeader,
-    SessionMutation, SessionRecord, validate_header, validate_session_id,
+    CommitDurability, HistoryError, SESSION_SCHEMA_VERSION, SessionEntry, SessionFact,
+    SessionHeader, SessionMutation, SessionRecord, validate_header, validate_session_id,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use tokio::sync::oneshot;
 
-use crate::sqlite::leases::{LeaseHolderKind, SessionLeaseInfo};
+use crate::sqlite::leases::{ExpectedLease, LeaseHolderKind, SessionLeaseInfo};
 use crate::sqlite::schema::{init_writer_connection, sqlite_err};
 
 const MAX_GROUP_COMMIT_BATCH: usize = 64;
@@ -92,8 +92,10 @@ enum WriteCommand {
     },
     AppendMutations {
         storage_key: String,
+        expected_lease: Option<ExpectedLease>,
         mutations: Vec<EncodedMutation>,
         updated_at_ms: i64,
+        durability: CommitDurability,
         reply: Reply<()>,
     },
     DeleteSession {
@@ -138,8 +140,21 @@ enum WriteCommand {
         reply: Reply<usize>,
     },
     BarrierSync {
+        lease_check: Option<(String, ExpectedLease)>,
         reply: Reply<()>,
     },
+}
+
+impl WriteCommand {
+    fn needs_durable_sync(&self) -> bool {
+        matches!(
+            self,
+            Self::AppendMutations {
+                durability: CommitDurability::Durable,
+                ..
+            } | Self::BarrierSync { .. }
+        )
+    }
 }
 
 type LeaseRefKey = (String, String, String, u32);
@@ -219,15 +234,19 @@ impl SqliteWriterHandle {
     pub(crate) async fn append_mutations(
         &self,
         storage_key: String,
+        expected_lease: Option<ExpectedLease>,
         mutations: Vec<EncodedMutation>,
         updated_at_ms: i64,
+        durability: CommitDurability,
     ) -> Result<(), HistoryError> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(WriteCommand::AppendMutations {
                 storage_key,
+                expected_lease,
                 mutations,
                 updated_at_ms,
+                durability,
                 reply: Reply::Async(tx),
             })
             .map_err(|_| writer_closed_err())?;
@@ -420,6 +439,22 @@ impl SqliteWriterHandle {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(WriteCommand::BarrierSync {
+                lease_check: None,
+                reply: Reply::Async(tx),
+            })
+            .map_err(|_| writer_closed_err())?;
+        rx.await.map_err(|_| writer_closed_err())?
+    }
+
+    pub(crate) async fn sync_journal(
+        &self,
+        storage_key: String,
+        expected_lease: Option<ExpectedLease>,
+    ) -> Result<(), HistoryError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(WriteCommand::BarrierSync {
+                lease_check: expected_lease.map(|lease| (storage_key, lease)),
                 reply: Reply::Async(tx),
             })
             .map_err(|_| writer_closed_err())?;
@@ -447,9 +482,76 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteCommand>) {
 
 type DeferredReply = Box<dyn FnOnce(Result<(), HistoryError>)>;
 
+struct SynchronousNormalGuard<'a, F>
+where
+    F: FnMut(&Connection, &str) -> rusqlite::Result<()>,
+{
+    conn: &'a Connection,
+    exec_sql: F,
+    reset_to_normal: bool,
+}
+
+impl<F> SynchronousNormalGuard<'_, F>
+where
+    F: FnMut(&Connection, &str) -> rusqlite::Result<()>,
+{
+    fn exec_batch(&mut self, sql: &str) -> rusqlite::Result<()> {
+        (self.exec_sql)(self.conn, sql)
+    }
+}
+
+impl<F> Drop for SynchronousNormalGuard<'_, F>
+where
+    F: FnMut(&Connection, &str) -> rusqlite::Result<()>,
+{
+    fn drop(&mut self) {
+        if self.reset_to_normal {
+            if !self.conn.is_autocommit() {
+                let _ = (self.exec_sql)(self.conn, "ROLLBACK;");
+            }
+            let _ = (self.exec_sql)(self.conn, "PRAGMA synchronous = NORMAL;");
+        }
+    }
+}
+
 fn execute_group_commit_batch(conn: &mut Connection, batch: &mut Vec<WriteCommand>) {
-    let tx_res = conn.execute_batch("BEGIN IMMEDIATE;");
-    if let Err(err) = tx_res {
+    execute_group_commit_batch_with_sql(conn, batch, |c, sql| c.execute_batch(sql));
+}
+
+fn execute_group_commit_batch_with_sql<F>(
+    conn: &Connection,
+    batch: &mut Vec<WriteCommand>,
+    mut exec_sql: F,
+) where
+    F: FnMut(&Connection, &str) -> rusqlite::Result<()>,
+{
+    let batch_needs_durable = batch.iter().any(WriteCommand::needs_durable_sync);
+    let batch_has_unleased_barrier = batch.iter().any(|cmd| {
+        matches!(
+            cmd,
+            WriteCommand::BarrierSync {
+                lease_check: None,
+                ..
+            }
+        )
+    });
+
+    if batch_needs_durable && let Err(err) = exec_sql(conn, "PRAGMA synchronous = FULL;") {
+        let message =
+            format!("failed to elevate SQLite synchronous pragma for durable batch: {err}");
+        for cmd in batch.drain(..) {
+            fail_command(cmd, HistoryError::Storage(message.clone()));
+        }
+        return;
+    }
+
+    let mut guard = SynchronousNormalGuard {
+        conn,
+        exec_sql,
+        reset_to_normal: batch_needs_durable,
+    };
+
+    if let Err(err) = guard.exec_batch("BEGIN IMMEDIATE;") {
         let message = format!("failed to begin SQLite group-commit transaction: {err}");
         for cmd in batch.drain(..) {
             fail_command(cmd, HistoryError::Storage(message.clone()));
@@ -458,38 +560,68 @@ fn execute_group_commit_batch(conn: &mut Connection, batch: &mut Vec<WriteComman
     }
 
     let mut deferred_replies: Vec<DeferredReply> = Vec::with_capacity(batch.len());
+    let mut drain = batch.drain(..).enumerate();
 
-    for (idx, cmd) in batch.drain(..).enumerate() {
+    while let Some((idx, cmd)) = drain.next() {
         let sp = format!("sp_{idx}");
-        if let Err(err) = conn.execute_batch(&format!("SAVEPOINT {sp};")) {
+        if let Err(err) = guard.exec_batch(&format!("SAVEPOINT {sp};")) {
             fail_command(cmd, sqlite_err("failed to open savepoint", err));
             continue;
         }
         match execute_single_command(conn, cmd) {
             CommandOutcome::Ok(send_ok) => {
-                if let Err(err) = conn.execute_batch(&format!("RELEASE SAVEPOINT {sp};")) {
-                    send_ok(Err(sqlite_err("failed to release savepoint", err)));
-                } else {
-                    deferred_replies.push(send_ok);
+                if let Err(err) = guard.exec_batch(&format!("RELEASE SAVEPOINT {sp};")) {
+                    let _ = guard.exec_batch("ROLLBACK;");
+                    let rel_err = sqlite_err("failed to release savepoint", err);
+                    let abort_msg = format!(
+                        "SQLite group-commit batch rolled back after savepoint {sp} release failure: {rel_err}"
+                    );
+                    send_ok(Err(rel_err));
+                    for reply in deferred_replies {
+                        reply(Err(HistoryError::Storage(abort_msg.clone())));
+                    }
+                    for (_, remaining) in drain {
+                        fail_command(remaining, HistoryError::Storage(abort_msg.clone()));
+                    }
+                    return;
                 }
+                deferred_replies.push(send_ok);
             }
             CommandOutcome::Err(send_err) => {
-                let _ = conn.execute_batch(&format!(
+                if let Err(err) = guard.exec_batch(&format!(
                     "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
-                ));
+                )) {
+                    let _ = guard.exec_batch("ROLLBACK;");
+                    let abort_msg = format!(
+                        "SQLite group-commit batch rolled back after savepoint {sp} rollback failure: {err}"
+                    );
+                    send_err();
+                    for reply in deferred_replies {
+                        reply(Err(HistoryError::Storage(abort_msg.clone())));
+                    }
+                    for (_, remaining) in drain {
+                        fail_command(remaining, HistoryError::Storage(abort_msg.clone()));
+                    }
+                    return;
+                }
                 send_err();
             }
         }
     }
 
-    match conn.execute_batch("COMMIT;") {
+    match guard.exec_batch("COMMIT;") {
         Ok(()) => {
+            if batch_has_unleased_barrier {
+                let _ = guard.exec_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            }
+            drop(guard);
             for reply in deferred_replies {
                 reply(Ok(()));
             }
         }
         Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
+            let _ = guard.exec_batch("ROLLBACK;");
+            drop(guard);
             let message = format!("failed to commit SQLite group-commit transaction: {err}");
             for reply in deferred_replies {
                 reply(Err(HistoryError::Storage(message.clone())));
@@ -525,7 +657,7 @@ fn fail_command(cmd: WriteCommand, err: HistoryError) {
         WriteCommand::ReleaseLease { reply, .. } => reply.send(Err(err)),
         WriteCommand::PromoteIsolated { reply, .. } => reply.send(Err(err)),
         WriteCommand::RepairMisclassifiedIsolated { reply, .. } => reply.send(Err(err)),
-        WriteCommand::BarrierSync { reply } => reply.send(Err(err)),
+        WriteCommand::BarrierSync { reply, .. } => reply.send(Err(err)),
     }
 }
 
@@ -541,10 +673,18 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
         },
         WriteCommand::AppendMutations {
             storage_key,
+            expected_lease,
             mutations,
             updated_at_ms,
+            durability: _,
             reply,
-        } => match exec_append_mutations(conn, &storage_key, &mutations, updated_at_ms) {
+        } => match exec_append_mutations(
+            conn,
+            &storage_key,
+            expected_lease.as_ref(),
+            &mutations,
+            updated_at_ms,
+        ) {
             Ok(()) => ok_reply(reply, ()),
             Err(err) => err_reply(reply, err),
         },
@@ -609,7 +749,12 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
             Ok(count) => ok_reply(reply, count),
             Err(err) => err_reply(reply, err),
         },
-        WriteCommand::BarrierSync { reply } => ok_reply(reply, ()),
+        WriteCommand::BarrierSync { lease_check, reply } => {
+            match exec_barrier_sync(conn, lease_check.as_ref()) {
+                Ok(()) => ok_reply(reply, ()),
+                Err(err) => err_reply(reply, err),
+            }
+        }
     }
 }
 
@@ -691,23 +836,95 @@ fn exec_insert_session(
     Ok(true)
 }
 
+fn verify_and_renew_expected_lease(
+    conn: &Connection,
+    session_id: &str,
+    expected: &ExpectedLease,
+) -> Result<i64, HistoryError> {
+    let now = unix_timestamp_ms();
+    let existing: Option<(String, String, u32, i64)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT holder_kind, holder_id, pid, expires_at_ms
+                 FROM session_leases
+                 WHERE session_id = ?1",
+            )
+            .map_err(|err| sqlite_err("failed to prepare lease check for append", err))?;
+        stmt.query_row(params![session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .optional()
+        .map_err(|err| sqlite_err("failed to query session_leases for append", err))?
+    };
+
+    match existing {
+        Some((_kind, ref holder_id, _pid, _expires_at_ms)) if holder_id == &expected.holder_id => {
+            let new_expires_at_ms = now.saturating_add(expected.ttl_ms.max(1));
+            let mut update_stmt = conn
+                .prepare_cached(
+                    "UPDATE session_leases
+                     SET expires_at_ms = ?2
+                     WHERE session_id = ?1 AND holder_id = ?3",
+                )
+                .map_err(|err| sqlite_err("failed to prepare lease renewal for append", err))?;
+            let changed = update_stmt
+                .execute(params![session_id, new_expires_at_ms, expected.holder_id])
+                .map_err(|err| sqlite_err("failed to renew lease during append", err))?;
+            if changed == 0 {
+                return Err(HistoryError::Storage(format!(
+                    "session lease for {session_id} is no longer held by {}",
+                    expected.holder_id
+                )));
+            }
+            Ok(new_expires_at_ms)
+        }
+        Some((kind, holder_id, pid, expires_at_ms)) => Err(HistoryError::Storage(format!(
+            "session {session_id} lease expected holder {}, but is held by {kind}:{holder_id} (pid {pid}, expires_at_ms {expires_at_ms})",
+            expected.holder_id
+        ))),
+        None => Err(HistoryError::Storage(format!(
+            "session {session_id} lease for holder {} is missing or was released after takeover",
+            expected.holder_id
+        ))),
+    }
+}
+
+fn lookup_session_id_by_storage_key(
+    conn: &Connection,
+    storage_key: &str,
+) -> Result<String, HistoryError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT session_id FROM sessions WHERE storage_key = ?1")
+        .map_err(|err| sqlite_err("failed to prepare session lookup", err))?;
+    let session_id: Option<String> = stmt
+        .query_row(params![storage_key], |row| row.get(0))
+        .optional()
+        .map_err(|err| sqlite_err("failed to query session by storage_key", err))?;
+    session_id.ok_or_else(|| HistoryError::NotFound(storage_key.to_owned()))
+}
+
+fn exec_barrier_sync(
+    conn: &Connection,
+    lease_check: Option<&(String, ExpectedLease)>,
+) -> Result<(), HistoryError> {
+    if let Some((storage_key, expected)) = lease_check {
+        let session_id = lookup_session_id_by_storage_key(conn, storage_key)?;
+        verify_and_renew_expected_lease(conn, &session_id, expected)?;
+    }
+    Ok(())
+}
+
 fn exec_append_mutations(
     conn: &Connection,
     storage_key: &str,
+    expected_lease: Option<&ExpectedLease>,
     mutations: &[EncodedMutation],
     updated_at_ms: i64,
 ) -> Result<(), HistoryError> {
-    let session_id: Option<String> = {
-        let mut stmt = conn
-            .prepare_cached("SELECT session_id FROM sessions WHERE storage_key = ?1")
-            .map_err(|err| sqlite_err("failed to prepare session lookup for append", err))?;
-        stmt.query_row(params![storage_key], |row| row.get(0))
-            .optional()
-            .map_err(|err| sqlite_err("failed to query session for append", err))?
-    };
-    let Some(session_id) = session_id else {
-        return Err(HistoryError::NotFound(storage_key.to_owned()));
-    };
+    let session_id = lookup_session_id_by_storage_key(conn, storage_key)?;
+    if let Some(expected) = expected_lease {
+        verify_and_renew_expected_lease(conn, &session_id, expected)?;
+    }
 
     exec_insert_encoded_mutations(conn, &session_id, mutations)?;
 
@@ -1113,7 +1330,9 @@ fn exec_repair_misclassified_isolated(
                  WHERE s.isolated_parent_key IS NULL
                    AND (i.path LIKE '%/isolated/%' OR i.path LIKE '%.isolated/%')",
             )
-            .map_err(|err| sqlite_err("failed to query misclassified imported isolated rows", err))?;
+            .map_err(|err| {
+                sqlite_err("failed to query misclassified imported isolated rows", err)
+            })?;
         let rows = stmt
             .query_map([], |row| {
                 Ok((
@@ -1123,7 +1342,9 @@ fn exec_repair_misclassified_isolated(
                     row.get::<_, Option<String>>(3)?,
                 ))
             })
-            .map_err(|err| sqlite_err("failed to scan misclassified imported isolated rows", err))?;
+            .map_err(|err| {
+                sqlite_err("failed to scan misclassified imported isolated rows", err)
+            })?;
         for row in rows {
             let (sid, header_json, metadata_json, path) =
                 row.map_err(|err| sqlite_err("failed to decode imported isolated row", err))?;
@@ -1385,4 +1606,320 @@ fn extract_workspace_bucket(header: &SessionHeader, cwd: Option<&str>) -> String
         return format!("workspace:{name}");
     }
     cwd.unwrap_or("").to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session_insert(id: &str) -> PreparedSessionInsert {
+        let header = SessionHeader::new(id);
+        prepare_session_insert(
+            &header,
+            format!("sqlite://test.db/{id}"),
+            None,
+            None,
+            1_000,
+            &[],
+        )
+        .unwrap()
+    }
+
+    fn simulated_io_err() -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some("simulated savepoint I/O error".into()),
+        )
+    }
+
+    #[test]
+    fn group_commit_batch_rolls_back_all_commands_when_release_savepoint_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sp_release_fail.db");
+        let conn = Connection::open(&db_path).unwrap();
+        init_writer_connection(&conn).unwrap();
+
+        let (tx0, rx0) = mpsc::sync_channel(1);
+        let (tx1, rx1) = mpsc::sync_channel(1);
+        let (tx2, rx2) = mpsc::sync_channel(1);
+
+        let mut batch = vec![
+            WriteCommand::InsertSession {
+                insert: Box::new(test_session_insert("sess-0")),
+                replace_if_newer: false,
+                reply: Reply::Sync(tx0),
+            },
+            WriteCommand::InsertSession {
+                insert: Box::new(test_session_insert("sess-1")),
+                replace_if_newer: false,
+                reply: Reply::Sync(tx1),
+            },
+            WriteCommand::InsertSession {
+                insert: Box::new(test_session_insert("sess-2")),
+                replace_if_newer: false,
+                reply: Reply::Sync(tx2),
+            },
+        ];
+
+        execute_group_commit_batch_with_sql(&conn, &mut batch, |c, sql| {
+            if sql == "RELEASE SAVEPOINT sp_1;" {
+                return Err(simulated_io_err());
+            }
+            c.execute_batch(sql)
+        });
+
+        assert!(
+            conn.is_autocommit(),
+            "connection must not be left in an open transaction"
+        );
+        let committed_sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            committed_sessions, 0,
+            "zero partial mutations may commit when RELEASE SAVEPOINT fails"
+        );
+        assert!(
+            rx0.recv().unwrap().is_err(),
+            "cmd 0 must receive batch rollback error"
+        );
+        assert!(
+            rx1.recv().unwrap().is_err(),
+            "cmd 1 must receive savepoint release error"
+        );
+        assert!(
+            rx2.recv().unwrap().is_err(),
+            "cmd 2 must receive batch rollback error"
+        );
+    }
+
+    #[test]
+    fn group_commit_batch_rolls_back_all_commands_when_rollback_to_savepoint_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sp_rollback_fail.db");
+        let conn = Connection::open(&db_path).unwrap();
+        init_writer_connection(&conn).unwrap();
+
+        // Pre-seed `existing-sess` so cmd 1 can insert 1 valid entry row (`seq = 1`) and then
+        // fail mid-savepoint on a duplicate `seq = 1` row.
+        let seed = test_session_insert("existing-sess");
+        exec_insert_session(&conn, &seed, false).unwrap();
+
+        let (tx0, rx0) = mpsc::sync_channel(1);
+        let (tx1, rx1) = mpsc::sync_channel(1);
+        let (tx2, rx2) = mpsc::sync_channel(1);
+
+        let partial_then_failing_mutations = vec![
+            EncodedMutation::Entry {
+                seq: 1,
+                entry_id: "e1".into(),
+                parent_entry_id: None,
+                lane: None,
+                kind: "message",
+                timestamp_ms: 10,
+                payload_json: "{}".into(),
+            },
+            EncodedMutation::Entry {
+                seq: 1, // duplicate seq triggers PRIMARY KEY failure after e1 was already inserted!
+                entry_id: "e2".into(),
+                parent_entry_id: None,
+                lane: None,
+                kind: "message",
+                timestamp_ms: 20,
+                payload_json: "{}".into(),
+            },
+        ];
+
+        let mut batch = vec![
+            WriteCommand::InsertSession {
+                insert: Box::new(test_session_insert("sess-before")),
+                replace_if_newer: false,
+                reply: Reply::Sync(tx0),
+            },
+            WriteCommand::AppendMutations {
+                storage_key: "sqlite://test.db/existing-sess".into(),
+                expected_lease: None,
+                mutations: partial_then_failing_mutations,
+                updated_at_ms: 2_000,
+                durability: CommitDurability::Buffered,
+                reply: Reply::Sync(tx1),
+            },
+            WriteCommand::InsertSession {
+                insert: Box::new(test_session_insert("sess-after")),
+                replace_if_newer: false,
+                reply: Reply::Sync(tx2),
+            },
+        ];
+
+        execute_group_commit_batch_with_sql(&conn, &mut batch, |c, sql| {
+            if sql.starts_with("ROLLBACK TO SAVEPOINT sp_1;") {
+                return Err(simulated_io_err());
+            }
+            c.execute_batch(sql)
+        });
+
+        assert!(conn.is_autocommit());
+        let partial_entries: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM session_entries WHERE session_id = 'existing-sess'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            partial_entries, 0,
+            "failed savepoint rollback must roll back outer batch so partial entry e1 never commits"
+        );
+        let total_sessions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            total_sessions, 1,
+            "neither sess-before nor sess-after may commit when outer batch rolls back"
+        );
+        assert!(rx0.recv().unwrap().is_err());
+        assert!(rx1.recv().unwrap().is_err());
+        assert!(rx2.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn group_commit_batch_elevates_synchronous_full_for_durable_and_restores_normal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("durable_sync.db");
+        let conn = Connection::open(&db_path).unwrap();
+        init_writer_connection(&conn).unwrap();
+
+        let seed = test_session_insert("durable-sess");
+        exec_insert_session(&conn, &seed, false).unwrap();
+
+        let read_sync_level = |c: &Connection| -> i64 {
+            c.query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            read_sync_level(&conn),
+            1,
+            "baseline pragma synchronous must be NORMAL (1)"
+        );
+
+        // 1. Buffered-only batch keeps synchronous = NORMAL (1) during COMMIT.
+        let mut commit_sync_levels = Vec::new();
+        let (tx_buf, rx_buf) = mpsc::sync_channel(1);
+        let mut buf_batch = vec![WriteCommand::AppendMutations {
+            storage_key: "sqlite://test.db/durable-sess".into(),
+            expected_lease: None,
+            mutations: vec![EncodedMutation::Entry {
+                seq: 1,
+                entry_id: "e1".into(),
+                parent_entry_id: None,
+                lane: None,
+                kind: "message",
+                timestamp_ms: 10,
+                payload_json: "{}".into(),
+            }],
+            updated_at_ms: 1_010,
+            durability: CommitDurability::Buffered,
+            reply: Reply::Sync(tx_buf),
+        }];
+        execute_group_commit_batch_with_sql(&conn, &mut buf_batch, |c, sql| {
+            if sql == "COMMIT;" {
+                commit_sync_levels.push(read_sync_level(c));
+            }
+            c.execute_batch(sql)
+        });
+        rx_buf.recv().unwrap().unwrap();
+        assert_eq!(commit_sync_levels, vec![1]);
+        assert_eq!(read_sync_level(&conn), 1);
+
+        // 2. Mixed [Buffered, Durable] batch elevates synchronous = FULL (2) before BEGIN IMMEDIATE
+        //    so COMMIT flushes WAL durably, then restores NORMAL (1) right after COMMIT.
+        commit_sync_levels.clear();
+        let (tx_m1, rx_m1) = mpsc::sync_channel(1);
+        let (tx_m2, rx_m2) = mpsc::sync_channel(1);
+        let mut mixed_batch = vec![
+            WriteCommand::AppendMutations {
+                storage_key: "sqlite://test.db/durable-sess".into(),
+                expected_lease: None,
+                mutations: vec![EncodedMutation::Entry {
+                    seq: 2,
+                    entry_id: "e2".into(),
+                    parent_entry_id: Some("e1".into()),
+                    lane: None,
+                    kind: "message",
+                    timestamp_ms: 20,
+                    payload_json: "{}".into(),
+                }],
+                updated_at_ms: 1_020,
+                durability: CommitDurability::Buffered,
+                reply: Reply::Sync(tx_m1),
+            },
+            WriteCommand::AppendMutations {
+                storage_key: "sqlite://test.db/durable-sess".into(),
+                expected_lease: None,
+                mutations: vec![EncodedMutation::Entry {
+                    seq: 3,
+                    entry_id: "e3".into(),
+                    parent_entry_id: Some("e2".into()),
+                    lane: None,
+                    kind: "message",
+                    timestamp_ms: 30,
+                    payload_json: "{}".into(),
+                }],
+                updated_at_ms: 1_030,
+                durability: CommitDurability::Durable,
+                reply: Reply::Sync(tx_m2),
+            },
+        ];
+        execute_group_commit_batch_with_sql(&conn, &mut mixed_batch, |c, sql| {
+            if sql == "COMMIT;" {
+                commit_sync_levels.push(read_sync_level(c));
+            }
+            c.execute_batch(sql)
+        });
+        rx_m1.recv().unwrap().unwrap();
+        rx_m2.recv().unwrap().unwrap();
+        assert_eq!(
+            commit_sync_levels,
+            vec![2],
+            "PRAGMA synchronous must be FULL (2) when committing a batch containing CommitDurability::Durable"
+        );
+        assert_eq!(
+            read_sync_level(&conn),
+            1,
+            "PRAGMA synchronous must be restored to NORMAL (1) after durable batch commit"
+        );
+
+        // 3. Even when COMMIT fails on a Durable batch, RAII guard restores NORMAL (1) after ROLLBACK.
+        let (tx_fail, rx_fail) = mpsc::sync_channel(1);
+        let mut failing_durable_batch = vec![WriteCommand::AppendMutations {
+            storage_key: "sqlite://test.db/durable-sess".into(),
+            expected_lease: None,
+            mutations: vec![EncodedMutation::Entry {
+                seq: 4,
+                entry_id: "e4".into(),
+                parent_entry_id: Some("e3".into()),
+                lane: None,
+                kind: "message",
+                timestamp_ms: 40,
+                payload_json: "{}".into(),
+            }],
+            updated_at_ms: 1_040,
+            durability: CommitDurability::Durable,
+            reply: Reply::Sync(tx_fail),
+        }];
+        execute_group_commit_batch_with_sql(&conn, &mut failing_durable_batch, |c, sql| {
+            if sql == "COMMIT;" {
+                assert_eq!(read_sync_level(c), 2);
+                return Err(simulated_io_err());
+            }
+            c.execute_batch(sql)
+        });
+        assert!(rx_fail.recv().unwrap().is_err());
+        assert!(conn.is_autocommit());
+        assert_eq!(
+            read_sync_level(&conn),
+            1,
+            "PRAGMA synchronous must be restored to NORMAL (1) even after COMMIT error"
+        );
+    }
 }

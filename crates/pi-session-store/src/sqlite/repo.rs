@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use crate::jsonl::{JsonlSessionRepo, comparable_path, open_jsonl_journal};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pi_core::time::unix_timestamp_ms;
@@ -18,15 +19,16 @@ use pi_session_core::{
     decode_header_line, decode_jsonl_bytes, decode_mutation_raw, encode_session_jsonl,
     validate_header, validate_session_id,
 };
-use crate::jsonl::{JsonlSessionRepo, comparable_path, open_jsonl_journal};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::value::RawValue;
 
-use crate::sqlite::leases::{LeaseHolderKind, SessionLease, SessionLeaseInfo};
+use crate::sqlite::leases::{ExpectedLease, LeaseHolderKind, SessionLease, SessionLeaseInfo};
 use crate::sqlite::migrate_jsonl::{sync_legacy_jsonl_tree, sync_single_jsonl_file};
 use crate::sqlite::schema::{init_reader_connection, sqlite_err};
-use crate::sqlite::writer::{SqliteWriterHandle, encode_mutations_for_sqlite, prepare_session_insert};
+use crate::sqlite::writer::{
+    SqliteWriterHandle, encode_mutations_for_sqlite, prepare_session_insert,
+};
 
 const READER_POOL_SIZE: usize = 4;
 const DEFAULT_LEASE_TTL_MS: i64 = 60_000;
@@ -162,10 +164,7 @@ impl SqliteSessionRepo {
         )
     }
 
-    pub fn active_lease(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<SessionLeaseInfo>, HistoryError> {
+    pub fn active_lease(&self, session_id: &str) -> Result<Option<SessionLeaseInfo>, HistoryError> {
         self.inspect_lease(session_id)
     }
 
@@ -289,8 +288,7 @@ impl SqliteSessionRepo {
         }
         let storage_key = self.storage_key_for(&promoted_header.id);
         let now = unix_timestamp_ms();
-        let insert =
-            prepare_session_insert(&promoted_header, storage_key, None, None, now, &[])?;
+        let insert = prepare_session_insert(&promoted_header, storage_key, None, None, now, &[])?;
         self.writer.insert_session(insert, true).await?;
         Ok(())
     }
@@ -695,6 +693,13 @@ impl SqliteJournal {
             materialized: AtomicBool::new(true),
         }
     }
+
+    fn expected_lease(&self) -> Option<ExpectedLease> {
+        self.lease.as_ref().map(|lease| ExpectedLease {
+            holder_id: lease.info.holder_id.clone(),
+            ttl_ms: self.repo.lease_owner.ttl_ms,
+        })
+    }
 }
 
 #[async_trait]
@@ -751,7 +756,7 @@ impl SessionJournal for SqliteJournal {
     async fn append(
         &mut self,
         batch: &[SessionMutation],
-        _durability: CommitDurability,
+        durability: CommitDurability,
     ) -> Result<(), HistoryError> {
         if !self.is_materialized() {
             return Err(HistoryError::Storage(format!(
@@ -762,13 +767,17 @@ impl SessionJournal for SqliteJournal {
         if batch.is_empty() {
             return Ok(());
         }
-        if let Some(ref mut lease) = self.lease {
-            let _ = lease.renew(self.repo.lease_owner.ttl_ms);
-        }
+        let expected_lease = self.expected_lease();
         let encoded = encode_mutations_for_sqlite(batch)?;
         let now = unix_timestamp_ms();
         self.writer
-            .append_mutations(self.storage_key.clone(), encoded, now)
+            .append_mutations(
+                self.storage_key.clone(),
+                expected_lease,
+                encoded,
+                now,
+                durability,
+            )
             .await
     }
 
@@ -776,10 +785,10 @@ impl SessionJournal for SqliteJournal {
         if !self.is_materialized() {
             return Ok(());
         }
-        if let Some(ref mut lease) = self.lease {
-            let _ = lease.renew(self.repo.lease_owner.ttl_ms);
-        }
-        self.writer.barrier_sync().await
+        let expected_lease = self.expected_lease();
+        self.writer
+            .sync_journal(self.storage_key.clone(), expected_lease)
+            .await
     }
 }
 
