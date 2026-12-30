@@ -10,14 +10,24 @@ pub fn validate_external_http_url(url: &str) -> Result<&str, String> {
     if trimmed.is_empty() {
         return Err("refusing to open empty URL".to_string());
     }
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
         &trimmed[7..]
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
         &trimmed[8..]
     } else {
         return Err("refusing to open non-http(s) URL".to_string());
     };
-    if rest.is_empty() || rest.starts_with('/') || rest.chars().any(char::is_whitespace) {
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.contains('"')
+        || rest.chars().any(char::is_whitespace)
+    {
         return Err("refusing to open malformed http(s) URL".to_string());
     }
     Ok(trimmed)
@@ -81,6 +91,11 @@ mod tests {
             "https://example.com/authorize\0",
             "https://example.com/\u{1b}[31m",
             "https://example.com/\u{7f}",
+            "https://example.com/\"quoted\"",
+            "设计方案.md",
+            "🦀🦀",
+            "abcdefg🦀",
+            "abcdef🦀",
         ] {
             assert!(
                 validate_external_http_url(forbidden).is_err(),
@@ -118,6 +133,10 @@ mod tests {
                     "HTTPS://example.com/login?a=1&b=2"
                 ]
             ))
+        );
+        assert_eq!(
+            browser_command_for_os("macos", "https://example.com/docs/设计方案.md"),
+            Ok(("open", vec!["https://example.com/docs/设计方案.md"]))
         );
     }
 }

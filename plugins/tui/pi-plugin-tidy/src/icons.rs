@@ -254,18 +254,23 @@ pub fn reply_label(provider: Option<&str>, model: Option<&str>, icons: bool) -> 
     }
 }
 
-/// Replaces `$HOME` prefix with `~` for display in frames and tool rows.
-pub fn shorten_path(path: &str) -> String {
-    let home = std::env::var("HOME")
-        .ok()
-        .or_else(|| std::env::var("USERPROFILE").ok());
-    if let Some(home) = home.filter(|h| !h.is_empty())
-        && let Some(rest) = path.strip_prefix(&home)
-        && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
-    {
-        return format!("~{rest}");
+fn shorten_path_with_home(path: &str, home: Option<&std::path::Path>) -> String {
+    if let Some(home) = home.and_then(std::path::Path::to_str) {
+        let home_trimmed = home.trim_end_matches(['/', '\\']);
+        if !home_trimmed.is_empty()
+            && let Some(rest) = path.strip_prefix(home_trimmed)
+            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            return format!("~{rest}");
+        }
     }
     path.to_string()
+}
+
+/// Replaces `$HOME` prefix with `~` for display in frames and tool rows.
+pub fn shorten_path(path: &str) -> String {
+    let home = pi_core::path::user_home_dir();
+    shorten_path_with_home(path, home.as_deref())
 }
 
 /// Strips a leading `cwd/` prefix when inside cwd, otherwise replaces `$HOME` with `~`.
@@ -348,5 +353,30 @@ mod tests {
         );
         assert!(lookup_file_icon("src/lib.rs").is_some());
         assert!(lookup_file_icon("Cargo.toml").is_some());
+    }
+
+    #[test]
+    fn shorten_path_supports_unix_and_windows_homedrive_roots() {
+        use std::ffi::OsString;
+        use std::path::Path;
+
+        let homedrive_lookup = |key: &str| match key {
+            "HOMEDRIVE" => Some(OsString::from("C:")),
+            "HOMEPATH" => Some(OsString::from(r"\Users\dev")),
+            _ => None,
+        };
+        let home = pi_core::path::user_home_dir_from(homedrive_lookup);
+        assert_eq!(
+            shorten_path_with_home(r"C:\Users\dev\repo\src\lib.rs", home.as_deref()),
+            r"~\repo\src\lib.rs"
+        );
+        assert_eq!(
+            shorten_path_with_home("/Users/dev/repo", Some(Path::new("/Users/dev/"))),
+            "~/repo"
+        );
+        assert_eq!(
+            shorten_path_with_home("/etc/hosts", Some(Path::new("/"))),
+            "/etc/hosts"
+        );
     }
 }
