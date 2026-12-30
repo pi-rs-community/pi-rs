@@ -53,6 +53,7 @@ pub enum DaemonHostCommand {
         channel_id: Option<String>,
         device: bool,
         role: String,
+        allow_admin_pair: bool,
         list: bool,
         json: bool,
     },

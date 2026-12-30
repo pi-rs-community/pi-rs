@@ -134,6 +134,9 @@ pub enum DaemonCommand {
         /// Role assigned to the paired remote device when `--device` is set (`owner`, `approver`, or `observer`).
         #[arg(long, default_value = "owner")]
         role: String,
+        /// Grant `admin:pair` scope to the paired remote device so it can issue pairing codes and revoke other devices remotely.
+        #[arg(long)]
+        allow_admin_pair: bool,
         /// List existing owner pairings without issuing a code.
         #[arg(long)]
         list: bool,
@@ -445,12 +448,14 @@ impl From<&DaemonCommand> for DaemonHostCommand {
                 channel_id,
                 device,
                 role,
+                allow_admin_pair,
                 list,
                 json,
             } => Self::Pair {
                 channel_id: channel_id.clone(),
                 device: *device,
                 role: role.clone(),
+                allow_admin_pair: *allow_admin_pair,
                 list: *list,
                 json: *json,
             },

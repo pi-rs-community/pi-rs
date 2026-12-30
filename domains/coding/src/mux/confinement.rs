@@ -6,7 +6,36 @@ use std::path::{Path, PathBuf};
 
 use pi_plugin_workspace::{WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_spec};
 
-use super::MuxError;
+use super::{MuxError, SessionProfile};
+
+/// Query-time root confinement and profile filter pushed into [`super::CodingSessionPool`]
+/// *before* reading session transcripts or applying `limit` / match caps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionQueryConfinement<'a> {
+    pub allowed_roots: &'a [PathBuf],
+    pub profile: Option<SessionProfile>,
+}
+
+impl<'a> SessionQueryConfinement<'a> {
+    pub const fn unconfined() -> Self {
+        Self {
+            allowed_roots: &[],
+            profile: None,
+        }
+    }
+
+    pub const fn with_allowed_roots(allowed_roots: &'a [PathBuf]) -> Self {
+        Self {
+            allowed_roots,
+            profile: None,
+        }
+    }
+
+    pub const fn with_profile(mut self, profile: Option<SessionProfile>) -> Self {
+        self.profile = profile;
+        self
+    }
+}
 
 /// Transport security level for a caller invoking `CodingSessionPool`.
 #[derive(Debug, Clone, PartialEq, Eq)]

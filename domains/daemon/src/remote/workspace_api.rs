@@ -36,8 +36,18 @@ pub const DEFAULT_MAX_FILE_BYTES: usize = 256 * 1024;
 pub const HARD_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum attachment blob upload size (20 MiB).
 pub const MAX_BLOB_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum number of `blobIds` references accepted on a single RPC command.
+pub const MAX_BLOBS_PER_COMMAND: usize = 16;
+/// Maximum cumulative decoded byte size across all `blobIds` expanded on a single RPC command (32 MiB).
+pub const MAX_EXPANDED_BLOB_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum total disk quota for `<blobs_dir>` across all stored attachment blobs and metadata (512 MiB).
+pub const MAX_TOTAL_BLOB_DIR_BYTES: u64 = 512 * 1024 * 1024;
+/// Retention window for uploaded remote attachment blobs (24 hours).
+pub const REMOTE_BLOB_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// TTL for cached workspace/project discovery before rescanning `sessions_dir`.
 const DISCOVERED_PROJECTS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+static BLOB_DIR_QUOTA_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn canonicalize_allowed_roots(allowed_roots: &[PathBuf]) -> Vec<PathBuf> {
     allowed_roots
@@ -923,6 +933,25 @@ pub fn prune_expired_blobs(
     Ok(removed)
 }
 
+fn blob_dir_total_bytes(blobs_dir: &Path) -> Result<u64, DaemonError> {
+    let entries = match fs::read_dir(blobs_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(DaemonError::Io(err)),
+    };
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
 /// Persists an uploaded attachment blob into `<blobs_dir>` and returns its opaque ID.
 pub fn save_blob(
     blobs_dir: &Path,
@@ -944,24 +973,44 @@ pub fn save_blob(
         return Err(DaemonError::InvalidInput("invalid mimeType".to_owned()));
     }
 
-    fs::create_dir_all(blobs_dir)?;
     let blob_id = format!("blob_{}", Uuid::now_v7().simple());
     let digest = Sha256::digest(bytes);
     let mut sha256 = String::with_capacity(64);
     for byte in digest {
         let _ = write!(sha256, "{byte:02x}");
     }
-
-    let data_path = blobs_dir.join(format!("{blob_id}.bin"));
-    let meta_path = blobs_dir.join(format!("{blob_id}.json"));
-    fs::write(&data_path, bytes)?;
     let meta = serde_json::json!({
         "blobId": blob_id,
         "mimeType": mime,
         "sizeBytes": bytes.len(),
         "sha256": sha256,
     });
-    fs::write(&meta_path, serde_json::to_vec(&meta).unwrap_or_default())?;
+    let meta_bytes = serde_json::to_vec(&meta).unwrap_or_default();
+    let incoming_bytes = (bytes.len() as u64).saturating_add(meta_bytes.len() as u64);
+
+    let _quota_guard = BLOB_DIR_QUOTA_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fs::create_dir_all(blobs_dir)?;
+
+    let mut current_bytes = blob_dir_total_bytes(blobs_dir)?;
+    if current_bytes.saturating_add(incoming_bytes) > MAX_TOTAL_BLOB_DIR_BYTES {
+        let _ = prune_expired_blobs(blobs_dir, SystemTime::now(), REMOTE_BLOB_TTL);
+        current_bytes = blob_dir_total_bytes(blobs_dir)?;
+    }
+    if current_bytes.saturating_add(incoming_bytes) > MAX_TOTAL_BLOB_DIR_BYTES {
+        return Err(DaemonError::InvalidInput(format!(
+            "remote blob directory exceeds maximum quota ({MAX_TOTAL_BLOB_DIR_BYTES} bytes)"
+        )));
+    }
+
+    let data_path = blobs_dir.join(format!("{blob_id}.bin"));
+    let meta_path = blobs_dir.join(format!("{blob_id}.json"));
+    fs::write(&data_path, bytes)?;
+    if let Err(err) = fs::write(&meta_path, &meta_bytes) {
+        let _ = fs::remove_file(&data_path);
+        return Err(DaemonError::Io(err));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1000,7 +1049,8 @@ pub fn load_blob(blobs_dir: &Path, blob_id: &str) -> Result<(String, Vec<u8>), D
 }
 
 /// Resolves `blobIds` on an outgoing `prompt`/`steer`/`follow_up` RPC command into standard
-/// `pi-rpc` `images` base64 entries.
+/// `pi-rpc` `images` base64 entries, enforcing [`MAX_BLOBS_PER_COMMAND`] and
+/// [`MAX_EXPANDED_BLOB_BYTES`] on raw decoded sizes *before* reading or base64-encoding data.
 pub fn expand_command_blob_ids(
     blobs_dir: &Path,
     command: &mut serde_json::Value,
@@ -1019,18 +1069,60 @@ pub fn expand_command_blob_ids(
     if ids.is_empty() {
         return Ok(());
     }
-    let mut images = obj
-        .get("images")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    if ids.len() > MAX_BLOBS_PER_COMMAND {
+        return Err(DaemonError::InvalidInput(format!(
+            "`blobIds` count ({}) exceeds maximum ({MAX_BLOBS_PER_COMMAND})",
+            ids.len()
+        )));
+    }
+
+    // Pre-stat all referenced blobs so repeated large blob references (e.g. 2x 20 MiB > 32 MiB)
+    // fail immediately before allocating decoded buffers or base64 strings.
+    let mut validated_ids = Vec::with_capacity(ids.len());
+    let mut prechecked_bytes = 0usize;
     for item in ids {
         let Some(blob_id) = item.as_str() else {
             return Err(DaemonError::InvalidInput(
                 "every entry in `blobIds` must be a string".to_owned(),
             ));
         };
+        validate_blob_id(blob_id)?;
+        let data_path = blobs_dir.join(format!("{blob_id}.bin"));
+        let meta_path = blobs_dir.join(format!("{blob_id}.json"));
+        let Ok(data_meta) = fs::metadata(&data_path) else {
+            return Err(DaemonError::InvalidInput(format!(
+                "blob `{blob_id}` not found"
+            )));
+        };
+        if !data_meta.is_file() || !meta_path.is_file() {
+            return Err(DaemonError::InvalidInput(format!(
+                "blob `{blob_id}` not found"
+            )));
+        }
+        let raw_len = usize::try_from(data_meta.len()).unwrap_or(usize::MAX);
+        prechecked_bytes = prechecked_bytes.saturating_add(raw_len);
+        if prechecked_bytes > MAX_EXPANDED_BLOB_BYTES {
+            return Err(DaemonError::InvalidInput(format!(
+                "expanded `blobIds` payload exceeds maximum total size ({MAX_EXPANDED_BLOB_BYTES} bytes)"
+            )));
+        }
+        validated_ids.push(blob_id);
+    }
+
+    let mut images = obj
+        .get("images")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut loaded_raw_bytes = 0usize;
+    for blob_id in validated_ids {
         let (mime_type, bytes) = load_blob(blobs_dir, blob_id)?;
+        loaded_raw_bytes = loaded_raw_bytes.saturating_add(bytes.len());
+        if loaded_raw_bytes > MAX_EXPANDED_BLOB_BYTES {
+            return Err(DaemonError::InvalidInput(format!(
+                "expanded `blobIds` payload exceeds maximum total size ({MAX_EXPANDED_BLOB_BYTES} bytes)"
+            )));
+        }
         let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
         images.push(serde_json::json!({
             "type": "image",
@@ -1100,6 +1192,50 @@ mod tests {
         let images = cmd["images"].as_array().unwrap();
         assert_eq!(images.len(), 1);
         assert_eq!(images[0]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn blob_expansion_caps_and_total_directory_quota_are_enforced() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let blobs = sandbox.path().join("blobs");
+        let small = save_blob(&blobs, b"tiny-image", "image/png").unwrap();
+
+        // > MAX_BLOBS_PER_COMMAND (17 > 16) is rejected.
+        let too_many: Vec<&str> =
+            std::iter::repeat_n(small.blob_id.as_str(), MAX_BLOBS_PER_COMMAND + 1).collect();
+        let mut cmd_many = serde_json::json!({
+            "type": "prompt",
+            "message": "hi",
+            "blobIds": too_many,
+        });
+        assert!(matches!(
+            expand_command_blob_ids(&blobs, &mut cmd_many),
+            Err(DaemonError::InvalidInput(_))
+        ));
+
+        // Referencing one 20 MiB blob twice (40 MiB > 32 MiB) is rejected before base64 encoding.
+        let twenty_mib = vec![b'z'; MAX_BLOB_BYTES];
+        let large = save_blob(&blobs, &twenty_mib, "image/png").unwrap();
+        let mut cmd_twice = serde_json::json!({
+            "type": "prompt",
+            "message": "hi",
+            "blobIds": [large.blob_id, large.blob_id],
+        });
+        assert!(matches!(
+            expand_command_blob_ids(&blobs, &mut cmd_twice),
+            Err(DaemonError::InvalidInput(_))
+        ));
+
+        // Pre-populate a dummy non-expired file near MAX_TOTAL_BLOB_DIR_BYTES to verify save_blob quota.
+        let filler_path = blobs.join("quota_filler.bin");
+        let filler_file = fs::File::create(&filler_path).unwrap();
+        filler_file.set_len(MAX_TOTAL_BLOB_DIR_BYTES - 128).unwrap();
+
+        let over_quota = save_blob(&blobs, &[b'a'; 1024], "image/png");
+        assert!(
+            matches!(over_quota, Err(DaemonError::InvalidInput(_))),
+            "expected save_blob to reject upload exceeding MAX_TOTAL_BLOB_DIR_BYTES: {over_quota:?}"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use pi_daemon::{
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 use tokio_tungstenite::tungstenite::Message as TungsteniteMsg;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
 use crate::common::{
     MockOpenAiServer, ScriptedTurn, base_coding_config, init_git_repo_with_files, write_models_json,
@@ -163,7 +164,12 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
     // 2. Mint one-time WS ticket and verify second use is rejected on WS upgrade (401).
     let ticket1 = mint_ticket(&http, &base_url, &token).await;
     let (mut ws1, _auth_ok) = connect_ws_first_frame_auth(&ws_url, &ticket1).await;
-    let replay_err = tokio_tungstenite::connect_async(format!("{ws_url}?ticket={ticket1}"))
+    let mut replay_req = ws_url.as_str().into_client_request().unwrap();
+    replay_req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("pi-ticket.{ticket1}").parse().unwrap(),
+    );
+    let replay_err = tokio_tungstenite::connect_async(replay_req)
         .await
         .expect_err("reused ws ticket must be rejected");
     match replay_err {
@@ -294,7 +300,10 @@ async fn remote_gateway_pair_ticket_ws_stream_disconnect_and_seq_replay() {
         "replayed seqs must be strictly contiguous: {seen_seqs:?}"
     );
     assert_eq!(seen_seqs[0], disconnect_seq + 1);
-    assert!(saw_settled, "replayed events must include turn/agentSettled");
+    assert!(
+        saw_settled,
+        "replayed events must include turn/agentSettled"
+    );
 
     // 8. Subscribing with a mismatched epoch must fall back to full snapshot containing the answer.
     ws2.send(TungsteniteMsg::Text(
@@ -1015,7 +1024,10 @@ async fn list_sessions_returns_first_user_message_and_explicit_session_title() {
     loop {
         let frame = recv_ws_json(&mut ws).await;
         if frame["id"] == "cmd-rename" {
-            assert!(frame.get("result").is_some(), "expected rename result: {frame}");
+            assert!(
+                frame.get("result").is_some(),
+                "expected rename result: {frame}"
+            );
             break;
         }
     }
@@ -1575,7 +1587,9 @@ async fn remote_isolated_sidecar_lifecycle_isolated_from_main_list_and_promotabl
         .await
         .unwrap();
     let sidecar2_id = created2["sessionId"].as_str().unwrap().to_owned();
-    let sidecar2_path = created2["snapshot"]["jsonlPath"].as_str().map(str::to_owned);
+    let sidecar2_path = created2["snapshot"]["jsonlPath"]
+        .as_str()
+        .map(str::to_owned);
     let del_resp: Value = http
         .delete(format!("{base_url}/v1/sessions/{sidecar2_id}"))
         .bearer_auth(&token)

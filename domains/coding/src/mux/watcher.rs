@@ -41,10 +41,16 @@ pub enum CatalogKind {
 }
 
 impl CatalogKind {
-    pub(crate) fn canonical_order(kinds: impl IntoIterator<Item = CatalogKind>) -> Vec<CatalogKind> {
+    pub(crate) fn canonical_order(
+        kinds: impl IntoIterator<Item = CatalogKind>,
+    ) -> Vec<CatalogKind> {
         let set: BTreeSet<CatalogKind> = kinds.into_iter().collect();
         let mut out = Vec::with_capacity(set.len());
-        for kind in [CatalogKind::Models, CatalogKind::Commands, CatalogKind::Config] {
+        for kind in [
+            CatalogKind::Models,
+            CatalogKind::Commands,
+            CatalogKind::Config,
+        ] {
             if set.contains(&kind) {
                 out.push(kind);
             }
@@ -180,7 +186,9 @@ impl WatcherState {
         state.refresh_global_watches();
         state.model_stamps = state.capture_model_stamps(None);
         state.config_stamps = state.capture_config_stamps(None);
-        state.command_stamps.insert(None, state.capture_command_stamps(None));
+        state
+            .command_stamps
+            .insert(None, state.capture_command_stamps(None));
         state
     }
 
@@ -363,7 +371,9 @@ impl WatcherState {
         }
         let inode = dir_inode_key(&canonical);
         if let Some(ref mut watcher) = self.watcher
-            && watcher.watch(&canonical, RecursiveMode::NonRecursive).is_err()
+            && watcher
+                .watch(&canonical, RecursiveMode::NonRecursive)
+                .is_err()
         {
             return false;
         }
@@ -587,16 +597,15 @@ impl WatcherState {
             // Re-scan watched skill/prompt subdirs so newly created skill folders are picked up.
             if cwd.is_none() {
                 self.refresh_global_watches();
-            } else if let Some(target_cwd) = cwd {
-                if let Some(pos) = self
+            } else if let Some(target_cwd) = cwd
+                && let Some(pos) = self
                     .workspaces
                     .iter()
                     .position(|w| w.canonical_cwd == target_cwd)
-                {
-                    let raw = self.workspaces[pos].raw_cwd.clone();
-                    let extra = self.workspaces[pos].extra_dirs.clone();
-                    self.register_workspace(raw, extra);
-                }
+            {
+                let raw = self.workspaces[pos].raw_cwd.clone();
+                let extra = self.workspaces[pos].extra_dirs.clone();
+                self.register_workspace(raw, extra);
             }
             let next = self.capture_command_stamps(cwd);
             let key = cwd.map(Path::to_path_buf);
@@ -796,7 +805,11 @@ mod tests {
         std::fs::create_dir_all(agent.join("skills")).unwrap();
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::create_dir_all(ext_skill.join("references")).unwrap();
-        std::fs::write(ext_skill.join("SKILL.md"), "---\nname: ext-skill\n---\nbody\n").unwrap();
+        std::fs::write(
+            ext_skill.join("SKILL.md"),
+            "---\nname: ext-skill\n---\nbody\n",
+        )
+        .unwrap();
         symlink(&ext_skill, agent.join("skills/ext-skill")).unwrap();
 
         let count = Arc::new(AtomicUsize::new(0));

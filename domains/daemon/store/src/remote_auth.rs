@@ -23,7 +23,10 @@ pub const REMOTE_DEVICE_CHANNEL_ID: &str = "remote-device";
 pub const REMOTE_HOST_ID_META_KEY: &str = "remote_host_id";
 
 /// `daemon_meta` key storing the role bound to the currently active remote pairing code.
-const REMOTE_PAIRING_ROLE_META_KEY: &str = "remote_pairing_role";
+pub const REMOTE_PAIRING_ROLE_META_KEY: &str = "remote_pairing_role";
+
+/// `daemon_meta` key storing whether the active remote pairing code opted into `admin:pair`.
+const REMOTE_PAIRING_ALLOW_ADMIN_META_KEY: &str = "remote_pairing_allow_admin";
 
 /// Default sliding expiration for paired remote device tokens (30 days).
 pub const DEFAULT_REMOTE_DEVICE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
@@ -33,6 +36,9 @@ const TOKEN_TOUCH_DEBOUNCE_MS: i64 = 60 * 1_000;
 
 /// Default lifetime for short-lived one-time WebSocket upgrade tickets (30 seconds).
 pub const DEFAULT_WS_TICKET_TTL_MS: i64 = 30 * 1_000;
+
+/// Hard ceiling on unconsumed in-memory one-time WebSocket upgrade tickets.
+pub const MAX_ACTIVE_WS_TICKETS: usize = 1024;
 
 /// Client platform reported during remote device pairing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -185,6 +191,8 @@ pub struct IssuedRemotePairingCode {
     pub host_id: String,
     pub code: String,
     pub role: RemoteDeviceRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_admin_pair: bool,
     pub issued_at_ms: i64,
     pub expires_at_ms: i64,
 }
@@ -244,6 +252,8 @@ pub struct RemotePairReport {
     pub host_id: String,
     pub code: String,
     pub role: RemoteDeviceRole,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_admin_pair: bool,
     pub issued_at_ms: i64,
     pub expires_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +294,33 @@ impl RemoteAuthService {
 
     pub fn store(&self) -> &DaemonStore {
         &self.store
+    }
+
+    /// Test-only helper to delete or overwrite raw `daemon_meta` rows for fail-closed verification.
+    #[doc(hidden)]
+    pub fn set_raw_meta_for_test(
+        &self,
+        key: &str,
+        value_json: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        self.store.with_immediate_tx(|tx| {
+            match value_json {
+                Some(val) => {
+                    tx.execute(
+                        "INSERT INTO daemon_meta (key, value_json, updated_at_ms)
+                         VALUES (?1, ?2, 0)
+                         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                        params![key, val],
+                    )
+                    .map_err(classify_sqlite_error)?;
+                }
+                None => {
+                    tx.execute("DELETE FROM daemon_meta WHERE key = ?1", params![key])
+                        .map_err(classify_sqlite_error)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Returns the durable host UUID, creating and persisting one on first call.
@@ -332,10 +369,25 @@ impl RemoteAuthService {
         role: RemoteDeviceRole,
         now_ms: i64,
     ) -> Result<IssuedRemotePairingCode, DaemonError> {
+        self.issue_pairing_code_with_options(role, false, now_ms)
+    }
+
+    /// Issues a fresh 6-digit remote device pairing code with optional `admin:pair` scope opt-in.
+    pub fn issue_pairing_code_with_options(
+        &self,
+        role: RemoteDeviceRole,
+        allow_admin_pair: bool,
+        now_ms: i64,
+    ) -> Result<IssuedRemotePairingCode, DaemonError> {
         let host_id = self.ensure_host_id(now_ms)?;
         let expires_at_ms = now_ms.saturating_add(PAIRING_CODE_TTL_MS);
         let role_json = serde_json::to_string(&role).map_err(|error| {
             DaemonError::FatalStorage(format!("failed serializing pairing role: {error}"))
+        })?;
+        let allow_admin_json = serde_json::to_string(&allow_admin_pair).map_err(|error| {
+            DaemonError::FatalStorage(format!(
+                "failed serializing pairing allow_admin_pair flag: {error}"
+            ))
         })?;
 
         let code = self.store.with_immediate_tx(|tx| {
@@ -363,6 +415,15 @@ impl RemoteAuthService {
                 params![REMOTE_PAIRING_ROLE_META_KEY, role_json, now_ms],
             )
             .map_err(classify_sqlite_error)?;
+            tx.execute(
+                "INSERT INTO daemon_meta (key, value_json, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value_json = excluded.value_json,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![REMOTE_PAIRING_ALLOW_ADMIN_META_KEY, allow_admin_json, now_ms],
+            )
+            .map_err(classify_sqlite_error)?;
             Ok(code)
         })?;
 
@@ -370,6 +431,7 @@ impl RemoteAuthService {
             host_id,
             code,
             role,
+            allow_admin_pair,
             issued_at_ms: now_ms,
             expires_at_ms,
         })
@@ -435,31 +497,78 @@ impl RemoteAuthService {
                     params![REMOTE_DEVICE_CHANNEL_ID, now_ms],
                 )
                 .map_err(classify_sqlite_error)?;
-                tx.execute(
-                    "DELETE FROM pairing_codes
-                     WHERE channel_id = ?1
-                       AND redeemed_at_ms IS NULL
-                       AND failed_attempts >= ?2",
-                    params![REMOTE_DEVICE_CHANNEL_ID, MAX_PAIRING_CODE_ATTEMPTS],
-                )
-                .map_err(classify_sqlite_error)?;
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM pairing_codes
+                         WHERE channel_id = ?1
+                           AND redeemed_at_ms IS NULL
+                           AND failed_attempts >= ?2",
+                        params![REMOTE_DEVICE_CHANNEL_ID, MAX_PAIRING_CODE_ATTEMPTS],
+                    )
+                    .map_err(classify_sqlite_error)?;
+                if deleted > 0 {
+                    tx.execute(
+                        "DELETE FROM daemon_meta WHERE key IN (?1, ?2)",
+                        params![
+                            REMOTE_PAIRING_ROLE_META_KEY,
+                            REMOTE_PAIRING_ALLOW_ADMIN_META_KEY
+                        ],
+                    )
+                    .map_err(classify_sqlite_error)?;
+                }
                 return Ok(None);
             }
 
-            let role_raw: Option<String> = tx
+            let role_raw: String = tx
                 .query_row(
                     "SELECT value_json FROM daemon_meta WHERE key = ?1",
                     params![REMOTE_PAIRING_ROLE_META_KEY],
                     |row| row.get(0),
                 )
                 .optional()
+                .map_err(classify_sqlite_error)?
+                .ok_or_else(|| {
+                    DaemonError::FatalStorage(
+                        "missing `remote_pairing_role` in daemon_meta for active pairing code"
+                            .to_owned(),
+                    )
+                })?;
+            let role = serde_json::from_str::<RemoteDeviceRole>(&role_raw).map_err(|error| {
+                DaemonError::FatalStorage(format!(
+                    "corrupt `remote_pairing_role` JSON in daemon_meta: {error}"
+                ))
+            })?;
+
+            let allow_admin_raw: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM daemon_meta WHERE key = ?1",
+                    params![REMOTE_PAIRING_ALLOW_ADMIN_META_KEY],
+                    |row| row.get(0),
+                )
+                .optional()
                 .map_err(classify_sqlite_error)?;
-            let role = match role_raw {
-                Some(raw) => serde_json::from_str::<RemoteDeviceRole>(&raw)
-                    .unwrap_or(RemoteDeviceRole::Owner),
-                None => RemoteDeviceRole::Owner,
+            let allow_admin_pair = match allow_admin_raw {
+                Some(raw) => serde_json::from_str::<bool>(&raw).map_err(|error| {
+                    DaemonError::FatalStorage(format!(
+                        "corrupt `remote_pairing_allow_admin` JSON in daemon_meta: {error}"
+                    ))
+                })?,
+                None => false,
             };
-            let scopes = role.default_scopes();
+
+            tx.execute(
+                "DELETE FROM daemon_meta WHERE key IN (?1, ?2)",
+                params![
+                    REMOTE_PAIRING_ROLE_META_KEY,
+                    REMOTE_PAIRING_ALLOW_ADMIN_META_KEY
+                ],
+            )
+            .map_err(classify_sqlite_error)?;
+
+            let mut scopes = role.default_scopes();
+            if allow_admin_pair && !scopes.contains(&RemoteScope::AdminPair) {
+                scopes.push(RemoteScope::AdminPair);
+            }
             let scopes_json = serde_json::to_string(&scopes).map_err(|error| {
                 DaemonError::FatalStorage(format!("failed serializing device scopes: {error}"))
             })?;
@@ -584,8 +693,13 @@ impl RemoteAuthService {
         }))
     }
 
-    /// Mints a short-lived one-time WebSocket upgrade ticket bound to `auth`.
-    pub fn mint_ws_ticket(&self, auth: &AuthenticatedRemoteDevice, now_ms: i64) -> WsTicketGrant {
+    /// Mints a short-lived one-time WebSocket upgrade ticket bound to `auth`, pruning expired
+    /// tickets first and enforcing [`MAX_ACTIVE_WS_TICKETS`].
+    pub fn mint_ws_ticket(
+        &self,
+        auth: &AuthenticatedRemoteDevice,
+        now_ms: i64,
+    ) -> Result<WsTicketGrant, DaemonError> {
         let ticket = generate_secret_token("wst");
         let ticket_hash = sha256_hex(ticket.as_bytes());
         let expires_at_ms = now_ms.saturating_add(self.ws_ticket_ttl_ms);
@@ -595,6 +709,11 @@ impl RemoteAuthService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.retain(|_, stored| stored.expires_at_ms > now_ms);
+        if map.len() >= MAX_ACTIVE_WS_TICKETS {
+            return Err(DaemonError::TransientStorage(format!(
+                "active WebSocket ticket limit ({MAX_ACTIVE_WS_TICKETS}) reached"
+            )));
+        }
         map.insert(
             ticket_hash,
             StoredWsTicket {
@@ -603,12 +722,12 @@ impl RemoteAuthService {
             },
         );
 
-        WsTicketGrant {
+        Ok(WsTicketGrant {
             ticket,
             expires_at_ms,
             device_id: auth.device_id.clone(),
             scopes: auth.scopes.clone(),
-        }
+        })
     }
 
     /// Consumes a one-time WebSocket upgrade ticket, verifying both expiry and that
@@ -880,7 +999,7 @@ mod tests {
         assert!(verified.has_scope(RemoteScope::ApprovalDecide));
 
         // WS ticket is strictly one-time.
-        let grant = auth.mint_ws_ticket(&verified, now + 120_000);
+        let grant = auth.mint_ws_ticket(&verified, now + 120_000).unwrap();
         assert!(grant.ticket.starts_with("wst_"));
         let consumed = auth
             .consume_ws_ticket(&grant.ticket, now + 125_000)
@@ -894,7 +1013,7 @@ mod tests {
         );
 
         // Mint another ticket then revoke device -> both bearer and ticket are rejected.
-        let second_grant = auth.mint_ws_ticket(&verified, now + 130_000);
+        let second_grant = auth.mint_ws_ticket(&verified, now + 130_000).unwrap();
         assert!(
             auth.revoke_device(&verified.device_id, now + 131_000)
                 .unwrap()
@@ -972,7 +1091,7 @@ mod tests {
         assert!(!verified.has_scope(RemoteScope::SessionWrite));
         assert!(verified.has_scope(RemoteScope::SessionRead));
 
-        let grant = auth.mint_ws_ticket(&verified, now + 500);
+        let grant = auth.mint_ws_ticket(&verified, now + 500).unwrap();
         assert!(
             auth.consume_ws_ticket(&grant.ticket, now + 3_000)
                 .unwrap()
@@ -983,5 +1102,77 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn ws_ticket_cap_prunes_expired_and_allow_admin_pair_is_opt_in_while_corrupt_meta_fails_closed()
+    {
+        let (_sandbox, auth) = test_auth();
+        let auth = auth.with_ttls(30_000, 2_000);
+        let now = 1_700_000_000_000_i64;
+
+        // Default Owner pairing omits AdminPair; opt-in `allow_admin_pair` grants AdminPair.
+        let default_code = auth
+            .issue_pairing_code(RemoteDeviceRole::Owner, now)
+            .unwrap();
+        let default_paired = auth
+            .redeem_pairing_code(
+                &default_code.code,
+                "Default Owner",
+                RemoteDevicePlatform::Macos,
+                now + 10,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            !default_paired
+                .device
+                .scopes
+                .contains(&RemoteScope::AdminPair)
+        );
+
+        let admin_code = auth
+            .issue_pairing_code_with_options(RemoteDeviceRole::Owner, true, now + 20)
+            .unwrap();
+        assert!(admin_code.allow_admin_pair);
+        let admin_paired = auth
+            .redeem_pairing_code(
+                &admin_code.code,
+                "Admin Owner",
+                RemoteDevicePlatform::Macos,
+                now + 30,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(admin_paired.device.scopes.contains(&RemoteScope::AdminPair));
+
+        // Corrupt JSON in `remote_pairing_role` fails closed with `DaemonError::FatalStorage`.
+        let corrupt_code = auth
+            .issue_pairing_code(RemoteDeviceRole::Observer, now + 40)
+            .unwrap();
+        auth.set_raw_meta_for_test(REMOTE_PAIRING_ROLE_META_KEY, Some("{not-valid-json"))
+            .unwrap();
+        let corrupt_err = auth
+            .redeem_pairing_code(
+                &corrupt_code.code,
+                "Corrupt Meta Client",
+                RemoteDevicePlatform::Ios,
+                now + 50,
+            )
+            .unwrap_err();
+        assert!(matches!(corrupt_err, DaemonError::FatalStorage(_)));
+
+        // Cap `ws_tickets` at `MAX_ACTIVE_WS_TICKETS`, pruning expired entries before checking capacity.
+        let verified = auth
+            .authenticate_bearer(&default_paired.device_token, now + 100)
+            .unwrap()
+            .unwrap();
+        for _ in 0..MAX_ACTIVE_WS_TICKETS {
+            auth.mint_ws_ticket(&verified, now + 100).unwrap();
+        }
+        assert!(auth.mint_ws_ticket(&verified, now + 100).is_err());
+
+        // Advance past the 2_000ms ticket TTL -> expired tickets are pruned before checking capacity.
+        assert!(auth.mint_ws_ticket(&verified, now + 3_000).is_ok());
     }
 }

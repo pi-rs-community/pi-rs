@@ -2827,8 +2827,8 @@ async fn displaced_signal_handoff_closes_session_in_owner_manager() {
     use pi_channel_sdk::{
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundReceipt,
     };
-    use pi_plugin::{AbortSignal, Environment, PrepareContext};
     use pi_daemon::{OutboxDispatcher, OutboxEnqueueRequest, OutboxTarget, SignalHandoffMetadata};
+    use pi_plugin::{AbortSignal, Environment, PrepareContext};
 
     struct FixedReceiptChannel;
     #[async_trait::async_trait]
@@ -3041,7 +3041,10 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
             .authenticate_bearer(&paired.device_token, now_ms)
             .unwrap()
             .unwrap();
-        (paired.device_token, auth.mint_ws_ticket(&dev, now_ms).ticket)
+        (
+            paired.device_token,
+            auth.mint_ws_ticket(&dev, now_ms).unwrap().ticket,
+        )
     };
 
     type TestWs = tokio_tungstenite::WebSocketStream<
@@ -3082,7 +3085,10 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     .await
     .unwrap();
     let init_a_resp = recv_json(&mut ws_a).await;
-    assert_eq!(init_a_resp["jsonrpc"], "2.0", "first frame must be JSON-RPC 2.0: {init_a_resp}");
+    assert_eq!(
+        init_a_resp["jsonrpc"], "2.0",
+        "first frame must be JSON-RPC 2.0: {init_a_resp}"
+    );
     assert_eq!(init_a_resp["id"], "init-a");
     assert_eq!(init_a_resp["result"]["runtimeMode"], "gateway");
 
@@ -3193,9 +3199,12 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     // 3. Client C (Observer read-only device) connects and verifies `-32003` (`permission_denied`)
     //    on `turn/prompt` and `workspace/gitCommit`, while `workspace/gitStatus` succeeds!
     let (_token_obs, ticket_obs) = issue_and_mint(RemoteDeviceRole::Observer, "Observer-iPad");
-    let (mut ws_obs, _) = tokio_tungstenite::connect_async(format!("{ws_url}?ticket={ticket_obs}"))
-        .await
-        .unwrap();
+    let mut req_obs = ws_url.as_str().into_client_request().unwrap();
+    req_obs.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("pi-ticket.{ticket_obs}").parse().unwrap(),
+    );
+    let (mut ws_obs, _) = tokio_tungstenite::connect_async(req_obs).await.unwrap();
     ws_obs
         .send(WsMsg::Text(
             json!({
@@ -3238,7 +3247,10 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
             .unwrap();
         let err_frame = recv_json(&mut ws_obs).await;
         assert_eq!(err_frame["id"], req_id);
-        assert_eq!(err_frame["error"]["code"], -32003, "expected -32003 for {method}: {err_frame}");
+        assert_eq!(
+            err_frame["error"]["code"], -32003,
+            "expected -32003 for {method}: {err_frame}"
+        );
         assert_eq!(err_frame["error"]["data"]["code"], "permission_denied");
     }
 
@@ -3333,9 +3345,12 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     // 5. Reconnect with `(epoch, fromSeqExclusive: initial_seq)` -> returns `mode: "replay"`
     //    and replays the turn notifications!
     let (_token_r, ticket_r) = issue_and_mint(RemoteDeviceRole::Owner, "Reconnect-Client");
-    let (mut ws_r, _) = tokio_tungstenite::connect_async(format!("{ws_url}?ticket={ticket_r}"))
-        .await
-        .unwrap();
+    let mut req_r = ws_url.as_str().into_client_request().unwrap();
+    req_r.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("pi-ticket.{ticket_r}").parse().unwrap(),
+    );
+    let (mut ws_r, _) = tokio_tungstenite::connect_async(req_r).await.unwrap();
     ws_r.send(WsMsg::Text(
         json!({
             "jsonrpc": "2.0",
@@ -3385,7 +3400,10 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
     .unwrap();
     let replay_resp = recv_json(&mut ws_r).await;
     assert_eq!(replay_resp["id"], "sub-replay");
-    assert_eq!(replay_resp["result"]["mode"], "replay", "expected replay mode: {replay_resp}");
+    assert_eq!(
+        replay_resp["result"]["mode"], "replay",
+        "expected replay mode: {replay_resp}"
+    );
     let replayed_count = replay_resp["result"]["replayedCount"].as_u64().unwrap();
     assert!(replayed_count > 0);
     let first_replayed = recv_json(&mut ws_r).await;
@@ -3396,7 +3414,8 @@ async fn ws_jsonrpc_handshake_replay_multidevice_cancel_and_scope_enforcement() 
 }
 
 #[tokio::test]
-async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_delete_ephemeral_and_multiclient_fork() {
+async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_delete_ephemeral_and_multiclient_fork()
+ {
     use pi_daemon::{
         CreateInteractiveSessionRequest, InteractiveSessionManager, InteractiveSessionSearchRequest,
     };
@@ -3450,7 +3469,10 @@ async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_
         if main_entry.is_idle() && !main_entry.session().snapshot().agent.messages.is_empty() {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for main prompt");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for main prompt"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -3463,13 +3485,18 @@ async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_
         .await
         .unwrap();
     let ephemeral_id = ephemeral_entry.session_id().to_owned();
-    assert!(agent_dir.join("sessions.db").exists(), "Main session must persist to sessions.db");
+    assert!(
+        agent_dir.join("sessions.db").exists(),
+        "Main session must persist to sessions.db"
+    );
 
     // Ephemeral session must NOT appear in `list_unified_sessions`, whereas Main session MUST.
     let now_ms = pi_core::time::unix_timestamp_ms();
     let listed = mgr.list_unified_sessions(now_ms).await.unwrap();
     assert!(
-        listed.iter().any(|s| s.session_id == main_id && s.storage_kind.as_deref() == Some("sqlite")),
+        listed
+            .iter()
+            .any(|s| s.session_id == main_id && s.storage_kind.as_deref() == Some("sqlite")),
         "Main session must be listed as sqlite: {listed:?}"
     );
     assert!(
@@ -3485,7 +3512,10 @@ async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_
         .await
         .unwrap();
     assert!(!forked.cancelled);
-    assert_ne!(forked.session_id, main_id, "clone must create a distinct session_id");
+    assert_ne!(
+        forked.session_id, main_id,
+        "clone must create a distinct session_id"
+    );
     assert_eq!(
         main_entry.session_id(),
         main_id,
@@ -3514,7 +3544,10 @@ async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_
         .await
         .unwrap()
         .expect("cold SQLite session summary must exist");
-    assert_eq!(summary.title.as_deref(), Some("Renamed Cold SQLite Session"));
+    assert_eq!(
+        summary.title.as_deref(),
+        Some("Renamed Cold SQLite Session")
+    );
     assert!(summary.message_count.unwrap_or(0) >= 2);
     assert!(summary.size_bytes.unwrap_or(0) > 0);
 
@@ -3532,7 +3565,10 @@ async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_
         .await
         .unwrap();
     assert!(
-        search.sessions.iter().any(|s| s.session_id == main_id && !s.hits.is_empty()),
+        search
+            .sessions
+            .iter()
+            .any(|s| s.session_id == main_id && !s.hits.is_empty()),
         "regex search must match cold SQLite session: {search:?}"
     );
     let hit = &search
@@ -3564,7 +3600,8 @@ async fn interactive_manager_unifies_sqlite_create_list_cold_open_rename_search_
 }
 
 #[tokio::test]
-async fn fork_of_migrated_jsonl_session_stays_in_sqlite_search_truncation_is_exact_and_storage_errors_propagate() {
+async fn fork_of_migrated_jsonl_session_stays_in_sqlite_search_truncation_is_exact_and_storage_errors_propagate()
+ {
     use pi_daemon::{
         CreateInteractiveSessionRequest, InteractiveSessionManager, InteractiveSessionSearchRequest,
     };
@@ -3660,7 +3697,10 @@ async fn fork_of_migrated_jsonl_session_stays_in_sqlite_search_truncation_is_exa
         .await
         .unwrap();
     assert_eq!(capped.sessions.len(), 1);
-    assert!(capped.truncated, "dropping a matching session must set truncated=true");
+    assert!(
+        capped.truncated,
+        "dropping a matching session must set truncated=true"
+    );
 
     // Per-session line limit dropping a 2nd matching line MUST set truncated=true.
     let per_session_capped = mgr
@@ -3725,10 +3765,7 @@ async fn fork_of_migrated_jsonl_session_stays_in_sqlite_search_truncation_is_exa
         .await
         .unwrap();
     assert!(
-        repo.find_by_id(&cloned.session_id)
-            .await
-            .unwrap()
-            .is_some(),
+        repo.find_by_id(&cloned.session_id).await.unwrap().is_some(),
         "fork/clone of migrated JSONL session must persist in SQLite, not redirect to .jsonl"
     );
 
@@ -3750,7 +3787,10 @@ async fn fork_of_migrated_jsonl_session_stays_in_sqlite_search_truncation_is_exa
         .open_or_get_session_with_extensions("non-live-id", &[], &[])
         .await;
     assert!(
-        matches!(open_err, Err(pi_daemon_store::DaemonError::TransientStorage(_))),
+        matches!(
+            open_err,
+            Err(pi_daemon_store::DaemonError::TransientStorage(_))
+        ),
         "open_or_get_session must propagate SQLite storage errors instead of returning not-found"
     );
 

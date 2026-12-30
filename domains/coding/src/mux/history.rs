@@ -78,6 +78,7 @@ pub struct ColdSessionHistory {
 
 /// Projects a [`ColdSessionHistory`] directly from a read-only `(SessionHeader, SessionState)`
 /// pair (loaded from SQLite WAL reader or `.jsonl` file) with zero Agent instantiation.
+#[allow(clippy::too_many_arguments)]
 pub fn project_cold_history_from_state(
     header: &SessionHeader,
     state: &SessionState,

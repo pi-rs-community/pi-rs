@@ -13,15 +13,15 @@ use pi_daemon_store::{
 };
 use pi_rpc::jsonrpc::{
     CONTROL_PLANE_PROTOCOL_VERSION, HandshakeTracker, IncomingJsonRpc, InitializeResult,
-    JsonRpcError, JsonRpcErrorCode, JsonRpcId, PeerInfo, RuntimeMode,
-    encode_cancel_request_ndjson, encode_error_ndjson, encode_request_ndjson,
-    encode_success_ndjson, map_jsonrpc_to_rpc_command, parse_incoming_jsonrpc,
-    parse_permission_response_value, rpc_data_to_jsonrpc_result, wire_error_to_jsonrpc,
+    JsonRpcError, JsonRpcErrorCode, JsonRpcId, PeerInfo, RuntimeMode, encode_cancel_request_ndjson,
+    encode_error_ndjson, encode_request_ndjson, encode_success_ndjson, map_jsonrpc_to_rpc_command,
+    parse_incoming_jsonrpc, parse_permission_response_value, rpc_data_to_jsonrpc_result,
+    wire_error_to_jsonrpc,
 };
 use pi_rpc::queue::BoundedCoalescingQueue;
 use pi_rpc::schema::{
-    RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision,
-    RpcSessionDescriptor, RpcStreamEvent, RpcWireError,
+    RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision, RpcSessionDescriptor,
+    RpcStreamEvent, RpcWireError,
 };
 use pi_rpc::v1_compat::RpcProtocolMode;
 use serde_json::value::RawValue;
@@ -263,7 +263,9 @@ async fn route_client_server_request_response(
         return;
     };
     let id_key = id.as_key_str();
-    let Some((entry, kind)) = mgr.find_session_with_pending_interaction(id_key.as_ref()).await
+    let Some((entry, kind)) = mgr
+        .find_session_with_pending_interaction(id_key.as_ref())
+        .await
     else {
         return;
     };
@@ -334,7 +336,10 @@ pub(crate) async fn enqueue_hub_raw_as_jsonrpc(
     if let Ok(val) = serde_json::from_str::<Value>(raw.get()) {
         match val.get("type").and_then(Value::as_str) {
             Some("permission_request") => {
-                if let Some(req_id) = val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                if let Some(req_id) = val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                 {
                     let tool_name = val
                         .get("toolName")
@@ -361,10 +366,15 @@ pub(crate) async fn enqueue_hub_raw_as_jsonrpc(
                 }
             }
             Some("extension_ui_request") => {
-                let dialog_method = val.get("method").and_then(Value::as_str).unwrap_or("dialog");
+                let dialog_method = val
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("dialog");
                 if matches!(dialog_method, "select" | "confirm" | "input" | "editor")
-                    && let Some(req_id) =
-                        val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    && let Some(req_id) = val
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                 {
                     let bytes = encode_request_ndjson(
                         &JsonRpcId::from(req_id),
@@ -402,8 +412,7 @@ async fn dispatch_jsonrpc_ipc_request(
 ) -> Result<Value, JsonRpcError> {
     if method == "initialize" {
         handshake.complete_initialize()?;
-        let js_plugin_host =
-            interactive_manager(state).is_some_and(|mgr| mgr.has_js_plugin_host());
+        let js_plugin_host = interactive_manager(state).is_some_and(|mgr| mgr.has_js_plugin_host());
         let res = InitializeResult {
             protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
             server_info: PeerInfo {
@@ -522,12 +531,15 @@ async fn dispatch_jsonrpc_ipc_request(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            workspace_filters.push(
-                std::fs::canonicalize(cwd_str).unwrap_or_else(|_| PathBuf::from(cwd_str)),
-            );
+            workspace_filters
+                .push(std::fs::canonicalize(cwd_str).unwrap_or_else(|_| PathBuf::from(cwd_str)));
         }
 
-        if profile == Some("interactive") || include_stats || !workspace_filters.is_empty() || limit.is_some() {
+        if profile == Some("interactive")
+            || include_stats
+            || !workspace_filters.is_empty()
+            || limit.is_some()
+        {
             let now_ms = pi_core::time::unix_timestamp_ms();
             let mut entries = if let Some(mgr) = interactive_manager(state) {
                 mgr.list_unified_sessions_filtered(now_ms, &workspace_filters, limit)
@@ -537,11 +549,13 @@ async fn dispatch_jsonrpc_ipc_request(
                 Vec::new()
             };
             if profile == Some("interactive") {
-                entries.retain(|item| item.profile == crate::interactive::SessionProfile::Interactive);
+                entries
+                    .retain(|item| item.profile == crate::interactive::SessionProfile::Interactive);
             }
             if !workspace_filters.is_empty() {
                 entries.retain(|item| {
-                    let canon = std::fs::canonicalize(&item.cwd).unwrap_or_else(|_| item.cwd.clone());
+                    let canon =
+                        std::fs::canonicalize(&item.cwd).unwrap_or_else(|_| item.cwd.clone());
                     workspace_filters.iter().any(|ws| ws == &canon)
                 });
             }
@@ -651,7 +665,9 @@ async fn dispatch_jsonrpc_ipc_request(
                         steered_live_run: steered_live,
                         queued_inbox_receipt_id,
                     })
-                    .map_err(|e| JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string()));
+                    .map_err(|e| {
+                        JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string())
+                    });
                 }
                 "turn/abort" => {
                     let (session_id, was_running) = state
@@ -868,7 +884,20 @@ async fn dispatch_daemon_namespace(
                         DaemonError::InvalidInput(format!("invalid remote device role: {err}"))
                     })?,
                 };
-                let issued = state.remote_auth.issue_pairing_code(role, now_ms)?;
+                let allow_admin_pair = match params.get("allowAdminPair") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => {
+                        return Err(DaemonError::InvalidInput(
+                            "`allowAdminPair` must be a boolean".to_owned(),
+                        ));
+                    }
+                };
+                let issued = state.remote_auth.issue_pairing_code_with_options(
+                    role,
+                    allow_admin_pair,
+                    now_ms,
+                )?;
                 let remote_gateway = state
                     .remote_gateway_info
                     .read()
@@ -885,8 +914,9 @@ async fn dispatch_daemon_namespace(
                     ChannelLogLevel::Info,
                     "daemon.remote_auth",
                     &format!(
-                        "issued 6-digit remote device pairing code (role={}, expires_at_ms={})",
+                        "issued 6-digit remote device pairing code (role={}, allow_admin_pair={}, expires_at_ms={})",
                         issued.role.as_str(),
+                        issued.allow_admin_pair,
                         issued.expires_at_ms
                     ),
                 );
@@ -894,6 +924,7 @@ async fn dispatch_daemon_namespace(
                     host_id: issued.host_id,
                     code: issued.code,
                     role: issued.role,
+                    allow_admin_pair: issued.allow_admin_pair,
                     issued_at_ms: issued.issued_at_ms,
                     expires_at_ms: issued.expires_at_ms,
                     remote_gateway,
@@ -1097,13 +1128,10 @@ async fn dispatch_daemon_namespace(
                 .get("sessionIdOrPath")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    DaemonError::InvalidInput("missing `sessionIdOrPath`".to_owned())
-                })?;
-            let thread: ThreadKey = serde_json::from_value(
-                params.get("thread").cloned().unwrap_or(Value::Null),
-            )
-            .map_err(|e| DaemonError::InvalidInput(format!("invalid `thread`: {e}")))?;
+                .ok_or_else(|| DaemonError::InvalidInput("missing `sessionIdOrPath`".to_owned()))?;
+            let thread: ThreadKey =
+                serde_json::from_value(params.get("thread").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| DaemonError::InvalidInput(format!("invalid `thread`: {e}")))?;
             let report = state
                 .host
                 .handoff_session(&thread, session_id_or_path)
@@ -1904,7 +1932,10 @@ async fn dispatch_daemon_session_command(
             permission_mode,
         } => {
             let target_id = target.ok_or_else(|| {
-                RpcWireError::new(RpcErrorCode::InvalidCommand, "turn/prompt requires sessionId")
+                RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "turn/prompt requires sessionId",
+                )
             })?;
             let trimmed = message.trim();
             if trimmed.is_empty() && images.is_empty() {
@@ -2054,7 +2085,10 @@ async fn dispatch_daemon_session_command(
         }
         RpcCommand::Abort {} => {
             let target_id = target.ok_or_else(|| {
-                RpcWireError::new(RpcErrorCode::InvalidCommand, "turn/abort requires sessionId")
+                RpcWireError::new(
+                    RpcErrorCode::InvalidCommand,
+                    "turn/abort requires sessionId",
+                )
             })?;
             if let Some(mgr) = interactive_manager(state)
                 && let Some(entry) = mgr.get_live_session(target_id).await

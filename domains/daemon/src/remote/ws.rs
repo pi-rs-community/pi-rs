@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
+use axum::extract::State;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use pi_channel_sdk::{ApprovalAction, ThreadKey};
@@ -23,14 +23,11 @@ use pi_rpc::jsonrpc::{
     parse_permission_response_value,
 };
 use pi_rpc::queue::BoundedCoalescingQueue;
-use pi_rpc::schema::{
-    RpcEventFrame, RpcPermissionDecision, RpcSessionDescriptor, RpcStreamEvent,
-};
+use pi_rpc::schema::{RpcEventFrame, RpcPermissionDecision, RpcSessionDescriptor, RpcStreamEvent};
 use pi_rpc::v1_compat::RpcProtocolMode;
 use pi_workspace::CodingContextExt as _;
-use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use uuid::Uuid;
 
 use crate::DaemonSessionHost;
@@ -48,22 +45,37 @@ use crate::remote::workspace_api::{
 
 const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_RPC_COMMAND_TIMEOUT: Duration = Duration::from_secs(600);
-
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct WsConnectQuery {
-    #[serde(default)]
-    ticket: Option<String>,
-}
+/// Maximum incoming WebSocket message / frame size on `/v1/ws` (4 MiB).
+pub const MAX_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent unauthenticated `/v1/ws` connections awaiting first-frame `initialize`.
+pub const MAX_PRE_AUTH_WS_CONNECTIONS: usize = 64;
 
 type DeviceWsEntries = Vec<(Uuid, watch::Sender<bool>)>;
 
-/// Tracks active WebSocket connections per `device_id` so device revocation cuts them immediately.
-#[derive(Default)]
+/// Tracks active WebSocket connections per `device_id` so device revocation cuts them immediately,
+/// and bounds concurrent pre-authentication upgraded connections.
 pub struct ActiveWsRegistry {
     connections: Mutex<HashMap<String, DeviceWsEntries>>,
+    pre_auth_permits: Arc<Semaphore>,
+}
+
+impl Default for ActiveWsRegistry {
+    fn default() -> Self {
+        Self {
+            connections: Mutex::new(HashMap::new()),
+            pre_auth_permits: Arc::new(Semaphore::new(MAX_PRE_AUTH_WS_CONNECTIONS)),
+        }
+    }
 }
 
 impl ActiveWsRegistry {
+    pub fn try_acquire_pre_auth(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.pre_auth_permits).try_acquire_owned().ok()
+    }
+
+    pub fn available_pre_auth_permits(&self) -> usize {
+        self.pre_auth_permits.available_permits()
+    }
     pub fn register(&self, device_id: &str) -> (ActiveWsGuard, watch::Receiver<bool>) {
         let conn_id = Uuid::now_v7();
         let (tx, rx) = watch::channel(false);
@@ -137,22 +149,40 @@ pub struct ActiveWsGuard {
     conn_id: Uuid,
 }
 
+fn uri_has_ticket_query(uri: &Uri) -> bool {
+    uri.query().is_some_and(|query| {
+        query
+            .split('&')
+            .any(|pair| pair.split('=').next() == Some("ticket"))
+    })
+}
+
 pub(super) async fn ws_handler(
     ws: WebSocketUpgrade,
-    Query(query): Query<WsConnectQuery>,
+    uri: Uri,
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> Response {
+    if uri_has_ticket_query(&uri) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorBody::new(
+                "query_ticket_rejected",
+                "query-string `?ticket=` authentication is forbidden; pass `Sec-WebSocket-Protocol: pi-ticket.<ticket>` or `initialize.params.auth.ticket`",
+            )),
+        )
+            .into_response();
+    }
+
     let header_ticket = extract_subprotocol_ticket(&headers);
     let negotiated_subprotocol = header_ticket
         .as_ref()
         .map(|ticket| format!("pi-ticket.{ticket}"));
-    let ticket_candidate = header_ticket.or(query.ticket);
 
-    let pre_auth = if let Some(ticket) = ticket_candidate {
+    let (pre_auth, pre_auth_permit) = if let Some(ticket) = header_ticket {
         let now_ms = pi_core::time::unix_timestamp_ms();
         match state.auth.consume_ws_ticket(&ticket, now_ms) {
-            Ok(Some(auth)) => Some(auth),
+            Ok(Some(auth)) => (Some(auth), None),
             Ok(None) => {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -172,15 +202,28 @@ pub(super) async fn ws_handler(
             }
         }
     } else {
-        None
+        let Some(permit) = state.active_ws.try_acquire_pre_auth() else {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(ApiErrorBody::new(
+                    "too_many_pre_auth_connections",
+                    "too many unauthenticated WebSocket handshakes in progress",
+                )),
+            )
+                .into_response();
+        };
+        (None, Some(permit))
     };
 
+    let ws = ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES);
     let ws = if let Some(proto) = negotiated_subprotocol {
         ws.protocols([proto])
     } else {
         ws
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, pre_auth))
+    ws.on_upgrade(move |socket| handle_socket(socket, state, pre_auth, pre_auth_permit))
 }
 
 fn extract_subprotocol_ticket(headers: &HeaderMap) -> Option<String> {
@@ -214,7 +257,10 @@ async fn send_ws_jsonrpc_bytes(
     let Ok(text) = std::str::from_utf8(trimmed) else {
         return true;
     };
-    ws_sink.send(WsMessage::Text(text.to_owned().into())).await.is_ok()
+    ws_sink
+        .send(WsMessage::Text(text.to_owned().into()))
+        .await
+        .is_ok()
 }
 
 async fn authenticate_via_initialize_frame(
@@ -366,17 +412,22 @@ async fn handle_socket(
     socket: WebSocket,
     state: Arc<RemoteGatewayState>,
     pre_auth: Option<AuthenticatedRemoteDevice>,
+    pre_auth_permit: Option<OwnedSemaphorePermit>,
 ) {
     let (mut ws_sink, mut ws_stream) = socket.split();
     let handshake = HandshakeTracker::new();
 
     let auth = match pre_auth {
-        Some(auth) => auth,
+        Some(auth) => {
+            drop(pre_auth_permit);
+            auth
+        }
         None => {
-            let Some(auth) =
+            let auth_opt =
                 authenticate_via_initialize_frame(&mut ws_stream, &mut ws_sink, &state, &handshake)
-                    .await
-            else {
+                    .await;
+            drop(pre_auth_permit);
+            let Some(auth) = auth_opt else {
                 return;
             };
             auth
@@ -733,7 +784,10 @@ async fn handle_ws_jsonrpc_request(
                 ws_handle_approval_method(state, auth, &req.method, &req.params, conn_actor).await;
             return enqueue_jsonrpc_result(out_queue, &req_id, outcome).await;
         }
-        "session/getHistory" | "session/listSidecars" | "session/promoteSidecar" => {
+        "session/getHistory"
+        | "session/listSidecars"
+        | "session/promoteSidecar"
+        | "session/search" => {
             let scope = if req.method == "session/promoteSidecar" {
                 RemoteScope::SessionWrite
             } else {
@@ -762,7 +816,10 @@ async fn handle_ws_jsonrpc_request(
                         ))
                     });
                 if res.is_ok() && req.method == "session/promoteSidecar" {
-                    state.interactive.invalidate_discovered_projects_cache().await;
+                    state
+                        .interactive
+                        .invalidate_discovered_projects_cache()
+                        .await;
                 }
                 res
             };
@@ -777,8 +834,44 @@ async fn handle_ws_jsonrpc_request(
 
     // Standard `session/*`, `turn/*`, `model/*`, `tree/*`, `permission/*` commands.
     let mut params = req.params;
-    if let Err(err) = expand_command_blob_ids(&state.blobs_dir, &mut params) {
-        return enqueue_jsonrpc_result(out_queue, &req_id, Err(daemon_err_to_jsonrpc(err))).await;
+    if params
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("blobIds"))
+    {
+        if !auth.has_scope(RemoteScope::SessionWrite) {
+            return enqueue_jsonrpc_result(
+                out_queue,
+                &req_id,
+                Err(JsonRpcError::new(
+                    JsonRpcErrorCode::PermissionDenied,
+                    "missing required scope `SessionWrite`",
+                )),
+            )
+            .await;
+        }
+        let blobs_dir = state.blobs_dir.clone();
+        params = match tokio::task::spawn_blocking(move || {
+            expand_command_blob_ids(&blobs_dir, &mut params).map(|()| params)
+        })
+        .await
+        {
+            Ok(Ok(expanded)) => expanded,
+            Ok(Err(err)) => {
+                return enqueue_jsonrpc_result(out_queue, &req_id, Err(daemon_err_to_jsonrpc(err)))
+                    .await;
+            }
+            Err(join_err) => {
+                return enqueue_jsonrpc_result(
+                    out_queue,
+                    &req_id,
+                    Err(JsonRpcError::new(
+                        JsonRpcErrorCode::InternalError,
+                        format!("blob expansion task failed: {join_err}"),
+                    )),
+                )
+                .await;
+            }
+        };
     }
 
     let (target_opt, command) = match map_jsonrpc_to_rpc_command(&req.method, &params) {
@@ -889,7 +982,7 @@ async fn ws_list_sessions(
     let now_ms = pi_core::time::unix_timestamp_ms();
     let mut unified = state
         .interactive
-        .list_unified_sessions(now_ms)
+        .list_unified_sessions_confined(now_ms, &state.allowed_roots)
         .await
         .map_err(daemon_err_to_jsonrpc)?;
     if !state.allowed_roots.is_empty() {
@@ -930,12 +1023,8 @@ fn reject_remote_local_only_params(params: &Value) -> Result<(), JsonRpcError> {
     let has_ext = params
         .get("extensions")
         .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()));
-    let has_prompt = params
-        .get("systemPrompt")
-        .is_some_and(|v| !v.is_null());
-    let has_trust = params
-        .get("trustOverride")
-        .is_some_and(|v| !v.is_null());
+    let has_prompt = params.get("systemPrompt").is_some_and(|v| !v.is_null());
+    let has_trust = params.get("trustOverride").is_some_and(|v| !v.is_null());
     let has_wd_override = params
         .get("workingDirectoryOverride")
         .is_some_and(|v| !v.is_null());
@@ -962,22 +1051,28 @@ async fn ws_create_session(
         ));
     }
     reject_remote_local_only_params(params)?;
-    let permission_mode = match params.get("permissionMode").and_then(Value::as_str) {
-        Some(raw) => {
+    let permission_mode = match params.get("permissionMode") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                JsonRpcError::new(
+                    JsonRpcErrorCode::InvalidParams,
+                    "`permissionMode` must be a string",
+                )
+            })?;
             let parsed = raw
                 .parse::<OwnerPermissionMode>()
                 .map_err(|e| JsonRpcError::new(JsonRpcErrorCode::InvalidParams, e.to_string()))?;
-            if parsed == OwnerPermissionMode::Bypass
+            if parsed != OwnerPermissionMode::Default
                 && !auth.has_scope(RemoteScope::PermissionMode)
             {
                 return Err(JsonRpcError::new(
                     JsonRpcErrorCode::PermissionDenied,
-                    "missing required scope `permission:mode` for bypass mode",
+                    "non-default permissionMode requires scope `permission:mode`",
                 ));
             }
             Some(parsed)
         }
-        None => None,
     };
     let cwd_path = params
         .get("cwd")
@@ -1145,7 +1240,13 @@ async fn ws_subscribe_session(
                 epoch,
                 current_seq,
                 rx,
-            } => (false, epoch, hub.current_seq().max(current_seq), Vec::new(), rx),
+            } => (
+                false,
+                epoch,
+                hub.current_seq().max(current_seq),
+                Vec::new(),
+                rx,
+            ),
         };
         snapshot.epoch = epoch;
         snapshot.seq = seq;
@@ -1324,14 +1425,7 @@ async fn ws_subscribe_session(
                 "pendingPermissions": pending.permissions,
                 "pendingExtensionUi": pending.extension_ui,
             });
-            (
-                true,
-                epoch,
-                current_seq,
-                snapshot_json,
-                events,
-                rx,
-            )
+            (true, epoch, current_seq, snapshot_json, events, rx)
         }
         SubscribePlan::NeedSnapshot { rx, .. } => {
             let (snap_epoch, snap_seq, interactive_snap) = match entry.snapshot().await {
@@ -1340,9 +1434,9 @@ async fn ws_subscribe_session(
                     return enqueue_jsonrpc_result(
                         out_queue,
                         req_id,
-                        Err(daemon_err_to_jsonrpc(crate::interactive::mux_err_to_daemon(
-                            err,
-                        ))),
+                        Err(daemon_err_to_jsonrpc(
+                            crate::interactive::mux_err_to_daemon(err),
+                        )),
                     )
                     .await;
                 }
@@ -1702,9 +1796,10 @@ async fn ws_handle_approval_method(
         }
         _ => unreachable!(),
     };
-    let status = resolve_daemon_approval_action(state, approval_id, action_str, note, &auth.device_id)
-        .await
-        .map_err(daemon_err_to_jsonrpc)?;
+    let status =
+        resolve_daemon_approval_action(state, approval_id, action_str, note, &auth.device_id)
+            .await
+            .map_err(daemon_err_to_jsonrpc)?;
     Ok(json!({
         "resolved": true,
         "approvalId": approval_id,
@@ -1827,12 +1922,9 @@ async fn ws_handle_workspace_method(
                 .ok_or_else(|| {
                     JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `action`")
                 })?;
-            let patch = params
-                .get("patch")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `patch`")
-                })?;
+            let patch = params.get("patch").and_then(Value::as_str).ok_or_else(|| {
+                JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `patch`")
+            })?;
             workspace_api::git_apply_hunk(&root, action, patch)
                 .await
                 .map_err(daemon_err_to_jsonrpc)?;
@@ -1877,12 +1969,9 @@ async fn ws_handle_workspace_method(
             to_val(serde_json::to_value(out))
         }
         "workspace/fileContent" => {
-            let rel = params
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `path`")
-                })?;
+            let rel = params.get("path").and_then(Value::as_str).ok_or_else(|| {
+                JsonRpcError::new(JsonRpcErrorCode::InvalidParams, "missing `path`")
+            })?;
             let start_line = params
                 .get("startLine")
                 .and_then(Value::as_u64)
@@ -1895,10 +1984,11 @@ async fn ws_handle_workspace_method(
                 .get("maxBytes")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-            let out =
-                workspace_api::read_file_content(&ws_id, &root, rel, start_line, end_line, max_bytes)
-                    .await
-                    .map_err(daemon_err_to_jsonrpc)?;
+            let out = workspace_api::read_file_content(
+                &ws_id, &root, rel, start_line, end_line, max_bytes,
+            )
+            .await
+            .map_err(daemon_err_to_jsonrpc)?;
             to_val(serde_json::to_value(out))
         }
         "workspace/fileSearch" => {

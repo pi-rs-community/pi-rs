@@ -776,6 +776,14 @@ impl DaemonIpcClient {
         &self,
         role: crate::RemoteDeviceRole,
     ) -> Result<crate::RemotePairReport, DaemonError> {
+        self.remote_pair_with_options(role, false).await
+    }
+
+    pub async fn remote_pair_with_options(
+        &self,
+        role: crate::RemoteDeviceRole,
+        allow_admin_pair: bool,
+    ) -> Result<crate::RemotePairReport, DaemonError> {
         #[cfg(unix)]
         {
             self.call_typed(
@@ -783,13 +791,14 @@ impl DaemonIpcClient {
                 json!({
                     "remote": true,
                     "role": role,
+                    "allowAdminPair": allow_admin_pair,
                 }),
             )
             .await
         }
         #[cfg(not(unix))]
         {
-            let _ = role;
+            let _ = (role, allow_admin_pair);
             Err(super::unsupported_unix_ipc_error())
         }
     }

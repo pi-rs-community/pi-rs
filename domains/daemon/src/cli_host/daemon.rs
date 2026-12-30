@@ -24,8 +24,8 @@ use pi_channel_sdk::{
     ThreadKey,
 };
 use pi_coding::{CodingHostContext, WorkspaceSpec, attach_coding_environment};
-use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_core::Environment;
+use pi_plugin::{AbortHandle, PrepareContext, PrepareError};
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_memory::{DreamingConfigOverrides, WikiMemoryConfig, load_wiki_memory_config};
@@ -205,9 +205,21 @@ pub async fn run_daemon(
             channel_id,
             device,
             role,
+            allow_admin_pair,
             list,
             json,
-        } => run_pair(cli, channel_id.as_deref(), *device, role, *list, *json).await,
+        } => {
+            run_pair(
+                cli,
+                channel_id.as_deref(),
+                *device,
+                role,
+                *allow_admin_pair,
+                *list,
+                *json,
+            )
+            .await
+        }
         DaemonHostCommand::Devices {
             command,
             include_revoked,
@@ -2310,9 +2322,17 @@ async fn run_pair(
     channel_id: Option<&str>,
     device: bool,
     role: &str,
+    allow_admin_pair: bool,
     list: bool,
     json_output: bool,
 ) -> Result<i32, String> {
+    if allow_admin_pair && (!device || list) {
+        return Err(
+            "`--allow-admin-pair` requires `--device` (and cannot be combined with `--list`)"
+                .to_owned(),
+        );
+    }
+
     let agent_dir = resolve_agent_dir_only(cli)?;
     let client = DaemonIpcClient::for_agent_dir(&agent_dir);
 
@@ -2324,7 +2344,7 @@ async fn run_pair(
             .parse::<RemoteDeviceRole>()
             .map_err(|err| err.to_string())?;
         let report = client
-            .remote_pair(parsed_role)
+            .remote_pair_with_options(parsed_role, allow_admin_pair)
             .await
             .map_err(|err| format_ipc_error(&agent_dir, err))?;
         if json_output {
@@ -2342,6 +2362,9 @@ async fn run_pair(
                 report.code
             );
             println!("  Host ID:     {}", report.host_id);
+            if report.allow_admin_pair {
+                println!("  Admin Pair:  enabled (`admin:pair` scope granted)");
+            }
             println!("  Pairing URI: {}", report.pairing_uri);
             if let Some(ref gw) = report.remote_gateway {
                 println!("  Gateway:     {}://{}", gw.scheme, gw.listen_addr);

@@ -29,8 +29,8 @@ use crate::{EphemeralMcpServer, parse_ephemeral_mcp_spec};
 
 use super::{
     CodingSessionPool, CreateMuxSessionRequest, InteractiveSessionSearchRequest, MuxError,
-    SessionBroadcastHub, SessionHubEvent, SessionKind, SessionProfile, SubscribeMuxSessionRequest,
-    SubscribePlan, TransportTrust,
+    SessionBroadcastHub, SessionHubEvent, SessionKind, SessionProfile, SessionQueryConfinement,
+    SubscribeMuxSessionRequest, SubscribePlan, TransportTrust,
 };
 
 const MUX_RPC_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,11 +97,7 @@ impl CodingMuxDispatcher {
         }
     }
 
-    pub fn with_server_info(
-        mut self,
-        name: impl Into<String>,
-        version: impl Into<String>,
-    ) -> Self {
+    pub fn with_server_info(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
         self.server_name = name.into();
         self.server_version = version.into();
         self
@@ -140,7 +136,9 @@ impl CodingMuxDispatcher {
             "session/setName" => Some(self.handle_session_set_name(params).await),
             "session/delete" => Some(self.handle_session_delete(params).await),
             "session/releaseLease" => Some(self.handle_session_release_lease(params).await),
-            "tree/fork" | "tree/clone" => Some(self.handle_tree_fork_or_clone(method, params).await),
+            "tree/fork" | "tree/clone" => {
+                Some(self.handle_tree_fork_or_clone(method, params).await)
+            }
             "model/list" if is_sessionless_params(params) => {
                 Some(self.handle_sessionless_model_list(params).await)
             }
@@ -149,19 +147,24 @@ impl CodingMuxDispatcher {
             "permission/getRules" if is_sessionless_params(params) => {
                 Some(self.handle_sessionless_permission_get_rules(params).await)
             }
-            "permission/addRule" if is_sessionless_params(params) => {
-                Some(self.handle_sessionless_permission_mutate_rule(params, true).await)
-            }
-            "permission/removeRule" if is_sessionless_params(params) => {
-                Some(self.handle_sessionless_permission_mutate_rule(params, false).await)
-            }
+            "permission/addRule" if is_sessionless_params(params) => Some(
+                self.handle_sessionless_permission_mutate_rule(params, true)
+                    .await,
+            ),
+            "permission/removeRule" if is_sessionless_params(params) => Some(
+                self.handle_sessionless_permission_mutate_rule(params, false)
+                    .await,
+            ),
             _ => {
                 let mapped = match map_jsonrpc_to_rpc_command(method, params) {
                     Ok(Some(mapped)) => mapped,
                     Ok(None) => return None,
                     Err(err) => return Some(Err(err)),
                 };
-                Some(self.handle_mapped_rpc_command(method, mapped.0, mapped.1).await)
+                Some(
+                    self.handle_mapped_rpc_command(method, mapped.0, mapped.1)
+                        .await,
+                )
             }
         }
     }
@@ -298,7 +301,11 @@ impl CodingMuxDispatcher {
     }
 
     async fn handle_session_list(&self, params: &Value) -> Result<Value, JsonRpcError> {
-        let profile = params.get("profile").and_then(Value::as_str);
+        let wanted_profile = match params.get("profile").and_then(Value::as_str) {
+            Some("interactive") => Some(SessionProfile::Interactive),
+            Some("background") => Some(SessionProfile::Background),
+            _ => None,
+        };
         let include_stats = params
             .get("includeStats")
             .and_then(Value::as_bool)
@@ -317,36 +324,24 @@ impl CodingMuxDispatcher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            workspace_filters.push(
-                std::fs::canonicalize(cwd_str).unwrap_or_else(|_| PathBuf::from(cwd_str)),
-            );
+            workspace_filters
+                .push(std::fs::canonicalize(cwd_str).unwrap_or_else(|_| PathBuf::from(cwd_str)));
         }
 
         let now_ms = pi_core::time::unix_timestamp_ms();
-        let mut entries = self
+        let entries = self
             .pool
-            .list_unified_sessions_filtered(now_ms, &workspace_filters, limit)
+            .list_unified_sessions_filtered(
+                now_ms,
+                &workspace_filters,
+                limit,
+                SessionQueryConfinement {
+                    allowed_roots: self.trust.allowed_roots(),
+                    profile: wanted_profile,
+                },
+            )
             .await
             .map_err(mux_error_to_jsonrpc)?;
-
-        if profile == Some("interactive") {
-            entries.retain(|item| item.profile == SessionProfile::Interactive);
-        } else if profile == Some("background") {
-            entries.retain(|item| item.profile == SessionProfile::Background);
-        }
-        if !self.trust.allowed_roots().is_empty() {
-            let allowed = self.trust.allowed_roots();
-            let canonical_allowed = super::canonicalize_allowed_roots(allowed);
-            entries.retain(|item| {
-                let canon = std::fs::canonicalize(&item.cwd).unwrap_or_else(|_| item.cwd.clone());
-                super::is_canonical_path_allowed(&canon, allowed, &canonical_allowed)
-            });
-        }
-        if let Some(max) = limit
-            && max > 0
-        {
-            entries.truncate(max);
-        }
 
         let sessions: Vec<Value> = entries
             .into_iter()
@@ -512,7 +507,10 @@ impl CodingMuxDispatcher {
         }
         let req = InteractiveSessionSearchRequest {
             query: query.to_owned(),
-            regex: params.get("regex").and_then(Value::as_bool).unwrap_or(false),
+            regex: params
+                .get("regex")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             case_sensitive: params
                 .get("caseSensitive")
                 .and_then(Value::as_bool)
@@ -531,24 +529,22 @@ impl CodingMuxDispatcher {
                 .and_then(Value::as_u64)
                 .map_or(5, |n| n as usize),
         };
-        let mut res = self
+        let wanted_profile = match params.get("profile").and_then(Value::as_str) {
+            Some("interactive") => Some(SessionProfile::Interactive),
+            Some("background") => Some(SessionProfile::Background),
+            _ => None,
+        };
+        let res = self
             .pool
-            .search_sessions(req)
+            .search_sessions(
+                req,
+                SessionQueryConfinement {
+                    allowed_roots: self.trust.allowed_roots(),
+                    profile: wanted_profile,
+                },
+            )
             .await
             .map_err(mux_error_to_jsonrpc)?;
-        let allowed_roots = self.trust.allowed_roots();
-        if !allowed_roots.is_empty() {
-            let canonical_allowed = super::confinement::canonicalize_allowed_roots(allowed_roots);
-            res.sessions.retain(|item| {
-                super::confinement::ensure_dir_within_allowed_roots(
-                    &item.cwd,
-                    allowed_roots,
-                    &canonical_allowed,
-                )
-                .is_ok()
-            });
-            res.matches = res.sessions.iter().map(|s| s.hits.len()).sum();
-        }
         serde_json::to_value(res)
             .map_err(|err| JsonRpcError::new(JsonRpcErrorCode::InternalError, err.to_string()))
     }
@@ -659,10 +655,7 @@ impl CodingMuxDispatcher {
             .map_err(|err| JsonRpcError::new(JsonRpcErrorCode::InternalError, err.to_string()))
     }
 
-    fn resolve_and_confine_sessionless_cwd(
-        &self,
-        params: &Value,
-    ) -> Result<PathBuf, JsonRpcError> {
+    fn resolve_and_confine_sessionless_cwd(&self, params: &Value) -> Result<PathBuf, JsonRpcError> {
         let requested = params
             .get("cwd")
             .and_then(Value::as_str)
@@ -876,8 +869,7 @@ impl CodingMuxDispatcher {
             while let Some(items) = writer_queue.recv_batch(128).await {
                 let mut batch = Vec::new();
                 for item in items {
-                    if let Ok((bytes, _)) =
-                        item.into_wire_bytes_with_mode(RpcProtocolMode::JsonRpc)
+                    if let Ok((bytes, _)) = item.into_wire_bytes_with_mode(RpcProtocolMode::JsonRpc)
                     {
                         batch.extend_from_slice(&bytes);
                     }
@@ -1039,14 +1031,14 @@ impl CodingMuxDispatcher {
                     let method = req.method;
                     let params = req.params;
                     in_flight.spawn(async move {
-                        let outcome = match disp.dispatch_interactive_request(&method, &params).await
-                        {
-                            Some(res) => res,
-                            None => Err(JsonRpcError::new(
-                                JsonRpcErrorCode::MethodNotFound,
-                                format!("unknown method `{method}`"),
-                            )),
-                        };
+                        let outcome =
+                            match disp.dispatch_interactive_request(&method, &params).await {
+                                Some(res) => res,
+                                None => Err(JsonRpcError::new(
+                                    JsonRpcErrorCode::MethodNotFound,
+                                    format!("unknown method `{method}`"),
+                                )),
+                            };
                         let _ = enqueue_response(&out, &req_id, outcome).await;
                     });
                 }
@@ -1411,7 +1403,10 @@ pub async fn enqueue_hub_raw_as_jsonrpc(
     if let Ok(val) = serde_json::from_str::<Value>(raw.get()) {
         match val.get("type").and_then(Value::as_str) {
             Some("permission_request") => {
-                if let Some(req_id) = val.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                if let Some(req_id) = val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                 {
                     let tool_name = val
                         .get("toolName")
@@ -1438,7 +1433,10 @@ pub async fn enqueue_hub_raw_as_jsonrpc(
                 }
             }
             Some("extension_ui_request") => {
-                let dialog_method = val.get("method").and_then(Value::as_str).unwrap_or("dialog");
+                let dialog_method = val
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("dialog");
                 if matches!(dialog_method, "select" | "confirm" | "input" | "editor")
                     && let Some(req_id) = val
                         .get("id")
@@ -1563,7 +1561,9 @@ fn parse_path_array(value: Option<&Value>) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn parse_ephemeral_mcp_array(value: Option<&Value>) -> Result<Vec<EphemeralMcpServer>, JsonRpcError> {
+fn parse_ephemeral_mcp_array(
+    value: Option<&Value>,
+) -> Result<Vec<EphemeralMcpServer>, JsonRpcError> {
     let Some(val) = value else {
         return Ok(Vec::new());
     };
@@ -1579,9 +1579,8 @@ fn parse_ephemeral_mcp_array(value: Option<&Value>) -> Result<Vec<EphemeralMcpSe
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         if let Some(spec) = item.as_str() {
-            let parsed = parse_ephemeral_mcp_spec(spec).map_err(|msg| {
-                JsonRpcError::new(JsonRpcErrorCode::InvalidParams, msg)
-            })?;
+            let parsed = parse_ephemeral_mcp_spec(spec)
+                .map_err(|msg| JsonRpcError::new(JsonRpcErrorCode::InvalidParams, msg))?;
             out.push(parsed);
         } else if let Some(obj) = item.as_object() {
             let name = obj
@@ -1595,7 +1594,8 @@ fn parse_ephemeral_mcp_array(value: Option<&Value>) -> Result<Vec<EphemeralMcpSe
                         "each ephemeralMcpServers entry object requires non-empty `name`",
                     )
                 })?;
-            let config_raw = if let Some(raw_str) = obj.get("rawConfigJson").and_then(Value::as_str) {
+            let config_raw = if let Some(raw_str) = obj.get("rawConfigJson").and_then(Value::as_str)
+            {
                 raw_str.to_owned()
             } else if let Some(cfg) = obj.get("config") {
                 serde_json::to_string(cfg).map_err(|err| {

@@ -65,10 +65,10 @@ pub use permissions::{
 };
 pub use remote_auth::{
     AuthenticatedRemoteDevice, DEFAULT_REMOTE_DEVICE_TTL_MS, DEFAULT_WS_TICKET_TTL_MS,
-    IssuedRemotePairingCode, PairedRemoteDevice, REMOTE_DEVICE_CHANNEL_ID, REMOTE_HOST_ID_META_KEY,
-    RemoteAuthService, RemoteDevicePlatform, RemoteDeviceRecord, RemoteDeviceRole,
-    RemoteGatewayRuntimeInfo, RemotePairReport, RemoteScope, WsTicketGrant,
-    build_remote_pairing_uri,
+    IssuedRemotePairingCode, MAX_ACTIVE_WS_TICKETS, PairedRemoteDevice, REMOTE_DEVICE_CHANNEL_ID,
+    REMOTE_HOST_ID_META_KEY, REMOTE_PAIRING_ROLE_META_KEY, RemoteAuthService, RemoteDevicePlatform,
+    RemoteDeviceRecord, RemoteDeviceRole, RemoteGatewayRuntimeInfo, RemotePairReport, RemoteScope,
+    WsTicketGrant, build_remote_pairing_uri,
 };
 pub use signals::{
     DEFAULT_SIGNAL_COALESCE_WINDOW_SECONDS, DEFAULT_SIGNAL_MAX_WAKES_PER_DAY,

@@ -146,9 +146,24 @@ mod tests {
             DaemonHostCommand::Pair {
                 device: true,
                 role,
+                allow_admin_pair: false,
                 json: true,
                 ..
             } if role == "approver"
+        ));
+
+        let parsed_admin_pair =
+            TestCli::try_parse_from(["daemon", "pair", "--device", "--allow-admin-pair", "--json"])
+                .unwrap();
+        assert!(matches!(
+            DaemonHostCommand::from(&parsed_admin_pair.command),
+            DaemonHostCommand::Pair {
+                device: true,
+                role,
+                allow_admin_pair: true,
+                json: true,
+                ..
+            } if role == "owner"
         ));
 
         let parsed_dev =

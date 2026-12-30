@@ -56,13 +56,15 @@ use crate::remote::protocol::{
     RedeemPairRequest, RedeemPairResponse, SessionsResponse, UnifiedApprovalItem, WsTicketResponse,
 };
 use crate::remote::workspace_api::{
-    canonicalize_allowed_roots, discover_projects, git_apply_hunk, git_branch_changes,
-    git_branches, git_commit, git_diff, git_status, git_worktrees, is_canonical_path_allowed,
-    list_file_tree, load_blob, prune_expired_blobs, read_file_content,
+    REMOTE_BLOB_TTL, canonicalize_allowed_roots, discover_projects, git_apply_hunk,
+    git_branch_changes, git_branches, git_commit, git_diff, git_status, git_worktrees,
+    is_canonical_path_allowed, list_file_tree, load_blob, prune_expired_blobs, read_file_content,
     resolve_allowed_workspace_root, resolve_prospective_target_canonical, save_blob, search_files,
     validate_workspace_preset_allowed,
 };
 use crate::remote::ws::{ActiveWsRegistry, ws_handler};
+
+pub use workspace_api::{MAX_BLOBS_PER_COMMAND, MAX_EXPANDED_BLOB_BYTES, MAX_TOTAL_BLOB_DIR_BYTES};
 
 /// Wire protocol version advertised by `/v1/host/info`.
 pub const REMOTE_PROTOCOL_VERSION: u32 = 2;
@@ -70,8 +72,6 @@ pub const REMOTE_PROTOCOL_VERSION: u32 = 2;
 const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// 28 MiB body limit on `/v1/blobs` (covers 20 MiB raw payload base64-encoded to ~27 MiB).
 const BLOB_UPLOAD_BODY_LIMIT_BYTES: usize = 28 * 1024 * 1024;
-/// Retention window for uploaded remote attachment blobs (24 hours).
-const REMOTE_BLOB_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Maximum concurrent in-flight TLS handshakes accepted by [`RustlsTcpListener`].
 const MAX_CONCURRENT_TLS_HANDSHAKES: usize = 64;
 /// Per-IP token bucket parameters for `POST /v1/auth/pair/redeem`.
@@ -247,6 +247,11 @@ impl RemoteGateway {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = fs::set_permissions(&config.blobs_dir, fs::Permissions::from_mode(0o700));
         }
+        let startup_blobs_dir = config.blobs_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            prune_expired_blobs(&startup_blobs_dir, SystemTime::now(), REMOTE_BLOB_TTL)
+        })
+        .await;
 
         let tls_bundle = match &config.tls {
             Some(tls_cfg) => Some(load_tls_acceptor(tls_cfg)?),
@@ -697,7 +702,13 @@ async fn ws_ticket_handler(
 ) -> ApiResult<Json<WsTicketResponse>> {
     let auth = require_bearer(&headers, &state, None)?;
     let now_ms = pi_core::time::unix_timestamp_ms();
-    let grant = state.auth.mint_ws_ticket(&auth, now_ms);
+    let grant = state.auth.mint_ws_ticket(&auth, now_ms).map_err(|err| {
+        api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "ticket_limit_reached",
+            err.to_string(),
+        )
+    })?;
     Ok(Json(WsTicketResponse {
         ticket: grant.ticket,
         expires_at_ms: grant.expires_at_ms,
@@ -772,7 +783,7 @@ async fn sessions_list_handler(
     let now_ms = pi_core::time::unix_timestamp_ms();
     let mut sessions = state
         .interactive
-        .list_unified_sessions(now_ms)
+        .list_unified_sessions_confined(now_ms, &state.allowed_roots)
         .await
         .map_err(daemon_err_to_api)?;
     if !state.allowed_roots.is_empty() {
@@ -1203,8 +1214,18 @@ async fn blob_upload_handler(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(req.data_base64.trim())
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_base64", err.to_string()))?;
-    let uploaded =
-        save_blob(&state.blobs_dir, &bytes, &req.mime_type).map_err(daemon_err_to_api)?;
+    let blobs_dir = state.blobs_dir.clone();
+    let mime_type = req.mime_type;
+    let uploaded = tokio::task::spawn_blocking(move || save_blob(&blobs_dir, &bytes, &mime_type))
+        .await
+        .map_err(|join_err| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("blob save task failed: {join_err}"),
+            )
+        })?
+        .map_err(daemon_err_to_api)?;
     Ok(Json(uploaded))
 }
 

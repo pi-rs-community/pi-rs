@@ -595,7 +595,7 @@ impl InteractiveSessionManager {
         req: InteractiveSessionSearchRequest,
     ) -> Result<InteractiveSessionSearchResponse, DaemonError> {
         self.pool
-            .search_sessions(req)
+            .search_sessions(req, pi_coding::mux::SessionQueryConfinement::unconfined())
             .await
             .map_err(mux_err_to_daemon)
     }
@@ -638,6 +638,22 @@ impl InteractiveSessionManager {
             .map_err(mux_err_to_daemon)
     }
 
+    pub async fn list_unified_sessions_confined(
+        &self,
+        now_ms: i64,
+        allowed_roots: &[PathBuf],
+    ) -> Result<Vec<UnifiedSessionSummary>, DaemonError> {
+        self.pool
+            .list_unified_sessions_filtered(
+                now_ms,
+                &[],
+                None,
+                pi_coding::mux::SessionQueryConfinement::with_allowed_roots(allowed_roots),
+            )
+            .await
+            .map_err(mux_err_to_daemon)
+    }
+
     pub async fn list_unified_sessions_filtered(
         &self,
         now_ms: i64,
@@ -645,7 +661,12 @@ impl InteractiveSessionManager {
         limit: Option<usize>,
     ) -> Result<Vec<UnifiedSessionSummary>, DaemonError> {
         self.pool
-            .list_unified_sessions_filtered(now_ms, workspace_filters, limit)
+            .list_unified_sessions_filtered(
+                now_ms,
+                workspace_filters,
+                limit,
+                pi_coding::mux::SessionQueryConfinement::unconfined(),
+            )
             .await
             .map_err(mux_err_to_daemon)
     }

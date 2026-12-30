@@ -7,7 +7,6 @@ use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, OutboundDelivery, OutboundLevel,
     OutboundReceipt, ThreadKey,
 };
-use pi_plugin::AbortSignal;
 use pi_daemon::remote::tls_auto::{
     ensure_self_signed_tls, extract_spki_sha256_fingerprint, parse_cert_metadata,
 };
@@ -18,6 +17,7 @@ use pi_daemon::{
     PrivateDaemonDir, RemoteAuthService, RemoteGateway, RemoteGatewayConfig, SessionBroadcastHub,
     SessionPool, SubscribePlan,
 };
+use pi_plugin::AbortSignal;
 use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 use rustls::pki_types::pem::PemObject;
 use serde_json::json;
@@ -663,14 +663,19 @@ async fn remote_gateway_ws_speaks_native_rpc_v2_and_skips_cache_invalidation_on_
         .issue_pairing_code(RemoteDeviceRole::Owner, now_ms)
         .unwrap();
     let paired = auth
-        .redeem_pairing_code(&code.code, "jsonrpc-client", RemoteDevicePlatform::Cli, now_ms)
+        .redeem_pairing_code(
+            &code.code,
+            "jsonrpc-client",
+            RemoteDevicePlatform::Cli,
+            now_ms,
+        )
         .unwrap()
         .unwrap();
     let device = auth
         .authenticate_bearer(&paired.device_token, now_ms)
         .unwrap()
         .unwrap();
-    let ticket = auth.mint_ws_ticket(&device, now_ms).ticket;
+    let ticket = auth.mint_ws_ticket(&device, now_ms).unwrap().ticket;
 
     let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
     let mut req = ws_url.into_client_request().unwrap();
@@ -847,7 +852,10 @@ async fn daemon_sock_bounds_line_reads_linearizes_subscribe_and_supports_followu
                 id,
                 result: Ok(val),
             } if id == JsonRpcId::from("sub-1") => {
-                let epoch = val.get("epoch").and_then(serde_json::Value::as_u64).unwrap();
+                let epoch = val
+                    .get("epoch")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap();
                 let seq = val.get("seq").and_then(serde_json::Value::as_u64).unwrap();
                 assert_eq!(epoch, entry.hub().epoch());
                 assert!(
@@ -904,7 +912,10 @@ async fn daemon_sock_bounds_line_reads_linearizes_subscribe_and_supports_followu
             break;
         }
     }
-    assert!(saw_get_state, "missing session/getState response over daemon.sock");
+    assert!(
+        saw_get_state,
+        "missing session/getState response over daemon.sock"
+    );
 
     spawned.stop_and_join().await.unwrap();
 }

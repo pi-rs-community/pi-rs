@@ -212,7 +212,10 @@ async fn approver_cannot_execute_bash_or_mutating_rpc_via_rpc_raw() {
         "Approver executed arbitrary shell command via turn/bash!"
     );
     let bash_err = bash_reply.expect("expected JSON-RPC -32003 error for turn/bash");
-    assert_eq!(bash_err["error"]["code"], -32003, "unexpected frame: {bash_err}");
+    assert_eq!(
+        bash_err["error"]["code"], -32003,
+        "unexpected frame: {bash_err}"
+    );
 
     // 2. Approver attempts to persist `rule: "Bash(*)"` via `daemon/approve` without `PermissionMode` scope.
     approver_ws
@@ -1731,6 +1734,368 @@ async fn allowed_roots_filters_sessions_list_presets_and_blocks_switch_session_w
             "session/switch should have rejected {target:?}: {reply}"
         );
     }
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_blob_amplification_is_rejected() {
+    use base64::Engine as _;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    // Upload a single 4 MiB blob.
+    let four_mib = vec![b'x'; 4 * 1024 * 1024];
+    let upload_resp = http
+        .post(format!("{base_url}/v1/blobs"))
+        .bearer_auth(&owner_token)
+        .json(&json!({
+            "mimeType": "image/png",
+            "dataBase64": base64::engine::general_purpose::STANDARD.encode(&four_mib),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), reqwest::StatusCode::OK);
+    let upload_body: Value = upload_resp.json().await.unwrap();
+    let blob_id = upload_body["blobId"].as_str().unwrap().to_owned();
+
+    let created: Value = http
+        .post(format!("{base_url}/v1/sessions"))
+        .bearer_auth(&owner_token)
+        .json(&json!({ "cwd": repo_dir }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+    let ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+
+    // 1. Referencing the blob 17 times (> MAX_BLOBS_PER_COMMAND = 16) must fail with InvalidParams (-32602).
+    let seventeen_blobs: Vec<&str> = std::iter::repeat_n(blob_id.as_str(), 17).collect();
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "amp-17",
+            "method": "turn/prompt",
+            "params": {
+                "sessionId": session_id,
+                "message": "check count limit",
+                "blobIds": seventeen_blobs,
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let resp_17 = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(resp_17["id"], "amp-17");
+    assert_eq!(
+        resp_17["error"]["code"], -32602,
+        "17 blobIds must be rejected with InvalidParams (-32602): {resp_17}"
+    );
+
+    // 2. Referencing the 4 MiB blob 10 times (40 MiB > MAX_EXPANDED_BLOB_BYTES = 32 MiB) must also fail with InvalidParams (-32602).
+    let ten_blobs: Vec<&str> = std::iter::repeat_n(blob_id.as_str(), 10).collect();
+    ws.send(TungsteniteMsg::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": "amp-10",
+            "method": "turn/prompt",
+            "params": {
+                "sessionId": session_id,
+                "message": "check expanded byte limit",
+                "blobIds": ten_blobs,
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let resp_10 = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(resp_10["id"], "amp-10");
+    assert_eq!(
+        resp_10["error"]["code"], -32602,
+        "10x 4 MiB expanded blobs (40 MiB > 32 MiB) must be rejected with InvalidParams (-32602): {resp_10}"
+    );
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_create_session_rejects_auto_and_accept_edits_without_permission_mode_scope() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(
+        RemoteGatewayConfig::loopback_ephemeral(&agent_dir),
+        auth.clone(),
+        Arc::clone(&interactive),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (writer_id, writer_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "SessionWrite-Only Client",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+    assert!(
+        auth.set_device_scopes(&writer_id, &[RemoteScope::SessionWrite])
+            .unwrap()
+    );
+
+    let ticket = mint_ticket(&http, &base_url, &writer_token).await;
+    let (mut ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+
+    for (req_id, mode) in [
+        ("create-auto", "auto"),
+        ("create-accept-edits", "accept-edits"),
+    ] {
+        ws.send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/create",
+                "params": {
+                    "cwd": repo_dir,
+                    "permissionMode": mode,
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let resp = recv_ws_json(&mut ws, Duration::from_secs(5)).await;
+        assert_eq!(resp["id"], req_id);
+        assert_eq!(
+            resp["error"]["code"], -32003,
+            "ws session/create with permissionMode={mode} without PermissionMode scope must fail with -32003: {resp}"
+        );
+    }
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}
+
+#[test]
+fn redeem_pairing_code_fails_closed_when_role_metadata_missing() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let now_ms = 1_700_000_000_000_i64;
+
+    let issued = auth
+        .issue_pairing_code(RemoteDeviceRole::Observer, now_ms)
+        .unwrap();
+    auth.set_raw_meta_for_test("remote_pairing_role", None)
+        .unwrap();
+
+    let err = auth
+        .redeem_pairing_code(
+            &issued.code,
+            "Untrusted Phone",
+            RemoteDevicePlatform::Ios,
+            now_ms + 100,
+        )
+        .expect_err("missing remote_pairing_role must fail closed instead of defaulting to Owner");
+    assert!(
+        matches!(err, pi_daemon::DaemonError::FatalStorage(_)),
+        "expected DaemonError::FatalStorage when remote_pairing_role is missing, got: {err:?}"
+    );
+    assert!(
+        auth.list_devices(true).unwrap().is_empty(),
+        "failed pairing redemption must not persist any remote_devices row"
+    );
+}
+
+#[tokio::test]
+async fn ws_rejects_query_ticket_caps_pre_auth_connections_and_prunes_expired_blobs_on_startup() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Seed a stale (> 25 hours old) blob file before `RemoteGateway::spawn` to verify startup GC.
+    let gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    fs::create_dir_all(&gw_cfg.blobs_dir).unwrap();
+    let stale_blob = gw_cfg.blobs_dir.join("blob_stale.bin");
+    let fresh_blob = gw_cfg.blobs_dir.join("blob_fresh.bin");
+    fs::write(&stale_blob, b"expired").unwrap();
+    fs::write(&fresh_blob, b"fresh").unwrap();
+    let stale_mtime = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+    fs::File::options()
+        .write(true)
+        .open(&stale_blob)
+        .unwrap()
+        .set_modified(stale_mtime)
+        .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store);
+    let cfg = base_coding_config(
+        &repo_dir,
+        &agent_dir,
+        "daemon-fixture",
+        "test-model",
+        Features::none(),
+    );
+    let interactive = Arc::new(InteractiveSessionManager::new_standalone(cfg).unwrap());
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+
+    // 1. Startup GC pruned `stale_blob` immediately while preserving `fresh_blob`.
+    assert!(
+        !stale_blob.exists(),
+        "RemoteGateway::spawn must prune expired blobs immediately on startup"
+    );
+    assert!(
+        fresh_blob.exists(),
+        "RemoteGateway::spawn startup GC must preserve non-expired blobs"
+    );
+
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+    let (_owner_id, owner_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Owner,
+        "Owner Mac",
+        RemoteDevicePlatform::Macos,
+    )
+    .await;
+
+    // 2. `?ticket=<valid_ticket>` query-string auth MUST be rejected with HTTP 401.
+    let valid_ticket = mint_ticket(&http, &base_url, &owner_token).await;
+    let query_err = tokio_tungstenite::connect_async(format!("{ws_url}?ticket={valid_ticket}"))
+        .await
+        .expect_err("query-string ?ticket= must be rejected");
+    match query_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), 401);
+        }
+        other => panic!("expected HTTP 401 on ?ticket= query auth, got: {other:?}"),
+    }
+
+    // 3. Hold 64 unauthenticated pre-auth WS connections open; the 65th unauthenticated upgrade
+    //    must be rejected with HTTP 429, while subprotocol-authenticated upgrades still succeed!
+    let mut stalled_pre_auth = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let (ws_idle, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("within 64 pre-auth permit cap");
+        stalled_pre_auth.push(ws_idle);
+    }
+    let overflow_err = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect_err("65th unauthenticated WS upgrade must be rejected");
+    match overflow_err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), 429);
+        }
+        other => panic!("expected HTTP 429 when pre-auth WS permits saturated, got: {other:?}"),
+    }
+
+    // Subprotocol-authenticated WS upgrade still works while all 64 pre-auth permits are held,
+    // and oversized >4 MiB incoming frame is rejected by `max_message_size(4 * 1024 * 1024)`.
+    let mut sub_req = ws_url.as_str().into_client_request().unwrap();
+    sub_req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("pi-ticket.{valid_ticket}").parse().unwrap(),
+    );
+    let (mut authed_ws, _) = tokio_tungstenite::connect_async(sub_req)
+        .await
+        .expect("subprotocol-authenticated WS must bypass pre-auth wait semaphore");
+
+    let oversized = "a".repeat(4 * 1024 * 1024 + 4096);
+    let _ = authed_ws.send(TungsteniteMsg::Text(oversized.into())).await;
+    let closed_or_err = tokio::time::timeout(Duration::from_secs(3), authed_ws.next())
+        .await
+        .expect("oversized frame should close socket promptly");
+    assert!(
+        !matches!(closed_or_err, Some(Ok(TungsteniteMsg::Text(_)))),
+        "oversized >4 MiB frame must terminate socket instead of producing a JSON-RPC reply: {closed_or_err:?}"
+    );
+
+    drop(stalled_pre_auth);
 
     interactive.shutdown_all().await;
     gateway.shutdown().await;
