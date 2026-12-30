@@ -3354,6 +3354,7 @@ dependencies = [
  "indexmap 2.15.0",
  "serde",
  "serde_json",
+ "serde_stacker",
  "thiserror 2.0.21",
  "time",
  "tokio",

@@ -144,11 +144,7 @@ fn decode_boundary_draft(document: &Arc<RawValue>) -> Option<SessionBoundaryDraf
 }
 
 fn decode_document<T: for<'de> Deserialize<'de>>(document: &Arc<RawValue>) -> Option<T> {
-    let mut deserializer = serde_json::Deserializer::from_str(document.get());
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(&mut deserializer).ok()?;
-    deserializer.end().ok()?;
-    Some(value)
+    pi_core::json::deserialize_unbounded_str(document.get()).ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

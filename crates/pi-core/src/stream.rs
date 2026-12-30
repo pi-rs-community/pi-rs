@@ -323,9 +323,5 @@ impl<'de> Deserialize<'de> for StreamEvent {
 }
 
 fn from_raw<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Result<T, serde_json::Error> {
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    let value = T::deserialize(&mut de)?;
-    de.end()?;
-    Ok(value)
+    crate::json::deserialize_unbounded_str(raw.get())
 }

@@ -1191,15 +1191,17 @@ fn try_decode_fast_record(line: &[u8]) -> Option<SessionMutation> {
             }
             Ok(None) => return None,
             Err(error) if is_recursion_limit_error(&error) => {
-                let mut deserializer = serde_json::Deserializer::from_slice(line);
-                deserializer.disable_recursion_limit();
-                let parsed = serde::de::Deserializer::deserialize_map(
-                    serde_stacker::Deserializer::new(&mut deserializer),
-                    FastRecordVisitor,
-                )
-                .ok()??;
-                deserializer.end().ok()?;
-                parsed
+                struct FastRecord(Option<SessionMutation>);
+                impl<'de> Deserialize<'de> for FastRecord {
+                    fn deserialize<D: serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> Result<Self, D::Error> {
+                        deserializer.deserialize_map(FastRecordVisitor).map(Self)
+                    }
+                }
+                pi_core::json::deserialize_unbounded_slice::<FastRecord>(line)
+                    .ok()?
+                    .0?
             }
             Err(_) => return None,
         };
@@ -1341,15 +1343,19 @@ fn try_decode_fast_message_entry(line: &[u8]) -> Option<SessionMutation> {
         }
         Ok(None) => return None,
         Err(error) if is_recursion_limit_error(&error) => {
-            let mut deserializer = serde_json::Deserializer::from_slice(line);
-            deserializer.disable_recursion_limit();
-            let parsed = serde::de::Deserializer::deserialize_map(
-                serde_stacker::Deserializer::new(&mut deserializer),
-                FastMessageEntryVisitor,
-            )
-            .ok()??;
-            deserializer.end().ok()?;
-            parsed
+            struct FastMessageEntry(Option<SessionMutation>);
+            impl<'de> Deserialize<'de> for FastMessageEntry {
+                fn deserialize<D: serde::Deserializer<'de>>(
+                    deserializer: D,
+                ) -> Result<Self, D::Error> {
+                    deserializer
+                        .deserialize_map(FastMessageEntryVisitor)
+                        .map(Self)
+                }
+            }
+            pi_core::json::deserialize_unbounded_slice::<FastMessageEntry>(line)
+                .ok()?
+                .0?
         }
         Err(_) => return None,
     };
@@ -1386,11 +1392,7 @@ where
             Ok(value)
         }
         Err(error) if is_recursion_limit_error(&error) => {
-            let mut deserializer = serde_json::Deserializer::from_slice(line);
-            deserializer.disable_recursion_limit();
-            let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
-            deserializer.end()?;
-            Ok(value)
+            pi_core::json::deserialize_unbounded_slice(line)
         }
         Err(error) => Err(error),
     }
@@ -2100,5 +2102,63 @@ mod tests {
             .unwrap()
             .into_state();
         assert_eq!(state.sequence(), 1);
+    }
+
+    #[test]
+    fn jsonl_codec_enforces_max_json_depth_on_2mib_stack() {
+        std::thread::Builder::new()
+            .name("codec-depth-cap".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let hdr_line = String::from_utf8(encode_header_line(&header()).unwrap()).unwrap();
+
+                let valid_nested = format!("{}0{}", "[".repeat(512), "]".repeat(512));
+                let valid_line = format!(
+                    "{{\"kind\":\"entry\",\"id\":\"e1\",\"seq\":1,\"parentId\":null,\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"custom\",\"customType\":\"deep\",\"data\":{valid_nested}}}\n"
+                );
+                assert!(
+                    decode_jsonl_bytes(Arc::from(format!("{hdr_line}{valid_line}").into_bytes()))
+                        .is_ok()
+                );
+
+                let valid_fast_msg = format!(
+                    "{{\"kind\":\"entry\",\"id\":\"e2\",\"seq\":1,\"parentId\":null,\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}],\"timestamp\":1,\"extra\":{valid_nested}}}}}\n"
+                );
+                assert!(try_decode_fast_message_entry(valid_fast_msg.trim_end().as_bytes()).is_some());
+                assert!(
+                    decode_jsonl_bytes(Arc::from(
+                        format!("{hdr_line}{valid_fast_msg}").into_bytes()
+                    ))
+                    .is_ok()
+                );
+
+                let excessive_nested = format!("{}0{}", "[".repeat(2_500), "]".repeat(2_500));
+                let excessive_entry = format!(
+                    "{{\"kind\":\"entry\",\"id\":\"e3\",\"seq\":1,\"parentId\":null,\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}],\"timestamp\":1,\"extra\":{excessive_nested}}}}}\n"
+                );
+                assert!(
+                    try_decode_fast_message_entry(excessive_entry.trim_end().as_bytes()).is_none()
+                );
+                assert!(
+                    decode_jsonl_bytes(Arc::from(
+                        format!("{hdr_line}{excessive_entry}").into_bytes()
+                    ))
+                    .is_err()
+                );
+
+                let excessive_record = format!(
+                    "{{\"kind\":\"record\",\"id\":\"tool-1\",\"seq\":1,\"lane\":\"main\",\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"tool_started\",\"runId\":\"run-1\",\"assistantEntryId\":\"a1\",\"toolIndex\":0,\"toolCallId\":\"c1\",\"toolName\":\"read\",\"effectiveArgs\":{excessive_nested},\"resultEntryId\":\"r1\",\"replay\":\"safe\"}}\n"
+                );
+                assert!(try_decode_fast_record(excessive_record.trim_end().as_bytes()).is_none());
+                assert!(
+                    decode_jsonl_bytes(Arc::from(
+                        format!("{hdr_line}{excessive_record}").into_bytes()
+                    ))
+                    .is_err()
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

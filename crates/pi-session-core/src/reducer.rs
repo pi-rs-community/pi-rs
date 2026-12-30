@@ -2219,7 +2219,16 @@ mod tests {
 
     #[test]
     fn reducer_owned_deep_raw_values_are_stack_safe() {
-        let raw_depth = 100_000;
+        let excessive_depth = 100_000;
+        let mut rejected = String::with_capacity(excessive_depth * 2 + 10);
+        rejected.push_str("{\"deep\":");
+        rejected.extend(std::iter::repeat_n('[', excessive_depth));
+        rejected.push('0');
+        rejected.extend(std::iter::repeat_n(']', excessive_depth));
+        rejected.push('}');
+        assert!(pi_core::json::parse_raw_value(rejected.as_bytes()).is_err());
+
+        let raw_depth = pi_core::json::MAX_JSON_DEPTH - 1;
         let valid_depth = 512;
         let mut resume = String::with_capacity(raw_depth * 2 + 10);
         resume.push_str("{\"deep\":");

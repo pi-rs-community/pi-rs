@@ -129,11 +129,7 @@ impl<'de> Deserialize<'de> for OrderedRawMap {
 }
 
 fn parse_ordered_map(raw: &RawValue) -> Option<OrderedRawMap> {
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    let map = OrderedRawMap::deserialize(&mut deserializer).ok()?;
-    deserializer.end().ok()?;
-    Some(map)
+    pi_core::json::deserialize_unbounded_str(raw.get()).ok()
 }
 
 #[derive(Debug, Clone)]

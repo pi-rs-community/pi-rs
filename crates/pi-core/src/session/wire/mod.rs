@@ -30,11 +30,7 @@ fn parse_session_raw(bytes: &[u8]) -> Result<Arc<RawValue>, SessionWireError> {
 }
 
 fn deserialize_raw<T: DeserializeOwned>(raw: &RawValue) -> Result<T, SessionWireError> {
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    let value = T::deserialize(&mut de).map_err(invalid_json_payload)?;
-    de.end().map_err(invalid_json_payload)?;
-    Ok(value)
+    crate::json::deserialize_unbounded_str(raw.get()).map_err(invalid_json_payload)
 }
 
 fn serialize_raw<T: ?Sized + Serialize>(value: &T) -> Result<Arc<RawValue>, SessionWireError> {
@@ -182,11 +178,8 @@ impl AgentMessage {
             .get(range)
             .ok_or_else(|| SessionWireError::InvalidPayload("invalid shared JSON range".into()))?;
         let text = std::str::from_utf8(bytes).map_err(invalid_json_payload)?;
-        let mut de = serde_json::Deserializer::from_str(text);
-        de.disable_recursion_limit();
         let borrowed: &RawValue =
-            Deserialize::deserialize(&mut de).map_err(invalid_json_payload)?;
-        de.end().map_err(invalid_json_payload)?;
+            crate::json::deserialize_unbounded_str(text).map_err(invalid_json_payload)?;
         Self::from_raw_value(borrowed, None)
     }
 
@@ -371,12 +364,8 @@ fn collect_raw_object_members(raw: &RawValue) -> Result<Vec<RawObjectMember>, Se
         }
     }
 
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    let members = serde::de::Deserializer::deserialize_map(&mut de, MembersVisitor)
-        .map_err(invalid_json_payload)?;
-    de.end().map_err(invalid_json_payload)?;
-    Ok(members)
+    crate::json::deserialize_map_unbounded_str(raw.get(), MembersVisitor)
+        .map_err(invalid_json_payload)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1059,12 +1048,8 @@ pub fn raw_has_unknown_entry_keys(
         }
     }
 
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    let has_unknown = serde::de::Deserializer::deserialize_map(&mut de, UnknownKeyVisitor(entry))
-        .map_err(invalid_json_payload)?;
-    de.end().map_err(invalid_json_payload)?;
-    Ok(has_unknown)
+    crate::json::deserialize_map_unbounded_str(raw.get(), UnknownKeyVisitor(entry))
+        .map_err(invalid_json_payload)
 }
 
 impl SessionRecord {

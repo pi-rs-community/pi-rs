@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pi_core::json::parse_raw_value;
+use pi_core::json::{MAX_JSON_DEPTH, parse_raw_value};
 use pi_core::session::{
     AgentMessage, ContextEditEntry, ContextEditReplacement, ModelChangeEntry,
     ProjectedSessionEntry, ProvisionedEntry, SessionEntry, SessionRecord,
@@ -188,7 +188,7 @@ fn shared_custom_provider_projection_accepts_deep_raw_arguments() {
             assert!(matches!(accepted.into_provider_message(), Message::User(_)));
             drop(accepted_owner);
 
-            let deeper = custom_tool_message(4_096);
+            let deeper = custom_tool_message(MAX_JSON_DEPTH - 4);
             let deeper_owner = deeper.clone();
             let Message::Custom(shared) = &deeper else {
                 panic!("the fixture must be custom");
@@ -210,7 +210,8 @@ fn custom_message_to_agent_conversion_accepts_deep_raw_arguments() {
             let accepted = AgentMessage::from_message(custom_tool_message(509)).unwrap();
             assert_eq!(accepted.role(), "custom");
 
-            let deeper = AgentMessage::from_message(custom_tool_message(4_096)).unwrap();
+            let deeper =
+                AgentMessage::from_message(custom_tool_message(MAX_JSON_DEPTH - 4)).unwrap();
             assert_eq!(deeper.role(), "custom");
         })
         .unwrap()
@@ -227,7 +228,7 @@ fn borrowed_custom_content_clone_is_depth_independent_for_raw_arguments() {
                 ToolCall::new("accepted", "depth", nested_document(510)),
             )]);
             let deeper = CustomMessageContent::Blocks(vec![ContentBlock::tool_call(
-                ToolCall::new("deeper", "depth", nested_document(4_096)),
+                ToolCall::new("deeper", "depth", nested_document(MAX_JSON_DEPTH)),
             )]);
 
             let blocks = accepted.to_blocks();

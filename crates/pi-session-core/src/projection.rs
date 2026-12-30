@@ -765,11 +765,7 @@ fn custom_message_projection(value: &RawValue) -> Option<CustomMessageProjection
 }
 
 fn deserialize_projection_field<T: DeserializeOwned>(value: &RawValue) -> Option<T> {
-    let mut deserializer = serde_json::Deserializer::from_str(value.get());
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(&mut deserializer).ok()?;
-    deserializer.end().ok()?;
-    Some(value)
+    pi_core::json::deserialize_unbounded_str(value.get()).ok()
 }
 
 fn validate_projector_message(message: &AgentMessage) -> Result<(), HistoryError> {

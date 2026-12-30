@@ -82,18 +82,19 @@ impl Message {
         raw: &RawValue,
         raw_content_sentinel: &str,
     ) -> Result<StandardWireDecoded, serde_json::Error> {
-        let mut de = serde_json::Deserializer::from_str(raw.get());
-        de.disable_recursion_limit();
         let mut decoded = match role {
-            "user" => serde::de::Deserializer::deserialize_map(&mut de, StandardUserWireVisitor)?,
+            "user" => {
+                crate::json::deserialize_map_unbounded_str(raw.get(), StandardUserWireVisitor)?
+            }
             "assistant" => {
-                serde::de::Deserializer::deserialize_map(&mut de, StandardAssistantWireVisitor)?
+                crate::json::deserialize_map_unbounded_str(raw.get(), StandardAssistantWireVisitor)?
             }
-            "toolResult" => {
-                serde::de::Deserializer::deserialize_map(&mut de, StandardToolResultWireVisitor)?
-            }
+            "toolResult" => crate::json::deserialize_map_unbounded_str(
+                raw.get(),
+                StandardToolResultWireVisitor,
+            )?,
             "system" => {
-                serde::de::Deserializer::deserialize_map(&mut de, StandardSystemWireVisitor)?
+                crate::json::deserialize_map_unbounded_str(raw.get(), StandardSystemWireVisitor)?
             }
             _ => {
                 return Err(serde_json::Error::io(std::io::Error::new(
@@ -102,7 +103,6 @@ impl Message {
                 )));
             }
         };
-        de.end()?;
         if decoded.content_has_unknown_keys
             && let Some(raw_content) = extract_raw_content_field(raw)?
         {
@@ -1333,12 +1333,7 @@ fn parse_pi_rs_wire(raw: &RawValue) -> (Option<Box<str>>, bool) {
             Ok((display_text, has_extra))
         }
     }
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    match serde::de::Deserializer::deserialize_map(&mut de, PiRsWireVisitor) {
-        Ok(result) if de.end().is_ok() => result,
-        _ => (None, true),
-    }
+    crate::json::deserialize_map_unbounded_str(raw.get(), PiRsWireVisitor).unwrap_or((None, true))
 }
 
 struct CostF64TrackSeed<'a>(&'a mut bool);
@@ -2059,11 +2054,7 @@ fn extract_raw_content_field(raw: &RawValue) -> Result<Option<Box<RawValue>>, se
             Ok(found)
         }
     }
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    let result = serde::de::Deserializer::deserialize_map(&mut de, ContentFieldVisitor)?;
-    de.end()?;
-    Ok(result)
+    crate::json::deserialize_map_unbounded_str(raw.get(), ContentFieldVisitor)
 }
 
 /// Semantic phase of an assistant text block: interim pre-tool commentary vs.
@@ -2228,11 +2219,7 @@ where
 }
 
 fn deserialize_raw<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Result<T, serde_json::Error> {
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    let value = T::deserialize(&mut de)?;
-    de.end()?;
-    Ok(value)
+    crate::json::deserialize_unbounded_str(raw.get())
 }
 
 #[cfg(test)]

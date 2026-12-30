@@ -420,14 +420,8 @@ fn deserialize_raw_value<T: DeserializeOwned>(
     value: &RawValue,
     description: &str,
 ) -> Result<T, HistoryError> {
-    let mut deserializer = serde_json::Deserializer::from_str(value.get());
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))
-        .map_err(|error| HistoryError::InvalidPayload(format!("invalid {description}: {error}")))?;
-    deserializer
-        .end()
-        .map_err(|error| HistoryError::InvalidPayload(format!("invalid {description}: {error}")))?;
-    Ok(value)
+    pi_core::json::deserialize_unbounded_str(value.get())
+        .map_err(|error| HistoryError::InvalidPayload(format!("invalid {description}: {error}")))
 }
 
 fn serialize_raw_value<T: Serialize + ?Sized>(

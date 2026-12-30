@@ -16,9 +16,5 @@ pub(crate) fn root_u64(document: &Arc<RawValue>) -> Result<u64, serde_json::Erro
 }
 
 fn parse_scalar<T: DeserializeOwned>(document: &RawValue) -> Result<T, serde_json::Error> {
-    let mut deserializer = serde_json::Deserializer::from_str(document.get());
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(value)
+    pi_core::json::deserialize_unbounded_str(document.get())
 }

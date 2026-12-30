@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use pi_core::json::parse_raw_value;
+use pi_core::session::{CustomEntry, SessionEntry, SessionRecord, SharedSessionRecord};
 use pi_plugin::{
     SessionBoundaryDraft, SessionBoundaryDraftView, SessionEntryKind, SessionEntryView,
     SessionSnapshot, SessionTreeWireNode,
 };
-use pi_core::json::parse_raw_value;
-use pi_core::session::{CustomEntry, SessionEntry, SessionRecord, SharedSessionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -51,11 +51,7 @@ fn serialize_raw(value: &impl Serialize) -> Arc<RawValue> {
 }
 
 fn deserialize_raw<T: for<'de> Deserialize<'de>>(raw: &RawValue) -> T {
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(&mut deserializer).expect("fixture must deserialize");
-    deserializer.end().expect("fixture must consume its root");
-    value
+    pi_core::json::deserialize_unbounded_str(raw.get()).expect("fixture must deserialize")
 }
 
 fn assert_nested_leaf(value: &RawValue, depth: usize) {

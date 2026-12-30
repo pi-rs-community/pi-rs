@@ -281,156 +281,6 @@ impl ModelSpec {
     }
 }
 
-#[cfg(test)]
-mod cost_tests {
-    use super::*;
-
-    fn cost() -> ModelCost {
-        ModelCost {
-            input: 1.0,
-            output: 2.0,
-            cache_read: 0.25,
-            cache_write: 1.25,
-            image_output: None,
-            tiers: vec![
-                ModelCostTier {
-                    input_tokens_above: 100,
-                    input: 3.0,
-                    output: 4.0,
-                    cache_read: 0.5,
-                    cache_write: 3.75,
-                },
-                ModelCostTier {
-                    input_tokens_above: 200,
-                    input: 5.0,
-                    output: 6.0,
-                    cache_read: 1.0,
-                    cache_write: 6.25,
-                },
-            ],
-        }
-    }
-
-    #[test]
-    fn input_limits_are_optional_and_round_trip_with_pi_field_names() {
-        let model = ModelSpec::new("test", "test", "Test", "test");
-        let mut value = serde_json::to_value(&model).unwrap();
-        assert!(value.get("inputLimits").is_none());
-        assert_eq!(
-            serde_json::from_value::<ModelSpec>(value.clone()).unwrap(),
-            model
-        );
-        let limits = serde_json::json!({
-            "maxRequestBytes": 20_000_000,
-            "images": {"maxPerMessage": 10, "maxPerRequest": 50,
-                "resize": {"maxWidth": 1568, "maxHeight": 1568, "maxBytes": 4_000_000, "jpegQuality": 85}}
-        });
-        value["inputLimits"] = limits.clone();
-        let model: ModelSpec = serde_json::from_value(value).unwrap();
-        assert_eq!(
-            model
-                .input_limits
-                .as_ref()
-                .unwrap()
-                .images
-                .unwrap()
-                .resize
-                .unwrap()
-                .max_width,
-            Some(1568)
-        );
-        assert_eq!(serde_json::to_value(model).unwrap()["inputLimits"], limits);
-    }
-
-    #[test]
-    fn cost_tiers_use_total_input_strictly_above_the_highest_threshold() {
-        let exactly = Usage {
-            input: 50,
-            cache_read: 25,
-            cache_write: 25,
-            output: 10,
-            ..Usage::default()
-        };
-        let above = Usage {
-            input: 51,
-            ..exactly.clone()
-        };
-        let highest = Usage {
-            input: 151,
-            ..exactly.clone()
-        };
-
-        assert_eq!(cost().calculate(&exactly).input, 0.000_05);
-        assert_eq!(cost().calculate(&above).input, 0.000_153);
-        assert_eq!(cost().calculate(&highest).input, 0.000_755);
-    }
-
-    #[test]
-    fn one_hour_cache_writes_use_twice_the_selected_input_rate() {
-        let usage = Usage {
-            input: 100,
-            output: 20,
-            cache_read: 40,
-            cache_write: 80,
-            cache_write_1h: Some(30),
-            ..Usage::default()
-        };
-        let calculated = cost().calculate(&usage);
-
-        assert_eq!(calculated.input, 0.000_5);
-        assert_eq!(calculated.output, 0.000_12);
-        assert_eq!(calculated.cache_read, 0.000_04);
-        assert_eq!(calculated.cache_write, 0.000_612_5);
-        assert_eq!(calculated.total, 0.001_272_5);
-    }
-
-    #[test]
-    fn image_output_pricing_splits_image_and_text_tokens_with_full_output_fallback() {
-        let mut model_cost = cost();
-        model_cost.image_output = Some(10.0);
-        let split = model_cost.calculate(&Usage {
-            output: 100,
-            image_output: Some(30),
-            ..Usage::default()
-        });
-        assert!((split.output - (70.0 * 2.0 + 30.0 * 10.0) / 1_000_000.0).abs() < 1e-12);
-        let unsplit = model_cost.calculate(&Usage {
-            output: 100,
-            ..Usage::default()
-        });
-        assert!((unsplit.output - (100.0 * 10.0) / 1_000_000.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn thinking_support_uses_reasoning_and_explicit_extended_levels() {
-        let mut model = ModelSpec::new("test", "reasoning", "Reasoning", "test");
-        assert!(model.supports_thinking_level(ThinkingLevel::Off));
-        assert!(!model.supports_thinking_level(ThinkingLevel::Low));
-        assert_eq!(model.supported_thinking_levels(), vec![ThinkingLevel::Off]);
-        assert_eq!(
-            model.clamp_thinking_level(ThinkingLevel::High),
-            ThinkingLevel::Off
-        );
-
-        model.reasoning = true;
-        assert!(model.supports_thinking_level(ThinkingLevel::Low));
-        assert!(!model.supports_thinking_level(ThinkingLevel::Max));
-        model
-            .thinking_level_map
-            .insert("max".to_string(), Some("max".to_string()));
-        assert!(model.supports_thinking_level(ThinkingLevel::Max));
-        model.thinking_level_map.insert("off".to_string(), None);
-        assert!(!model.supports_thinking_level(ThinkingLevel::Off));
-        model.thinking_level_map.insert("minimal".to_string(), None);
-        model.thinking_level_map.insert("low".to_string(), None);
-        model.thinking_level_map.insert("medium".to_string(), None);
-        assert_eq!(
-            model.clamp_thinking_level(ThinkingLevel::Low),
-            ThinkingLevel::High
-        );
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum StopReason {
@@ -632,5 +482,155 @@ fn option_nested_document_map_eq(
         }
         (None, None) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    fn cost() -> ModelCost {
+        ModelCost {
+            input: 1.0,
+            output: 2.0,
+            cache_read: 0.25,
+            cache_write: 1.25,
+            image_output: None,
+            tiers: vec![
+                ModelCostTier {
+                    input_tokens_above: 100,
+                    input: 3.0,
+                    output: 4.0,
+                    cache_read: 0.5,
+                    cache_write: 3.75,
+                },
+                ModelCostTier {
+                    input_tokens_above: 200,
+                    input: 5.0,
+                    output: 6.0,
+                    cache_read: 1.0,
+                    cache_write: 6.25,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn input_limits_are_optional_and_round_trip_with_pi_field_names() {
+        let model = ModelSpec::new("test", "test", "Test", "test");
+        let mut value = serde_json::to_value(&model).unwrap();
+        assert!(value.get("inputLimits").is_none());
+        assert_eq!(
+            serde_json::from_value::<ModelSpec>(value.clone()).unwrap(),
+            model
+        );
+        let limits = serde_json::json!({
+            "maxRequestBytes": 20_000_000,
+            "images": {"maxPerMessage": 10, "maxPerRequest": 50,
+                "resize": {"maxWidth": 1568, "maxHeight": 1568, "maxBytes": 4_000_000, "jpegQuality": 85}}
+        });
+        value["inputLimits"] = limits.clone();
+        let model: ModelSpec = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            model
+                .input_limits
+                .as_ref()
+                .unwrap()
+                .images
+                .unwrap()
+                .resize
+                .unwrap()
+                .max_width,
+            Some(1568)
+        );
+        assert_eq!(serde_json::to_value(model).unwrap()["inputLimits"], limits);
+    }
+
+    #[test]
+    fn cost_tiers_use_total_input_strictly_above_the_highest_threshold() {
+        let exactly = Usage {
+            input: 50,
+            cache_read: 25,
+            cache_write: 25,
+            output: 10,
+            ..Usage::default()
+        };
+        let above = Usage {
+            input: 51,
+            ..exactly.clone()
+        };
+        let highest = Usage {
+            input: 151,
+            ..exactly.clone()
+        };
+
+        assert_eq!(cost().calculate(&exactly).input, 0.000_05);
+        assert_eq!(cost().calculate(&above).input, 0.000_153);
+        assert_eq!(cost().calculate(&highest).input, 0.000_755);
+    }
+
+    #[test]
+    fn one_hour_cache_writes_use_twice_the_selected_input_rate() {
+        let usage = Usage {
+            input: 100,
+            output: 20,
+            cache_read: 40,
+            cache_write: 80,
+            cache_write_1h: Some(30),
+            ..Usage::default()
+        };
+        let calculated = cost().calculate(&usage);
+
+        assert_eq!(calculated.input, 0.000_5);
+        assert_eq!(calculated.output, 0.000_12);
+        assert_eq!(calculated.cache_read, 0.000_04);
+        assert_eq!(calculated.cache_write, 0.000_612_5);
+        assert_eq!(calculated.total, 0.001_272_5);
+    }
+
+    #[test]
+    fn image_output_pricing_splits_image_and_text_tokens_with_full_output_fallback() {
+        let mut model_cost = cost();
+        model_cost.image_output = Some(10.0);
+        let split = model_cost.calculate(&Usage {
+            output: 100,
+            image_output: Some(30),
+            ..Usage::default()
+        });
+        assert!((split.output - (70.0 * 2.0 + 30.0 * 10.0) / 1_000_000.0).abs() < 1e-12);
+        let unsplit = model_cost.calculate(&Usage {
+            output: 100,
+            ..Usage::default()
+        });
+        assert!((unsplit.output - (100.0 * 10.0) / 1_000_000.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn thinking_support_uses_reasoning_and_explicit_extended_levels() {
+        let mut model = ModelSpec::new("test", "reasoning", "Reasoning", "test");
+        assert!(model.supports_thinking_level(ThinkingLevel::Off));
+        assert!(!model.supports_thinking_level(ThinkingLevel::Low));
+        assert_eq!(model.supported_thinking_levels(), vec![ThinkingLevel::Off]);
+        assert_eq!(
+            model.clamp_thinking_level(ThinkingLevel::High),
+            ThinkingLevel::Off
+        );
+
+        model.reasoning = true;
+        assert!(model.supports_thinking_level(ThinkingLevel::Low));
+        assert!(!model.supports_thinking_level(ThinkingLevel::Max));
+        model
+            .thinking_level_map
+            .insert("max".to_string(), Some("max".to_string()));
+        assert!(model.supports_thinking_level(ThinkingLevel::Max));
+        model.thinking_level_map.insert("off".to_string(), None);
+        assert!(!model.supports_thinking_level(ThinkingLevel::Off));
+        model.thinking_level_map.insert("minimal".to_string(), None);
+        model.thinking_level_map.insert("low".to_string(), None);
+        model.thinking_level_map.insert("medium".to_string(), None);
+        assert_eq!(
+            model.clamp_thinking_level(ThinkingLevel::Low),
+            ThinkingLevel::High
+        );
     }
 }

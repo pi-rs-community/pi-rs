@@ -48,14 +48,8 @@ struct Snapshot<'a> {
 }
 
 fn deserialize_raw<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Result<T, HistoryError> {
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(&mut deserializer)
-        .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
-    deserializer
-        .end()
-        .map_err(|error| HistoryError::InvalidPayload(error.to_string()))?;
-    Ok(value)
+    pi_core::json::deserialize_unbounded_str(raw.get())
+        .map_err(|error| HistoryError::InvalidPayload(error.to_string()))
 }
 
 fn tool_deltas(message: &AgentMessage) -> Result<RawToolDeltas, HistoryError> {
