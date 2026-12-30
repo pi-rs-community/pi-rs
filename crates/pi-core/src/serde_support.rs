@@ -57,24 +57,19 @@ pub mod ordered_sections {
 pub mod iso_timestamp_ms {
     use std::fmt;
 
+    use jiff::Timestamp;
+    use jiff::civil::{Date, Time};
+    use jiff::tz::Offset;
     use serde::de::Visitor;
     use serde::{Deserializer, Serializer};
-    use time::format_description::well_known::Rfc3339;
-    use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
     pub fn serialize<S>(timestamp_ms: &i64, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let timestamp = OffsetDateTime::from_unix_timestamp_nanos(
-            i128::from(*timestamp_ms).saturating_mul(1_000_000),
-        )
-        .map_err(serde::ser::Error::custom)?;
-        serializer.serialize_str(
-            &timestamp
-                .format(&Rfc3339)
-                .map_err(serde::ser::Error::custom)?,
-        )
+        let timestamp =
+            Timestamp::from_millisecond(*timestamp_ms).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&timestamp.to_string())
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<i64, D::Error>
@@ -123,10 +118,10 @@ pub mod iso_timestamp_ms {
         if let Some(timestamp) = parse_canonical_utc_ms(value) {
             return Ok(timestamp);
         }
-        let timestamp =
-            OffsetDateTime::parse(value, &Rfc3339).map_err(|error| error.to_string())?;
-        i64::try_from(timestamp.unix_timestamp_nanos() / 1_000_000)
-            .map_err(|error| error.to_string())
+        let timestamp: Timestamp = value
+            .parse()
+            .map_err(|error: jiff::Error| error.to_string())?;
+        Ok(timestamp.as_millisecond())
     }
 
     fn parse_canonical_utc_ms(value: &str) -> Option<i64> {
@@ -144,17 +139,17 @@ pub mod iso_timestamp_ms {
         {
             return None;
         }
-        let year = i32::try_from(decimal(bytes, 0, 4)?).ok()?;
-        let month = Month::try_from(u8::try_from(decimal(bytes, 5, 2)?).ok()?).ok()?;
-        let day = u8::try_from(decimal(bytes, 8, 2)?).ok()?;
-        let hour = u8::try_from(decimal(bytes, 11, 2)?).ok()?;
-        let minute = u8::try_from(decimal(bytes, 14, 2)?).ok()?;
-        let second = u8::try_from(decimal(bytes, 17, 2)?).ok()?;
-        let millisecond = u16::try_from(fractional).ok()?;
-        let date = Date::from_calendar_date(year, month, day).ok()?;
-        let time = Time::from_hms_milli(hour, minute, second, millisecond).ok()?;
-        let timestamp = PrimitiveDateTime::new(date, time).assume_utc();
-        i64::try_from(timestamp.unix_timestamp_nanos() / 1_000_000).ok()
+        let year = i16::try_from(decimal(bytes, 0, 4)?).ok()?;
+        let month = i8::try_from(decimal(bytes, 5, 2)?).ok()?;
+        let day = i8::try_from(decimal(bytes, 8, 2)?).ok()?;
+        let hour = i8::try_from(decimal(bytes, 11, 2)?).ok()?;
+        let minute = i8::try_from(decimal(bytes, 14, 2)?).ok()?;
+        let second = i8::try_from(decimal(bytes, 17, 2)?).ok()?;
+        let nanosecond = i32::try_from(fractional).ok()?.checked_mul(1_000_000)?;
+        let date = Date::new(year, month, day).ok()?;
+        let time = Time::new(hour, minute, second, nanosecond).ok()?;
+        let timestamp = Offset::UTC.to_timestamp(date.to_datetime(time)).ok()?;
+        Some(timestamp.as_millisecond())
     }
 
     fn decimal(bytes: &[u8], start: usize, len: usize) -> Option<u32> {

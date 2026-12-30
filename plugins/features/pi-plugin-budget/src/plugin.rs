@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use pi_core::{PluginId, RunId};
 use pi_plugin::{
     AgentPluginContext, BoundaryResult, InputContext, InputEvent, InputPatch, MessageEndEvent,
     MessageEndPatch, Plugin, PluginError, PrepareContext, PrepareResult, RegisterContext,
@@ -8,7 +9,6 @@ use pi_plugin::{
     SessionBeforeTreeResult, SessionCompactEvent, SessionPluginContext, SessionStartEvent,
     SessionTreeEvent, TurnEndEvent, TurnStartEvent,
 };
-use pi_core::{PluginId, RunId};
 use serde::{Deserialize, Serialize};
 
 use crate::BUDGET_PLUGIN_ID;
@@ -102,12 +102,10 @@ impl Plugin for BudgetPlugin {
             let active_provider = active_provider_from_models(&context.models);
             let text = self.service.footer_status_text(active_provider.as_deref());
             if text.is_some() || event.reason == pi_plugin::SessionStartReason::Reload {
-                let _ = context
-                    .ui
-                    .notification(pi_plugin::UiNotification::Status {
-                        key: "budget".into(),
-                        text,
-                    });
+                let _ = context.ui.notification(pi_plugin::UiNotification::Status {
+                    key: "budget".into(),
+                    text,
+                });
             }
         }
         Ok(())
@@ -238,9 +236,7 @@ impl Plugin for BudgetPlugin {
                         &assistant.usage,
                     );
                     for warning in outcome.warnings {
-                        let _ = context
-                            .ui
-                            .notify(pi_plugin::NoticeLevel::Warning, warning);
+                        let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, warning);
                     }
                     self.push_raw_tui_status(&context.ui, outcome.footer_status);
                 }
@@ -261,9 +257,7 @@ impl Plugin for BudgetPlugin {
                         usage,
                     );
                     for warning in outcome.warnings {
-                        let _ = context
-                            .ui
-                            .notify(pi_plugin::NoticeLevel::Warning, warning);
+                        let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, warning);
                     }
                     self.push_raw_tui_status(&context.ui, outcome.footer_status);
                 }
@@ -310,9 +304,7 @@ impl Plugin for BudgetPlugin {
                 usage,
             );
             for warning in outcome.warnings {
-                let _ = context
-                    .ui
-                    .notify(pi_plugin::NoticeLevel::Warning, warning);
+                let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, warning);
             }
             self.push_raw_tui_status(&context.ui, outcome.footer_status);
         }
@@ -359,9 +351,7 @@ impl Plugin for BudgetPlugin {
                 usage,
             );
             for warning in outcome.warnings {
-                let _ = context
-                    .ui
-                    .notify(pi_plugin::NoticeLevel::Warning, warning);
+                let _ = context.ui.notify(pi_plugin::NoticeLevel::Warning, warning);
             }
             self.push_raw_tui_status(&context.ui, outcome.footer_status);
         }
@@ -443,13 +433,13 @@ fn check_request_from_models(
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use jiff::Timestamp;
     use pi_agent::PiRuntime;
-    use pi_plugin::{NoticeLevel, PresentationMode, UiNotification};
     use pi_core::{
         ContentBlock, Message, ResponseMetadata, StopReason, StreamEvent, ToolCallId, Usage,
         UsageCost,
     };
+    use pi_plugin::{NoticeLevel, PresentationMode, UiNotification};
     use pi_session::{
         PiPluginContext, PluginContextBinding, PluginUiBridge, PromptOutcome, Session,
         SessionIdentity, SessionOptions,
@@ -463,9 +453,7 @@ mod tests {
     use crate::subscription::StaticSubscriptionClassifier;
 
     fn ts(rfc3339: &str) -> i64 {
-        DateTime::parse_from_rfc3339(rfc3339)
-            .unwrap()
-            .timestamp_millis()
+        rfc3339.parse::<Timestamp>().unwrap().as_millisecond()
     }
 
     #[derive(Default)]

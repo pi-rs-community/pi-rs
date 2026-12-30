@@ -18,7 +18,7 @@ hermes = [
 [dependencies]
 async-trait.workspace = true
 base64 = { workspace = true, optional = true }
-chrono = "0.4.45"
+jiff.workspace = true
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-plugin-skills = { workspace = true, optional = true }

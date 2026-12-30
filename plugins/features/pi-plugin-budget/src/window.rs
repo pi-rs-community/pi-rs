@@ -1,11 +1,22 @@
-use chrono::{DateTime, Datelike, Days, Local, LocalResult, Months, NaiveDate, TimeZone, Utc};
+use jiff::civil::Date;
+use jiff::tz::{AmbiguousOffset, Offset, TimeZone};
+use jiff::{Span, Timestamp, Unit};
 
 use crate::config::{BudgetRule, WindowRule};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetTimezone {
     Local,
-    Iana(chrono_tz::Tz),
+    Iana(TimeZone),
+}
+
+impl BudgetTimezone {
+    fn to_time_zone(&self) -> TimeZone {
+        match self {
+            Self::Local => TimeZone::system(),
+            Self::Iana(tz) => tz.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,8 +49,7 @@ pub fn resolve_timezone(timezone: Option<&str>) -> Result<BudgetTimezone, String
             if trimmed.is_empty() {
                 return Err("timezone must not be empty when specified".to_string());
             }
-            trimmed
-                .parse::<chrono_tz::Tz>()
+            TimeZone::get(trimmed)
                 .map(BudgetTimezone::Iana)
                 .map_err(|_| format!("unknown IANA timezone '{trimmed}'"))
         }
@@ -48,7 +58,7 @@ pub fn resolve_timezone(timezone: Option<&str>) -> Result<BudgetTimezone, String
 
 pub fn resolve_rule_cycle(
     rule: &BudgetRule,
-    tz: BudgetTimezone,
+    tz: &BudgetTimezone,
     now_ms: i64,
 ) -> Result<ResolvedCycle, String> {
     match (parse_date_only(&rule.start), parse_date_only(&rule.end)) {
@@ -74,20 +84,23 @@ pub fn resolve_rule_cycle(
     }
 }
 
-fn parse_date_only(raw: &str) -> Option<NaiveDate> {
+fn parse_date_only(raw: &str) -> Option<Date> {
     let trimmed = raw.trim();
-    if trimmed.len() != 10 {
+    if trimmed.len() != 10
+        || trimmed.as_bytes().get(4) != Some(&b'-')
+        || trimmed.as_bytes().get(7) != Some(&b'-')
+    {
         return None;
     }
-    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").ok()
+    trimmed.parse::<Date>().ok()
 }
 
 fn resolve_date_only_cycle(
-    start_date: NaiveDate,
-    end_date: NaiveDate,
+    start_date: Date,
+    end_date: Date,
     auto_renew: bool,
     window: Option<&WindowRule>,
-    tz: BudgetTimezone,
+    tz: &BudgetTimezone,
     now_ms: i64,
 ) -> Result<ResolvedCycle, String> {
     if start_date > end_date {
@@ -96,8 +109,8 @@ fn resolve_date_only_cycle(
         ));
     }
     let end_plus_one = end_date
-        .checked_add_days(Days::new(1))
-        .ok_or_else(|| format!("end date {end_date} overflows calendar range"))?;
+        .tomorrow()
+        .map_err(|_| format!("end date {end_date} overflows calendar range"))?;
 
     let initial_start_ms = local_midnight_ms(start_date, tz)?;
     let initial_end_excl_ms = local_midnight_ms(end_plus_one, tz)?;
@@ -132,21 +145,25 @@ fn resolve_date_only_cycle(
     }
 
     let now_date = local_date_at(now_ms, tz)?;
-    let is_calendar_month = start_date
-        .checked_add_months(Months::new(1))
-        .is_some_and(|next_month| next_month == end_plus_one);
+    let is_calendar_month =
+        checked_add_months(start_date, 1).is_some_and(|next_month| next_month == end_plus_one);
 
     let (cycle_start_date, cycle_end_excl_date, cycle_start_ms, cycle_end_excl_ms) =
         if is_calendar_month {
             resolve_calendar_month_period(start_date, now_date, now_ms, tz)?
         } else {
-            let span_days = (end_plus_one - start_date).num_days();
+            let span_days = i64::from(
+                start_date
+                    .until((Unit::Day, end_plus_one))
+                    .map_err(|_| "day span calculation overflow".to_string())?
+                    .get_days(),
+            );
             resolve_day_span_period(start_date, span_days, now_date, now_ms, tz)?
         };
 
     let inclusive_end_date = cycle_end_excl_date
-        .checked_sub_days(Days::new(1))
-        .ok_or_else(|| "cycle end date underflow".to_string())?;
+        .yesterday()
+        .map_err(|_| "cycle end date underflow".to_string())?;
 
     Ok(ResolvedCycle::Active(build_active_cycle(
         cycle_start_ms,
@@ -159,21 +176,22 @@ fn resolve_date_only_cycle(
 }
 
 fn resolve_calendar_month_period(
-    anchor_start: NaiveDate,
-    now_date: NaiveDate,
+    anchor_start: Date,
+    now_date: Date,
     now_ms: i64,
-    tz: BudgetTimezone,
-) -> Result<(NaiveDate, NaiveDate, i64, i64), String> {
-    let approx_months = (now_date.year() - anchor_start.year()) * 12
-        + (now_date.month() as i32 - anchor_start.month() as i32);
+    tz: &BudgetTimezone,
+) -> Result<(Date, Date, i64, i64), String> {
+    let approx_months = (i32::from(now_date.year()) - i32::from(anchor_start.year())) * 12
+        + (i32::from(now_date.month()) - i32::from(anchor_start.month()));
     let mut k = u32::try_from(approx_months.max(0)).unwrap_or(0);
 
     loop {
-        let start_d = anchor_start
-            .checked_add_months(Months::new(k))
+        let start_d = checked_add_months(anchor_start, k)
             .ok_or_else(|| "calendar month rollover overflow".to_string())?;
-        let end_excl_d = anchor_start
-            .checked_add_months(Months::new(k + 1))
+        let next_k = k
+            .checked_add(1)
+            .ok_or_else(|| "calendar month rollover overflow".to_string())?;
+        let end_excl_d = checked_add_months(anchor_start, next_k)
             .ok_or_else(|| "calendar month rollover overflow".to_string())?;
         let start_ms = local_midnight_ms(start_d, tz)?;
         let end_excl_ms = local_midnight_ms(end_excl_d, tz)?;
@@ -192,13 +210,17 @@ fn resolve_calendar_month_period(
 }
 
 fn resolve_day_span_period(
-    anchor_start: NaiveDate,
+    anchor_start: Date,
     span_days: i64,
-    now_date: NaiveDate,
+    now_date: Date,
     now_ms: i64,
-    tz: BudgetTimezone,
-) -> Result<(NaiveDate, NaiveDate, i64, i64), String> {
-    let elapsed_days = (now_date - anchor_start).num_days().max(0);
+    tz: &BudgetTimezone,
+) -> Result<(Date, Date, i64, i64), String> {
+    let elapsed_days = anchor_start
+        .until((Unit::Day, now_date))
+        .map(|s| i64::from(s.get_days()))
+        .unwrap_or(0)
+        .max(0);
     let mut k = u64::try_from(elapsed_days / span_days).unwrap_or(0);
     let span_u64 = u64::try_from(span_days).map_err(|_| "invalid day span".to_string())?;
 
@@ -209,11 +231,9 @@ fn resolve_day_span_period(
         let end_offset = start_offset
             .checked_add(span_u64)
             .ok_or_else(|| "day span rollover overflow".to_string())?;
-        let start_d = anchor_start
-            .checked_add_days(Days::new(start_offset))
+        let start_d = checked_add_days(anchor_start, start_offset)
             .ok_or_else(|| "day span date overflow".to_string())?;
-        let end_excl_d = anchor_start
-            .checked_add_days(Days::new(end_offset))
+        let end_excl_d = checked_add_days(anchor_start, end_offset)
             .ok_or_else(|| "day span date overflow".to_string())?;
         let start_ms = local_midnight_ms(start_d, tz)?;
         let end_excl_ms = local_midnight_ms(end_excl_d, tz)?;
@@ -231,6 +251,22 @@ fn resolve_day_span_period(
     }
 }
 
+fn checked_add_months(date: Date, months: u32) -> Option<Date> {
+    let total_months =
+        i64::from(date.year()) * 12 + i64::from(date.month() - 1) + i64::from(months);
+    let year = i16::try_from(total_months.div_euclid(12)).ok()?;
+    let month = i8::try_from(total_months.rem_euclid(12) + 1).ok()?;
+    let max_day = Date::new(year, month, 1).ok()?.days_in_month();
+    let day = date.day().min(max_day);
+    Date::new(year, month, day).ok()
+}
+
+fn checked_add_days(date: Date, days: u64) -> Option<Date> {
+    let days_i64 = i64::try_from(days).ok()?;
+    let span = Span::new().try_days(days_i64).ok()?;
+    date.checked_add(span).ok()
+}
+
 fn resolve_timestamp_cycle(
     raw_start: &str,
     raw_end: &str,
@@ -238,12 +274,12 @@ fn resolve_timestamp_cycle(
     window: Option<&WindowRule>,
     now_ms: i64,
 ) -> Result<ResolvedCycle, String> {
-    let start_dt = DateTime::parse_from_rfc3339(raw_start.trim())
+    let (start_ts, offset) = parse_rfc3339_with_offset(raw_start.trim())
         .map_err(|err| format!("invalid start timestamp '{raw_start}': {err}"))?;
-    let end_dt = DateTime::parse_from_rfc3339(raw_end.trim())
+    let (end_ts, _) = parse_rfc3339_with_offset(raw_end.trim())
         .map_err(|err| format!("invalid end timestamp '{raw_end}': {err}"))?;
-    let start_ms = start_dt.timestamp_millis();
-    let end_excl_ms = end_dt.timestamp_millis();
+    let start_ms = start_ts.as_millisecond();
+    let end_excl_ms = end_ts.as_millisecond();
     if start_ms >= end_excl_ms {
         return Err(format!(
             "start timestamp ({raw_start}) must precede end timestamp ({raw_end})"
@@ -282,15 +318,9 @@ fn resolve_timestamp_cycle(
     let cycle_end_excl_ms = cycle_start_ms
         .checked_add(span_ms)
         .ok_or("timestamp rollover overflow")?;
-    let offset = *start_dt.offset();
-    let c_start_label = DateTime::<Utc>::from_timestamp_millis(cycle_start_ms)
-        .ok_or("timestamp out of range")?
-        .with_timezone(&offset)
-        .to_rfc3339();
-    let c_end_label = DateTime::<Utc>::from_timestamp_millis(cycle_end_excl_ms)
-        .ok_or("timestamp out of range")?
-        .with_timezone(&offset)
-        .to_rfc3339();
+    let fixed_tz = TimeZone::fixed(offset);
+    let c_start_label = format_rfc3339_at_offset(cycle_start_ms, &fixed_tz)?;
+    let c_end_label = format_rfc3339_at_offset(cycle_end_excl_ms, &fixed_tz)?;
     Ok(ResolvedCycle::Active(build_active_cycle(
         cycle_start_ms,
         cycle_end_excl_ms,
@@ -299,6 +329,50 @@ fn resolve_timestamp_cycle(
         window,
         now_ms,
     )))
+}
+
+fn parse_rfc3339_with_offset(raw: &str) -> Result<(Timestamp, Offset), String> {
+    let ts: Timestamp = raw.parse().map_err(|err: jiff::Error| err.to_string())?;
+    let offset = parse_trailing_rfc3339_offset(raw)?;
+    Ok((ts, offset))
+}
+
+fn parse_trailing_rfc3339_offset(raw: &str) -> Result<Offset, String> {
+    let without_tz_annotation = raw.split('[').next().unwrap_or(raw);
+    if without_tz_annotation.ends_with('Z') || without_tz_annotation.ends_with('z') {
+        return Ok(Offset::UTC);
+    }
+    let sep = without_tz_annotation
+        .rfind(['+', '-'])
+        .filter(|&idx| idx >= 10)
+        .ok_or_else(|| "missing RFC3339 UTC offset".to_string())?;
+    let sign = if without_tz_annotation.as_bytes()[sep] == b'-' {
+        -1_i32
+    } else {
+        1_i32
+    };
+    let rest = &without_tz_annotation[sep + 1..];
+    let (hh_s, mm_s) = rest
+        .split_once(':')
+        .ok_or_else(|| "invalid RFC3339 offset format".to_string())?;
+    let hh: i32 = hh_s.parse().map_err(|_| "invalid offset hours")?;
+    let mm: i32 = mm_s
+        .get(..2)
+        .ok_or("invalid offset minutes")?
+        .parse()
+        .map_err(|_| "invalid offset minutes")?;
+    Offset::from_seconds(sign * (hh * 3_600 + mm * 60)).map_err(|e| e.to_string())
+}
+
+fn format_rfc3339_at_offset(timestamp_ms: i64, tz: &TimeZone) -> Result<String, String> {
+    let ts = Timestamp::from_millisecond(timestamp_ms)
+        .map_err(|_| "timestamp out of range".to_string())?;
+    let zoned = ts.to_zoned(tz.clone());
+    if zoned.millisecond() == 0 {
+        Ok(zoned.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())
+    } else {
+        Ok(zoned.strftime("%Y-%m-%dT%H:%M:%S.%3f%:z").to_string())
+    }
 }
 
 fn build_active_cycle(
@@ -323,37 +397,36 @@ fn build_active_cycle(
     }
 }
 
-fn format_date(date: NaiveDate) -> String {
-    date.format("%Y-%m-%d").to_string()
+fn format_date(date: Date) -> String {
+    date.strftime("%Y-%m-%d").to_string()
 }
 
-fn local_date_at(now_ms: i64, tz: BudgetTimezone) -> Result<NaiveDate, String> {
-    let utc = DateTime::<Utc>::from_timestamp_millis(now_ms)
-        .ok_or_else(|| format!("timestamp {now_ms} out of range"))?;
-    Ok(match tz {
-        BudgetTimezone::Local => utc.with_timezone(&Local).date_naive(),
-        BudgetTimezone::Iana(zone) => utc.with_timezone(&zone).date_naive(),
-    })
+fn local_date_at(now_ms: i64, tz: &BudgetTimezone) -> Result<Date, String> {
+    let ts = Timestamp::from_millisecond(now_ms)
+        .map_err(|_| format!("timestamp {now_ms} out of range"))?;
+    Ok(ts.to_zoned(tz.to_time_zone()).date())
 }
 
-fn local_midnight_ms(date: NaiveDate, tz: BudgetTimezone) -> Result<i64, String> {
-    match tz {
-        BudgetTimezone::Local => resolve_local_start_of_day(&Local, date),
-        BudgetTimezone::Iana(zone) => resolve_local_start_of_day(&zone, date),
-    }
-}
-
-fn resolve_local_start_of_day<Tz: TimeZone>(tz: &Tz, date: NaiveDate) -> Result<i64, String> {
-    for minute_offset in 0..180_u32 {
-        let hour = minute_offset / 60;
-        let minute = minute_offset % 60;
-        let Some(naive) = date.and_hms_opt(hour, minute, 0) else {
-            continue;
-        };
-        match tz.from_local_datetime(&naive) {
-            LocalResult::Single(dt) => return Ok(dt.timestamp_millis()),
-            LocalResult::Ambiguous(earliest, _) => return Ok(earliest.timestamp_millis()),
-            LocalResult::None => continue,
+fn local_midnight_ms(date: Date, tz: &BudgetTimezone) -> Result<i64, String> {
+    let zone = tz.to_time_zone();
+    for minute_offset in 0..180_i16 {
+        let hour = (minute_offset / 60) as i8;
+        let minute = (minute_offset % 60) as i8;
+        let civil_dt = date.at(hour, minute, 0, 0);
+        match zone.to_ambiguous_timestamp(civil_dt).offset() {
+            AmbiguousOffset::Unambiguous { offset } => {
+                return offset
+                    .to_timestamp(civil_dt)
+                    .map(|ts| ts.as_millisecond())
+                    .map_err(|e| e.to_string());
+            }
+            AmbiguousOffset::Fold { before, .. } => {
+                return before
+                    .to_timestamp(civil_dt)
+                    .map(|ts| ts.as_millisecond())
+                    .map_err(|e| e.to_string());
+            }
+            AmbiguousOffset::Gap { .. } => continue,
         }
     }
     Err(format!("could not resolve start of day for {date}"))
@@ -361,15 +434,15 @@ fn resolve_local_start_of_day<Tz: TimeZone>(tz: &Tz, date: NaiveDate) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
-
     use super::*;
     use crate::config::{WindowDuration, WindowRule};
 
     fn ts(rfc3339: &str) -> i64 {
-        DateTime::parse_from_rfc3339(rfc3339)
-            .unwrap()
-            .timestamp_millis()
+        rfc3339.parse::<Timestamp>().unwrap().as_millisecond()
+    }
+
+    fn iana(name: &str) -> BudgetTimezone {
+        BudgetTimezone::Iana(TimeZone::get(name).unwrap())
     }
 
     #[test]
@@ -381,8 +454,8 @@ mod tests {
             limit_usd: 200.0,
             window: None,
         };
-        let tz = BudgetTimezone::Iana(chrono_tz::Asia::Shanghai);
-        let resolved = resolve_rule_cycle(&rule, tz, ts("2026-12-31T23:59:59.999+08:00")).unwrap();
+        let tz = iana("Asia/Shanghai");
+        let resolved = resolve_rule_cycle(&rule, &tz, ts("2026-12-31T23:59:59.999+08:00")).unwrap();
         assert_eq!(
             resolved,
             ResolvedCycle::Active(ActiveCycle {
@@ -407,9 +480,9 @@ mod tests {
                 limit_usd: 30.0,
             }),
         };
-        let tz = BudgetTimezone::Iana(chrono_tz::Asia::Shanghai);
+        let tz = iana("Asia/Shanghai");
         let now = ts("2026-12-03T12:00:00+08:00");
-        let ResolvedCycle::Active(cycle) = resolve_rule_cycle(&rule, tz, now).unwrap() else {
+        let ResolvedCycle::Active(cycle) = resolve_rule_cycle(&rule, &tz, now).unwrap() else {
             panic!("expected active cycle");
         };
         assert_eq!(
@@ -418,7 +491,7 @@ mod tests {
         );
 
         let mid_month = ts("2026-12-15T12:00:00+08:00");
-        let ResolvedCycle::Active(cycle_mid) = resolve_rule_cycle(&rule, tz, mid_month).unwrap()
+        let ResolvedCycle::Active(cycle_mid) = resolve_rule_cycle(&rule, &tz, mid_month).unwrap()
         else {
             panic!("expected active cycle");
         };
@@ -430,7 +503,7 @@ mod tests {
 
     #[test]
     fn calendar_month_autorenew_preserves_31st_anchor_across_february() {
-        let tz = BudgetTimezone::Iana(chrono_tz::Asia::Shanghai);
+        let tz = iana("Asia/Shanghai");
         // Case A: 1st..31st full calendar month rolls 01/01..01/31 -> 02/01..02/28 -> 03/01..03/31 -> leap 2028-02-01..2028-02-29
         let full_month = BudgetRule {
             start: "2027-01-01".into(),
@@ -440,7 +513,7 @@ mod tests {
             window: None,
         };
         let ResolvedCycle::Active(feb) =
-            resolve_rule_cycle(&full_month, tz, ts("2027-02-15T10:00:00+08:00")).unwrap()
+            resolve_rule_cycle(&full_month, &tz, ts("2027-02-15T10:00:00+08:00")).unwrap()
         else {
             panic!("expected active feb cycle");
         };
@@ -449,7 +522,7 @@ mod tests {
         assert_eq!(feb.end_exclusive_ms, ts("2027-03-01T00:00:00+08:00"));
 
         let ResolvedCycle::Active(mar) =
-            resolve_rule_cycle(&full_month, tz, ts("2027-03-31T18:00:00+08:00")).unwrap()
+            resolve_rule_cycle(&full_month, &tz, ts("2027-03-31T18:00:00+08:00")).unwrap()
         else {
             panic!("expected active mar cycle");
         };
@@ -458,7 +531,7 @@ mod tests {
         assert_eq!(mar.end_exclusive_ms, ts("2027-04-01T00:00:00+08:00"));
 
         let ResolvedCycle::Active(leap_feb) =
-            resolve_rule_cycle(&full_month, tz, ts("2028-02-29T12:00:00+08:00")).unwrap()
+            resolve_rule_cycle(&full_month, &tz, ts("2028-02-29T12:00:00+08:00")).unwrap()
         else {
             panic!("expected active leap feb cycle");
         };
@@ -475,7 +548,7 @@ mod tests {
             window: None,
         };
         let ResolvedCycle::Active(period2) =
-            resolve_rule_cycle(&anchor_31, tz, ts("2027-03-10T00:00:00+08:00")).unwrap()
+            resolve_rule_cycle(&anchor_31, &tz, ts("2027-03-10T00:00:00+08:00")).unwrap()
         else {
             panic!("expected period 2");
         };
@@ -483,7 +556,7 @@ mod tests {
         assert_eq!(period2.end_label, "2027-03-30");
 
         let ResolvedCycle::Active(period3) =
-            resolve_rule_cycle(&anchor_31, tz, ts("2027-04-01T00:00:00+08:00")).unwrap()
+            resolve_rule_cycle(&anchor_31, &tz, ts("2027-04-01T00:00:00+08:00")).unwrap()
         else {
             panic!("expected period 3");
         };
@@ -493,7 +566,7 @@ mod tests {
 
     #[test]
     fn dst_transition_keeps_local_midnight_on_day_span_rollover() {
-        let tz = BudgetTimezone::Iana(chrono_tz::America::New_York);
+        let tz = iana("America/New_York");
         let rule = BudgetRule {
             start: "2026-03-05".into(),
             end: "2026-03-11".into(),
@@ -503,7 +576,7 @@ mod tests {
         };
         // 2026-03-08 springs forward in New_York (-05:00 -> -04:00). Next 7d cycle starts 2026-03-12 00:00 EDT.
         let ResolvedCycle::Active(next) =
-            resolve_rule_cycle(&rule, tz, ts("2026-03-12T00:30:00-04:00")).unwrap()
+            resolve_rule_cycle(&rule, &tz, ts("2026-03-12T00:30:00-04:00")).unwrap()
         else {
             panic!("expected active cycle after DST");
         };
@@ -515,7 +588,7 @@ mod tests {
 
     #[test]
     fn one_shot_autorenew_false_fails_closed_as_expired_and_before_start_is_scheduled() {
-        let tz = BudgetTimezone::Iana(chrono_tz::Asia::Shanghai);
+        let tz = iana("Asia/Shanghai");
         let rule = BudgetRule {
             start: "2026-12-01".into(),
             end: "2026-12-31".into(),
@@ -524,14 +597,14 @@ mod tests {
             window: None,
         };
         assert_eq!(
-            resolve_rule_cycle(&rule, tz, ts("2026-11-30T23:59:59+08:00")).unwrap(),
+            resolve_rule_cycle(&rule, &tz, ts("2026-11-30T23:59:59+08:00")).unwrap(),
             ResolvedCycle::Scheduled {
                 starts_at_ms: ts("2026-12-01T00:00:00+08:00"),
                 start_label: "2026-12-01".into(),
             }
         );
         assert_eq!(
-            resolve_rule_cycle(&rule, tz, ts("2027-01-01T00:00:00+08:00")).unwrap(),
+            resolve_rule_cycle(&rule, &tz, ts("2027-01-01T00:00:00+08:00")).unwrap(),
             ResolvedCycle::Expired {
                 starts_at_ms: ts("2026-12-01T00:00:00+08:00"),
                 ended_label: "2026-12-31".into(),
@@ -541,7 +614,7 @@ mod tests {
 
     #[test]
     fn rfc3339_timestamps_use_direct_half_open_bounds() {
-        let tz = BudgetTimezone::Iana(chrono_tz::Asia::Shanghai);
+        let tz = iana("Asia/Shanghai");
         let rule = BudgetRule {
             start: "2026-12-01T09:00:00+08:00".into(),
             end: "2026-12-08T09:00:00+08:00".into(),
@@ -550,11 +623,11 @@ mod tests {
             window: None,
         };
         assert!(matches!(
-            resolve_rule_cycle(&rule, tz, ts("2026-12-08T08:59:59+08:00")).unwrap(),
+            resolve_rule_cycle(&rule, &tz, ts("2026-12-08T08:59:59+08:00")).unwrap(),
             ResolvedCycle::Active(_)
         ));
         assert!(matches!(
-            resolve_rule_cycle(&rule, tz, ts("2026-12-08T09:00:00+08:00")).unwrap(),
+            resolve_rule_cycle(&rule, &tz, ts("2026-12-08T09:00:00+08:00")).unwrap(),
             ResolvedCycle::Expired { .. }
         ));
     }

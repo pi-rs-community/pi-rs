@@ -644,7 +644,16 @@ fn cap_output(text: String, limit: usize) -> (String, bool) {
 }
 
 fn display_date(value: &str) -> String {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.format("%b %-d, %Y").to_string())
-        .unwrap_or_else(|_| value.to_string())
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let trimmed = value.trim();
+    if trimmed.parse::<jiff::Timestamp>().is_ok()
+        && let Some(date_prefix) = trimmed.get(..10)
+        && let Ok(date) = date_prefix.parse::<jiff::civil::Date>()
+        && let Some(&month_abbr) = MONTHS.get((date.month() - 1) as usize)
+    {
+        return format!("{month_abbr} {}, {:04}", date.day(), date.year());
+    }
+    value.to_string()
 }

@@ -379,7 +379,7 @@ impl Command for BudgetCommand {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use jiff::Timestamp;
 
     use super::*;
     use crate::clock::ManualClock;
@@ -389,9 +389,10 @@ mod tests {
 
     #[test]
     fn budget_command_set_window_limit_sync_on_off_lifecycle() {
-        let now = DateTime::parse_from_rfc3339("2026-12-10T10:00:00+08:00")
+        let now = "2026-12-10T10:00:00+08:00"
+            .parse::<Timestamp>()
             .unwrap()
-            .timestamp_millis();
+            .as_millisecond();
         let service = BudgetService::new(
             Arc::new(InMemoryBudgetConfigStore::new(None)),
             Ok(Arc::new(InMemoryBudgetStore::new())),

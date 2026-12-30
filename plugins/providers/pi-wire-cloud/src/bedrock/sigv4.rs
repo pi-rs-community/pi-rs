@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use hmac::{Hmac, KeyInit, Mac};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use pi_provider_core::{insert_header, remove_header};
 use sha2::{Digest, Sha256};
-use time::OffsetDateTime;
 use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -52,7 +53,7 @@ pub fn sign_request(
     payload: &[u8],
     region: &str,
     credentials: &AwsCredentials,
-    now: OffsetDateTime,
+    now: Timestamp,
 ) -> Result<(), String> {
     credentials.validate()?;
     if region.trim().is_empty() || region.contains(['/', '\r', '\n']) {
@@ -70,17 +71,13 @@ pub fn sign_request(
         None => host.to_string(),
     };
     let payload_hash = sha256_hex(payload);
-    let date = format!(
-        "{:04}{:02}{:02}",
-        now.year(),
-        u8::from(now.month()),
-        now.day()
-    );
+    let utc = now.to_zoned(TimeZone::UTC);
+    let date = format!("{:04}{:02}{:02}", utc.year(), utc.month(), utc.day());
     let amz_date = format!(
         "{date}T{:02}{:02}{:02}Z",
-        now.hour(),
-        now.minute(),
-        now.second()
+        utc.hour(),
+        utc.minute(),
+        utc.second()
     );
 
     insert_header(headers, "Host", host);
@@ -218,12 +215,11 @@ fn normalize_header_value(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use time::macros::datetime;
-
     use super::*;
 
     #[test]
     fn signs_bedrock_request_with_session_credentials() {
+        let fixed_now: Timestamp = "2015-08-30T12:36:00Z".parse().unwrap();
         let mut headers = BTreeMap::from([
             ("Content-Type".to_string(), "application/json".to_string()),
             (
@@ -241,7 +237,7 @@ mod tests {
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
                 session_token: Some("session-token".to_string()),
             },
-            datetime!(2015-08-30 12:36:00 UTC),
+            fixed_now,
         )
         .unwrap();
         assert_eq!(headers["x-amz-date"], "20150830T123600Z");
@@ -271,7 +267,7 @@ mod tests {
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
                 session_token: Some("session-token".to_string()),
             },
-            datetime!(2015-08-30 12:36:00 UTC),
+            fixed_now,
         )
         .unwrap();
         assert_eq!(

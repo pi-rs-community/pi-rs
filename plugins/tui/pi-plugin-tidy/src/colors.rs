@@ -2,7 +2,8 @@
 
 use std::borrow::Cow;
 
-use chrono::{DateTime, Datelike, Local, Timelike};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use pi_plugin::{SemanticColor, StyleColor};
 
 use crate::config::{TidyConfig, TidyMessageBorderColors};
@@ -175,18 +176,16 @@ pub fn message_border_color(
 /// `auto` shows `HH:mm` when `timestamp_ms` falls on the same local calendar day as `now_ms`,
 /// otherwise `MM-DD HH:mm`. Any other string replaces `YYYY`, `MM`, `M`, `DD`, `D`, `HH`, `H`, `mm`, `ss`.
 pub fn format_message_time(timestamp_ms: i64, format: &str, now_ms: i64) -> String {
-    let Some(utc) = DateTime::from_timestamp_millis(timestamp_ms) else {
+    let Ok(ts) = Timestamp::from_millisecond(timestamp_ms) else {
         return String::new();
     };
-    let local = utc.with_timezone(&Local);
+    let sys_tz = TimeZone::system();
+    let local = ts.to_zoned(sys_tz.clone());
     if format.trim() == "auto" || format.trim().is_empty() {
         let clock = format!("{:02}:{:02}", local.hour(), local.minute());
-        if let Some(now_utc) = DateTime::from_timestamp_millis(now_ms) {
-            let now_local = now_utc.with_timezone(&Local);
-            if local.year() == now_local.year()
-                && local.month() == now_local.month()
-                && local.day() == now_local.day()
-            {
+        if let Ok(now_ts) = Timestamp::from_millisecond(now_ms) {
+            let now_local = now_ts.to_zoned(sys_tz);
+            if local.date() == now_local.date() {
                 return clock;
             }
         }
@@ -195,12 +194,12 @@ pub fn format_message_time(timestamp_ms: i64, format: &str, now_ms: i64) -> Stri
 
     format_pattern_tokens(
         format,
-        local.year(),
-        local.month(),
-        local.day(),
-        local.hour(),
-        local.minute(),
-        local.second(),
+        i32::from(local.year()),
+        local.month() as u32,
+        local.day() as u32,
+        local.hour() as u32,
+        local.minute() as u32,
+        local.second() as u32,
     )
 }
 

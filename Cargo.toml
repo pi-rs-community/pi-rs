@@ -78,6 +78,7 @@ gcp_auth = { version = "0.13.1", default-features = false, features = ["ring"] }
 garde = { version = "0.23.0", features = ["derive"] }
 globset = "0.4.22"
 indexmap = { version = "2.15.0", features = ["serde"] }
+jiff = { version = "0.2", features = ["serde"] }
 memchr = "2.8.4"
 parking_lot = "0.12.5"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color", "unstable-rendered-line-info"] }

@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::TimeZone;
-use chrono_tz::Asia::Shanghai;
+use jiff::tz::TimeZone;
 use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
     InboundKind, OutboundDelivery, OutboundLevel, OutboundReceipt, ThreadKey,
@@ -74,12 +73,17 @@ fn write_signals_json(agent_dir: &std::path::Path, content: &str, mode: u32) -> 
     path
 }
 
+fn shanghai_tz() -> TimeZone {
+    TimeZone::get("Asia/Shanghai").expect("Asia/Shanghai")
+}
+
 fn shanghai_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> i64 {
-    Shanghai
-        .with_ymd_and_hms(year, month, day, hour, min, 0)
-        .single()
+    jiff::civil::date(year as i16, month as i8, day as i8)
+        .at(hour as i8, min as i8, 0, 0)
+        .to_zoned(shanghai_tz())
         .expect("valid Shanghai timestamp")
-        .timestamp_millis()
+        .timestamp()
+        .as_millisecond()
 }
 
 fn observed_signal(
@@ -525,7 +529,7 @@ fn signal_router_first_match_wins_zero_db_drop_coalescing_cooldown_and_daily_cap
     .expect("parse signal config");
 
     let router =
-        SignalRouter::new(cfg.clone(), inbox.clone(), outbox.clone()).with_timezone(Shanghai);
+        SignalRouter::new(cfg.clone(), inbox.clone(), outbox.clone()).with_timezone(shanghai_tz());
 
     let t0 = shanghai_ms(2026, 12, 12, 10, 0);
 
@@ -663,7 +667,7 @@ fn signal_router_first_match_wins_zero_db_drop_coalescing_cooldown_and_daily_cap
 
     // Re-open SignalRuleStore / SignalRouter to verify daily count & state persist across restarts.
     let reopened_router =
-        SignalRouter::new(cfg.clone(), inbox.clone(), outbox.clone()).with_timezone(Shanghai);
+        SignalRouter::new(cfg.clone(), inbox.clone(), outbox.clone()).with_timezone(shanghai_tz());
     let snapshots = reopened_router
         .list_rule_statuses(t0 + 130_000)
         .expect("snapshot statuses");
@@ -1083,7 +1087,7 @@ fn dropped_wake_signals_during_cooldown_or_daily_cap_never_allocate_or_evict_buc
     }))
     .expect("parse config");
 
-    let router = SignalRouter::new(cfg, inbox.clone(), outbox).with_timezone(Shanghai);
+    let router = SignalRouter::new(cfg, inbox.clone(), outbox).with_timezone(shanghai_tz());
     let t0 = shanghai_ms(2026, 12, 12, 10, 0);
 
     // Pre-populate 512 active buckets so any new allocation would LRU-evict `signal:r-cap:seed-0`.
@@ -1233,7 +1237,7 @@ fn daily_cap_reminder_propagates_fatal_storage_and_stamps_only_after_enqueue_suc
     }))
     .expect("parse config");
 
-    let router = SignalRouter::new(cfg, inbox, outbox.clone()).with_timezone(Shanghai);
+    let router = SignalRouter::new(cfg, inbox, outbox.clone()).with_timezone(shanghai_tz());
     let t0 = shanghai_ms(2026, 12, 12, 10, 0);
 
     // 1. First wake consumes the daily quota (1/1).
@@ -1948,7 +1952,7 @@ fn guest_bot_mention_route_is_non_spoofable_and_dispatch_escalated_rule_respects
     }).to_string())
     .expect("parse guest + target config");
 
-    let router = SignalRouter::new(cfg, inbox.clone(), outbox).with_timezone(Shanghai);
+    let router = SignalRouter::new(cfg, inbox.clone(), outbox).with_timezone(shanghai_tz());
     let t0 = shanghai_ms(2026, 12, 14, 14, 0);
 
     // 1. External ObservedSignal CANNOT spoof `guestMentionBot: true` rule.

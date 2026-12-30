@@ -4,7 +4,8 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde_json::Value;
 
 use crate::WikiMemoryError;
@@ -288,11 +289,11 @@ pub(crate) fn discover_incremental_sessions_bounded(
         }
 
         let chunks = if build_chunks {
-            let iso_date = Utc
-                .timestamp_millis_opt(cand.mtime_ms)
-                .single()
-                .map(|dt| dt.format("%Y-%m-%d").to_string())
-                .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+            let iso_date = Timestamp::from_millisecond(cand.mtime_ms)
+                .unwrap_or_else(|_| Timestamp::now())
+                .to_zoned(TimeZone::UTC)
+                .strftime("%Y-%m-%d")
+                .to_string();
 
             let header_prefix = match header_cwd {
                 Some(cwd) => format!(
@@ -407,8 +408,13 @@ fn read_incremental_turns(
         let ts_tag = msg
             .get("timestamp")
             .and_then(Value::as_i64)
-            .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
-            .map(|dt| format!("[{}] ", dt.format("%Y-%m-%d %H:%M UTC")))
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+            .map(|ts| {
+                format!(
+                    "[{}] ",
+                    ts.to_zoned(TimeZone::UTC).strftime("%Y-%m-%d %H:%M UTC")
+                )
+            })
             .unwrap_or_default();
 
         match role {

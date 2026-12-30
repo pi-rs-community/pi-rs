@@ -15,7 +15,7 @@ ratatui = ["dep:pi-tui-sdk"]
 
 [dependencies]
 async-trait.workspace = true
-chrono = "0.4.42"
+jiff.workspace = true
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-markdown.workspace = true

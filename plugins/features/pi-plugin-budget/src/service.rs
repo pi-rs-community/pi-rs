@@ -287,7 +287,7 @@ impl BudgetService {
         let now_ms = self.clock.now_ms();
 
         for (scope_key, scope_label, provider_filter, rule) in rules {
-            match resolve_rule_cycle(rule, tz, now_ms) {
+            match resolve_rule_cycle(rule, &tz, now_ms) {
                 Err(err) => {
                     return Err(BudgetRejection {
                         scope_key,
@@ -528,7 +528,7 @@ impl BudgetService {
 
         if let Ok(tz) = resolve_timezone(config.timezone.as_deref()) {
             for (scope_key, scope_label, provider_filter, rule) in applicable {
-                if let Ok(ResolvedCycle::Active(cycle)) = resolve_rule_cycle(rule, tz, now_ms)
+                if let Ok(ResolvedCycle::Active(cycle)) = resolve_rule_cycle(rule, &tz, now_ms)
                     && let Ok(ev) = self.evaluate_active_rule(
                         store.as_ref(),
                         &scope_key,
@@ -755,7 +755,7 @@ impl BudgetService {
         }
 
         for (scope_key, scope_label, provider_filter, rule) in rules_to_check {
-            if let Ok(ResolvedCycle::Active(cycle)) = resolve_rule_cycle(rule, tz, now_ms)
+            if let Ok(ResolvedCycle::Active(cycle)) = resolve_rule_cycle(rule, &tz, now_ms)
                 && let Ok(ev) = self.evaluate_active_rule(
                     store.as_ref(),
                     &scope_key,
@@ -859,7 +859,7 @@ impl BudgetService {
             });
 
         let (scope_key, scope_label, provider_filter, rule) = selected?;
-        match resolve_rule_cycle(rule, tz, now_ms).ok()? {
+        match resolve_rule_cycle(rule, &tz, now_ms).ok()? {
             ResolvedCycle::Scheduled { start_label, .. } => {
                 Some(format!("budget starts {start_label}"))
             }
@@ -884,7 +884,7 @@ impl BudgetService {
                     && let Some(g_rule) = &config.global
                     && !active_provider.is_some_and(|p| self.subscriptions.is_subscription(p))
                     && let Ok(ResolvedCycle::Active(g_cycle)) =
-                        resolve_rule_cycle(g_rule, tz, now_ms)
+                        resolve_rule_cycle(g_rule, &tz, now_ms)
                     && let Ok(g_ev) = self.evaluate_active_rule(
                         store.as_ref(),
                         "global",
@@ -970,7 +970,7 @@ impl BudgetService {
                 ("global".to_string(), "global".to_string(), None, r)
             }
         };
-        let ResolvedCycle::Active(cycle) = resolve_rule_cycle(rule, tz, now_ms)? else {
+        let ResolvedCycle::Active(cycle) = resolve_rule_cycle(rule, &tz, now_ms)? else {
             return Err(format!(
                 "cannot sync {scope_label}: cycle is not currently active"
             ));
@@ -1037,7 +1037,7 @@ impl BudgetService {
                 "Global (paid APIs)",
                 None,
                 rule,
-                tz,
+                &tz,
                 now_ms,
                 &mut active_bounds_for_breakdown,
                 &mut lines,
@@ -1050,7 +1050,7 @@ impl BudgetService {
                 &format!("Provider '{provider_id}'"),
                 Some(provider_id.as_str()),
                 rule,
-                tz,
+                &tz,
                 now_ms,
                 &mut active_bounds_for_breakdown,
                 &mut lines,
@@ -1081,7 +1081,7 @@ impl BudgetService {
         heading: &str,
         provider_filter: Option<&str>,
         rule: &BudgetRule,
-        tz: BudgetTimezone,
+        tz: &BudgetTimezone,
         now_ms: i64,
         breakdown_bounds: &mut Option<(i64, i64)>,
         lines: &mut Vec<String>,
@@ -1167,7 +1167,7 @@ fn model_has_pricing(cost: Option<&ModelCost>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
+    use jiff::Timestamp;
     use pi_core::UsageCost;
 
     use super::*;
@@ -1177,9 +1177,7 @@ mod tests {
     use crate::subscription::StaticSubscriptionClassifier;
 
     fn ts(rfc3339: &str) -> i64 {
-        DateTime::parse_from_rfc3339(rfc3339)
-            .unwrap()
-            .timestamp_millis()
+        rfc3339.parse::<Timestamp>().unwrap().as_millisecond()
     }
 
     fn usage_with_cost(tokens: u64, total_usd: f64, from_provider: Option<bool>) -> Usage {

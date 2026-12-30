@@ -315,7 +315,7 @@ impl SessionPort for LocalSessionPort {
             branch: None,
             is_running: snap.agent.is_running,
             pending_approvals: 0,
-            updated_at_ms: chrono::Utc::now().timestamp_millis(),
+            updated_at_ms: pi_core::time::unix_timestamp_ms(),
         }])
     }
 

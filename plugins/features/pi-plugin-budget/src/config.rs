@@ -204,13 +204,13 @@ impl BudgetConfig {
         }
         let tz = resolve_timezone(self.timezone.as_deref())?;
         if let Some(rule) = &self.global {
-            validate_rule("global", rule, tz)?;
+            validate_rule("global", rule, &tz)?;
         }
         for (provider_id, rule) in &self.providers {
             if provider_id.trim().is_empty() {
                 return Err("providers keys must not be empty".to_string());
             }
-            validate_rule(&format!("providers.{provider_id}"), rule, tz)?;
+            validate_rule(&format!("providers.{provider_id}"), rule, &tz)?;
         }
         Ok(())
     }
@@ -223,7 +223,7 @@ impl BudgetConfig {
 fn validate_rule(
     scope: &str,
     rule: &BudgetRule,
-    tz: crate::window::BudgetTimezone,
+    tz: &crate::window::BudgetTimezone,
 ) -> Result<(), String> {
     if !rule.limit_usd.is_finite() || rule.limit_usd < 0.0 {
         return Err(format!(

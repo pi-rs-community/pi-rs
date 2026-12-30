@@ -172,11 +172,7 @@ impl CodexCredentials {
             document["tokens"]["account_id"] =
                 Value::String(renewed.account_id.clone().expect("validated account"));
         }
-        document["last_refresh"] = Value::String(
-            time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .map_err(|error| error.to_string())?,
-        );
+        document["last_refresh"] = Value::String(jiff::Timestamp::now().to_string());
         write_document(path, &document)?;
         Ok(renewed)
     }

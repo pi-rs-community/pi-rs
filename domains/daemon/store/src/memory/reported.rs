@@ -1,4 +1,5 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use pi_channel_sdk::OutboundLevel;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -384,8 +385,13 @@ fn decode_notification_ledger_row(
 }
 
 fn format_notification_ledger_line(entry: &NotificationLedgerEntry) -> String {
-    let ts = DateTime::<Utc>::from_timestamp_millis(entry.created_at_ms)
-        .map(|dt| dt.format("%Y-%m-%d %H:%MZ").to_string())
+    let ts = Timestamp::from_millisecond(entry.created_at_ms)
+        .ok()
+        .map(|ts| {
+            ts.to_zoned(TimeZone::UTC)
+                .strftime("%Y-%m-%d %H:%MZ")
+                .to_string()
+        })
         .unwrap_or_else(|| entry.created_at_ms.to_string());
     let level_label = match entry.level {
         OutboundLevel::Urgent => "urgent",

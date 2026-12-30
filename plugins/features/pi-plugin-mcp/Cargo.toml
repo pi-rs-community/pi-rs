@@ -28,5 +28,4 @@ http = "1"
 reqwest = { workspace = true, features = ["stream"] }
 rmcp = { version = "=3.15.0", default-features = false, features = ["client", "macros", "server", "transport-child-process", "transport-streamable-http-server"] }
 rustls.workspace = true
-time = "0.3"
 tokio-util.workspace = true

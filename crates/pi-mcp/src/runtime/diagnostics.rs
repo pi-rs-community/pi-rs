@@ -12,7 +12,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use time::OffsetDateTime;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 use crate::{McpOAuthConfig, McpTransport};
 pub(crate) use stderr::StderrCapture;
@@ -141,22 +142,23 @@ impl ServerLog {
     }
 
     pub(crate) fn write_raw(&self, params: &Arc<RawValue>) {
-        let line = format_message(&self.server, params, OffsetDateTime::now_utc());
+        let line = format_message(&self.server, params, Timestamp::now());
         // Diagnostics do not propagate errors, including rotation/permission/lock failures.
         let _ = append(&self.path, self.redactor.text(&line).as_bytes());
     }
 }
 
-fn format_message(server: &str, params: &Arc<RawValue>, now: OffsetDateTime) -> String {
+fn format_message(server: &str, params: &Arc<RawValue>, now: Timestamp) -> String {
+    let utc = now.to_zoned(TimeZone::UTC);
     let timestamp = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        now.year(),
-        u8::from(now.month()),
-        now.day(),
-        now.hour(),
-        now.minute(),
-        now.second(),
-        now.millisecond()
+        utc.year(),
+        utc.month(),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.millisecond()
     );
     let level = string_member(params, "level").unwrap_or_else(|| "info".into());
     let logger = string_member(params, "logger")

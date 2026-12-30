@@ -22,8 +22,7 @@ native = ["dep:pi-plugin-manager", "sqlite"]
 
 [dependencies]
 async-trait.workspace = true
-chrono = "0.4.45"
-chrono-tz = "0.10.4"
+jiff.workspace = true
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["abi"] }

@@ -1,5 +1,6 @@
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use chrono_tz::Tz;
+use jiff::civil::{DateTime, Time};
+use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::{Timestamp, ToSpan};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
@@ -69,12 +70,11 @@ impl QuietHoursConfig {
             return Ok(None);
         }
         let tz = parse_timezone(&self.timezone)?;
-        let utc_now = DateTime::<Utc>::from_timestamp_millis(now_ms).ok_or_else(|| {
-            DaemonError::InvalidInput(format!("timestamp out of range: {now_ms}"))
-        })?;
-        let local_now = utc_now.with_timezone(&tz);
+        let ts_now = Timestamp::from_millisecond(now_ms)
+            .map_err(|_| DaemonError::InvalidInput(format!("timestamp out of range: {now_ms}")))?;
+        let local_now = ts_now.to_zoned(tz.clone());
         let local_time = local_now.time();
-        let local_date = local_now.date_naive();
+        let local_date = local_now.date();
 
         let end_date = if start < end {
             if local_time >= start && local_time < end {
@@ -83,7 +83,7 @@ impl QuietHoursConfig {
                 None
             }
         } else if local_time >= start {
-            Some(local_date.succ_opt().ok_or_else(|| {
+            Some(local_date.tomorrow().map_err(|_| {
                 DaemonError::InvalidInput("quiet_hours end date overflow".to_owned())
             })?)
         } else if local_time < end {
@@ -96,9 +96,9 @@ impl QuietHoursConfig {
             return Ok(None);
         };
 
-        let naive_end = NaiveDateTime::new(target_date, end);
-        let resolved_end = resolve_local_datetime_earliest(tz, naive_end)?;
-        Ok(Some(resolved_end.timestamp_millis().max(now_ms + 1)))
+        let civil_end = target_date.to_datetime(end);
+        let resolved_end_ms = resolve_local_datetime_earliest_ms(&tz, civil_end)?;
+        Ok(Some(resolved_end_ms.max(now_ms + 1)))
     }
 }
 
@@ -142,7 +142,7 @@ pub(crate) fn quiet_hours_in_conn(conn: &Connection) -> Result<QuietHoursConfig,
     }
 }
 
-fn parse_hm(raw: &str, field_name: &str) -> Result<NaiveTime, DaemonError> {
+fn parse_hm(raw: &str, field_name: &str) -> Result<Time, DaemonError> {
     let trimmed = raw.trim();
     let Some((h_str, m_str)) = trimmed.split_once(':') else {
         return Err(DaemonError::InvalidInput(format!(
@@ -158,34 +158,49 @@ fn parse_hm(raw: &str, field_name: &str) -> Result<NaiveTime, DaemonError> {
             "{field_name} must be in two-digit HH:MM 24-hour format (got {trimmed:?})"
         )));
     }
-    let hour: u32 = h_str.parse().map_err(|_| {
+    let hour: i8 = h_str.parse().map_err(|_| {
         DaemonError::InvalidInput(format!("invalid hour in {field_name}: {trimmed:?}"))
     })?;
-    let min: u32 = m_str.parse().map_err(|_| {
+    let min: i8 = m_str.parse().map_err(|_| {
         DaemonError::InvalidInput(format!("invalid minute in {field_name}: {trimmed:?}"))
     })?;
-    NaiveTime::from_hms_opt(hour, min, 0).ok_or_else(|| {
+    Time::new(hour, min, 0, 0).map_err(|_| {
         DaemonError::InvalidInput(format!("{field_name} out of 24-hour range: {trimmed:?}"))
     })
 }
 
-fn parse_timezone(raw: &str) -> Result<Tz, DaemonError> {
-    raw.trim().parse::<Tz>().map_err(|error| {
+fn parse_timezone(raw: &str) -> Result<TimeZone, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DaemonError::InvalidInput(format!(
+            "invalid IANA timezone {raw:?}: empty timezone"
+        )));
+    }
+    TimeZone::get(trimmed).map_err(|error| {
         DaemonError::InvalidInput(format!("invalid IANA timezone {raw:?}: {error}"))
     })
 }
 
-fn resolve_local_datetime_earliest(
-    tz: Tz,
-    naive: NaiveDateTime,
-) -> Result<DateTime<Tz>, DaemonError> {
+fn resolve_local_datetime_earliest_ms(tz: &TimeZone, civil: DateTime) -> Result<i64, DaemonError> {
     for minute_offset in 0..=180_i64 {
-        let candidate = naive + ChronoDuration::minutes(minute_offset);
-        if let Some(resolved) = tz.from_local_datetime(&candidate).earliest() {
-            return Ok(resolved);
+        let Ok(candidate) = civil.checked_add(minute_offset.minutes()) else {
+            break;
+        };
+        match tz.to_ambiguous_timestamp(candidate).offset() {
+            AmbiguousOffset::Unambiguous { offset } => {
+                if let Ok(ts) = offset.to_timestamp(candidate) {
+                    return Ok(ts.as_millisecond());
+                }
+            }
+            AmbiguousOffset::Fold { before, .. } => {
+                if let Ok(ts) = before.to_timestamp(candidate) {
+                    return Ok(ts.as_millisecond());
+                }
+            }
+            AmbiguousOffset::Gap { .. } => continue,
         }
     }
     Err(DaemonError::InvalidInput(format!(
-        "could not resolve local time {naive} in timezone {tz}"
+        "could not resolve local time {civil} in timezone {tz:?}"
     )))
 }

@@ -3,7 +3,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -279,10 +280,11 @@ pub fn generate_dream_run_id() -> String {
 
 /// Formats a Unix millisecond timestamp as an absolute UTC ISO date (`YYYY-MM-DD`).
 pub fn format_utc_date_iso(now_ms: i64) -> String {
-    Utc.timestamp_millis_opt(now_ms)
-        .single()
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string())
+    Timestamp::from_millisecond(now_ms)
+        .unwrap_or_else(|_| Timestamp::now())
+        .to_zoned(TimeZone::UTC)
+        .strftime("%Y-%m-%d")
+        .to_string()
 }
 
 pub fn load_staging_report(

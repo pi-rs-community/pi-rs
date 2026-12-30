@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use pi_core::{
     AgentEvent, AssistantMessage, AssistantStream, ContentBlock, Message, StopReason, StreamEvent,
     ToolResult,
@@ -17,16 +18,11 @@ use pi_session::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json, value::RawValue};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 pub fn session_header_json(header: &SessionHeader) -> Result<Value, String> {
-    let timestamp = OffsetDateTime::from_unix_timestamp_nanos(
-        i128::from(header.created_at).saturating_mul(1_000_000),
-    )
-    .map_err(|error| format!("invalid session timestamp: {error}"))?
-    .format(&Rfc3339)
-    .map_err(|error| format!("cannot format session timestamp: {error}"))?;
+    let timestamp = Timestamp::from_millisecond(header.created_at)
+        .map_err(|error| format!("invalid session timestamp: {error}"))?
+        .to_string();
     let mut value = json!({
         "type": "session",
         "version": 3,
@@ -418,9 +414,8 @@ fn first_kept_entry_id(
 }
 
 fn timestamp_string(timestamp_ms: i64) -> Result<String, String> {
-    OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms).saturating_mul(1_000_000))
-        .map_err(|error| error.to_string())?
-        .format(&Rfc3339)
+    Timestamp::from_millisecond(timestamp_ms)
+        .map(|ts| ts.to_string())
         .map_err(|error| error.to_string())
 }
 

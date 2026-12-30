@@ -258,7 +258,7 @@ pub async fn run_effect(
         });
         let warming_mode = session.cache_warming_mode();
         let warming_status = session.cache_warming_status();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = pi_core::time::unix_timestamp_ms();
         let warming_line = format!(
             "\nCache warming: {} ({})",
             warming_mode.as_str(),

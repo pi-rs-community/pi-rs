@@ -279,8 +279,13 @@ pub fn format_dream_history(
             .parent_revision
             .map(|p| format!(" ← rev-{p}"))
             .unwrap_or_default();
-        let ts = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(rev.published_at_ms)
-            .map(|dt| dt.format("%Y-%m-%d %H:%MZ").to_string())
+        let ts = jiff::Timestamp::from_millisecond(rev.published_at_ms)
+            .ok()
+            .map(|ts| {
+                ts.to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%d %H:%MZ")
+                    .to_string()
+            })
             .unwrap_or_else(|| rev.published_at_ms.to_string());
         out.push_str(&format!(
             "- `rev-{}`{marker}{parent} · {} pages · run `{}` · {ts}\n",

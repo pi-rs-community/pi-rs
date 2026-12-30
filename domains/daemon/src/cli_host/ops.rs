@@ -1270,7 +1270,7 @@ fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> DoctorCheck {
             }
 
             for (scope_key, scope_label, provider_filter, rule) in eval_rules {
-                match resolve_rule_cycle(rule, tz, now_ms) {
+                match resolve_rule_cycle(rule, &tz, now_ms) {
                     Err(err) => {
                         return DoctorCheck {
                             id: "budget",
@@ -1863,7 +1863,7 @@ mod tests {
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use chrono::Utc;
+    use jiff::ToSpan;
     use pi_channel_sdk::{ChannelLogLevel, ThreadKey};
     use pi_plugin::AbortHandle;
     use pi_plugin_budget::{BudgetStore, SpendEvent, SqliteBudgetStore};
@@ -2108,10 +2108,14 @@ mod tests {
         .unwrap();
 
         // Budget at 85% of $100 active cycle covering today.
-        let today = Utc::now().date_naive();
-        let start = today.format("%Y-%m-%d").to_string();
-        let end = (today + chrono::Days::new(7))
-            .format("%Y-%m-%d")
+        let today = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date();
+        let start = today.strftime("%Y-%m-%d").to_string();
+        let end = today
+            .checked_add(7.days())
+            .unwrap()
+            .strftime("%Y-%m-%d")
             .to_string();
         write_0600_file(
             &agent_dir.join("budget.json"),
@@ -2131,7 +2135,7 @@ mod tests {
         let budget_store = SqliteBudgetStore::open(agent_dir.join("budget.db")).unwrap();
         budget_store
             .record_spend(&SpendEvent {
-                timestamp_ms: Utc::now().timestamp_millis(),
+                timestamp_ms: pi_core::time::unix_timestamp_ms(),
                 provider_id: "offline-doc".to_owned(),
                 model_id: "doc-model".to_owned(),
                 is_subscription: false,
@@ -2226,7 +2230,7 @@ mod tests {
         // Also test >= 100% budget circuit breaker note.
         budget_store
             .record_spend(&SpendEvent {
-                timestamp_ms: Utc::now().timestamp_millis(),
+                timestamp_ms: pi_core::time::unix_timestamp_ms(),
                 provider_id: "offline-doc".to_owned(),
                 model_id: "doc-model".to_owned(),
                 is_subscription: false,
@@ -2406,15 +2410,17 @@ mod tests {
         fs::create_dir_all(&work_dir).unwrap();
 
         // Active budget.json without budget.db yet must NOT create budget.db or daemon/.
-        let today = Utc::now().date_naive();
+        let today = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date();
         write_0600_file(
             &fresh_agent.join("budget.json"),
             &serde_json::to_string_pretty(&json!({
                 "enabled": true,
                 "timezone": "UTC",
                 "global": {
-                    "start": today.format("%Y-%m-%d").to_string(),
-                    "end": (today + chrono::Days::new(7)).format("%Y-%m-%d").to_string(),
+                    "start": today.strftime("%Y-%m-%d").to_string(),
+                    "end": today.checked_add(7.days()).unwrap().strftime("%Y-%m-%d").to_string(),
                     "limitUsd": 50.0
                 }
             }))
@@ -2593,7 +2599,7 @@ mod tests {
             let store = SqliteBudgetStore::open(&budget_db).unwrap();
             store
                 .record_spend(&SpendEvent {
-                    timestamp_ms: Utc::now().timestamp_millis(),
+                    timestamp_ms: pi_core::time::unix_timestamp_ms(),
                     provider_id: "openai".to_owned(),
                     model_id: "m".to_owned(),
                     is_subscription: false,

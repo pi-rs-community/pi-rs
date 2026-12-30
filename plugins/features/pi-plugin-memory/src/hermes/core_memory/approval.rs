@@ -8,16 +8,17 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::CoreMemoryStore;
 use super::entries::{MemoryMutationOperation, MemoryResult, MutationAction, failure_result};
+use crate::MemorySecurityScanner;
 use crate::hermes::config::{HermesMemoryConfig, char_len, char_prefix};
 use crate::hermes::model::{MemoryTarget, StoreError};
 use crate::hermes::review::execution::HermesRunKind;
-use crate::MemorySecurityScanner;
 
 fn scan_content(content: &str) -> Result<(), String> {
     MemorySecurityScanner::global().scan_content(content)
@@ -153,12 +154,13 @@ impl ApprovalQueue {
             return Err(StoreError::InvalidTarget(error));
         }
         fs::create_dir_all(&self.dir)?;
-        let now = Utc::now();
+        let now_ts = Timestamp::now();
+        let now_utc = now_ts.to_zoned(TimeZone::UTC);
         let short_id = &Uuid::new_v4().simple().to_string()[..6];
-        let id = format!("{}-{short_id}", now.format("%Y%m%d%H%M%S"));
+        let id = format!("{}-{short_id}", now_utc.strftime("%Y%m%d%H%M%S"));
         let entry = PendingMemoryEntry {
             id: id.clone(),
-            created_at: now.to_rfc3339(),
+            created_at: now_ts.to_string(),
             origin: origin.to_string(),
             reason: reason.to_string(),
             target,

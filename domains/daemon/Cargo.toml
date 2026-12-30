@@ -10,8 +10,8 @@ publish = false
 async-trait.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
-chrono = "0.4.42"
 futures.workspace = true
+jiff.workspace = true
 notify = "8.2.2"
 pi.workspace = true
 pi-agent.workspace = true

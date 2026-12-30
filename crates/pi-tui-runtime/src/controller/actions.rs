@@ -80,7 +80,7 @@ pub fn set_tools_expanded(app: &mut App, expanded: bool) {
             pi_tui_sdk::TuiLifecycleEvent::Reset(pi_tui_sdk::TuiResetReason::ToolsExpandToggled(
                 expanded,
             )),
-            chrono::Utc::now().timestamp_millis(),
+            pi_core::time::unix_timestamp_ms(),
         );
         app.host.pending_tui_effects.extend(effects);
     }

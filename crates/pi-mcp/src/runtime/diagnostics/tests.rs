@@ -12,10 +12,7 @@ fn log_params(level: &str, logger: Option<&str>, data: Value) -> Arc<RawValue> {
 #[test]
 fn format_matches_pinned_timestamp_level_logger_and_multiline_contract() {
     let params = log_params("warning", Some("worker"), json!("one\r\ntwo\nthree"));
-    let now = OffsetDateTime::from_unix_timestamp(1_700_000_000)
-        .unwrap()
-        .replace_millisecond(123)
-        .unwrap();
+    let now = Timestamp::from_millisecond(1_700_000_000_123).unwrap();
     assert_eq!(
         format_message("example", &params, now),
         "2023-11-14T22:13:20.123Z [example] warning worker: one\n    two\n    three\n"

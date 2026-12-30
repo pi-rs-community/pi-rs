@@ -8,8 +8,7 @@ publish = false
 
 [dependencies]
 async-trait.workspace = true
-chrono = "0.4.45"
-chrono-tz = "0.10.4"
+jiff.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
 pi-channel-sdk.workspace = true

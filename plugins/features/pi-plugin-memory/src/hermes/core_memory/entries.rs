@@ -2,9 +2,10 @@
 
 use std::collections::HashSet;
 
-use base64::Engine as _;
-use chrono::Utc;
 use crate::MemorySecurityScanner;
+use base64::Engine as _;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
 use crate::hermes::config::{ENTRY_DELIMITER, char_len, char_prefix};
@@ -129,7 +130,10 @@ pub(crate) fn encode_entry(
     last_referenced: Option<&str>,
     project: Option<&str>,
 ) -> String {
-    let today = Utc::now().date_naive().to_string();
+    let today = Timestamp::now()
+        .to_zoned(TimeZone::UTC)
+        .strftime("%Y-%m-%d")
+        .to_string();
     let created = created.unwrap_or(&today);
     let last = last_referenced.unwrap_or(&today);
     let proj = project
@@ -149,7 +153,10 @@ pub(crate) fn encode_entry(
 }
 
 pub(crate) fn decode_entry(raw: &str) -> DecodedEntry {
-    let today = Utc::now().date_naive().to_string();
+    let today = Timestamp::now()
+        .to_zoned(TimeZone::UTC)
+        .strftime("%Y-%m-%d")
+        .to_string();
     let fallback = || DecodedEntry {
         text: raw.trim().to_string(),
         created: today.clone(),

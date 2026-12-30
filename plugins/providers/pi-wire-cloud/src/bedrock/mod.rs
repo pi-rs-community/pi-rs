@@ -21,7 +21,6 @@ use pi_provider_core::{
     Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
     ProviderRequest, ProviderStream,
 };
-use time::OffsetDateTime;
 use url::Url;
 
 use crate::bedrock::credentials::AwsCredentialResolver;
@@ -549,7 +548,7 @@ impl Provider for AmazonBedrockProvider {
                         encoded,
                         &region,
                         &credentials,
-                        OffsetDateTime::now_utc(),
+                        jiff::Timestamp::now(),
                     )
                     .map_err(ProviderError::Failure)?;
                 }

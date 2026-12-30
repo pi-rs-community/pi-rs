@@ -962,7 +962,7 @@ pub fn build_layout_env<'a>(
         hide_thinking: app.host.ui_settings.hide_thinking_block,
         is_running: app.session.is_running,
         animation_frame: app.viewport.animation_frame,
-        now_ms: chrono::Utc::now().timestamp_millis(),
+        now_ms: pi_core::time::unix_timestamp_ms(),
         activities: &app.session.activities,
         density: prefs.density,
         icon_set: prefs.icon_set,

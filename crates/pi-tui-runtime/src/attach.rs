@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
-use pi_plugin::FrozenRegistries;
 use pi_core::{ContentBlock, Message, ToolCallId, Usage};
+use pi_plugin::FrozenRegistries;
 use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 use pi_tui_sdk::{TuiFrozenRegistriesExt, TuiLifecycleEvent};
 use ratatui::Terminal;
@@ -312,7 +312,7 @@ pub fn apply_rpc_event_frame_tracked(
 
 /// Applies one multiplexed `pi-rpc` v2 [`RpcEventFrame`] directly onto [`App`].
 pub fn apply_rpc_event_frame(app: &mut App, frame: &RpcEventFrame) {
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ms = pi_core::time::unix_timestamp_ms();
     if frame.epoch > 0 {
         app.session.epoch = frame.epoch;
     }

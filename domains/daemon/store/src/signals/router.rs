@@ -1,6 +1,6 @@
 use std::sync::{Arc, RwLock};
 
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
 use pi_channel_sdk::{InboundEnvelope, InboundKind, OutboundLevel, ThreadKey};
 
 use super::config::{SignalConfig, SignalRule};
@@ -67,7 +67,7 @@ impl SignalRouter {
         }
     }
 
-    pub fn with_timezone(mut self, timezone: Tz) -> Self {
+    pub fn with_timezone(mut self, timezone: TimeZone) -> Self {
         self.rule_store = self.rule_store.with_timezone(timezone);
         self
     }
@@ -231,7 +231,7 @@ impl SignalRouter {
         let window_ms = self
             .coalesce_window_override_ms
             .unwrap_or_else(|| rule.coalesce.window_seconds.saturating_mul(1_000));
-        let tz = self.rule_store.timezone();
+        let tz = self.rule_store.timezone().cloned();
 
         struct TxSignalDecision {
             outcome: AdmitOutcome,
@@ -336,7 +336,7 @@ impl SignalRouter {
             }
 
             // 6. Local-date YYYY-MM-DD daily limit check (`maxWakesPerDay`).
-            let today_local = format_local_date(now_ms, tz)?;
+            let today_local = format_local_date(now_ms, tz.as_ref())?;
             let wakes_today = if state.wake_date_local.as_deref() == Some(today_local.as_str()) {
                 state.wakes_today
             } else {

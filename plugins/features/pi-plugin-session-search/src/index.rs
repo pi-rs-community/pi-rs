@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 
@@ -587,13 +589,16 @@ fn parse_since_ms(since: Option<&str>) -> Option<i64> {
     if raw.is_empty() {
         return None;
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.timestamp_millis());
+    if let Ok(ts) = raw.parse::<Timestamp>() {
+        return Some(ts.as_millisecond());
     }
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        && let Some(dt) = date.and_hms_opt(0, 0, 0)
+    if raw.len() == 10
+        && raw.as_bytes().get(4) == Some(&b'-')
+        && raw.as_bytes().get(7) == Some(&b'-')
+        && let Ok(date) = raw.parse::<Date>()
+        && let Ok(zoned) = date.at(0, 0, 0, 0).to_zoned(TimeZone::UTC)
     {
-        return Some(dt.and_utc().timestamp_millis());
+        return Some(zoned.timestamp().as_millisecond());
     }
     raw.parse::<i64>().ok()
 }
@@ -1060,9 +1065,13 @@ fn split_tool_calls(raw: &str) -> Vec<String> {
 }
 
 fn format_iso_ms(ms: i64) -> String {
-    Utc.timestamp_millis_opt(ms)
-        .single()
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|ts| {
+            ts.to_zoned(TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        })
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
 }
 

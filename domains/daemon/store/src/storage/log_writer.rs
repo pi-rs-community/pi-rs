@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use pi_channel_sdk::{ChannelLogLevel, ChannelLogSink};
 
 use crate::DaemonError;
@@ -671,7 +672,9 @@ fn is_unquoted_value_byte(b: u8) -> bool {
 }
 
 fn format_log_line(level: ChannelLogLevel, component: &str, message: &str) -> String {
-    let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let timestamp = Timestamp::now()
+        .to_zoned(TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ");
     let level_tag = match level {
         ChannelLogLevel::Error => "ERROR",
         ChannelLogLevel::Warn => "WARN",

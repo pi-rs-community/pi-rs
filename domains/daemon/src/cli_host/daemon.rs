@@ -1920,7 +1920,7 @@ async fn run_single_daemon_worker(
                 "local-owner",
                 &ThreadKey::new(LOCAL_WEBHOOK_CHANNEL_ID, "default"),
                 update_default,
-                chrono::Utc::now().timestamp_millis(),
+                pi_core::time::unix_timestamp_ms(),
             )?;
         }
     }
@@ -2154,8 +2154,13 @@ fn format_dreaming_timestamp(ts_ms: i64) -> String {
     if ts_ms <= 0 {
         return "never".to_owned();
     }
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ts_ms)
-        .map(|dt| dt.format("%Y-%m-%d %H:%MZ").to_string())
+    jiff::Timestamp::from_millisecond(ts_ms)
+        .ok()
+        .map(|ts| {
+            ts.to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%d %H:%MZ")
+                .to_string()
+        })
         .unwrap_or_else(|| ts_ms.to_string())
 }
 

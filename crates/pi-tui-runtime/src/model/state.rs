@@ -1160,7 +1160,7 @@ impl App {
         };
         if app.host.tui_registry.has_tui_event_listeners() {
             let entries = crate::ratatui_host::build_transcript_entries(&app);
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            let now_ms = pi_core::time::unix_timestamp_ms();
             let effects = app.host.tui_registry.dispatch_tui_event(
                 pi_tui_sdk::TuiLifecycleEvent::SessionLoaded {
                     session_entries: &loaded_session_views,
@@ -2152,7 +2152,7 @@ impl App {
         if self.host.tui_registry.has_tui_event_listeners() {
             let effects = self.host.tui_registry.dispatch_tui_event(
                 pi_tui_sdk::TuiLifecycleEvent::Reset(pi_tui_sdk::TuiResetReason::Clear),
-                chrono::Utc::now().timestamp_millis(),
+                pi_core::time::unix_timestamp_ms(),
             );
             self.host.pending_tui_effects.extend(effects);
         }
@@ -2338,7 +2338,7 @@ impl App {
                     self.session.active_run_id = Some(rid);
                 }
                 if self.host.tui_registry.has_tui_event_listeners() {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     let effects = self.host.tui_registry.dispatch_tui_event(
                         pi_tui_sdk::TuiLifecycleEvent::Agent(event.as_ref()),
                         now_ms,
@@ -2355,7 +2355,7 @@ impl App {
                 }
                 let agent_event = AgentEvent::AgentEnd { messages };
                 if self.host.tui_registry.has_tui_event_listeners() {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     let effects = self.host.tui_registry.dispatch_tui_event(
                         pi_tui_sdk::TuiLifecycleEvent::Agent(&agent_event),
                         now_ms,
@@ -2365,7 +2365,7 @@ impl App {
                 self.apply_agent_event(agent_event);
             }
             AgentSessionEvent::AgentSettled { aborted } => {
-                let now_ms = chrono::Utc::now().timestamp_millis();
+                let now_ms = pi_core::time::unix_timestamp_ms();
                 self.transcript.awaiting_assistant = false;
                 self.transcript.working_started_at = None;
                 if let Some(index) = self.transcript.streaming_assistant.take()
@@ -2683,7 +2683,7 @@ impl App {
                 if self.host.tui_registry.has_tui_event_listeners()
                     && let Some(view) = crate::ratatui_host::session_record_to_entry_view(&entry)
                 {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     let effects = crate::layout_cache::with_synced_mw_entries(self, |entries| {
                         self.host.tui_registry.dispatch_tui_event(
                             pi_tui_sdk::TuiLifecycleEvent::EntryAppended {
@@ -2703,7 +2703,7 @@ impl App {
                 self.session.last_cache_warming_notice = None;
                 if self.host.tui_registry.has_tui_event_listeners() {
                     let runs = crate::ratatui_host::summarize_transcript_runs(&document);
-                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     let effects = self.host.tui_registry.dispatch_tui_event(
                         pi_tui_sdk::TuiLifecycleEvent::RunsSynced { runs: &runs },
                         now_ms,
@@ -2712,7 +2712,7 @@ impl App {
                 }
             }
             AgentSessionEvent::CacheWarmed { usage, note } => {
-                let now_ms = chrono::Utc::now().timestamp_millis();
+                let now_ms = pi_core::time::unix_timestamp_ms();
                 self.session.cache_miss_tracker.observe_cache_warm(
                     &self.session.provider,
                     &self.session.model,
@@ -2749,7 +2749,7 @@ impl App {
                     .saturating_add(usage.cache_read)
                     .saturating_add(usage.cache_write);
                 if self.host.tui_registry.has_tui_event_listeners() {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     let effects = self.host.tui_registry.dispatch_tui_event(
                         pi_tui_sdk::TuiLifecycleEvent::UsageRecorded(&usage),
                         now_ms,
@@ -2852,7 +2852,7 @@ impl App {
             AgentEvent::MessageStart { message } => match message {
                 Message::System(_) => {}
                 Message::User(user) => {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     let ts = (user.timestamp_ms > 0)
                         .then_some(user.timestamp_ms)
                         .or(Some(now_ms));
@@ -2870,7 +2870,7 @@ impl App {
                     );
                 }
                 Message::Assistant(assistant) => {
-                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let now_ms = pi_core::time::unix_timestamp_ms();
                     self.transcript.awaiting_assistant = false;
                     let idx = self.transcript.items.len();
                     self.transcript.items.push(TranscriptItem::Assistant {
@@ -3117,7 +3117,7 @@ impl App {
                 tool_name,
                 args,
             } => {
-                let now_ms = chrono::Utc::now().timestamp_millis();
+                let now_ms = pi_core::time::unix_timestamp_ms();
                 self.transcript.awaiting_assistant = false;
                 self.transcript.tool_delta_throttle.remove(&tool_call_id);
                 self.transcript
@@ -3150,7 +3150,7 @@ impl App {
                 duration_ms,
                 ..
             } => {
-                let now_ms = chrono::Utc::now().timestamp_millis();
+                let now_ms = pi_core::time::unix_timestamp_ms();
                 self.transcript.tool_delta_throttle.remove(&tool_call_id);
                 self.transcript.tool_edit_previews.remove(&tool_call_id);
                 self.transcript

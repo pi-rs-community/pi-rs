@@ -13,6 +13,8 @@ deny = [
     { name = "termwiz", reason = "Use crossterm terminal backend exclusively" },
     { name = "serde_yaml", reason = "Deprecated and unmaintained; use pi_core::frontmatter" },
     { name = "fs2", reason = "Unmaintained; use std::fs::File::lock via pi_core::fs_lock" },
+    { name = "chrono-tz", reason = "Use jiff::tz::TimeZone" },
+    { name = "croner", reason = "Use owned 5-field POSIX cron over jiff::Zoned" },
 ]
 
 # Minimal explicit skip list restricted strictly to unavoidable upstream transitive pairs.

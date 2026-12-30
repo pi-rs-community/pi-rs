@@ -3,8 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::TimeZone;
-use chrono_tz::Asia::Shanghai;
+use jiff::tz::TimeZone;
 use pi_channel_sdk::{
     ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
     InboundKind, OutboundDelivery, OutboundLevel, OutboundReceipt, ReplyPolicy,
@@ -74,11 +73,13 @@ impl ChannelPlugin for ScriptedChannel {
 }
 
 fn shanghai_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> i64 {
-    Shanghai
-        .with_ymd_and_hms(year, month, day, hour, min, 0)
-        .single()
+    let shanghai = TimeZone::get("Asia/Shanghai").expect("Asia/Shanghai");
+    jiff::civil::date(year as i16, month as i8, day as i8)
+        .at(hour as i8, min as i8, 0, 0)
+        .to_zoned(shanghai)
         .expect("unambiguous Shanghai timestamp")
-        .timestamp_millis()
+        .timestamp()
+        .as_millisecond()
 }
 
 #[tokio::test]

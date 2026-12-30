@@ -2,7 +2,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -53,9 +54,13 @@ pub(crate) fn truncate_utf8_at_char_boundary(input: &str, max_bytes: usize) -> &
 }
 
 fn format_iso_utc(now_ms: i64) -> String {
-    Utc.timestamp_millis_opt(now_ms)
-        .single()
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    Timestamp::from_millisecond(now_ms)
+        .ok()
+        .map(|ts| {
+            ts.to_zoned(TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        })
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned())
 }
 

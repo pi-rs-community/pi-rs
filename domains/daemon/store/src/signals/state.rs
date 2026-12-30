@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Local, Utc};
-use chrono_tz::Tz;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use pi_channel_sdk::{OutboundLevel, ThreadKey};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,7 @@ pub(crate) struct SignalRuleStateRow {
 #[derive(Debug, Clone)]
 pub struct SignalRuleStore {
     store: DaemonStore,
-    timezone: Option<Tz>,
+    timezone: Option<TimeZone>,
 }
 
 impl SignalRuleStore {
@@ -107,7 +107,7 @@ impl SignalRuleStore {
         }
     }
 
-    pub fn with_timezone(mut self, timezone: Tz) -> Self {
+    pub fn with_timezone(mut self, timezone: TimeZone) -> Self {
         self.timezone = Some(timezone);
         self
     }
@@ -116,8 +116,8 @@ impl SignalRuleStore {
         &self.store
     }
 
-    pub fn timezone(&self) -> Option<Tz> {
-        self.timezone
+    pub fn timezone(&self) -> Option<&TimeZone> {
+        self.timezone.as_ref()
     }
 
     pub fn is_paused(&self, rule_id: &str) -> Result<bool, DaemonError> {
@@ -141,7 +141,7 @@ impl SignalRuleStore {
         rules: &[SignalRule],
         now_ms: i64,
     ) -> Result<Vec<SignalRuleStatusSnapshot>, DaemonError> {
-        let today_local = format_local_date(now_ms, self.timezone)?;
+        let today_local = format_local_date(now_ms, self.timezone.as_ref())?;
         self.store.with_conn(|conn| {
             let mut stmt = conn
                 .prepare_cached(
@@ -348,14 +348,17 @@ impl SignalRuleStore {
     }
 }
 
-pub(crate) fn format_local_date(now_ms: i64, timezone: Option<Tz>) -> Result<String, DaemonError> {
-    let utc = DateTime::<Utc>::from_timestamp_millis(now_ms)
-        .ok_or_else(|| DaemonError::InvalidInput(format!("timestamp out of range: {now_ms}")))?;
-    let date = match timezone {
-        Some(tz) => utc.with_timezone(&tz).date_naive(),
-        None => utc.with_timezone(&Local).date_naive(),
+pub(crate) fn format_local_date(
+    now_ms: i64,
+    timezone: Option<&TimeZone>,
+) -> Result<String, DaemonError> {
+    let ts = Timestamp::from_millisecond(now_ms)
+        .map_err(|_| DaemonError::InvalidInput(format!("timestamp out of range: {now_ms}")))?;
+    let zoned = match timezone {
+        Some(tz) => ts.to_zoned(tz.clone()),
+        None => ts.to_zoned(TimeZone::system()),
     };
-    Ok(date.format("%Y-%m-%d").to_string())
+    Ok(zoned.strftime("%Y-%m-%d").to_string())
 }
 
 pub(crate) fn load_rule_state_in_conn(

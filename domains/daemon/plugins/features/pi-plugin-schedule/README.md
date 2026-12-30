@@ -29,8 +29,8 @@ Ask the agent to create a task, or use the registered command:
 
 `create` takes a JSON object. `schedule` accepts `in Ns/Nm/Nh/Nd`, `every Ns/Nm/Nh/Nd`, an absolute
 RFC3339 timestamp with offset, or a five-field cron expression. Intervals have a one-second minimum.
-Cron uses `timezone`, an IANA name defaulting to `UTC`, including daylight-saving rules from Croner
-and chrono-tz. A one-shot timestamp must be in the future when created.
+Cron uses `timezone`, an IANA name defaulting to `UTC`, including daylight-saving rules via `jiff`
+and five-field POSIX cron. A one-shot timestamp must be in the future when created.
 
 Additional creation fields:
 
