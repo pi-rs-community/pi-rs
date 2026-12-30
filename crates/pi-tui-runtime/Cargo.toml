@@ -49,8 +49,6 @@ uuid = { workspace = true, features = ["v7"] }
 rustix = { workspace = true, features = ["fs", "termios", "process"] }
 
 [dev-dependencies]
-pi-plugin-tidy = { workspace = true, features = ["ratatui"] }
-pi-plugin-starline = { workspace = true, features = ["ratatui"] }
 pi-test-support.workspace = true
+pi-tui-runtime = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
-tempfile.workspace = true

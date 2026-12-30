@@ -27,6 +27,17 @@ fn pi_binary() -> PathBuf {
     }
     let bin_name = if cfg!(windows) { "pi.exe" } else { "pi" };
     let target_debug = repo_root().join("target/debug").join(bin_name);
+    static BUILD_PI_ONCE: std::sync::Once = std::sync::Once::new();
+    BUILD_PI_ONCE.call_once(|| {
+        if !target_debug.is_file() {
+            let status = Command::new("cargo")
+                .current_dir(repo_root())
+                .args(["build", "-p", "pi-cli", "--bin", "pi"])
+                .status()
+                .expect("run cargo build -p pi-cli --bin pi");
+            assert!(status.success(), "cargo build -p pi-cli --bin pi failed");
+        }
+    });
     if target_debug.is_file() {
         return target_debug;
     }
@@ -87,7 +98,10 @@ fn rpc_call(
         let parsed: Value = serde_json::from_str(line.trim()).unwrap_or_else(|err| {
             panic!("stdout contained non-JSON-RPC line ({err}): {line:?}");
         });
-        assert_eq!(parsed["jsonrpc"], "2.0", "every stdout frame must be JSON-RPC 2.0: {parsed}");
+        assert_eq!(
+            parsed["jsonrpc"], "2.0",
+            "every stdout frame must be JSON-RPC 2.0: {parsed}"
+        );
         if parsed.get("id").and_then(Value::as_u64) == Some(id) {
             return parsed;
         }
@@ -355,31 +369,38 @@ fn jsonrpc_mux_js_host_streams_large_get_history_over_nonblocking_stdout_pipe() 
 
     let temp = tempfile::tempdir().unwrap();
     let db_path = temp.path().join("sessions.db");
-    let repo = SqliteSessionRepo::open(&db_path).unwrap();
     let large_body = "x".repeat(256 * 1024);
     let sid = "019c0000-0000-7000-8000-00000000beef";
-    let seed_jsonl = temp.path().join("seed.jsonl");
-    let header_line = json!({
-        "type": "session",
-        "version": 4,
-        "id": sid,
-        "timestamp": "2026-12-29T00:00:00Z",
-        "cwd": temp.path().to_string_lossy(),
-    });
-    let msg_line = json!({
-        "type": "message",
-        "id": "entry-large-1",
-        "parentId": null,
-        "timestamp": "2026-12-29T00:00:01Z",
-        "message": {
-            "role": "user",
-            "content": [{ "type": "text", "text": large_body }],
-            "timestamp": 1_798_500_000_000i64
-        }
-    });
-    std::fs::write(&seed_jsonl, format!("{header_line}\n{msg_line}\n")).unwrap();
-    repo.sync_jsonl_file(&seed_jsonl).unwrap();
-    drop(repo);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use pi_core::{Message, UserMessage};
+            use pi_session::{SessionHeader, SessionRepository, SessionState};
+
+            let repo = SqliteSessionRepo::open(&db_path, None).unwrap();
+            let mut header = SessionHeader::new(sid);
+            header.metadata = Some(
+                serde_json::value::RawValue::from_string(
+                    json!({ "cwd": temp.path().to_string_lossy() }).to_string(),
+                )
+                .unwrap()
+                .into(),
+            );
+            let mut journal = repo.create(&header).await.unwrap();
+            let state = SessionState::new();
+            let (_, batch) = state
+                .prepare_append_message(Message::user(UserMessage::text(
+                    large_body.clone(),
+                    1_798_500_000_000,
+                )))
+                .unwrap();
+            journal
+                .materialize(&header, batch.mutations())
+                .await
+                .unwrap();
+        });
 
     // Spawn without `--no-extensions` so Node JS host runs (setting O_NONBLOCK on stdout fd 1).
     let mut child = spawn_pi_jsonrpc_mux(temp.path(), &[]);

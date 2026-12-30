@@ -62,12 +62,19 @@ impl NativeHookBridge {
         active_hook_mask: f64,
         hook_revision: f64,
     ) {
-        let mask = if active_hook_mask.is_finite() && active_hook_mask >= 0.0 {
+        const MAX_SAFE_JS_INTEGER_F64: f64 = ((1_u64 << 53) - 1) as f64;
+        let mask = if active_hook_mask.is_finite()
+            && (0.0..=MAX_SAFE_JS_INTEGER_F64).contains(&active_hook_mask)
+            && active_hook_mask.fract() == 0.0
+        {
             active_hook_mask as u64
         } else {
             u64::MAX
         };
-        let revision = if hook_revision.is_finite() && hook_revision >= 1.0 {
+        let revision = if hook_revision.is_finite()
+            && (1.0..=MAX_SAFE_JS_INTEGER_F64).contains(&hook_revision)
+            && hook_revision.fract() == 0.0
+        {
             hook_revision as u64
         } else {
             1
@@ -1056,5 +1063,108 @@ mod tests {
             0,
             "acknowledged retired generations must be removed immediately instead of accumulating"
         );
+    }
+
+    #[tokio::test]
+    async fn update_generation_hooks_clamps_invalid_or_unsafe_float_masks_and_retire_clears_state()
+    {
+        use std::sync::Arc;
+
+        use pi_js_plugin::{
+            JsCallbackDispatcher, JsCallbackError, JsGenerationRequest, JsPluginHost,
+        };
+        use serde_json::json;
+
+        struct NoopTransport;
+
+        #[async_trait::async_trait]
+        impl super::JsHostTransport for Arc<NoopTransport> {
+            async fn call_operation(
+                &self,
+                operation: String,
+                _context: Option<super::NativeExtensionContext>,
+                _bridge: super::NativeHookBridge,
+            ) -> Result<String, JsCallbackError> {
+                let value: serde_json::Value = serde_json::from_str(&operation).unwrap();
+                match value["type"].as_str() {
+                    Some("prepareGeneration") => Ok(json!({
+                        "generationId": "js-mask-1",
+                        "plugins": [],
+                        "diagnostics": [],
+                        "activeHookMask": 0
+                    })
+                    .to_string()),
+                    Some("retireGeneration") => Ok("null".to_string()),
+                    other => panic!("unexpected operation: {other:?}"),
+                }
+            }
+
+            fn notify_operation(&self, _operation: String, _bridge: super::NativeHookBridge) {}
+        }
+
+        let host = super::NativePiHost::new(Arc::new(NoopTransport));
+        let req: JsGenerationRequest = serde_json::from_value(json!({
+            "projectTrusted": false,
+            "agentDir": "/tmp",
+            "mode": "print",
+            "cwd": "/tmp"
+        }))
+        .unwrap();
+        let manifest = host.prepare_generation(req).await.unwrap();
+        assert_eq!(host.tracked_generation_count(), 1);
+
+        let bridge = host.hook_bridge();
+        const MAX_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+
+        bridge.update_generation_hooks(manifest.generation_id.clone(), 0.0, 2.0);
+        assert_eq!(host.active_hook_mask(&manifest.generation_id), Some(0));
+        assert_eq!(host.hook_revision(&manifest.generation_id), 2);
+
+        bridge.update_generation_hooks(
+            manifest.generation_id.clone(),
+            MAX_SAFE_INTEGER as f64,
+            MAX_SAFE_INTEGER as f64,
+        );
+        assert_eq!(
+            host.active_hook_mask(&manifest.generation_id),
+            Some(MAX_SAFE_INTEGER)
+        );
+        assert_eq!(
+            host.hook_revision(&manifest.generation_id),
+            MAX_SAFE_INTEGER
+        );
+
+        // Edge cases: NaN, negative, infinity, > 2^53 - 1 (precision loss), and fractional masks
+        // must conservatively fall back to u64::MAX so no registered hook bit is silently skipped.
+        for unsafe_mask in [
+            f64::NAN,
+            -1.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            9_007_199_254_740_992.0, // 2^53
+            3.5,
+        ] {
+            bridge.update_generation_hooks(manifest.generation_id.clone(), unsafe_mask, -5.0);
+            assert_eq!(
+                host.active_hook_mask(&manifest.generation_id),
+                Some(u64::MAX),
+                "mask {unsafe_mask:?} must fall back to u64::MAX"
+            );
+            assert_eq!(host.hook_revision(&manifest.generation_id), 1);
+        }
+
+        // Retiring the generation synchronously drops both `hook_states` and `generations`,
+        // and `flush_retirements` completes the async `retireGeneration` handoff cleanly.
+        host.retire_generation(&manifest.generation_id);
+        assert_eq!(host.active_hook_mask(&manifest.generation_id), None);
+        assert_eq!(host.hook_revision(&manifest.generation_id), 0);
+        assert!(
+            host.generations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+        host.flush_retirements().await.unwrap();
+        assert_eq!(host.tracked_generation_count(), 0);
     }
 }

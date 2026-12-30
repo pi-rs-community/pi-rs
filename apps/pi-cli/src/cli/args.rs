@@ -547,6 +547,7 @@ impl Cli {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parse_pi() -> Self {
         Self::parse_from(std::env::args_os().map(normalize_pi_arg))
     }

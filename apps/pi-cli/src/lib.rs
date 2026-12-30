@@ -1,4 +1,4 @@
-#![warn(unreachable_pub)]
+#![cfg_attr(any(test, feature = "test-support"), warn(unreachable_pub))]
 
 mod cli;
 mod commands;
@@ -585,11 +585,13 @@ async fn run(
     Ok(rpc_signals.map_or(0, RpcSignals::exit_code))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod bench_support {
     pub use pi_tui_runtime::bench_support::*;
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support {
     pub use crate::cli::{

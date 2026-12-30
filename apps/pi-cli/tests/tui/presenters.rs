@@ -1,12 +1,12 @@
 use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::sync::Arc;
 
+use pi_core::{PluginId, ToolCallId};
 use pi_plugin::{
     EmptyActivityLookup, FrameStyle, Presentation, PresentationDensity, PresentationIconSet,
     PresentationPreferences, PresentationRegistry, SemanticColor, StyleColor,
     ToolPresentationContext, ToolPresenter, ViewSpan,
 };
-use pi_core::{PluginId, ToolCallId};
 use ratatui::style::Color;
 use ratatui::text::Line;
 use serde_json::{Value, json};
@@ -597,10 +597,7 @@ fn custom_theme_slots_and_next_middleware_customize_builtin_coding_tools() {
             PluginId::new("user-audit-theme")
         }
 
-        fn register(
-            &self,
-            context: &mut pi_plugin::RegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_tool_presenter(Arc::new(BorderedBashWrapper));
             Ok(())
         }
@@ -3276,8 +3273,8 @@ fn framed_transcript_middleware_shifts_links_for_hover_click_and_osc8() {
 async fn abi_v3_popover_outside_click_passthrough_except_anchor_and_paste_and_complete_with_effect()
 {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-    use pi_plugin::PluginId;
     use pi_core::AbortHandle;
+    use pi_plugin::PluginId;
     use pi_tui_sdk::layout::Rect;
     use pi_tui_sdk::{
         PopoverOutsideClick, TuiEffect, TuiHost, TuiKeyEvent, TuiLayoutEnv, TuiMouseEvent,

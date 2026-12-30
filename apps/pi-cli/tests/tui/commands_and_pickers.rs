@@ -400,10 +400,7 @@ async fn slash_commands_do_not_show_working_before_agent_execution() {
         fn id(&self) -> pi_core::PluginId {
             pi_core::PluginId::new("command-feedback")
         }
-        fn register(
-            &self,
-            context: &mut pi_plugin::RegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_command(Arc::new(LocalCommand(false)))?;
             context.register_command(Arc::new(LocalCommand(true)))
         }
@@ -2810,10 +2807,10 @@ async fn coding_session_registers_dream_command_via_session_only_trust_and_works
 async fn resume_run_cli_mode_and_tui_continue_banner_resume_interrupted_session() {
     use pi_agent::AgentOptions;
     use pi_agent::PiRuntime;
+    use pi_core::{PluginId, ThinkingLevel, ToolReplay, ToolResult};
     use pi_plugin::{
         Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink,
     };
-    use pi_core::{PluginId, ThinkingLevel, ToolReplay, ToolResult};
     use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
     use pi_session::{
         InMemorySessionRepository, LaneRecordEntry, MAIN_LANE, NewLaneRecord, OpenSessionOptions,
@@ -3112,10 +3109,10 @@ async fn tui_pause_and_continue_banner_round_trip() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use pi_agent::AgentOptions;
+    use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode};
     use pi_plugin::{
         Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink,
     };
-    use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     let entered = Arc::new(tokio::sync::Notify::new());

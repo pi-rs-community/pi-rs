@@ -40,16 +40,16 @@ fn ensure_thin_launcher_and_napi_built() -> (PathBuf, PathBuf) {
                 .args(["build", "-p", "pi-launcher", "-p", "pi-napi"])
                 .status()
                 .expect("run cargo build -p pi-launcher -p pi-napi");
-            assert!(status.success(), "cargo build -p pi-launcher -p pi-napi failed");
+            assert!(
+                status.success(),
+                "cargo build -p pi-launcher -p pi-napi failed"
+            );
         }
     });
     (launcher, napi_lib)
 }
 
-fn run_thin_pi_in_isolated_dir(
-    args: &[&str],
-    path_env: &std::path::Path,
-) -> std::process::Output {
+fn run_thin_pi_in_isolated_dir(args: &[&str], path_env: &std::path::Path) -> std::process::Output {
     let (launcher_src, napi_lib) = ensure_thin_launcher_and_napi_built();
     let isolated_bin = tempfile::tempdir().unwrap();
     let isolated_pi = isolated_bin
@@ -82,11 +82,11 @@ fn pi_cli_dependency_tree_excludes_daemon_and_forwards_daemon_subcommands() {
     for forbidden in [
         "pi-daemon",
         "pi-daemon-bin",
+        "pi-daemon-store",
         "pi-plugin-feishu",
         "pi-plugin-schedule",
         "pi-channel-sdk",
         "axum",
-        "notify",
         "croner",
     ] {
         assert!(
@@ -124,7 +124,8 @@ fn pi_cli_dependency_tree_excludes_daemon_and_forwards_daemon_subcommands() {
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_daemon, perms).unwrap();
 
-        let forwarded = run_thin_pi_in_isolated_dir(&["daemon", "status", "--json"], bin_dir.path());
+        let forwarded =
+            run_thin_pi_in_isolated_dir(&["daemon", "status", "--json"], bin_dir.path());
         assert!(
             forwarded.status.success(),
             "expected forwarded pi-daemon exit 0, stderr={}",

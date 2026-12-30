@@ -251,8 +251,8 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
     use pi_coding_tools::bash::{
         BackgroundTaskRegistry, BackgroundTasksPlugin, BashToolOptions, ConfiguredBashPlugin,
     };
-    use pi_plugin::{ActivityStatus, PluginContext, PresentationMode};
     use pi_core::ToolCall;
+    use pi_plugin::{ActivityStatus, PluginContext, PresentationMode};
     use pi_session::{
         PiPluginContext, PluginContextBinding, SessionError, SessionGenerationFactory,
     };
@@ -636,11 +636,11 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
     use pi_agent::AgentOptions;
     use pi_coding::CreateSessionOptionsWorkspaceExt;
     use pi_coding_tools::bash::{BackgroundTaskRegistry, BackgroundTasksPlugin};
+    use pi_core::{ToolCall, ToolExecutionMode, ToolResult, ToolSpec};
     use pi_plugin::{
         ActivityStatus, PluginContext, PresentationMode, Tool, ToolContext, ToolError,
         ToolUpdateSink,
     };
-    use pi_core::{ToolCall, ToolExecutionMode, ToolResult, ToolSpec};
     use pi_plugin_codemode::{CodemodeOptions, ConfiguredCodemodePlugin};
     use pi_session::{
         PiPluginContext, PluginContextBinding, SessionError, SessionGenerationFactory,
@@ -745,10 +745,7 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
             pi_core::PluginId::new("cm-e2e-tools")
         }
 
-        fn register(
-            &self,
-            context: &mut pi_plugin::RegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_tool(Arc::new(GateStepTool {
                 entered: Arc::clone(&self.entered),
                 release: Arc::clone(&self.release),

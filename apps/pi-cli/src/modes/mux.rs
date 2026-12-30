@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pi_coding::mux::{CodingMuxDispatcher, CodingSessionPool, CodingSessionPoolOptions, TransportTrust};
+use pi_coding::mux::{
+    CodingMuxDispatcher, CodingSessionPool, CodingSessionPoolOptions, TransportTrust,
+};
 use pi_js_plugin::JsPluginHost;
 use pi_rpc::jsonrpc::RuntimeMode;
 use pi_settings::SettingsManager;
@@ -31,7 +33,8 @@ impl Drop for StdoutProtocolGuard {
 }
 
 #[cfg(unix)]
-fn claim_isolated_protocol_stdout() -> Result<(pi_rpc::NonblockingSafeFdWriter, StdoutProtocolGuard), String> {
+fn claim_isolated_protocol_stdout()
+-> Result<(pi_rpc::NonblockingSafeFdWriter, StdoutProtocolGuard), String> {
     let proto_fd = rustix::io::dup(rustix::stdio::stdout())
         .map_err(|err| format!("failed to duplicate protocol stdout fd: {err}"))?;
     let saved_stdout = rustix::io::dup(&proto_fd)
@@ -78,8 +81,11 @@ pub(crate) async fn run_stdio_mux(
     options.js_plugin_host = js_host;
 
     let pool = Arc::new(CodingSessionPool::open(options).map_err(|err| err.to_string())?);
-    let dispatcher =
-        CodingMuxDispatcher::new(Arc::clone(&pool), TransportTrust::LocalTrusted, RuntimeMode::Mux);
+    let dispatcher = CodingMuxDispatcher::new(
+        Arc::clone(&pool),
+        TransportTrust::LocalTrusted,
+        RuntimeMode::Mux,
+    );
 
     let serve = dispatcher.serve_stdio_mux(tokio::io::stdin(), protocol_stdout);
     let outcome = tokio::select! {

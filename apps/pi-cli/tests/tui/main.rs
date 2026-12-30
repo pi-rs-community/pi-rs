@@ -1,17 +1,16 @@
 mod background_shells;
 mod command_completions;
 mod commands_and_pickers;
-mod composer_and_selection;
 mod presenters;
 mod subagents;
 mod transcript_and_layout;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pi_coding::ProjectTrustService;
-use pi_plugin::CommandSpec;
 use pi_core::{
     AgentEvent, ContentBlock, Message, ModelId, ModelSpec, ProviderId, StopReason, ToolCallId,
 };
+use pi_plugin::CommandSpec;
 use pi_session::{
     AgentSessionEvent, CompactionEntry, PreparedSessionGeneration, QueueSnapshot, Session,
     SessionEntry, SessionGenerationRequest, SessionHeader, SessionInput, SessionManager,
@@ -38,11 +37,9 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::{TerminalOptions, Viewport};
-use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 struct RecordingClipboard {
@@ -55,8 +52,6 @@ impl ClipboardWriter for RecordingClipboard {
         Ok(())
     }
 }
-
-struct FailingClipboard;
 
 fn billed_usage(input: u64, output: u64, cache_read: u64, cache_write: u64) -> pi_core::Usage {
     pi_core::Usage {
@@ -75,12 +70,6 @@ fn agent_message(message: Message) -> pi_session::AgentMessage {
 
 fn raw_json(value: serde_json::Value) -> Arc<serde_json::value::RawValue> {
     Arc::from(serde_json::value::to_raw_value(&value).unwrap())
-}
-
-impl ClipboardWriter for FailingClipboard {
-    fn set_text(&mut self, _text: &str) -> Result<(), String> {
-        Err("clipboard denied".to_string())
-    }
 }
 
 pub(crate) fn coding_test_app() -> App {
@@ -161,44 +150,6 @@ fn render_app(app: &App, width: u16, height: u16) -> String {
         screen.push('\n');
     }
     screen
-}
-
-fn mouse_event(kind: MouseEventKind) -> MouseEvent {
-    MouseEvent {
-        kind,
-        column: 0,
-        row: 0,
-        modifiers: KeyModifiers::NONE,
-    }
-}
-
-fn blank_surface(width: u16, height: u16) -> ScreenTextSurface {
-    let area = Rect::new(0, 0, width, height);
-    ScreenTextSurface::capture(&ratatui::buffer::Buffer::empty(area))
-}
-
-fn drag_screen_selection(
-    app: &mut App,
-    surface: &ScreenTextSurface,
-    start: (u16, u16),
-    end: (u16, u16),
-) {
-    for (kind, (column, row)) in [
-        (MouseEventKind::Down(MouseButton::Left), start),
-        (MouseEventKind::Drag(MouseButton::Left), end),
-        (MouseEventKind::Up(MouseButton::Left), end),
-    ] {
-        handle_mouse(
-            MouseEvent {
-                kind,
-                column,
-                row,
-                modifiers: KeyModifiers::NONE,
-            },
-            app,
-            surface,
-        );
-    }
 }
 
 fn contrast_ratio(foreground: Color, background: (u8, u8, u8)) -> f64 {

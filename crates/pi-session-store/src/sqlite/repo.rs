@@ -977,6 +977,42 @@ fn decode_summary_row_fast(row: &rusqlite::Row<'_>) -> Result<SessionSummary, Hi
     })
 }
 
+const SESSIONS_TOP_LIST_SQL: &str = "
+    SELECT session_id, storage_key, created_at_ms, updated_at_ms,
+           source_format, parent_session_id, session_file,
+           metadata_json, wire_fields_json,
+           title, first_user_message, message_count, size_bytes
+    FROM sessions
+    WHERE isolated_parent_key IS NULL
+    ORDER BY updated_at_ms DESC, session_id ASC
+";
+
+impl SqliteSessionRepo {
+    /// Returns the `EXPLAIN QUERY PLAN` detail rows for the top-level `list()` query so
+    /// tests can verify `idx_sessions_top_updated` covering-index usage deterministically.
+    pub async fn explain_list_query_plan(self: &Arc<Self>) -> Result<Vec<String>, HistoryError> {
+        self.run_blocking(|repo| {
+            repo.with_reader(|conn| {
+                let sql = format!("EXPLAIN QUERY PLAN {SESSIONS_TOP_LIST_SQL}");
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|err| sqlite_err("failed to prepare EXPLAIN QUERY PLAN", err))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(3))
+                    .map_err(|err| sqlite_err("failed to execute EXPLAIN QUERY PLAN", err))?;
+                let mut details = Vec::new();
+                for row in rows {
+                    details.push(
+                        row.map_err(|err| sqlite_err("failed to decode EXPLAIN QUERY PLAN", err))?,
+                    );
+                }
+                Ok(details)
+            })
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl SessionRepository for SqliteSessionRepo {
     async fn list(&self) -> Result<Vec<SessionSummary>, HistoryError> {
@@ -984,15 +1020,7 @@ impl SessionRepository for SqliteSessionRepo {
             repo.sync_legacy_if_configured()?;
             repo.with_reader(|conn| {
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
-                                source_format, parent_session_id, session_file,
-                                metadata_json, wire_fields_json,
-                                title, first_user_message, message_count, size_bytes
-                         FROM sessions
-                         WHERE isolated_parent_key IS NULL
-                         ORDER BY updated_at_ms DESC, session_id ASC",
-                    )
+                    .prepare_cached(SESSIONS_TOP_LIST_SQL)
                     .map_err(|err| sqlite_err("failed to prepare sessions list query", err))?;
                 let mut rows = stmt
                     .query([])

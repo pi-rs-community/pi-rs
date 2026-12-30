@@ -1,11 +1,11 @@
 use super::*;
 use pi_agent::PiRuntime;
+use pi_core::{CustomMessage, CustomMessageContent, ToolResult};
 use pi_plugin::{
     ActivityId, ActivitySnapshot, ActivityStatus, FrameStyle, Presentation, SemanticColor,
     StatusIcon, StyleColor, ToolPresentationContext, ToolPresenter, TreeNode, ViewBlock, ViewLine,
     ViewSpan, ViewStyle,
 };
-use pi_core::{CustomMessage, CustomMessageContent, ToolResult};
 use pi_plugin_subagents::{SubagentRuntime, SubagentsPlugin};
 use serde_json::json;
 
@@ -722,10 +722,7 @@ fn third_party_tool_presenter_middleware_wraps_and_transforms_subagent_ir_via_ne
             pi_core::PluginId::new("decorator")
         }
 
-        fn register(
-            &self,
-            context: &mut pi_plugin::RegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_tool_presenter(Arc::new(BorderDecoratorPresenter));
             Ok(())
         }
@@ -842,10 +839,10 @@ fn generic_presentation_renders_boxed_code_diff_and_recursive_trees() {
 async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_bridge() {
     use pi_agent::AgentOptions;
     use pi_coding::CreateSessionOptionsWorkspaceExt;
+    use pi_core::{ToolCall, ToolExecutionMode, ToolSpec};
     use pi_plugin::{
         PluginContext, PresentationMode, Tool, ToolContext, ToolError, ToolUpdateSink,
     };
-    use pi_core::{ToolCall, ToolExecutionMode, ToolSpec};
     use pi_plugin_subagents::SubagentProfile;
     use pi_session::{
         PiPluginContext, PluginContextBinding, SessionError, SessionGenerationFactory,
@@ -911,10 +908,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
             pi_core::PluginId::new("test-echo")
         }
 
-        fn register(
-            &self,
-            context: &mut pi_plugin::RegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_tool(Arc::new(EchoTool))
         }
     }

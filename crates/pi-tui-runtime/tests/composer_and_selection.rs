@@ -1,4 +1,261 @@
-use super::*;
+use std::io;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use pi_core::{PluginId, ToolCallId};
+use pi_plugin::{
+    CommandSpec, FrameStyle, Presentation, PresentationRegistry, SemanticColor,
+    ToolPresentationContext, ToolPresenter, ViewBlock, ViewLine, ViewSpan, ViewStyle,
+};
+use pi_session::QueueSnapshot;
+use pi_tui_runtime::bottom_pane::*;
+use pi_tui_runtime::clipboard::ClipboardWriter;
+use pi_tui_runtime::components::ComposerInput;
+use pi_tui_runtime::controller::*;
+use pi_tui_runtime::state::*;
+use pi_tui_runtime::terminal::*;
+use pi_tui_runtime::text_selection::{ScreenSelection, ScreenTextSurface};
+use pi_tui_runtime::transcript::*;
+use pi_tui_runtime::view::*;
+use pi_tui_runtime::*;
+use ratatui::Terminal;
+use ratatui::backend::{CrosstermBackend, TestBackend};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::{TerminalOptions, Viewport};
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+struct RecordingClipboard {
+    text: Option<String>,
+}
+
+impl ClipboardWriter for RecordingClipboard {
+    fn set_text(&mut self, text: &str) -> Result<(), String> {
+        self.text = Some(text.to_string());
+        Ok(())
+    }
+}
+
+struct FailingClipboard;
+
+impl ClipboardWriter for FailingClipboard {
+    fn set_text(&mut self, _text: &str) -> Result<(), String> {
+        Err("clipboard denied".to_string())
+    }
+}
+
+struct TestWritePresenter;
+
+impl ToolPresenter for TestWritePresenter {
+    fn matches_tool(&self, tool_name: &str) -> bool {
+        tool_name == "write"
+    }
+
+    fn present_tool(
+        &self,
+        ctx: &ToolPresentationContext<'_>,
+        _next: &dyn Fn() -> Option<Presentation>,
+    ) -> Option<Presentation> {
+        let path = ctx
+            .args
+            .get("file_path")
+            .or_else(|| ctx.args.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .or(ctx.fallback_detail)
+            .unwrap_or("");
+        let header = ViewLine::new(vec![
+            ViewSpan::styled("write", ViewStyle::semantic(SemanticColor::ToolTitle)),
+            ViewSpan::raw(format!(" {path}")),
+        ]);
+        let mut body = Vec::new();
+        if let Some(content) = ctx.args.get("content").and_then(serde_json::Value::as_str) {
+            let lines: Vec<&str> = content.split('\n').collect();
+            let limit = if ctx.expanded {
+                lines.len()
+            } else {
+                10.min(lines.len())
+            };
+            for line in &lines[..limit] {
+                body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::raw(
+                    (*line).to_string(),
+                )])));
+            }
+            if !ctx.expanded && lines.len() > limit {
+                body.push(ViewBlock::Line(ViewLine::new(vec![ViewSpan::styled(
+                    format!("... {} more lines", lines.len() - limit),
+                    ViewStyle::semantic(SemanticColor::Muted),
+                )])));
+            }
+        }
+        Some(Presentation {
+            frame: FrameStyle::Boxed { bg: None },
+            icon: None,
+            header,
+            body,
+            footer: None,
+            collapsible: true,
+        })
+    }
+}
+
+fn demo_app() -> App {
+    let mut app = App::for_test();
+    app.host.presenters = Arc::new(PresentationRegistry::from_registered(
+        vec![(
+            PluginId::new("test-write-presenter"),
+            Arc::new(TestWritePresenter),
+        )],
+        Vec::new(),
+    ));
+    app.transcript.items = pi_tui_runtime::transcript::TranscriptStore::from_vec(vec![
+        TranscriptItem::User("把插件 reload 的边界再收紧一点。".to_string()),
+        TranscriptItem::Assistant {
+            thinking: String::new(),
+            text: "我会保留正在运行的 session，并原子替换完整插件 generation。\n\n- 新请求看到新 generation\n- 当前请求继续使用旧 generation".to_string(),
+            segments: Vec::new(),
+            streaming: false,
+            error: None,
+        },
+        TranscriptItem::Tool {
+            render_result: None,
+            id: ToolCallId::new("call-read"),
+            name: "read".to_string(),
+            detail: Some("crates/pi-tui-runtime/src/lib.rs".to_string()),
+            input: Some("{\n  \"path\": \"crates/pi-tui-runtime/src/lib.rs\"\n}".to_string()),
+            output: Some("file contents".to_string()),
+            state: ToolState::Succeeded,
+        },
+        TranscriptItem::Shell {
+            command: "cargo test -p pi-tui-runtime".to_string(),
+            output: "running 18 tests\ntest result: ok. 18 passed".to_string(),
+            excluded_from_context: false,
+            state: ShellState::Finished {
+                exit_code: Some(0),
+                cancelled: false,
+                timed_out: false,
+                truncated: false,
+            },
+        },
+    ]);
+    app.composer.input = ComposerInput::from_text("继续完善 reload 测试");
+    app.session.queue = QueueSnapshot {
+        steering: Vec::new(),
+        follow_up: vec!["完成后跑完整测试".to_string()],
+        items: Vec::new(),
+    };
+    app.session.command_specs = vec![CommandSpec {
+        name: "skill:code-review".to_string(),
+        description: "Review changes against repository standards".to_string(),
+        argument_hint: Some("[task]".to_string()),
+    }];
+    app.session.model = "gpt-5.6-sol".to_string();
+    app.session.thinking = "high".to_string();
+    app.session.session_tokens = 12_450;
+    app.session.session_usage = pi_core::Usage {
+        input: 8_450,
+        output: 4_000,
+        total_tokens: 12_450,
+        ..pi_core::Usage::default()
+    };
+    app.session.context_tokens = Some(8_192);
+    app
+}
+
+fn render_app(app: &App, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let palette = UiPalette::from_background(Some(RgbColor::new(255, 255, 255)));
+    terminal.draw(|frame| draw(frame, app, palette)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..height {
+        let mut line = String::new();
+        for x in 0..width {
+            line.push_str(buffer[(x, y)].symbol());
+        }
+        screen.push_str(line.trim_end());
+        screen.push('\n');
+    }
+    screen
+}
+
+fn mouse_event(kind: MouseEventKind) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn blank_surface(width: u16, height: u16) -> ScreenTextSurface {
+    let area = Rect::new(0, 0, width, height);
+    ScreenTextSurface::capture(&ratatui::buffer::Buffer::empty(area))
+}
+
+fn drag_screen_selection(
+    app: &mut App,
+    surface: &ScreenTextSurface,
+    start: (u16, u16),
+    end: (u16, u16),
+) {
+    for (kind, (column, row)) in [
+        (MouseEventKind::Down(MouseButton::Left), start),
+        (MouseEventKind::Drag(MouseButton::Left), end),
+        (MouseEventKind::Up(MouseButton::Left), end),
+    ] {
+        handle_mouse(
+            MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            app,
+            surface,
+        );
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn find_buffer_row(
+    buffer: &ratatui::buffer::Buffer,
+    width: u16,
+    height: u16,
+    needle: &str,
+) -> Option<u16> {
+    (0..height).find(|&y| {
+        let row = (0..width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>();
+        row.contains(needle)
+    })
+}
+
+fn find_buffer_position(
+    buffer: &ratatui::buffer::Buffer,
+    width: u16,
+    height: u16,
+    needle: &str,
+) -> Option<(u16, u16)> {
+    (0..height).find_map(|y| {
+        (0..width)
+            .find(|&x| {
+                (x..width)
+                    .map(|column| buffer[(column, y)].symbol())
+                    .collect::<String>()
+                    .starts_with(needle)
+            })
+            .map(|x| (x, y))
+    })
+}
 
 #[test]
 fn input_history_navigates_older_and_newer_then_restores_draft() {
@@ -460,17 +717,17 @@ fn screen_selection_and_copy_work_on_the_trust_prompt() {
     let directory = tempfile::tempdir().unwrap();
     let project = directory.path().join("project");
     std::fs::create_dir_all(project.join(".pi/skills")).unwrap();
-    let (service, _) = ProjectTrustService::new(
-        &directory.path().join("agent"),
-        None,
-        true,
-        pi_settings::DefaultProjectTrust::Ask,
-    )
-    .unwrap();
     let mut app = demo_app();
     app.modal.trust_prompt = Some(TrustPromptState {
         cwd: project.clone(),
-        options: trust_port(service).manual_options(&project).unwrap(),
+        options: vec![
+            TrustOption {
+                label: "Yes, trust this project folder".to_string(),
+            },
+            TrustOption {
+                label: "No, run without project resources".to_string(),
+            },
+        ],
         selected: 0,
         response: None,
     });
@@ -1422,16 +1679,16 @@ fn at_file_completion_caches_workspace_inventory_and_skips_plain_typing() {
 
     // Plain typing takes the zero-allocation fast path without populating caches.
     app.composer.input.set_text("hello plain prompt");
-    let plain = super::slash_commands::cached_suggestions_for_app(&app);
+    let plain = pi_tui_runtime::slash_commands::cached_suggestions_for_app(&app);
     assert!(plain.is_empty());
     assert!(app.caches.suggestions.borrow().is_none());
     assert!(app.caches.workspace_files.borrow().is_none());
 
     // `@m` scans workspace once and caches both the file inventory and suggestions.
     app.composer.input.set_text("check @m");
-    let first = super::slash_commands::cached_suggestions_for_app(&app);
+    let first = pi_tui_runtime::slash_commands::cached_suggestions_for_app(&app);
     assert!(!first.is_empty());
-    let second = super::slash_commands::cached_suggestions_for_app(&app);
+    let second = pi_tui_runtime::slash_commands::cached_suggestions_for_app(&app);
     assert!(Arc::ptr_eq(&first, &second));
     let inventory_first = Arc::clone(
         &app.caches
@@ -1444,7 +1701,7 @@ fn at_file_completion_caches_workspace_inventory_and_skips_plain_typing() {
 
     // Refining `@m` -> `@main` reuses the cached workspace file inventory without re-scanning disk.
     app.composer.input.insert_str("ain");
-    let refined = super::slash_commands::cached_suggestions_for_app(&app);
+    let refined = pi_tui_runtime::slash_commands::cached_suggestions_for_app(&app);
     assert!(
         refined
             .iter()

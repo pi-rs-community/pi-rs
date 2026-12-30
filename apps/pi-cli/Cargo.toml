@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+default = []
+test-support = []
+
 [[bin]]
 name = "pi"
 path = "src/main.rs"
@@ -60,12 +64,16 @@ rustix = { workspace = true, features = ["fs", "stdio", "termios", "process"] }
 [dev-dependencies]
 axum = { workspace = true, features = ["ws"] }
 pi-bench.workspace = true
-pi-channel-sdk.workspace = true
+pi-cli = { workspace = true, features = ["test-support"] }
 pi-coding-tools.workspace = true
 pi-plugin-codemode.workspace = true
 pi-plugin-skills.workspace = true
 pi-plugin-subagents.workspace = true
 pi-plugin-tidy = { workspace = true, features = ["ratatui"] }
+pi-session-store = { workspace = true, features = ["sqlite"] }
 pi-test-support.workspace = true
+pi-tui-runtime = { workspace = true, features = ["test-support"] }
 ratatui.workspace = true
-reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+unicode-width.workspace = true

@@ -4,8 +4,8 @@
 //! recovery reduction, pure JSONL codec, and async storage ports.
 //!
 //! This crate performs zero filesystem I/O and has no runtime dependency on Tokio.
-//! Hosts that store sessions in local `.jsonl` files (such as `pi-session-jsonl`),
-//! SQLite, Postgres, Redis, S3, or memory implement [`SessionJournal`] and
+//! Hosts that store sessions in local `.jsonl` or SQLite backends (such as `pi-session-store`),
+//! Postgres, Redis, S3, or memory implement [`SessionJournal`] and
 //! [`SessionRepository`].
 
 mod arena;

@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustPromptRequest, ProjectTrustService};
-use pi_plugin::PresentationMode;
 use pi_core::{ContentBlock, Message};
+use pi_plugin::PresentationMode;
 use pi_session::{PluginContextBinding, Session, SessionInput, SessionObservation, SessionUpdate};
 use tokio::sync::mpsc;
 
@@ -122,6 +122,7 @@ impl CliMode {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_interactive(&self) -> bool {
         matches!(self, Self::Tui { .. })
     }
@@ -198,6 +199,7 @@ pub struct CodingToolPreviewProvider {
 
 enum PreviewRegistrySource {
     LiveSession(Session),
+    #[cfg(any(test, feature = "test-support"))]
     Fixed(Arc<pi_plugin::FrozenRegistries>),
 }
 
@@ -208,6 +210,7 @@ impl CodingToolPreviewProvider {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_registries(registries: Arc<pi_plugin::FrozenRegistries>) -> Self {
         Self {
             source: PreviewRegistrySource::Fixed(registries),
@@ -219,6 +222,7 @@ impl CodingToolPreviewProvider {
             PreviewRegistrySource::LiveSession(session) => {
                 session.catalog().registries().tool(tool_name)
             }
+            #[cfg(any(test, feature = "test-support"))]
             PreviewRegistrySource::Fixed(registries) => registries.tool(tool_name),
         }
     }
@@ -245,8 +249,7 @@ impl pi_tui_runtime::ToolPreviewProvider for CodingToolPreviewProvider {
             Ok(Some(diff)) => Some(Ok(diff)),
             Ok(None) => None,
             Err(
-                pi_plugin::ToolError::Execution(msg)
-                | pi_plugin::ToolError::InvalidArguments(msg),
+                pi_plugin::ToolError::Execution(msg) | pi_plugin::ToolError::InvalidArguments(msg),
             ) => Some(Err(msg)),
             Err(other) => Some(Err(other.to_string())),
         }
