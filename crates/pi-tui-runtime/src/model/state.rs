@@ -3452,7 +3452,9 @@ fn append_live_shell_output(output: &mut String, delta: &str) {
         let snap_end = start
             .saturating_add(LIVE_SHELL_NEWLINE_SNAP_BYTES)
             .min(delta.len());
-        if let Some(nl_rel) = delta[start..snap_end].find('\n')
+        if let Some(nl_rel) = delta.as_bytes()[start..snap_end]
+            .iter()
+            .position(|&b| b == b'\n')
             && start + nl_rel + 1 < delta.len()
         {
             start += nl_rel + 1;
@@ -3488,13 +3490,19 @@ fn append_live_shell_output(output: &mut String, delta: &str) {
     let snap_end = keep_start
         .saturating_add(LIVE_SHELL_NEWLINE_SNAP_BYTES)
         .min(output.len());
-    if let Some(nl_rel) = output[keep_start..snap_end].find('\n')
+    if let Some(nl_rel) = output.as_bytes()[keep_start..snap_end]
+        .iter()
+        .position(|&b| b == b'\n')
         && keep_start + nl_rel + 1 < output.len()
     {
         keep_start += nl_rel + 1;
     }
-    output.drain(..keep_start);
-    output.insert_str(0, LIVE_SHELL_TRUNCATION_PREFIX);
+    if already_truncated {
+        output.drain(body_offset..keep_start);
+    } else {
+        output.drain(..keep_start);
+        output.insert_str(0, LIVE_SHELL_TRUNCATION_PREFIX);
+    }
 }
 
 #[cfg(test)]
@@ -3573,5 +3581,27 @@ mod persist_ui_setting_tests {
             output.ends_with("FINAL_TAIL_MARKER\n"),
             "rolling live shell buffer must preserve the newest output tail"
         );
+    }
+
+    #[test]
+    fn append_live_shell_output_handles_multibyte_utf8_at_newline_snap_boundary() {
+        use super::{MAX_LIVE_SHELL_PREVIEW_BYTES, append_live_shell_output};
+
+        // `'中'` is 3 UTF-8 bytes (`256 % 3 == 1`), so `start + 256` lands mid-character.
+        let mut oversized = String::from("x");
+        while oversized.len() < MAX_LIVE_SHELL_PREVIEW_BYTES + 512 {
+            oversized.push('中');
+        }
+        let mut output = String::new();
+        append_live_shell_output(&mut output, &oversized);
+        assert!(output.ends_with('中'));
+
+        // Also exercise the incremental `keep_start + 256` branch across all 3-byte alignments.
+        for pad in 0..3 {
+            let mut rolling = "a".repeat(MAX_LIVE_SHELL_PREVIEW_BYTES - pad);
+            let tail = "中".repeat(200);
+            append_live_shell_output(&mut rolling, &tail);
+            assert!(rolling.ends_with('中'));
+        }
     }
 }

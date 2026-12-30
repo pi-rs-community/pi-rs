@@ -433,6 +433,7 @@ pub(crate) fn command_output_with_timeout(
     arguments: &[&str],
     timeout: Duration,
 ) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
     let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
@@ -441,37 +442,45 @@ pub(crate) fn command_output_with_timeout(
         .spawn()
         .map_err(|error| format!("failed to spawn {program}: {error}"))?;
 
-    let stdout_handle = child.stdout.take().map(|stdout| {
+    let stdout_rx = child.stdout.take().map(|stdout| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stdout
                 .take(MAX_SUBPROCESS_STDOUT_BYTES)
                 .read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
-    let stderr_handle = child.stderr.take().map(|stderr| {
+    let stderr_rx = child.stderr.take().map(|stderr| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stderr
                 .take(MAX_SUBPROCESS_STDERR_BYTES)
                 .read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
 
-    let status = wait_child_with_timeout(&mut child, program, timeout)?;
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-
+    let status = wait_child_until_deadline(&mut child, program, timeout, deadline)?;
     if status.success() {
+        let stdout = match stdout_rx {
+            Some(rx) => rx
+                .recv_timeout(remaining_pipe_budget(deadline))
+                .map_err(|_| {
+                    format!("{program} stdout timed out after {}ms", timeout.as_millis())
+                })?,
+            None => Vec::new(),
+        };
         String::from_utf8(stdout)
             .map_err(|error| format!("{program} output was not UTF-8: {error}"))
     } else {
+        let stderr = stderr_rx
+            .and_then(|rx| rx.recv_timeout(remaining_pipe_budget(deadline)).ok())
+            .unwrap_or_default();
         Err(command_failure(program, status, &stderr))
     }
 }
@@ -482,6 +491,7 @@ pub(crate) fn run_copy_command_with_timeout(
     text: &str,
     timeout: Duration,
 ) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
     let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::piped())
@@ -496,38 +506,58 @@ pub(crate) fn run_copy_command_with_timeout(
     };
 
     let payload = text.as_bytes().to_vec();
-    let stdin_handle = std::thread::spawn(move || stdin.write_all(&payload));
-    let stderr_handle = child.stderr.take().map(|stderr| {
+    let (stdin_tx, stdin_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = stdin_tx.send(stdin.write_all(&payload));
+    });
+    let stderr_rx = child.stderr.take().map(|stderr| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stderr
                 .take(MAX_SUBPROCESS_STDERR_BYTES)
                 .read_to_end(&mut buf);
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     });
 
-    let status = wait_child_with_timeout(&mut child, program, timeout)?;
-    let write_result = stdin_handle
-        .join()
-        .map_err(|_| format!("{program} stdin writer panicked"))?;
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let status = wait_child_until_deadline(&mut child, program, timeout, deadline)?;
+    let write_result = match stdin_rx.recv_timeout(remaining_pipe_budget(deadline)) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return Err(format!(
+                "{program} stdin write timed out after {}ms",
+                timeout.as_millis()
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(format!("{program} stdin writer panicked"));
+        }
+    };
 
     if status.success() {
         write_result.map_err(|error| format!("failed to write to {program}: {error}"))
     } else {
+        let stderr = stderr_rx
+            .and_then(|rx| rx.recv_timeout(remaining_pipe_budget(deadline)).ok())
+            .unwrap_or_default();
         Err(command_failure(program, status, &stderr))
     }
 }
 
-fn wait_child_with_timeout(
+fn remaining_pipe_budget(deadline: Instant) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(25))
+}
+
+fn wait_child_until_deadline(
     child: &mut std::process::Child,
     program: &str,
     timeout: Duration,
+    deadline: Instant,
 ) -> Result<std::process::ExitStatus, String> {
-    let deadline = Instant::now() + timeout;
     let mut backoff = Duration::from_millis(1);
     loop {
         match child.try_wait() {
@@ -862,5 +892,34 @@ mod tests {
         worker.set_text("FAIL_ME").unwrap();
         let err_done = rx.recv().await.unwrap();
         assert_eq!(err_done.result.unwrap_err(), "backend timed out");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_and_output_commands_do_not_hang_when_grandchild_inherits_pipes() {
+        let start = Instant::now();
+        let _ = super::run_copy_command_with_timeout(
+            "sh",
+            &["-c", "cat >/dev/null; (sleep 3) & exit 0"],
+            "hello",
+            Duration::from_millis(200),
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(1200),
+            "run_copy_command_with_timeout hung on inherited stderr pipe: {:?}",
+            start.elapsed()
+        );
+
+        let start_out = Instant::now();
+        let _ = super::command_output_with_timeout(
+            "sh",
+            &["-c", "printf ok; (sleep 3) & exit 0"],
+            Duration::from_millis(200),
+        );
+        assert!(
+            start_out.elapsed() < Duration::from_millis(1200),
+            "command_output_with_timeout hung on inherited stdout/stderr pipe: {:?}",
+            start_out.elapsed()
+        );
     }
 }
