@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64::Engine as _;
 use fs2::FileExt;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, StreamExt};
@@ -19,6 +20,7 @@ const INTENT_SCHEMA: u32 = 1;
 const LOCK_SCHEMA: u32 = 1;
 const RELEASE_SCHEMA: u32 = 1;
 const REGISTRY_SCHEMA: u32 = 1;
+const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -97,6 +99,10 @@ pub struct PluginIntent {
     pub source: String,
     #[serde(default = "any_version")]
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
     #[serde(default = "empty_options")]
     pub options: Value,
 }
@@ -278,7 +284,7 @@ impl PluginManager {
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 reqwest::Client::builder()
                     .user_agent(concat!("pi-rs/", env!("CARGO_PKG_VERSION")))
-                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .redirect(build_redirect_policy())
                     .connect_timeout(std::time::Duration::from_secs(10))
                     .timeout(std::time::Duration::from_secs(120))
                     .build()
@@ -308,16 +314,18 @@ impl PluginManager {
         let previous_intent = intent.clone();
         let previous_lock = read_lock(&paths.lock, &self.options.target)?;
         let preview = self.resolve_source(&source, &requirement).await?;
-        let options = intent
-            .plugins
-            .iter()
-            .find(|plugin| plugin.id == preview.id)
+        let existing_plugin = intent.plugins.iter().find(|plugin| plugin.id == preview.id);
+        let sha256 = existing_plugin.and_then(|plugin| plugin.sha256.clone());
+        let public_key = existing_plugin.and_then(|plugin| plugin.public_key.clone());
+        let options = existing_plugin
             .map(|plugin| plugin.options.clone())
             .unwrap_or_else(empty_options);
         let desired = PluginIntent {
             id: preview.id.clone(),
             source: source.clone(),
             version: requirement.to_string(),
+            sha256,
+            public_key,
             options,
         };
         if let Some(existing) = intent
@@ -520,7 +528,8 @@ impl PluginManager {
         let previous_lock = read_lock(&paths.lock, &self.options.target)?;
         validate_lock_target(&previous_lock, &self.options.target, &paths.lock)?;
         let digest = intent_digest(&intent)?;
-        let intent_current = previous_lock.intent_sha256.as_deref() == Some(digest.as_str());
+        let intent_current = previous_lock.intent_sha256.as_deref() == Some(digest.as_str())
+            && intent_pins_match_lock(&intent, &previous_lock);
         let store_current = if intent_current {
             ensure_store_entries(&paths, &previous_lock)?
         } else {
@@ -596,6 +605,14 @@ impl PluginManager {
             let Some(locked) = locked.get(candidate.id.as_str()) else {
                 return Ok(false);
             };
+            if plugin.public_key.is_some()
+                || plugin
+                    .sha256
+                    .as_ref()
+                    .is_some_and(|expected| !candidate.sha256.eq_ignore_ascii_case(expected))
+            {
+                return Ok(false);
+            }
             let effective_options = merge_options(&candidate.options, &plugin.options);
             if locked.version != candidate.version.to_string()
                 || locked.sha256 != candidate.sha256
@@ -643,6 +660,7 @@ impl PluginManager {
                     ),
                 });
             }
+            verify_intent_pins(plugin, &candidate)?;
             resolved.push(candidate);
         }
         Ok(resolved)
@@ -806,6 +824,7 @@ impl PluginManager {
             source: manifest_url.to_string(),
             target: artifact.target.clone(),
             sha256: artifact.sha256.to_ascii_lowercase(),
+            signature: artifact.signature.clone(),
             artifact_name,
             artifact_bytes,
             options: release.options,
@@ -819,14 +838,7 @@ impl PluginManager {
                 location: url.to_string(),
             });
         }
-        if parsed.scheme() == "http"
-            && !parsed.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host
-                        .parse::<IpAddr>()
-                        .is_ok_and(|address| address.is_loopback())
-            })
-        {
+        if parsed.scheme() == "http" && !is_loopback_url_host(&parsed) {
             return Err(invalid_data(
                 url,
                 "remote plugin metadata and artifacts require HTTPS",
@@ -1072,6 +1084,7 @@ struct ResolvedCandidate {
     source: String,
     target: String,
     sha256: String,
+    signature: Option<String>,
     artifact_name: String,
     artifact_bytes: Vec<u8>,
     options: Value,
@@ -1096,6 +1109,8 @@ pub struct ReleaseArtifact {
     pub target: String,
     pub url: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
 }
@@ -1322,6 +1337,7 @@ fn resolve_local_package(
         source: source_label.to_string(),
         target: target.to_string(),
         sha256,
+        signature: None,
         artifact_name,
         artifact_bytes,
         options,
@@ -1526,6 +1542,12 @@ fn read_intent(path: &Path) -> Result<PluginIntentFile, PluginManagerError> {
             ));
         }
         parse_requirement(&plugin.version, &plugin.id)?;
+        if let Some(expected_sha256) = &plugin.sha256 {
+            validate_sha256(expected_sha256, &path.display().to_string())?;
+        }
+        if let Some(public_key) = &plugin.public_key {
+            decode_ed25519_public_key(public_key, &path.display().to_string())?;
+        }
         validate_options(&plugin.options, &plugin.id)?;
     }
     Ok(intent)
@@ -1676,13 +1698,241 @@ fn link_or_copy(source: &Path, target: &Path) -> Result<(), PluginManagerError> 
 }
 
 fn resolve_url(base: &str, reference: &str) -> Result<String, PluginManagerError> {
-    if let Ok(url) = Url::parse(reference) {
-        return Ok(url.to_string());
+    let base_parsed = Url::parse(base).map_err(|error| invalid_data(base, error.to_string()))?;
+    let target_parsed = match Url::parse(reference) {
+        Ok(url) => url,
+        Err(_) => base_parsed
+            .join(reference)
+            .map_err(|error| invalid_data(base, error.to_string()))?,
+    };
+    validate_redirect_hop(&[base_parsed], &target_parsed)
+        .map_err(|reason| invalid_data(base, reason))?;
+    Ok(target_parsed.into())
+}
+
+fn build_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match validate_redirect_hop(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                reason,
+            )),
+        }
+    })
+}
+
+fn validate_redirect_hop(previous: &[Url], target: &Url) -> Result<(), &'static str> {
+    if previous.len() > MAX_REDIRECT_HOPS {
+        return Err("too many redirects");
     }
-    Url::parse(base)
-        .and_then(|base| base.join(reference))
-        .map(String::from)
-        .map_err(|error| invalid_data(base, error.to_string()))
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("redirect target must use HTTP or HTTPS");
+    }
+    if previous.iter().any(|hop| hop.scheme() == "https") && target.scheme() == "http" {
+        return Err("refusing HTTPS to HTTP redirect downgrade");
+    }
+    if target.scheme() == "http" && !is_loopback_url_host(target) {
+        return Err("remote plugin redirect target requires HTTPS");
+    }
+    let from_non_loopback = previous.iter().any(|hop| !is_loopback_url_host(hop));
+    if from_non_loopback && is_loopback_or_localhost_subdomain(target) {
+        return Err("refusing redirect from non-loopback host to loopback address");
+    }
+    if let Some(ip) = url_host_ip(target)
+        && is_non_public_redirect_ip(ip)
+    {
+        return Err("refusing redirect to non-public IP address");
+    }
+    Ok(())
+}
+
+fn url_host_ip(url: &Url) -> Option<IpAddr> {
+    match url.host()? {
+        url::Host::Ipv4(addr) => Some(IpAddr::V4(addr)),
+        url::Host::Ipv6(addr) => Some(addr.to_ipv4_mapped().map_or(IpAddr::V6(addr), IpAddr::V4)),
+        url::Host::Domain(domain) => domain.parse::<IpAddr>().ok().map(|ip| match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            other => other,
+        }),
+    }
+}
+
+fn is_loopback_url_host(url: &Url) -> bool {
+    if let Some(ip) = url_host_ip(url) {
+        return ip.is_loopback();
+    }
+    matches!(
+        url.host(),
+        Some(url::Host::Domain(domain)) if domain.eq_ignore_ascii_case("localhost")
+    )
+}
+
+fn is_loopback_or_localhost_subdomain(url: &Url) -> bool {
+    if is_loopback_url_host(url) {
+        return true;
+    }
+    let Some(url::Host::Domain(domain)) = url.host() else {
+        return false;
+    };
+    let trimmed = domain.trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.to_ascii_lowercase().ends_with(".localhost")
+}
+
+fn is_non_public_redirect_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_this_net = octets[0] == 0;
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+                || is_this_net
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local()
+        }
+    }
+}
+
+fn intent_pins_match_lock(intent: &PluginIntentFile, lock: &PluginLockFile) -> bool {
+    let locked_by_id = lock
+        .plugins
+        .iter()
+        .map(|plugin| (plugin.id.as_str(), plugin))
+        .collect::<HashMap<_, _>>();
+    intent.plugins.iter().all(|plugin| {
+        let Some(locked) = locked_by_id.get(plugin.id.as_str()) else {
+            return false;
+        };
+        plugin
+            .sha256
+            .as_ref()
+            .is_none_or(|expected| locked.sha256.eq_ignore_ascii_case(expected))
+    })
+}
+
+fn canonical_plugin_signature_message(
+    release_id: &str,
+    version: &str,
+    artifact_target: &str,
+    artifact_sha256_lowercase: &str,
+) -> String {
+    format!("pi-plugin-v1:{release_id}:{version}:{artifact_target}:{artifact_sha256_lowercase}")
+}
+
+fn verify_intent_pins(
+    plugin: &PluginIntent,
+    candidate: &ResolvedCandidate,
+) -> Result<(), PluginManagerError> {
+    verify_hash(&candidate.artifact_bytes, &candidate.sha256, &plugin.source)?;
+    let artifact_sha256_lowercase = candidate.sha256.to_ascii_lowercase();
+    if let Some(expected_sha256) = &plugin.sha256 {
+        validate_sha256(expected_sha256, &plugin.source)?;
+        let expected_lower = expected_sha256.to_ascii_lowercase();
+        if artifact_sha256_lowercase != expected_lower {
+            return Err(PluginManagerError::HashMismatch {
+                location: plugin.source.clone(),
+                expected: expected_lower,
+                actual: artifact_sha256_lowercase,
+            });
+        }
+    }
+    if let Some(public_key) = &plugin.public_key {
+        let pk_bytes = decode_ed25519_public_key(public_key, &plugin.source)?;
+        let Some(signature) = candidate.signature.as_deref() else {
+            return Err(invalid_data(
+                &plugin.source,
+                format!(
+                    "plugin {} requires an Ed25519 artifact signature because public_key is pinned",
+                    plugin.id
+                ),
+            ));
+        };
+        let sig_bytes = decode_ed25519_signature(signature, &plugin.source)?;
+        let version_text = candidate.version.to_string();
+        let msg = canonical_plugin_signature_message(
+            &candidate.id,
+            &version_text,
+            &candidate.target,
+            &artifact_sha256_lowercase,
+        );
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk_bytes)
+            .verify(msg.as_bytes(), &sig_bytes)
+            .map_err(|_| {
+                invalid_data(
+                    &plugin.source,
+                    format!(
+                        "Ed25519 signature verification failed for plugin {}@{}",
+                        candidate.id, candidate.version
+                    ),
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn decode_ed25519_public_key(encoded: &str, source: &str) -> Result<[u8; 32], PluginManagerError> {
+    decode_fixed_hex_or_base64::<32>(encoded, "Ed25519 public_key", source)
+}
+
+fn decode_ed25519_signature(encoded: &str, source: &str) -> Result<[u8; 64], PluginManagerError> {
+    decode_fixed_hex_or_base64::<64>(encoded, "Ed25519 signature", source)
+}
+
+fn decode_fixed_hex_or_base64<const N: usize>(
+    encoded: &str,
+    label: &str,
+    source: &str,
+) -> Result<[u8; N], PluginManagerError> {
+    if encoded.is_empty() || encoded.trim() != encoded {
+        return Err(invalid_data(
+            source,
+            format!("invalid {label}: must not be empty or contain surrounding whitespace"),
+        ));
+    }
+    if encoded.len() == N * 2 && encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut out = [0_u8; N];
+        for (idx, chunk) in encoded.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let pair = std::str::from_utf8(chunk)
+                .map_err(|error| invalid_data(source, format!("invalid {label}: {error}")))?;
+            out[idx] = u8::from_str_radix(pair, 16)
+                .map_err(|error| invalid_data(source, format!("invalid {label}: {error}")))?;
+        }
+        return Ok(out);
+    }
+    let has_std_only = encoded.contains('+') || encoded.contains('/');
+    let has_url_only = encoded.contains('-') || encoded.contains('_');
+    if has_std_only && has_url_only {
+        return Err(invalid_data(
+            source,
+            format!("invalid {label}: mixed standard and URL-safe base64 characters"),
+        ));
+    }
+    let decoded = if has_url_only {
+        base64::engine::general_purpose::URL_SAFE
+            .decode(encoded)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded))
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(encoded))
+    }
+    .map_err(|error| invalid_data(source, format!("invalid {label} encoding: {error}")))?;
+    decoded.try_into().map_err(|bytes: Vec<u8>| {
+        invalid_data(
+            source,
+            format!("invalid {label}: expected {N} bytes, got {}", bytes.len()),
+        )
+    })
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(
@@ -2433,5 +2683,467 @@ guidance = "default"
         let error = manager.list(InstallScope::Global).unwrap_err();
 
         assert!(matches!(error, PluginManagerError::InvalidData { .. }));
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn redirect_to_non_loopback_http_or_private_ip_is_rejected_while_loopback_redirect_works()
+    {
+        let artifact = b"loopback redirected artifact";
+        let artifact_sha = sha256_hex(artifact);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let moved_manifest = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "id": "redirected-ok",
+            "version": "1.0.0",
+            "kind": "plugin",
+            "artifacts": [{
+                "target": "test-target",
+                "url": "plugin.dylib",
+                "sha256": artifact_sha
+            }]
+        }))
+        .unwrap();
+        let base_for_server = base.clone();
+        let artifact_vec = artifact.to_vec();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = vec![0_u8; 8192];
+                let size = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..size]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let response = match path {
+                    "/evil-http.json" => {
+                        "HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/evil.dylib\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .as_bytes()
+                            .to_vec()
+                    }
+                    "/evil-link-local.json" => {
+                        "HTTP/1.1 302 Found\r\nLocation: https://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .as_bytes()
+                            .to_vec()
+                    }
+                    "/evil-rfc1918.json" => {
+                        "HTTP/1.1 302 Found\r\nLocation: https://10.0.0.1/evil.dylib\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .as_bytes()
+                            .to_vec()
+                    }
+                    "/loopback-hop.json" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {base_for_server}/moved-release.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .into_bytes(),
+                    "/moved-release.json" => {
+                        let mut resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            moved_manifest.len()
+                        )
+                        .into_bytes();
+                        resp.extend_from_slice(&moved_manifest);
+                        resp
+                    }
+                    "/plugin.dylib" => {
+                        let mut resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            artifact_vec.len()
+                        )
+                        .into_bytes();
+                        resp.extend_from_slice(&artifact_vec);
+                        resp
+                    }
+                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                };
+                let _ = stream.write_all(&response).await;
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let mut options = PluginManagerOptions::new(root.path(), root.path().join("agent"));
+        options.target = "test-target".to_string();
+        let manager = PluginManager::new(options).unwrap();
+
+        for blocked_path in [
+            "/evil-http.json",
+            "/evil-link-local.json",
+            "/evil-rfc1918.json",
+        ] {
+            let err = tokio::time::timeout(
+                std::time::Duration::from_millis(800),
+                manager.install(format!("{base}{blocked_path}"), None, InstallScope::Global),
+            )
+            .await
+            .expect("redirect policy must reject disallowed target before attempting TCP connect")
+            .unwrap_err();
+            assert!(
+                matches!(err, PluginManagerError::Download { .. }),
+                "expected Download error from redirect policy for {blocked_path}, got {err:?}"
+            );
+        }
+
+        let installed = manager
+            .install(
+                format!("{base}/loopback-hop.json"),
+                None,
+                InstallScope::Global,
+            )
+            .await
+            .unwrap();
+        assert_eq!(installed.id, "redirected-ok");
+        server.abort();
+    }
+
+    #[test]
+    fn redirect_hop_validation_blocks_https_downgrade_and_non_public_ssrf_targets() {
+        let remote_origin = [Url::parse("https://plugins.example.com/release.json").unwrap()];
+        let https_loopback = [Url::parse("https://localhost:8443/release.json").unwrap()];
+        let http_loopback = [Url::parse("http://127.0.0.1:8080/release.json").unwrap()];
+
+        // Public HTTPS -> Public HTTPS is permitted up to MAX_REDIRECT_HOPS (5), rejected on 6th.
+        let five_hops = vec![
+            Url::parse("https://plugins.example.com/release.json").unwrap();
+            MAX_REDIRECT_HOPS
+        ];
+        assert!(
+            validate_redirect_hop(
+                &five_hops,
+                &Url::parse("https://cdn.example.com/artifacts/plugin.dylib").unwrap(),
+            )
+            .is_ok()
+        );
+        let six_hops = vec![
+            Url::parse("https://plugins.example.com/release.json").unwrap();
+            MAX_REDIRECT_HOPS + 1
+        ];
+        assert_eq!(
+            validate_redirect_hop(
+                &six_hops,
+                &Url::parse("https://cdn.example.com/artifacts/plugin.dylib").unwrap(),
+            ),
+            Err("too many redirects")
+        );
+        // Loopback HTTP -> Loopback HTTP (including IPv6 loopback) is permitted.
+        assert!(
+            validate_redirect_hop(
+                &http_loopback,
+                &Url::parse("http://[::1]:8080/artifacts/plugin.dylib").unwrap(),
+            )
+            .is_ok()
+        );
+
+        // HTTPS -> HTTP downgrade is always rejected, even when targeting loopback.
+        for downgraded in [
+            "http://cdn.example.com/plugin.dylib",
+            "http://localhost:8080/plugin.dylib",
+            "http://127.0.0.1:8080/plugin.dylib",
+            "http://[::1]:8080/plugin.dylib",
+        ] {
+            assert!(
+                validate_redirect_hop(&remote_origin, &Url::parse(downgraded).unwrap()).is_err(),
+                "expected HTTPS->HTTP downgrade {downgraded} to be rejected"
+            );
+            assert!(
+                validate_redirect_hop(&https_loopback, &Url::parse(downgraded).unwrap()).is_err(),
+                "expected loopback HTTPS->HTTP downgrade {downgraded} to be rejected"
+            );
+        }
+
+        // Non-loopback origin -> loopback / RFC1918 / link-local / CGNAT / unspecified / multicast
+        // is rejected even over HTTPS.
+        for ssrf_target in [
+            "https://localhost/internal",
+            "https://api.localhost/internal",
+            "https://127.0.0.1/internal",
+            "https://[::1]/internal",
+            "https://[::ffff:127.0.0.1]/internal",
+            "https://10.0.0.1/internal",
+            "https://172.16.12.34/internal",
+            "https://192.168.1.1/internal",
+            "https://100.64.0.1/internal",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::ffff:169.254.169.254]/latest/meta-data",
+            "https://[fe80::1]/internal",
+            "https://[fd12:3456:789a::1]/internal",
+            "https://0.0.0.0/internal",
+            "https://[::]/internal",
+            "https://224.0.0.1/internal",
+            "ftp://cdn.example.com/plugin.dylib",
+        ] {
+            assert!(
+                validate_redirect_hop(&remote_origin, &Url::parse(ssrf_target).unwrap()).is_err(),
+                "expected SSRF redirect target {ssrf_target} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_sha256_and_ed25519_public_key_enforce_fail_closed_verification() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+        let artifact = b"signed native plugin binary";
+        let artifact_sha = sha256_hex(artifact);
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&[7_u8; 32]).unwrap();
+        let public_key_hex = hex_encode(key_pair.public_key().as_ref());
+        let public_key_url_b64 =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_pair.public_key().as_ref());
+
+        let canonical_msg = format!("pi-plugin-v1:signed-plugin:1.2.0:test-target:{artifact_sha}");
+        let signature = key_pair.sign(canonical_msg.as_bytes());
+        let sig_std_b64 = base64::engine::general_purpose::STANDARD.encode(signature.as_ref());
+        let sig_hex = hex_encode(signature.as_ref());
+        let mut tampered_sig_bytes = signature.as_ref().to_vec();
+        tampered_sig_bytes[0] ^= 0xff;
+        let tampered_sig_hex = hex_encode(&tampered_sig_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let routes = HashMap::from([
+            (
+                "/signed-b64.json".to_string(),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": 1,
+                    "id": "signed-plugin",
+                    "version": "1.2.0",
+                    "kind": "plugin",
+                    "artifacts": [{
+                        "target": "test-target",
+                        "url": "signed.dylib",
+                        "sha256": artifact_sha,
+                        "signature": sig_std_b64
+                    }]
+                }))
+                .unwrap(),
+            ),
+            (
+                "/signed-hex.json".to_string(),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": 1,
+                    "id": "signed-plugin",
+                    "version": "1.2.0",
+                    "kind": "plugin",
+                    "artifacts": [{
+                        "target": "test-target",
+                        "url": "signed.dylib",
+                        "sha256": artifact_sha,
+                        "signature": sig_hex
+                    }]
+                }))
+                .unwrap(),
+            ),
+            (
+                "/tampered-sig.json".to_string(),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": 1,
+                    "id": "signed-plugin",
+                    "version": "1.2.0",
+                    "kind": "plugin",
+                    "artifacts": [{
+                        "target": "test-target",
+                        "url": "signed.dylib",
+                        "sha256": artifact_sha,
+                        "signature": tampered_sig_hex
+                    }]
+                }))
+                .unwrap(),
+            ),
+            (
+                "/unsigned.json".to_string(),
+                serde_json::to_vec(&serde_json::json!({
+                    "schema": 1,
+                    "id": "signed-plugin",
+                    "version": "1.2.0",
+                    "kind": "plugin",
+                    "artifacts": [{
+                        "target": "test-target",
+                        "url": "signed.dylib",
+                        "sha256": artifact_sha
+                    }]
+                }))
+                .unwrap(),
+            ),
+            ("/signed.dylib".to_string(), artifact.to_vec()),
+        ]);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = vec![0_u8; 8192];
+                let size = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..size]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, body) = routes
+                    .get(path)
+                    .map_or(("404 Not Found", Vec::new()), |body| {
+                        ("200 OK", body.clone())
+                    });
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            }
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let agent_dir = root.path().join("agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        let mut options = PluginManagerOptions::new(root.path(), &agent_dir);
+        options.target = "test-target".to_string();
+        let manager = PluginManager::new(options).unwrap();
+
+        // 1. Pinned sha256 mismatch fails closed.
+        let wrong_sha = "0".repeat(64);
+        fs::write(
+            agent_dir.join("plugins.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "plugins": [{
+                    "id": "signed-plugin",
+                    "source": format!("{base}/unsigned.json"),
+                    "sha256": wrong_sha
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = manager.sync(InstallScope::Global).await.unwrap_err();
+        assert!(matches!(err, PluginManagerError::HashMismatch { .. }));
+
+        // 2. Valid hex public_key + valid base64 signature + matching uppercase sha256 succeeds
+        //    and survives subsequent `manager.install(...)`.
+        fs::write(
+            agent_dir.join("plugins.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "plugins": [{
+                    "id": "signed-plugin",
+                    "source": format!("{base}/signed-b64.json"),
+                    "sha256": artifact_sha.to_ascii_uppercase(),
+                    "public_key": public_key_hex
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let synced = manager.sync(InstallScope::Global).await.unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].sha256, artifact_sha);
+
+        manager
+            .install(
+                format!("{base}/signed-b64.json"),
+                None,
+                InstallScope::Global,
+            )
+            .await
+            .unwrap();
+        let persisted_intent: serde_json::Value =
+            serde_json::from_slice(&fs::read(agent_dir.join("plugins.json")).unwrap()).unwrap();
+        assert_eq!(
+            persisted_intent["plugins"][0]["sha256"].as_str(),
+            Some(artifact_sha.to_ascii_uppercase().as_str())
+        );
+        assert_eq!(
+            persisted_intent["plugins"][0]["public_key"].as_str(),
+            Some(public_key_hex.as_str())
+        );
+
+        // 3. Valid URL-safe base64 public_key + valid hex signature succeeds.
+        fs::write(
+            agent_dir.join("plugins.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "plugins": [{
+                    "id": "signed-plugin",
+                    "source": format!("{base}/signed-hex.json"),
+                    "public_key": public_key_url_b64
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manager.sync(InstallScope::Global).await.unwrap().len(), 1);
+
+        // 4. Tampered signature fails closed.
+        fs::write(
+            agent_dir.join("plugins.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "plugins": [{
+                    "id": "signed-plugin",
+                    "source": format!("{base}/tampered-sig.json"),
+                    "public_key": public_key_hex
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            manager.sync(InstallScope::Global).await.unwrap_err(),
+            PluginManagerError::InvalidData { .. }
+        ));
+
+        // 5. Missing signature when public_key is pinned fails closed.
+        fs::write(
+            agent_dir.join("plugins.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "plugins": [{
+                    "id": "signed-plugin",
+                    "source": format!("{base}/unsigned.json"),
+                    "public_key": public_key_hex
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            manager.sync(InstallScope::Global).await.unwrap_err(),
+            PluginManagerError::InvalidData { .. }
+        ));
+
+        // 6. Malformed public_key fails closed.
+        fs::write(
+            agent_dir.join("plugins.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "plugins": [{
+                    "id": "signed-plugin",
+                    "source": format!("{base}/signed-b64.json"),
+                    "public_key": "not-a-valid-ed25519-key"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            manager.sync(InstallScope::Global).await.unwrap_err(),
+            PluginManagerError::InvalidData { .. }
+        ));
+
+        server.abort();
     }
 }

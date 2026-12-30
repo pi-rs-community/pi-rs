@@ -367,6 +367,14 @@ pub enum FfiPoll<T> {
 }
 
 /// FFI-safe type-erased `Send + 'static` future crossing `extern "C"` boundaries.
+///
+/// Raw `FfiFuture::new` is crate-private so external C-ABI callers must construct futures via
+/// [`FfiFuture::new_catching_panic`] or [`FfiFuture::ready`]:
+///
+/// ```compile_fail
+/// use pi_plugin_abi::{CResult, FfiFuture};
+/// let _ = FfiFuture::new(async { CResult::none() });
+/// ```
 #[repr(C)]
 pub struct FfiFuture<T> {
     fut: *mut c_void,
@@ -499,7 +507,7 @@ unsafe fn ffi_waker_to_std(ffi: *const FfiWaker) -> Waker {
 
 impl<T: 'static> FfiFuture<T> {
     /// Wraps any `Send + 'static` Rust future for FFI transport.
-    pub fn new<F>(future: F) -> Self
+    fn new<F>(future: F) -> Self
     where
         F: Future<Output = T> + Send + 'static,
     {
@@ -775,6 +783,37 @@ mod tests {
         let res = block_on_simple(panicked);
         assert_eq!(res.status, C_RESULT_PANIC);
         assert!(res.payload_str().unwrap().contains("boom inside future"));
+    }
+
+    #[test]
+    fn ffi_future_new_catching_panic_converts_delayed_and_non_string_poll_panics_into_cresult_panic()
+     {
+        struct PanicOnSecondPoll(bool);
+        impl Future for PanicOnSecondPoll {
+            type Output = CResult;
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<CResult> {
+                if self.0 {
+                    panic!("{}", format!("delayed poll panic {}", 7));
+                }
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+
+        let delayed = block_on_simple(FfiFuture::new_catching_panic(PanicOnSecondPoll(false)));
+        assert_eq!(delayed.status, C_RESULT_PANIC);
+        assert_eq!(delayed.payload_str().unwrap(), "delayed poll panic 7");
+
+        let non_string = block_on_simple(FfiFuture::new_catching_panic(async {
+            std::panic::panic_any(404_u32);
+        }));
+        assert_eq!(non_string.status, C_RESULT_PANIC);
+        assert_eq!(
+            non_string.payload_str().unwrap(),
+            "guest plugin panicked across FFI"
+        );
     }
 
     fn block_on_simple<F: Future>(fut: F) -> F::Output {

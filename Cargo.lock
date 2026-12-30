@@ -3718,6 +3718,7 @@ dependencies = [
 name = "pi-plugin-manager"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "fs2",
  "futures",
  "libloading",
@@ -3729,6 +3730,7 @@ dependencies = [
  "pi-plugin-abi",
  "pi-provider-core",
  "reqwest",
+ "ring",
  "rustls",
  "schemars 1.2.3",
  "semver",

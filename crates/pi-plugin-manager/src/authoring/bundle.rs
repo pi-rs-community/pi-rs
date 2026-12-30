@@ -442,6 +442,7 @@ mod tests {
                     target: target.into(),
                     url: filename,
                     sha256: digest(bytes),
+                    signature: None,
                     file_name: None,
                 }],
             },

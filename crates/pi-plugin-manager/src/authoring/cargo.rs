@@ -143,6 +143,7 @@ pub fn package(options: &PackageOptions) -> Result<PathBuf> {
             target: HOST_TARGET.into(),
             url: filename.clone(),
             sha256: digest(&bytes),
+            signature: None,
             file_name: None,
         }],
     };
