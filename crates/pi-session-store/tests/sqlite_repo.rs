@@ -608,7 +608,8 @@ async fn repairs_previously_misclassified_isolated_subagents_on_open() {
         repo.flush().await.unwrap();
     }
 
-    // Record `child-imported` as having been imported from a legacy `/isolated/` path.
+    // Record `child-imported` as having been imported from a legacy `/isolated/` path
+    // in a pre-v2 database (`PRAGMA user_version = 1`).
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute(
@@ -619,6 +620,7 @@ async fn repairs_previously_misclassified_isolated_subagents_on_open() {
             ],
         )
         .unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
     }
 
     // Reopening the repository must automatically repair both misclassified subagents in-place.
@@ -796,4 +798,252 @@ async fn stolen_lease_blocks_stale_writer_append() {
         .await
         .expect_err("stale writer must fail even after thief closed and released lease row");
     assert!(matches!(err2, pi_session_core::HistoryError::Storage(_)));
+}
+
+#[tokio::test]
+async fn session_list_populates_summary_fields_without_reading_documents_and_runs_migration_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("summary_v2.db");
+
+    {
+        let repo = SqliteSessionRepo::open(&db_path, None).unwrap();
+
+        // 1. Insert session with multiline user prompt + assistant reply + custom name,
+        //    plus a follow-up append and name update.
+        let mut h1 = SessionHeader::new("summary-named");
+        h1.created_at = 1_700_000_000_000;
+        let mut j1 = repo.create(&h1).await.unwrap();
+        let mut s1 = SessionState::new();
+        let (_, b1) = s1
+            .prepare_append_message(Message::user(UserMessage::text(
+                "initial user prompt\nsecond detail line",
+                10,
+            )))
+            .unwrap();
+        s1.apply(b1.clone());
+        j1.materialize(&h1, b1.mutations()).await.unwrap();
+
+        let (_, b2) = s1
+            .prepare_append_message(assistant_text("assistant answer", 20))
+            .unwrap();
+        s1.apply(b2.clone());
+        let b_name = s1
+            .prepare_set_name(Some("  Custom Title  ".into()))
+            .unwrap();
+        s1.apply(b_name.clone());
+        j1.append(b2.mutations(), CommitDurability::Buffered)
+            .await
+            .unwrap();
+        j1.append(b_name.mutations(), CommitDurability::Durable)
+            .await
+            .unwrap();
+
+        // 2. Insert a second session with only a user prompt (no custom name).
+        let mut h2 = SessionHeader::new("summary-unnamed");
+        h2.created_at = 1_700_000_000_100;
+        let mut j2 = repo.create(&h2).await.unwrap();
+        let mut s2 = SessionState::new();
+        let (_, ub1) = s2
+            .prepare_append_message(Message::user(UserMessage::text("only prompt text", 30)))
+            .unwrap();
+        s2.apply(ub1.clone());
+        j2.materialize(&h2, ub1.mutations()).await.unwrap();
+        j2.sync().await.unwrap();
+
+        repo.flush().await.unwrap();
+    }
+
+    // Verify PRAGMA user_version == 2 after initialization.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 2, "expected PRAGMA user_version == 2");
+    }
+
+    // Reopen DB and verify `repo.list().await` projects summary fields directly.
+    let reopened = SqliteSessionRepo::open(&db_path, None).unwrap();
+    let listed = reopened.list().await.unwrap();
+    assert_eq!(listed.len(), 2);
+
+    let named = listed.iter().find(|s| s.id == "summary-named").unwrap();
+    assert!(named.summary_projected);
+    assert_eq!(named.title.as_deref(), Some("Custom Title"));
+    assert_eq!(
+        named.first_user_message.as_deref(),
+        Some("initial user prompt\nsecond detail line")
+    );
+    assert_eq!(named.message_count, 2);
+    assert!(named.size_bytes > 0);
+
+    let unnamed = listed.iter().find(|s| s.id == "summary-unnamed").unwrap();
+    assert!(unnamed.summary_projected);
+    assert_eq!(unnamed.title, None);
+    assert_eq!(
+        unnamed.first_user_message.as_deref(),
+        Some("only prompt text")
+    );
+    assert_eq!(unnamed.message_count, 1);
+    assert!(unnamed.size_bytes > 0);
+    drop(reopened);
+
+    // Verify startup isolated-subagent repair is gated on `user_version < 2` (runs once, NOT on every v2 reopen):
+    // Inject a raw top-level subagent-marker row while `user_version == 2`. Reopening at v2 must NOT scan/rewrite it;
+    // downgrading `user_version` to 1 and clearing summary columns must run the one-time v1->v2 repair + backfill.
+    {
+        let repo = SqliteSessionRepo::open(&db_path, None).unwrap();
+        let h_sub = SessionHeader::new("v2-gated-subagent");
+        let mut j_sub = repo.create(&h_sub).await.unwrap();
+        let mut s_sub = SessionState::new();
+        let (_, sb) = s_sub
+            .prepare_append_message(Message::user(UserMessage::text(
+                "<!-- pi-rs-agent:gate-test -->\nsubagent prompt",
+                40,
+            )))
+            .unwrap();
+        s_sub.apply(sb.clone());
+        j_sub.materialize(&h_sub, sb.mutations()).await.unwrap();
+        j_sub.sync().await.unwrap();
+        repo.flush().await.unwrap();
+    }
+
+    // Reopen while `PRAGMA user_version == 2`: startup repair must NOT run.
+    {
+        let repo_v2 = SqliteSessionRepo::open(&db_path, None).unwrap();
+        let ids_at_v2: Vec<String> = repo_v2
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(
+            ids_at_v2.iter().any(|id| id == "v2-gated-subagent"),
+            "startup isolated scan must not run when PRAGMA user_version is already 2"
+        );
+    }
+
+    // Simulate a pre-v2 database (`user_version = 1` with zeroed summary columns) and reopen:
+    // the v1 -> v2 migration must repair `v2-gated-subagent`, backfill summary columns, and set `user_version = 2`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "UPDATE sessions SET title = NULL, first_user_message = NULL, message_count = 0, size_bytes = 0;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let migrated = SqliteSessionRepo::open(&db_path, None).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let uv: i64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(uv, 2);
+    }
+    let migrated_list = migrated.list().await.unwrap();
+    assert!(
+        migrated_list.iter().all(|s| s.id != "v2-gated-subagent"),
+        "v1 -> v2 migration must repair misclassified isolated subagent once"
+    );
+    let backfilled_named = migrated_list
+        .iter()
+        .find(|s| s.id == "summary-named")
+        .unwrap();
+    assert_eq!(backfilled_named.title.as_deref(), Some("Custom Title"));
+    assert_eq!(backfilled_named.message_count, 2);
+    assert!(backfilled_named.size_bytes > 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropping_session_lease_inside_tokio_runtime_does_not_block_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("lease_drop_nonblocking.db");
+
+    let repo = SqliteSessionRepo::open(&db_path, None).unwrap();
+
+    // Seed a session whose journal we will queue writes against, plus a lease we will drop.
+    let header = SessionHeader::new("queued-writer-sess");
+    let mut journal = repo.create(&header).await.unwrap();
+    let mut state = SessionState::new();
+    let (_, b1) = state
+        .prepare_append_message(Message::user(UserMessage::text("turn 1", 10)))
+        .unwrap();
+    state.apply(b1.clone());
+    journal.materialize(&header, b1.mutations()).await.unwrap();
+    journal.sync().await.unwrap();
+
+    let lease = repo
+        .acquire_lease_with_pid_async(
+            "separately-leased-sess",
+            LeaseHolderKind::Daemon,
+            "daemon-holder",
+            4242,
+            60_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        repo.inspect_lease("separately-leased-sess")
+            .unwrap()
+            .is_some()
+    );
+
+    // Acquire the SQLite WAL write lock on a separate connection owned by this single-threaded
+    // `current_thread` task so the background `pi-sqlite-writer` thread blocks inside
+    // `BEGIN IMMEDIATE;` (`busy_timeout = 5000ms`) until this task rolls back `blocker_conn`.
+    let blocker_conn = rusqlite::Connection::open(&db_path).unwrap();
+    blocker_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let (_, b2) = state
+        .prepare_append_message(assistant_text("queued while writer locked", 20))
+        .unwrap();
+    state.apply(b2.clone());
+    let (_, b3) = state
+        .prepare_append_message(Message::user(UserMessage::text("second queued item", 30)))
+        .unwrap();
+    state.apply(b3.clone());
+
+    let mut journal_in_task = journal;
+    let m2 = b2.mutations().to_vec();
+    let m3 = b3.mutations().to_vec();
+    let queued_writes = tokio::spawn(async move {
+        journal_in_task
+            .append(&m2, CommitDurability::Buffered)
+            .await?;
+        journal_in_task
+            .append(&m3, CommitDurability::Buffered)
+            .await?;
+        Ok::<_, pi_session_core::HistoryError>(journal_in_task)
+    });
+
+    // Give `pi-sqlite-writer` a brief moment on its OS thread to dequeue `m2` and block on `blocker_conn`.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Dropping `lease` on the `current_thread` worker MUST NOT wait for `pi-sqlite-writer`:
+    // if it blocked on `recv()`, `blocker_conn` could not roll back until the 5,000ms busy_timeout expired!
+    let drop_start = Instant::now();
+    drop(lease);
+    let drop_elapsed = drop_start.elapsed();
+
+    blocker_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(blocker_conn);
+
+    assert!(
+        drop_elapsed < Duration::from_millis(250),
+        "SessionLease::drop blocked current_thread Tokio worker for {drop_elapsed:?}"
+    );
+
+    let _journal = queued_writes
+        .await
+        .unwrap()
+        .expect("queued appends must commit cleanly once blocker_conn releases lock");
+    repo.flush().await.unwrap();
+    assert!(
+        repo.inspect_lease("separately-leased-sess")
+            .unwrap()
+            .is_none(),
+        "fire-and-forget ReleaseLease from Drop must clear session_leases row once writer drains"
+    );
 }

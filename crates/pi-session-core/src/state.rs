@@ -1704,6 +1704,12 @@ impl SessionState {
         location: &SessionLocation,
         modified_at: f64,
     ) -> SessionSummary {
+        let first_user_message = self.entries.iter().find_map(|rec| {
+            let SessionEntry::Message(msg_entry) = rec.entry.as_ref() else {
+                return None;
+            };
+            crate::extract_user_message_preview_text(&msg_entry.message)
+        });
         SessionSummary {
             id: header.id.clone(),
             created_at: header.created_at,
@@ -1714,6 +1720,11 @@ impl SessionState {
             parent_session_id: header.parent_session_id.clone(),
             metadata: header.metadata.clone(),
             wire_fields: header.extra.clone(),
+            title: crate::normalize_session_title(self.name.as_deref()),
+            first_user_message,
+            message_count: self.stats.message_count,
+            size_bytes: 0,
+            summary_projected: true,
         }
     }
 

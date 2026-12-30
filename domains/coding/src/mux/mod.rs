@@ -2162,22 +2162,24 @@ impl CodingSessionPool {
             .map_err(|err| MuxError::Storage(err.to_string()))?;
 
         let local_overrides = LocalSessionOverrides::from_create_request(&req);
-        let entry = self.spawn_hosted_entry(
-            manager,
-            session,
-            session_kind,
-            ephemeral,
-            parent_session_id,
-            cwd,
-            req.workspace_preset,
-            jsonl_path,
-            local_overrides,
-            connection,
-            rpc_sender,
-            rpc_receiver,
-            rpc_ui,
-            permissions,
-        );
+        let entry = self
+            .spawn_hosted_entry(
+                manager,
+                session,
+                session_kind,
+                ephemeral,
+                parent_session_id,
+                cwd,
+                req.workspace_preset,
+                jsonl_path,
+                local_overrides,
+                connection,
+                rpc_sender,
+                rpc_receiver,
+                rpc_ui,
+                permissions,
+            )
+            .await;
         self.sessions
             .write()
             .await
@@ -2585,22 +2587,24 @@ impl CodingSessionPool {
                 .map_err(|err| self.map_sqlite_open_error(&sum.id, err))?;
 
             let local_overrides = LocalSessionOverrides::from_subscribe_request(&req);
-            let entry = self.spawn_hosted_entry(
-                manager,
-                session,
-                session_kind,
-                false,
-                parent_session_id,
-                cwd,
-                workspace_preset,
-                None,
-                local_overrides,
-                connection,
-                rpc_sender,
-                rpc_receiver,
-                rpc_ui,
-                permissions,
-            );
+            let entry = self
+                .spawn_hosted_entry(
+                    manager,
+                    session,
+                    session_kind,
+                    false,
+                    parent_session_id,
+                    cwd,
+                    workspace_preset,
+                    None,
+                    local_overrides,
+                    connection,
+                    rpc_sender,
+                    rpc_receiver,
+                    rpc_ui,
+                    permissions,
+                )
+                .await;
             self.sessions
                 .write()
                 .await
@@ -2700,22 +2704,24 @@ impl CodingSessionPool {
             .map_err(|err| MuxError::Storage(err.to_string()))?;
 
         let local_overrides = LocalSessionOverrides::from_subscribe_request(&req);
-        let entry = self.spawn_hosted_entry(
-            manager,
-            session,
-            session_kind,
-            false,
-            parent_session_id,
-            cwd,
-            workspace_preset,
-            Some(jsonl_path),
-            local_overrides,
-            connection,
-            rpc_sender,
-            rpc_receiver,
-            rpc_ui,
-            permissions,
-        );
+        let entry = self
+            .spawn_hosted_entry(
+                manager,
+                session,
+                session_kind,
+                false,
+                parent_session_id,
+                cwd,
+                workspace_preset,
+                Some(jsonl_path),
+                local_overrides,
+                connection,
+                rpc_sender,
+                rpc_receiver,
+                rpc_ui,
+                permissions,
+            )
+            .await;
         self.sessions
             .write()
             .await
@@ -3890,22 +3896,24 @@ impl CodingSessionPool {
             extensions: extra_extensions.to_vec(),
             ..Default::default()
         };
-        let new_entry = self.spawn_hosted_entry(
-            manager,
-            new_session,
-            SessionKind::Main,
-            false,
-            Some(source_entry.session_id.clone()),
-            source_entry.cwd.clone(),
-            source_entry.workspace_preset.clone(),
-            None,
-            fork_overrides,
-            connection,
-            rpc_sender,
-            rpc_receiver,
-            rpc_ui,
-            permissions,
-        );
+        let new_entry = self
+            .spawn_hosted_entry(
+                manager,
+                new_session,
+                SessionKind::Main,
+                false,
+                Some(source_entry.session_id.clone()),
+                source_entry.cwd.clone(),
+                source_entry.workspace_preset.clone(),
+                None,
+                fork_overrides,
+                connection,
+                rpc_sender,
+                rpc_receiver,
+                rpc_ui,
+                permissions,
+            )
+            .await;
         let fork_id = new_entry.session_id.clone();
         let epoch = new_entry.hub().epoch();
         let seq = new_entry.hub().current_seq();
@@ -3945,44 +3953,54 @@ impl CodingSessionPool {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
         let modified_at_ms = sum.modified_at as i64;
-        let cached = self
-            .sqlite_preview_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&sum.id)
-            .filter(|c| c.modified_at_ms == modified_at_ms)
-            .cloned();
-        let (title, first_user_message, message_count, size_bytes) = if let Some(hit) = cached {
+        let (title, first_user_message, message_count, size_bytes) = if sum.summary_projected {
             (
-                hit.title,
-                hit.first_user_message,
-                Some(hit.message_count),
-                Some(hit.size_bytes),
+                sum.title.clone(),
+                sum.first_user_message.clone(),
+                Some(sum.message_count as usize),
+                Some(sum.size_bytes),
             )
         } else {
-            match repo.read_document(&sum.id).await {
-                Ok(doc) => {
-                    let (first_user, count, bytes) = preview::extract_doc_preview_and_stats(&doc);
-                    let title = doc
-                        .name
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty());
-                    self.sqlite_preview_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(
-                            sum.id.clone(),
-                            CachedSqlitePreview {
-                                modified_at_ms,
-                                title: title.clone(),
-                                first_user_message: first_user.clone(),
-                                message_count: count,
-                                size_bytes: bytes,
-                            },
-                        );
-                    (title, first_user, Some(count), Some(bytes))
+            let cached = self
+                .sqlite_preview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&sum.id)
+                .filter(|c| c.modified_at_ms == modified_at_ms)
+                .cloned();
+            if let Some(hit) = cached {
+                (
+                    hit.title,
+                    hit.first_user_message,
+                    Some(hit.message_count),
+                    Some(hit.size_bytes),
+                )
+            } else {
+                match repo.read_document(&sum.id).await {
+                    Ok(doc) => {
+                        let (first_user, count, bytes) =
+                            preview::extract_doc_preview_and_stats(&doc);
+                        let title = doc
+                            .name
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty());
+                        self.sqlite_preview_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(
+                                sum.id.clone(),
+                                CachedSqlitePreview {
+                                    modified_at_ms,
+                                    title: title.clone(),
+                                    first_user_message: first_user.clone(),
+                                    message_count: count,
+                                    size_bytes: bytes,
+                                },
+                            );
+                        (title, first_user, Some(count), Some(bytes))
+                    }
+                    Err(_) => (None, None, None, None),
                 }
-                Err(_) => (None, None, None, None),
             }
         };
         UnifiedSessionSummary {
@@ -4553,7 +4571,7 @@ impl CodingSessionPool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_hosted_entry(
+    async fn spawn_hosted_entry(
         &self,
         owner_manager: SessionManager,
         session: Session,
@@ -4645,15 +4663,18 @@ impl CodingSessionPool {
         // SQLite-backed sessions acquire and renew their own lease inside `SqliteJournal`.
         // Only acquire an auxiliary pool lease for legacy JSONL-backed interactive sessions.
         let sqlite_lease = if !ephemeral && jsonl_path.is_some() {
-            self.sqlite_repo.as_ref().and_then(|repo| {
-                repo.acquire_lease(
+            if let Some(ref repo) = self.sqlite_repo {
+                repo.acquire_lease_async(
                     &session_id,
                     self.lease_holder_kind.clone(),
                     &self.lease_holder_id,
                     self.lease_ttl_ms,
                 )
+                .await
                 .ok()
-            })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -6816,10 +6837,9 @@ mod tests {
             .keys()
             .cloned()
             .collect();
-        assert_eq!(
-            sql_cached_keys,
-            vec!["allowed-sess-1".to_owned()],
-            "off-root SQLite transcripts must not be loaded into sqlite_preview_cache"
+        assert!(
+            sql_cached_keys.is_empty(),
+            "projected SQLite summaries must avoid loading transcripts into sqlite_preview_cache (got {sql_cached_keys:?})"
         );
     }
 

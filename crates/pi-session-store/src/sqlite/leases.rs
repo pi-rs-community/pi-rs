@@ -39,7 +39,9 @@ impl LeaseHolderKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedLease {
+    pub holder_kind: LeaseHolderKind,
     pub holder_id: String,
+    pub pid: u32,
     pub ttl_ms: i64,
 }
 
@@ -66,6 +68,27 @@ impl SessionLease {
         }
     }
 
+    /// Asynchronously extends the expiration timestamp of this lease by `ttl_ms` without
+    /// blocking Tokio worker threads.
+    pub async fn renew_async(&mut self, ttl_ms: i64) -> Result<(), HistoryError> {
+        let Some(ref writer) = self.writer else {
+            return Err(HistoryError::Storage(
+                "session lease already released".into(),
+            ));
+        };
+        let expires_at_ms = writer
+            .renew_lease_async(
+                self.info.session_id.clone(),
+                self.info.holder_kind.clone(),
+                self.info.holder_id.clone(),
+                self.info.pid,
+                ttl_ms,
+            )
+            .await?;
+        self.info.expires_at_ms = expires_at_ms;
+        Ok(())
+    }
+
     /// Extends the expiration timestamp of this lease by `ttl_ms` from current wall time.
     pub fn renew(&mut self, ttl_ms: i64) -> Result<(), HistoryError> {
         let Some(ref writer) = self.writer else {
@@ -82,6 +105,21 @@ impl SessionLease {
         )?;
         self.info.expires_at_ms = expires_at_ms;
         Ok(())
+    }
+
+    /// Asynchronously releases this lease without blocking Tokio worker threads.
+    pub async fn release_async(mut self) -> Result<bool, HistoryError> {
+        let Some(writer) = self.writer.take() else {
+            return Ok(false);
+        };
+        writer
+            .release_lease_ref_async(
+                self.info.session_id.clone(),
+                self.info.holder_kind.clone(),
+                self.info.holder_id.clone(),
+                self.info.pid,
+            )
+            .await
     }
 
     /// Explicitly releases this lease and returns `Ok(true)` if the lease handle was active.
@@ -101,7 +139,7 @@ impl SessionLease {
 impl Drop for SessionLease {
     fn drop(&mut self) {
         if let Some(writer) = self.writer.take() {
-            let _ = writer.release_lease_ref_sync(
+            writer.release_lease_ref_detached(
                 self.info.session_id.clone(),
                 self.info.holder_kind.clone(),
                 self.info.holder_id.clone(),

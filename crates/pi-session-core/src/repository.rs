@@ -199,16 +199,27 @@ impl SessionRepository for InMemorySessionRepository {
             .sessions
             .values()
             .filter(|record| record.isolated_parent_key.is_none())
-            .map(|record| SessionSummary {
-                id: record.header.id.clone(),
-                created_at: record.header.created_at,
-                modified_at: record.modified_at_ms,
-                source_format: SESSION_SCHEMA_VERSION,
-                storage_key: Some(record.storage_key.clone()),
-                session_file: None,
-                parent_session_id: record.header.parent_session_id.clone(),
-                metadata: record.header.metadata.clone(),
-                wire_fields: record.header.extra.clone(),
+            .map(|record| {
+                let (title, first_user_message, message_count) =
+                    crate::summarize_session_mutations(&record.mutations);
+                let size_bytes = crate::encode_session_jsonl(&record.header, &record.mutations)
+                    .map_or(0, |encoded| encoded.len() as u64);
+                SessionSummary {
+                    id: record.header.id.clone(),
+                    created_at: record.header.created_at,
+                    modified_at: record.modified_at_ms,
+                    source_format: SESSION_SCHEMA_VERSION,
+                    storage_key: Some(record.storage_key.clone()),
+                    session_file: None,
+                    parent_session_id: record.header.parent_session_id.clone(),
+                    metadata: record.header.metadata.clone(),
+                    wire_fields: record.header.extra.clone(),
+                    title,
+                    first_user_message,
+                    message_count,
+                    size_bytes,
+                    summary_projected: true,
+                }
             })
             .collect::<Vec<_>>();
         summaries.sort_by(|left, right| {

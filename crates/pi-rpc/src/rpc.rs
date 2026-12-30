@@ -791,6 +791,23 @@ fn extract_summary_cwd(summary: &pi_session::SessionSummary) -> Option<String> {
         .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
 }
 
+fn extract_summary_display_title(summary: &pi_session::SessionSummary) -> Option<String> {
+    summary
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            summary
+                .first_user_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.lines().next().unwrap_or(s).to_owned())
+        })
+}
+
 fn extract_document_title_and_messages(
     doc: &pi_session::SessionDocument,
 ) -> (Option<String>, usize) {
@@ -859,11 +876,14 @@ async fn repo_list_sessions(
         {
             continue;
         }
-        let title = repo
-            .read_document(&sum.id)
-            .await
-            .ok()
-            .and_then(|doc| extract_document_title_and_messages(&doc).0);
+        let title = if sum.summary_projected {
+            extract_summary_display_title(&sum)
+        } else {
+            repo.read_document(&sum.id)
+                .await
+                .ok()
+                .and_then(|doc| extract_document_title_and_messages(&doc).0)
+        };
         out.push(json!({
             "sessionId": sum.id,
             "storageKey": sum.storage_key,
@@ -897,6 +917,19 @@ async fn repo_get_session_summary(
             format!("no repository configured to inspect session `{session_id}`"),
         ));
     };
+    if let Ok(Some(sum)) = repo.find_by_id(session_id).await
+        && sum.summary_projected
+    {
+        return Ok(json!({
+            "sessionId": sum.id,
+            "storageKey": sum.storage_key,
+            "cwd": extract_summary_cwd(&sum),
+            "title": extract_summary_display_title(&sum),
+            "name": sum.title,
+            "messageCount": sum.message_count,
+            "updatedAtMs": sum.modified_at as i64,
+        }));
+    }
     let doc = repo
         .read_document(session_id)
         .await

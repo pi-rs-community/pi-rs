@@ -1,23 +1,101 @@
 //! Dedicated group-commit SQLite writer thread coalescing concurrent `Buffered` and
 //! `Durable` session mutations into single `BEGIN IMMEDIATE ... COMMIT` WAL batches.
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, mpsc};
+use std::thread::JoinHandle;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use pi_core::time::unix_timestamp_ms;
 use pi_session_core::{
     CommitDurability, HistoryError, SESSION_SCHEMA_VERSION, SessionEntry, SessionFact,
-    SessionHeader, SessionMutation, SessionRecord, validate_header, validate_session_id,
+    SessionHeader, SessionMutation, SessionRecord, extract_user_message_preview_text,
+    normalize_session_title, validate_header, validate_session_id,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
+use crate::jsonl::comparable_path;
 use crate::sqlite::leases::{ExpectedLease, LeaseHolderKind, SessionLeaseInfo};
-use crate::sqlite::schema::{init_writer_connection, sqlite_err};
+use crate::sqlite::schema::{init_writer_connection_with_prefix, sqlite_err};
 
 const MAX_GROUP_COMMIT_BATCH: usize = 64;
+const WRITER_QUEUE_CAPACITY: usize = 256;
+
+type InFlightReleaseKey = (PathBuf, String, String, String, u32);
+
+static IN_FLIGHT_RELEASES: LazyLock<Mutex<HashMap<InFlightReleaseKey, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct InFlightReleaseGuard {
+    key: InFlightReleaseKey,
+}
+
+impl InFlightReleaseGuard {
+    fn register(
+        db_path: &Path,
+        session_id: &str,
+        holder_kind: &LeaseHolderKind,
+        holder_id: &str,
+        pid: u32,
+    ) -> Self {
+        let key = (
+            db_path.to_path_buf(),
+            session_id.to_owned(),
+            holder_kind.as_str().to_owned(),
+            holder_id.to_owned(),
+            pid,
+        );
+        *IN_FLIGHT_RELEASES.lock().entry(key.clone()).or_insert(0) += 1;
+        Self { key }
+    }
+}
+
+impl Drop for InFlightReleaseGuard {
+    fn drop(&mut self) {
+        let mut map = IN_FLIGHT_RELEASES.lock();
+        if let Some(count) = map.get_mut(&self.key) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub(crate) fn has_in_flight_detached_release(
+    db_path: &Path,
+    session_id: &str,
+    holder_kind_str: &str,
+    holder_id: &str,
+    pid: u32,
+) -> bool {
+    let key = (
+        db_path.to_path_buf(),
+        session_id.to_owned(),
+        holder_kind_str.to_owned(),
+        holder_id.to_owned(),
+        pid,
+    );
+    IN_FLIGHT_RELEASES.lock().get(&key).copied().unwrap_or(0) > 0
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum TitleUpdate {
+    #[default]
+    Unchanged,
+    Set(Option<String>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MutationSummaryDelta {
+    pub title_update: TitleUpdate,
+    pub first_user_message: Option<String>,
+    pub message_count_delta: i64,
+    pub payload_bytes_delta: i64,
+}
 
 #[derive(Debug)]
 pub(crate) struct PreparedSessionInsert {
@@ -34,6 +112,10 @@ pub(crate) struct PreparedSessionInsert {
     pub header_json: String,
     pub metadata_json: Option<String>,
     pub wire_fields_json: Option<String>,
+    pub title: Option<String>,
+    pub first_user_message: Option<String>,
+    pub message_count: i64,
+    pub size_bytes: i64,
     pub mutations: Vec<EncodedMutation>,
 }
 
@@ -69,6 +151,7 @@ pub(crate) struct LegacyImportItem {
 enum Reply<T> {
     Async(oneshot::Sender<Result<T, HistoryError>>),
     Sync(mpsc::SyncSender<Result<T, HistoryError>>),
+    None,
 }
 
 impl<T> Reply<T> {
@@ -80,6 +163,7 @@ impl<T> Reply<T> {
             Self::Sync(tx) => {
                 let _ = tx.send(value);
             }
+            Self::None => {}
         }
     }
 }
@@ -94,6 +178,7 @@ enum WriteCommand {
         storage_key: String,
         expected_lease: Option<ExpectedLease>,
         mutations: Vec<EncodedMutation>,
+        summary_delta: MutationSummaryDelta,
         updated_at_ms: i64,
         durability: CommitDurability,
         reply: Reply<()>,
@@ -127,6 +212,7 @@ enum WriteCommand {
         holder_kind: LeaseHolderKind,
         holder_id: String,
         pid: u32,
+        in_flight: Option<InFlightReleaseGuard>,
         reply: Reply<bool>,
     },
     PromoteIsolated {
@@ -134,10 +220,6 @@ enum WriteCommand {
         new_storage_key: String,
         updated_at_ms: i64,
         reply: Reply<bool>,
-    },
-    RepairMisclassifiedIsolated {
-        db_key_prefix: String,
-        reply: Reply<usize>,
     },
     BarrierSync {
         lease_check: Option<(String, ExpectedLease)>,
@@ -155,31 +237,211 @@ impl WriteCommand {
             } | Self::BarrierSync { .. }
         )
     }
+
+    fn touches_lease_for_session(&self, target_session_id: &str) -> bool {
+        match self {
+            Self::AcquireLease { session_id, .. }
+            | Self::RenewLease { session_id, .. }
+            | Self::ReleaseLease { session_id, .. } => session_id == target_session_id,
+            _ => false,
+        }
+    }
+}
+
+struct QueuedCommand {
+    cmd: WriteCommand,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+struct QueueInner {
+    commands: VecDeque<QueuedCommand>,
+    closed: bool,
+}
+
+struct WriterQueue {
+    slots: Arc<Semaphore>,
+    inner: Mutex<QueueInner>,
+    not_empty: Condvar,
+}
+
+impl WriterQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(capacity)),
+            inner: Mutex::new(QueueInner {
+                commands: VecDeque::with_capacity(capacity),
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+        }
+    }
+
+    async fn enqueue_async(&self, cmd: WriteCommand) -> Result<(), HistoryError> {
+        let permit = Arc::clone(&self.slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| writer_closed_err())?;
+        let mut guard = self.inner.lock();
+        if guard.closed {
+            return Err(writer_closed_err());
+        }
+        guard.commands.push_back(QueuedCommand {
+            cmd,
+            permit: Some(permit),
+        });
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    fn enqueue_nonblocking(&self, cmd: WriteCommand) -> Result<(), HistoryError> {
+        let permit = Arc::clone(&self.slots).try_acquire_owned().ok();
+        let mut guard = self.inner.lock();
+        if guard.closed {
+            return Err(writer_closed_err());
+        }
+        if let WriteCommand::ReleaseLease {
+            ref session_id,
+            ref holder_kind,
+            ref holder_id,
+            pid,
+            reply: Reply::None,
+            ..
+        } = cmd
+        {
+            let skipped = guard
+                .commands
+                .iter()
+                .rev()
+                .take_while(|queued| !queued.cmd.touches_lease_for_session(session_id))
+                .count();
+            if skipped < guard.commands.len() {
+                let target_idx = guard.commands.len() - 1 - skipped;
+                if matches!(
+                    &guard.commands[target_idx].cmd,
+                    WriteCommand::ReleaseLease {
+                        session_id: s,
+                        holder_kind: k,
+                        holder_id: h,
+                        pid: p,
+                        reply: Reply::None,
+                        ..
+                    } if s == session_id && k == holder_kind && h == holder_id && *p == pid
+                ) {
+                    return Ok(());
+                }
+            }
+        }
+        guard.commands.push_back(QueuedCommand { cmd, permit });
+        self.not_empty.notify_one();
+        Ok(())
+    }
+
+    fn recv_batch(
+        &self,
+        batch: &mut Vec<WriteCommand>,
+        permits: &mut Vec<OwnedSemaphorePermit>,
+    ) -> bool {
+        let mut guard = self.inner.lock();
+        while guard.commands.is_empty() && !guard.closed {
+            self.not_empty.wait(&mut guard);
+        }
+        if guard.commands.is_empty() && guard.closed {
+            return false;
+        }
+        while batch.len() < MAX_GROUP_COMMIT_BATCH {
+            let Some(queued) = guard.commands.pop_front() else {
+                break;
+            };
+            if let Some(permit) = queued.permit {
+                permits.push(permit);
+            }
+            batch.push(queued.cmd);
+        }
+        true
+    }
+
+    fn close(&self) {
+        self.slots.close();
+        let mut guard = self.inner.lock();
+        guard.closed = true;
+        self.not_empty.notify_all();
+    }
 }
 
 type LeaseRefKey = (String, String, String, u32);
 
-#[derive(Debug)]
 pub struct SqliteWriterHandle {
-    tx: mpsc::Sender<WriteCommand>,
+    db_path: PathBuf,
+    queue: Arc<WriterQueue>,
     local_lease_refs: Mutex<HashMap<LeaseRefKey, usize>>,
+    join_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for SqliteWriterHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteWriterHandle")
+            .field("db_path", &self.db_path)
+            .finish()
+    }
+}
+
+impl Drop for SqliteWriterHandle {
+    fn drop(&mut self) {
+        self.queue.close();
+        if let Some(handle) = self.join_handle.lock().take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct PendingAcquireRefGuard<'a> {
+    writer: &'a SqliteWriterHandle,
+    key: LeaseRefKey,
+    holder_kind: LeaseHolderKind,
+    enqueued: bool,
+    committed: bool,
+}
+
+impl Drop for PendingAcquireRefGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.enqueued {
+            self.writer.release_lease_ref_detached(
+                self.key.0.clone(),
+                self.holder_kind.clone(),
+                self.key.2.clone(),
+                self.key.3,
+            );
+        } else {
+            let mut refs = self.writer.local_lease_refs.lock();
+            if let Some(count) = refs.get_mut(&self.key) {
+                if *count > 1 {
+                    *count -= 1;
+                } else {
+                    refs.remove(&self.key);
+                }
+            }
+        }
+    }
 }
 
 impl SqliteWriterHandle {
-    pub(crate) fn spawn(db_path: &Path) -> Result<Self, HistoryError> {
+    pub(crate) fn spawn(db_path: &Path, db_key_prefix: &str) -> Result<Self, HistoryError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(db_path, flags)
-            .map_err(|err| sqlite_err("failed to open SQLite writer connection", err))?;
-        init_writer_connection(&conn)?;
-
-        let (tx, rx) = mpsc::channel::<WriteCommand>();
+        let canonical_db_path = comparable_path(db_path);
+        let queue = Arc::new(WriterQueue::new(WRITER_QUEUE_CAPACITY));
+        let thread_queue = Arc::clone(&queue);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), HistoryError>>(1);
-        let db_path_owned = db_path.to_path_buf();
-        drop(conn);
+        let db_path_owned = canonical_db_path.clone();
+        let db_key_prefix_owned = db_key_prefix.to_owned();
 
-        std::thread::Builder::new()
+        let join_handle = std::thread::Builder::new()
             .name("pi-sqlite-writer".into())
             .spawn(move || {
                 let conn = match Connection::open_with_flags(&db_path_owned, flags)
@@ -187,7 +449,7 @@ impl SqliteWriterHandle {
                         sqlite_err("failed to open writer thread SQLite connection", err)
                     })
                     .and_then(|conn| {
-                        init_writer_connection(&conn)?;
+                        init_writer_connection_with_prefix(&conn, &db_key_prefix_owned)?;
                         Ok(conn)
                     }) {
                     Ok(conn) => {
@@ -199,19 +461,31 @@ impl SqliteWriterHandle {
                         return;
                     }
                 };
-                run_writer_loop(conn, rx);
+                run_writer_loop(conn, db_path_owned, thread_queue);
             })
             .map_err(|err| {
                 HistoryError::Storage(format!("failed to spawn pi-sqlite-writer thread: {err}"))
             })?;
 
-        init_rx.recv().map_err(|err| {
-            HistoryError::Storage(format!("pi-sqlite-writer startup channel closed: {err}"))
-        })??;
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let _ = join_handle.join();
+                return Err(err);
+            }
+            Err(err) => {
+                let _ = join_handle.join();
+                return Err(HistoryError::Storage(format!(
+                    "pi-sqlite-writer startup channel closed: {err}"
+                )));
+            }
+        }
 
         Ok(Self {
-            tx,
+            db_path: canonical_db_path,
+            queue,
             local_lease_refs: Mutex::new(HashMap::new()),
+            join_handle: Mutex::new(Some(join_handle)),
         })
     }
 
@@ -221,13 +495,13 @@ impl SqliteWriterHandle {
         replace_if_newer: bool,
     ) -> Result<bool, HistoryError> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::InsertSession {
+        self.queue
+            .enqueue_async(WriteCommand::InsertSession {
                 insert: Box::new(insert),
                 replace_if_newer,
                 reply: Reply::Async(tx),
             })
-            .map_err(|_| writer_closed_err())?;
+            .await?;
         rx.await.map_err(|_| writer_closed_err())?
     }
 
@@ -236,20 +510,22 @@ impl SqliteWriterHandle {
         storage_key: String,
         expected_lease: Option<ExpectedLease>,
         mutations: Vec<EncodedMutation>,
+        summary_delta: MutationSummaryDelta,
         updated_at_ms: i64,
         durability: CommitDurability,
     ) -> Result<(), HistoryError> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::AppendMutations {
+        self.queue
+            .enqueue_async(WriteCommand::AppendMutations {
                 storage_key,
                 expected_lease,
                 mutations,
+                summary_delta,
                 updated_at_ms,
                 durability,
                 reply: Reply::Async(tx),
             })
-            .map_err(|_| writer_closed_err())?;
+            .await?;
         rx.await.map_err(|_| writer_closed_err())?
     }
 
@@ -258,12 +534,12 @@ impl SqliteWriterHandle {
         locator_key_or_id: String,
     ) -> Result<bool, HistoryError> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::DeleteSession {
+        self.queue
+            .enqueue_async(WriteCommand::DeleteSession {
                 locator_key_or_id: locator_key_or_id.clone(),
                 reply: Reply::Async(tx),
             })
-            .map_err(|_| writer_closed_err())?;
+            .await?;
         let deleted = rx.await.map_err(|_| writer_closed_err())??;
         if deleted {
             self.purge_local_lease_refs_matching(&locator_key_or_id);
@@ -276,12 +552,11 @@ impl SqliteWriterHandle {
         locator_key_or_id: String,
     ) -> Result<bool, HistoryError> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(WriteCommand::DeleteSession {
+        self.queue
+            .enqueue_nonblocking(WriteCommand::DeleteSession {
                 locator_key_or_id: locator_key_or_id.clone(),
                 reply: Reply::Sync(tx),
-            })
-            .map_err(|_| writer_closed_err())?;
+            })?;
         let deleted = rx.recv().map_err(|_| writer_closed_err())??;
         if deleted {
             self.purge_local_lease_refs_matching(&locator_key_or_id);
@@ -297,13 +572,60 @@ impl SqliteWriterHandle {
             return Ok(0);
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(WriteCommand::ImportLegacyBatch {
+        self.queue
+            .enqueue_nonblocking(WriteCommand::ImportLegacyBatch {
                 items,
                 reply: Reply::Sync(tx),
-            })
-            .map_err(|_| writer_closed_err())?;
+            })?;
         rx.recv().map_err(|_| writer_closed_err())?
+    }
+
+    pub(crate) async fn acquire_lease_async(
+        &self,
+        session_id: String,
+        holder_kind: LeaseHolderKind,
+        holder_id: String,
+        pid: u32,
+        ttl_ms: i64,
+    ) -> Result<SessionLeaseInfo, HistoryError> {
+        let key: LeaseRefKey = (
+            session_id.clone(),
+            holder_kind.as_str().to_owned(),
+            holder_id.clone(),
+            pid,
+        );
+        *self.local_lease_refs.lock().entry(key.clone()).or_insert(0) += 1;
+        let mut ref_guard = PendingAcquireRefGuard {
+            writer: self,
+            key,
+            holder_kind: holder_kind.clone(),
+            enqueued: false,
+            committed: false,
+        };
+        let (tx, rx) = oneshot::channel();
+        self.queue
+            .enqueue_async(WriteCommand::AcquireLease {
+                session_id,
+                holder_kind,
+                holder_id,
+                pid,
+                ttl_ms,
+                reply: Reply::Async(tx),
+            })
+            .await?;
+        ref_guard.enqueued = true;
+        match rx.await.map_err(|_| writer_closed_err())? {
+            Ok(info) => {
+                ref_guard.committed = true;
+                Ok(info)
+            }
+            Err(err) => {
+                // `AcquireLease` failed inside SQLite without mutating `session_leases`;
+                // only decrement the pre-reserved local reference count.
+                ref_guard.enqueued = false;
+                Err(err)
+            }
+        }
     }
 
     pub(crate) fn acquire_lease_sync(
@@ -320,20 +642,56 @@ impl SqliteWriterHandle {
             holder_id.clone(),
             pid,
         );
+        *self.local_lease_refs.lock().entry(key.clone()).or_insert(0) += 1;
+        let mut ref_guard = PendingAcquireRefGuard {
+            writer: self,
+            key,
+            holder_kind: holder_kind.clone(),
+            enqueued: false,
+            committed: false,
+        };
         let (tx, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(WriteCommand::AcquireLease {
+        self.queue.enqueue_nonblocking(WriteCommand::AcquireLease {
+            session_id,
+            holder_kind,
+            holder_id,
+            pid,
+            ttl_ms,
+            reply: Reply::Sync(tx),
+        })?;
+        ref_guard.enqueued = true;
+        match rx.recv().map_err(|_| writer_closed_err())? {
+            Ok(info) => {
+                ref_guard.committed = true;
+                Ok(info)
+            }
+            Err(err) => {
+                ref_guard.enqueued = false;
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn renew_lease_async(
+        &self,
+        session_id: String,
+        holder_kind: LeaseHolderKind,
+        holder_id: String,
+        pid: u32,
+        ttl_ms: i64,
+    ) -> Result<i64, HistoryError> {
+        let (tx, rx) = oneshot::channel();
+        self.queue
+            .enqueue_async(WriteCommand::RenewLease {
                 session_id,
                 holder_kind,
                 holder_id,
                 pid,
                 ttl_ms,
-                reply: Reply::Sync(tx),
+                reply: Reply::Async(tx),
             })
-            .map_err(|_| writer_closed_err())?;
-        let info = rx.recv().map_err(|_| writer_closed_err())??;
-        *self.local_lease_refs.lock().entry(key).or_insert(0) += 1;
-        Ok(info)
+            .await?;
+        rx.await.map_err(|_| writer_closed_err())?
     }
 
     pub(crate) fn renew_lease_sync(
@@ -345,17 +703,39 @@ impl SqliteWriterHandle {
         ttl_ms: i64,
     ) -> Result<i64, HistoryError> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(WriteCommand::RenewLease {
+        self.queue.enqueue_nonblocking(WriteCommand::RenewLease {
+            session_id,
+            holder_kind,
+            holder_id,
+            pid,
+            ttl_ms,
+            reply: Reply::Sync(tx),
+        })?;
+        rx.recv().map_err(|_| writer_closed_err())?
+    }
+
+    pub(crate) async fn release_lease_ref_async(
+        &self,
+        session_id: String,
+        holder_kind: LeaseHolderKind,
+        holder_id: String,
+        pid: u32,
+    ) -> Result<bool, HistoryError> {
+        if self.decrement_local_lease_ref(&session_id, &holder_kind, &holder_id, pid) {
+            return Ok(true);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.queue
+            .enqueue_async(WriteCommand::ReleaseLease {
                 session_id,
                 holder_kind,
                 holder_id,
                 pid,
-                ttl_ms,
-                reply: Reply::Sync(tx),
+                in_flight: None,
+                reply: Reply::Async(tx),
             })
-            .map_err(|_| writer_closed_err())?;
-        rx.recv().map_err(|_| writer_closed_err())?
+            .await?;
+        rx.await.map_err(|_| writer_closed_err())?
     }
 
     pub(crate) fn release_lease_ref_sync(
@@ -365,33 +745,70 @@ impl SqliteWriterHandle {
         holder_id: String,
         pid: u32,
     ) -> Result<bool, HistoryError> {
-        let key: LeaseRefKey = (
-            session_id.clone(),
-            holder_kind.as_str().to_owned(),
-            holder_id.clone(),
-            pid,
-        );
-        {
-            let mut refs = self.local_lease_refs.lock();
-            if let Some(count) = refs.get_mut(&key) {
-                if *count > 1 {
-                    *count -= 1;
-                    return Ok(true);
-                }
-                refs.remove(&key);
-            }
+        if self.decrement_local_lease_ref(&session_id, &holder_kind, &holder_id, pid) {
+            return Ok(true);
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(WriteCommand::ReleaseLease {
-                session_id,
-                holder_kind,
-                holder_id,
-                pid,
-                reply: Reply::Sync(tx),
-            })
-            .map_err(|_| writer_closed_err())?;
+        self.queue.enqueue_nonblocking(WriteCommand::ReleaseLease {
+            session_id,
+            holder_kind,
+            holder_id,
+            pid,
+            in_flight: None,
+            reply: Reply::Sync(tx),
+        })?;
         rx.recv().map_err(|_| writer_closed_err())?
+    }
+
+    pub(crate) fn release_lease_ref_detached(
+        &self,
+        session_id: String,
+        holder_kind: LeaseHolderKind,
+        holder_id: String,
+        pid: u32,
+    ) {
+        if self.decrement_local_lease_ref(&session_id, &holder_kind, &holder_id, pid) {
+            return;
+        }
+        let in_flight = InFlightReleaseGuard::register(
+            &self.db_path,
+            &session_id,
+            &holder_kind,
+            &holder_id,
+            pid,
+        );
+        let _ = self.queue.enqueue_nonblocking(WriteCommand::ReleaseLease {
+            session_id,
+            holder_kind,
+            holder_id,
+            pid,
+            in_flight: Some(in_flight),
+            reply: Reply::None,
+        });
+    }
+
+    fn decrement_local_lease_ref(
+        &self,
+        session_id: &str,
+        holder_kind: &LeaseHolderKind,
+        holder_id: &str,
+        pid: u32,
+    ) -> bool {
+        let key: LeaseRefKey = (
+            session_id.to_owned(),
+            holder_kind.as_str().to_owned(),
+            holder_id.to_owned(),
+            pid,
+        );
+        let mut refs = self.local_lease_refs.lock();
+        if let Some(count) = refs.get_mut(&key) {
+            if *count > 1 {
+                *count -= 1;
+                return true;
+            }
+            refs.remove(&key);
+        }
+        false
     }
 
     fn purge_local_lease_refs_matching(&self, locator_key_or_id: &str) {
@@ -410,39 +827,25 @@ impl SqliteWriterHandle {
         updated_at_ms: i64,
     ) -> Result<bool, HistoryError> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::PromoteIsolated {
+        self.queue
+            .enqueue_async(WriteCommand::PromoteIsolated {
                 session_id,
                 new_storage_key,
                 updated_at_ms,
                 reply: Reply::Async(tx),
             })
-            .map_err(|_| writer_closed_err())?;
+            .await?;
         rx.await.map_err(|_| writer_closed_err())?
-    }
-
-    pub(crate) fn repair_misclassified_isolated_sync(
-        &self,
-        db_key_prefix: String,
-    ) -> Result<usize, HistoryError> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(WriteCommand::RepairMisclassifiedIsolated {
-                db_key_prefix,
-                reply: Reply::Sync(tx),
-            })
-            .map_err(|_| writer_closed_err())?;
-        rx.recv().map_err(|_| writer_closed_err())?
     }
 
     pub(crate) async fn barrier_sync(&self) -> Result<(), HistoryError> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::BarrierSync {
+        self.queue
+            .enqueue_async(WriteCommand::BarrierSync {
                 lease_check: None,
                 reply: Reply::Async(tx),
             })
-            .map_err(|_| writer_closed_err())?;
+            .await?;
         rx.await.map_err(|_| writer_closed_err())?
     }
 
@@ -452,12 +855,12 @@ impl SqliteWriterHandle {
         expected_lease: Option<ExpectedLease>,
     ) -> Result<(), HistoryError> {
         let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(WriteCommand::BarrierSync {
+        self.queue
+            .enqueue_async(WriteCommand::BarrierSync {
                 lease_check: expected_lease.map(|lease| (storage_key, lease)),
                 reply: Reply::Async(tx),
             })
-            .map_err(|_| writer_closed_err())?;
+            .await?;
         rx.await.map_err(|_| writer_closed_err())?
     }
 }
@@ -466,17 +869,12 @@ fn writer_closed_err() -> HistoryError {
     HistoryError::Storage("pi-sqlite-writer thread has shut down".into())
 }
 
-fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<WriteCommand>) {
+fn run_writer_loop(mut conn: Connection, db_path: PathBuf, queue: Arc<WriterQueue>) {
     let mut batch = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
-    while let Ok(first) = rx.recv() {
-        batch.push(first);
-        while batch.len() < MAX_GROUP_COMMIT_BATCH {
-            match rx.try_recv() {
-                Ok(next) => batch.push(next),
-                Err(_) => break,
-            }
-        }
-        execute_group_commit_batch(&mut conn, &mut batch);
+    let mut permits = Vec::with_capacity(MAX_GROUP_COMMIT_BATCH);
+    while queue.recv_batch(&mut batch, &mut permits) {
+        execute_group_commit_batch(&mut conn, &db_path, &mut batch);
+        permits.clear();
     }
 }
 
@@ -514,12 +912,17 @@ where
     }
 }
 
-fn execute_group_commit_batch(conn: &mut Connection, batch: &mut Vec<WriteCommand>) {
-    execute_group_commit_batch_with_sql(conn, batch, |c, sql| c.execute_batch(sql));
+fn execute_group_commit_batch(
+    conn: &mut Connection,
+    db_path: &Path,
+    batch: &mut Vec<WriteCommand>,
+) {
+    execute_group_commit_batch_with_sql(conn, db_path, batch, |c, sql| c.execute_batch(sql));
 }
 
 fn execute_group_commit_batch_with_sql<F>(
     conn: &Connection,
+    db_path: &Path,
     batch: &mut Vec<WriteCommand>,
     mut exec_sql: F,
 ) where
@@ -568,7 +971,7 @@ fn execute_group_commit_batch_with_sql<F>(
             fail_command(cmd, sqlite_err("failed to open savepoint", err));
             continue;
         }
-        match execute_single_command(conn, cmd) {
+        match execute_single_command(conn, db_path, cmd) {
             CommandOutcome::Ok(send_ok) => {
                 if let Err(err) = guard.exec_batch(&format!("RELEASE SAVEPOINT {sp};")) {
                     let _ = guard.exec_batch("ROLLBACK;");
@@ -642,6 +1045,20 @@ fn ok_reply<T: 'static>(reply: Reply<T>, val: T) -> CommandOutcome {
     }))
 }
 
+fn ok_reply_with_guard<T: 'static, G: 'static>(
+    reply: Reply<T>,
+    val: T,
+    guard: G,
+) -> CommandOutcome {
+    CommandOutcome::Ok(Box::new(move |commit_res| {
+        drop(guard);
+        match commit_res {
+            Ok(()) => reply.send(Ok(val)),
+            Err(err) => reply.send(Err(err)),
+        }
+    }))
+}
+
 fn err_reply<T: 'static>(reply: Reply<T>, err: HistoryError) -> CommandOutcome {
     CommandOutcome::Err(Box::new(move || reply.send(Err(err))))
 }
@@ -654,14 +1071,18 @@ fn fail_command(cmd: WriteCommand, err: HistoryError) {
         WriteCommand::ImportLegacyBatch { reply, .. } => reply.send(Err(err)),
         WriteCommand::AcquireLease { reply, .. } => reply.send(Err(err)),
         WriteCommand::RenewLease { reply, .. } => reply.send(Err(err)),
-        WriteCommand::ReleaseLease { reply, .. } => reply.send(Err(err)),
+        WriteCommand::ReleaseLease {
+            in_flight, reply, ..
+        } => {
+            drop(in_flight);
+            reply.send(Err(err));
+        }
         WriteCommand::PromoteIsolated { reply, .. } => reply.send(Err(err)),
-        WriteCommand::RepairMisclassifiedIsolated { reply, .. } => reply.send(Err(err)),
         WriteCommand::BarrierSync { reply, .. } => reply.send(Err(err)),
     }
 }
 
-fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcome {
+fn execute_single_command(conn: &Connection, db_path: &Path, cmd: WriteCommand) -> CommandOutcome {
     match cmd {
         WriteCommand::InsertSession {
             insert,
@@ -675,6 +1096,7 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
             storage_key,
             expected_lease,
             mutations,
+            summary_delta,
             updated_at_ms,
             durability: _,
             reply,
@@ -683,6 +1105,7 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
             &storage_key,
             expected_lease.as_ref(),
             &mutations,
+            &summary_delta,
             updated_at_ms,
         ) {
             Ok(()) => ok_reply(reply, ()),
@@ -708,7 +1131,15 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
             pid,
             ttl_ms,
             reply,
-        } => match exec_acquire_lease(conn, session_id, holder_kind, holder_id, pid, ttl_ms) {
+        } => match exec_acquire_lease(
+            conn,
+            db_path,
+            session_id,
+            holder_kind,
+            holder_id,
+            pid,
+            ttl_ms,
+        ) {
             Ok(info) => ok_reply(reply, info),
             Err(err) => err_reply(reply, err),
         },
@@ -728,10 +1159,14 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
             holder_kind,
             holder_id,
             pid,
+            in_flight,
             reply,
         } => match exec_release_lease(conn, &session_id, &holder_kind, &holder_id, pid) {
-            Ok(released) => ok_reply(reply, released),
-            Err(err) => err_reply(reply, err),
+            Ok(released) => ok_reply_with_guard(reply, released, in_flight),
+            Err(err) => {
+                drop(in_flight);
+                err_reply(reply, err)
+            }
         },
         WriteCommand::PromoteIsolated {
             session_id,
@@ -740,13 +1175,6 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
             reply,
         } => match exec_promote_isolated(conn, &session_id, &new_storage_key, updated_at_ms) {
             Ok(promoted) => ok_reply(reply, promoted),
-            Err(err) => err_reply(reply, err),
-        },
-        WriteCommand::RepairMisclassifiedIsolated {
-            db_key_prefix,
-            reply,
-        } => match exec_repair_misclassified_isolated(conn, &db_key_prefix) {
-            Ok(count) => ok_reply(reply, count),
             Err(err) => err_reply(reply, err),
         },
         WriteCommand::BarrierSync { lease_check, reply } => {
@@ -810,8 +1238,9 @@ fn exec_insert_session(
                     session_id, storage_key, workspace_bucket, cwd,
                     created_at_ms, updated_at_ms, source_format,
                     parent_session_id, isolated_parent_key, session_file,
-                    header_json, metadata_json, wire_fields_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    header_json, metadata_json, wire_fields_json,
+                    title, first_user_message, message_count, size_bytes
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )
             .map_err(|err| sqlite_err("failed to prepare session insert", err))?;
         stmt.execute(params![
@@ -828,6 +1257,10 @@ fn exec_insert_session(
             insert.header_json,
             insert.metadata_json,
             insert.wire_fields_json,
+            insert.title,
+            insert.first_user_message,
+            insert.message_count,
+            insert.size_bytes,
         ])
         .map_err(|err| sqlite_err("failed to insert session row", err))?;
     }
@@ -858,33 +1291,49 @@ fn verify_and_renew_expected_lease(
     };
 
     match existing {
-        Some((_kind, ref holder_id, _pid, _expires_at_ms)) if holder_id == &expected.holder_id => {
+        Some((ref kind, ref holder_id, pid, _expires_at_ms))
+            if kind == expected.holder_kind.as_str()
+                && holder_id == &expected.holder_id
+                && pid == expected.pid =>
+        {
             let new_expires_at_ms = now.saturating_add(expected.ttl_ms.max(1));
             let mut update_stmt = conn
                 .prepare_cached(
                     "UPDATE session_leases
                      SET expires_at_ms = ?2
-                     WHERE session_id = ?1 AND holder_id = ?3",
+                     WHERE session_id = ?1 AND holder_kind = ?3 AND holder_id = ?4 AND pid = ?5",
                 )
                 .map_err(|err| sqlite_err("failed to prepare lease renewal for append", err))?;
             let changed = update_stmt
-                .execute(params![session_id, new_expires_at_ms, expected.holder_id])
+                .execute(params![
+                    session_id,
+                    new_expires_at_ms,
+                    expected.holder_kind.as_str(),
+                    expected.holder_id,
+                    expected.pid
+                ])
                 .map_err(|err| sqlite_err("failed to renew lease during append", err))?;
             if changed == 0 {
                 return Err(HistoryError::Storage(format!(
-                    "session lease for {session_id} is no longer held by {}",
-                    expected.holder_id
+                    "session lease for {session_id} is no longer held by {}:{} (pid {})",
+                    expected.holder_kind.as_str(),
+                    expected.holder_id,
+                    expected.pid
                 )));
             }
             Ok(new_expires_at_ms)
         }
         Some((kind, holder_id, pid, expires_at_ms)) => Err(HistoryError::Storage(format!(
-            "session {session_id} lease expected holder {}, but is held by {kind}:{holder_id} (pid {pid}, expires_at_ms {expires_at_ms})",
-            expected.holder_id
+            "session {session_id} lease expected holder {}:{} (pid {}), but is held by {kind}:{holder_id} (pid {pid}, expires_at_ms {expires_at_ms})",
+            expected.holder_kind.as_str(),
+            expected.holder_id,
+            expected.pid
         ))),
         None => Err(HistoryError::Storage(format!(
-            "session {session_id} lease for holder {} is missing or was released after takeover",
-            expected.holder_id
+            "session {session_id} lease for holder {}:{} (pid {}) is missing or was released after takeover",
+            expected.holder_kind.as_str(),
+            expected.holder_id,
+            expected.pid
         ))),
     }
 }
@@ -919,6 +1368,7 @@ fn exec_append_mutations(
     storage_key: &str,
     expected_lease: Option<&ExpectedLease>,
     mutations: &[EncodedMutation],
+    summary_delta: &MutationSummaryDelta,
     updated_at_ms: i64,
 ) -> Result<(), HistoryError> {
     let session_id = lookup_session_id_by_storage_key(conn, storage_key)?;
@@ -928,14 +1378,33 @@ fn exec_append_mutations(
 
     exec_insert_encoded_mutations(conn, &session_id, mutations)?;
 
+    let (title_changed, new_title): (bool, Option<&str>) = match &summary_delta.title_update {
+        TitleUpdate::Unchanged => (false, None),
+        TitleUpdate::Set(opt) => (true, opt.as_deref()),
+    };
+
     let mut update_stmt = conn
         .prepare_cached(
-            "UPDATE sessions SET updated_at_ms = MAX(updated_at_ms, ?2) WHERE session_id = ?1",
+            "UPDATE sessions
+             SET updated_at_ms = MAX(updated_at_ms, ?2),
+                 title = CASE WHEN ?3 THEN ?4 ELSE title END,
+                 first_user_message = COALESCE(first_user_message, ?5),
+                 message_count = message_count + ?6,
+                 size_bytes = size_bytes + ?7
+             WHERE session_id = ?1",
         )
-        .map_err(|err| sqlite_err("failed to prepare session timestamp update", err))?;
+        .map_err(|err| sqlite_err("failed to prepare session summary update", err))?;
     update_stmt
-        .execute(params![session_id, updated_at_ms])
-        .map_err(|err| sqlite_err("failed to update session timestamp", err))?;
+        .execute(params![
+            session_id,
+            updated_at_ms,
+            title_changed,
+            new_title,
+            summary_delta.first_user_message.as_deref(),
+            summary_delta.message_count_delta,
+            summary_delta.payload_bytes_delta,
+        ])
+        .map_err(|err| sqlite_err("failed to update session summary columns", err))?;
     Ok(())
 }
 
@@ -1085,6 +1554,7 @@ fn exec_import_legacy_batch(
 
 fn exec_acquire_lease(
     conn: &Connection,
+    db_path: &Path,
     session_id: String,
     holder_kind: LeaseHolderKind,
     holder_id: String,
@@ -1105,6 +1575,7 @@ fn exec_acquire_lease(
     if let Some((ex_kind, ex_holder, ex_pid, ex_expires)) = existing
         && ex_expires > now
         && !(ex_kind == holder_kind.as_str() && ex_holder == holder_id && ex_pid == pid)
+        && !has_in_flight_detached_release(db_path, &session_id, &ex_kind, &ex_holder, ex_pid)
     {
         return Err(HistoryError::Storage(format!(
             "session {session_id} is currently leased by {ex_kind}:{ex_holder} (pid {ex_pid}) until {ex_expires}"
@@ -1223,6 +1694,7 @@ fn exec_promote_isolated(
             "failed to serialize header_json for promotion: {err}"
         ))
     })?;
+    let header_size_delta = updated_header_json.len() as i64 - header_json.len() as i64;
 
     let mut meta_val: serde_json::Value = metadata_json
         .as_deref()
@@ -1250,14 +1722,16 @@ fn exec_promote_isolated(
                  isolated_parent_key = NULL,
                  header_json = ?3,
                  metadata_json = ?4,
-                 updated_at_ms = MAX(updated_at_ms, ?5)
+                 updated_at_ms = MAX(updated_at_ms, ?5),
+                 size_bytes = MAX(0, size_bytes + ?6)
              WHERE session_id = ?1",
             params![
                 session_id,
                 new_storage_key,
                 updated_header_json,
                 updated_metadata_json,
-                updated_at_ms
+                updated_at_ms,
+                header_size_delta,
             ],
         )
         .map_err(|err| sqlite_err("failed to promote isolated session", err))?;
@@ -1313,7 +1787,7 @@ fn ensure_session_kind_in_json(
     (updated_header_json, updated_metadata_json)
 }
 
-fn exec_repair_misclassified_isolated(
+pub(crate) fn exec_repair_misclassified_isolated(
     conn: &Connection,
     db_key_prefix: &str,
 ) -> Result<usize, HistoryError> {
@@ -1458,7 +1932,12 @@ pub(crate) fn prepare_session_insert(
         .get("cwd")
         .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
     let workspace_bucket = extract_workspace_bucket(header, cwd.as_deref());
-    let encoded_mutations = encode_mutations_for_sqlite(mutations)?;
+    let (encoded_mutations, summary_delta) = encode_mutations_for_sqlite(mutations)?;
+    let title = match summary_delta.title_update {
+        TitleUpdate::Unchanged => None,
+        TitleUpdate::Set(title) => title,
+    };
+    let size_bytes = (header_json.len() as i64).saturating_add(summary_delta.payload_bytes_delta);
 
     Ok(PreparedSessionInsert {
         session_id: header.id.clone(),
@@ -1474,17 +1953,29 @@ pub(crate) fn prepare_session_insert(
         header_json,
         metadata_json,
         wire_fields_json,
+        title,
+        first_user_message: summary_delta.first_user_message,
+        message_count: summary_delta.message_count_delta,
+        size_bytes,
         mutations: encoded_mutations,
     })
 }
 
 pub(crate) fn encode_mutations_for_sqlite(
     mutations: &[SessionMutation],
-) -> Result<Vec<EncodedMutation>, HistoryError> {
+) -> Result<(Vec<EncodedMutation>, MutationSummaryDelta), HistoryError> {
     let mut out = Vec::with_capacity(mutations.len());
+    let mut delta = MutationSummaryDelta::default();
     for mutation in mutations {
         match mutation {
             SessionMutation::Entry { lane, record } => {
+                if let SessionEntry::Message(msg_entry) = record.entry.as_ref() {
+                    delta.message_count_delta = delta.message_count_delta.saturating_add(1);
+                    if delta.first_user_message.is_none() {
+                        delta.first_user_message =
+                            extract_user_message_preview_text(&msg_entry.message);
+                    }
+                }
                 let payload_json = if let SessionEntry::Compaction(compaction) =
                     record.entry.as_ref()
                     && !compaction.retained_tail.is_empty()
@@ -1517,6 +2008,9 @@ pub(crate) fn encode_mutations_for_sqlite(
                         ))
                     })?
                 };
+                delta.payload_bytes_delta = delta
+                    .payload_bytes_delta
+                    .saturating_add(payload_json.len() as i64);
                 out.push(EncodedMutation::Entry {
                     seq: record.seq as i64,
                     entry_id: record.id.clone(),
@@ -1533,6 +2027,9 @@ pub(crate) fn encode_mutations_for_sqlite(
                         "failed to serialize session mutation: {err}"
                     ))
                 })?;
+                delta.payload_bytes_delta = delta
+                    .payload_bytes_delta
+                    .saturating_add(payload_json.len() as i64);
                 out.push(EncodedMutation::LaneRecord {
                     seq: record.seq as i64,
                     record_id: Some(record.id.clone()),
@@ -1548,6 +2045,9 @@ pub(crate) fn encode_mutations_for_sqlite(
                         "failed to serialize session mutation: {err}"
                     ))
                 })?;
+                delta.payload_bytes_delta = delta
+                    .payload_bytes_delta
+                    .saturating_add(payload_json.len() as i64);
                 out.push(EncodedMutation::LaneRecord {
                     seq: *seq as i64,
                     record_id: None,
@@ -1558,11 +2058,17 @@ pub(crate) fn encode_mutations_for_sqlite(
                 });
             }
             SessionMutation::Fact { seq, fact } => {
+                if let SessionFact::Name { name } = fact {
+                    delta.title_update = TitleUpdate::Set(normalize_session_title(name.as_deref()));
+                }
                 let payload_json = serde_json::to_string(mutation).map_err(|err| {
                     HistoryError::InvalidPayload(format!(
                         "failed to serialize session mutation: {err}"
                     ))
                 })?;
+                delta.payload_bytes_delta = delta
+                    .payload_bytes_delta
+                    .saturating_add(payload_json.len() as i64);
                 out.push(EncodedMutation::LaneRecord {
                     seq: *seq as i64,
                     record_id: None,
@@ -1574,7 +2080,7 @@ pub(crate) fn encode_mutations_for_sqlite(
             }
         }
     }
-    Ok(out)
+    Ok((out, delta))
 }
 
 fn entry_kind_label(entry: &SessionEntry) -> &'static str {
@@ -1611,6 +2117,7 @@ fn extract_workspace_bucket(header: &SessionHeader, cwd: Option<&str>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sqlite::schema::init_writer_connection;
 
     fn test_session_insert(id: &str) -> PreparedSessionInsert {
         let header = SessionHeader::new(id);
@@ -1661,7 +2168,7 @@ mod tests {
             },
         ];
 
-        execute_group_commit_batch_with_sql(&conn, &mut batch, |c, sql| {
+        execute_group_commit_batch_with_sql(&conn, &db_path, &mut batch, |c, sql| {
             if sql == "RELEASE SAVEPOINT sp_1;" {
                 return Err(simulated_io_err());
             }
@@ -1740,6 +2247,7 @@ mod tests {
                 storage_key: "sqlite://test.db/existing-sess".into(),
                 expected_lease: None,
                 mutations: partial_then_failing_mutations,
+                summary_delta: MutationSummaryDelta::default(),
                 updated_at_ms: 2_000,
                 durability: CommitDurability::Buffered,
                 reply: Reply::Sync(tx1),
@@ -1751,7 +2259,7 @@ mod tests {
             },
         ];
 
-        execute_group_commit_batch_with_sql(&conn, &mut batch, |c, sql| {
+        execute_group_commit_batch_with_sql(&conn, &db_path, &mut batch, |c, sql| {
             if sql.starts_with("ROLLBACK TO SAVEPOINT sp_1;") {
                 return Err(simulated_io_err());
             }
@@ -1817,11 +2325,12 @@ mod tests {
                 timestamp_ms: 10,
                 payload_json: "{}".into(),
             }],
+            summary_delta: MutationSummaryDelta::default(),
             updated_at_ms: 1_010,
             durability: CommitDurability::Buffered,
             reply: Reply::Sync(tx_buf),
         }];
-        execute_group_commit_batch_with_sql(&conn, &mut buf_batch, |c, sql| {
+        execute_group_commit_batch_with_sql(&conn, &db_path, &mut buf_batch, |c, sql| {
             if sql == "COMMIT;" {
                 commit_sync_levels.push(read_sync_level(c));
             }
@@ -1849,6 +2358,7 @@ mod tests {
                     timestamp_ms: 20,
                     payload_json: "{}".into(),
                 }],
+                summary_delta: MutationSummaryDelta::default(),
                 updated_at_ms: 1_020,
                 durability: CommitDurability::Buffered,
                 reply: Reply::Sync(tx_m1),
@@ -1865,12 +2375,13 @@ mod tests {
                     timestamp_ms: 30,
                     payload_json: "{}".into(),
                 }],
+                summary_delta: MutationSummaryDelta::default(),
                 updated_at_ms: 1_030,
                 durability: CommitDurability::Durable,
                 reply: Reply::Sync(tx_m2),
             },
         ];
-        execute_group_commit_batch_with_sql(&conn, &mut mixed_batch, |c, sql| {
+        execute_group_commit_batch_with_sql(&conn, &db_path, &mut mixed_batch, |c, sql| {
             if sql == "COMMIT;" {
                 commit_sync_levels.push(read_sync_level(c));
             }
@@ -1903,17 +2414,23 @@ mod tests {
                 timestamp_ms: 40,
                 payload_json: "{}".into(),
             }],
+            summary_delta: MutationSummaryDelta::default(),
             updated_at_ms: 1_040,
             durability: CommitDurability::Durable,
             reply: Reply::Sync(tx_fail),
         }];
-        execute_group_commit_batch_with_sql(&conn, &mut failing_durable_batch, |c, sql| {
-            if sql == "COMMIT;" {
-                assert_eq!(read_sync_level(c), 2);
-                return Err(simulated_io_err());
-            }
-            c.execute_batch(sql)
-        });
+        execute_group_commit_batch_with_sql(
+            &conn,
+            &db_path,
+            &mut failing_durable_batch,
+            |c, sql| {
+                if sql == "COMMIT;" {
+                    assert_eq!(read_sync_level(c), 2);
+                    return Err(simulated_io_err());
+                }
+                c.execute_batch(sql)
+            },
+        );
         assert!(rx_fail.recv().unwrap().is_err());
         assert!(conn.is_autocommit());
         assert_eq!(

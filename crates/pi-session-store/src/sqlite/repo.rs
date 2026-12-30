@@ -27,7 +27,8 @@ use crate::sqlite::leases::{ExpectedLease, LeaseHolderKind, SessionLease, Sessio
 use crate::sqlite::migrate_jsonl::{sync_legacy_jsonl_tree, sync_single_jsonl_file};
 use crate::sqlite::schema::{init_reader_connection, sqlite_err};
 use crate::sqlite::writer::{
-    SqliteWriterHandle, encode_mutations_for_sqlite, prepare_session_insert,
+    SqliteWriterHandle, encode_mutations_for_sqlite, has_in_flight_detached_release,
+    prepare_session_insert,
 };
 
 const READER_POOL_SIZE: usize = 4;
@@ -94,9 +95,12 @@ impl SqliteSessionRepo {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let writer = Arc::new(SqliteWriterHandle::spawn(raw_db_path)?);
         let canonical_db_path = comparable_path(raw_db_path);
         let db_key_prefix = format!("sqlite://{}", canonical_db_path.display());
+        let writer = Arc::new(SqliteWriterHandle::spawn(
+            &canonical_db_path,
+            &db_key_prefix,
+        )?);
 
         let reader_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let open_reader = || -> Result<Mutex<Connection>, HistoryError> {
@@ -126,7 +130,6 @@ impl SqliteSessionRepo {
                 &last_legacy_tree_hash,
             )?;
         }
-        let _ = writer.repair_misclassified_isolated_sync(db_key_prefix.clone())?;
 
         let lease_owner = DefaultLeaseOwner {
             holder_kind,
@@ -192,72 +195,82 @@ impl SqliteSessionRepo {
     ) -> Result<Vec<SessionSummary>, HistoryError> {
         let parent_key = self.resolve_sqlite_key(parent_session_id);
         let parent_id = parent_session_id.to_owned();
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
-                            source_format, parent_session_id, session_file,
-                            metadata_json, wire_fields_json
-                     FROM sessions
-                     WHERE isolated_parent_key = ?1
-                        OR (parent_session_id = ?2 AND isolated_parent_key IS NOT NULL)
-                     ORDER BY updated_at_ms DESC, session_id ASC",
-                )
-                .map_err(|err| sqlite_err("failed to prepare isolated children query", err))?;
-            let mut rows = stmt
-                .query(params![parent_key, parent_id])
-                .map_err(|err| sqlite_err("failed to execute isolated children query", err))?;
-            let mut summaries = Vec::new();
-            while let Some(row) = rows
-                .next()
-                .map_err(|err| sqlite_err("failed to step isolated children row", err))?
-            {
-                summaries.push(decode_summary_row_fast(row)?);
-            }
-            Ok(summaries)
+        self.run_blocking(move |repo| {
+            repo.with_reader(|conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
+                                source_format, parent_session_id, session_file,
+                                metadata_json, wire_fields_json,
+                                title, first_user_message, message_count, size_bytes
+                         FROM sessions
+                         WHERE isolated_parent_key = ?1
+                            OR (parent_session_id = ?2 AND isolated_parent_key IS NOT NULL)
+                         ORDER BY updated_at_ms DESC, session_id ASC",
+                    )
+                    .map_err(|err| sqlite_err("failed to prepare isolated children query", err))?;
+                let mut rows = stmt
+                    .query(params![parent_key, parent_id])
+                    .map_err(|err| sqlite_err("failed to execute isolated children query", err))?;
+                let mut summaries = Vec::new();
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|err| sqlite_err("failed to step isolated children row", err))?
+                {
+                    summaries.push(decode_summary_row_fast(row)?);
+                }
+                Ok(summaries)
+            })
         })
+        .await
     }
 
     pub async fn find_by_id_including_isolated(
         &self,
         session_id: &str,
     ) -> Result<Option<(SessionSummary, Option<String>)>, HistoryError> {
-        let query_once = || {
-            self.with_reader(|conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
-                                source_format, parent_session_id, session_file,
-                                metadata_json, wire_fields_json, isolated_parent_key
-                         FROM sessions
-                         WHERE session_id = ?1
-                         ORDER BY updated_at_ms DESC
-                         LIMIT 1",
-                    )
-                    .map_err(|err| sqlite_err("failed to prepare find_by_id_any", err))?;
-                let mut rows = stmt
-                    .query(params![session_id])
-                    .map_err(|err| sqlite_err("failed to query find_by_id_any", err))?;
-                match rows
-                    .next()
-                    .map_err(|err| sqlite_err("failed to step find_by_id_any", err))?
-                {
-                    Some(row) => {
-                        let summary = decode_summary_row_fast(row)?;
-                        let isolated_parent: Option<String> = row
-                            .get(9)
-                            .map_err(|err| sqlite_err("isolated_parent_key", err))?;
-                        Ok(Some((summary, isolated_parent)))
+        let sid = session_id.to_owned();
+        self.run_blocking(move |repo| {
+            let query_once = || {
+                repo.with_reader(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
+                                    source_format, parent_session_id, session_file,
+                                    metadata_json, wire_fields_json,
+                                    title, first_user_message, message_count, size_bytes,
+                                    isolated_parent_key
+                             FROM sessions
+                             WHERE session_id = ?1
+                             ORDER BY updated_at_ms DESC
+                             LIMIT 1",
+                        )
+                        .map_err(|err| sqlite_err("failed to prepare find_by_id_any", err))?;
+                    let mut rows = stmt
+                        .query(params![sid])
+                        .map_err(|err| sqlite_err("failed to query find_by_id_any", err))?;
+                    match rows
+                        .next()
+                        .map_err(|err| sqlite_err("failed to step find_by_id_any", err))?
+                    {
+                        Some(row) => {
+                            let summary = decode_summary_row_fast(row)?;
+                            let isolated_parent: Option<String> = row
+                                .get(13)
+                                .map_err(|err| sqlite_err("isolated_parent_key", err))?;
+                            Ok(Some((summary, isolated_parent)))
+                        }
+                        None => Ok(None),
                     }
-                    None => Ok(None),
-                }
-            })
-        };
-        if let Some(found) = query_once()? {
-            return Ok(Some(found));
-        }
-        self.sync_legacy_if_configured()?;
-        query_once()
+                })
+            };
+            if let Some(found) = query_once()? {
+                return Ok(Some(found));
+            }
+            repo.sync_legacy_if_configured()?;
+            query_once()
+        })
+        .await
     }
 
     pub async fn promote_isolated(&self, session_id: &str) -> Result<bool, HistoryError> {
@@ -306,6 +319,17 @@ impl SqliteSessionRepo {
         f(&guard)
     }
 
+    async fn run_blocking<T, F>(&self, f: F) -> Result<T, HistoryError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self) -> Result<T, HistoryError> + Send + 'static,
+    {
+        let repo = self.clone_arc();
+        tokio::task::spawn_blocking(move || f(&repo))
+            .await
+            .map_err(|err| HistoryError::Storage(format!("SQLite blocking task failed: {err}")))?
+    }
+
     fn sync_legacy_if_configured(&self) -> Result<(), HistoryError> {
         if let Some(ref root) = self.legacy_jsonl_root {
             sync_legacy_jsonl_tree(
@@ -324,14 +348,15 @@ impl SqliteSessionRepo {
         sync_single_jsonl_file(path, &self.db_key_prefix, &self.writer)
     }
 
-    fn acquire_default_lease(&self, session_id: &str) -> Result<SessionLease, HistoryError> {
-        self.acquire_lease_with_pid(
+    async fn acquire_default_lease(&self, session_id: &str) -> Result<SessionLease, HistoryError> {
+        self.acquire_lease_with_pid_async(
             session_id,
             self.lease_owner.holder_kind.clone(),
             &self.lease_owner.holder_id,
             self.lease_owner.pid,
             self.lease_owner.ttl_ms,
         )
+        .await
     }
 
     fn ensure_not_leased_by_other(&self, session_id: &str) -> Result<(), HistoryError> {
@@ -357,6 +382,48 @@ impl SqliteSessionRepo {
         } else {
             self.storage_key_for(locator)
         }
+    }
+
+    /// Asynchronously acquires a durable cross-process lease in `session_leases` using
+    /// `std::process::id()` without blocking Tokio worker threads.
+    pub async fn acquire_lease_async(
+        &self,
+        session_id: &str,
+        holder_kind: LeaseHolderKind,
+        holder_id: &str,
+        ttl_ms: i64,
+    ) -> Result<SessionLease, HistoryError> {
+        self.acquire_lease_with_pid_async(
+            session_id,
+            holder_kind,
+            holder_id,
+            std::process::id(),
+            ttl_ms,
+        )
+        .await
+    }
+
+    /// Asynchronously acquires a durable cross-process lease in `session_leases` with an
+    /// explicit PID without blocking Tokio worker threads.
+    pub async fn acquire_lease_with_pid_async(
+        &self,
+        session_id: &str,
+        holder_kind: LeaseHolderKind,
+        holder_id: &str,
+        pid: u32,
+        ttl_ms: i64,
+    ) -> Result<SessionLease, HistoryError> {
+        let info = self
+            .writer
+            .acquire_lease_async(
+                session_id.to_owned(),
+                holder_kind,
+                holder_id.to_owned(),
+                pid,
+                ttl_ms,
+            )
+            .await?;
+        Ok(SessionLease::new(info, Arc::clone(&self.writer)))
     }
 
     /// Acquires a durable cross-process lease in `session_leases` using `std::process::id()`.
@@ -401,7 +468,7 @@ impl SqliteSessionRepo {
         session_id: &str,
     ) -> Result<Option<SessionLeaseInfo>, HistoryError> {
         let now = unix_timestamp_ms();
-        self.with_reader(|conn| {
+        let found = self.with_reader(|conn| {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT holder_kind, holder_id, pid, expires_at_ms
@@ -420,7 +487,19 @@ impl SqliteSessionRepo {
             })
             .optional()
             .map_err(|err| sqlite_err("failed to query session_leases", err))
-        })
+        })?;
+        if let Some(ref info) = found
+            && has_in_flight_detached_release(
+                &self.db_path,
+                session_id,
+                info.holder_kind.as_str(),
+                &info.holder_id,
+                info.pid,
+            )
+        {
+            return Ok(None);
+        }
+        Ok(found)
     }
 
     /// Exports any SQLite-stored session losslessly to a Pi v4 `.jsonl` file.
@@ -429,10 +508,11 @@ impl SqliteSessionRepo {
         locator: &str,
         destination: &Path,
     ) -> Result<(), HistoryError> {
-        let (header, state) = self.load_readonly_state(locator)?;
-        let bytes = encode_session_jsonl(&header, &state.mutations())?;
+        let loc = locator.to_owned();
         let dest = destination.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<(), HistoryError> {
+        self.run_blocking(move |repo| {
+            let (header, state) = repo.load_readonly_state(&loc)?;
+            let bytes = encode_session_jsonl(&header, &state.mutations())?;
             if let Some(parent) = dest.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -451,18 +531,20 @@ impl SqliteSessionRepo {
             Ok(())
         })
         .await
-        .map_err(|err| HistoryError::Storage(format!("export_jsonl task failed: {err}")))?
     }
 
     pub async fn imported_jsonl_count(&self) -> Result<usize, HistoryError> {
-        self.with_reader(|conn| {
-            let count: i64 = conn
-                .query_row("SELECT COUNT(*) FROM imported_jsonl_files", [], |row| {
-                    row.get(0)
-                })
-                .map_err(|err| sqlite_err("failed to count imported_jsonl_files", err))?;
-            Ok(usize::try_from(count).unwrap_or(0))
+        self.run_blocking(|repo| {
+            repo.with_reader(|conn| {
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM imported_jsonl_files", [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(|err| sqlite_err("failed to count imported_jsonl_files", err))?;
+                Ok(usize::try_from(count).unwrap_or(0))
+            })
         })
+        .await
     }
 
     fn load_session_by_key_or_id(
@@ -696,7 +778,9 @@ impl SqliteJournal {
 
     fn expected_lease(&self) -> Option<ExpectedLease> {
         self.lease.as_ref().map(|lease| ExpectedLease {
+            holder_kind: lease.info.holder_kind.clone(),
             holder_id: lease.info.holder_id.clone(),
+            pid: lease.info.pid,
             ttl_ms: self.repo.lease_owner.ttl_ms,
         })
     }
@@ -716,17 +800,21 @@ impl SessionJournal for SqliteJournal {
         if !self.is_materialized() {
             return Ok(None);
         }
-        let key = &self.storage_key;
-        self.repo.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare_cached("SELECT updated_at_ms FROM sessions WHERE storage_key = ?1")
-                .map_err(|err| sqlite_err("failed to prepare modified_at_ms query", err))?;
-            let ts: Option<i64> = stmt
-                .query_row(params![key], |row| row.get(0))
-                .optional()
-                .map_err(|err| sqlite_err("failed to query modified_at_ms", err))?;
-            Ok(ts.map(|v| v as f64))
-        })
+        let key = self.storage_key.clone();
+        self.repo
+            .run_blocking(move |repo| {
+                repo.with_reader(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached("SELECT updated_at_ms FROM sessions WHERE storage_key = ?1")
+                        .map_err(|err| sqlite_err("failed to prepare modified_at_ms query", err))?;
+                    let ts: Option<i64> = stmt
+                        .query_row(params![key], |row| row.get(0))
+                        .optional()
+                        .map_err(|err| sqlite_err("failed to query modified_at_ms", err))?;
+                    Ok(ts.map(|v| v as f64))
+                })
+            })
+            .await
     }
 
     async fn materialize(
@@ -737,7 +825,7 @@ impl SessionJournal for SqliteJournal {
         if self.is_materialized() {
             return Ok(false);
         }
-        let lease = self.repo.acquire_default_lease(&header.id)?;
+        let lease = self.repo.acquire_default_lease(&header.id).await?;
         let now = unix_timestamp_ms();
         let insert = prepare_session_insert(
             header,
@@ -768,13 +856,14 @@ impl SessionJournal for SqliteJournal {
             return Ok(());
         }
         let expected_lease = self.expected_lease();
-        let encoded = encode_mutations_for_sqlite(batch)?;
+        let (encoded, summary_delta) = encode_mutations_for_sqlite(batch)?;
         let now = unix_timestamp_ms();
         self.writer
             .append_mutations(
                 self.storage_key.clone(),
                 expected_lease,
                 encoded,
+                summary_delta,
                 now,
                 durability,
             )
@@ -792,59 +881,120 @@ impl SessionJournal for SqliteJournal {
     }
 }
 
+#[inline(always)]
 fn decode_summary_row_fast(row: &rusqlite::Row<'_>) -> Result<SessionSummary, HistoryError> {
-    let col_str = |idx: usize, name: &str| -> Result<&str, HistoryError> {
-        match row.get_ref(idx).map_err(|e| sqlite_err(name, e))? {
-            ValueRef::Text(bytes) => std::str::from_utf8(bytes)
-                .map_err(|e| HistoryError::InvalidPayload(format!("invalid UTF-8 in {name}: {e}"))),
-            other => Err(HistoryError::InvalidPayload(format!(
-                "expected text in {name}, got {other:?}"
-            ))),
-        }
-    };
-    let col_opt_str = |idx: usize, name: &str| -> Result<Option<&str>, HistoryError> {
-        match row.get_ref(idx).map_err(|e| sqlite_err(name, e))? {
-            ValueRef::Null => Ok(None),
-            ValueRef::Text(bytes) => std::str::from_utf8(bytes)
-                .map(Some)
-                .map_err(|e| HistoryError::InvalidPayload(format!("invalid UTF-8 in {name}: {e}"))),
-            other => Err(HistoryError::InvalidPayload(format!(
-                "expected optional text in {name}, got {other:?}"
-            ))),
-        }
-    };
-    let col_i64 = |idx: usize, name: &str| -> Result<i64, HistoryError> {
-        match row.get_ref(idx).map_err(|e| sqlite_err(name, e))? {
-            ValueRef::Integer(v) => Ok(v),
-            other => Err(HistoryError::InvalidPayload(format!(
-                "expected integer in {name}, got {other:?}"
-            ))),
-        }
-    };
+    macro_rules! req_str {
+        ($idx:expr, $name:literal) => {
+            match row.get_ref($idx) {
+                Ok(ValueRef::Text(bytes)) => match std::str::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Err(HistoryError::InvalidPayload(format!(
+                            "invalid UTF-8 in {}: {e}",
+                            $name
+                        )));
+                    }
+                },
+                Ok(other) => {
+                    return Err(HistoryError::InvalidPayload(format!(
+                        "expected text in {}, got {other:?}",
+                        $name
+                    )));
+                }
+                Err(e) => return Err(sqlite_err($name, e)),
+            }
+        };
+    }
+    macro_rules! opt_str {
+        ($idx:expr, $name:literal) => {
+            match row.get_ref($idx) {
+                Ok(ValueRef::Null) => None,
+                Ok(ValueRef::Text(bytes)) => match std::str::from_utf8(bytes) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        return Err(HistoryError::InvalidPayload(format!(
+                            "invalid UTF-8 in {}: {e}",
+                            $name
+                        )));
+                    }
+                },
+                Ok(other) => {
+                    return Err(HistoryError::InvalidPayload(format!(
+                        "expected optional text in {}, got {other:?}",
+                        $name
+                    )));
+                }
+                Err(e) => return Err(sqlite_err($name, e)),
+            }
+        };
+    }
+    macro_rules! req_i64 {
+        ($idx:expr, $name:literal) => {
+            match row.get_ref($idx) {
+                Ok(ValueRef::Integer(v)) => v,
+                Ok(other) => {
+                    return Err(HistoryError::InvalidPayload(format!(
+                        "expected integer in {}, got {other:?}",
+                        $name
+                    )));
+                }
+                Err(e) => return Err(sqlite_err($name, e)),
+            }
+        };
+    }
 
-    let id = col_str(0, "session_id")?.to_owned();
-    let storage_key = col_str(1, "storage_key")?.to_owned();
-    let created_at_ms = col_i64(2, "created_at_ms")?;
-    let updated_at_ms = col_i64(3, "updated_at_ms")?;
-    let source_format = u32::try_from(col_i64(4, "source_format")?).unwrap_or(4);
-    let parent_session_id = col_opt_str(5, "parent_session_id")?.map(str::to_owned);
-    let session_file = col_opt_str(6, "session_file")?.map(PathBuf::from);
-    let metadata = match col_opt_str(7, "metadata_json")? {
-        Some(raw) => Some(Arc::from(RawValue::from_string(raw.to_owned()).map_err(
-            |err| HistoryError::InvalidPayload(format!("corrupt SQLite metadata_json: {err}")),
-        )?)),
+    let id = req_str!(0, "session_id").to_owned();
+    let storage_key = req_str!(1, "storage_key").to_owned();
+    let created_at_ms = req_i64!(2, "created_at_ms");
+    let updated_at_ms = req_i64!(3, "updated_at_ms");
+    let raw_fmt = req_i64!(4, "source_format");
+    let source_format = if raw_fmt >= 0 && raw_fmt <= u32::MAX as i64 {
+        raw_fmt as u32
+    } else {
+        4
+    };
+    let parent_session_id = opt_str!(5, "parent_session_id").map(str::to_owned);
+    let session_file = opt_str!(6, "session_file").map(PathBuf::from);
+    let metadata = match opt_str!(7, "metadata_json") {
+        Some(raw) => match RawValue::from_string(raw.to_owned()) {
+            Ok(rv) => Some(Arc::from(rv)),
+            Err(err) => {
+                return Err(HistoryError::InvalidPayload(format!(
+                    "corrupt SQLite metadata_json: {err}"
+                )));
+            }
+        },
         None => None,
     };
-    let wire_fields = match col_opt_str(8, "wire_fields_json")? {
+    let wire_fields = match opt_str!(8, "wire_fields_json") {
         Some(raw) if !raw.is_empty() && raw != "{}" => {
-            let map: BTreeMap<String, Box<RawValue>> =
-                serde_json::from_str(raw).map_err(|err| {
-                    HistoryError::InvalidPayload(format!("corrupt SQLite wire_fields_json: {err}"))
-                })?;
+            let map: BTreeMap<String, Box<RawValue>> = match serde_json::from_str(raw) {
+                Ok(m) => m,
+                Err(err) => {
+                    return Err(HistoryError::InvalidPayload(format!(
+                        "corrupt SQLite wire_fields_json: {err}"
+                    )));
+                }
+            };
             map.into_iter().map(|(k, v)| (k, Arc::from(v))).collect()
         }
         _ => BTreeMap::new(),
     };
+    let title = opt_str!(9, "title").map(str::to_owned);
+    let first_user_message = opt_str!(10, "first_user_message").map(str::to_owned);
+    let raw_msg_count = req_i64!(11, "message_count");
+    let message_count = if raw_msg_count > 0 {
+        raw_msg_count as u64
+    } else {
+        0
+    };
+    let raw_size_bytes = req_i64!(12, "size_bytes");
+    let size_bytes = if raw_size_bytes > 0 {
+        raw_size_bytes as u64
+    } else {
+        0
+    };
+
     Ok(SessionSummary {
         id,
         created_at: created_at_ms,
@@ -855,69 +1005,83 @@ fn decode_summary_row_fast(row: &rusqlite::Row<'_>) -> Result<SessionSummary, Hi
         parent_session_id,
         metadata,
         wire_fields,
+        title,
+        first_user_message,
+        message_count,
+        size_bytes,
+        summary_projected: true,
     })
 }
 
 #[async_trait]
 impl SessionRepository for SqliteSessionRepo {
     async fn list(&self) -> Result<Vec<SessionSummary>, HistoryError> {
-        self.sync_legacy_if_configured()?;
-        self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
-                            source_format, parent_session_id, session_file,
-                            metadata_json, wire_fields_json
-                     FROM sessions
-                     WHERE isolated_parent_key IS NULL
-                     ORDER BY updated_at_ms DESC, session_id ASC",
-                )
-                .map_err(|err| sqlite_err("failed to prepare sessions list query", err))?;
-            let mut rows = stmt
-                .query([])
-                .map_err(|err| sqlite_err("failed to execute sessions list query", err))?;
-            let mut summaries = Vec::with_capacity(1024);
-            while let Some(row) = rows
-                .next()
-                .map_err(|err| sqlite_err("failed to step sessions list row", err))?
-            {
-                summaries.push(decode_summary_row_fast(row)?);
-            }
-            Ok(summaries)
-        })
-    }
-
-    async fn find_by_id(&self, session_id: &str) -> Result<Option<SessionSummary>, HistoryError> {
-        let query_once = || {
-            self.with_reader(|conn| {
+        self.run_blocking(|repo| {
+            repo.sync_legacy_if_configured()?;
+            repo.with_reader(|conn| {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
                                 source_format, parent_session_id, session_file,
-                                metadata_json, wire_fields_json
+                                metadata_json, wire_fields_json,
+                                title, first_user_message, message_count, size_bytes
                          FROM sessions
-                         WHERE session_id = ?1 AND isolated_parent_key IS NULL
-                         LIMIT 1",
+                         WHERE isolated_parent_key IS NULL
+                         ORDER BY updated_at_ms DESC, session_id ASC",
                     )
-                    .map_err(|err| sqlite_err("failed to prepare find_by_id", err))?;
+                    .map_err(|err| sqlite_err("failed to prepare sessions list query", err))?;
                 let mut rows = stmt
-                    .query(params![session_id])
-                    .map_err(|err| sqlite_err("failed to query find_by_id", err))?;
-                match rows
+                    .query([])
+                    .map_err(|err| sqlite_err("failed to execute sessions list query", err))?;
+                let mut summaries = Vec::with_capacity(2048);
+                while let Some(row) = rows
                     .next()
-                    .map_err(|err| sqlite_err("failed to step find_by_id", err))?
+                    .map_err(|err| sqlite_err("failed to step sessions list row", err))?
                 {
-                    Some(row) => Ok(Some(decode_summary_row_fast(row)?)),
-                    None => Ok(None),
+                    summaries.push(decode_summary_row_fast(row)?);
                 }
+                Ok(summaries)
             })
-        };
+        })
+        .await
+    }
 
-        if let Some(found) = query_once()? {
-            return Ok(Some(found));
-        }
-        self.sync_legacy_if_configured()?;
-        query_once()
+    async fn find_by_id(&self, session_id: &str) -> Result<Option<SessionSummary>, HistoryError> {
+        let sid = session_id.to_owned();
+        self.run_blocking(move |repo| {
+            let query_once = || {
+                repo.with_reader(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT session_id, storage_key, created_at_ms, updated_at_ms,
+                                    source_format, parent_session_id, session_file,
+                                    metadata_json, wire_fields_json,
+                                    title, first_user_message, message_count, size_bytes
+                             FROM sessions
+                             WHERE session_id = ?1 AND isolated_parent_key IS NULL
+                             LIMIT 1",
+                        )
+                        .map_err(|err| sqlite_err("failed to prepare find_by_id", err))?;
+                    let mut rows = stmt
+                        .query(params![sid])
+                        .map_err(|err| sqlite_err("failed to query find_by_id", err))?;
+                    match rows
+                        .next()
+                        .map_err(|err| sqlite_err("failed to step find_by_id", err))?
+                    {
+                        Some(row) => Ok(Some(decode_summary_row_fast(row)?)),
+                        None => Ok(None),
+                    }
+                })
+            };
+
+            if let Some(found) = query_once()? {
+                return Ok(Some(found));
+            }
+            repo.sync_legacy_if_configured()?;
+            query_once()
+        })
+        .await
     }
 
     async fn create(
@@ -927,18 +1091,24 @@ impl SessionRepository for SqliteSessionRepo {
         validate_header(header)?;
         validate_session_id(&header.id)?;
         let key = self.storage_key_for(&header.id);
-        let exists = self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT 1 FROM sessions WHERE storage_key = ?1 OR session_id = ?2 LIMIT 1",
-                )
-                .map_err(|err| sqlite_err("failed to prepare create existence check", err))?;
-            Ok(stmt
-                .query_row(params![key, header.id], |_| Ok(()))
-                .optional()
-                .map_err(|err| sqlite_err("failed to check session existence", err))?
-                .is_some())
-        })?;
+        let check_key = key.clone();
+        let check_id = header.id.clone();
+        let exists = self
+            .run_blocking(move |repo| {
+                repo.with_reader(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT 1 FROM sessions WHERE storage_key = ?1 OR session_id = ?2 LIMIT 1",
+                        )
+                        .map_err(|err| sqlite_err("failed to prepare create existence check", err))?;
+                    Ok(stmt
+                        .query_row(params![check_key, check_id], |_| Ok(()))
+                        .optional()
+                        .map_err(|err| sqlite_err("failed to check session existence", err))?
+                        .is_some())
+                })
+            })
+            .await?;
         if exists {
             return Err(HistoryError::AlreadyExists(key));
         }
@@ -951,39 +1121,50 @@ impl SessionRepository for SqliteSessionRepo {
 
     async fn open(&self, locator: &str) -> Result<OpenedJournal, HistoryError> {
         let path = Path::new(locator);
-        if path.extension() == Some(OsStr::new("jsonl")) && path.exists() {
-            return open_jsonl_journal(path).await;
+        if path.extension() == Some(OsStr::new("jsonl")) {
+            let check_path = path.to_path_buf();
+            let exists = tokio::task::spawn_blocking(move || check_path.exists())
+                .await
+                .map_err(|err| {
+                    HistoryError::Storage(format!("JSONL path check task failed: {err}"))
+                })?;
+            if exists {
+                return open_jsonl_journal(path).await;
+            }
         }
-        self.ensure_not_leased_by_other(locator)?;
-        let key = self.resolve_sqlite_key(locator);
-        if let Some((resolved_key, loaded)) = self.load_session_by_key_or_id(&key, locator)? {
-            let lease = self.acquire_default_lease(&loaded.header.id)?;
-            let isolated_parent = extract_isolated_parent(&resolved_key);
-            let journal =
-                SqliteJournal::materialized(self.clone_arc(), resolved_key, isolated_parent, lease);
-            return Ok(OpenedJournal::from_loaded(loaded, Box::new(journal)));
-        }
-        self.sync_legacy_if_configured()?;
-        if let Some((resolved_key, loaded)) = self.load_session_by_key_or_id(&key, locator)? {
-            let lease = self.acquire_default_lease(&loaded.header.id)?;
-            let isolated_parent = extract_isolated_parent(&resolved_key);
-            let journal =
-                SqliteJournal::materialized(self.clone_arc(), resolved_key, isolated_parent, lease);
-            return Ok(OpenedJournal::from_loaded(loaded, Box::new(journal)));
-        }
-        Err(HistoryError::NotFound(locator.to_owned()))
+        let loc = locator.to_owned();
+        let loaded_opt = self
+            .run_blocking(move |repo| {
+                repo.ensure_not_leased_by_other(&loc)?;
+                let key = repo.resolve_sqlite_key(&loc);
+                if let Some(found) = repo.load_session_by_key_or_id(&key, &loc)? {
+                    return Ok(Some(found));
+                }
+                repo.sync_legacy_if_configured()?;
+                repo.load_session_by_key_or_id(&key, &loc)
+            })
+            .await?;
+        let Some((resolved_key, loaded)) = loaded_opt else {
+            return Err(HistoryError::NotFound(locator.to_owned()));
+        };
+        let lease = self.acquire_default_lease(&loaded.header.id).await?;
+        let isolated_parent = extract_isolated_parent(&resolved_key);
+        let journal =
+            SqliteJournal::materialized(self.clone_arc(), resolved_key, isolated_parent, lease);
+        Ok(OpenedJournal::from_loaded(loaded, Box::new(journal)))
     }
 
     async fn read_document(&self, locator: &str) -> Result<SessionDocument, HistoryError> {
-        let path = Path::new(locator);
-        if path.extension() == Some(OsStr::new("jsonl")) && path.exists() {
-            let path = path.to_path_buf();
-            return tokio::task::spawn_blocking(move || crate::jsonl::read_jsonl(&path))
-                .await
-                .map_err(|err| HistoryError::Storage(format!("JSONL read task failed: {err}")))?;
-        }
-        let (header, state) = self.load_readonly_state(locator)?;
-        Ok(state.document(&header))
+        let loc = locator.to_owned();
+        self.run_blocking(move |repo| {
+            let path = Path::new(&loc);
+            if path.extension() == Some(OsStr::new("jsonl")) && path.exists() {
+                return crate::jsonl::read_jsonl(path);
+            }
+            let (header, state) = repo.load_readonly_state(&loc)?;
+            Ok(state.document(&header))
+        })
+        .await
     }
 
     async fn fork(&self, fork: PreparedFork) -> Result<StagedJournal, HistoryError> {
@@ -999,7 +1180,7 @@ impl SessionRepository for SqliteSessionRepo {
             return self.jsonl_fallback_repo().fork(fork).await;
         }
 
-        let lease = self.acquire_default_lease(&fork.header().id)?;
+        let lease = self.acquire_default_lease(&fork.header().id).await?;
         let target_key = self.storage_key_for(&fork.header().id);
         let now = unix_timestamp_ms();
         let insert = prepare_session_insert(
@@ -1045,16 +1226,23 @@ impl SessionRepository for SqliteSessionRepo {
         validate_session_id(&header.id)?;
         let parent_key = self.parent_sqlite_key(parent)?.to_owned();
         let child_key = Self::isolated_storage_key(&parent_key, &header.id);
-        let exists = self.with_reader(|conn| {
-            let mut stmt = conn
-                .prepare_cached("SELECT 1 FROM sessions WHERE storage_key = ?1 LIMIT 1")
-                .map_err(|err| sqlite_err("failed to prepare child existence check", err))?;
-            Ok(stmt
-                .query_row(params![child_key], |_| Ok(()))
-                .optional()
-                .map_err(|err| sqlite_err("failed to check child existence", err))?
-                .is_some())
-        })?;
+        let check_child_key = child_key.clone();
+        let exists = self
+            .run_blocking(move |repo| {
+                repo.with_reader(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached("SELECT 1 FROM sessions WHERE storage_key = ?1 LIMIT 1")
+                        .map_err(|err| {
+                            sqlite_err("failed to prepare child existence check", err)
+                        })?;
+                    Ok(stmt
+                        .query_row(params![check_child_key], |_| Ok(()))
+                        .optional()
+                        .map_err(|err| sqlite_err("failed to check child existence", err))?
+                        .is_some())
+                })
+            })
+            .await?;
         if exists {
             return Err(HistoryError::AlreadyExists(child_key));
         }
@@ -1127,7 +1315,7 @@ impl SessionRepository for SqliteSessionRepo {
         if self.find_by_id(&imported_header.id).await?.is_some() {
             imported_header.id = uuid::Uuid::now_v7().to_string();
         }
-        let lease = self.acquire_default_lease(&imported_header.id)?;
+        let lease = self.acquire_default_lease(&imported_header.id).await?;
         let target_key = self.storage_key_for(&imported_header.id);
         let insert = prepare_session_insert(
             &imported_header,
@@ -1170,8 +1358,16 @@ impl SessionRepository for SqliteSessionRepo {
 
     async fn delete(&self, locator: &str) -> Result<bool, HistoryError> {
         let path = Path::new(locator);
-        if path.extension() == Some(OsStr::new("jsonl")) && path.exists() {
-            return self.jsonl_fallback_repo().delete(locator).await;
+        if path.extension() == Some(OsStr::new("jsonl")) {
+            let check_path = path.to_path_buf();
+            let exists = tokio::task::spawn_blocking(move || check_path.exists())
+                .await
+                .map_err(|err| {
+                    HistoryError::Storage(format!("JSONL delete check task failed: {err}"))
+                })?;
+            if exists {
+                return self.jsonl_fallback_repo().delete(locator).await;
+            }
         }
         let key = self.resolve_sqlite_key(locator);
         let deleted = self.writer.delete_session(key).await?;

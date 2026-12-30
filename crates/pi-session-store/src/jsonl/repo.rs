@@ -427,10 +427,9 @@ fn read_session_summary(
     let mut file = std::fs::File::open(&candidate.path).ok()?;
     read_first_line_bytes(&mut file, line_buf)?;
     let header = decode_header_line(line_buf, 1).ok()?;
-    let modified_at = file
-        .metadata()
-        .ok()
-        .map_or(0.0, |metadata| metadata_modified_at(&metadata));
+    let file_meta = file.metadata().ok();
+    let modified_at = file_meta.as_ref().map_or(0.0, metadata_modified_at);
+    let size_bytes = file_meta.as_ref().map_or(0, std::fs::Metadata::len);
     let storage_key = candidate.storage_key.clone().unwrap_or_else(|| {
         comparable_path(&candidate.path)
             .to_string_lossy()
@@ -446,6 +445,11 @@ fn read_session_summary(
         parent_session_id: header.parent_session_id,
         metadata: header.metadata,
         wire_fields: header.extra,
+        title: None,
+        first_user_message: None,
+        message_count: 0,
+        size_bytes,
+        summary_projected: false,
     })
 }
 
@@ -517,10 +521,9 @@ fn read_matching_session_summary(
     if header.id != session_id {
         return None;
     }
-    let modified_at = file
-        .metadata()
-        .ok()
-        .map_or(0.0, |metadata| metadata_modified_at(&metadata));
+    let file_meta = file.metadata().ok();
+    let modified_at = file_meta.as_ref().map_or(0.0, metadata_modified_at);
+    let size_bytes = file_meta.as_ref().map_or(0, std::fs::Metadata::len);
     let storage_key = candidate.storage_key.clone().unwrap_or_else(|| {
         comparable_path(&candidate.path)
             .to_string_lossy()
@@ -536,6 +539,11 @@ fn read_matching_session_summary(
         parent_session_id: header.parent_session_id,
         metadata: header.metadata,
         wire_fields: header.extra,
+        title: None,
+        first_user_message: None,
+        message_count: 0,
+        size_bytes,
+        summary_projected: false,
     })
 }
 

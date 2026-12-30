@@ -7,8 +7,8 @@ use pi_agent::permissions::{
     InteractiveApprovalRisk, OwnerPermissionMode,
 };
 use pi_agent::{AgentOptions, PiRuntime};
-use pi_plugin::{UiDialogRequest, UiDialogResponse, UiNotification};
 use pi_core::{AbortHandle, Message, ModelSpec, StopReason, StreamEvent, UserMessage};
+use pi_plugin::{UiDialogRequest, UiDialogResponse, UiNotification};
 use pi_rpc::codegen::{generate_jsonrpc_json_schema, generate_jsonrpc_typescript};
 use pi_rpc::jsonrpc::{
     CONTROL_PLANE_PROTOCOL_VERSION, JSONRPC_VERSION, JsonRpcId,
@@ -556,12 +556,10 @@ async fn bidirectional_permission_and_ui_server_requests_settle_on_client_respon
 
 #[tokio::test]
 async fn set_permission_mode_emits_jsonrpc_notification_without_bare_v1_line() {
-    let controller = Arc::new(
-        pi_agent::permissions::InteractivePermissionController::new(
-            OwnerPermissionMode::Default,
-            Default::default(),
-        ),
-    );
+    let controller = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        OwnerPermissionMode::Default,
+        Default::default(),
+    ));
     let (mut writer, mut lines, _bridge, _mgr, _session, server_task) =
         spawn_test_jsonrpc_server(Vec::new(), None, Some(controller), 16 * 1024, 64 * 1024).await;
 
@@ -612,9 +610,10 @@ async fn session_lifecycle_methods_list_get_summary_search_and_delete() {
     let repo = InMemorySessionRepository::new();
     // Seed a stored session with a user message in the repository.
     let mut header = SessionHeader::new("seeded-1");
-    header
-        .extra
-        .insert("cwd".to_owned(), serde_json::value::to_raw_value("/tmp/proj").unwrap().into());
+    header.extra.insert(
+        "cwd".to_owned(),
+        serde_json::value::to_raw_value("/tmp/proj").unwrap().into(),
+    );
     let mut journal = repo.create(&header).await.unwrap();
     let msg = pi_session::AgentMessage::from_message(Message::User(Arc::new(UserMessage::text(
         "searchable architecture needle",
@@ -797,7 +796,7 @@ async fn bounded_queue_coalesces_adjacent_deltas_and_backpressures_non_delta_fra
 
 #[tokio::test]
 async fn review_regressions_cancel_by_id_null_error_echo_pre_init_abort_regex_search_and_schema_notifications()
-{
+ {
     let repo = InMemorySessionRepository::new();
     let mut header = SessionHeader::new("sess-rx-1");
     header.extra.insert(
@@ -824,15 +823,18 @@ async fn review_regressions_cancel_by_id_null_error_echo_pre_init_abort_regex_se
     journal.materialize(&header, &[mutation]).await.unwrap();
     drop(journal);
 
-    let controller = Arc::new(
-        pi_agent::permissions::InteractivePermissionController::new(
-            OwnerPermissionMode::Default,
-            Default::default(),
-        ),
-    );
-    let (mut writer, mut lines, bridge, _mgr, _session, server_task) =
-        spawn_test_jsonrpc_server(Vec::new(), Some(repo), Some(controller), 16 * 1024, 64 * 1024)
-            .await;
+    let controller = Arc::new(pi_agent::permissions::InteractivePermissionController::new(
+        OwnerPermissionMode::Default,
+        Default::default(),
+    ));
+    let (mut writer, mut lines, bridge, _mgr, _session, server_task) = spawn_test_jsonrpc_server(
+        Vec::new(),
+        Some(repo),
+        Some(controller),
+        16 * 1024,
+        64 * 1024,
+    )
+    .await;
 
     // 1. Pre-handshake `turn/abort` must NOT cancel pending bridge requests before initialization!
     let (_abort_pre, sig_pre) = AbortHandle::new();
@@ -902,7 +904,10 @@ async fn review_regressions_cancel_by_id_null_error_echo_pre_init_abort_regex_se
         .to_string(),
     )
     .await;
-    assert_eq!(pre_perm.await.unwrap(), InteractiveApprovalDecision::AllowOnce);
+    assert_eq!(
+        pre_perm.await.unwrap(),
+        InteractiveApprovalDecision::AllowOnce
+    );
 
     // 2. Inbound Error Response with `id: null` must NOT be echoed back on the wire!
     send_line(
@@ -1021,7 +1026,10 @@ async fn review_regressions_cancel_by_id_null_error_echo_pre_init_abort_regex_se
     .await;
     let rx_ok = next_json(&mut lines).await;
     assert_eq!(rx_ok["id"], "rx-ok");
-    assert_eq!(rx_ok["result"]["matches"], 1, "regex search must match: {rx_ok}");
+    assert_eq!(
+        rx_ok["result"]["matches"], 1,
+        "regex search must match: {rx_ok}"
+    );
 
     send_line(
         &mut writer,
@@ -1058,6 +1066,230 @@ async fn review_regressions_cancel_by_id_null_error_echo_pre_init_abort_regex_se
             "JSON-RPC schema missing notification `{method}`"
         );
     }
+
+    drop(writer);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn session_list_uses_projected_summaries_without_reading_documents() {
+    use async_trait::async_trait;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingProjectedRepo {
+        inner: InMemorySessionRepository,
+        summaries: Vec<pi_session::SessionSummary>,
+        read_document_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl SessionRepository for CountingProjectedRepo {
+        async fn list(&self) -> Result<Vec<pi_session::SessionSummary>, pi_session::HistoryError> {
+            Ok(self.summaries.clone())
+        }
+
+        async fn create(
+            &self,
+            header: &SessionHeader,
+        ) -> Result<Box<dyn pi_session::SessionJournal>, pi_session::HistoryError> {
+            self.inner.create(header).await
+        }
+
+        async fn open(
+            &self,
+            locator: &str,
+        ) -> Result<pi_session::OpenedJournal, pi_session::HistoryError> {
+            self.inner.open(locator).await
+        }
+
+        async fn read_document(
+            &self,
+            locator: &str,
+        ) -> Result<pi_session::SessionDocument, pi_session::HistoryError> {
+            self.read_document_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_document(locator).await
+        }
+
+        async fn fork(
+            &self,
+            fork: pi_session::PreparedFork,
+        ) -> Result<pi_session::StagedJournal, pi_session::HistoryError> {
+            self.inner.fork(fork).await
+        }
+
+        async fn create_child(
+            &self,
+            parent: &pi_session::SessionLocation,
+            header: &SessionHeader,
+        ) -> Result<Box<dyn pi_session::SessionJournal>, pi_session::HistoryError> {
+            self.inner.create_child(parent, header).await
+        }
+
+        async fn open_child(
+            &self,
+            parent: &pi_session::SessionLocation,
+            locator: &str,
+        ) -> Result<pi_session::OpenedJournal, pi_session::HistoryError> {
+            self.inner.open_child(parent, locator).await
+        }
+
+        async fn validate_child_locator(
+            &self,
+            parent: &pi_session::SessionLocation,
+            locator: &str,
+        ) -> Result<String, pi_session::HistoryError> {
+            self.inner.validate_child_locator(parent, locator).await
+        }
+
+        async fn delete(&self, locator: &str) -> Result<bool, pi_session::HistoryError> {
+            self.inner.delete(locator).await
+        }
+    }
+
+    let read_document_calls = Arc::new(AtomicUsize::new(0));
+    let mut wf = BTreeMap::new();
+    wf.insert(
+        "cwd".to_owned(),
+        Arc::from(serde_json::value::to_raw_value("/path/to/workspace").unwrap()),
+    );
+    let repo = CountingProjectedRepo {
+        inner: InMemorySessionRepository::new(),
+        read_document_calls: Arc::clone(&read_document_calls),
+        summaries: vec![
+            pi_session::SessionSummary {
+                id: "proj-named".to_owned(),
+                created_at: 1_000,
+                modified_at: 2_000.0,
+                source_format: 4,
+                storage_key: Some("sqlite:///path/to/sessions.db/proj-named".to_owned()),
+                session_file: None,
+                parent_session_id: None,
+                metadata: None,
+                wire_fields: wf.clone(),
+                title: Some("Projected Title".to_owned()),
+                first_user_message: Some("initial prompt".to_owned()),
+                message_count: 3,
+                size_bytes: 512,
+                summary_projected: true,
+            },
+            pi_session::SessionSummary {
+                id: "proj-prompt-only".to_owned(),
+                created_at: 1_100,
+                modified_at: 1_900.0,
+                source_format: 4,
+                storage_key: Some("sqlite:///path/to/sessions.db/proj-prompt-only".to_owned()),
+                session_file: None,
+                parent_session_id: None,
+                metadata: None,
+                wire_fields: wf.clone(),
+                title: None,
+                first_user_message: Some("First prompt line\nSecond line".to_owned()),
+                message_count: 1,
+                size_bytes: 256,
+                summary_projected: true,
+            },
+            pi_session::SessionSummary {
+                id: "proj-empty".to_owned(),
+                created_at: 1_200,
+                modified_at: 1_800.0,
+                source_format: 4,
+                storage_key: Some("sqlite:///path/to/sessions.db/proj-empty".to_owned()),
+                session_file: None,
+                parent_session_id: None,
+                metadata: None,
+                wire_fields: wf,
+                title: None,
+                first_user_message: None,
+                message_count: 0,
+                size_bytes: 96,
+                summary_projected: true,
+            },
+        ],
+    };
+
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+    let connection = pi_rpc::ui::RpcConnection::from_io_jsonrpc_with_budget(
+        BufReader::new(server_in),
+        server_out,
+        64 * 1024,
+    );
+    let bridge = connection.ui_bridge();
+    let scripted_plugin = ScriptedProviderPlugin::scripted(Vec::new());
+    let provider = scripted_plugin.provider();
+    let base_factory = move |_req: SessionGenerationRequest| {
+        let provider = Arc::clone(&provider);
+        let bridge = bridge.clone();
+        async move {
+            let model = ModelSpec::new("scripted", "scripted-model", "scripted-model", "scripted");
+            let runtime = PiRuntime::builder()
+                .provider(ScriptedProviderPlugin::from_provider(provider))
+                .agent_options(AgentOptions {
+                    provider_id: "scripted".into(),
+                    model_id: model.id.clone(),
+                    ..AgentOptions::default()
+                })
+                .build()?;
+            Ok(
+                PreparedSessionGeneration::new(runtime, SessionOptions::default())
+                    .bind_generation(move |generation| bridge.bind_generation(&generation)),
+            )
+        }
+    };
+    let mgr = SessionManager::new(RepositorySessionFactory::new(repo, base_factory));
+    let session = mgr
+        .create_session(CreateSessionOptions::repository())
+        .await
+        .unwrap();
+    let server_task = tokio::spawn(pi_rpc::rpc::run_connection_jsonrpc(
+        session,
+        |_, _| Err("unsupported".to_owned()),
+        connection,
+        std::future::pending(),
+        None,
+    ));
+
+    let mut writer = client_in;
+    let mut lines = BufReader::new(client_out).lines();
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": CONTROL_PLANE_PROTOCOL_VERSION }
+        })
+        .to_string(),
+    )
+    .await;
+    let _ = next_json(&mut lines).await;
+
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "list-proj",
+            "method": "session/list",
+            "params": {}
+        })
+        .to_string(),
+    )
+    .await;
+    let list_resp = next_json(&mut lines).await;
+    let sessions = list_resp["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 3);
+    assert_eq!(sessions[0]["sessionId"], "proj-named");
+    assert_eq!(sessions[0]["name"], "Projected Title");
+    assert_eq!(sessions[1]["sessionId"], "proj-prompt-only");
+    assert_eq!(sessions[1]["name"], "First prompt line");
+    assert_eq!(sessions[2]["sessionId"], "proj-empty");
+    assert!(sessions[2]["name"].is_null());
+    assert_eq!(
+        read_document_calls.load(Ordering::SeqCst),
+        0,
+        "session/list must not call read_document when SessionSummary.summary_projected is true"
+    );
 
     drop(writer);
     server_task.await.unwrap().unwrap();

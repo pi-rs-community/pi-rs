@@ -1432,6 +1432,81 @@ pub struct SessionSummary {
     pub metadata: Option<Arc<RawValue>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wire_fields: BTreeMap<String, Arc<RawValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_user_message: Option<String>,
+    #[serde(default)]
+    pub message_count: u64,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub summary_projected: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+pub const MAX_FIRST_USER_PREVIEW_CHARS: usize = 160;
+
+/// Trims and normalizes an optional custom session name, returning `None` when blank.
+pub fn normalize_session_title(name: Option<&str>) -> Option<String> {
+    name.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Extracts a trimmed preview (up to [`MAX_FIRST_USER_PREVIEW_CHARS`] characters) from a
+/// standard `Message::User` text content block list, returning `None` for non-user or empty messages.
+pub fn extract_user_message_preview_text(message: &AgentMessage) -> Option<String> {
+    let pi_core::Message::User(user) = message.as_standard()? else {
+        return None;
+    };
+    let text = user
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            pi_core::ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(MAX_FIRST_USER_PREVIEW_CHARS).collect())
+    }
+}
+
+/// Computes `(title, first_user_message, message_count)` from a slice of [`SessionMutation`]s.
+pub fn summarize_session_mutations(
+    mutations: &[SessionMutation],
+) -> (Option<String>, Option<String>, u64) {
+    let mut title: Option<String> = None;
+    let mut first_user_message: Option<String> = None;
+    let mut message_count = 0u64;
+    for mutation in mutations {
+        match mutation {
+            SessionMutation::Entry { record, .. } => {
+                if let SessionEntry::Message(msg_entry) = record.entry.as_ref() {
+                    message_count = message_count.saturating_add(1);
+                    if first_user_message.is_none() {
+                        first_user_message = extract_user_message_preview_text(&msg_entry.message);
+                    }
+                }
+            }
+            SessionMutation::Fact {
+                fact: SessionFact::Name { name },
+                ..
+            } => {
+                title = normalize_session_title(name.as_deref());
+            }
+            _ => {}
+        }
+    }
+    (title, first_user_message, message_count)
 }
 
 impl PartialEq for SessionSummary {
@@ -1450,6 +1525,11 @@ impl PartialEq for SessionSummary {
                 .iter()
                 .zip(other.wire_fields.iter())
                 .all(|((lk, lv), (rk, rv))| lk == rk && lv.get() == rv.get())
+            && self.title == other.title
+            && self.first_user_message == other.first_user_message
+            && self.message_count == other.message_count
+            && self.size_bytes == other.size_bytes
+            && self.summary_projected == other.summary_projected
     }
 }
 
