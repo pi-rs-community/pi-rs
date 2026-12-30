@@ -19,16 +19,16 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use futures::StreamExt;
-use pi_plugin::{
-    AgentHook, AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec,
-    ContextParts, InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
-    PluginContextScope, PluginDiagnostic, ProviderError,
-};
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortHandle, AbortSignal, AssistantMessage, ContentBlock, Environment, ImageContent, Message,
     ModelId, ModelSelection, ModelSpec, PluginId, ProviderId, RunId, StreamEvent, TextContent,
     ThinkingBudgets, ThinkingLevel, UserMessage,
+};
+use pi_plugin::{
+    AgentHook, AgentSettledEvent, CommandContext, CommandOutcome, CommandSource, CommandSpec,
+    ContextParts, InputEvent, InputPatch, InputSource, InputStreamingBehavior, PluginContextHandle,
+    PluginContextScope, PluginDiagnostic, ProviderError,
 };
 use pi_provider_core::{
     ProviderCallContext, ProviderErrorClass, ProviderRequest, classify_provider_error_message,

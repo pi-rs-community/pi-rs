@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use crate::raw_json;
 
 use pi_agent::PiRuntime;
-use pi_plugin::Plugin;
 use pi_core::{Message, ModelSpec, PluginId, StopReason, StreamEvent, Usage};
+use pi_plugin::Plugin;
 use pi_session::{
     AutoRetrySettings, CompactionEntry, CompactionReason, CompactionSettings,
     InMemorySessionRepository, PluginError, Session, SessionBeforeCompactEvent,

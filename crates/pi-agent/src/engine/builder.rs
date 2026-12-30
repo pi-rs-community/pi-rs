@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use pi_plugin::{Plugin, PluginContext, PrepareContext};
 use pi_core::Environment;
+use pi_plugin::{Plugin, PluginContext, PrepareContext};
 use pi_provider_core::ProviderPlugin;
 
 use super::generation::{RuntimeBlueprint, build_generation};

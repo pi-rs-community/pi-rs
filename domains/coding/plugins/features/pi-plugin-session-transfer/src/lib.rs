@@ -10,11 +10,11 @@ use std::sync::Arc;
 use self::export::{export_html_file, export_jsonl_file, resolve_user_path};
 use self::import::{PreparedImport, stage_session_import};
 use async_trait::async_trait;
+use pi_core::PluginId;
 use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin,
     RegisterContext, SessionReplacement,
 };
-use pi_core::PluginId;
 use pi_workspace::{CodingContextExt, SessionHeaderWorkspaceExt};
 
 const DEFAULT_SHARE_VIEWER_URL: &str = "https://pi.dev/session/";
@@ -388,8 +388,8 @@ mod tests {
 
     use pi_agent::AgentOptions;
     use pi_agent::{PiRuntime, SystemPrompt};
-    use pi_plugin::{PluginContext, PresentationMode};
     use pi_core::{Message, UserMessage};
+    use pi_plugin::{PluginContext, PresentationMode};
     use pi_session::{
         GenerationHandle, PiPluginContext, PluginContextBinding, PluginUiBridge,
         PreparedSessionGeneration, PromptOutcome, Session, SessionBeforeSwitchEvent,
@@ -426,19 +426,14 @@ mod tests {
 
     #[async_trait]
     impl PluginUiBridge for RecordingUi {
-        fn ui_command(
-            &self,
-            _owner: String,
-            _command: pi_plugin::UiCommand,
-        ) -> Result<(), String> {
+        fn ui_command(&self, _owner: String, _command: pi_plugin::UiCommand) -> Result<(), String> {
             Ok(())
         }
         async fn surface_exchange(
             &self,
             frame: pi_plugin::UiSurfaceFrame,
         ) -> Result<pi_plugin::UiSurfaceEvent, String> {
-            let pi_plugin::UiNodeKind::Panel { title, child } = &frame.regions[0].root.kind
-            else {
+            let pi_plugin::UiNodeKind::Panel { title, child } = &frame.regions[0].root.kind else {
                 panic!("expected dialog panel");
             };
             let pi_plugin::UiNodeKind::Column { children, .. } = &child.kind else {

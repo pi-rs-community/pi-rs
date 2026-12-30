@@ -7,11 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use crate::coding::{CodingEvalCase, CodingEvalSystemPrompt, CodingEvalVariant};
-use pi_plugin::{
-    DirectCompletionRequest, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
-};
+use async_trait::async_trait;
 use pi_core::{
     ContentBlock, Message, ModelId, ModelInput, ModelSelection, PluginId, ProviderId, StopReason,
     ThinkingLevel, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec, UserMessage,
@@ -19,6 +16,9 @@ use pi_core::{
 use pi_eval::{
     EvalCase, EvalComparisonDefinition, EvalGrade, EvalGrader, EvalLimits, EvalObservation,
     EvalStep, EvalTranscriptEvent, ExactOutputGrader, JsonSubmissionGrader, JsonSubmissionPlugin,
+};
+use pi_plugin::{
+    DirectCompletionRequest, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use serde_json::value::RawValue;
 
@@ -1227,12 +1227,12 @@ impl EvalGrader for GeneratedToolWorkflowGrader {
 
 #[cfg(test)]
 mod tests {
+    use crate::coding::CodingEvalHarness;
     use axum::Json;
     use axum::Router;
     use axum::http::header::CONTENT_TYPE;
     use axum::routing::post;
     use pi_coding::Config;
-    use crate::coding::CodingEvalHarness;
     use pi_eval::ArtifactStore;
 
     use super::*;

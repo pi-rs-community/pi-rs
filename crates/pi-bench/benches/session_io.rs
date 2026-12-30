@@ -13,13 +13,13 @@ use pi_bench::{
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc::new();
-use pi_plugin::{
-    AgentPluginContext, BoundaryResult, Plugin, PluginError, RegisterContext, Tool, ToolContext,
-    ToolError, ToolUpdateSink, TurnEndEvent,
-};
 use pi_core::{
     Message, ModelId, PluginId, ProviderId, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay,
     ToolResult, ToolSpec, UserMessage,
+};
+use pi_plugin::{
+    AgentPluginContext, BoundaryResult, Plugin, PluginError, RegisterContext, Tool, ToolContext,
+    ToolError, ToolUpdateSink, TurnEndEvent,
 };
 use pi_session::{
     ActiveToolsEntry, AgentMessage, BranchQuery, CompactionSettings, EntryQuery, ForkOptions,

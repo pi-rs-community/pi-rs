@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::{BoxFuture, Shared};
 use futures::{FutureExt, Stream, StreamExt};
-use pi_plugin::ProviderError;
 use pi_core::AbortSignal;
+use pi_plugin::ProviderError;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::value::RawValue;
 
@@ -1044,8 +1044,8 @@ mod tests {
     };
     use async_trait::async_trait;
     use futures::{FutureExt, StreamExt};
-    use pi_plugin::PluginError;
     use pi_core::{AbortSignal, ModelId, PluginId, ProviderId};
+    use pi_plugin::PluginError;
     use reqwest::header::{HeaderMap, HeaderValue};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1661,9 +1661,9 @@ mod tests {
         assert!(matches!(error, TransportError::StreamIdleTimeout { .. }));
         let error = error.into_provider_error().to_string();
         assert_eq!(
-            crate::classify_provider_error_message(
-                pi_plugin::ProviderError::strip_display_prefix(&error)
-            ),
+            crate::classify_provider_error_message(pi_plugin::ProviderError::strip_display_prefix(
+                &error
+            )),
             crate::ProviderErrorClass::Transient
         );
         server.abort();

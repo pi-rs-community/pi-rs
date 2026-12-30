@@ -17,10 +17,10 @@ use std::time::Duration;
 use pi_core::{ContextCategory, PromptContribution};
 use serde_json::Value;
 
+use crate::MemorySecurityScanner;
 use crate::hermes::config::{
     DEFAULT_EXTERNAL_PREFETCH_TIMEOUT_MS, DEFAULT_EXTERNAL_SYNC_TIMEOUT_MS, ExternalProviderConfig,
 };
-use crate::MemorySecurityScanner;
 
 fn sanitize_prompt_text(label: &str, content: &str) -> String {
     MemorySecurityScanner::global().sanitize_prompt_text(label, content)

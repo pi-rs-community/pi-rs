@@ -29,11 +29,11 @@ pub use pi_agent::{
     PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt, SystemPromptFactory,
     SystemPromptRenderer,
 };
-pub use pi_plugin::{Plugin, Tool, ToolContext, ToolError, ToolResult};
 pub use pi_core::{
     Environment, EnvironmentBuilder, ModelId, ModelSelection, ProviderId, ThinkingLevel, Usage,
 };
 pub use pi_macros::tool;
+pub use pi_plugin::{Plugin, Tool, ToolContext, ToolError, ToolResult};
 pub use pi_provider_core::{
     CredentialRepository, CredentialStore, EnvLookup, ProviderPlugin, ReqwestTransportConfig,
     StoredCredential, map_env_lookup, process_env_lookup,
@@ -124,8 +124,8 @@ pub mod prelude {
 #[doc(hidden)]
 pub mod __macro_support {
     pub use async_trait::async_trait;
-    pub use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
     pub use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+    pub use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
     pub use serde_json::value::RawValue;
 
     pub use crate::tool::{

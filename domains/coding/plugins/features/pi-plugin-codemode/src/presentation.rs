@@ -512,8 +512,8 @@ fn format_duration(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::{ActivityId, ActivityLookup, EmptyActivityLookup, PresentationPreferences};
     use pi_core::ToolCallId;
+    use pi_plugin::{ActivityId, ActivityLookup, EmptyActivityLookup, PresentationPreferences};
     use serde_json::json;
 
     struct SingleActivity(ActivitySnapshot);

@@ -1772,12 +1772,12 @@ mod approval_gate_tests {
     use pi_agent::AgentOptions;
     use pi_agent::PiRuntime;
     use pi_channel_sdk::{ApprovalAction, OutboundLevel, ThreadKey};
-    use pi_plugin::{
-        AbortSignal, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
-    };
     use pi_core::{
         Environment, Message, ModelId, PluginId, ProviderId, ToolCall, ToolCallId,
         ToolExecutionMode, ToolResult, ToolSpec,
+    };
+    use pi_plugin::{
+        AbortSignal, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
     };
     use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
     use pi_session::{

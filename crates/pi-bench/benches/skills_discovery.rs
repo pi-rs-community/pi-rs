@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
-use pi_plugin::{BeforeAgentStartEvent, Plugin, PluginDriver};
 use pi_core::{AbortHandle, ModelId, ProviderId, RunId};
+use pi_plugin::{BeforeAgentStartEvent, Plugin, PluginDriver};
 use pi_plugin_skills::{SkillCatalog, SkillLoaderOptions, SkillsPlugin};
 use tempfile::TempDir;
 

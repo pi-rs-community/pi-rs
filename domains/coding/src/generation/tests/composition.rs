@@ -1310,8 +1310,8 @@ async fn default_tools_replaces_base_tools_while_appending_enabled_feature_tools
 #[test]
 fn cli_tool_flags_bound_active_tools_even_when_features_and_plugin_tools_are_enabled() {
     use async_trait::async_trait;
-    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
     use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 
     struct OverlayToolPlugin;
     #[pi_plugin::plugin]

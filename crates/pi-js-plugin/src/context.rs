@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use pi_core::{CustomMessageContent, CustomMessageInput, ModelId, ProviderId, ThinkingLevel};
 use pi_plugin::{
     CompactOptions, ForkOptions, ForkPosition, NavigateTreeOptions, NewSessionOptions, NoticeLevel,
     SendMessageOptions, SendUserMessageOptions,
@@ -8,7 +9,6 @@ pub use pi_plugin::{
     MessageDelivery, PluginContextError, PluginContextHandle, PluginContextReplacement,
     PluginContextScope, PresentationMode,
 };
-use pi_core::{CustomMessageContent, CustomMessageInput, ModelId, ProviderId, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -734,9 +734,7 @@ mod tests {
                 pi_plugin::UiDialogRequest::Input { .. } => {
                     pi_plugin::UiDialogResponse::Value(String::new())
                 }
-                pi_plugin::UiDialogRequest::Editor { .. } => {
-                    pi_plugin::UiDialogResponse::Cancelled
-                }
+                pi_plugin::UiDialogRequest::Editor { .. } => pi_plugin::UiDialogResponse::Cancelled,
             }))
         }
     }
@@ -885,9 +883,7 @@ mod tests {
 
         #[async_trait]
         impl SessionContextAccess for QueryFixture {
-            fn all_tool_infos(
-                &self,
-            ) -> pi_plugin::PluginContextResult<Vec<pi_plugin::ToolInfo>> {
+            fn all_tool_infos(&self) -> pi_plugin::PluginContextResult<Vec<pi_plugin::ToolInfo>> {
                 Ok(vec![
                     pi_plugin::ToolInfo {
                         spec: pi_core::ToolSpec {

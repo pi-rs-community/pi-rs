@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_plugin::{PluginContextError, PluginContextScope, PluginError, PluginId};
 use pi_core::{
     AbortHandle, ClassifierAnswer, ClassifierModelSpec, ClassifierQuestion, ContentBlock,
     ImageContent, ImageModelSpec, ModelSpec, TextContent, Usage,
 };
+use pi_plugin::{PluginContextError, PluginContextScope, PluginError, PluginId};
 use pi_provider_core::{
     BeforeProviderRequestEvent, Provider, ProviderPlugin, ProviderPluginContext,
     ProviderRegisterContext,

@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex};
 use crate::{json_value, raw_json};
 use async_trait::async_trait;
 use pi_coding::{Config, Pi};
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
-};
 use pi_core::{
     CustomMessage, CustomMessageContent, Message, PluginId, ToolCallId, ToolExecutionMode,
     ToolResult, ToolSpec, UserMessage,
+};
+use pi_plugin::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+    RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_session::{AgentMessage, Session, SessionGenerationOverlay};
 use serde_json::{Value, json, value::RawValue};

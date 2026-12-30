@@ -1,7 +1,7 @@
 use std::fs;
 
-use pi_plugin::RegistriesBuilder;
 use pi_mcp::McpToolSet;
+use pi_plugin::RegistriesBuilder;
 use pi_plugin_mcp::{McpLibrary, McpScope};
 
 #[tokio::test]

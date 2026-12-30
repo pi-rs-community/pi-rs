@@ -1,5 +1,5 @@
-use pi_plugin::{ToolResult, ToolResultPatch};
 use pi_core::json::parse_raw_value;
+use pi_plugin::{ToolResult, ToolResultPatch};
 
 #[test]
 fn content_replacement_invalidates_stale_structured_output() {

@@ -1,12 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use pi_agent::PiRuntime;
+use pi_core::{Usage, UsageCost};
 use pi_plugin::{
     CommandContextParts, InputContext, InputEvent, InputPatch, Plugin, PluginContext,
     PluginContextScope, PluginError, PresentationMode, SessionEntryKind, UiDialogRequest,
     UiDialogResponse,
 };
-use pi_core::{Usage, UsageCost};
 use pi_session::{
     PiPluginContext, PluginContextBinding, PluginUiBridge, PreparedSessionGeneration, Session,
     SessionGenerationRequest, SessionManager, SessionOptions,

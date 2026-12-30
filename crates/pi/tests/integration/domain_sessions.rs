@@ -7,11 +7,11 @@ use pi::{
     AgentHarness, CreateSessionOptions, InMemorySessionRepository, SessionOptions,
     SessionRepository,
 };
-use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{
     ContentBlock, Message, ModelId, ModelSelection, PluginId, ProviderId, ToolCall, ToolCallId,
     ToolExecutionMode, ToolResult, ToolSpec,
 };
+use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_session::AutoRetrySettings;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};
 use serde::{Deserialize, Serialize};

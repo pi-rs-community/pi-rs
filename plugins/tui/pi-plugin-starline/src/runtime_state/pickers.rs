@@ -1,7 +1,7 @@
 //! Model and thinking-level choice collectors for Starline's floating picker popovers.
 
-use pi_plugin::ModelsContext;
 use pi_core::ThinkingLevel;
+use pi_plugin::ModelsContext;
 
 use super::snapshot::StarlineSessionSnapshot;
 

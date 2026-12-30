@@ -1,7 +1,7 @@
 use super::context::{PiPluginContext, PluginProviderMutation, context_failed};
 use async_trait::async_trait;
-use pi_plugin::{ModelsContextAccess, PluginContextError, PluginContextScope};
 use pi_core::{ModelId, ProviderId, ThinkingLevel};
+use pi_plugin::{ModelsContextAccess, PluginContextError, PluginContextScope};
 use serde_json::value::RawValue;
 use std::sync::Arc;
 

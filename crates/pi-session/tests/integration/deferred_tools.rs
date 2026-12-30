@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::{PiRuntime, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt};
+use pi_core::{
+    Environment, Message, PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
+};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, MessageEndEvent,
     MessageEndPatch, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool, ToolContext,
     ToolDiscovery, ToolError, ToolExposure, ToolNamespace, ToolResultEvent, ToolResultPatch,
     ToolUpdateSink,
-};
-use pi_core::{
-    Environment, Message, PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
 };
 use pi_session::{
     CompactionSettings, HistoryError, InMemorySessionRepository, Session, SessionEntry,

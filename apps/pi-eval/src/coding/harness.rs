@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pi_coding::{Config, Pi};
-use pi_plugin::PresentationMode;
 use pi_eval::{ArtifactStore, EvalError, EvalRun, EvalRunContext, EvalRunner, PreparedEvalTarget};
 use pi_js_plugin::JsPluginHost;
+use pi_plugin::PresentationMode;
 
 use crate::coding::sandbox::{
     prepare_isolated_agent_dir, remove_pi_documentation, resolve_extension_source,

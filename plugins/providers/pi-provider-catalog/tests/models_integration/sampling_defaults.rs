@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::RegistriesBuilder;
 use pi_core::{AbortHandle, AbortSignal, ThinkingLevel};
+use pi_plugin::RegistriesBuilder;
 use pi_provider_catalog::models::{ModelsPlugin, ModelsPluginOptions};
 use pi_provider_core::{HttpResponse, HttpTransport, TransportError};
 use pi_provider_core::{ProviderCallContext, ProviderRequest};

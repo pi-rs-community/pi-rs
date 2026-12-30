@@ -6,13 +6,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_plugin::{
-    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, PluginContext,
-    PresentationMode, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
-};
 use pi_core::{
     ContentBlock, Message, ModelId, PluginId, ProviderId, ToolCall, ToolCallId, ToolExecutionMode,
     ToolResult, ToolSpec, UserMessage,
+};
+use pi_plugin::{
+    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, PluginContext,
+    PresentationMode, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_session::{
     HistoryError, PiPluginContext, PluginContextBinding, Session, SessionEntry, SessionHeader,

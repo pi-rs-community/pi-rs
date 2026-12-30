@@ -35,8 +35,8 @@ pub use engine::{
 pub use event_dispatcher::{AgentEventListener, AgentEventSink, EventError};
 pub use llm_callbacks::{AssistantResponse, ConvertToLlm, StreamFn, TransformContext};
 pub use pending_queue::{PendingMessageQueue, QueueDestination, QueueMode};
-pub use pi_plugin::TerminalPermissionGate;
 pub use pi_core::AgentContext;
+pub use pi_plugin::TerminalPermissionGate;
 pub use stream_assembler::{AssemblerError, StreamAssembler, StreamUpdate};
 pub use tool_scheduler::{
     ExecutedRecoveryToolBatch, ExecutedToolBatch, LiveSchedulerTarget, LiveTargetError,
@@ -56,16 +56,16 @@ mod tranche2_engine_tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use pi_plugin::{
-        AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool,
-        ToolCallEvent, ToolCallPatch, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
-    };
     use pi_core::{
         AbortHandle, AgentContext, AgentEvent, AssistantMessage, ClassifierContext,
         ClassifierModelSpec, ClassifierOptions, ClassifierQuestion, ClassifierResult,
         ImageModelSpec, ImagesContext, ImagesOptions, ImagesResult, Message, ModelId, PluginId,
         ProviderId, ResponseMetadata, RunId, StopReason, StreamEvent, ToolCall, ToolExecutionMode,
         ToolResult, ToolSpec, Usage, UserMessage,
+    };
+    use pi_plugin::{
+        AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool,
+        ToolCallEvent, ToolCallPatch, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
     };
     use pi_provider_core::{
         Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,

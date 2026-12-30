@@ -2248,4 +2248,3 @@ async fn cli_daemon_signals_list_pause_resume_and_webhook_signals_end_to_end() {
     assert!(stop_out.status.success());
     cleanup.pid = None;
 }
-

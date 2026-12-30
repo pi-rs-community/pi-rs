@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::{Command, Plugin, PluginContextHandle, ToolUpdateSink};
 use pi_core::{AbortSignal, AssistantMessage, AssistantStreamId, Message, PluginId, StreamEvent};
+use pi_plugin::{Command, Plugin, PluginContextHandle, ToolUpdateSink};
 use pi_provider_core::{Provider, ProviderPlugin};
 use serde_json::{Value, json};
 

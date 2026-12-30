@@ -1,6 +1,6 @@
 use pi_agent::RuntimeError;
-use pi_plugin::ProviderError;
 use pi_core::SuspendReason;
+use pi_plugin::ProviderError;
 use pi_session::{SessionError, SessionManagerError};
 
 #[derive(Debug, thiserror::Error)]

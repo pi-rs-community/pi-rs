@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::response::IntoResponse;
-use pi_plugin::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{AbortHandle, ContentBlock, ToolExecutionMode, ToolResult};
 use pi_mcp::{McpServerConfig, McpToolSet};
+use pi_plugin::{FrozenRegistries, RegistriesBuilder, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_mcp::McpLibrary;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::Notify;
@@ -599,8 +599,7 @@ async fn host_supplied_tool_search_does_not_duplicate_the_standalone_helper() {
         .unwrap();
     assert!(mcp_only.tool("tool_search").is_none());
     for host_first in [false, true] {
-        let search: Arc<dyn pi_plugin::Plugin> =
-            Arc::new(pi_plugin_tool_search::ToolSearchPlugin);
+        let search: Arc<dyn pi_plugin::Plugin> = Arc::new(pi_plugin_tool_search::ToolSearchPlugin);
         let plugins = if host_first {
             vec![search, plugin.clone()]
         } else {

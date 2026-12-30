@@ -6,11 +6,11 @@ use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use futures_core::Stream;
-use pi_plugin::{PluginContextEpoch, PluginContextScope, ProviderError};
 use pi_core::{
     AbortSignal, AnyModelSpec, ModelCost, ModelId, ModelInput, ModelSpec, ModelType, PluginId,
     ProviderId, StreamEvent,
 };
+use pi_plugin::{PluginContextEpoch, PluginContextScope, ProviderError};
 use pi_provider_core::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
     ProviderRegisterContext, ProviderRequest, ProviderStream,

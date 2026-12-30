@@ -1,4 +1,3 @@
-
 //! Local filesystem Pi v4 `.jsonl` session storage adapter for the Coding domain.
 //!
 //! Implements [`pi_session_core::SessionJournal`] and

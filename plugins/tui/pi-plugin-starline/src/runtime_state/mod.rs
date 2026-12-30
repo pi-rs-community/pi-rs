@@ -12,8 +12,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use pi_plugin::{ContextUsage, ModelsContext, SessionContext};
 use pi_core::{ContextBudget, Message, ModelSpec, ThinkingLevel};
+use pi_plugin::{ContextUsage, ModelsContext, SessionContext};
 
 use crate::config::StarlineConfig;
 use crate::context_breakdown::{

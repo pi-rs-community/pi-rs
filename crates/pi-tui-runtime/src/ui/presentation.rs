@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pi_core::ToolCallId;
 use pi_plugin::{
     ActivityId, ActivityLookup, ActivitySnapshot, FrameStyle, Presentation, PresentationDensity,
     PresentationIconSet, PresentationPreferences, StatusIcon, TreeNode, ViewBlock, ViewLine,
 };
-use pi_core::ToolCallId;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;

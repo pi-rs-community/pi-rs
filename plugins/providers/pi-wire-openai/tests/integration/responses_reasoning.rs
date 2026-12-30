@@ -1,6 +1,6 @@
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::{AbortHandle, AssistantMessage, ContentBlock, ModelId, ProviderId, StopReason};
+use pi_plugin::ProviderError;
 use pi_provider_core::HttpBodyStream;
 use pi_wire_openai::responses;
 use serde_json::{Value, json};

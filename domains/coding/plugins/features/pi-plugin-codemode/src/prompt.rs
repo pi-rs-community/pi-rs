@@ -247,8 +247,8 @@ pub(crate) fn prepare_descriptions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pi_plugin::{ToolDiscovery, ToolNamespace};
     use pi_core::{ToolExecutionMode, ToolSpec};
+    use pi_plugin::{ToolDiscovery, ToolNamespace};
     use serde_json::json;
 
     fn tool(name: &str, namespace: Option<&str>) -> ToolInfo {

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use pi_plugin::ProviderError;
 use pi_core::{ModelSpec, PluginId};
+use pi_plugin::ProviderError;
 use pi_provider_core::HttpTransport;
 use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
 

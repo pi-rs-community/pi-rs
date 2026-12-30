@@ -3,7 +3,6 @@
 //! This adapter uses the same [`pi_coding::Pi`] host as other product frontends.
 //! [`pi_eval::EvalRunner`] owns execution, observation, grading, and artifacts.
 
-
 mod harness;
 mod model;
 mod sandbox;

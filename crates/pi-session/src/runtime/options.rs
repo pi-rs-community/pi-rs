@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use globset::GlobBuilder;
 use pi_agent::PiRuntime;
-use pi_plugin::ScopedModel;
 use pi_core::{ModelId, ModelSelection, ModelSpec, PluginId, ProviderId, ThinkingLevel};
+use pi_plugin::ScopedModel;
 use serde_json::value::RawValue;
 
 use crate::{

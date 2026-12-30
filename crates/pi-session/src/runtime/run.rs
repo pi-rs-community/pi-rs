@@ -7,8 +7,8 @@ use super::{
 use crate::{MAIN_LANE, QueueKind, QueueSnapshot, SessionError};
 use pi_agent::PreparedTextSubmission;
 use pi_agent::{AgentLoopOutcome, AgentLoopStop};
-use pi_plugin::{CommandOutcome, InputStreamingBehavior};
 use pi_core::{AbortHandle, AssistantMessage, Message, StopReason};
+use pi_plugin::{CommandOutcome, InputStreamingBehavior};
 use pi_provider_core::ProviderErrorClass;
 use pi_telemetry::{
     OperationStartAttributes, RunEnd, RunOperationKind, RunOutcome as TelemetryRunOutcome, RunSpan,

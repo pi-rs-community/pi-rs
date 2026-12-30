@@ -509,11 +509,11 @@ async fn abort_cancels_retry_backoff_without_starting_another_provider_call() {
 #[tokio::test]
 async fn live_run_records_step_attempts_and_tool_started_intents_with_matching_provisioned_entry_ids()
  {
+    use pi_core::{ToolCall, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec};
     use pi_plugin::{
         AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock,
         ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
     };
-    use pi_core::{ToolCall, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec};
     use std::sync::Mutex;
 
     struct SafeInspectTool {

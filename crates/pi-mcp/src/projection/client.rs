@@ -10,11 +10,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+use pi_core::{ContentBlock, TextContent, ToolExecutionMode};
 use pi_plugin::{BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, Tool, ToolError};
 #[cfg(test)]
 use pi_plugin::{ToolContext, ToolUpdateSink};
-#[cfg(test)]
-use pi_core::{ContentBlock, TextContent, ToolExecutionMode};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Value;

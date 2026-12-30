@@ -9,8 +9,8 @@ use pi_coding_tools::find::FindPlugin;
 use pi_coding_tools::grep::GrepPlugin;
 use pi_coding_tools::ls::LsPlugin;
 use pi_coding_tools::read::ReadPlugin;
-use pi_plugin::{PluginContext, PresentationMode};
 use pi_core::{ContentBlock, ModelId, ModelSpec, PluginId, ProviderId, ToolCallId, ToolResult};
+use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_subagents::{SubagentLoaderOptions, SubagentRuntime, SubagentsPlugin};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_session::{
@@ -1899,10 +1899,7 @@ async fn pause_and_resume_agent_covers_queued_and_running_safepoint_and_interrup
         .into_iter()
         .find(|a| a.id.as_str() == queued_id)
         .expect("paused activity published");
-    assert_eq!(
-        paused_activity.status,
-        pi_plugin::ActivityStatus::Suspended
-    );
+    assert_eq!(paused_activity.status, pi_plugin::ActivityStatus::Suspended);
     assert!(paused_activity.status.is_in_flight());
     assert!(!paused_activity.status.is_spinning());
 

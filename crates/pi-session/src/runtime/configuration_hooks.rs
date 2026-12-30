@@ -2,8 +2,8 @@
 
 use super::Generation;
 use crate::{ModelCycleResult, SessionError};
-use pi_plugin::{ModelSelectEvent, ModelSelectSource, ThinkingLevelSelectEvent};
 use pi_core::{ModelId, ModelSpec, ProviderId, ThinkingLevel};
+use pi_plugin::{ModelSelectEvent, ModelSelectSource, ThinkingLevelSelectEvent};
 
 impl Generation {
     pub(super) fn emit_thinking_level_select(

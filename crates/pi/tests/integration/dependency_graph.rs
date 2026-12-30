@@ -26,18 +26,10 @@ const FORBIDDEN_PI_PLUGIN_NORMAL_DEPS: &[&str] = &[
     "reqwest",
     "rusqlite",
 ];
-const FORBIDDEN_SESSION_CORE_DISK_DEPS: &[&str] = &[
-    "same-file",
-    "tempfile",
-    "pi-session-store",
-];
+const FORBIDDEN_SESSION_CORE_DISK_DEPS: &[&str] = &["same-file", "tempfile", "pi-session-store"];
 const FORBIDDEN_SESSION_RUNTIME_DISK_DEPS: &[&str] = &["same-file", "pi-session-store"];
 const SDK_FACADE_PACKAGES: &[&str] = &["pi", "pi-macros"];
-const DOMAIN_PRODUCTS: &[&str] = &[
-    "pi-coding",
-    "pi-daemon",
-    "pi-daemon-store",
-];
+const DOMAIN_PRODUCTS: &[&str] = &["pi-coding", "pi-daemon", "pi-daemon-store"];
 const DAEMON_STORE_FORBIDDEN_CODING_DEPS: &[&str] = &["pi-coding", "pi-workspace"];
 const CODING_FORBIDDEN_DAEMON_DEPS: &[&str] = &[
     "pi-daemon",

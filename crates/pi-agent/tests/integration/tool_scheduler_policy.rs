@@ -2,15 +2,15 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_agent::{AgentEventSink, EventError, ToolScheduler};
-use pi_plugin::{
-    AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool,
-    ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch,
-    ToolUpdateSink,
-};
 use pi_core::{
     AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, Message, ModelId,
     PluginId, ProviderId, RunId, StopReason, ToolCall, ToolExecutionMode, ToolResult, ToolSpec,
     Usage,
+};
+use pi_plugin::{
+    AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, Tool,
+    ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch,
+    ToolUpdateSink,
 };
 use pi_test_support::raw_json;
 use serde_json::value::RawValue;

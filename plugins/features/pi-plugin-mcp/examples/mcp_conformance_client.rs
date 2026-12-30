@@ -16,6 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi_core::{AbortHandle, AbortSignal, ContentBlock, PluginId, ToolResult};
+use pi_mcp::{
+    McpClientAuth, McpGenerationReadiness, McpOAuthCredentialStore, McpOAuthError, McpOAuthHost,
+    McpOAuthLoginRequest, McpOAuthPrompt, McpOAuthRedirect, McpSupervisor,
+};
 use pi_plugin::{
     CommandContext, CommandOutcome, FrozenRegistries, ModelsContextAccess, NoticeLevel, Plugin,
     PluginContextEpoch, PluginContextError, PluginContextReplacement, PluginContextResult,
@@ -23,11 +28,6 @@ use pi_plugin::{
     SessionExecutionOrigin, SessionIdentity, SessionPluginContext, SessionShutdownEvent,
     SessionShutdownReason, SessionStartEvent, SessionStartReason, ToolContext, ToolUpdateSink,
     UiContextAccess, UiDialogRequest, UiDialogResponse,
-};
-use pi_core::{AbortHandle, AbortSignal, ContentBlock, PluginId, ToolResult};
-use pi_mcp::{
-    McpClientAuth, McpGenerationReadiness, McpOAuthCredentialStore, McpOAuthError, McpOAuthHost,
-    McpOAuthLoginRequest, McpOAuthPrompt, McpOAuthRedirect, McpSupervisor,
 };
 use pi_plugin_mcp::{McpLibrary, McpServerReadiness};
 use serde::{Deserialize, Serialize};

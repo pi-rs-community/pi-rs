@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ModelCost, ModelId, ProviderId, StreamEvent};
+use pi_plugin::ProviderError;
 #[cfg(test)]
 use pi_provider_core::ReqwestTransport;
 use pi_provider_core::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};

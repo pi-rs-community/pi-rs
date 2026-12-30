@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::{
     AbortHandle, AbortSignal, AssistantMessage, DeferredHandle, ModelCost, ModelSpec, StopReason,
     StreamEvent,
 };
+use pi_plugin::ProviderError;
 use pi_provider_core::{Provider, ProviderCallContext, ProviderPluginDriver};
 use pi_telemetry::{
     ActiveSpan, AiOperation, AiRequestEnd, AiRequestSpan, AiRequestStart, AiStopReason, SpanStatus,

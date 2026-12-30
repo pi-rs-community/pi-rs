@@ -101,10 +101,7 @@ async fn live_model_and_thinking_changes_reach_the_next_request_and_preserve_str
         .await
         .unwrap();
     session
-        .queue_user_input(
-            "second prompt",
-            pi_plugin::InputStreamingBehavior::FollowUp,
-        )
+        .queue_user_input("second prompt", pi_plugin::InputStreamingBehavior::FollowUp)
         .await
         .unwrap();
     release.notify_one();

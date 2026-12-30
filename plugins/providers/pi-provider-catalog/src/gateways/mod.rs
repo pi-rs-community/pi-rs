@@ -1,7 +1,7 @@
 //! Independently registered, catalog-backed gateway providers sharing standard wire protocols.
 use async_trait::async_trait;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ModelSpec, PluginId, ProviderId};
+use pi_plugin::ProviderError;
 use pi_provider_core::{CredentialSource, HttpTransport};
 use pi_provider_core::{
     Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,

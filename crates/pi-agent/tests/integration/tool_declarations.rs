@@ -3,8 +3,8 @@ use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
 use pi_agent::{Agent, AgentConfigurationPatch, AgentOptions, AgentRuntime};
-use pi_plugin::{Plugin, RegistriesBuilder};
 use pi_core::{AgentEvent, Message};
+use pi_plugin::{Plugin, RegistriesBuilder};
 use pi_provider_core::ProviderPlugin;
 use pi_test_support::{
     RawValueExt, ScriptedProviderPlugin, ScriptedTurn, TestToolsPlugin, raw_json,

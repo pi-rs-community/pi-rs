@@ -1,12 +1,12 @@
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use pi_plugin::{
-    AgentPluginContext, MessageEndEvent, MessageEndPatch, Plugin, PluginError, RegistriesBuilder,
-};
 use pi_core::{
     AbortSignal, AgentEvent, ContentBlock, Message, ModelId, PluginId, ProviderId,
     ResponseMetadata, StopReason, StreamEvent, TextContent, Usage, UserMessage,
+};
+use pi_plugin::{
+    AgentPluginContext, MessageEndEvent, MessageEndPatch, Plugin, PluginError, RegistriesBuilder,
 };
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 

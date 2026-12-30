@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
+use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_plugin::{
     CustomMessageContent, InputStreamingBehavior, IsolatedSessionRequest, NewSessionOptions,
 };
-use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_session::{
     AgentSessionEvent, CreateSessionOptions, ForkPosition, NoticeLevel, PreparedSessionGeneration,
@@ -680,8 +680,8 @@ async fn children_restore_reports_standalone_and_dropped_manager_closed() {
 #[tokio::test]
 async fn session_detach_active_tools_immediately_drains_queued_steering() {
     use async_trait::async_trait;
-    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
     use pi_core::{ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+    use pi_plugin::{Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
     use serde_json::value::RawValue;
     use tokio::sync::Notify;
 

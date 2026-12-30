@@ -3,8 +3,8 @@
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
-use pi_plugin::{PluginContext, PluginContextEpoch, PrepareContext, RegistriesBuilder};
 use pi_core::Environment;
+use pi_plugin::{PluginContext, PluginContextEpoch, PrepareContext, RegistriesBuilder};
 
 use super::builder::{PluginSource, PreparedPluginEntry, ProviderPluginSource, ToolSelection};
 use crate::{

@@ -1,7 +1,7 @@
 //! Logical operations over frozen callable views and exact connection owners.
 
-use pi_plugin::{ToolContext, ToolUpdateSink};
 use pi_core::{ContentBlock, TextContent, ToolSpec, ToolUpdate};
+use pi_plugin::{ToolContext, ToolUpdateSink};
 use serde_json::value::RawValue;
 use std::sync::Arc;
 

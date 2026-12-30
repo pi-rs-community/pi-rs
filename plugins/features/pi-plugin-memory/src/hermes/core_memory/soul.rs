@@ -8,9 +8,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::MemorySecurityScanner;
 use crate::hermes::config::{HermesMemoryConfig, SOUL_FILE, char_len};
 use crate::hermes::model::{StoreError, canonical_storage_path};
-use crate::MemorySecurityScanner;
 
 fn sanitize_prompt_text(label: &str, content: &str) -> String {
     MemorySecurityScanner::global().sanitize_prompt_text(label, content)

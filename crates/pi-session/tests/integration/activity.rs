@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pi_agent::PiRuntime;
+use pi_core::{CustomMessageContent, CustomMessageInput, Message, PluginId, UserMessage};
 use pi_plugin::{
     AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult,
     CommandContextParts, InputContext, InputEvent, InputPatch, MessageDelivery, Plugin,
     PluginContext, PluginContextScope, PluginError, PresentationMode, SendMessageOptions,
     SendUserMessageOptions,
 };
-use pi_core::{CustomMessageContent, CustomMessageInput, Message, PluginId, UserMessage};
 use pi_session::{
     AgentSessionEvent, InMemorySessionRepository, LaneRecordEntry, PiPluginContext,
     PluginContextBinding, PreparedSessionGeneration, PromptOutcome, Session,
@@ -749,13 +749,15 @@ async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
 
     // 1. Both Extension and Prompt commands are present in catalog.
     let catalog = session.catalog().command_catalog();
-    assert!(
-        catalog.iter().any(|e| e.spec.name == "review"
-            && e.metadata.source == pi_plugin::CommandSource::Extension)
-    );
     assert!(catalog.iter().any(
-        |e| e.spec.name == "review" && e.metadata.source == pi_plugin::CommandSource::Prompt
+        |e| e.spec.name == "review" && e.metadata.source == pi_plugin::CommandSource::Extension
     ));
+    assert!(
+        catalog
+            .iter()
+            .any(|e| e.spec.name == "review"
+                && e.metadata.source == pi_plugin::CommandSource::Prompt)
+    );
 
     // 2. prompt("/review") hits Extension command and does not invoke provider or prompt template.
     assert!(matches!(
@@ -795,10 +797,7 @@ async fn cross_source_extension_and_prompt_commands_follow_pi_precedence() {
 
     // 5. Pure Prompt template can be queued via queue_user_input and expands before queueing.
     let queued = session
-        .queue_user_input(
-            "/brief queued",
-            pi_plugin::InputStreamingBehavior::FollowUp,
-        )
+        .queue_user_input("/brief queued", pi_plugin::InputStreamingBehavior::FollowUp)
         .await
         .unwrap();
     assert!(matches!(queued, PromptOutcome::Queued { .. }));

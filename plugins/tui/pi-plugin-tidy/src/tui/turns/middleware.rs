@@ -10,8 +10,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_plugin::PresentationIconSet;
 use pi_core::{AgentEvent, Message, StopReason, StreamEvent};
+use pi_plugin::PresentationIconSet;
 use pi_tui_sdk::text::{Line, Span};
 use pi_tui_sdk::{
     AttachmentTransform, MarkdownOpts, NextTranscriptLayout, RenderedBlock, RenderedView,

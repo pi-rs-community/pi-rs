@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_agent::{PiRuntime, PiRuntimeBuilder};
-use pi_plugin::Plugin;
 use pi_core::{Environment, ModelSelection};
+use pi_plugin::Plugin;
 use serde_json::{Map, Value, value::RawValue};
 
 use super::LiveRuntimeScopeId;

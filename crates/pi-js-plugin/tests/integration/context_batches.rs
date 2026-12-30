@@ -1,14 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::{
-    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
-};
 use pi_core::{AbortHandle, Message, PluginId, RunId, UserMessage};
 use pi_js_plugin::{
     JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsContextHookBatchInvocation,
     JsContextHookBatchResult, JsContextReplacement, JsGenerationManifest, JsHookBatchError,
     JsHookManifest, JsInvocation, JsPluginGeneration, PluginContextHandle,
+};
+use pi_plugin::{
+    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
 };
 use serde_json::{Value, json};
 

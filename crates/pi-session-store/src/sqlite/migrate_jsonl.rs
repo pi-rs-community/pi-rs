@@ -181,9 +181,8 @@ fn decode_candidate(
     };
     let mut loaded = decoded.into_loaded(Some(cand.mtime_ms as f64));
     let is_subagent_marker = has_subagent_user_marker(&loaded.mutations);
-    let effective_isolated_parent_key = isolated_parent_key.or_else(|| {
-        is_subagent_marker.then(|| format!("{db_key_prefix}/__isolated_subagent__"))
-    });
+    let effective_isolated_parent_key = isolated_parent_key
+        .or_else(|| is_subagent_marker.then(|| format!("{db_key_prefix}/__isolated_subagent__")));
     if effective_isolated_parent_key.is_some() {
         let existing_kind = loaded
             .header

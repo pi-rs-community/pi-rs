@@ -216,7 +216,12 @@ fn main() {
         .map(|arg| {
             let text = arg.to_string_lossy();
             CString::new(text.as_bytes()).unwrap_or_else(|_| {
-                let sanitized: Vec<u8> = text.as_bytes().iter().copied().filter(|&b| b != 0).collect();
+                let sanitized: Vec<u8> = text
+                    .as_bytes()
+                    .iter()
+                    .copied()
+                    .filter(|&b| b != 0)
+                    .collect();
                 CString::new(sanitized).unwrap()
             })
         })

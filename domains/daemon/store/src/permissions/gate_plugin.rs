@@ -2,11 +2,11 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use pi_channel_sdk::ThreadKey;
+use pi_core::SuspendReason;
 use pi_plugin::{
     AbortSignal, AgentPluginContext, Plugin, PluginError, PluginId, SessionPluginContext,
     SessionStartEvent, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolCallSuspend,
 };
-use pi_core::SuspendReason;
 use serde_json::Value;
 
 use super::approval_types::{

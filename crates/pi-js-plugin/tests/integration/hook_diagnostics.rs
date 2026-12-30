@@ -4,14 +4,14 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::{
-    AgentActivityOutcome, BoundaryContextPreview, PluginContextHandle, PluginDriver,
-    RegistriesBuilder, SessionDispatchContext, SessionIdentity, ToolCallEvent, UserBashEvent,
-};
 use pi_core::{AbortHandle, AgentContext, AssistantMessage, RunId, ToolCall};
 use pi_js_plugin::{
     JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsGenerationManifest,
     JsHookSnapshot, JsInvocation, JsPluginGeneration,
+};
+use pi_plugin::{
+    AgentActivityOutcome, BoundaryContextPreview, PluginContextHandle, PluginDriver,
+    RegistriesBuilder, SessionDispatchContext, SessionIdentity, ToolCallEvent, UserBashEvent,
 };
 use serde_json::{Value, json};
 

@@ -110,6 +110,10 @@ async fn prepared_configuration_pins_generation_and_prompt_until_commit() {
     assert_eq!(runtime.active_tools(), ["delay"]);
 }
 use crate::{AgentEventListener, AgentOptions};
+use pi_core::{
+    AgentEvent, ContentBlock, CustomMessage, CustomMessageContent, Message, PluginId,
+    ResponseMetadata, StopReason, StreamEvent, TextContent, ToolCall, Usage, UserMessage,
+};
 use pi_plugin::{
     AgentEndEvent, AgentPluginContext, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, Command, CommandError, ContextEvent, ContextPatch, InputContext,
@@ -117,10 +121,6 @@ use pi_plugin::{
     MessageUpdateEvent, Plugin, PluginError, ProviderError, RegisterContext, ToolCallBlock,
     ToolCallEvent, ToolCallPatch, ToolExecutionEndEvent, ToolExecutionStartEvent,
     ToolExecutionUpdateEvent, ToolResultEvent, ToolResultPatch, TurnEndEvent, TurnStartEvent,
-};
-use pi_core::{
-    AgentEvent, ContentBlock, CustomMessage, CustomMessageContent, Message, PluginId,
-    ResponseMetadata, StopReason, StreamEvent, TextContent, ToolCall, Usage, UserMessage,
 };
 use pi_provider_core::{
     BeforeProviderRequestEvent, Provider, ProviderCallContext, ProviderPlugin,

@@ -205,14 +205,14 @@ mod safe_replay_recovery_tests {
 
     use pi_agent::AgentOptions;
     use pi_agent::PiRuntime;
-    use pi_plugin::{
-        AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock,
-        ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
-    };
     use pi_core::{
         AssistantMessage, ContentBlock, Message, ModelId, PluginId, ProviderId, StopReason,
         TextContent, ToolCall, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult,
         ToolResultMessage, ToolSpec, Usage, UserMessage,
+    };
+    use pi_plugin::{
+        AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock,
+        ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
     };
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
@@ -1647,10 +1647,10 @@ mod deferred_redemption_tests {
     #[tokio::test]
     async fn manual_abort_during_stream_or_tool_can_continue_stopped_in_place_and_across_reopen() {
         use crate::test_raw_json;
+        use pi_core::{ToolCall, ToolResult};
         use pi_plugin::{
             Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink,
         };
-        use pi_core::{ToolCall, ToolResult};
         use serde_json::json;
         use tokio::sync::Notify;
 
@@ -1903,8 +1903,8 @@ mod deferred_redemption_tests {
     #[tokio::test]
     async fn main_session_safepoint_suspend_persists_across_reopen_and_resumes_in_place() {
         use crate::test_raw_json;
-        use pi_plugin::{Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink};
         use pi_core::{ToolCall, ToolCallId};
+        use pi_plugin::{Tool, ToolContext, ToolError, ToolResult, ToolSpec, ToolUpdateSink};
         use serde_json::json;
 
         let repo = InMemorySessionRepository::new();

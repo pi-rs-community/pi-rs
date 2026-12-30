@@ -6,8 +6,8 @@ use std::sync::Arc;
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
 use pi_coding_tools::find::FindTool;
 use pi_coding_tools::grep::GrepTool;
-use pi_plugin::{Tool, ToolUpdateSink};
 use pi_core::{AbortHandle, ContentBlock, ToolCallId, ToolResult};
+use pi_plugin::{Tool, ToolUpdateSink};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 

@@ -15,8 +15,8 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use pi_plugin::{ActivityLookup, ActivitySnapshot, ActivityStatus};
 use pi_core::ToolCallId;
+use pi_plugin::{ActivityLookup, ActivitySnapshot, ActivityStatus};
 use pi_tui_sdk::style::Style;
 use pi_tui_sdk::{
     ThemeToken, TranscriptAssistantSegment, TranscriptEntry, TranscriptEntryKind,

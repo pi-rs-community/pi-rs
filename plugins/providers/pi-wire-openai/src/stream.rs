@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 
-use pi_plugin::ProviderError;
 use pi_core::{
     ModelId, ModelSpec, ResponseMetadataPatch, StopReason, StreamEvent, ToolCallId, Usage,
 };
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     apply_openrouter_reported_cost, combine_openrouter_raw_stop_reason,
     openrouter_empty_stop_error, read_openrouter_native_finish_reason,

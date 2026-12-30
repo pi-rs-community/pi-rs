@@ -176,9 +176,7 @@ async fn generic_sdk_harness_supports_subagents_without_custom_session_registere
     let wait_tool = probe_reg.tool("wait_agent").unwrap().clone();
     let context = pi_plugin::ToolContext::with_plugin_context(
         pi_core::AbortHandle::new().1,
-        pi_plugin::ContextParts::new(
-            reopened.plugin_context(pi_plugin::PluginContextScope::Base),
-        ),
+        pi_plugin::ContextParts::new(reopened.plugin_context(pi_plugin::PluginContextScope::Base)),
     );
     let (sink, _) = pi_plugin::ToolUpdateSink::channel();
     followup_tool

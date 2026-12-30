@@ -1,8 +1,8 @@
 //! Domain-neutral policy hook that converts and resizes images returned by tools
 //! to match the active model's inline image limits.
 
-use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolResultEvent, ToolResultPatch};
 use pi_core::{ContentBlock, PluginId};
+use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolResultEvent, ToolResultPatch};
 
 use crate::image::{ImagePolicy, is_image_pre_normalized, normalize_tool_result_images};
 

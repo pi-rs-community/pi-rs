@@ -5,11 +5,11 @@ use pi_tui_sdk::TuiFrozenRegistriesExt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use pi_core::{PluginId, TextPhase, ToolCallId};
 use pi_plugin::{
     ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, Environment, Plugin,
     PrepareContext, PresentationDensity, PresentationIconSet, RegistriesBuilder,
 };
-use pi_core::{PluginId, TextPhase, ToolCallId};
 use pi_tui_sdk::buffer::Buffer;
 use pi_tui_sdk::layout::Rect;
 use pi_tui_sdk::text::{Line, Span};

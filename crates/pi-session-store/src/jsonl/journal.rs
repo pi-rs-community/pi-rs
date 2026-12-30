@@ -710,12 +710,13 @@ mod tests {
         file.write_all(b"{\"kind\":\"entry\"").unwrap();
         drop(file);
 
-        let (decoded, _modified, mut journal) = crate::jsonl::store::open_jsonl_journal_parts_with_policy(
-            path.clone(),
-            true,
-            SyncPolicy::Boundary,
-        )
-        .unwrap();
+        let (decoded, _modified, mut journal) =
+            crate::jsonl::store::open_jsonl_journal_parts_with_policy(
+                path.clone(),
+                true,
+                SyncPolicy::Boundary,
+            )
+            .unwrap();
         let mut reopened_state = decoded.into_state();
         let (_, b2) = reopened_state
             .prepare_append_custom_entry("after-repair".to_string(), None)

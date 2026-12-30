@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use pi_agent::AgentStateSnapshot;
-use pi_plugin::NoticeLevel;
 use pi_core::{AbortSignal, AgentEvent, Message, ThinkingLevel, Usage};
+use pi_plugin::NoticeLevel;
 use pi_shell::{ShellResult, ShellStream};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 

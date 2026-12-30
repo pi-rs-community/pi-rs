@@ -106,9 +106,7 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl SessionContextAccess for Access {
-        fn isolated_fork_point(
-            &self,
-        ) -> pi_plugin::PluginContextResult<Option<IsolatedForkPoint>> {
+        fn isolated_fork_point(&self) -> pi_plugin::PluginContextResult<Option<IsolatedForkPoint>> {
             let index = self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.available.then(|| IsolatedForkPoint {
                 parent_session_id: "parent".into(),

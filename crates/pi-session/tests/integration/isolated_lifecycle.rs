@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
+use pi_core::{CustomMessageContent, ModelId, PluginId, ProviderId};
 use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch,
     IsolatedSessionRequest, Plugin, PluginError,
 };
-use pi_core::{CustomMessageContent, ModelId, PluginId, ProviderId};
 use pi_session::{
     InMemorySessionRepository, PreparedSessionGeneration, RepositorySessionFactory, Session,
     SessionGenerationRequest, SessionManager, SessionOptions,
@@ -690,10 +690,10 @@ async fn activity_publish_and_clear_update_snapshot_and_broadcast_events() {
 
 #[tokio::test]
 async fn isolated_session_suspends_at_tool_safepoint_and_resumes_in_place() {
+    use pi_core::{SuspendReason, ToolCall, ToolCallId, ToolResult, ToolSpec};
     use pi_plugin::{
         IsolatedSessionStop, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
     };
-    use pi_core::{SuspendReason, ToolCall, ToolCallId, ToolResult, ToolSpec};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 

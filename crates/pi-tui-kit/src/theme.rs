@@ -557,11 +557,7 @@ impl Theme {
         self.fg_color(token).and_then(color_to_rgb)
     }
 
-    pub fn resolve_style_color(
-        &self,
-        color: &pi_plugin::StyleColor,
-        is_bg: bool,
-    ) -> Option<Color> {
+    pub fn resolve_style_color(&self, color: &pi_plugin::StyleColor, is_bg: bool) -> Option<Color> {
         match color {
             pi_plugin::StyleColor::Semantic { color: sem } => {
                 if is_bg {

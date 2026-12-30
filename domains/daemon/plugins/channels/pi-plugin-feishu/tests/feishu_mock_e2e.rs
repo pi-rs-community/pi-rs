@@ -38,12 +38,12 @@ use base64::Engine as _;
 use futures::stream;
 use pi_channel_sdk::{ChannelPlugin, ChannelPluginDriver, ChannelPluginFactory};
 use pi_coding::{Config, Features};
-use pi_plugin::PrepareContext;
 use pi_daemon::{
     DaemonIpcClient, DaemonRuntime, DaemonRuntimeConfig, DaemonSessionHost, DaemonSessionRunner,
     DaemonStore, DurableInbox, DurableOutbox, OwnerPermissionMode, PairingService,
     PrivateDaemonDir, SignalRouter, SpawnedDaemonRuntime, load_signals_config,
 };
+use pi_plugin::PrepareContext;
 use pi_plugin_feishu::{FEISHU_CHANNEL_ID, FeishuCardMode, FeishuChannelPlugin, FeishuOptions};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;

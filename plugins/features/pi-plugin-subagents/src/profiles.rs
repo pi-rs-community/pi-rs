@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pi_plugin::IsolatedContextMode;
 use pi_core::ThinkingLevel;
 use pi_core::xml::escape_xml;
+use pi_plugin::IsolatedContextMode;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,12 +9,12 @@ use pi::session::{
     CompactionEntry, CompactionReason, CompactionSettings, ModelChangeEntry, Session, SessionEntry,
     SessionHeader,
 };
-use pi_plugin::{
-    Plugin, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionPluginContext,
-};
 use pi_core::{
     AssistantMessage, Message, ModelId, ModelSpec, PluginId, ProviderId, ResponseMetadata,
     StopReason, StreamEvent, Usage, UserMessage,
+};
+use pi_plugin::{
+    Plugin, SessionBeforeCompactEvent, SessionBeforeCompactResult, SessionPluginContext,
 };
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_settings::{SettingsContext, SettingsManager};

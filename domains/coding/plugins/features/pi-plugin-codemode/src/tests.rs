@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use pi_plugin::{NestedToolExecutor, ToolDiscovery, ToolInfo};
 use pi_core::AbortSignal;
+use pi_plugin::{NestedToolExecutor, ToolDiscovery, ToolInfo};
 use tokio::sync::Barrier;
 
 use super::*;
@@ -1643,16 +1643,16 @@ mod codemode_replay_tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use pi_core::{
+        AbortHandle, AbortSignal, AnyModelSpec, ClassifierContext, ClassifierModelSpec,
+        ClassifierOptions, ClassifierResult, ModelCost, ModelId, ModelInput, ModelType, ProviderId,
+        RunId, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec, Usage,
+    };
     use pi_plugin::{
         ModelsContextAccess, NestedToolExecutor, NestedToolResult, PluginContextEpoch,
         PluginContextResult, SessionContextAccess, SessionEntryKind, SessionEntryView,
         SessionSnapshot, ToolContext, ToolDiscovery, ToolError, ToolInfo, ToolUpdateSink,
         UiContextAccess,
-    };
-    use pi_core::{
-        AbortHandle, AbortSignal, AnyModelSpec, ClassifierContext, ClassifierModelSpec,
-        ClassifierOptions, ClassifierResult, ModelCost, ModelId, ModelInput, ModelType, ProviderId,
-        RunId, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec, Usage,
     };
     use serde_json::value::RawValue;
     use serde_json::{Value, json};
@@ -2380,6 +2380,11 @@ mod background_detach_tests {
     use pi_coding_tools::support::background::{
         BACKGROUND_TASK_SETTLED_CUSTOM_TYPE, BackgroundTaskRegistry,
     };
+    use pi_core::{
+        AbortHandle, AbortSignal, AnyModelSpec, ClassifierModelSpec, CustomMessageInput,
+        DetachHandle, ModelCost, ModelId, ModelInput, ModelType, ProviderId, RunId, ToolCallId,
+        ToolExecutionMode, ToolReplay, ToolResult, ToolSpec, Usage,
+    };
     use pi_plugin::{
         ActivityId, ActivitySnapshot, ActivityStatus, ContextParts, DetachedNestedGuard,
         ModelsContextAccess, NestedToolExecutor, NestedToolResult, NoticeLevel, PluginContextEpoch,
@@ -2387,11 +2392,6 @@ mod background_detach_tests {
         ScopeContextAccess, SendMessageOptions, SessionContextAccess, SessionEntryView,
         SessionExecutionOrigin, SessionShutdownReason, SessionSnapshot, Tool, ToolContext,
         ToolDiscovery, ToolError, ToolInfo, ToolUpdateSink, UiContextAccess,
-    };
-    use pi_core::{
-        AbortHandle, AbortSignal, AnyModelSpec, ClassifierModelSpec, CustomMessageInput,
-        DetachHandle, ModelCost, ModelId, ModelInput, ModelType, ProviderId, RunId, ToolCallId,
-        ToolExecutionMode, ToolReplay, ToolResult, ToolSpec, Usage,
     };
     use serde_json::{Value, json};
     use tokio::sync::{Notify, watch};

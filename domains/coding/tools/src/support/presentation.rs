@@ -867,12 +867,12 @@ pub fn present_shell_tool(ctx: &ToolPresentationContext<'_>, prompt: &str) -> Pr
 mod tests {
     use std::sync::Arc;
 
+    use pi_core::ToolCallId;
     use pi_plugin::{
         ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, EmptyActivityLookup,
         FrameStyle, PresentationPreferences, SemanticColor, StyleColor, ToolPresentationContext,
         ViewBlock,
     };
-    use pi_core::ToolCallId;
     use serde_json::{Value, json, value::RawValue};
 
     use super::present_shell_tool;

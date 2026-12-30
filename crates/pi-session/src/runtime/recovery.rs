@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use pi_agent::PiRuntime;
 use pi_agent::{AgentLoopOutcome, AgentLoopStop, ToolCallRecoveryPlan};
-use pi_plugin::FrozenRegistries;
 use pi_core::{
     AgentContext, AssistantMessage, ContentBlock, Message, ModelId, ProviderId, StopReason,
     TextContent, ToolCallId, ToolReplay, ToolResultMessage,
 };
+use pi_plugin::FrozenRegistries;
 use serde::{Deserialize, Serialize};
 
 use super::activity::{ActivityGuard, ActivityPhase, RecoveredQueue};

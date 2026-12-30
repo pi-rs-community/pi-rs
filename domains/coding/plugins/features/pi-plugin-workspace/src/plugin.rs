@@ -11,12 +11,12 @@ use pi_coding_tools::ls::{LsPresenter, LsTool};
 use pi_coding_tools::read::{ReadPresenter, ReadTool};
 use pi_coding_tools::support::resolve_to_cwd;
 use pi_coding_tools::write::{WritePresenter, WriteTool};
+use pi_core::{ContentBlock, TextContent};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, CoreError, Plugin,
     PluginError, PluginId, RegisterContext, SessionCompactEvent, SessionPluginContext,
     ToolCallEvent, ToolCallPatch, ToolResultEvent, ToolResultPatch,
 };
-use pi_core::{ContentBlock, TextContent};
 use pi_workspace::{CodingContextExt, WorkspaceSnapshot, WorkspaceSpec};
 
 use crate::command::WorkspaceCommand;

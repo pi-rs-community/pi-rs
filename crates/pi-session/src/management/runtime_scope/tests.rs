@@ -463,12 +463,12 @@ async fn scope_context_survives_delayed_reload_while_plain_handle_retires_and_ac
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
+    use pi_core::PluginId;
     use pi_plugin::{
         ActivityId, ActivitySnapshot, ActivityStatus, Plugin, PluginContextError, PluginError,
         PresentationMode, ScopeContext, SessionContext, SessionPluginContext, SessionShutdownEvent,
         SessionShutdownReason, SessionStartEvent, SessionStartReason,
     };
-    use pi_core::PluginId;
     use pi_session::{PiPluginContext, PluginContextBinding};
 
     #[derive(Default)]
@@ -674,11 +674,11 @@ async fn scope_context_survives_delayed_reload_while_plain_handle_retires_and_ac
 async fn failed_reload_keeps_scope_live_while_new_session_closes_scope_and_clears_activities() {
     use std::sync::atomic::AtomicBool;
 
+    use pi_core::PluginId;
     use pi_plugin::{
         ActivityId, ActivitySnapshot, ActivityStatus, Plugin, PluginContextError, PluginError,
         PresentationMode, ScopeContext, SessionPluginContext, SessionStartEvent,
     };
-    use pi_core::PluginId;
     use pi_session::{PiPluginContext, PluginContextBinding};
 
     #[derive(Default)]

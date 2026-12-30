@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
+use pi_core::{Environment, ToolCall, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
     NewSessionOptions, Plugin, PluginId, RegisterContext, Tool, ToolContext, ToolError,
     ToolUpdateSink,
 };
-use pi_core::{Environment, ToolCall, ToolCallId, ToolResult, ToolSpec};
 use pi_session::{
     CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration,
     RepositorySessionFactory, SessionError, SessionGenerationRequest, SessionHeader,

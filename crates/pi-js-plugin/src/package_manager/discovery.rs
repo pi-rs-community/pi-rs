@@ -8,7 +8,9 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use path_clean::PathClean;
 use pi_settings::PackageFilter;
 
-use crate::package_manager::source::{ParsedSource, SourceScope, canonical_or_original, parse_source, posix_path};
+use crate::package_manager::source::{
+    ParsedSource, SourceScope, canonical_or_original, parse_source, posix_path,
+};
 use crate::package_manager::{
     IGNORE_FILE_NAMES, ResolvedExtensionIdentity, ResolvedPackageResources, ResolvedPromptResource,
     ResolvedResourceOrigin, ResolvedResourceScope, ResolvedSkillResource,

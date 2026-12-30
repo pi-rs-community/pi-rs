@@ -10,8 +10,8 @@ use crate::support::background::{
     SETTLED_TAIL_MAX_LINES, SlotReservation, bound_tail, unix_now_ms,
 };
 use crate::support::raw_json;
-use pi_plugin::{ActivityStatus, SessionContext};
 use pi_core::{ToolCallId, ToolResult};
+use pi_plugin::{ActivityStatus, SessionContext};
 use pi_shell::DetachedShell;
 use serde_json::json;
 
@@ -182,16 +182,16 @@ mod tests {
         BACKGROUND_TASK_SETTLED_CUSTOM_TYPE, BackgroundTaskRegistry, BackgroundTaskTool,
         TasksCommand, read_log_tail,
     };
+    use pi_core::{
+        AbortHandle, AbortSignal, ContentBlock, CustomMessageContent, CustomMessageInput,
+        DetachHandle, ToolCallId,
+    };
     use pi_plugin::{
         ActivityId, ActivitySnapshot, ActivityStatus, Command, ContextParts, ModelsContextAccess,
         NoticeLevel, PluginContextEpoch, PluginContextError, PluginContextResult,
         PluginContextScope, ScopeContext, ScopeContextAccess, SendMessageOptions,
         SessionContextAccess, SessionExecutionOrigin, SessionShutdownReason, Tool, ToolContext,
         ToolUpdateSink, UiContextAccess,
-    };
-    use pi_core::{
-        AbortHandle, AbortSignal, ContentBlock, CustomMessageContent, CustomMessageInput,
-        DetachHandle, ToolCallId,
     };
     use serde_json::{Value, json};
     use tokio::sync::watch;

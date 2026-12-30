@@ -2,10 +2,10 @@
 //! as a normal run, without adopting explicit reload's permission to abort work.
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
+use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
 };
-use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
 use pi_session::{
     CreateSessionOptions, InMemorySessionRepository, PreparedSessionGeneration, SessionError,
     SessionGenerationRequest, SessionHeader, SessionManager, SessionOptions, SessionRepository,

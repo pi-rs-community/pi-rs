@@ -2,13 +2,13 @@ use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_plugin::{
-    AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult, Plugin,
-    PluginError, SessionBoundaryDraft, TurnEndEvent,
-};
 use pi_core::{
     AbortSignal, AgentEvent, CustomMessage, CustomMessageContent, Message, ModelId, PluginId,
     ProviderId, ResponseMetadata, StopReason, StreamEvent, Usage, UserMessage,
+};
+use pi_plugin::{
+    AgentBeforeSettleEvent, AgentPluginContext, AgentSettledEvent, BoundaryResult, Plugin,
+    PluginError, SessionBoundaryDraft, TurnEndEvent,
 };
 use pi_session::{
     AgentMessage, BranchSummaryEntry, CompactionEntry, CompactionSettings, ContextEditEntry,

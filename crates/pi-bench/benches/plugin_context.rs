@@ -4,9 +4,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
-use pi_plugin::{
-    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
-};
 use pi_core::{
     AbortHandle, AssistantMessage, ContentBlock, Message, ModelId, PluginId, ProviderId, RunId,
     StopReason, TextContent, Usage, UserMessage,
@@ -15,6 +12,9 @@ use pi_js_plugin::{
     JsAgentPluginManifest, JsCallbackDispatcher, JsCallbackError, JsContextHookBatchInvocation,
     JsContextHookBatchResult, JsGenerationManifest, JsHookManifest, JsHostOperation, JsInvocation,
     JsPluginGeneration, PluginContextHandle,
+};
+use pi_plugin::{
+    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginDriver, PluginError,
 };
 use serde_json::Value;
 

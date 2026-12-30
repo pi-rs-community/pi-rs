@@ -1,10 +1,10 @@
 use std::sync::{Arc, Mutex};
 
+use pi_js_plugin::{ExtensionContextNotification, execute_context_notification};
 use pi_plugin::{
     ModelsContextAccess, PluginContextEpoch, PluginContextError, PluginContextResult,
     PluginContextScope, SessionContextAccess, UiCommand, UiContextAccess,
 };
-use pi_js_plugin::{ExtensionContextNotification, execute_context_notification};
 use serde_json::{Value, json};
 
 #[derive(Default)]

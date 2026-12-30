@@ -4,15 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, EphemeralSessionRequest,
-    EphemeralSessionStatus, Plugin, PluginError, ProviderError, RegisterContext, Tool, ToolContext,
-    ToolError, ToolUpdateSink,
-};
 use pi_core::{
     AbortHandle, AbortSignal, ContentBlock, Message, ModelId, ModelSelection, PluginId, ProviderId,
     ThinkingBudgets, ThinkingLevel, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec,
     UserMessage,
+};
+use pi_plugin::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, EphemeralSessionRequest,
+    EphemeralSessionStatus, Plugin, PluginError, ProviderError, RegisterContext, Tool, ToolContext,
+    ToolError, ToolUpdateSink,
 };
 use pi_provider_core::{
     BeforeProviderHeadersEvent, Provider, ProviderCallContext, ProviderPlugin,

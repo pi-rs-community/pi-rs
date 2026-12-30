@@ -12,10 +12,10 @@ use axum::extract::{Path as AxumPath, State};
 use axum::response::IntoResponse;
 use pi_agent::AgentLoopStop;
 use pi_coding::{Config, Features, Pi};
+use pi_core::{ContentBlock, Message, PluginId};
 use pi_plugin::{
     AgentPluginContext, Plugin, PluginError, RegisterContext, ToolCallEvent, ToolCallPatch,
 };
-use pi_core::{ContentBlock, Message, PluginId};
 use pi_session::{
     OpenSessionOptions, PendingRecoveryPhase, ReplayOptions, ResumeOutcome, SessionEntry,
     SessionGenerationOverlay,

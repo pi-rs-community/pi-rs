@@ -14,8 +14,8 @@ pub use oauth::{
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
+use pi_plugin::ProviderError;
 use pi_provider_core::{HttpTransport, ReqwestTransport};
 use pi_provider_core::{
     Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,

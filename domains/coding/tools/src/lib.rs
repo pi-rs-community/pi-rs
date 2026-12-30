@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use pi_plugin::{Plugin, RegisterContext, ToolPresenter};
 use pi_core::PluginId;
+use pi_plugin::{Plugin, RegisterContext, ToolPresenter};
 
 pub mod bash;
 pub mod edit;

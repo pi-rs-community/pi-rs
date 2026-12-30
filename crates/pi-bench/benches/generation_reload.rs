@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pi_agent::{PiRuntime, PiRuntimeBuilder};
 use pi_bench::{BenchConfig, BenchResult, BenchmarkReport, fixture_hash, measure, parameter_map};
-use pi_plugin::Plugin;
 use pi_core::PluginId;
+use pi_plugin::Plugin;
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
 fn main() -> BenchResult<()> {

@@ -13,9 +13,9 @@ use crate::json_value;
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ModelId, PluginId, ProviderId, ToolSpec};
 use pi_mcp::WeakMcpSupervisor;
+use pi_plugin::ProviderError;
 use pi_plugin_mcp::McpLibrary;
 use pi_provider_core::{
     Provider, ProviderCallContext, ProviderPlugin, ProviderRegisterContext, ProviderRequest,

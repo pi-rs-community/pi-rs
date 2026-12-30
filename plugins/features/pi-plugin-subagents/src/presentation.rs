@@ -6,13 +6,13 @@
 
 use std::sync::Arc;
 
+use pi_core::ToolCallId;
 use pi_plugin::{
     ActivityId, ActivitySnapshot, ActivityStatus, FrameStyle, MessagePresentationContext,
     MessagePresenter, Presentation, PresentationDensity, PresentationIconSet,
     PresentationPreferences, SemanticColor, StatusIcon, StyleColor, ToolPresentationContext,
     ToolPresenter, TreeNode, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
-use pi_core::ToolCallId;
 use serde_json::Value;
 
 use crate::runtime::{

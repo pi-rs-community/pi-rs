@@ -11,8 +11,8 @@ use crate::CreateSessionOptionsWorkspaceExt;
 use async_trait::async_trait;
 use pi::SessionManager;
 use pi::session::{CreateSessionOptions, PluginContextBinding, Session, SessionGenerationOverlay};
-use pi_plugin::PresentationMode;
 use pi_core::ModelCost;
+use pi_plugin::PresentationMode;
 use pi_plugin_budget::{BudgetCheckRequest, BudgetService};
 use pi_plugin_memory::{
     DreamExecutionHint, DreamHostFactory, DreamRunRequest, DreamService, DreamSessionHost,

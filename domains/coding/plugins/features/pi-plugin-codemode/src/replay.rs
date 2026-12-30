@@ -4,9 +4,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use pi_plugin::ToolError;
 use pi_core::json::parse_raw_value;
 use pi_core::{ToolReplay, Usage};
+use pi_plugin::ToolError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

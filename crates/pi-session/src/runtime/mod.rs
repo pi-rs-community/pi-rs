@@ -53,8 +53,8 @@ use pi_agent::AgentLoopOutcome;
 use pi_agent::{
     PiRuntime, PreparedRuntimeContinuation, PreparedRuntimeMessages, PreparedRuntimePrompt,
 };
-use pi_plugin::{PluginDriver, SessionDispatchContext};
 use pi_core::{ImageContent, Message};
+use pi_plugin::{PluginDriver, SessionDispatchContext};
 use pi_shell::DEFAULT_TIMEOUT;
 
 use crate::runtime::events::AgentSessionEventHub;

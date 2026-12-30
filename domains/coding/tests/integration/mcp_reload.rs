@@ -5,8 +5,8 @@ use std::sync::{Arc, RwLock};
 
 use axum::response::IntoResponse;
 use pi_coding::{Config, Pi};
-use pi_plugin::{ContextParts, EphemeralSessionRequest, PluginContextScope};
 use pi_core::{AbortHandle, ContentBlock, CustomMessage, CustomMessageContent, TextContent};
+use pi_plugin::{ContextParts, EphemeralSessionRequest, PluginContextScope};
 use pi_session::Session;
 use serde_json::{Value, json};
 

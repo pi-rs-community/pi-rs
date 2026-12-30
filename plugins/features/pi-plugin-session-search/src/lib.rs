@@ -17,8 +17,8 @@ mod tool;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pi_plugin::{Plugin, RegisterContext};
 use pi_core::PluginId;
+use pi_plugin::{Plugin, RegisterContext};
 
 pub use index::{
     SearchError, SessionBrowseRow, SessionDiscoveryHit, SessionMessageView, SessionQuery,

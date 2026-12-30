@@ -7,15 +7,15 @@ use async_trait::async_trait;
 use pi::{
     AgentHarness, ModelSelection, PreparedSystemPrompt, PromptContext, PromptOutput, SystemPrompt,
 };
-use pi_plugin::{
-    Plugin, RegisterContext, SessionPluginContext, SessionShutdownEvent, Tool, ToolContext,
-    ToolError, ToolUpdateSink,
-};
 use pi_core::Environment;
 use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_eval::{
     ArtifactStore, EvalCase, EvalError, EvalExecutionOutcome, EvalFixture, EvalLimits, EvalRunner,
     EvalStep, EvalTranscriptEvent, ExactOutputGrader, PreparedEvalTarget, WorkspaceChangeKind,
+};
+use pi_plugin::{
+    Plugin, RegisterContext, SessionPluginContext, SessionShutdownEvent, Tool, ToolContext,
+    ToolError, ToolUpdateSink,
 };
 use pi_session::SessionManager;
 use pi_test_support::{ScriptedProvider, ScriptedProviderPlugin, ScriptedTurn, raw_json_value};

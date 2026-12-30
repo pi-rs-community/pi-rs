@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use pi_plugin::{Plugin, PrepareContext, ToolContext, ToolUpdateSink};
 use pi_core::{AbortHandle, AbortSignal, Environment, EnvironmentBuilder, ToolCallId};
+use pi_plugin::{Plugin, PrepareContext, ToolContext, ToolUpdateSink};
 use pi_provider_core::{Bytes, HttpResponse, HttpTransport, TransportError};
 use serde_json::{json, value::RawValue};
 

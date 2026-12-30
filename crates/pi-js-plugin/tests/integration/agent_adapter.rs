@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::{RegistriesBuilder, ToolContext, ToolUpdateSink};
 use pi_core::{
     AbortHandle, ContentBlock, ModelId, ProviderId, ToolCallId, ToolExecutionMode, ToolUpdate,
 };
@@ -11,6 +10,7 @@ use pi_js_plugin::{
     JsGenerationRequest, JsHookManifest, JsInvocation, JsInvocationKind, JsPluginGeneration,
     JsPluginHost, JsProviderPluginManifest, JsToolManifest,
 };
+use pi_plugin::{RegistriesBuilder, ToolContext, ToolUpdateSink};
 use pi_provider_core::ProviderPluginDriver;
 use serde_json::{Value, json};
 

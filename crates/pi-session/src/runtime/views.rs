@@ -4,8 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pi_agent::{PiRuntime, ResourceDiagnostic};
-use pi_plugin::{CommandSpec, ContextUsage, PluginDiagnostic};
 use pi_core::{Environment, ModelId, ModelSpec, PluginId, ProviderId, ToolSpec};
+use pi_plugin::{CommandSpec, ContextUsage, PluginDiagnostic};
 use pi_provider_core::ProviderStatus;
 
 use crate::{

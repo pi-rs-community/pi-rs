@@ -1,7 +1,7 @@
 use super::*;
 use async_trait::async_trait;
-use pi_plugin::RegistriesBuilder;
 use pi_core::{AbortHandle, AnyModelSpec, ModelType};
+use pi_plugin::RegistriesBuilder;
 use pi_provider_core::ProviderAvailability;
 use pi_provider_core::ProviderFrozenRegistriesExt;
 use pi_provider_core::ProviderRegistriesBuilderExt;

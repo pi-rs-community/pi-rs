@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
-use crate::package_manager::source::{GitSource, SourceScope, absolute_clean, format_command, managed_path};
+use crate::package_manager::source::{
+    GitSource, SourceScope, absolute_clean, format_command, managed_path,
+};
 use crate::package_manager::{CONFIG_DIRECTORY, PackageManager, PackageManagerError};
 
 impl PackageManager {

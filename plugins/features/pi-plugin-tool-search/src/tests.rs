@@ -1,5 +1,5 @@
-use pi_plugin::{ToolDiscovery, ToolExposure, ToolInfo, ToolNamespace};
 use pi_core::{AbortHandle, ContentBlock};
+use pi_plugin::{ToolDiscovery, ToolExposure, ToolInfo, ToolNamespace};
 
 use super::*;
 

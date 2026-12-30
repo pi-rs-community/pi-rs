@@ -1,10 +1,10 @@
 use super::*;
+use pi_core::RunId;
 use pi_plugin::{
     AgentEndEvent, AgentSettledEvent, AgentStartEvent, ContextEvent, ContextPatch, InputContext,
     InputEvent, InputPatch, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolResultEvent,
     ToolResultPatch, TurnEndEvent, TurnStartEvent,
 };
-use pi_core::RunId;
 use pi_test_support::raw_json_member;
 
 fn value_member(input: &Arc<RawValue>) -> Result<Arc<RawValue>, ToolError> {

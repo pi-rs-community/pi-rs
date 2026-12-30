@@ -7,11 +7,11 @@ use pi_bench::{
     BenchConfig, BenchResult, BenchmarkReport, CountingAlloc, fixture_hash, measure,
     measure_with_setup, parameter_map,
 };
-use pi_plugin::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{
     Message, ModelId, PluginId, ProviderId, ResponseMetadata, StopReason, StreamEvent, ToolCall,
     ToolCallId, ToolExecutionMode, ToolResult, ToolSpec, Usage, UserMessage,
 };
+use pi_plugin::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_session::{
     AgentMessage, AgentSessionEvent, CompactionSettings, CursorDeliveryMode, Session, SessionEntry,
     SessionHeader, SessionOptions, SessionStore, SessionStreamPayload, SessionStreamUpdate,

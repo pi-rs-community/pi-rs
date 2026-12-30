@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_agent::{PiRuntime, PiRuntimeBuilder};
+use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_plugin::{
     ModelSelectEvent, ModelSelectSource, Plugin, PluginError, SessionPluginContext,
     ThinkingLevelSelectEvent, UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest,
     UserBashResult,
 };
-use pi_core::{ModelId, ModelSpec, PluginId, ProviderId, ThinkingLevel};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_session::{
     AgentSessionEvent, InMemorySessionRepository, Session, SessionHeader, SessionOptions,

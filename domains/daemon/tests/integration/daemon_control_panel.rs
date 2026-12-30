@@ -1547,10 +1547,10 @@ async fn panel_signals_view_lists_rules_and_toggles_pause_in_sqlite_without_muta
         ChannelDeliveryError, ChannelPlugin, ChannelPluginDriver, ChannelRuntimeContext,
         OutboundDelivery, OutboundReceipt,
     };
-    use pi_plugin::AbortSignal;
     use pi_daemon::{
         DaemonRuntime, DaemonRuntimeConfig, DurableOutbox, SignalConfig, SignalRouter,
     };
+    use pi_plugin::AbortSignal;
 
     struct PanelSignalChannel {
         runtime: Mutex<Option<ChannelRuntimeContext>>,

@@ -5,11 +5,11 @@ use std::task::{Context as TaskContext, Poll};
 
 use futures::Stream;
 use pi_agent::{AgentLoopStop, SystemPrompt};
-use pi_plugin::{Plugin, Tool};
 use pi_core::{
     AbortHandle, AbortSignal, AgentEvent, ContentBlock, Environment, Message, ModelSelection,
     ProviderId, StreamEvent, SuspendReason, ThinkingLevel, ToolCallId, Usage,
 };
+use pi_plugin::{Plugin, Tool};
 use pi_provider_core::ProviderPlugin;
 use pi_session::{
     AgentSessionEvent, CreateSessionOptions, PromptOutcome, Session, SessionInput, SessionJournal,

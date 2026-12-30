@@ -9,13 +9,13 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use pi_agent::PiRuntime;
+use pi_core::AbortHandle;
 use pi_plugin::prelude::async_trait;
 use pi_plugin::{
     CommandContext, CommandOutcome, ModelsContextAccess, NoticeLevel, PluginContextEpoch,
     PluginContextResult, PresentationMode, SessionContextAccess, UiCommand, UiContextAccess,
     UiInteraction, UiSurfaceEvent, UiSurfaceFrame,
 };
-use pi_core::AbortHandle;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 
 fn workspace_root() -> PathBuf {

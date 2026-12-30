@@ -5,6 +5,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_core::session::CompactionEntry;
+use pi_core::time::unix_timestamp_ms as now_ms;
+use pi_core::{
+    AbortSignal, AssistantStreamId, ContentBlock, CustomMessage, CustomMessageContent,
+    ImageContent, Message, PluginId, RunId, StreamEvent, ToolResult, Usage,
+};
 use pi_plugin::{
     AgentEndEvent, AgentHook, AgentHookInterests, AgentPluginContext, AgentSettledEvent,
     AgentStartEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, ContextEvent,
@@ -19,12 +25,6 @@ use pi_plugin::{
     SessionSwitchReason, SessionTreeEvent, SessionTreeSummary, ToolCallEvent, ToolCallPatch,
     ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolResultEvent,
     ToolResultPatch, TurnEndEvent, TurnStartEvent,
-};
-use pi_core::session::CompactionEntry;
-use pi_core::time::unix_timestamp_ms as now_ms;
-use pi_core::{
-    AbortSignal, AssistantStreamId, ContentBlock, CustomMessage, CustomMessageContent,
-    ImageContent, Message, PluginId, RunId, StreamEvent, ToolResult, Usage,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};

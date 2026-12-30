@@ -4,8 +4,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use pi_plugin::{FrozenRegistries, ProviderError};
 use pi_core::{AbortSignal, AssistantMessage, Message, ProviderId};
+use pi_plugin::{FrozenRegistries, ProviderError};
 use pi_provider_core::{ProviderCallContext, ProviderRequest, ProviderStream};
 
 type ConvertFn = dyn Fn(Vec<Message>) -> BoxFuture<'static, Vec<Message>> + Send + Sync;

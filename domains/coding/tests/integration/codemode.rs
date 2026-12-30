@@ -11,13 +11,13 @@ use crate::{json_value, raw_json};
 use async_trait::async_trait;
 use axum::response::IntoResponse;
 use pi_coding::{Config, Features, Pi};
-use pi_plugin::{
-    AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock, ToolCallEvent,
-    ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
-};
 use pi_core::{
     ContentBlock, Message, PluginId, TextContent, ToolCallId, ToolExecutionMode, ToolResult,
     ToolResultMessage, ToolSpec,
+};
+use pi_plugin::{
+    AgentPluginContext, Plugin, PluginError, RegisterContext, Tool, ToolCallBlock, ToolCallEvent,
+    ToolCallPatch, ToolContext, ToolError, ToolResultEvent, ToolResultPatch, ToolUpdateSink,
 };
 use pi_session::{PromptOutcome, Session, SessionEntry, SessionGenerationOverlay};
 use serde_json::{Value, json, value::RawValue};

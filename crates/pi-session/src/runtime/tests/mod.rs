@@ -28,14 +28,14 @@ pub(super) fn generic_system_prompt() -> SystemPrompt {
 use async_trait::async_trait;
 use pi_agent::SystemPrompt;
 use pi_agent::{AgentLoopStop, AgentOptions};
+use pi_core::{
+    AgentEvent, ContentBlock, CustomMessage, CustomMessageContent, Message, PluginId,
+    ResponseMetadata, StreamEvent, TextContent, Usage, UserMessage,
+};
 use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Command,
     CommandContext, CommandError, CommandOutcome, CommandSpec, MessageEndEvent, MessageEndPatch,
     Plugin, PluginError, RegisterContext,
-};
-use pi_core::{
-    AgentEvent, ContentBlock, CustomMessage, CustomMessageContent, Message, PluginId,
-    ResponseMetadata, StreamEvent, TextContent, Usage, UserMessage,
 };
 use pi_test_support::TestToolsPlugin;
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};

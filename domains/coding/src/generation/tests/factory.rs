@@ -8,11 +8,11 @@ use pi::session::{
     self as pi_session, PluginContextBinding, Session, SessionGenerationFactory,
     SessionGenerationOverlay, SessionGenerationRequest, SessionManager,
 };
-use pi_plugin::PresentationMode;
 use pi_core::ProviderId;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginHost, JsProviderOAuthManifest, JsResourceDiscoverReason,
 };
+use pi_plugin::PresentationMode;
 use pi_settings::SettingsManager;
 
 use super::super::ProductSessionFactory;

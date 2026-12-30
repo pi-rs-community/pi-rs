@@ -3,12 +3,12 @@ mod manager;
 
 use crate::{McpLibrary, McpScope, McpServerRow, McpServerState};
 use async_trait::async_trait;
+use pi_core::PluginId;
+use pi_mcp::{McpExposure, McpToolSet};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, CommandContext,
     CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin, PluginError, RegisterContext,
 };
-use pi_core::PluginId;
-use pi_mcp::{McpExposure, McpToolSet};
 use std::sync::Arc;
 
 pub(crate) struct McpProductPlugin {
@@ -631,9 +631,10 @@ mod tests {
         ) -> PluginContextResult<pi_plugin::PluginContextReplacement> {
             self.reloads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let next = self.next.as_ref().ok_or_else(|| {
-                pi_plugin::PluginContextError::Failed("candidate failed".into())
-            })?;
+            let next = self
+                .next
+                .as_ref()
+                .ok_or_else(|| pi_plugin::PluginContextError::Failed("candidate failed".into()))?;
             self.old.lock().unwrap().take().unwrap().retire();
             Ok(pi_plugin::PluginContextReplacement {
                 cancelled: false,

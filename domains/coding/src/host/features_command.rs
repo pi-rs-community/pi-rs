@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_core::PluginId;
 use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin,
     PluginContextError, PluginContextResult, PresentationMode, RegisterContext, UiComponent,
     UiComponentUpdate, UiInteraction, UiNode, UiNodeKind, UiOverlayOptions, UiRegion,
     UiRegionPlacement, UiShortcut, UiSurfaceEvent, UiSurfaceFrame, UiTone,
 };
-use pi_core::PluginId;
 use pi_settings::{
     FeatureSettings, FeatureSettingsPatch, SettingsContext, SettingsManager, SettingsScope,
 };

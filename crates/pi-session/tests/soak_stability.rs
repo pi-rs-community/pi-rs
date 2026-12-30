@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_plugin::{
-    Plugin, RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult,
-    SessionPluginContext, Tool, ToolContext, ToolError, ToolUpdateSink,
-};
 use pi_core::{
     ContentBlock, Message, ModelSpec, PluginId, StopReason, ToolCall, ToolExecutionMode,
     ToolResult, ToolSpec,
+};
+use pi_plugin::{
+    Plugin, RegisterContext, SessionBeforeCompactEvent, SessionBeforeCompactResult,
+    SessionPluginContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_session::{
     AutoRetrySettings, CompactionEntry, CompactionSettings, CreateSessionOptions,

@@ -7,11 +7,11 @@ use std::time::Duration;
 use pi_agent::{
     Agent, AgentLoopStop, AgentLoopTurnUpdate, AgentOptions, AgentRuntime, FnTurnControl, StreamFn,
 };
-use pi_plugin::{
-    AgentPluginContext, Plugin, PluginError, RegistriesBuilder, ToolCallEvent, ToolCallPatch,
-};
 use pi_core::{
     AgentEvent, Message, ModelSpec, PluginId, StopReason, ThinkingLevel, ToolCall, Usage,
+};
+use pi_plugin::{
+    AgentPluginContext, Plugin, PluginError, RegistriesBuilder, ToolCallEvent, ToolCallPatch,
 };
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 use pi_test_support::{

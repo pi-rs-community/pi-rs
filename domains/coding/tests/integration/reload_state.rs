@@ -5,12 +5,12 @@ use crate::raw_json;
 use async_trait::async_trait;
 use pi_agent::QueueMode;
 use pi_coding::{Config, Pi};
-use pi_plugin::{
-    Plugin, RegisterContext, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
-};
 use pi_core::{
     Message, ModelId, PluginId, ProviderId, ThinkingLevel, ToolCallId, ToolExecutionMode,
     ToolResult, ToolSpec, UserMessage,
+};
+use pi_plugin::{
+    Plugin, RegisterContext, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
 use pi_session::{QueueKind, Session, SessionGenerationOverlay, SessionHeader};
 

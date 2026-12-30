@@ -1,8 +1,8 @@
 use crate::{InMemorySessionRepository, SessionRepository};
 use async_trait::async_trait;
+use pi_core::{CustomMessageInput, ModelSelection};
 use pi_plugin::Plugin;
 use pi_plugin::{IsolatedSessionOptions, IsolatedSessionRequest};
-use pi_core::{CustomMessageInput, ModelSelection};
 use std::sync::atomic::AtomicUsize;
 
 use pi_agent::AgentOptions;

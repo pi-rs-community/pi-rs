@@ -8,6 +8,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(feature = "provider-abi")]
+use pi_core::ModelId;
+use pi_core::{
+    AssistantMessage, ConstrainedSampling, ContentBlock, ContextCategory, Environment,
+    ImageContent, Message, ModelSpec, PromptContribution, ProviderId, ThinkingLevel, ToolCall,
+    ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolResultMessage, ToolSpec, Usage,
+};
 use pi_plugin::{
     BoundaryResult, BoundaryState, CommandOutcome, CommandSpec, InputSource,
     InputStreamingBehavior, NoticeLevel, PluginContextError, PresentationMode, SessionIdentity,
@@ -15,13 +22,6 @@ use pi_plugin::{
     ToolNamespace, ToolOrigin, ToolSecurityProfile, UiCommand, UiCompletion, UiDialogRequest,
     UiDialogResponse, UiNotification, UiSurfaceEvent, UiSurfaceFrame, UiSurfaceSnapshot,
     UserBashResult,
-};
-#[cfg(feature = "provider-abi")]
-use pi_core::ModelId;
-use pi_core::{
-    AssistantMessage, ConstrainedSampling, ContentBlock, ContextCategory, Environment,
-    ImageContent, Message, ModelSpec, PromptContribution, ProviderId, ThinkingLevel, ToolCall,
-    ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolResultMessage, ToolSpec, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;

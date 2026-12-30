@@ -2,18 +2,6 @@ use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::{
-    AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BoundaryState,
-    CommandContext, CommandOutcome, InputEvent, InputPatch, InputSource, InputStreamingBehavior,
-    MessageEndEvent, MessageUpdateEvent, ModelsContextAccess, PluginContext, PluginContextEpoch,
-    PluginContextError, PluginContextHandle, PresentationMode, RegistriesBuilder,
-    SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
-};
-use pi_plugin::{
-    SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
-    SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
-    SessionStartReason, SessionSwitchReason, TreePreparation,
-};
 use pi_core::{
     AbortHandle, AssistantMessage, AssistantStream, AssistantStreamId, AssistantStreamView,
     ContentBlock, CustomMessageContent, ImageContent, Message, ModelId, PluginId, ProviderId,
@@ -30,6 +18,18 @@ use pi_js_plugin::{
     JsHookBatchResult, JsHookManifest, JsHookSnapshot, JsInvocation, JsPluginGeneration,
     JsProviderPluginManifest, JsSessionPluginManifest, JsStreamHookBatchInvocation,
     PluginContextScope, execute_context_query,
+};
+use pi_plugin::{
+    AgentHook, AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BoundaryState,
+    CommandContext, CommandOutcome, InputEvent, InputPatch, InputSource, InputStreamingBehavior,
+    MessageEndEvent, MessageUpdateEvent, ModelsContextAccess, PluginContext, PluginContextEpoch,
+    PluginContextError, PluginContextHandle, PresentationMode, RegistriesBuilder,
+    SessionBoundaryEvent, SessionContextAccess, TurnEndEvent, TurnStartEvent, UiContextAccess,
+};
+use pi_plugin::{
+    SessionBeforeCompactEvent, SessionBeforeSwitchEvent, SessionBeforeTreeEvent,
+    SessionDispatchContext, SessionIdentity, SessionPluginContext, SessionStartEvent,
+    SessionStartReason, SessionSwitchReason, TreePreparation,
 };
 use pi_provider_core::{BeforeProviderRequestEvent, ProviderPluginContext};
 use serde_json::{Value, json};

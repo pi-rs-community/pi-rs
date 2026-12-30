@@ -264,9 +264,13 @@ async fn tui_runtime_attaches_to_daemon_session_over_rpc_v2_and_renders_live_tur
         "$/cancelRequest must surface ApprovalResolved for cancelled Server Request"
     );
 
-    port.resolve_approval("bg-session-1", "perm-srv-1", ApprovalDecisionInput::AllowOnce)
-        .await
-        .expect("resolve live Server Request permission/request with JSON-RPC Response");
+    port.resolve_approval(
+        "bg-session-1",
+        "perm-srv-1",
+        ApprovalDecisionInput::AllowOnce,
+    )
+    .await
+    .expect("resolve live Server Request permission/request with JSON-RPC Response");
     let client_resp = tokio::time::timeout(std::time::Duration::from_secs(2), perm_resp_rx)
         .await
         .expect("server must receive standard JSON-RPC Response for perm-srv-1")
@@ -423,10 +427,13 @@ async fn rpc_client_session_port_does_not_misroute_cross_session_events_and_unsu
 
     // Failed subscribe must clean up its subscriber slot and return Err.
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(3), port.subscribe("bad-session"))
-            .await
-            .expect("subscribe bad-session timed out")
-            .is_err()
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            port.subscribe("bad-session")
+        )
+        .await
+        .expect("subscribe bad-session timed out")
+        .is_err()
     );
 
     // Subscribe to `good-session` with explicit from_seq cursor: must NOT receive `other-session` events!

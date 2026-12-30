@@ -6,8 +6,8 @@
 use std::path::Path;
 use std::process::Command;
 
-use pi_plugin::{PrepareContext, ToolContext, ToolUpdateSink};
 use pi_core::{AbortHandle, ToolCallId};
+use pi_plugin::{PrepareContext, ToolContext, ToolUpdateSink};
 use pi_plugin_abi::{
     CAbortSignal, CResult, CSlice, CStreamSink, HostVTableV1, PI_C_ABI_VERSION_V1,
     PI_PLUGIN_VTABLE_SYMBOL, PluginVTableV1,

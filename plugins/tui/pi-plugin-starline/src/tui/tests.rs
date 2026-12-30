@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
-use pi_plugin::{
-    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, ContextUsage,
-    EmptyActivityLookup, ScopedModel,
-};
 use pi_core::{
     AssistantMessage, ContextBudget, ContextCategory, ContextCategoryUsage, ContextRequestUsage,
     Environment, Message, StopReason, ThinkingLevel, Usage, UsageCost,
+};
+use pi_plugin::{
+    ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, ContextUsage,
+    EmptyActivityLookup, ScopedModel,
 };
 use pi_tui_sdk::buffer::Buffer;
 use pi_tui_sdk::layout::Rect;

@@ -12,8 +12,8 @@ use std::fs;
 use std::time::Instant;
 
 use pi_coding::{Config, Features, ProductSessionFactory, ProjectTrustService};
-use pi_plugin::{SessionExecutionOrigin, ToolContext, ToolUpdateSink};
 use pi_core::{AbortHandle, ToolCallId};
+use pi_plugin::{SessionExecutionOrigin, ToolContext, ToolUpdateSink};
 use pi_plugin_memory::MemorySecurityScanner;
 use pi_plugin_session_search::SessionSearchPlugin;
 use pi_session::{

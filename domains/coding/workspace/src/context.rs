@@ -74,11 +74,11 @@ impl CodingContextExt for Environment {
 mod plugin_support {
     use std::path::PathBuf;
 
+    use pi_core::{AbortSignal, Environment};
     use pi_plugin::{
         AgentPluginContext, CommandContext, CommandSessionContext, InputContext,
         PluginContextHandle, PrepareContext, SessionContext, SessionPluginContext, ToolContext,
     };
-    use pi_core::{AbortSignal, Environment};
     #[cfg(feature = "provider")]
     use pi_provider_core::{ProviderCallContext, ProviderPluginContext};
 
