@@ -1212,6 +1212,7 @@ const KNOWN_SECRET_ENV_VARS: &[&str] = &[
     "AWS_BEARER_TOKEN_BEDROCK",
     "AZURE_OPENAI_API_KEY",
     "RADIUS_API_KEY",
+    "TYPESAFE_API_KEY",
     "COPILOT_GITHUB_TOKEN",
     "GITHUB_TOKEN",
     "GH_TOKEN",
@@ -1277,7 +1278,11 @@ where
 
     push_secret(webhook_secret);
     push_secret(api_key);
-    for env_key in KNOWN_SECRET_ENV_VARS {
+    for env_key in KNOWN_SECRET_ENV_VARS.iter().copied().chain(
+        pi_coding::catalog_credential_environment_variables()
+            .iter()
+            .map(String::as_str),
+    ) {
         if let Some(val) = get_env(env_key) {
             push_secret(Some(&val));
         }
@@ -3204,6 +3209,11 @@ mod tests {
             ("CUSTOM_GATEWAY_TOKEN", "gw-secret-6"),
             ("EXTRA_HEADER_SECRET", "hdr-secret-7"),
             ("NAMED_PROVIDER_KEY", "named-secret-8"),
+            ("TYPESAFE_API_KEY", "ts-secret-9"),
+            ("CEREBRAS_API_KEY", "csk-secret-10"),
+            ("NVIDIA_API_KEY", "nvapi-secret-11"),
+            ("FIREWORKS_API_KEY", "fw-secret-12"),
+            ("TOGETHER_API_KEY", "tog-secret-13"),
         ]);
 
         let secrets = collect_known_secrets_with_env(dir.path(), None, None, |key| {
@@ -3219,6 +3229,11 @@ mod tests {
             "gw-secret-6",
             "hdr-secret-7",
             "named-secret-8",
+            "ts-secret-9",
+            "csk-secret-10",
+            "nvapi-secret-11",
+            "fw-secret-12",
+            "tog-secret-13",
             "sk-inline-secret-value",
         ] {
             assert!(

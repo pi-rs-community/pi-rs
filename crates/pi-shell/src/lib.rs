@@ -550,6 +550,7 @@ async fn execute_launch_outcome(
     if launch.command_transport == CommandTransport::Argument {
         command.arg(&request.command);
     }
+    command.env_remove("PI_API_KEY_OVERRIDE");
     for (key, value) in environment {
         match value {
             Some(value) => command.env(key, value),
@@ -2921,5 +2922,47 @@ setInterval(() => {}, 60000);
             "SIGTERM-ignoring child process {stubborn_pid} survived shell cancellation!"
         );
         cleanup.0 = None;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn execute_strips_ambient_pi_api_key_override_from_child_shells() {
+        const CHILD_SENTINEL: &str = "PI_SHELL_SCRUB_TEST_CHILD";
+        if std::env::var_os(CHILD_SENTINEL).is_some() {
+            assert_eq!(
+                std::env::var("PI_API_KEY_OVERRIDE").as_deref(),
+                Ok("sk-ambient-parent-secret")
+            );
+            let directory = tempfile::tempdir().unwrap();
+            let (_, signal) = AbortHandle::new();
+            let result = execute(ShellRequest {
+                command: "printf '%s' \"${PI_API_KEY_OVERRIDE:-missing}\"".into(),
+                cwd: directory.path().into(),
+                timeout: None,
+                shell_path: None,
+                abort_signal: signal,
+                on_chunk: None,
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.exit_code, Some(0));
+            assert_eq!(result.output, "missing");
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::execute_strips_ambient_pi_api_key_override_from_child_shells")
+            .arg("--nocapture")
+            .env(CHILD_SENTINEL, "1")
+            .env("PI_API_KEY_OVERRIDE", "sk-ambient-parent-secret")
+            .output()
+            .expect("spawn child shell scrub test");
+        assert!(
+            output.status.success(),
+            "child shell scrub test failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::sync::Arc;
 
-pub use cli::scrub_api_key_override_env;
 use cli::{
     AuthCommand, Cli, CliCommand, JS_HOST_EXEC_GUARD_ENV, OutputMode,
     ensure_javascript_host_available, evaluate_noninteractive_project_trust,
@@ -16,11 +15,15 @@ use cli::{
     resolve_mux_js_host_exec_plan, resolve_project_trust_with_js_host, split_extension_flags,
     try_exec_js_host, try_forward_daemon_argv,
 };
+pub use cli::{
+    replace_scrubbed_api_key_override, scrub_api_key_override_env, set_scrubbed_api_key_override,
+};
 use commands::curator::CuratorDispatch;
 use modes::{
     CliMode, CliShutdown, InteractiveRequestReceivers, finish_run, input::resolve_input,
     rpc::RpcSignals, run_mode_with_shutdown,
 };
+pub use pi_coding::PI_API_KEY_OVERRIDE_ENV;
 use pi_coding::ProductSessionFactory;
 use pi_js_plugin::JsPluginHost;
 use pi_plugin::PresentationMode;

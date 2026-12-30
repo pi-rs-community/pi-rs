@@ -82,6 +82,7 @@ pub async fn capture(request: ShellCaptureRequest) -> Result<ShellCapture, Shell
     let cwd = std::fs::canonicalize(request.cwd)
         .map_err(|_| ShellError::InvalidCwd("Capture working directory is unavailable".into()))?;
     let mut command = Command::new(launch.configuration.executable);
+    command.env_remove("PI_API_KEY_OVERRIDE");
     command.args(launch.configuration.arguments);
     if launch.command_transport == CommandTransport::Argument {
         command.arg(&request.command);

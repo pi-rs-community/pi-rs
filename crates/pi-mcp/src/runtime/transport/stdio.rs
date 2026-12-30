@@ -221,6 +221,7 @@ impl StdioTransport {
         let mut command = Command::new(&self.command);
         command
             .args(&self.args)
+            .env_remove("PI_API_KEY_OVERRIDE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

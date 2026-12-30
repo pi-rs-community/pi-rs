@@ -340,3 +340,91 @@ test("detectNativeDaemonSubcommand consumes --permission-mode and --mcp-server v
     undefined,
   );
 });
+
+test("PiNodeHost scrubs process.env.PI_API_KEY_OVERRIDE before NAPI runPi and forwards captured override cleanly", async () => {
+  const prevOverride = process.env.PI_API_KEY_OVERRIDE;
+  try {
+    process.env.PI_API_KEY_OVERRIDE = "  sk-js-host-override-secret  ";
+    const setterCalls: Array<string | undefined> = [];
+    let seenRunPiOverride: string | undefined;
+    let envInsideRunPi: string | undefined = "sentinel";
+
+    const mockBinding: NativeBinding = {
+      setScrubbedApiKeyOverride: (value) => {
+        setterCalls.push(value);
+      },
+      runPi: async (_args, _callback, apiKeyOverride) => {
+        envInsideRunPi = process.env.PI_API_KEY_OVERRIDE;
+        seenRunPiOverride = apiKeyOverride;
+        return 0;
+      },
+    };
+
+    const host = new PiNodeHost({
+      arguments: ["attach", "sess-1", "--takeover"],
+      nativeBinding: mockBinding,
+    });
+    // Scrubbed synchronously on construction before NAPI loads.
+    assert.equal("PI_API_KEY_OVERRIDE" in process.env, false);
+
+    const code = await host.runWithExitCode();
+    assert.equal(code, 0);
+    assert.equal(envInsideRunPi, undefined);
+    assert.equal(seenRunPiOverride, "sk-js-host-override-secret");
+    assert.deepEqual(setterCalls, ["sk-js-host-override-secret", undefined]);
+
+    // Subsequent host instance without PI_API_KEY_OVERRIDE must not inherit the previous run's key.
+    let nextOverride: string | undefined = "unexpected";
+    const nextHost = new PiNodeHost({
+      arguments: ["attach", "sess-2", "--takeover"],
+      nativeBinding: {
+        runPi: async (_args, _cb, apiKeyOverride) => {
+          nextOverride = apiKeyOverride;
+          return 0;
+        },
+      },
+    });
+    assert.equal(await nextHost.runWithExitCode(), 0);
+    assert.equal(nextOverride, undefined);
+  } finally {
+    if (prevOverride === undefined) delete process.env.PI_API_KEY_OVERRIDE;
+    else process.env.PI_API_KEY_OVERRIDE = prevOverride;
+  }
+});
+
+test("PiNodeHost scrubs process.env.PI_API_KEY_OVERRIDE while re-attaching it only to delegated native binary env", async () => {
+  if (process.platform === "win32") return;
+
+  const dir = mkdtempSync(join(tmpdir(), "pi-node-scrub-spawn-"));
+  const envOut = join(dir, "captured-override.txt");
+  const fakeBin = join(dir, "fake-pi");
+  writeFileSync(
+    fakeBin,
+    `#!/bin/sh\nprintf '%s' "\${PI_API_KEY_OVERRIDE:-missing}" > "${envOut}"\nexit 0\n`,
+    "utf8",
+  );
+  chmodSync(fakeBin, 0o755);
+
+  const prevBin = process.env.PI_RS_NATIVE_BIN;
+  const prevOverride = process.env.PI_API_KEY_OVERRIDE;
+  process.env.PI_RS_NATIVE_BIN = fakeBin;
+  process.env.PI_API_KEY_OVERRIDE = "sk-delegated-native-secret";
+  try {
+    const host = new PiNodeHost({
+      arguments: ["daemon", "status"],
+    });
+    assert.equal("PI_API_KEY_OVERRIDE" in process.env, false);
+
+    const code = await host.runWithExitCode();
+    assert.equal(code, 0);
+    assert.equal("PI_API_KEY_OVERRIDE" in process.env, false);
+    const { readFileSync } = await import("node:fs");
+    assert.equal(readFileSync(envOut, "utf8"), "sk-delegated-native-secret");
+  } finally {
+    if (prevBin === undefined) delete process.env.PI_RS_NATIVE_BIN;
+    else process.env.PI_RS_NATIVE_BIN = prevBin;
+    if (prevOverride === undefined) delete process.env.PI_API_KEY_OVERRIDE;
+    else process.env.PI_API_KEY_OVERRIDE = prevOverride;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

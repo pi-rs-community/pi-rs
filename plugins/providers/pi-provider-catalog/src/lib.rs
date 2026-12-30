@@ -33,7 +33,7 @@ pub use config::{
 };
 pub use descriptors::{
     PROVIDER_DESCRIPTORS, ProviderDescriptor, auth_catalog_builtin_provider_ids,
-    builtin_provider_supports_oauth, provider_descriptor,
+    builtin_provider_supports_oauth, catalog_credential_environment_variables, provider_descriptor,
 };
 pub use dynamic::{
     DynamicProviderCandidate, DynamicProviderOverlay, DynamicProviderPreparation,

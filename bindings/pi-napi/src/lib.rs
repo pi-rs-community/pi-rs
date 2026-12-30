@@ -11,7 +11,6 @@ use napi::Status;
 use napi::bindgen_prelude::{Buffer, FnArgs, Promise};
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
-use pi_plugin::ToolUpdateSink;
 use pi_core::ToolUpdate;
 use pi_js_plugin::{
     ExtensionContextNotification, ExtensionContextQuery, ExtensionContextRequest,
@@ -22,6 +21,7 @@ use pi_js_plugin::{
     execute_context_notification, execute_context_query, execute_context_request,
     try_execute_sync_context_notification,
 };
+use pi_plugin::ToolUpdateSink;
 use serde_json::Value;
 
 #[derive(serde::Deserialize)]
@@ -641,11 +641,35 @@ impl JsPluginHost for NativePiHost {
     }
 }
 
+struct ScrubbedApiKeyOverrideGuard(Option<String>);
+
+impl Drop for ScrubbedApiKeyOverrideGuard {
+    fn drop(&mut self) {
+        pi_cli::set_scrubbed_api_key_override(self.0.take());
+    }
+}
+
+/// Populates or clears the scrubbed `PI_API_KEY_OVERRIDE` slot in `pi_cli` after the
+/// single-threaded JS host removes `process.env.PI_API_KEY_OVERRIDE` prior to loading NAPI.
+#[napi]
+pub fn set_scrubbed_api_key_override(api_key_override: Option<String>) {
+    pi_cli::set_scrubbed_api_key_override(api_key_override);
+}
+
 /// Starts the Rust CLI/TUI while Node owns JavaScript extension loading and
 /// callback execution. `arguments` matches `process.argv.slice(2)`.
 #[napi]
-pub async fn run_pi(arguments: Vec<String>, dispatch: DispatchFunction) -> napi::Result<i32> {
+pub async fn run_pi(
+    arguments: Vec<String>,
+    dispatch: DispatchFunction,
+    api_key_override: Option<String>,
+) -> napi::Result<i32> {
     dotenvy::dotenv().ok();
+    let _api_key_override_guard = api_key_override.map(|override_key| {
+        ScrubbedApiKeyOverrideGuard(pi_cli::replace_scrubbed_api_key_override(Some(
+            override_key,
+        )))
+    });
     let host = native_host(dispatch);
     // Match the 8 MiB main-thread stack used by the standalone binary so deeply
     // nested debug async futures (such as print-mode turns) cannot overflow
@@ -725,6 +749,11 @@ pub unsafe extern "C" fn pi_rs_native_main(
 ) -> std::ffi::c_int {
     let outcome = std::panic::catch_unwind(|| {
         dotenvy::dotenv().ok();
+        // SAFETY: `pi_rs_native_main` runs on the main thread before building the
+        // multi-threaded Tokio runtime or spawning any background worker threads.
+        unsafe {
+            pi_cli::scrub_api_key_override_env();
+        }
         let mut arguments = Vec::new();
         if argc > 1 && !argv.is_null() {
             for index in 1..argc {
@@ -785,5 +814,42 @@ pub unsafe extern "C" fn pi_rs_native_main(
             eprintln!("pi: fatal internal panic");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    #[test]
+    fn pi_rs_native_main_scrubs_api_key_override_from_process_environment() {
+        const CHILD_SENTINEL: &str = "PI_NAPI_SCRUB_TEST_CHILD";
+        if std::env::var_os(CHILD_SENTINEL).is_some() {
+            let arg0 = CString::new("pi").unwrap();
+            let arg1 = CString::new("--version").unwrap();
+            let argv = [arg0.as_ptr(), arg1.as_ptr()];
+            let code = unsafe { super::pi_rs_native_main(2, argv.as_ptr()) };
+            assert_eq!(code, 0);
+            assert!(
+                std::env::var_os(pi_cli::PI_API_KEY_OVERRIDE_ENV).is_none(),
+                "pi_rs_native_main must remove PI_API_KEY_OVERRIDE from OS environment"
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::pi_rs_native_main_scrubs_api_key_override_from_process_environment")
+            .arg("--nocapture")
+            .env(CHILD_SENTINEL, "1")
+            .env(pi_cli::PI_API_KEY_OVERRIDE_ENV, "sk-native-main-secret")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child test failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

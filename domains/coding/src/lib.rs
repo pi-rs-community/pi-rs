@@ -56,7 +56,7 @@ pub use pi_plugin_workspace::{
 pub use pi_provider_catalog::gateways::{gateway_definitions, kimi_oauth, meta_oauth, radius};
 pub use pi_provider_catalog::{
     ModelsPlugin, ModelsPluginOptions, auth_catalog_builtin_provider_ids, builtin_oauth_flow,
-    builtin_provider_supports_oauth,
+    builtin_provider_supports_oauth, catalog_credential_environment_variables,
 };
 pub use pi_session_store as session_store;
 pub use pi_session_store::jsonl as session_jsonl;

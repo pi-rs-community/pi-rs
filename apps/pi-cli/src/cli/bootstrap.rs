@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 use pi_js_plugin::package_manager::PackageManager as JsPackageManager;
 use pi_session::OpenedJournal;
@@ -10,7 +10,28 @@ use super::Cli;
 
 pub type AppConfig = pi_coding::Config;
 
-static SCRUBBED_API_KEY_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+static SCRUBBED_API_KEY_OVERRIDE: RwLock<Option<String>> = RwLock::new(None);
+
+fn normalize_api_key_override(api_key: Option<String>) -> Option<String> {
+    api_key
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty())
+}
+
+/// Replaces the in-memory scrubbed `PI_API_KEY_OVERRIDE` value and returns the previous value.
+pub fn replace_scrubbed_api_key_override(api_key: Option<String>) -> Option<String> {
+    let normalized = normalize_api_key_override(api_key);
+    let mut guard = SCRUBBED_API_KEY_OVERRIDE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::replace(&mut *guard, normalized)
+}
+
+/// Populates or clears the in-memory scrubbed `PI_API_KEY_OVERRIDE` value without mutating
+/// process-wide OS environment variables.
+pub fn set_scrubbed_api_key_override(api_key: Option<String>) {
+    let _ = replace_scrubbed_api_key_override(api_key);
+}
 
 /// Captures `PI_API_KEY_OVERRIDE` into process-local memory and removes it from the process
 /// environment so child shell/tool processes never inherit it.
@@ -18,23 +39,24 @@ static SCRUBBED_API_KEY_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
 /// # Safety
 /// Must be called on the main thread before spawning the Tokio runtime or any background threads.
 pub unsafe fn scrub_api_key_override_env() {
-    let captured = std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV)
-        .ok()
-        .map(|val| val.trim().to_owned())
-        .filter(|val| !val.is_empty());
+    let captured =
+        normalize_api_key_override(std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV).ok());
     // SAFETY: caller guarantees single-threaded startup before any worker threads exist.
     unsafe {
         std::env::remove_var(pi_coding::PI_API_KEY_OVERRIDE_ENV);
     }
-    let _ = SCRUBBED_API_KEY_OVERRIDE.set(captured);
+    set_scrubbed_api_key_override(captured);
 }
 
 pub(crate) fn current_api_key_override() -> Option<String> {
-    std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV)
-        .ok()
-        .map(|val| val.trim().to_owned())
-        .filter(|val| !val.is_empty())
-        .or_else(|| SCRUBBED_API_KEY_OVERRIDE.get().cloned().flatten())
+    normalize_api_key_override(std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV).ok()).or_else(
+        || {
+            SCRUBBED_API_KEY_OVERRIDE
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        },
+    )
 }
 
 pub struct PreparedSessionLaunch {
@@ -798,5 +820,37 @@ mod tests {
             detect_daemon_subcommand_index(&args(&["--mcp-server", "daemon", "hello"])),
             None
         );
+    }
+
+    #[test]
+    fn set_scrubbed_api_key_override_populates_resolve_app_config_without_ambient_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let previous = replace_scrubbed_api_key_override(Some("  sk-from-js-host  ".to_owned()));
+        struct ResetGuard(Option<String>);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                set_scrubbed_api_key_override(self.0.take());
+            }
+        }
+        let _reset = ResetGuard(previous);
+
+        assert!(std::env::var_os(pi_coding::PI_API_KEY_OVERRIDE_ENV).is_none());
+
+        let cli = Cli::try_parse_pi_from(vec![
+            "--agent-dir".to_owned(),
+            agent_dir.to_string_lossy().into_owned(),
+            "--cwd".to_owned(),
+            cwd.to_string_lossy().into_owned(),
+            "--provider".to_owned(),
+            "anthropic".to_owned(),
+        ])
+        .unwrap();
+        let config = resolve_app_config(&cli).unwrap();
+        assert_eq!(config.api_key.as_deref(), Some("sk-from-js-host"));
     }
 }

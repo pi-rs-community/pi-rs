@@ -182,3 +182,72 @@ pub fn auth_catalog_builtin_provider_ids() -> Vec<String> {
     ids.dedup();
     ids
 }
+
+/// Returns the sorted, deduplicated set of all built-in provider, cloud, and gateway
+/// credential environment-variable names recognized by `pi-provider-catalog`.
+pub fn catalog_credential_environment_variables() -> &'static [String] {
+    static ENV_VARS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ENV_VARS.get_or_init(|| {
+        let mut names: Vec<String> = PROVIDER_DESCRIPTORS
+            .iter()
+            .flat_map(|desc| desc.environment.iter().map(|(name, _)| (*name).to_owned()))
+            .collect();
+        names.extend(
+            crate::gateways::gateway_definitions()
+                .iter()
+                .flat_map(|def| def.environment.iter().cloned()),
+        );
+        for extra in [
+            "CLOUDFLARE_API_KEY",
+            "CLOUDFLARE_API_TOKEN",
+            "GOOGLE_API_KEY",
+            "GOOGLE_CLOUD_API_KEY",
+            "GOOGLE_CLOUD_ACCESS_TOKEN",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+        ] {
+            names.push(extra.to_owned());
+        }
+        names.sort();
+        names.dedup();
+        names
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_credential_environment_variables_covers_all_descriptors_and_gateways() {
+        let vars = catalog_credential_environment_variables();
+        for desc in PROVIDER_DESCRIPTORS {
+            for (env_name, _) in desc.environment {
+                assert!(
+                    vars.binary_search_by(|probe| probe.as_str().cmp(*env_name))
+                        .is_ok(),
+                    "missing descriptor env var `{env_name}` for provider `{}`",
+                    desc.id
+                );
+            }
+        }
+        for gateway in crate::gateways::gateway_definitions() {
+            for env_name in &gateway.environment {
+                assert!(
+                    vars.binary_search(env_name).is_ok(),
+                    "missing gateway env var `{env_name}` for gateway `{}`",
+                    gateway.id
+                );
+            }
+        }
+        for expected in ["TYPESAFE_API_KEY", "CEREBRAS_API_KEY", "NVIDIA_API_KEY"] {
+            assert!(
+                vars.binary_search_by(|probe| probe.as_str().cmp(expected))
+                    .is_ok(),
+                "expected `{expected}` in catalog credential env vars"
+            );
+        }
+    }
+}

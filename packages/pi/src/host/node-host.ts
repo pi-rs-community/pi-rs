@@ -55,6 +55,30 @@ const TOP_LEVEL_SHORT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
 
 const DAEMON_JS_HOST_ACTIONS: ReadonlySet<string> = new Set(["run", "start", "restart"]);
 
+function scrubProcessApiKeyOverride(): string | undefined {
+  const raw = process.env.PI_API_KEY_OVERRIDE;
+  if (raw !== undefined) {
+    delete process.env.PI_API_KEY_OVERRIDE;
+  }
+  const trimmed = raw?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : undefined;
+}
+
+// Scrub `PI_API_KEY_OVERRIDE` immediately on the main JS thread when `node-host` loads,
+// before `loadNativeBinding()` initializes NAPI/Tokio threads or any extension spawns children.
+let startupScrubbedApiKeyOverride = scrubProcessApiKeyOverride();
+
+function consumeScrubbedApiKeyOverride(): string | undefined {
+  const live = scrubProcessApiKeyOverride();
+  if (live !== undefined) {
+    startupScrubbedApiKeyOverride = undefined;
+    return live;
+  }
+  const captured = startupScrubbedApiKeyOverride;
+  startupScrubbedApiKeyOverride = undefined;
+  return captured;
+}
+
 export function detectNativeDaemonSubcommand(
   arguments_: readonly string[],
 ): NativeDaemonSubcommand | undefined {
@@ -223,10 +247,12 @@ export class PiNodeHost {
   readonly arguments: string[];
   readonly nativeBinding?: NativeBinding;
   private _extensionHost?: ExtensionHost;
+  #apiKeyOverride?: string;
   #emptyGeneration = 0;
   readonly #emptyGenerations = new Set<string>();
 
   constructor(options: PiNodeHostOptions = {}) {
+    this.#apiKeyOverride = consumeScrubbedApiKeyOverride();
     this.arguments = options.arguments ?? process.argv.slice(2);
     this._extensionHost = options.extensionHost;
     this.nativeBinding = options.nativeBinding;
@@ -345,14 +371,20 @@ export class PiNodeHost {
   }
 
   async runWithExitCode(): Promise<number> {
+    const apiKeyOverride = consumeScrubbedApiKeyOverride() ?? this.#apiKeyOverride;
+    this.#apiKeyOverride = apiKeyOverride;
     return withNodeHostEnvironment(this.arguments, async () => {
       const nativeSubcommand = detectNativeDaemonSubcommand(this.arguments);
       if (nativeSubcommand !== undefined && nativeSubcommand !== "attach") {
         const binary = resolveNativePiBinary(this.nativeBinding !== undefined);
         if (binary !== undefined) {
+          const childEnv =
+            apiKeyOverride !== undefined
+              ? { ...process.env, PI_API_KEY_OVERRIDE: apiKeyOverride }
+              : process.env;
           const spawned = spawnSync(binary, this.arguments, {
             stdio: "inherit",
-            env: process.env,
+            env: childEnv,
           });
           if (spawned.error) throw spawned.error;
           return spawned.status ?? 1;
@@ -362,15 +394,22 @@ export class PiNodeHost {
         if (process.argv[1]) {
           process.env.PI_CLI_SCRIPT_ENTRYPOINT = process.argv[1];
         }
+        let loadedBinding: NativeBinding | undefined;
         try {
-          const binding = this.nativeBinding ?? loadNativeBinding();
-          const code = await binding.runPi(this.arguments, async () => {
-            throw new Error(
-              `JavaScript ExtensionHost is disabled for native subcommand '${nativeSubcommand}'`,
-            );
-          });
+          loadedBinding = this.nativeBinding ?? loadNativeBinding();
+          loadedBinding.setScrubbedApiKeyOverride?.(apiKeyOverride);
+          const code = await loadedBinding.runPi(
+            this.arguments,
+            async () => {
+              throw new Error(
+                `JavaScript ExtensionHost is disabled for native subcommand '${nativeSubcommand}'`,
+              );
+            },
+            apiKeyOverride,
+          );
           return code ?? 0;
         } finally {
+          loadedBinding?.setScrubbedApiKeyOverride?.(undefined);
           if (previousEntrypoint === undefined) delete process.env.PI_CLI_SCRIPT_ENTRYPOINT;
           else process.env.PI_CLI_SCRIPT_ENTRYPOINT = previousEntrypoint;
         }
@@ -401,14 +440,20 @@ export class PiNodeHost {
       if (process.argv[1]) {
         process.env.PI_CLI_SCRIPT_ENTRYPOINT = process.argv[1];
       }
+      let loadedBinding: NativeBinding | undefined;
       try {
-        const binding = this.nativeBinding ?? loadNativeBinding();
-        setActiveNativeBinding(binding);
-        const code = await binding.runPi(this.arguments, (operation, context, hookBridge) =>
-          this.#dispatchOperation(operation, context, hookBridge),
+        loadedBinding = this.nativeBinding ?? loadNativeBinding();
+        loadedBinding.setScrubbedApiKeyOverride?.(apiKeyOverride);
+        setActiveNativeBinding(loadedBinding);
+        const code = await loadedBinding.runPi(
+          this.arguments,
+          (operation, context, hookBridge) =>
+            this.#dispatchOperation(operation, context, hookBridge),
+          apiKeyOverride,
         );
         return code ?? 0;
       } finally {
+        loadedBinding?.setScrubbedApiKeyOverride?.(undefined);
         setActiveNativeBinding(undefined);
         if (previousEntrypoint === undefined) delete process.env.PI_CLI_SCRIPT_ENTRYPOINT;
         else process.env.PI_CLI_SCRIPT_ENTRYPOINT = previousEntrypoint;

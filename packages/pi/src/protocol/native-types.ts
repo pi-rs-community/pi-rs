@@ -26,7 +26,9 @@ export interface NativeBinding {
       context?: NativeExtensionContext,
       hookBridge?: NativeHookBridge,
     ) => Promise<string>,
+    apiKeyOverride?: string,
   ): Promise<number | void>;
+  setScrubbedApiKeyOverride?(apiKeyOverride?: string): void;
   executeCodingTool?(
     cwd: string,
     toolName: string,
