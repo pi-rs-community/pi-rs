@@ -182,3 +182,66 @@ fn app_agent_event_reducer_streams_assistant_deltas_and_finalizes_turn() {
         other => panic!("expected finalized assistant item, got {other:?}"),
     }
 }
+
+#[test]
+fn app_reducers_stay_pure_in_memory_without_reading_git_or_writing_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dot_git = dir.path().join(".git");
+    std::fs::create_dir_all(&dot_git).expect("create .git");
+    std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/disk-branch\n").expect("write HEAD");
+    let blocker = dir.path().join("settings-blocker");
+    std::fs::write(&blocker, "not a directory").expect("write blocker");
+
+    let mut app = App::for_test();
+    app.session.cwd = dir.path().to_string_lossy().into_owned();
+    app.session.git_branch = Some("in-memory-branch".into());
+    app.host.agent_dir = Some(blocker);
+
+    let call_id = pi_core::ToolCallId::new("call-pure-1");
+    let raw_args = pi_core::json::parse_raw_value(br#"{"cmd":"status"}"#).expect("raw json");
+    app.apply_agent_event(AgentEvent::ToolExecutionStart {
+        tool_call_id: call_id.clone(),
+        tool_name: "bash".into(),
+        args: raw_args,
+    });
+    app.apply_agent_event(AgentEvent::ToolExecutionEnd {
+        tool_call_id: call_id,
+        tool_name: "bash".into(),
+        result: Arc::new(pi_core::ToolResult::text("ok")),
+        is_error: false,
+        duration_ms: Some(4),
+    });
+
+    app.apply_session_event(pi_session::AgentSessionEvent::BashExecutionStart {
+        id: "bash-pure-1".into(),
+        command: "git checkout disk-branch".into(),
+        exclude_from_context: false,
+    });
+    app.apply_session_event(pi_session::AgentSessionEvent::BashExecutionEnd {
+        id: "bash-pure-1".into(),
+        result: None,
+        error_message: None,
+    });
+    app.apply_session_event(pi_session::AgentSessionEvent::ThinkingLevelChanged {
+        level: pi_core::ThinkingLevel::Medium,
+    });
+
+    assert_eq!(
+        app.session.git_branch.as_deref(),
+        Some("in-memory-branch"),
+        "pure App reducers must not probe .git/HEAD on disk during event reduction"
+    );
+    assert!(
+        app.session.git_branch_dirty,
+        "reducer should mark git_branch_dirty for the outer host loop"
+    );
+    assert!(
+        !app.status.starts_with("Failed to save settings:")
+            && !app.status.starts_with("Failed to save setting:"),
+        "pure App reducers must never touch SettingsManager on disk"
+    );
+
+    assert!(app.refresh_git_branch_if_dirty());
+    assert_eq!(app.session.git_branch.as_deref(), Some("disk-branch"));
+    assert!(!app.session.git_branch_dirty);
+}

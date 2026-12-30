@@ -667,6 +667,7 @@ async fn run_loop(
                         }
                     }
                     app.sync_snapshot(&snapshot);
+                    app.refresh_git_branch_if_dirty();
                     let _ = drain_tui_effects_and_commands(
                         &mut app,
                         &session,

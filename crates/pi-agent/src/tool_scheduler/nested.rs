@@ -71,7 +71,7 @@ impl InvocationLifetimeInner {
 /// Only the invocation owner can keep task admission open. A retained executor
 /// cannot keep an invocation alive after preparation/execution settles unless
 /// ownership was explicitly transferred via `detach_for_background`.
-pub(super) struct InvocationLifetime {
+pub(crate) struct InvocationLifetime {
     inner: Arc<InvocationLifetimeInner>,
 }
 
