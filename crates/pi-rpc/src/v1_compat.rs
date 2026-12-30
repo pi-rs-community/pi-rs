@@ -10,8 +10,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use crate::schema::{
-    RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcPermissionDecision, RpcRequest,
-    RpcResponse, RpcStreamEvent, RpcWireError,
+    RpcCommand, RpcData, RpcErrorCode, RpcEventFrame, RpcRequest, RpcResponse, RpcStreamEvent,
+    RpcWireError,
 };
 
 /// Selects unified JSON-RPC 2.0 framing or legacy `--mode rpc` v1 compat.
@@ -77,36 +77,8 @@ pub fn v1_frame_to_v2_request(
                     "permission_response requires a non-empty string id",
                 )
             })?;
-        let decision = match obj.get("decision").and_then(Value::as_str) {
-            Some("allow_once" | "allowOnce") => RpcPermissionDecision::AllowOnce,
-            Some("allow_session" | "allowSession") => RpcPermissionDecision::AllowSession,
-            Some("allow_always" | "allowAlways") => RpcPermissionDecision::AllowAlways {
-                rule: obj
-                    .get("rule")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            },
-            Some("dismiss") => RpcPermissionDecision::Dismiss {
-                reason: obj
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            },
-            Some("revise") => RpcPermissionDecision::Revise {
-                instruction: obj
-                    .get("instruction")
-                    .or_else(|| obj.get("reason"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            },
-            _ => RpcPermissionDecision::Deny {
-                reason: obj
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-            },
-        };
+        let decision = crate::jsonrpc::parse_permission_response_value(&Value::Object(obj.clone()))
+            .map_err(|err| RpcWireError::new(RpcErrorCode::InvalidCommand, err.message))?;
         return Ok(RpcRequest {
             id: Arc::clone(&request_id),
             session_id,

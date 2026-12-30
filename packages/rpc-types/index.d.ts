@@ -293,8 +293,11 @@ export type SchemaClientMethod = {
   params: {
     images?: RpcImageContent[];
     message: string;
+    model?: string | null;
+    permissionMode?: RpcPermissionMode | null;
     sessionId?: string | null;
     streamingBehavior?: RpcStreamingBehavior | null;
+    thinkingLevel?: RpcThinkingLevel | null;
   };
 } | {
   method: "turn/steer";

@@ -690,7 +690,11 @@ async fn handle_ws_client_response(
                 }
             }
             let decision = match result {
-                Ok(ref val) => parse_permission_response_value(val),
+                Ok(ref val) => parse_permission_response_value(val).unwrap_or_else(|err| {
+                    RpcPermissionDecision::Deny {
+                        reason: Some(err.message),
+                    }
+                }),
                 Err(err) => RpcPermissionDecision::Deny {
                     reason: Some(err.message),
                 },

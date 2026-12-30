@@ -1294,3 +1294,122 @@ async fn session_list_uses_projected_summaries_without_reading_documents() {
     drop(writer);
     server_task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn jsonrpc_accepts_negative_integer_request_id() {
+    let (mut writer, mut lines, _bridge, _mgr, _session, server_task) =
+        spawn_test_jsonrpc_server(Vec::new(), None, None, 16 * 1024, 64 * 1024).await;
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": -1,
+            "method": "initialize",
+            "params": { "protocolVersion": CONTROL_PLANE_PROTOCOL_VERSION }
+        })
+        .to_string(),
+    )
+    .await;
+    let init_resp = next_json(&mut lines).await;
+    assert_eq!(init_resp["id"], json!(-1), "init response: {init_resp}");
+    assert!(
+        init_resp.get("result").is_some(),
+        "init must succeed: {init_resp}"
+    );
+
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": -7,
+            "method": "ping",
+            "params": { "ts": 12345 }
+        })
+        .to_string(),
+    )
+    .await;
+    let ping_resp = next_json(&mut lines).await;
+    assert_eq!(
+        ping_resp["id"],
+        json!(-7),
+        "negative id must round-trip: {ping_resp}"
+    );
+    assert_eq!(ping_resp["result"]["ts"], json!(12345));
+
+    drop(writer);
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stdio_jsonrpc_ping_includes_pong_true() {
+    let (mut writer, mut lines, _bridge, _mgr, _session, server_task) =
+        spawn_test_jsonrpc_server(Vec::new(), None, None, 16 * 1024, 64 * 1024).await;
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": CONTROL_PLANE_PROTOCOL_VERSION }
+        })
+        .to_string(),
+    )
+    .await;
+    let _ = next_json(&mut lines).await;
+
+    send_line(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "ping",
+            "params": { "ts": 999 }
+        })
+        .to_string(),
+    )
+    .await;
+    let ping_resp = next_json(&mut lines).await;
+    assert_eq!(ping_resp["id"], json!(2));
+    assert_eq!(
+        ping_resp["result"]["pong"],
+        json!(true),
+        "stdio ping must include pong: true matching daemon/ws mux: {ping_resp}"
+    );
+    assert_eq!(ping_resp["result"]["ts"], json!(999));
+    assert!(ping_resp["result"]["serverTs"].is_i64());
+
+    drop(writer);
+    server_task.await.unwrap().unwrap();
+}
+
+#[test]
+fn permission_response_revise_requires_non_empty_instruction() {
+    let err = pi_rpc::jsonrpc::parse_permission_response_value(&json!({ "action": "revise" }))
+        .expect_err("revise without instruction must return InvalidParams");
+    assert_eq!(
+        err.code,
+        pi_rpc::jsonrpc::JsonRpcErrorCode::InvalidParams.code()
+    );
+
+    let err_blank = pi_rpc::jsonrpc::parse_permission_response_value(&json!({
+        "decision": "revise",
+        "instruction": "   "
+    }))
+    .expect_err("revise with whitespace-only instruction must return InvalidParams");
+    assert_eq!(
+        err_blank.code,
+        pi_rpc::jsonrpc::JsonRpcErrorCode::InvalidParams.code()
+    );
+
+    let ok = pi_rpc::jsonrpc::parse_permission_response_value(&json!({
+        "action": "revise",
+        "instruction": "Use --dry-run first"
+    }))
+    .expect("revise with non-empty instruction must succeed");
+    assert_eq!(
+        ok,
+        pi_rpc::schema::RpcPermissionDecision::Revise {
+            instruction: "Use --dry-run first".to_owned(),
+        }
+    );
+}

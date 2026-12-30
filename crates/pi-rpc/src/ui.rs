@@ -203,26 +203,11 @@ impl RpcUiBridge {
         let Some(id) = value["id"].as_str() else {
             return true;
         };
-        let decision = match value["decision"].as_str() {
-            Some("allow_once" | "allowOnce") => RpcPermissionDecision::AllowOnce,
-            Some("allow_session" | "allowSession") => RpcPermissionDecision::AllowSession,
-            Some("allow_always" | "allowAlways") => RpcPermissionDecision::AllowAlways {
-                rule: value["rule"].as_str().map(ToOwned::to_owned),
-            },
-            Some("dismiss") => RpcPermissionDecision::Dismiss {
-                reason: value["reason"].as_str().map(ToOwned::to_owned),
-            },
-            Some("revise") => RpcPermissionDecision::Revise {
-                instruction: value["instruction"]
-                    .as_str()
-                    .or_else(|| value["reason"].as_str())
-                    .unwrap_or_default()
-                    .to_owned(),
-            },
-            _ => RpcPermissionDecision::Deny {
-                reason: value["reason"].as_str().map(ToOwned::to_owned),
-            },
-        };
+        let decision = parse_permission_response_value(value).unwrap_or_else(|err| {
+            RpcPermissionDecision::Deny {
+                reason: Some(err.message),
+            }
+        });
         self.answer_v2_permission_response(id, decision);
         true
     }
@@ -289,7 +274,11 @@ impl RpcUiBridge {
             .contains_key(key.as_ref());
         if has_perm {
             let decision = match result {
-                Ok(val) => parse_permission_response_value(&val),
+                Ok(val) => parse_permission_response_value(&val).unwrap_or_else(|err| {
+                    RpcPermissionDecision::Deny {
+                        reason: Some(err.message),
+                    }
+                }),
                 Err(err) => RpcPermissionDecision::Deny {
                     reason: Some(err.message),
                 },

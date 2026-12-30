@@ -113,6 +113,15 @@ pub enum RpcStreamingBehavior {
     FollowUp,
 }
 
+impl From<RpcStreamingBehavior> for pi_plugin::InputStreamingBehavior {
+    fn from(value: RpcStreamingBehavior) -> Self {
+        match value {
+            RpcStreamingBehavior::Steer => Self::Steer,
+            RpcStreamingBehavior::FollowUp => Self::FollowUp,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum RpcQueueMode {
     #[serde(rename = "all")]
@@ -138,6 +147,7 @@ pub enum RpcThinkingLevel {
     Low,
     Medium,
     High,
+    #[serde(alias = "x_high", alias = "xHigh")]
     Xhigh,
     Max,
 }
@@ -511,6 +521,60 @@ impl RpcCommand {
             Self::AddPermissionRule { .. } => "add_permission_rule",
             Self::RemovePermissionRule { .. } => "remove_permission_rule",
         }
+    }
+
+    /// Returns `true` if `cmd_type` is a valid single-session v1/v2 command `type` wire tag.
+    pub fn is_known_single_session_type(cmd_type: &str) -> bool {
+        matches!(
+            cmd_type,
+            "prompt"
+                | "steer"
+                | "follow_up"
+                | "abort"
+                | "suspend"
+                | "continue_suspended"
+                | "continue_stopped"
+                | "clear_queue"
+                | "new_session"
+                | "get_state"
+                | "set_model"
+                | "cycle_model"
+                | "get_available_models"
+                | "set_thinking_level"
+                | "cycle_thinking_level"
+                | "get_available_thinking_levels"
+                | "set_steering_mode"
+                | "set_follow_up_mode"
+                | "compact"
+                | "set_auto_compaction"
+                | "set_auto_retry"
+                | "abort_retry"
+                | "bash"
+                | "abort_bash"
+                | "get_session_stats"
+                | "get_session_inspect"
+                | "export_html"
+                | "switch_session"
+                | "fork"
+                | "clone"
+                | "get_fork_messages"
+                | "get_entries"
+                | "get_runs"
+                | "get_tree"
+                | "navigate_tree"
+                | "set_label"
+                | "get_last_assistant_text"
+                | "set_session_name"
+                | "get_messages"
+                | "get_commands"
+                | "resume_interrupted"
+                | "abandon_interrupted"
+                | "get_permission_mode"
+                | "set_permission_mode"
+                | "get_permission_rules"
+                | "add_permission_rule"
+                | "remove_permission_rule"
+        )
     }
 }
 

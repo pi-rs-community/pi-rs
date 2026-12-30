@@ -1,7 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "JsonRpcProtocolSchema",
-  "description": "Root schema exported to `specs/jsonrpc-v1.schema.json` and `packages/rpc-types/index.d.ts`.",
   "type": "object",
   "properties": {
     "jsonrpcVersion": {
@@ -89,8 +88,7 @@
         },
         {
           "type": "integer",
-          "format": "uint64",
-          "minimum": 0
+          "format": "int64"
         }
       ]
     },
@@ -1400,6 +1398,32 @@
                   "anyOf": [
                     {
                       "$ref": "#/$defs/RpcStreamingBehavior"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "model": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "thinkingLevel": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RpcThinkingLevel"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "permissionMode": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RpcPermissionMode"
                     },
                     {
                       "type": "null"
@@ -3167,13 +3191,6 @@
         "followUp"
       ]
     },
-    "RpcQueueMode": {
-      "type": "string",
-      "enum": [
-        "all",
-        "one-at-a-time"
-      ]
-    },
     "RpcThinkingLevel": {
       "type": "string",
       "enum": [
@@ -3195,6 +3212,13 @@
         "auto",
         "dontAsk",
         "bypass"
+      ]
+    },
+    "RpcQueueMode": {
+      "type": "string",
+      "enum": [
+        "all",
+        "one-at-a-time"
       ]
     },
     "RpcPermissionRuleBucket": {

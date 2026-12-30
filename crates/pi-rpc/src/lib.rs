@@ -7,6 +7,7 @@
 #![warn(unreachable_pub)]
 
 pub mod codegen;
+mod connection;
 mod events;
 pub mod json_wire;
 pub mod jsonrpc;
