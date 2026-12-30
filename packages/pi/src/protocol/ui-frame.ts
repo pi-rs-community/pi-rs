@@ -327,25 +327,108 @@ export interface UiSnapshot {
   presentationPreferences?: PresentationPreferences;
 }
 
+function expectFiniteNumber(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Invalid ${label}: expected finite number`);
+  }
+  return value;
+}
+
+function expectOptionalArray<T>(value: unknown, label: string): T[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error(`Invalid ${label}: expected array`);
+  }
+  return value as T[];
+}
+
+const MOUSE_EVENT_TYPES = new Set<string>(["press", "release", "move", "drag", "click", "wheel"]);
+const MOUSE_BUTTONS = new Set<string>(["left", "middle", "right", "none"]);
+
+function parseUiMouseEvent(value: unknown): UiMouseEvent {
+  const obj = expectRecord(value, "uiMouseEvent");
+  if (typeof obj.type !== "string" || !MOUSE_EVENT_TYPES.has(obj.type)) {
+    throw new Error("Invalid uiMouseEvent.type");
+  }
+  if (typeof obj.button !== "string" || !MOUSE_BUTTONS.has(obj.button)) {
+    throw new Error("Invalid uiMouseEvent.button");
+  }
+  if (obj.wheelDelta !== undefined && obj.wheelDelta !== null) {
+    expectFiniteNumber(obj.wheelDelta, "uiMouseEvent.wheelDelta");
+  }
+  if (obj.clickCount !== undefined && obj.clickCount !== null) {
+    expectFiniteNumber(obj.clickCount, "uiMouseEvent.clickCount");
+  }
+  return {
+    type: obj.type as UiMouseEvent["type"],
+    button: obj.button as UiMouseEvent["button"],
+    x: expectFiniteNumber(obj.x, "uiMouseEvent.x"),
+    y: expectFiniteNumber(obj.y, "uiMouseEvent.y"),
+    screenX: expectFiniteNumber(obj.screenX, "uiMouseEvent.screenX"),
+    screenY: expectFiniteNumber(obj.screenY, "uiMouseEvent.screenY"),
+    width: expectFiniteNumber(obj.width, "uiMouseEvent.width"),
+    height: expectFiniteNumber(obj.height, "uiMouseEvent.height"),
+    shift: expectBoolean(obj.shift, "uiMouseEvent.shift"),
+    alt: expectBoolean(obj.alt, "uiMouseEvent.alt"),
+    ctrl: expectBoolean(obj.ctrl, "uiMouseEvent.ctrl"),
+    ...(obj.wheelDelta !== undefined ? { wheelDelta: obj.wheelDelta as number | null } : {}),
+    ...(obj.clickCount !== undefined ? { clickCount: obj.clickCount as number | null } : {}),
+  };
+}
+
+function parseUiInteraction(value: unknown): UiInteraction {
+  const inner = expectRecord(value, "uiInteraction");
+  switch (inner.type) {
+    case "change":
+    case "submit":
+      return {
+        type: inner.type,
+        ...(inner.value !== undefined ? { value: inner.value } : {}),
+      };
+    case "activate":
+    case "cancel":
+      return { type: inner.type };
+    case "shortcut":
+      return { type: "shortcut", key: expectString(inner.key, "shortcut.key") };
+    case "customInput":
+      return { type: "customInput", data: expectString(inner.data, "customInput.data") };
+    case "customMouse":
+      if (inner.target !== undefined && inner.target !== null) {
+        expectInt(inner.target, "customMouse.target");
+      }
+      return {
+        type: "customMouse",
+        id: expectFiniteNumber(inner.id, "customMouse.id"),
+        instanceId: expectString(inner.instanceId, "customMouse.instanceId"),
+        ...(inner.target !== undefined ? { target: inner.target as number | null } : {}),
+        event: parseUiMouseEvent(inner.event),
+      };
+    default:
+      throw new Error(`Invalid uiInteraction.type: ${String(inner.type)}`);
+  }
+}
+
 /** Lightweight O(1) structural guard for Rust-originated `UiSnapshot` frames. */
 export const uiSnapshotSchema = createGuard<UiSnapshot>((value) => {
   const obj = expectRecord(value, "uiSnapshot");
-  if (typeof obj.columns !== "number" || typeof obj.rows !== "number") {
-    throw new Error("Invalid uiSnapshot dimensions");
-  }
+  const columns = expectFiniteNumber(obj.columns, "uiSnapshot.columns");
+  const rows = expectFiniteNumber(obj.rows, "uiSnapshot.rows");
   const prefs = obj.presentationPreferences !== undefined
     ? presentationPreferencesSchema.parse(obj.presentationPreferences)
     : undefined;
   return {
-    columns: obj.columns,
-    rows: obj.rows,
+    columns,
+    rows,
     editorText: expectString(obj.editorText, "uiSnapshot.editorText"),
     toolsExpanded: expectBoolean(obj.toolsExpanded, "uiSnapshot.toolsExpanded"),
     isRunning: obj.isRunning === undefined ? false : expectBoolean(obj.isRunning, "uiSnapshot.isRunning"),
-    transcript: Array.isArray(obj.transcript) ? (obj.transcript as UiSnapshot["transcript"]) : [],
-    transcriptWidth: typeof obj.transcriptWidth === "number" ? obj.transcriptWidth : 0,
-    areas: Array.isArray(obj.areas) ? (obj.areas as UiSnapshot["areas"]) : [],
-    regions: Array.isArray(obj.regions) ? (obj.regions as UiSnapshot["regions"]) : [],
+    transcript: expectOptionalArray(obj.transcript, "uiSnapshot.transcript"),
+    transcriptWidth:
+      obj.transcriptWidth === undefined
+        ? 0
+        : expectFiniteNumber(obj.transcriptWidth, "uiSnapshot.transcriptWidth"),
+    areas: expectOptionalArray(obj.areas, "uiSnapshot.areas"),
+    regions: expectOptionalArray(obj.regions, "uiSnapshot.regions"),
     ...(prefs !== undefined ? { presentationPreferences: prefs } : {}),
   };
 });
@@ -414,29 +497,27 @@ export const uiEventSchema = createGuard<UiEvent>((value) => {
       return { type: "closed" };
     case "refresh":
       return { type: "refresh", snapshot: uiSnapshotSchema.parse(obj.snapshot) };
-    case "hostResult":
-      if (typeof obj.id !== "number") throw new Error("Invalid hostResult.id");
+    case "hostResult": {
+      const id = expectFiniteNumber(obj.id, "hostResult.id");
       if (obj.result !== null && typeof obj.result !== "string") throw new Error("Invalid hostResult.result");
       if (obj.error !== null && typeof obj.error !== "string") throw new Error("Invalid hostResult.error");
       return {
         type: "hostResult",
-        id: obj.id,
+        id,
         result: obj.result,
         error: obj.error,
         snapshot: uiSnapshotSchema.parse(obj.snapshot),
       };
-    case "interaction": {
-      const inner = expectRecord(obj.event, "uiInteraction");
-      if (typeof inner.type !== "string") throw new Error("Invalid uiInteraction.type");
+    }
+    case "interaction":
       return {
         type: "interaction",
         regionId: expectString(obj.regionId, "interaction.regionId"),
         nodeId: expectString(obj.nodeId, "interaction.nodeId"),
         revision: expectInt(obj.revision, "interaction.revision"),
-        event: inner as UiInteraction,
+        event: parseUiInteraction(obj.event),
         snapshot: uiSnapshotSchema.parse(obj.snapshot),
       };
-    }
     default:
       throw new Error(`Invalid uiEvent.type: ${String(obj.type)}`);
   }

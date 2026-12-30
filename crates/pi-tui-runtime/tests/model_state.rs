@@ -245,3 +245,64 @@ fn app_reducers_stay_pure_in_memory_without_reading_git_or_writing_settings() {
     assert_eq!(app.session.git_branch.as_deref(), Some("disk-branch"));
     assert!(!app.session.git_branch_dirty);
 }
+
+#[test]
+fn agent_settled_flushes_debounced_git_branch_dirty_within_two_second_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dot_git = dir.path().join(".git");
+    std::fs::create_dir_all(&dot_git).expect("create .git");
+    let head_path = dot_git.join("HEAD");
+    std::fs::write(&head_path, "ref: refs/heads/main\n").expect("write initial HEAD");
+
+    let mut app = App::for_test();
+    app.session.cwd = dir.path().to_string_lossy().into_owned();
+
+    // First tool execution refreshes immediately and starts the 2s mid-turn debounce window.
+    let call_1 = pi_core::ToolCallId::new("call-branch-1");
+    let raw_args = pi_core::json::parse_raw_value(br#"{"cmd":"git status"}"#).expect("raw json");
+    app.apply_agent_event(AgentEvent::ToolExecutionStart {
+        tool_call_id: call_1.clone(),
+        tool_name: "bash".into(),
+        args: raw_args.clone(),
+    });
+    app.apply_agent_event(AgentEvent::ToolExecutionEnd {
+        tool_call_id: call_1,
+        tool_name: "bash".into(),
+        result: Arc::new(pi_core::ToolResult::text("on main")),
+        is_error: false,
+        duration_ms: Some(2),
+    });
+    assert!(app.refresh_git_branch_if_dirty());
+    assert_eq!(app.session.git_branch.as_deref(), Some("main"));
+
+    // Second tool switches branch well within the 2s window, then the turn settles immediately.
+    std::fs::write(&head_path, "ref: refs/heads/feat/sub-2s-switch\n").expect("switch HEAD");
+    let call_2 = pi_core::ToolCallId::new("call-branch-2");
+    app.apply_agent_event(AgentEvent::ToolExecutionStart {
+        tool_call_id: call_2.clone(),
+        tool_name: "bash".into(),
+        args: raw_args,
+    });
+    app.apply_agent_event(AgentEvent::ToolExecutionEnd {
+        tool_call_id: call_2,
+        tool_name: "bash".into(),
+        result: Arc::new(pi_core::ToolResult::text("switched branch")),
+        is_error: false,
+        duration_ms: Some(2),
+    });
+    // Mid-turn refresh stays debounced (<2s):
+    assert!(!app.refresh_git_branch_if_dirty());
+    assert!(app.session.git_branch_dirty);
+
+    // Once the turn settles (`AgentSettled`), the outer loop's `refresh_git_branch_if_dirty` MUST flush!
+    app.apply_session_event(pi_session::AgentSessionEvent::AgentSettled { aborted: false });
+    assert!(
+        app.refresh_git_branch_if_dirty(),
+        "AgentSettled must allow immediate flush of pending git_branch_dirty"
+    );
+    assert_eq!(
+        app.session.git_branch.as_deref(),
+        Some("feat/sub-2s-switch")
+    );
+    assert!(!app.session.git_branch_dirty);
+}

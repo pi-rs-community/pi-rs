@@ -4229,3 +4229,120 @@ async fn ws_mux_session_list_returns_12_field_superset_filters_and_redacts_backg
     interactive.shutdown_all().await;
     runner.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn ipc_bare_session_list_returns_12_field_superset_matching_ws_mux() {
+    use pi_channel_sdk::{ChannelPluginDriver, ChannelPluginFactory, PrepareContext};
+    use pi_daemon::{
+        CreateInteractiveSessionRequest, DaemonRuntime, DaemonRuntimeConfig, DaemonSessionHost,
+        DaemonStore, InteractiveSessionManager, PrivateDaemonDir,
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let mut cfg = daemon_config(&repo_dir, &agent_dir);
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let runner = Arc::new(DaemonSessionRunner::new(cfg, store.clone()).unwrap());
+    let interactive =
+        Arc::new(InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner), None).unwrap());
+    let created = interactive
+        .create_session(CreateInteractiveSessionRequest {
+            cwd: repo_dir.clone(),
+            ..CreateInteractiveSessionRequest::default()
+        })
+        .await
+        .unwrap();
+    let created_id = created.session_id().to_owned();
+
+    let driver = Arc::new(
+        ChannelPluginDriver::prepare(
+            &PrepareContext::default(),
+            Vec::<ChannelPluginFactory>::new(),
+        )
+        .unwrap(),
+    );
+    let bound = DaemonRuntime::bind_with_dir(
+        daemon_dir,
+        store,
+        driver,
+        Arc::clone(&runner) as Arc<dyn DaemonSessionHost>,
+        None,
+        DaemonRuntimeConfig {
+            interactive_sessions: Some(Arc::clone(&interactive)),
+            ..DaemonRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+    let sock_path = bound.socket_path().to_path_buf();
+    let spawned = bound.spawn();
+
+    let stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    let (rd, mut wr) = stream.into_split();
+    let mut lines = BufReader::new(rd).lines();
+
+    let init_line = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        })
+    );
+    wr.write_all(init_line.as_bytes()).await.unwrap();
+    let init_resp: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(init_resp["id"], 1);
+
+    let list_line = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "bare-ipc-list",
+            "method": "session/list",
+            "params": {}
+        })
+    );
+    wr.write_all(list_line.as_bytes()).await.unwrap();
+    let list_resp: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    let sessions = list_resp["result"]["sessions"].as_array().unwrap();
+    let row = sessions
+        .iter()
+        .find(|s| s["sessionId"] == created_id)
+        .expect("interactive session must appear in bare IPC session/list");
+    for required_key in [
+        "sessionId",
+        "name",
+        "title",
+        "firstUserMessage",
+        "cwd",
+        "workspacePreset",
+        "isIdle",
+        "isRunning",
+        "activeSubscribers",
+        "pendingApprovals",
+        "updatedAtMs",
+        "profile",
+    ] {
+        assert!(
+            row.get(required_key).is_some(),
+            "daemon.sock bare session/list row missing `{required_key}`: {row}"
+        );
+    }
+
+    drop(wr);
+    interactive.shutdown_all().await;
+    spawned.stop_and_join().await.unwrap();
+}

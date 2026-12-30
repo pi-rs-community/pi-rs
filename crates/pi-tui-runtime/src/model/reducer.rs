@@ -75,6 +75,9 @@ impl App {
                 }
                 self.session.is_running = false;
                 self.session.is_suspending = false;
+                if self.session.git_branch_dirty {
+                    self.session.last_git_branch_refresh = None;
+                }
                 let settled_run_id = event_run_id.or(self.session.active_run_id.take());
                 let settled_run = settled_run_id.as_deref().and_then(|rid| {
                     synced_runs

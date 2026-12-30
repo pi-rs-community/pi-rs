@@ -368,9 +368,82 @@ impl<'a> DaemonJsonRpcMux<'a> {
                     transport.transport_trust(),
                     transport.runtime_mode(),
                 );
-                dispatcher
+                let mut outcome = dispatcher
                     .dispatch_interactive_request(method, params)
-                    .await
+                    .await;
+                if let TransportContext::LocalIpc {
+                    background_host: Some(host),
+                } = transport
+                    && profile.is_none()
+                    && self.interactive.daemon_runner().is_none()
+                    && let Some(Ok(ref mut payload)) = outcome
+                {
+                    let include_stats = params
+                        .get("includeStats")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let now_ms = pi_core::time::unix_timestamp_ms();
+                    if let Ok(bg_list) = host.list_sessions(now_ms).await
+                        && let Some(arr) = payload.get_mut("sessions").and_then(Value::as_array_mut)
+                    {
+                        for bg in bg_list {
+                            if arr.iter().any(|s| s["sessionId"] == bg.session_id) {
+                                continue;
+                            }
+                            let cwd = bg
+                                .worktree_path
+                                .as_deref()
+                                .unwrap_or(bg.cwd.as_path())
+                                .to_string_lossy()
+                                .into_owned();
+                            let mut obj = json!({
+                                "sessionId": bg.session_id,
+                                "name": Value::Null,
+                                "title": Value::Null,
+                                "firstUserMessage": Value::Null,
+                                "cwd": cwd,
+                                "workspacePreset": bg.workspace,
+                                "isIdle": !bg.is_running,
+                                "isRunning": bg.is_running,
+                                "activeSubscribers": 0,
+                                "pendingApprovals": bg.pending_approvals,
+                                "updatedAtMs": bg.updated_at_ms,
+                                "profile": "background",
+                            });
+                            if include_stats {
+                                obj["messageCount"] = Value::Null;
+                                obj["sizeBytes"] = Value::Null;
+                                obj["storageKind"] = json!("jsonl");
+                                obj["isWorktree"] = json!(bg.worktree_path.is_some());
+                            }
+                            arr.push(obj);
+                        }
+                        arr.sort_by(|a, b| {
+                            b["isRunning"]
+                                .as_bool()
+                                .unwrap_or(false)
+                                .cmp(&a["isRunning"].as_bool().unwrap_or(false))
+                                .then_with(|| {
+                                    b["updatedAtMs"]
+                                        .as_i64()
+                                        .unwrap_or(0)
+                                        .cmp(&a["updatedAtMs"].as_i64().unwrap_or(0))
+                                })
+                                .then_with(|| {
+                                    a["sessionId"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .cmp(b["sessionId"].as_str().unwrap_or(""))
+                                })
+                        });
+                        if let Some(max) = params.get("limit").and_then(Value::as_u64)
+                            && max > 0
+                        {
+                            arr.truncate(max as usize);
+                        }
+                    }
+                }
+                outcome
             }
             "session/getSummary"
             | "session/getHistory"

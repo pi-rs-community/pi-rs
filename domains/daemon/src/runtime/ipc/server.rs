@@ -301,26 +301,14 @@ async fn dispatch_jsonrpc_ipc_request(
             | "tree/clone"
     ) {
         if let Some(ref mgr) = interactive_manager(state) {
-            // Preserve legacy fallback uniting background + interactive sessions when bare `{}` `session/list` is sent over local IPC
-            let is_bare_session_list = method == "session/list"
-                && params.get("profile").is_none()
-                && !params
-                    .get("includeStats")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                && params.get("workspaces").is_none()
-                && params.get("cwd").is_none()
-                && params.get("limit").is_none();
-            if !is_bare_session_list {
-                let transport = TransportContext::LocalIpc {
-                    background_host: Some(&state.host),
-                };
-                if let Some(res) = DaemonJsonRpcMux::new(mgr)
-                    .dispatch_catalog_method(&transport, method, params)
-                    .await
-                {
-                    return res;
-                }
+            let transport = TransportContext::LocalIpc {
+                background_host: Some(&state.host),
+            };
+            if let Some(res) = DaemonJsonRpcMux::new(mgr)
+                .dispatch_catalog_method(&transport, method, params)
+                .await
+            {
+                return res;
             }
         } else if method != "session/list" {
             return Err(JsonRpcError::new(

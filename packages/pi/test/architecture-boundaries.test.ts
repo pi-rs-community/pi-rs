@@ -333,6 +333,84 @@ test("protocol presentation and ui-frame guards stay zero-zod and reject malform
     uiSnapshotSchema.safeParse({ revision: -1 }).success,
     false,
   );
+  const validSnapshot = {
+    columns: 80,
+    rows: 24,
+    editorText: "",
+    toolsExpanded: false,
+    isRunning: false,
+    transcript: [],
+    transcriptWidth: 80,
+    areas: [],
+    regions: [],
+  };
+  assert.equal(uiSnapshotSchema.safeParse(validSnapshot).success, true);
+  assert.equal(
+    uiSnapshotSchema.safeParse({ ...validSnapshot, columns: Number.NaN }).success,
+    false,
+  );
+  assert.equal(
+    uiSnapshotSchema.safeParse({ ...validSnapshot, rows: Number.POSITIVE_INFINITY }).success,
+    false,
+  );
+  assert.equal(
+    uiSnapshotSchema.safeParse({ ...validSnapshot, transcriptWidth: Number.NaN }).success,
+    false,
+  );
+  assert.equal(
+    uiSnapshotSchema.safeParse({ ...validSnapshot, transcript: "not-an-array" }).success,
+    false,
+  );
+  assert.equal(
+    uiSnapshotSchema.safeParse({
+      ...validSnapshot,
+      presentationPreferences: { density: null },
+    }).success,
+    false,
+  );
   assert.equal(uiEventSchema.safeParse({ type: "closed" }).success, true);
   assert.equal(uiEventSchema.safeParse({ type: "viewport" }).success, false);
+  assert.equal(
+    uiEventSchema.safeParse({
+      type: "hostResult",
+      id: Number.NaN,
+      result: "ok",
+      error: null,
+      snapshot: validSnapshot,
+    }).success,
+    false,
+  );
+  assert.equal(
+    uiEventSchema.safeParse({
+      type: "interaction",
+      regionId: "r1",
+      nodeId: "n1",
+      revision: 1,
+      event: { type: "unknownInteraction" },
+      snapshot: validSnapshot,
+    }).success,
+    false,
+  );
+  assert.equal(
+    uiEventSchema.safeParse({
+      type: "interaction",
+      regionId: "r1",
+      nodeId: "n1",
+      revision: 1,
+      event: { type: "shortcut" },
+      snapshot: validSnapshot,
+    }).success,
+    false,
+  );
+  assert.equal(
+    uiEventSchema.safeParse({
+      type: "interaction",
+      regionId: "r1",
+      nodeId: "n1",
+      revision: 1,
+      event: { type: "shortcut", key: "ctrl+p" },
+      snapshot: validSnapshot,
+    }).success,
+    true,
+  );
 });

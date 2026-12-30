@@ -364,8 +364,8 @@ export const presentationSchema = createGuard<Presentation>((value) => {
 /** Lightweight O(1) structural guard for Rust-originated `PresentationPreferences`. */
 export const presentationPreferencesSchema = createGuard<PresentationPreferences>((value) => {
   const obj = expectRecord(value, "presentationPreferences");
-  const density = obj.density ?? "comfortable";
-  const iconSet = obj.iconSet ?? "unicode";
+  const density = obj.density === undefined ? "comfortable" : obj.density;
+  const iconSet = obj.iconSet === undefined ? "unicode" : obj.iconSet;
   if (density !== "compact" && density !== "comfortable") throw new Error("Invalid density");
   if (iconSet !== "unicode" && iconSet !== "ascii" && iconSet !== "nerd") throw new Error("Invalid iconSet");
   return { density, iconSet };
