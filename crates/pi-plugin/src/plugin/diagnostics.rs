@@ -2,8 +2,10 @@
 
 use crate::{AgentHook, PluginContextError, PluginId, SessionHook};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
+
+pub const MAX_PLUGIN_DIAGNOSTICS: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
@@ -74,7 +76,7 @@ pub type PluginDiagnosticObserver = Arc<dyn Fn(&PluginDiagnostic) + Send + Sync>
 
 #[derive(Default)]
 struct DiagnosticState {
-    diagnostics: Vec<PluginDiagnostic>,
+    diagnostics: VecDeque<PluginDiagnostic>,
     observers: BTreeMap<u64, PluginDiagnosticObserver>,
     next_id: u64,
 }
@@ -186,7 +188,10 @@ impl PluginDiagnosticSink {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.diagnostics.push(diagnostic.clone());
+            while state.diagnostics.len() >= MAX_PLUGIN_DIAGNOSTICS {
+                state.diagnostics.pop_front();
+            }
+            state.diagnostics.push_back(diagnostic.clone());
             state.observers.values().cloned().collect::<Vec<_>>()
         };
         // Observers may query diagnostics or publish session events. Never retain
@@ -202,7 +207,9 @@ impl PluginDiagnosticSink {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .diagnostics
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn take(&self) -> Vec<PluginDiagnostic> {
@@ -213,6 +220,8 @@ impl PluginDiagnosticSink {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .diagnostics,
         )
+        .into_iter()
+        .collect()
     }
 }
 
@@ -319,5 +328,22 @@ mod tests {
                 diagnostic
             );
         }
+    }
+
+    #[test]
+    fn diagnostic_sink_caps_retained_entries_at_512() {
+        let sink = PluginDiagnosticSink::default();
+        for idx in 0..600 {
+            sink.record(
+                PluginId::new("noisy"),
+                "background_poll",
+                Some(1),
+                format!("diag-{idx}"),
+            );
+        }
+        let snap = sink.snapshot();
+        assert_eq!(snap.len(), 512);
+        assert_eq!(snap.first().unwrap().message, "diag-88");
+        assert_eq!(snap.last().unwrap().message, "diag-599");
     }
 }

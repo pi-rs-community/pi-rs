@@ -75,28 +75,54 @@ NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 "#;
 
+const MAX_ORPHAN_PRUNE_SESSIONS: usize = 1_024;
+
+#[derive(Debug, Default)]
+struct OrphanPruneState {
+    set: HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
 /// Tracks sessions whose replay directory has already been verified clean on settlement,
 /// avoiding redundant filesystem checks on every subsequent turn when codemode was not invoked.
 #[derive(Debug, Default, Clone)]
 struct OrphanPruneTracker {
-    clean_sessions: Arc<Mutex<HashSet<String>>>,
+    clean_sessions: Arc<Mutex<OrphanPruneState>>,
 }
 
 impl OrphanPruneTracker {
     fn mark_dirty(&self, session_id: &str) {
         if !session_id.is_empty() {
-            self.clean_sessions
+            let mut guard = self
+                .clean_sessions
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(session_id);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.set.remove(session_id) {
+                guard.order.retain(|existing| existing != session_id);
+            }
         }
     }
 
     fn should_prune_and_mark_clean(&self, session_id: &str) -> bool {
-        self.clean_sessions
+        let mut guard = self
+            .clean_sessions
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session_id.to_owned())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.set.contains(session_id) {
+            guard.order.retain(|existing| existing != session_id);
+            guard.order.push_back(session_id.to_owned());
+            return false;
+        }
+        while guard.set.len() >= MAX_ORPHAN_PRUNE_SESSIONS {
+            if let Some(evicted) = guard.order.pop_front() {
+                guard.set.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        guard.set.insert(session_id.to_owned());
+        guard.order.push_back(session_id.to_owned());
+        true
     }
 }
 
@@ -1111,8 +1137,14 @@ async fn run(
                             deadline = Some(Instant::now() + cap);
                         }
                         // Create and attach the real-time log file.
-                        let (log_file, log_path) = output::create_background_log_file()
-                            .map_err(|error| ToolError::Execution(format!("failed to create codemode log file: {error}")))?;
+                        let temp_scope = context.temp_artifact_scope();
+                        let (log_file, log_path) =
+                            output::create_background_log_file_in_scope(temp_scope.as_ref())
+                                .map_err(|error| {
+                                    ToolError::Execution(format!(
+                                        "failed to create codemode log file: {error}"
+                                    ))
+                                })?;
                         let preamble = format_calls_log_preamble(&calls);
                         let initial_text = {
                             let mut out = output
@@ -1315,14 +1347,16 @@ async fn run(
         };
         format!("{error}\n\n{summary}")
     });
+    let temp_scope = context.temp_artifact_scope();
     let output = output
         .lock()
         .map_err(|_| ToolError::Execution("Output state unavailable".into()))?;
-    let (content, full_output_path) = output.content(
+    let (content, full_output_path) = output.content_in_scope(
         error.as_deref(),
         generated_images.load(Ordering::Relaxed),
         output_chars,
         started.elapsed().as_secs_f64(),
+        temp_scope.as_ref(),
     );
     let mut details = json!({"calls":calls});
     if let Some(path) = full_output_path {

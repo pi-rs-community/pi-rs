@@ -55,6 +55,7 @@ pub use history::{
     ColdSessionHistory, ColdSessionModel, LeaseContentionInfo, project_cold_history_from_state,
 };
 pub use hub::{
+    BackgroundHubRegistry, DEFAULT_BACKGROUND_HUB_IDLE_TTL, DEFAULT_BACKGROUND_HUB_MAX_IDLE,
     MAX_RING_BYTES, MAX_RING_EVENTS, SequencedRpcEvent, SessionBroadcastHub, SessionHubEvent,
     SubscribePlan,
 };
@@ -909,6 +910,65 @@ struct CachedJsonlPreview {
     preview: preview::JsonlSummaryPreview,
 }
 
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 1_024;
+
+#[derive(Default)]
+struct BoundedPreviewCache {
+    entries: HashMap<PathBuf, CachedJsonlPreview>,
+    order: std::collections::VecDeque<PathBuf>,
+}
+
+impl BoundedPreviewCache {
+    fn get_fresh(
+        &mut self,
+        path: &Path,
+        size: u64,
+        mtime_ms: i64,
+    ) -> Option<preview::JsonlSummaryPreview> {
+        let preview = self
+            .entries
+            .get(path)
+            .filter(|entry| entry.size == size && entry.mtime_ms == mtime_ms)
+            .map(|entry| entry.preview.clone())?;
+        self.order.retain(|existing| existing != path);
+        self.order.push_back(path.to_path_buf());
+        Some(preview)
+    }
+
+    fn insert(&mut self, path: PathBuf, entry: CachedJsonlPreview) {
+        if self.entries.contains_key(&path) {
+            self.order.retain(|existing| existing != &path);
+        } else {
+            while self.entries.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(path.clone());
+        self.entries.insert(path, entry);
+    }
+
+    fn remove(&mut self, path: &Path) {
+        if self.entries.remove(path).is_some() {
+            self.order.retain(|existing| existing != path);
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Configuration for opening a [`CodingSessionPool`].
 #[derive(Clone)]
 pub struct CodingSessionPoolOptions {
@@ -919,6 +979,7 @@ pub struct CodingSessionPoolOptions {
     pub js_plugin_host: Option<Arc<dyn JsPluginHost>>,
     pub mcp_oauth_host: Option<Arc<dyn pi_mcp::McpOAuthHost>>,
     pub background: Option<Arc<dyn BackgroundSessionBridge>>,
+    pub background_hubs: Option<Arc<BackgroundHubRegistry>>,
     pub lease_holder_kind: LeaseHolderKind,
     pub lease_holder_id: String,
     pub lease_ttl_ms: i64,
@@ -941,6 +1002,7 @@ impl CodingSessionPoolOptions {
             js_plugin_host: None,
             mcp_oauth_host: None,
             background: None,
+            background_hubs: None,
             lease_holder_kind: LeaseHolderKind::Cli,
             lease_holder_id: holder_id,
             lease_ttl_ms: INTERACTIVE_SQLITE_LEASE_TTL_MS,
@@ -972,11 +1034,11 @@ pub struct CodingSessionPool {
     epoch_counter: AtomicU64,
     live_count: Arc<AtomicUsize>,
     sessions: Arc<RwLock<HashMap<String, Arc<InteractiveSessionEntry>>>>,
-    background_hubs: RwLock<HashMap<String, Arc<SessionBroadcastHub>>>,
+    background_hubs: Arc<BackgroundHubRegistry>,
     active_session_notify: Arc<Notify>,
     change_generation: AtomicU64,
     sqlite_repo: Option<Arc<SqliteSessionRepo>>,
-    preview_cache: Arc<Mutex<HashMap<PathBuf, CachedJsonlPreview>>>,
+    preview_cache: Arc<Mutex<BoundedPreviewCache>>,
     workspace_cache: Arc<crate::cache::WorkspaceGenerationCache>,
     catalog_events: tokio::sync::broadcast::Sender<CatalogChangedEvent>,
     catalog_revision: Arc<AtomicU64>,
@@ -1060,11 +1122,16 @@ impl CodingSessionPool {
             epoch_counter: AtomicU64::new(1),
             live_count: Arc::new(AtomicUsize::new(0)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
-            background_hubs: RwLock::new(HashMap::new()),
+            background_hubs: options.background_hubs.unwrap_or_else(|| {
+                Arc::new(BackgroundHubRegistry::with_limits(
+                    DEFAULT_BACKGROUND_HUB_MAX_IDLE,
+                    options.idle_ttl,
+                ))
+            }),
             active_session_notify: Arc::new(Notify::new()),
             change_generation: AtomicU64::new(1),
             sqlite_repo,
-            preview_cache: Arc::new(Mutex::new(HashMap::new())),
+            preview_cache: Arc::new(Mutex::new(BoundedPreviewCache::default())),
             workspace_cache: Arc::new(crate::cache::WorkspaceGenerationCache::new()),
             catalog_events,
             catalog_revision: Arc::new(AtomicU64::new(0)),
@@ -1361,20 +1428,16 @@ impl CodingSessionPool {
         self.sessions.read().await.len()
     }
 
+    pub fn background_hubs(&self) -> &Arc<BackgroundHubRegistry> {
+        &self.background_hubs
+    }
+
     pub async fn background_hub_for_session(&self, session_id: &str) -> Arc<SessionBroadcastHub> {
-        if let Some(existing) = self.background_hubs.read().await.get(session_id).cloned() {
-            return existing;
-        }
-        let mut hubs = self.background_hubs.write().await;
-        Arc::clone(hubs.entry(session_id.to_owned()).or_insert_with(|| {
-            let epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel);
-            Arc::new(SessionBroadcastHub::new(session_id, epoch))
-        }))
+        self.background_hubs.hub_for_session(session_id)
     }
 
     pub async fn publish_background_event(&self, frame: &RpcEventFrame) -> u64 {
-        let hub = self.background_hub_for_session(&frame.session_id).await;
-        hub.publish_rpc_v2_event(frame.event.clone())
+        self.background_hubs.ensure_published(frame)
     }
 
     pub async fn get_live_session(&self, session_id: &str) -> Option<Arc<InteractiveSessionEntry>> {
@@ -4268,6 +4331,7 @@ impl CodingSessionPool {
     }
 
     pub async fn evict_idle_sessions(&self) -> usize {
+        let _ = self.background_hubs.evict_idle();
         sweep_idle_sessions_once(
             &self.sessions,
             &self.live_count,
@@ -4575,7 +4639,7 @@ struct BlockingPoolFsContext {
     sidecar_sessions_dir: PathBuf,
     legacy_daemon_sidecar_dir: PathBuf,
     extra_jsonl_roots: Vec<PathBuf>,
-    preview_cache: Arc<Mutex<HashMap<PathBuf, CachedJsonlPreview>>>,
+    preview_cache: Arc<Mutex<BoundedPreviewCache>>,
     sqlite_repo: Option<Arc<SqliteSessionRepo>>,
 }
 
@@ -4603,35 +4667,27 @@ impl BlockingPoolFsContext {
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
 
+        if let Some(hit) = self
+            .preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_fresh(path, size, mtime_ms)
         {
-            let cache = self
-                .preview_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get(path)
-                && entry.size == size
-                && entry.mtime_ms == mtime_ms
-            {
-                return entry.preview.clone();
-            }
+            return hit;
         }
 
         let scanned = preview::scan_jsonl_summary_preview(path);
-        let mut cache = self
-            .preview_cache
+        self.preview_cache
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
-        cache.insert(
-            path.to_path_buf(),
-            CachedJsonlPreview {
-                size,
-                mtime_ms,
-                preview: scanned.clone(),
-            },
-        );
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                path.to_path_buf(),
+                CachedJsonlPreview {
+                    size,
+                    mtime_ms,
+                    preview: scanned.clone(),
+                },
+            );
         scanned
     }
 

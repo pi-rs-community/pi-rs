@@ -3,8 +3,8 @@ use super::context::ContextActivation;
 use super::{Generation, ShellExecutionOptions};
 use crate::{AgentMessage, SessionEntry, SessionError, next_unique_id, now_ms};
 use async_trait::async_trait;
-use pi_plugin::{UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest};
 use pi_core::AbortHandle;
+use pi_plugin::{UserBashEvent, UserBashOperations, UserBashOverride, UserBashRequest};
 use pi_shell::{ShellChunk, ShellError, ShellRequest, ShellResult};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,21 +95,27 @@ impl Generation {
                     );
                 })),
             };
+            let temp_scope = self
+                .scope_context()
+                .and_then(|scope| scope.temp_artifact_scope());
             if let Some(UserBashOverride::Operations(operations)) = replacement {
-                return pi_shell::execute_with_operations(
-                    request,
-                    &PluginShellOperations(operations),
-                )
-                .await
+                let adapter = PluginShellOperations(operations);
+                let fut = pi_shell::execute_with_operations(request, &adapter);
+                return match temp_scope {
+                    Some(scope) => pi_shell::scope_temp_artifacts(scope, fut).await,
+                    None => fut.await,
+                }
                 .map_err(|error| SessionError::Runtime(error.to_string()));
             }
             let executor = self.config.shell_executor.as_ref().ok_or_else(|| {
                 SessionError::invalid_payload("shell execution is not configured for this session")
             })?;
-            executor
-                .execute(request)
-                .await
-                .map_err(|error| SessionError::Runtime(error.to_string()))
+            let fut = executor.execute(request);
+            match temp_scope {
+                Some(scope) => pi_shell::scope_temp_artifacts(scope, fut).await,
+                None => fut.await,
+            }
+            .map_err(|error| SessionError::Runtime(error.to_string()))
         }
         .await;
         self.activity.clear_shell(&id);

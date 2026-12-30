@@ -28,6 +28,11 @@ pub trait ScopeContextAccess: Send + Sync {
     /// Resolves the live generation's [`ContextParts`], waiting across a `/reload` swap window up
     /// to `timeout` and failing with [`crate::PluginContextError::Retired`] once the scope closes.
     async fn resolve_live(&self, timeout: Duration) -> PluginContextResult<ContextParts>;
+
+    /// Returns the scope-owned temporary spill-file registry when available.
+    fn temp_artifact_scope(&self) -> Option<pi_core::TempArtifactScope> {
+        None
+    }
 }
 
 /// Reload-surviving capability handle for session-scoped background task runners.
@@ -59,6 +64,10 @@ impl ScopeContext {
         timeout: Duration,
     ) -> PluginContextResult<ContextParts> {
         self.access.resolve_live(timeout).await
+    }
+
+    pub fn temp_artifact_scope(&self) -> Option<pi_core::TempArtifactScope> {
+        self.access.temp_artifact_scope()
     }
 }
 

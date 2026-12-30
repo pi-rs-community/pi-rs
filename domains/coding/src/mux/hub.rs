@@ -83,6 +83,7 @@ struct RingState {
     next_seq: u64,
     ring: VecDeque<StoredEvent>,
     ring_bytes: usize,
+    last_active_at: std::time::Instant,
 }
 
 /// Thread-safe per-session event sequencer, bounded ring buffer, and broadcast fan-out.
@@ -116,9 +117,21 @@ impl SessionBroadcastHub {
                 next_seq: 1,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
+                last_active_at: std::time::Instant::now(),
             }),
             tx,
         }
+    }
+
+    pub fn receiver_count(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    pub fn last_active_at(&self) -> std::time::Instant {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_active_at
     }
 
     pub fn session_id(&self) -> &str {
@@ -216,6 +229,7 @@ impl SessionBroadcastHub {
         raw: Arc<RawValue>,
         approx_bytes: usize,
     ) {
+        state.last_active_at = std::time::Instant::now();
         state.ring.push_back(StoredEvent {
             seq,
             raw,
@@ -266,10 +280,11 @@ impl SessionBroadcastHub {
         client_epoch: Option<u64>,
         from_seq_exclusive: Option<u64>,
     ) -> SubscribePlan {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.last_active_at = std::time::Instant::now();
         // Subscribe BEFORE inspecting the ring buffer so zero events can slip between
         // buffered catch-up and live broadcast delivery.
         let rx = self.tx.subscribe();
@@ -576,9 +591,7 @@ fn v1_raw_json_to_v2_stream_event(val: &Value) -> Option<RpcStreamEvent> {
                 }),
             }),
             other => Some(RpcStreamEvent::UiRequest {
-                request_id: Arc::from(
-                    val.get("id").and_then(Value::as_str).unwrap_or_default(),
-                ),
+                request_id: Arc::from(val.get("id").and_then(Value::as_str).unwrap_or_default()),
                 method: other.unwrap_or("dialog").to_owned(),
                 payload: val.clone(),
             }),
@@ -601,6 +614,153 @@ fn v1_raw_json_to_v2_stream_event(val: &Value) -> Option<RpcStreamEvent> {
                 .to_owned(),
         }),
         _ => serde_json::from_value::<RpcStreamEvent>(val.clone()).ok(),
+    }
+}
+
+pub const DEFAULT_BACKGROUND_HUB_MAX_IDLE: usize = 256;
+pub const DEFAULT_BACKGROUND_HUB_IDLE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+
+/// Shared registry of per-session [`SessionBroadcastHub`] instances for Always-On background
+/// sessions across local IPC (`daemon.sock`) and remote gateway (`/v1/ws`), with idle eviction
+/// for hubs that currently have zero live subscribers (`receiver_count() == 0`).
+pub struct BackgroundHubRegistry {
+    hubs: Mutex<std::collections::HashMap<String, Arc<SessionBroadcastHub>>>,
+    epoch_counter: std::sync::atomic::AtomicU64,
+    max_idle_hubs: usize,
+    idle_ttl: std::time::Duration,
+}
+
+impl Default for BackgroundHubRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackgroundHubRegistry {
+    pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_BACKGROUND_HUB_MAX_IDLE,
+            DEFAULT_BACKGROUND_HUB_IDLE_TTL,
+        )
+    }
+
+    pub fn with_limits(max_idle_hubs: usize, idle_ttl: std::time::Duration) -> Self {
+        Self {
+            hubs: Mutex::new(std::collections::HashMap::new()),
+            epoch_counter: std::sync::atomic::AtomicU64::new(1),
+            max_idle_hubs: max_idle_hubs.max(1),
+            idle_ttl,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn hub_for_session(&self, session_id: &str) -> Arc<SessionBroadcastHub> {
+        let mut hubs = self
+            .hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = hubs.get(session_id) {
+            return Arc::clone(existing);
+        }
+        self.evict_idle_locked(&mut hubs, std::time::Instant::now());
+        let epoch = self
+            .epoch_counter
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let hub = Arc::new(SessionBroadcastHub::new(session_id, epoch));
+        hubs.insert(session_id.to_owned(), Arc::clone(&hub));
+        hub
+    }
+
+    /// Publishes an `RpcStreamEvent` to `session_id`'s hub, returning `(hub, assigned_seq)`.
+    pub fn publish_stream_event(
+        &self,
+        session_id: &str,
+        event: RpcStreamEvent,
+    ) -> (Arc<SessionBroadcastHub>, u64) {
+        let hub = self.hub_for_session(session_id);
+        let seq = hub.publish_rpc_v2_event(event);
+        (hub, seq)
+    }
+
+    /// Publishes `frame` unless it was already stamped and published onto the exact same shared hub.
+    pub fn ensure_published(&self, frame: &RpcEventFrame) -> u64 {
+        let hub = self.hub_for_session(&frame.session_id);
+        if frame.epoch != 0
+            && frame.seq != 0
+            && hub.epoch() == frame.epoch
+            && hub.current_seq() >= frame.seq
+        {
+            return hub.current_seq();
+        }
+        hub.publish_rpc_v2_event(frame.event.clone())
+    }
+
+    /// Merges any hubs from `other` that are not yet present in `self`.
+    pub fn absorb_missing_from(&self, other: &Self) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let entries: Vec<(String, Arc<SessionBroadcastHub>)> = other
+            .hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, hub) in entries {
+            guard.entry(id).or_insert(hub);
+        }
+    }
+
+    pub fn evict_idle(&self) -> usize {
+        let mut hubs = self
+            .hubs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.evict_idle_locked(&mut hubs, std::time::Instant::now())
+    }
+
+    fn evict_idle_locked(
+        &self,
+        hubs: &mut std::collections::HashMap<String, Arc<SessionBroadcastHub>>,
+        now: std::time::Instant,
+    ) -> usize {
+        let before = hubs.len();
+        hubs.retain(|_, hub| {
+            hub.receiver_count() > 0
+                || now.saturating_duration_since(hub.last_active_at()) < self.idle_ttl
+        });
+        let mut zero_sub: Vec<(String, std::time::Instant)> = hubs
+            .iter()
+            .filter(|(_, hub)| hub.receiver_count() == 0)
+            .map(|(id, hub)| (id.clone(), hub.last_active_at()))
+            .collect();
+        if zero_sub.len() > self.max_idle_hubs {
+            zero_sub.sort_by_key(|(_, active_at)| *active_at);
+            let excess = zero_sub.len() - self.max_idle_hubs;
+            for (id, _) in zero_sub.into_iter().take(excess) {
+                hubs.remove(&id);
+            }
+        }
+        before.saturating_sub(hubs.len())
     }
 }
 
@@ -678,5 +838,30 @@ mod tests {
             }
             SubscribePlan::NeedSnapshot { .. } => panic!("expected replay from seq 2"),
         }
+    }
+
+    #[test]
+    fn background_hub_registry_evicts_zero_subscriber_idle_hubs_and_dedupes_stamped_frames() {
+        let registry = BackgroundHubRegistry::with_limits(2, std::time::Duration::from_secs(60));
+        let h1 = registry.hub_for_session("bg-1");
+        let _sub_kept = h1.subscribe_with_cursor(None, None);
+
+        let _ = registry.hub_for_session("bg-2");
+        let _ = registry.hub_for_session("bg-3");
+        let _ = registry.hub_for_session("bg-4");
+        // `bg-1` has an active subscriber so it cannot be evicted; among the 3 zero-subscriber hubs,
+        // `max_idle_hubs = 2` evicts the oldest zero-subscriber hub.
+        registry.evict_idle();
+        assert_eq!(registry.len(), 3);
+
+        let (hub, seq) = registry.publish_stream_event("bg-1", RpcStreamEvent::AgentStart {});
+        let stamped = RpcEventFrame {
+            session_id: Arc::from("bg-1"),
+            epoch: hub.epoch(),
+            seq,
+            event: RpcStreamEvent::AgentStart {},
+        };
+        assert_eq!(registry.ensure_published(&stamped), seq);
+        assert_eq!(hub.current_seq(), 1);
     }
 }

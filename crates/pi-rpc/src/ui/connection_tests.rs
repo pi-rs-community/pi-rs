@@ -4,10 +4,10 @@ use std::time::Duration;
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
+use pi_core::PluginId;
 use pi_plugin::{
     Plugin, PluginError, SessionPluginContext, SessionShutdownEvent, SessionStartEvent,
 };
-use pi_core::PluginId;
 use pi_session::{
     CreateSessionOptions, PreparedSessionGeneration, Session, SessionGenerationRequest,
     SessionManager, SessionOptions,
@@ -1601,10 +1601,11 @@ async fn prompt_sticky_overrides_apply_permission_model_thinking_and_persist() {
                 })
                 .build()?;
             Ok(
-                PreparedSessionGeneration::new(runtime, SessionOptions::default())
-                    .bind_generation(move |generation| {
+                PreparedSessionGeneration::new(runtime, SessionOptions::default()).bind_generation(
+                    move |generation| {
                         bridge.bind_generation(&generation);
-                    }),
+                    },
+                ),
             )
         }
     });
@@ -1793,4 +1794,28 @@ async fn prompt_runtime_model_failure_rolls_back_permission_mode_and_emits_no_ch
         .unwrap()
         .unwrap();
     manager.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_compat_read_input_rejects_oversized_newline_free_frame() {
+    let oversized = vec![b'a'; crate::queue::DEFAULT_RPC_QUEUE_MAX_BYTES + 1024];
+    let (writer, output_rx) = tokio::io::duplex(4096);
+    drop(output_rx);
+    let mut connection = RpcConnection::with_reader_and_watermark(
+        std::io::Cursor::new(oversized),
+        RpcOutput::with_writer(writer),
+        crate::events::RPC_EVENT_HIGH_WATERMARK,
+    );
+    let next = tokio::time::timeout(Duration::from_secs(3), connection.commands.recv())
+        .await
+        .expect("read_input should settle")
+        .expect("read_input should emit an error before closing");
+    let err = match next {
+        Err(err) => err,
+        Ok(_) => panic!("expected V1 read_input to reject oversized newline-free frame with Err"),
+    };
+    assert!(
+        err.contains("RPC frame exceeds maximum size"),
+        "unexpected error: {err}"
+    );
 }

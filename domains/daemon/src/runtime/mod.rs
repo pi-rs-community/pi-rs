@@ -1227,36 +1227,32 @@ pub(super) struct EngineSharedState {
     pub(super) reload_lock: tokio::sync::Mutex<()>,
     pub(super) wake_notify: Arc<Notify>,
     pub(super) live_events_tx: broadcast::Sender<Arc<RpcEventFrame>>,
-    pub(super) background_hubs: std::sync::Mutex<
-        std::collections::HashMap<String, Arc<crate::interactive::SessionBroadcastHub>>,
-    >,
-    pub(super) background_epoch_counter: std::sync::atomic::AtomicU64,
+    pub(super) background_hubs: RwLock<Arc<pi_coding::mux::BackgroundHubRegistry>>,
     pub(super) stop_handle: AbortHandle,
     pub(super) stop_signal: AbortSignal,
 }
 
 impl EngineSharedState {
+    pub(super) fn shared_background_hubs(&self) -> Arc<pi_coding::mux::BackgroundHubRegistry> {
+        Arc::clone(
+            &self
+                .background_hubs
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
     pub(super) fn background_hub_for_session(
         &self,
         session_id: &str,
     ) -> Arc<crate::interactive::SessionBroadcastHub> {
-        let mut hubs = self
-            .background_hubs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(hubs.entry(session_id.to_owned()).or_insert_with(|| {
-            let epoch = self
-                .background_epoch_counter
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            Arc::new(crate::interactive::SessionBroadcastHub::new(
-                session_id, epoch,
-            ))
-        }))
+        self.shared_background_hubs().hub_for_session(session_id)
     }
 
     pub(super) fn publish_background_live_event(&self, event: Arc<RpcEventFrame>) {
-        let hub = self.background_hub_for_session(&event.session_id);
-        let seq = hub.publish_rpc_v2_event(event.event.clone());
+        let (hub, seq) = self
+            .shared_background_hubs()
+            .publish_stream_event(&event.session_id, event.event.clone());
         let stamped = Arc::new(RpcEventFrame {
             session_id: Arc::clone(&event.session_id),
             epoch: hub.epoch(),
@@ -1492,6 +1488,16 @@ impl BoundDaemonRuntime {
         &self,
         manager: Arc<crate::interactive::InteractiveSessionManager>,
     ) {
+        let target_hubs = Arc::clone(manager.background_hubs());
+        {
+            let mut hubs_guard = self
+                .state
+                .background_hubs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            target_hubs.absorb_missing_from(&hubs_guard);
+            *hubs_guard = target_hubs;
+        }
         *self
             .state
             .interactive_sessions
@@ -1847,6 +1853,7 @@ impl BoundDaemonRuntime {
             if run_idle {
                 run_idle = false;
                 pending_idle_deadline = None;
+                let _ = state.shared_background_hubs().evict_idle();
                 if state.host.active_in_memory_session_count() > 0 {
                     let _ = state.host.evict_idle_sessions().await;
                 }
@@ -2234,6 +2241,10 @@ impl DaemonRuntime {
             let initial_remote_info = options.remote_gateway_info.clone();
             let initial_active_ws = options.active_ws.clone();
             let initial_interactive_sessions = options.interactive_sessions.clone();
+            let initial_background_hubs = initial_interactive_sessions
+                .as_ref()
+                .map(|mgr| Arc::clone(mgr.background_hubs()))
+                .unwrap_or_else(|| Arc::new(pi_coding::mux::BackgroundHubRegistry::new()));
             let state = Arc::new(EngineSharedState {
                 started_at_ms: now_ms,
                 last_ordinary_activity_ms: AtomicI64::new(now_ms),
@@ -2254,8 +2265,7 @@ impl DaemonRuntime {
                 reload_lock: tokio::sync::Mutex::new(()),
                 wake_notify,
                 live_events_tx,
-                background_hubs: std::sync::Mutex::new(std::collections::HashMap::new()),
-                background_epoch_counter: std::sync::atomic::AtomicU64::new(1),
+                background_hubs: RwLock::new(initial_background_hubs),
                 stop_handle,
                 stop_signal,
             });

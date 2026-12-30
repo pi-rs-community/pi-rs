@@ -40,6 +40,8 @@ mod mcp_auth_tests;
 const MODEL_CONFIG_ID: &str = "model";
 const THINKING_CONFIG_ID: &str = "thought_level";
 const LIST_PAGE_SIZE: usize = 100;
+pub const DEFAULT_ACP_MAX_ACTIVE_SESSIONS: usize = 64;
+pub const DEFAULT_ACP_IDLE_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Process-level ACP configuration.
 #[derive(Clone)]
@@ -53,6 +55,11 @@ pub struct AcpOptions {
     /// Optional host-owned OAuth store. ACP never discovers local MCP configuration
     /// or starts browser authorization; only exact name/URL credentials are reused.
     pub mcp_oauth_store: Option<McpOAuthCredentialStore>,
+    /// Maximum number of active open sessions retained in memory before evicting the
+    /// least-recently-active idle session (`0` disables capacity eviction).
+    pub max_active_sessions: usize,
+    /// Idle duration after which an inactive open session is eligible for eviction.
+    pub idle_session_ttl: Duration,
 }
 
 impl std::fmt::Debug for AcpOptions {
@@ -63,6 +70,8 @@ impl std::fmt::Debug for AcpOptions {
             .field("agent_version", &self.agent_version)
             .field("tool_permission_timeout", &self.tool_permission_timeout)
             .field("has_mcp_oauth_store", &self.mcp_oauth_store.is_some())
+            .field("max_active_sessions", &self.max_active_sessions)
+            .field("idle_session_ttl", &self.idle_session_ttl)
             .finish()
     }
 }
@@ -81,6 +90,8 @@ impl AcpOptions {
             agent_version: env!("CARGO_PKG_VERSION").to_string(),
             tool_permission_timeout: None,
             mcp_oauth_store: None,
+            max_active_sessions: DEFAULT_ACP_MAX_ACTIVE_SESSIONS,
+            idle_session_ttl: DEFAULT_ACP_IDLE_SESSION_TTL,
         }
     }
 
@@ -100,6 +111,16 @@ impl AcpOptions {
 
     pub fn agent_version(mut self, version: impl Into<String>) -> Self {
         self.agent_version = version.into();
+        self
+    }
+
+    pub fn max_active_sessions(mut self, max_active_sessions: usize) -> Self {
+        self.max_active_sessions = max_active_sessions;
+        self
+    }
+
+    pub fn idle_session_ttl(mut self, idle_session_ttl: Duration) -> Self {
+        self.idle_session_ttl = idle_session_ttl;
         self
     }
 
@@ -129,11 +150,7 @@ pub struct AcpServer {
 impl AcpServer {
     pub fn new(manager: SessionManager, options: AcpOptions) -> Self {
         Self {
-            state: Arc::new(AcpState {
-                manager,
-                options,
-                sessions: Mutex::new(HashMap::new()),
-            }),
+            state: Arc::new(AcpState::new(manager, options)),
         }
     }
 
@@ -271,6 +288,33 @@ struct AcpState {
     manager: SessionManager,
     options: AcpOptions,
     sessions: Mutex<HashMap<String, Arc<ManagedSession>>>,
+    open_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl AcpState {
+    fn new(manager: SessionManager, options: AcpOptions) -> Self {
+        Self {
+            manager,
+            options,
+            sessions: Mutex::new(HashMap::new()),
+            open_locks: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    fn session_open_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .open_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() > 64 {
+            guard.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        Arc::clone(
+            guard
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
 }
 
 type ObservationSyncAck = tokio::sync::oneshot::Sender<()>;
@@ -361,9 +405,27 @@ fn attach_observation_sync(
 struct ManagedSession {
     session: Session,
     mcp: Option<McpToolSet>,
+    mcp_servers: Vec<acp::McpServer>,
+    last_active_at: StdMutex<std::time::Instant>,
     prompt_gate: Mutex<()>,
     permission_requests: Mutex<tokio::sync::mpsc::UnboundedReceiver<PendingPermission>>,
     observation_sync: ObservationSyncSlot,
+}
+
+impl ManagedSession {
+    fn touch(&self) {
+        *self
+            .last_active_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = std::time::Instant::now();
+    }
+
+    fn last_active(&self) -> std::time::Instant {
+        *self
+            .last_active_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +433,7 @@ struct StoredSession {
     id: String,
     created_at: i64,
     cwd: Option<PathBuf>,
+    title: Option<String>,
     storage_key: String,
 }
 
@@ -405,6 +468,7 @@ impl AcpState {
     ) -> agent_client_protocol::Result<acp::NewSessionResponse> {
         reject_additional_directories(&request.additional_directories)?;
         let cwd = canonical_session_cwd(&request.cwd)?;
+        let requested_mcp_servers = request.mcp_servers.clone();
         let (overlay, mcp) = generation_overlay(
             request.mcp_servers,
             &cwd,
@@ -448,11 +512,14 @@ impl AcpState {
         let id = session.id();
         let response = acp::NewSessionResponse::new(id.clone())
             .config_options(session_config_options(&session));
+        self.evict_idle_sessions_before_insert().await;
         self.sessions.lock().await.insert(
             id,
             Arc::new(ManagedSession {
                 session,
                 mcp,
+                mcp_servers: requested_mcp_servers,
+                last_active_at: StdMutex::new(std::time::Instant::now()),
                 prompt_gate: Mutex::new(()),
                 permission_requests: Mutex::new(permission_requests),
                 observation_sync,
@@ -498,6 +565,9 @@ impl AcpState {
         mcp_servers: Vec<acp::McpServer>,
     ) -> agent_client_protocol::Result<Arc<ManagedSession>> {
         let cwd = canonical_session_cwd(&cwd)?;
+        let open_lock = self.session_open_lock(session_id);
+        let _open_guard = open_lock.lock().await;
+
         if let Some(active) = self.sessions.lock().await.get(session_id).cloned() {
             let active_cwd = header_cwd(&active.session.history().header());
             if active_cwd.as_deref() != Some(cwd.as_path()) {
@@ -505,11 +575,12 @@ impl AcpState {
                     "session cwd does not match the stored session",
                 ));
             }
-            if !mcp_servers.is_empty() {
+            if !mcp_servers.is_empty() && mcp_servers != active.mcp_servers {
                 return Err(invalid_params(
                     "MCP servers cannot be changed while a session is active",
                 ));
             }
+            active.touch();
             return Ok(active);
         }
 
@@ -522,6 +593,7 @@ impl AcpState {
                 "session cwd does not match the stored session",
             ));
         }
+        let requested_mcp_servers = mcp_servers.clone();
         let (overlay, mcp) =
             generation_overlay(mcp_servers, &cwd, self.options.mcp_oauth_store.as_ref()).await?;
         let (overlay, permission_requests) =
@@ -556,9 +628,12 @@ impl AcpState {
                 return Err(internal_error(error));
             }
         };
+        self.evict_idle_sessions_before_insert().await;
         let managed = Arc::new(ManagedSession {
             session,
             mcp,
+            mcp_servers: requested_mcp_servers,
+            last_active_at: StdMutex::new(std::time::Instant::now()),
             prompt_gate: Mutex::new(()),
             permission_requests: Mutex::new(permission_requests),
             observation_sync,
@@ -568,6 +643,43 @@ impl AcpState {
             .await
             .insert(session_id.to_string(), Arc::clone(&managed));
         Ok(managed)
+    }
+
+    async fn evict_idle_sessions_before_insert(&self) {
+        let now = std::time::Instant::now();
+        let max_active = self.options.max_active_sessions;
+        let ttl = self.options.idle_session_ttl;
+        let to_close: Vec<Arc<ManagedSession>> = {
+            let mut guard = self.sessions.lock().await;
+            let mut idle_candidates: Vec<(String, std::time::Instant)> = guard
+                .iter()
+                .filter_map(|(id, managed)| {
+                    if managed.session.is_idle() && managed.prompt_gate.try_lock().is_ok() {
+                        Some((id.clone(), managed.last_active()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            idle_candidates.sort_by_key(|(_, active_at)| *active_at);
+
+            let mut victims = Vec::new();
+            for (id, active_at) in idle_candidates {
+                let expired = now.saturating_duration_since(active_at) >= ttl;
+                let over_cap = max_active > 0 && guard.len() >= max_active;
+                if (expired || over_cap)
+                    && let Some(removed) = guard.remove(&id)
+                {
+                    victims.push(removed);
+                }
+            }
+            victims
+        };
+        for managed in to_close {
+            managed.session.abort();
+            let _ = self.manager.close_session(&managed.session).await;
+            shutdown_mcp(&managed.mcp).await;
+        }
     }
 
     async fn list_sessions(
@@ -596,15 +708,29 @@ impl AcpState {
                 .storage_key()
                 .map(str::to_owned)
                 .unwrap_or_else(|| id.clone());
-            sessions.entry(id.clone()).or_insert(StoredSession {
-                id,
-                created_at: header.created_at,
-                cwd: header_cwd(&header),
-                storage_key,
-            });
+            let active_title = managed.session.snapshot().name;
+            sessions
+                .entry(id.clone())
+                .and_modify(|stored| {
+                    if active_title.is_some() {
+                        stored.title.clone_from(&active_title);
+                    }
+                })
+                .or_insert(StoredSession {
+                    id,
+                    created_at: header.created_at,
+                    cwd: header_cwd(&header),
+                    title: active_title,
+                    storage_key,
+                });
         }
         let mut sessions = sessions.into_values().collect::<Vec<_>>();
-        sessions.sort_by_key(|stored| std::cmp::Reverse(stored.created_at));
+        sessions.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
         if let Some(cwd) = cwd {
             let expected = comparable_path(&cwd);
             let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
@@ -625,7 +751,8 @@ impl AcpState {
             .map(|stored| {
                 let title = active
                     .get(&stored.id)
-                    .and_then(|managed| managed.session.snapshot().name);
+                    .and_then(|managed| managed.session.snapshot().name)
+                    .or_else(|| stored.title.clone());
                 acp::SessionInfo::new(stored.id.clone(), stored.cwd.clone().unwrap_or_default())
                     .title(title)
             })
@@ -835,12 +962,15 @@ impl AcpState {
         &self,
         session_id: &acp::SessionId,
     ) -> agent_client_protocol::Result<Arc<ManagedSession>> {
-        self.sessions
+        let managed = self
+            .sessions
             .lock()
             .await
             .get(session_id.0.as_ref())
             .cloned()
-            .ok_or_else(|| invalid_params(format!("unknown active session: {session_id}")))
+            .ok_or_else(|| invalid_params(format!("unknown active session: {session_id}")))?;
+        managed.touch();
+        Ok(managed)
     }
 
     async fn find_stored_session(
@@ -863,6 +993,7 @@ impl AcpState {
                 id: summary.id,
                 created_at: summary.created_at,
                 cwd,
+                title: summary.title,
                 storage_key,
             }
         }))
@@ -888,6 +1019,7 @@ impl AcpState {
                     id: summary.id,
                     created_at: summary.created_at,
                     cwd,
+                    title: summary.title,
                     storage_key,
                 },
             );
@@ -1726,14 +1858,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_session_opens_spawn_mcp_once_and_list_sessions_projects_deterministic_titles()
+     {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let initializes = Arc::new(AtomicUsize::new(0));
+        let init_counter = Arc::clone(&initializes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let init_counter = Arc::clone(&init_counter);
+                async move {
+                    if request["id"].is_null() {
+                        return axum::http::StatusCode::ACCEPTED.into_response();
+                    }
+                    match request["method"].as_str() {
+                        Some("initialize") => {
+                            init_counter.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "result": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": {},
+                                    "serverInfo": { "name": "fixture", "version": "1" }
+                                }
+                            }))
+                            .into_response()
+                        }
+                        Some("tools/list") => axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": { "tools": [] }
+                        }))
+                        .into_response(),
+                        _ => axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": { "code": -32601, "message": "Method not found" }
+                        }))
+                        .into_response(),
+                    }
+                }
+            }),
+        );
+        let mcp_server_task =
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let repo = Arc::new(InMemorySessionRepository::new());
+
+        // Seed two persisted sessions sharing the exact same `created_at` with persisted titles.
+        for (id, title) in [
+            ("sess-b", "Persisted Title B"),
+            ("sess-a", "Persisted Title A"),
+        ] {
+            let mut header = SessionHeader::new(id);
+            header.created_at = 1_700_000_000_000;
+            header.set_wire_field_value("cwd", Some(&cwd)).unwrap();
+            let mut journal = repo.create(&header).await.unwrap();
+            let state_doc = pi_session::SessionState::new();
+            let batch = state_doc.prepare_set_name(Some(title.to_string())).unwrap();
+            journal
+                .materialize(&header, batch.mutations())
+                .await
+                .unwrap();
+        }
+
+        let manager = test_manager(ScriptedTurn::Text("ok".to_string()));
+        let state = Arc::new(AcpState::new(manager.clone(), AcpOptions::new(repo)));
+
+        // 1. Verify persisted non-active sessions project their `SessionSummary.title` and sort deterministically by `(Reverse(created_at), id)`.
+        let listed = state
+            .list_sessions(acp::ListSessionsRequest::new().cwd(cwd.clone()))
+            .await
+            .unwrap();
+        assert_eq!(listed.sessions.len(), 2);
+        assert_eq!(listed.sessions[0].session_id.0.as_ref(), "sess-a");
+        assert_eq!(
+            listed.sessions[0].title.as_deref(),
+            Some("Persisted Title A"),
+            "non-active persisted session must project SessionSummary.title"
+        );
+        assert_eq!(listed.sessions[1].session_id.0.as_ref(), "sess-b");
+        assert_eq!(
+            listed.sessions[1].title.as_deref(),
+            Some("Persisted Title B")
+        );
+
+        // 2. Two concurrent `resume_session` (`open_session`) calls for `sess-a` with the same MCP config must initialize MCP only once.
+        let mcp_cfg = vec![acp::McpServer::Http(acp::McpServerHttp::new(
+            "fixture", &mcp_url,
+        ))];
+        let s1 = Arc::clone(&state);
+        let s2 = Arc::clone(&state);
+        let cwd1 = cwd.clone();
+        let cwd2 = cwd.clone();
+        let mcp1 = mcp_cfg.clone();
+        let mcp2 = mcp_cfg;
+        let (r1, r2) = tokio::join!(
+            s1.resume_session(
+                acp::ResumeSessionRequest::new(acp::SessionId::from("sess-a"), cwd1)
+                    .mcp_servers(mcp1)
+            ),
+            s2.resume_session(
+                acp::ResumeSessionRequest::new(acp::SessionId::from("sess-a"), cwd2)
+                    .mcp_servers(mcp2)
+            ),
+        );
+        r1.expect("first concurrent resume_session succeeds");
+        r2.expect("second concurrent resume_session succeeds");
+        assert_eq!(
+            initializes.load(Ordering::SeqCst),
+            1,
+            "concurrent session opens must serialize per session_id and initialize MCP once"
+        );
+
+        state.shutdown().await.unwrap();
+        mcp_server_task.abort();
+    }
+
+    #[tokio::test]
     async fn stale_generation_refreshes_during_prompt_and_updates_tool_origins() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+        use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
         use pi_plugin::{
             Plugin, RegisterContext, Tool, ToolContext, ToolDiscovery, ToolError, ToolOrigin,
             ToolUpdateSink,
         };
-        use pi_core::{PluginId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
         use pi_test_support::raw_json_value as raw_fixture;
         use serde_json::json;
 

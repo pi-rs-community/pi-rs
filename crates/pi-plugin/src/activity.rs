@@ -212,13 +212,15 @@ pub enum IsolatedSessionProgressEvent {
     Closed,
 }
 
+pub const ISOLATED_PROGRESS_CHANNEL_CAPACITY: usize = 256;
+
 /// Dropping this subscription closes its channel and signals the host progress bridge to stop.
 pub struct IsolatedSessionProgressSubscription {
-    receiver: mpsc::UnboundedReceiver<IsolatedSessionProgressEvent>,
+    receiver: mpsc::Receiver<IsolatedSessionProgressEvent>,
 }
 
 impl IsolatedSessionProgressSubscription {
-    pub fn from_receiver(receiver: mpsc::UnboundedReceiver<IsolatedSessionProgressEvent>) -> Self {
+    pub fn from_receiver(receiver: mpsc::Receiver<IsolatedSessionProgressEvent>) -> Self {
         Self { receiver }
     }
 

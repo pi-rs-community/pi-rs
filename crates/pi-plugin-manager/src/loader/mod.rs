@@ -29,6 +29,62 @@ use cabi_adapter::CAbiChannelAdapter;
 use cabi_adapter::{CAbiInstance, CAbiPluginAdapter, CAbiProviderPluginAdapter};
 
 const MANIFEST_FILE_NAME: &str = "pi-plugin.toml";
+pub const DEFAULT_ARTIFACT_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+fn pinned_library_registry() -> &'static Mutex<HashMap<PathBuf, Arc<PinnedLibrary>>> {
+    static LIBRARIES: OnceLock<Mutex<HashMap<PathBuf, Arc<PinnedLibrary>>>> = OnceLock::new();
+    LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Removes unreferenced `<agent_dir>/cache/plugins/artifacts/<sha256>` directories older than `max_age`.
+pub fn prune_stale_artifact_cache(
+    agent_dir: &Path,
+    active_digests: &HashSet<String>,
+    max_age: std::time::Duration,
+) -> usize {
+    let cache_root = agent_dir.join("cache/plugins/artifacts");
+    let Ok(entries) = std::fs::read_dir(&cache_root) else {
+        return 0;
+    };
+    let pinned_dirs: HashSet<PathBuf> = pinned_library_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .collect();
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if active_digests.contains(name) || pinned_dirs.contains(&path) {
+            continue;
+        }
+        let is_expired = if max_age.is_zero() {
+            true
+        } else {
+            entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= max_age)
+        };
+        if is_expired && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum NativePluginError {
@@ -140,8 +196,10 @@ impl NativePluginLoader {
 
         let mut plugins = NativePlugins::default();
         let mut identities = HashSet::new();
+        let mut active_digests = HashSet::new();
         for source in sources {
-            let loaded = self.load_source(source)?;
+            let (loaded, digest) = self.load_source(source)?;
+            active_digests.insert(digest);
             let descriptor = loaded.descriptor().clone();
             let identity = (descriptor.kind, descriptor.id.clone());
             if !identities.insert(identity) {
@@ -161,6 +219,11 @@ impl NativePluginLoader {
                 }
             }
         }
+        let _ = prune_stale_artifact_cache(
+            &self.options.agent_dir,
+            &active_digests,
+            DEFAULT_ARTIFACT_CACHE_TTL,
+        );
         Ok(plugins)
     }
 
@@ -192,8 +255,9 @@ impl NativePluginLoader {
         sources.extend(self.options.explicit_paths.iter().cloned());
 
         let mut identities = HashSet::new();
+        let mut active_digests = HashSet::new();
         for source in sources {
-            let loaded = match self.load_source(source.clone()) {
+            let (loaded, digest) = match self.load_source(source.clone()) {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     discovery.diagnostics.push(NativePluginDiagnostic {
@@ -203,6 +267,7 @@ impl NativePluginLoader {
                     continue;
                 }
             };
+            active_digests.insert(digest);
             let descriptor = loaded.descriptor().clone();
             let identity = (descriptor.kind, descriptor.id.clone());
             if !identities.insert(identity) {
@@ -227,10 +292,15 @@ impl NativePluginLoader {
                 }
             }
         }
+        let _ = prune_stale_artifact_cache(
+            &self.options.agent_dir,
+            &active_digests,
+            DEFAULT_ARTIFACT_CACHE_TTL,
+        );
         discovery
     }
 
-    fn load_source(&self, path: PathBuf) -> Result<LoadedFactory, NativePluginError> {
+    fn load_source(&self, path: PathBuf) -> Result<(LoadedFactory, String), NativePluginError> {
         let path = if path.is_dir() {
             path.join(MANIFEST_FILE_NAME)
         } else {
@@ -587,8 +657,14 @@ fn resolve_manifest(path: &Path) -> Result<ResolvedPackage, NativePluginError> {
 fn load_library(
     package: ResolvedPackage,
     agent_dir: &Path,
-) -> Result<LoadedFactory, NativePluginError> {
+) -> Result<(LoadedFactory, String), NativePluginError> {
     let load_path = snapshot_artifact(&package.artifact, agent_dir)?;
+    let digest = load_path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
     let pinned = pinned_library(&load_path, &package.artifact)?;
     let vtable: PluginVTableV1 = {
         // SAFETY: `PI_PLUGIN_VTABLE_SYMBOL` is the stable C-ABI v1 entry point (`extern "C"`).
@@ -682,7 +758,7 @@ fn load_library(
         options: package.options,
     });
 
-    Ok(match kind {
+    let loaded = match kind {
         NativePluginKind::Plugin => LoadedFactory::Plugin(NativePluginFactory { common }),
         NativePluginKind::Provider => {
             LoadedFactory::Provider(NativeProviderPluginFactory { common })
@@ -691,7 +767,8 @@ fn load_library(
         NativePluginKind::Channel => LoadedFactory::Channel(NativeChannelPluginFactory { common }),
         #[cfg(not(feature = "channel-abi"))]
         NativePluginKind::Channel => LoadedFactory::SkippedChannel(common.descriptor.clone()),
-    })
+    };
+    Ok((loaded, digest))
 }
 
 fn verify_abi_version(path: &Path, actual: u32) -> Result<(), NativePluginError> {
@@ -731,7 +808,7 @@ fn snapshot_artifact(artifact: &Path, agent_dir: &Path) -> Result<PathBuf, Nativ
                 .to_path_buf(),
             artifact: artifact.to_path_buf(),
         })?;
-    let snapshot_dir = agent_dir.join("cache/plugins/artifacts").join(digest);
+    let snapshot_dir = agent_dir.join("cache/plugins/artifacts").join(&digest);
     create_dir_all(&snapshot_dir)?;
     let snapshot = snapshot_dir.join(file_name);
     if snapshot.exists() {
@@ -766,8 +843,7 @@ fn pinned_library(
     load_path: &Path,
     source_path: &Path,
 ) -> Result<Arc<PinnedLibrary>, NativePluginError> {
-    static LIBRARIES: OnceLock<Mutex<HashMap<PathBuf, Arc<PinnedLibrary>>>> = OnceLock::new();
-    let libraries = LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()));
+    let libraries = pinned_library_registry();
     let mut libraries = libraries
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1347,5 +1423,30 @@ greeting = "booted-from-cdylib"
         assert_eq!(ctx_msgs[0].text, "reply across cdylib");
 
         driver.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[test]
+    fn prune_stale_artifact_cache_removes_unreferenced_digests_and_keeps_active_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let cache_root = agent_dir.join("cache/plugins/artifacts");
+        let active_digest = "a".repeat(64);
+        let stale_digest = "b".repeat(64);
+        let active_dir = cache_root.join(&active_digest);
+        let stale_dir = cache_root.join(&stale_digest);
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(active_dir.join("libactive.so"), b"active").unwrap();
+        std::fs::write(stale_dir.join("libstale.so"), b"stale").unwrap();
+
+        let active = HashSet::from([active_digest]);
+        let pruned =
+            super::prune_stale_artifact_cache(&agent_dir, &active, std::time::Duration::ZERO);
+        assert_eq!(pruned, 1);
+        assert!(active_dir.exists(), "active digest must remain intact");
+        assert!(
+            !stale_dir.exists(),
+            "stale unreferenced digest directory must be removed"
+        );
     }
 }

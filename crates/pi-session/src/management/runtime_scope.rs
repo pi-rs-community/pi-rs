@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pi_agent::{LiveSchedulerTarget, LiveTargetError, LiveTargetResolver};
+use pi_core::{AbortHandle, AbortSignal};
 use pi_plugin::{
     ActivityId, ActivitySnapshot, ContextParts, DEFAULT_SCOPE_RELOAD_TIMEOUT, PluginContextError,
     PluginContextResult, ScopeContext, ScopeContextAccess,
 };
-use pi_core::{AbortHandle, AbortSignal};
 use tokio::sync::watch;
 
 use crate::runtime::{Generation, ScopeActivityMirror};
@@ -98,6 +98,13 @@ pub(crate) struct LiveRuntimeScope {
     scope_abort: AbortHandle,
     scope_signal: AbortSignal,
     activities: Arc<ScopeActivityStore>,
+    temp_artifacts: pi_core::TempArtifactScope,
+}
+
+impl Drop for LiveRuntimeScope {
+    fn drop(&mut self) {
+        let _ = self.temp_artifacts.cleanup();
+    }
 }
 
 impl LiveRuntimeScope {
@@ -110,6 +117,7 @@ impl LiveRuntimeScope {
             scope_abort,
             scope_signal,
             activities: Arc::default(),
+            temp_artifacts: pi_core::TempArtifactScope::new(),
         })
     }
 
@@ -161,6 +169,7 @@ impl LiveRuntimeScope {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        let _ = self.temp_artifacts.cleanup();
     }
 
     async fn wait_live_generation(
@@ -205,6 +214,10 @@ impl ScopeContextAccess for LiveRuntimeScope {
                 timeout.as_millis()
             ))),
         }
+    }
+
+    fn temp_artifact_scope(&self) -> Option<pi_core::TempArtifactScope> {
+        Some(self.temp_artifacts.clone())
     }
 }
 

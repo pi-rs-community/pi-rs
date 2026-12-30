@@ -37,8 +37,9 @@ mod unwind;
 
 pub use activity::{
     ActivityId, ActivityLookup, ActivitySnapshot, ActivityStatus, EmptyActivityLookup,
-    IsolatedSessionProgressEvent, IsolatedSessionProgressSnapshot,
-    IsolatedSessionProgressSubscription, IsolatedToolProgressStatus, IsolatedToolProgressStep,
+    ISOLATED_PROGRESS_CHANNEL_CAPACITY, IsolatedSessionProgressEvent,
+    IsolatedSessionProgressSnapshot, IsolatedSessionProgressSubscription,
+    IsolatedToolProgressStatus, IsolatedToolProgressStep,
 };
 pub use command::{
     Command, CommandCatalogEntry, CommandCompletions, CommandContext, CommandError,
@@ -102,10 +103,10 @@ pub use registry::{FrozenRegistries, RegisteredExtension, RegistriesBuilder};
 #[doc(hidden)]
 pub use tool::LazyToolCatalog;
 pub use tool::{
-    DetachedNestedGuard, NestedToolExecutor, NestedToolResult, PreparedToolLoadout,
-    TerminalPermissionGate, Tool, ToolCapabilities, ToolContext, ToolDiscovery, ToolEffect,
-    ToolError, ToolExposure, ToolInfo, ToolLoadout, ToolLoadoutChanges, ToolNamespace, ToolOrigin,
-    ToolSecurityProfile, ToolUpdateSink,
+    DetachedNestedGuard, MAX_TOOL_UPDATE_CHANNEL_CAPACITY, NestedToolExecutor, NestedToolResult,
+    PreparedToolLoadout, TerminalPermissionGate, Tool, ToolCapabilities, ToolContext,
+    ToolDiscovery, ToolEffect, ToolError, ToolExposure, ToolInfo, ToolLoadout, ToolLoadoutChanges,
+    ToolNamespace, ToolOrigin, ToolSecurityProfile, ToolUpdateReceiver, ToolUpdateSink,
 };
 pub use ui::{UiComponent, UiComponentUpdate, UiComponentWaker};
 #[doc(hidden)]

@@ -222,21 +222,151 @@ pub trait NestedToolExecutor: Send + Sync {
     ) -> Result<NestedToolResult, ToolError>;
 }
 
-#[derive(Clone)]
+pub const MAX_TOOL_UPDATE_CHANNEL_CAPACITY: usize = 256;
+
+struct BoundedToolUpdateQueue {
+    items: std::collections::VecDeque<ToolUpdate>,
+    receiver_alive: bool,
+    sender_count: usize,
+}
+
+struct SharedToolUpdateChannel {
+    queue: std::sync::Mutex<BoundedToolUpdateQueue>,
+    notify: tokio::sync::Notify,
+}
+
 pub struct ToolUpdateSink {
-    sender: mpsc::UnboundedSender<ToolUpdate>,
+    inner: Arc<SharedToolUpdateChannel>,
+}
+
+impl Clone for ToolUpdateSink {
+    fn clone(&self) -> Self {
+        self.inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sender_count += 1;
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Drop for ToolUpdateSink {
+    fn drop(&mut self) {
+        let notify = {
+            let mut guard = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.sender_count = guard.sender_count.saturating_sub(1);
+            guard.sender_count == 0
+        };
+        if notify {
+            self.inner.notify.notify_waiters();
+        }
+    }
+}
+
+pub struct ToolUpdateReceiver {
+    inner: Arc<SharedToolUpdateChannel>,
+}
+
+impl ToolUpdateReceiver {
+    pub async fn recv(&mut self) -> Option<ToolUpdate> {
+        loop {
+            let notified = self.inner.notify.notified();
+            {
+                let mut guard = self
+                    .inner
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(update) = guard.items.pop_front() {
+                    return Some(update);
+                }
+                if !guard.receiver_alive || guard.sender_count == 0 {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<ToolUpdate, mpsc::error::TryRecvError> {
+        let mut guard = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(update) = guard.items.pop_front() {
+            Ok(update)
+        } else if !guard.receiver_alive || guard.sender_count == 0 {
+            Err(mpsc::error::TryRecvError::Disconnected)
+        } else {
+            Err(mpsc::error::TryRecvError::Empty)
+        }
+    }
+
+    pub fn close(&mut self) {
+        let mut guard = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.receiver_alive = false;
+        self.inner.notify.notify_waiters();
+    }
+}
+
+impl Drop for ToolUpdateReceiver {
+    fn drop(&mut self) {
+        let mut guard = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.receiver_alive = false;
+        guard.items.clear();
+    }
 }
 
 impl ToolUpdateSink {
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<ToolUpdate>) {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        (Self { sender }, receiver)
+    pub fn channel() -> (Self, ToolUpdateReceiver) {
+        let inner = Arc::new(SharedToolUpdateChannel {
+            queue: std::sync::Mutex::new(BoundedToolUpdateQueue {
+                items: std::collections::VecDeque::with_capacity(16),
+                receiver_alive: true,
+                sender_count: 1,
+            }),
+            notify: tokio::sync::Notify::new(),
+        });
+        (
+            Self {
+                inner: Arc::clone(&inner),
+            },
+            ToolUpdateReceiver { inner },
+        )
     }
 
     pub fn send(&self, update: ToolUpdate) -> Result<(), ToolError> {
-        self.sender
-            .send(update)
-            .map_err(|_| ToolError::UpdateChannelClosed)
+        {
+            let mut guard = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !guard.receiver_alive {
+                return Err(ToolError::UpdateChannelClosed);
+            }
+            if guard.items.len() >= MAX_TOOL_UPDATE_CHANNEL_CAPACITY {
+                guard.items.pop_front();
+            }
+            guard.items.push_back(update);
+        }
+        self.inner.notify.notify_one();
+        Ok(())
     }
 }
 
@@ -341,6 +471,15 @@ impl ToolContext {
 
     pub fn env(&self) -> &crate::Environment {
         &self.env
+    }
+
+    /// Resolves the session-scoped temporary spill-file registry when available.
+    pub fn temp_artifact_scope(&self) -> Option<pi_core::TempArtifactScope> {
+        self.session
+            .upgrade_to_scope()
+            .ok()
+            .and_then(|scope| scope.temp_artifact_scope())
+            .or_else(|| self.env.get::<pi_core::TempArtifactScope>().cloned())
     }
 
     /// Returns a cloned context rebound to `env` while retaining session,

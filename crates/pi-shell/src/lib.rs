@@ -27,12 +27,29 @@ pub const MAX_PERSISTED_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const UNIX_TERMINATE_GRACE_PERIOD: Duration = Duration::from_millis(300);
 const CAPTURE_TAIL_BYTES: usize = 2 * MAX_OUTPUT_BYTES;
 
-static PERSISTED_TEMP_LOGS: LazyLock<Mutex<Vec<PathBuf>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+tokio::task_local! {
+    static CURRENT_TEMP_ARTIFACT_SCOPE: pi_core::TempArtifactScope;
+}
+
+const MAX_GLOBAL_PERSISTED_TEMP_LOGS: usize = 4_096;
+static PERSISTED_TEMP_LOGS: LazyLock<Mutex<VecDeque<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 /// Removes temporary full-output log files created by `pi-shell` during this process lifetime.
 pub fn cleanup_persisted_temp_logs() -> usize {
     cleanup_persisted_temp_logs_matching(|_| true)
+}
+
+/// Scopes temporary full-output spill files created during `future` to `scope`.
+pub async fn scope_temp_artifacts<F: std::future::Future>(
+    scope: pi_core::TempArtifactScope,
+    future: F,
+) -> F::Output {
+    CURRENT_TEMP_ARTIFACT_SCOPE.scope(scope, future).await
+}
+
+fn current_temp_artifact_scope() -> Option<pi_core::TempArtifactScope> {
+    CURRENT_TEMP_ARTIFACT_SCOPE.try_with(Clone::clone).ok()
 }
 
 fn cleanup_persisted_temp_logs_matching(mut predicate: impl FnMut(&Path) -> bool) -> usize {
@@ -1263,6 +1280,7 @@ struct OutputCapture {
     last_byte: Option<u8>,
     last_line_bytes: usize,
     output_file_prefix: String,
+    temp_scope: Option<pi_core::TempArtifactScope>,
 }
 
 impl Default for OutputCapture {
@@ -1280,6 +1298,7 @@ impl Default for OutputCapture {
             last_byte: None,
             last_line_bytes: 0,
             output_file_prefix: String::new(),
+            temp_scope: current_temp_artifact_scope(),
         }
     }
 }
@@ -1386,10 +1405,25 @@ impl OutputCapture {
         let (output, path) = temporary
             .keep()
             .map_err(|error| ShellError::Process(error.error.to_string()))?;
-        PERSISTED_TEMP_LOGS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(path.clone());
+        if let Some(ref scope) = self.temp_scope {
+            scope.register(path.clone());
+        } else {
+            let evicted = {
+                let mut guard = PERSISTED_TEMP_LOGS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let evicted = if guard.len() >= MAX_GLOBAL_PERSISTED_TEMP_LOGS {
+                    guard.pop_front()
+                } else {
+                    None
+                };
+                guard.push_back(path.clone());
+                evicted
+            };
+            if let Some(stale) = evicted {
+                let _ = std::fs::remove_file(stale);
+            }
+        }
         let mut output = BufWriter::with_capacity(64 * 1024, tokio::fs::File::from_std(output));
         let initial_len = self.buffered.len().min(self.persist_cap_bytes);
         if initial_len > 0 {
@@ -2964,5 +2998,63 @@ setInterval(() => {}, 60000);
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_temp_artifacts_cleanup_removes_only_owning_session_spill_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope_a = pi_core::TempArtifactScope::new();
+        let scope_b = pi_core::TempArtifactScope::new();
+
+        let res_a = super::scope_temp_artifacts(scope_a.clone(), async {
+            let (_, signal) = AbortHandle::new();
+            execute(ShellRequest {
+                command: "awk 'BEGIN { for (i = 0; i < 2500; i++) print \"session-a-line-\" i }'"
+                    .into(),
+                cwd: dir.path().into(),
+                timeout: None,
+                shell_path: None,
+                abort_signal: signal,
+                on_chunk: None,
+            })
+            .await
+        })
+        .await
+        .unwrap();
+
+        let res_b = super::scope_temp_artifacts(scope_b.clone(), async {
+            let (_, signal) = AbortHandle::new();
+            execute(ShellRequest {
+                command: "awk 'BEGIN { for (i = 0; i < 2500; i++) print \"session-b-line-\" i }'"
+                    .into(),
+                cwd: dir.path().into(),
+                timeout: None,
+                shell_path: None,
+                abort_signal: signal,
+                on_chunk: None,
+            })
+            .await
+        })
+        .await
+        .unwrap();
+
+        let path_a = res_a.full_output_path.expect("session A spilled");
+        let path_b = res_b.full_output_path.expect("session B spilled");
+        assert!(path_a.exists());
+        assert!(path_b.exists());
+
+        assert_eq!(scope_a.cleanup(), 1);
+        assert!(
+            !path_a.exists(),
+            "closing session A must delete its pi-bash-* spill file"
+        );
+        assert!(
+            path_b.exists(),
+            "closing session A must preserve sibling session B's pi-bash-* spill file"
+        );
+
+        assert_eq!(scope_b.cleanup(), 1);
+        assert!(!path_b.exists());
     }
 }

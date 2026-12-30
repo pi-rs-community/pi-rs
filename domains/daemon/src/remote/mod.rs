@@ -393,6 +393,7 @@ impl RemoteGateway {
         let active_notify = interactive.active_session_notify();
         let mut evict_shutdown = shutdown_rx;
         let evict_task = tokio::spawn(async move {
+            let _ = evict_interactive.background_hubs().evict_idle();
             let mut next_blob_gc = tokio::time::Instant::now() + REMOTE_BLOB_TTL;
             loop {
                 let has_sessions = evict_interactive.active_session_count().await > 0;

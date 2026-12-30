@@ -302,13 +302,62 @@ fn context_error(error: pi_js_plugin::PluginContextError) -> napi::Error {
     napi::Error::new(Status::GenericFailure, message)
 }
 
-struct NativePiHost {
-    dispatch: Arc<DispatchFunction>,
+#[async_trait]
+trait JsHostTransport: Clone + Send + Sync + 'static {
+    async fn call_operation(
+        &self,
+        operation: String,
+        context: Option<NativeExtensionContext>,
+        bridge: NativeHookBridge,
+    ) -> Result<String, JsCallbackError>;
+
+    fn notify_operation(&self, operation: String, bridge: NativeHookBridge);
+}
+
+#[async_trait]
+impl JsHostTransport for Arc<DispatchFunction> {
+    async fn call_operation(
+        &self,
+        operation: String,
+        context: Option<NativeExtensionContext>,
+        bridge: NativeHookBridge,
+    ) -> Result<String, JsCallbackError> {
+        let promise = self
+            .call_async(FnArgs::from((operation, context, bridge)))
+            .await
+            .map_err(napi_callback_error)?;
+        promise.await.map_err(napi_callback_error)
+    }
+
+    fn notify_operation(&self, operation: String, bridge: NativeHookBridge) {
+        let _ = self.call(
+            FnArgs::from((operation, None, bridge)),
+            ThreadsafeFunctionCallMode::NonBlocking,
+        );
+    }
+}
+
+type SharedInFlightRetirements =
+    Arc<Mutex<HashMap<String, tokio::sync::watch::Receiver<Option<Result<(), String>>>>>>;
+
+const MAX_RETAINED_RETIREMENT_ERRORS: usize = 64;
+
+struct NativePiHost<T: JsHostTransport = Arc<DispatchFunction>> {
+    dispatch: T,
     generations: Mutex<BTreeSet<String>>,
+    in_flight_retirements: SharedInFlightRetirements,
     hook_states: SharedHookStates,
 }
 
-impl NativePiHost {
+impl<T: JsHostTransport> NativePiHost<T> {
+    fn new(dispatch: T) -> Self {
+        Self {
+            dispatch,
+            generations: Mutex::new(BTreeSet::new()),
+            in_flight_retirements: Arc::new(Mutex::new(HashMap::new())),
+            hook_states: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
     fn hook_bridge(&self) -> NativeHookBridge {
         NativeHookBridge {
             hook_states: Arc::clone(&self.hook_states),
@@ -345,30 +394,24 @@ impl NativePiHost {
         provider_stream: Option<JsProviderStreamSink>,
     ) -> Result<String, JsCallbackError> {
         let operation = self.encode(&operation)?;
-        let promise = self
-            .dispatch
-            .call_async(FnArgs::from((
-                operation,
-                context.map(|handle| NativeExtensionContext {
-                    handle: RwLock::new(handle),
-                    updates,
-                    bash_output,
-                    provider_stream,
-                    pending_requests: Default::default(),
-                }),
-                self.hook_bridge(),
-            )))
+        let native_ctx = context.map(|handle| NativeExtensionContext {
+            handle: RwLock::new(handle),
+            updates,
+            bash_output,
+            provider_stream,
+            pending_requests: Default::default(),
+        });
+        self.dispatch
+            .call_operation(operation, native_ctx, self.hook_bridge())
             .await
-            .map_err(napi_callback_error)?;
-        promise.await.map_err(napi_callback_error)
     }
 
-    async fn request_typed<T: serde::de::DeserializeOwned>(
+    async fn request_typed<TOut: serde::de::DeserializeOwned>(
         &self,
         operation: JsHostOperation,
         context: Option<PluginContextHandle>,
         error_kind: &str,
-    ) -> Result<T, JsCallbackError> {
+    ) -> Result<TOut, JsCallbackError> {
         let response = self
             .request_raw_with_channels(operation, context, None, None, None)
             .await?;
@@ -409,10 +452,23 @@ impl NativePiHost {
         let Ok(operation) = self.encode(&operation) else {
             return;
         };
-        let _ = self.dispatch.call(
-            FnArgs::from((operation, None, self.hook_bridge())),
-            ThreadsafeFunctionCallMode::NonBlocking,
-        );
+        self.dispatch
+            .notify_operation(operation, self.hook_bridge());
+    }
+
+    #[cfg(test)]
+    fn tracked_generation_count(&self) -> usize {
+        let live = self
+            .generations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        let retiring = self
+            .in_flight_retirements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        live + retiring
     }
 
     async fn flush_retirements(&self) -> Result<(), JsCallbackError> {
@@ -423,19 +479,51 @@ impl NativePiHost {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *generations)
         };
+        let mut first_error: Option<JsCallbackError> = None;
         for generation_id in generation_ids {
             self.hook_states
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&generation_id);
-            self.request(
-                JsHostOperation::RetireGeneration { generation_id },
-                None,
-                None,
-            )
-            .await?;
+            if let Err(err) = self
+                .request(
+                    JsHostOperation::RetireGeneration { generation_id },
+                    None,
+                    None,
+                )
+                .await
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
         }
-        Ok(())
+
+        let mut waiters: Vec<tokio::sync::watch::Receiver<Option<Result<(), String>>>> = self
+            .in_flight_retirements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, rx)| rx)
+            .collect();
+        for rx in &mut waiters {
+            loop {
+                if let Some(outcome) = rx.borrow_and_update().clone() {
+                    if let Err(msg) = outcome
+                        && first_error.is_none()
+                    {
+                        first_error = Some(JsCallbackError::new(msg));
+                    }
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -444,7 +532,7 @@ fn napi_callback_error(error: napi::Error) -> JsCallbackError {
 }
 
 #[async_trait]
-impl JsCallbackDispatcher for NativePiHost {
+impl<T: JsHostTransport> JsCallbackDispatcher for NativePiHost<T> {
     fn active_hook_mask(&self, generation_id: &str) -> Option<u64> {
         self.hook_states
             .read()
@@ -594,15 +682,64 @@ impl JsCallbackDispatcher for NativePiHost {
         self.generations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(generation_id.to_string());
-        self.notify(JsHostOperation::RetireGeneration {
+            .remove(generation_id);
+
+        let op = JsHostOperation::RetireGeneration {
             generation_id: generation_id.to_string(),
-        });
+        };
+        let Ok(encoded) = self.encode(&op) else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            {
+                let mut retiring = self
+                    .in_flight_retirements
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if retiring.len() >= MAX_RETAINED_RETIREMENT_ERRORS {
+                    retiring.retain(|_, existing| existing.borrow().is_none());
+                }
+                retiring.insert(generation_id.to_string(), rx);
+            }
+            let dispatch = self.dispatch.clone();
+            let bridge = self.hook_bridge();
+            let retiring_map = Arc::clone(&self.in_flight_retirements);
+            let gen_id = generation_id.to_string();
+            handle.spawn(async move {
+                let res = dispatch
+                    .call_operation(encoded, None, bridge)
+                    .await
+                    .and_then(|raw| {
+                        serde_json::from_str::<Value>(&raw)
+                            .map(|_| ())
+                            .map_err(|e| {
+                                JsCallbackError::new(format!(
+                                    "JavaScript host returned invalid JSON: {e}"
+                                ))
+                            })
+                    });
+                match res {
+                    Ok(()) => {
+                        retiring_map
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&gen_id);
+                        let _ = tx.send(Some(Ok(())));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Some(Err(err.to_string())));
+                    }
+                }
+            });
+        } else {
+            self.dispatch.notify_operation(encoded, self.hook_bridge());
+        }
     }
 }
 
 #[async_trait]
-impl JsPluginHost for NativePiHost {
+impl<T: JsHostTransport> JsPluginHost for NativePiHost<T> {
     async fn prepare_generation(
         &self,
         request: JsGenerationRequest,
@@ -730,11 +867,7 @@ fn finish_native_run<T>(
 }
 
 fn native_host(dispatch: DispatchFunction) -> Arc<NativePiHost> {
-    Arc::new(NativePiHost {
-        dispatch: Arc::new(dispatch),
-        generations: Mutex::new(BTreeSet::new()),
-        hook_states: Arc::new(RwLock::new(HashMap::new())),
-    })
+    Arc::new(NativePiHost::new(Arc::new(dispatch)))
 }
 
 /// Pure C entrypoint invoked directly by the ~50 KB thin native `pi` launcher (`apps/pi-launcher`)
@@ -850,6 +983,78 @@ mod tests {
             "child test failed: stdout={}, stderr={}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_generation_removes_acknowledged_generations_across_50_cycles() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use pi_js_plugin::{
+            JsCallbackDispatcher, JsCallbackError, JsGenerationRequest, JsPluginHost,
+        };
+        use serde_json::json;
+
+        struct MockJsTransport {
+            counter: AtomicU64,
+        }
+
+        #[async_trait::async_trait]
+        impl super::JsHostTransport for Arc<MockJsTransport> {
+            async fn call_operation(
+                &self,
+                operation: String,
+                _context: Option<super::NativeExtensionContext>,
+                _bridge: super::NativeHookBridge,
+            ) -> Result<String, JsCallbackError> {
+                let value: serde_json::Value = serde_json::from_str(&operation).unwrap();
+                match value["type"].as_str() {
+                    Some("prepareGeneration") => {
+                        let id = format!("js-{}", self.counter.fetch_add(1, Ordering::SeqCst) + 1);
+                        Ok(json!({
+                            "generationId": id,
+                            "plugins": [],
+                            "diagnostics": [],
+                            "activeHookMask": 0
+                        })
+                        .to_string())
+                    }
+                    Some("retireGeneration") => Ok("null".to_string()),
+                    other => panic!("unexpected operation: {other:?}"),
+                }
+            }
+
+            fn notify_operation(&self, _operation: String, _bridge: super::NativeHookBridge) {}
+        }
+
+        let transport = Arc::new(MockJsTransport {
+            counter: AtomicU64::new(0),
+        });
+        let host = super::NativePiHost::new(transport);
+
+        let req: JsGenerationRequest = serde_json::from_value(json!({
+            "projectTrusted": false,
+            "agentDir": "/tmp",
+            "mode": "print",
+            "cwd": "/tmp"
+        }))
+        .unwrap();
+        for _ in 0..50 {
+            let manifest = host.prepare_generation(req.clone()).await.unwrap();
+            host.retire_generation(&manifest.generation_id);
+        }
+
+        for _ in 0..50 {
+            if host.tracked_generation_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            host.tracked_generation_count(),
+            0,
+            "acknowledged retired generations must be removed immediately instead of accumulating"
         );
     }
 }

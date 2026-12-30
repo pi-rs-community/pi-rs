@@ -247,6 +247,7 @@ impl InteractiveSessionManager {
             js_plugin_host: runner.js_plugin_host().cloned(),
             mcp_oauth_host: runner.mcp_oauth_host().cloned(),
             background: Some(bridge),
+            background_hubs: None,
             lease_holder_kind: LeaseHolderKind::Daemon,
             lease_holder_id: holder_id,
             lease_ttl_ms: 60_000,
@@ -291,6 +292,7 @@ impl InteractiveSessionManager {
             js_plugin_host: None,
             mcp_oauth_host: None,
             background: Some(bridge),
+            background_hubs: None,
             lease_holder_kind: LeaseHolderKind::Daemon,
             lease_holder_id: holder_id,
             lease_ttl_ms: 60_000,
@@ -346,6 +348,10 @@ impl InteractiveSessionManager {
 
     pub async fn active_interactive_count(&self) -> usize {
         self.pool.active_session_count().await
+    }
+
+    pub fn background_hubs(&self) -> &Arc<pi_coding::mux::BackgroundHubRegistry> {
+        self.pool.background_hubs()
     }
 
     pub async fn background_hub_for_session(&self, session_id: &str) -> Arc<SessionBroadcastHub> {

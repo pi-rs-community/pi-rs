@@ -14,12 +14,18 @@ fn text(value: impl Into<String>) -> ContentBlock {
     ContentBlock::Text(TextContent::new(value))
 }
 
-pub(crate) fn create_background_log_file() -> std::io::Result<(std::fs::File, PathBuf)> {
+pub(crate) fn create_background_log_file_in_scope(
+    scope: Option<&pi_core::TempArtifactScope>,
+) -> std::io::Result<(std::fs::File, PathBuf)> {
     let temp = tempfile::Builder::new()
         .prefix("pi-codemode-")
         .suffix(".log")
         .tempfile()?;
-    temp.keep().map_err(|error| error.error)
+    let (file, path) = temp.keep().map_err(|error| error.error)?;
+    if let Some(scope) = scope {
+        scope.register(path.clone());
+    }
+    Ok((file, path))
 }
 
 impl Output {
@@ -91,12 +97,24 @@ impl Output {
     /// Formatting and token truncation are host policy, applied after the script
     /// has settled. Images count toward the VM's production limit but never the
     /// model-facing text budget. Spill files contain the complete formatted text.
+    #[cfg(test)]
     pub fn content(
         &self,
         error: Option<&str>,
         generated_images: usize,
         budget: usize,
         elapsed_seconds: f64,
+    ) -> (Vec<ContentBlock>, Option<PathBuf>) {
+        self.content_in_scope(error, generated_images, budget, elapsed_seconds, None)
+    }
+
+    pub fn content_in_scope(
+        &self,
+        error: Option<&str>,
+        generated_images: usize,
+        budget: usize,
+        elapsed_seconds: f64,
+        scope: Option<&pi_core::TempArtifactScope>,
     ) -> (Vec<ContentBlock>, Option<PathBuf>) {
         let total = self
             .items
@@ -137,7 +155,7 @@ impl Output {
             items.push(text(format!("Note: models.generateImages() returned {generated_images} image{suffix} that the script did not show. Show each image block of result.output with image(block).")));
         }
         let items = join_adjacent_text(items);
-        let (items, path) = truncate(items, budget);
+        let (items, path) = truncate(items, budget, scope);
         // Labels must remain beside the image, and never be cut by truncation.
         let mut labels = HashMap::new();
         let mut saved = Vec::new();
@@ -145,7 +163,7 @@ impl Output {
             if let ContentBlock::Image(image) = &item {
                 let label = labels
                     .entry(image.data.clone())
-                    .or_insert_with(|| save_image(image));
+                    .or_insert_with(|| save_image(image, scope));
                 saved.push(text(label.clone()));
             }
             saved.push(item);
@@ -191,7 +209,11 @@ fn join_adjacent_text(items: Vec<ContentBlock>) -> Vec<ContentBlock> {
     joined
 }
 
-fn truncate(items: Vec<ContentBlock>, budget: usize) -> (Vec<ContentBlock>, Option<PathBuf>) {
+fn truncate(
+    items: Vec<ContentBlock>,
+    budget: usize,
+    scope: Option<&pi_core::TempArtifactScope>,
+) -> (Vec<ContentBlock>, Option<PathBuf>) {
     let texts: Vec<_> = items
         .iter()
         .filter_map(|item| match item {
@@ -214,7 +236,7 @@ fn truncate(items: Vec<ContentBlock>, budget: usize) -> (Vec<ContentBlock>, Opti
         (chars - budget).div_ceil(4),
         suffix(&combined, tail),
     );
-    let path = match save_file(".txt", combined.as_bytes()) {
+    let path = match save_file(".txt", combined.as_bytes(), scope) {
         Ok(path) => {
             rendered.push_str(&format!(
                 "\n\n[Full output: {} (read with offset/limit)]",
@@ -246,17 +268,24 @@ fn image_extension(mime: &str) -> Option<&'static str> {
     }
 }
 
-fn save_file(extension: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+fn save_file(
+    extension: &str,
+    bytes: &[u8],
+    scope: Option<&pi_core::TempArtifactScope>,
+) -> std::io::Result<PathBuf> {
     let mut file = tempfile::Builder::new()
         .prefix("pi-codemode-")
         .suffix(extension)
         .tempfile()?;
     file.write_all(bytes)?;
     let (_, path) = file.keep().map_err(|error| error.error)?;
+    if let Some(scope) = scope {
+        scope.register(path.clone());
+    }
     Ok(path)
 }
 
-fn save_image(image: &ImageContent) -> String {
+fn save_image(image: &ImageContent, scope: Option<&pi_core::TempArtifactScope>) -> String {
     // Node's Buffer.from(base64) accepts unused trailing bits. The prelude has
     // already checked alphabet, padding, length and the actual image signature.
     let decoder = base64::engine::GeneralPurpose::new(
@@ -275,7 +304,11 @@ fn save_image(image: &ImageContent) -> String {
         format!("{:.1}MB", bytes.len() as f64 / (1024.0 * 1024.0))
     };
     let kind = format!("{}, {size}", image.mime_type);
-    match save_file(image_extension(&image.mime_type).unwrap_or(".img"), &bytes) {
+    match save_file(
+        image_extension(&image.mime_type).unwrap_or(".img"),
+        &bytes,
+        scope,
+    ) {
         Ok(path) => format!("[Image saved to {} ({kind})]", path.display()),
         Err(error) => format!("[Image ({kind}) could not be saved: {error}]"),
     }
@@ -347,5 +380,38 @@ mod tests {
             "<console_output>\n\n</console_output>"
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn scoped_temp_artifacts_cleanup_removes_only_owning_session_codemode_spills() {
+        let scope_a = pi_core::TempArtifactScope::new();
+        let scope_b = pi_core::TempArtifactScope::new();
+
+        let mut out_a = Output::default();
+        out_a.append("text", &"a".repeat(256), "");
+        let (_, spill_a) = out_a.content_in_scope(None, 0, 8, 0.0, Some(&scope_a));
+        let spill_a = spill_a.expect("session A codemode text spill");
+        let (_bg_file_a, bg_a) =
+            create_background_log_file_in_scope(Some(&scope_a)).expect("session A bg log");
+
+        let mut out_b = Output::default();
+        out_b.append("text", &"b".repeat(256), "");
+        let (_, spill_b) = out_b.content_in_scope(None, 0, 8, 0.0, Some(&scope_b));
+        let spill_b = spill_b.expect("session B codemode text spill");
+        let (_bg_file_b, bg_b) =
+            create_background_log_file_in_scope(Some(&scope_b)).expect("session B bg log");
+
+        assert!(spill_a.exists() && bg_a.exists());
+        assert!(spill_b.exists() && bg_b.exists());
+
+        assert_eq!(scope_a.cleanup(), 2);
+        assert!(!spill_a.exists() && !bg_a.exists());
+        assert!(
+            spill_b.exists() && bg_b.exists(),
+            "closing session A must preserve session B's pi-codemode-* spill files"
+        );
+
+        assert_eq!(scope_b.cleanup(), 2);
+        assert!(!spill_b.exists() && !bg_b.exists());
     }
 }

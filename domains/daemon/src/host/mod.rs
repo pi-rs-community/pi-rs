@@ -1106,7 +1106,15 @@ impl DaemonSessionRunner {
             self.close_cached_session(&entry).await;
             evicted += 1;
         }
+        self.prune_idle_thread_turn_gates();
         evicted
+    }
+
+    fn prune_idle_thread_turn_gates(&self) {
+        self.thread_turn_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, gate| Arc::strong_count(gate) > 1);
     }
 
     /// Releases an in-memory session lease for `thread` (closing the live handle while keeping
@@ -1121,6 +1129,7 @@ impl DaemonSessionRunner {
             return false;
         };
         self.close_cached_session(&entry).await;
+        self.prune_idle_thread_turn_gates();
         true
     }
 

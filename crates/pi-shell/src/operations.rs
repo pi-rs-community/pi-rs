@@ -1,16 +1,135 @@
 //! User shell backends share streaming sanitization, capture and output limits.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_core::AbortSignal;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 
 use super::{
-    CapturePolicy, ChunkDecoder, OutputCapture, ShellError, ShellRequest, ShellResult, ShellStream,
-    finish_chunk_stream, record_chunk,
+    CapturePolicy, ChunkDecoder, MAX_PERSISTED_OUTPUT_BYTES, OutputCapture, ShellError,
+    ShellRequest, ShellResult, ShellStream, finish_chunk_stream, record_chunk,
 };
+
+const MAX_OPERATIONS_PENDING_CHUNKS: usize = 256;
+
+struct BoundedOperationsChunkQueue {
+    chunks: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    closed: bool,
+}
+
+struct SharedOperationsChannel {
+    queue: Mutex<BoundedOperationsChunkQueue>,
+    notify: Notify,
+}
+
+struct OperationsSender(Arc<SharedOperationsChannel>);
+
+impl OperationsSender {
+    fn send(&self, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let should_notify = {
+            let mut guard = self
+                .0
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closed {
+                return;
+            }
+            if guard.chunks.len() < MAX_OPERATIONS_PENDING_CHUNKS
+                && guard.queued_bytes.saturating_add(bytes.len()) <= MAX_PERSISTED_OUTPUT_BYTES
+            {
+                guard.queued_bytes = guard.queued_bytes.saturating_add(bytes.len());
+                guard.chunks.push_back(bytes);
+                true
+            } else if guard.queued_bytes < MAX_PERSISTED_OUTPUT_BYTES {
+                let remaining = MAX_PERSISTED_OUTPUT_BYTES - guard.queued_bytes;
+                let take_len = bytes.len().min(remaining);
+                guard.queued_bytes += take_len;
+                if let Some(back) = guard.chunks.back_mut() {
+                    back.extend_from_slice(&bytes[..take_len]);
+                } else {
+                    guard.chunks.push_back(bytes[..take_len].to_vec());
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.0.notify.notify_one();
+        }
+    }
+}
+
+impl Drop for OperationsSender {
+    fn drop(&mut self) {
+        let mut guard = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        self.0.notify.notify_waiters();
+    }
+}
+
+struct OperationsReceiver(Arc<SharedOperationsChannel>);
+
+impl OperationsReceiver {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        loop {
+            let notified = self.0.notify.notified();
+            {
+                let mut guard = self
+                    .0
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(chunk) = guard.chunks.pop_front() {
+                    guard.queued_bytes = guard.queued_bytes.saturating_sub(chunk.len());
+                    return Some(chunk);
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn try_recv(&mut self) -> Option<Vec<u8>> {
+        let mut guard = self
+            .0
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let chunk = guard.chunks.pop_front()?;
+        guard.queued_bytes = guard.queued_bytes.saturating_sub(chunk.len());
+        Some(chunk)
+    }
+}
+
+fn bounded_operations_channel() -> (OperationsSender, OperationsReceiver) {
+    let shared = Arc::new(SharedOperationsChannel {
+        queue: Mutex::new(BoundedOperationsChunkQueue {
+            chunks: VecDeque::with_capacity(16),
+            queued_bytes: 0,
+            closed: false,
+        }),
+        notify: Notify::new(),
+    });
+    (
+        OperationsSender(Arc::clone(&shared)),
+        OperationsReceiver(shared),
+    )
+}
 
 pub struct ShellOperationsRequest {
     pub command: String,
@@ -30,13 +149,13 @@ pub async fn execute_with_operations(
     request: ShellRequest,
     operations: &dyn ShellOperations,
 ) -> Result<ShellResult, ShellError> {
-    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let (sender, mut receiver) = bounded_operations_channel();
     let execution = operations.execute(ShellOperationsRequest {
         command: request.command,
         cwd: request.cwd,
         signal: request.abort_signal.clone(),
         on_data: Arc::new(move |bytes| {
-            let _ = sender.send(bytes);
+            sender.send(bytes);
         }),
     });
     let mut execution = std::pin::pin!(execution);
@@ -62,7 +181,7 @@ pub async fn execute_with_operations(
             result = &mut execution => break result,
         }
     };
-    while let Ok(bytes) = receiver.try_recv() {
+    while let Some(bytes) = receiver.try_recv() {
         record_chunk(
             &mut capture,
             &mut chunk_decoders,

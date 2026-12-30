@@ -420,11 +420,8 @@ impl InteractiveApprovalPrompt for RpcUiBridge {
 
         let emit_cancel_if_jsonrpc = |req_id_str: &str| {
             if self.output.protocol_mode() == RpcProtocolMode::JsonRpc
-                && let Ok(bytes) = encode_cancel_request_ndjson(
-                    &JsonRpcId::from(req_id_str),
-                    "cancelled",
-                    None,
-                )
+                && let Ok(bytes) =
+                    encode_cancel_request_ndjson(&JsonRpcId::from(req_id_str), "cancelled", None)
             {
                 let _ = self.output.enqueue_raw_nowait(bytes);
             }
@@ -574,26 +571,25 @@ impl PluginUiBridge for RpcUiBridge {
             }
         };
         Ok(Some(match timeout_ms {
-            Some(timeout_ms) => match tokio::time::timeout(
-                std::time::Duration::from_millis(timeout_ms),
-                answer,
-            )
-            .await
-            {
-                Ok(ans) => ans,
-                Err(_) => {
-                    if self.output.protocol_mode() == RpcProtocolMode::JsonRpc
-                        && let Ok(bytes) = encode_cancel_request_ndjson(
-                            &JsonRpcId::from(id.as_str()),
-                            "timeout",
-                            None,
-                        )
-                    {
-                        let _ = self.output.enqueue_raw_nowait(bytes);
+            Some(timeout_ms) => {
+                match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), answer)
+                    .await
+                {
+                    Ok(ans) => ans,
+                    Err(_) => {
+                        if self.output.protocol_mode() == RpcProtocolMode::JsonRpc
+                            && let Ok(bytes) = encode_cancel_request_ndjson(
+                                &JsonRpcId::from(id.as_str()),
+                                "timeout",
+                                None,
+                            )
+                        {
+                            let _ = self.output.enqueue_raw_nowait(bytes);
+                        }
+                        UiDialogResponse::Cancelled
                     }
-                    UiDialogResponse::Cancelled
                 }
-            },
+            }
             None => answer.await,
         }))
     }
@@ -952,15 +948,15 @@ async fn read_input(
     let codec = RawRpcCodec::standard();
     let mut raw_reader = RawRpcReader::new(codec);
     loop {
-        let mut line = Vec::new();
-        match reader.read_until(b'\n', &mut line).await {
-            Ok(0) => return,
+        let mut line = match read_bounded_line(&mut reader, DEFAULT_RPC_QUEUE_MAX_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
             Err(error) => {
                 let _ = commands.send(Err(error.to_string()));
                 return;
             }
-            Ok(_) => {}
-        }
+        };
+        line.push(b'\n');
         if !dispatch_inbound_line(line, &mut raw_reader, bridge, &commands) {
             return;
         }
@@ -1032,9 +1028,7 @@ mod connection_tests;
 mod tests {
     use super::*;
 
-    use pi_plugin::{
-        PluginContextEpoch, PluginContextError, PresentationMode, UiWidgetPlacement,
-    };
+    use pi_plugin::{PluginContextEpoch, PluginContextError, PresentationMode, UiWidgetPlacement};
     use pi_session::{PiPluginContext, PluginContextBinding};
     use tokio::io::AsyncWriteExt;
 

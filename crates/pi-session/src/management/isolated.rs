@@ -4,16 +4,16 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use pi_agent::{AgentLoopStop, AgentStateSnapshot};
+use pi_core::{
+    AbortHandle, AbortSignal, AgentEvent, ContentBlock, CustomMessageContent, CustomMessageInput,
+    Message, StreamEvent, SuspendHandle, SuspendReason, SuspendSignal, ToolCallId, Usage,
+    UsageCost, UserMessage,
+};
 use pi_plugin::{
     IsolatedFollowUpReceipt, IsolatedMessageDelivery, IsolatedMessageReceipt, IsolatedSessionId,
     IsolatedSessionOutcome, IsolatedSessionProgressEvent, IsolatedSessionProgressSnapshot,
     IsolatedSessionProgressSubscription, IsolatedSessionStop, IsolatedSessionTurnId,
     IsolatedToolProgressStatus, IsolatedToolProgressStep,
-};
-use pi_core::{
-    AbortHandle, AbortSignal, AgentEvent, ContentBlock, CustomMessageContent, CustomMessageInput,
-    Message, StreamEvent, SuspendHandle, SuspendReason, SuspendSignal, ToolCallId, Usage,
-    UsageCost, UserMessage,
 };
 use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 
@@ -1143,18 +1143,49 @@ pub(crate) fn spawn_progress_subscription(
     let mut events = initial_sub.events;
     drop(observation);
 
-    let (sender, receiver) = mpsc::unbounded_channel();
+    let (sender, receiver) = mpsc::channel(pi_plugin::ISOLATED_PROGRESS_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         let mut tool_started_at: HashMap<ToolCallId, Instant> = HashMap::new();
         let mut cumulative_tokens = initial_snapshot.total_tokens;
         let mut next_snapshot = Some(initial_snapshot);
+        let mut coalesced_delta = String::new();
+        let mut coalesced_tokens: Option<u64> = None;
+
+        async fn flush_coalesced(
+            sender: &mpsc::Sender<IsolatedSessionProgressEvent>,
+            coalesced_delta: &mut String,
+            coalesced_tokens: &mut Option<u64>,
+        ) -> bool {
+            if !coalesced_delta.is_empty() {
+                let delta = std::mem::take(coalesced_delta);
+                if sender
+                    .send(IsolatedSessionProgressEvent::TextDelta { delta })
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            if let Some(total_tokens) = coalesced_tokens.take()
+                && sender
+                    .send(IsolatedSessionProgressEvent::TokensUpdated { total_tokens })
+                    .await
+                    .is_err()
+            {
+                return false;
+            }
+            true
+        }
 
         loop {
             if let Some(mut snapshot) = next_snapshot.take() {
+                coalesced_delta.clear();
+                coalesced_tokens = None;
                 cumulative_tokens = cumulative_tokens.max(snapshot.total_tokens);
                 snapshot.total_tokens = cumulative_tokens;
                 if sender
                     .send(IsolatedSessionProgressEvent::Snapshot(snapshot))
+                    .await
                     .is_err()
                 {
                     return;
@@ -1169,7 +1200,14 @@ pub(crate) fn spawn_progress_subscription(
                         Ok(revisioned) => match revisioned.event {
                             AgentSessionEvent::Agent(agent_event) => match *agent_event {
                                 AgentEvent::AgentStart => {
-                                    if sender.send(IsolatedSessionProgressEvent::AgentStarted).is_err() {
+                                    if !flush_coalesced(&sender, &mut coalesced_delta, &mut coalesced_tokens).await {
+                                        return;
+                                    }
+                                    if sender
+                                        .send(IsolatedSessionProgressEvent::AgentStarted)
+                                        .await
+                                        .is_err()
+                                    {
                                         return;
                                     }
                                 }
@@ -1179,12 +1217,16 @@ pub(crate) fn spawn_progress_subscription(
                                     args,
                                 } => {
                                     tool_started_at.insert(tool_call_id.clone(), Instant::now());
+                                    if !flush_coalesced(&sender, &mut coalesced_delta, &mut coalesced_tokens).await {
+                                        return;
+                                    }
                                     if sender
                                         .send(IsolatedSessionProgressEvent::ToolStarted {
                                             call_id: tool_call_id,
                                             tool_name,
                                             args,
                                         })
+                                        .await
                                         .is_err()
                                     {
                                         return;
@@ -1199,6 +1241,9 @@ pub(crate) fn spawn_progress_subscription(
                                     let duration_ms = tool_started_at
                                         .remove(&tool_call_id)
                                         .map(|started| started.elapsed().as_secs_f64() * 1_000.0);
+                                    if !flush_coalesced(&sender, &mut coalesced_delta, &mut coalesced_tokens).await {
+                                        return;
+                                    }
                                     if sender
                                         .send(IsolatedSessionProgressEvent::ToolFinished {
                                             call_id: tool_call_id,
@@ -1206,6 +1251,7 @@ pub(crate) fn spawn_progress_subscription(
                                             is_error,
                                             duration_ms,
                                         })
+                                        .await
                                         .is_err()
                                     {
                                         return;
@@ -1214,13 +1260,23 @@ pub(crate) fn spawn_progress_subscription(
                                 AgentEvent::MessageUpdate { update, .. } => {
                                     if let StreamEvent::TextDelta { delta, .. } = update.as_ref()
                                         && !delta.is_empty()
-                                        && sender
-                                            .send(IsolatedSessionProgressEvent::TextDelta {
-                                                delta: delta.clone(),
-                                            })
-                                            .is_err()
                                     {
-                                        return;
+                                        if coalesced_delta.is_empty() {
+                                            match sender.try_send(IsolatedSessionProgressEvent::TextDelta {
+                                                delta: delta.clone(),
+                                            }) {
+                                                Ok(()) => {}
+                                                Err(mpsc::error::TrySendError::Full(
+                                                    IsolatedSessionProgressEvent::TextDelta { delta },
+                                                )) => {
+                                                    coalesced_delta.push_str(&delta);
+                                                }
+                                                Err(mpsc::error::TrySendError::Full(_)) => {}
+                                                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                            }
+                                        } else if coalesced_delta.len() < 64 * 1024 {
+                                            coalesced_delta.push_str(delta);
+                                        }
                                     }
                                 }
                                 AgentEvent::MessageEnd {
@@ -1229,13 +1285,16 @@ pub(crate) fn spawn_progress_subscription(
                                     let delta = usage_total_tokens(&assistant.usage);
                                     if delta > 0 {
                                         cumulative_tokens = cumulative_tokens.saturating_add(delta);
-                                        if sender
-                                            .send(IsolatedSessionProgressEvent::TokensUpdated {
+                                        match sender.try_send(
+                                            IsolatedSessionProgressEvent::TokensUpdated {
                                                 total_tokens: cumulative_tokens,
-                                            })
-                                            .is_err()
-                                        {
-                                            return;
+                                            },
+                                        ) {
+                                            Ok(()) => coalesced_tokens = None,
+                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                coalesced_tokens = Some(cumulative_tokens);
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => return,
                                         }
                                     }
                                 }
@@ -1245,17 +1304,23 @@ pub(crate) fn spawn_progress_subscription(
                                 let delta = usage_total_tokens(&usage);
                                 if delta > 0 {
                                     cumulative_tokens = cumulative_tokens.saturating_add(delta);
-                                    if sender
-                                        .send(IsolatedSessionProgressEvent::TokensUpdated {
+                                    match sender.try_send(
+                                        IsolatedSessionProgressEvent::TokensUpdated {
                                             total_tokens: cumulative_tokens,
-                                        })
-                                        .is_err()
-                                    {
-                                        return;
+                                        },
+                                    ) {
+                                        Ok(()) => coalesced_tokens = None,
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            coalesced_tokens = Some(cumulative_tokens);
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => return,
                                     }
                                 }
                             }
                             AgentSessionEvent::AgentSettled { .. } => {
+                                if !flush_coalesced(&sender, &mut coalesced_delta, &mut coalesced_tokens).await {
+                                    return;
+                                }
                                 if let Some(parent_session) = parent.upgrade()
                                     && let Ok(obs) =
                                         parent_session.children().observe(&isolated_id)
@@ -1263,11 +1328,17 @@ pub(crate) fn spawn_progress_subscription(
                                 {
                                     cumulative_tokens =
                                         cumulative_tokens.max(usage_total_tokens(&usage.usage));
-                                    let _ = sender.send(IsolatedSessionProgressEvent::TokensUpdated {
-                                        total_tokens: cumulative_tokens,
-                                    });
+                                    let _ = sender
+                                        .send(IsolatedSessionProgressEvent::TokensUpdated {
+                                            total_tokens: cumulative_tokens,
+                                        })
+                                        .await;
                                 }
-                                if sender.send(IsolatedSessionProgressEvent::Settled).is_err() {
+                                if sender
+                                    .send(IsolatedSessionProgressEvent::Settled)
+                                    .await
+                                    .is_err()
+                                {
                                     return;
                                 }
                             }
@@ -1275,12 +1346,12 @@ pub(crate) fn spawn_progress_subscription(
                         },
                         Err(RecvError::Lagged(_)) => {
                             let Some(parent_session) = parent.upgrade() else {
-                                let _ = sender.send(IsolatedSessionProgressEvent::Closed);
+                                let _ = sender.send(IsolatedSessionProgressEvent::Closed).await;
                                 return;
                             };
                             let Ok(obs) = parent_session.children().observe(&isolated_id)
                             else {
-                                let _ = sender.send(IsolatedSessionProgressEvent::Closed);
+                                let _ = sender.send(IsolatedSessionProgressEvent::Closed).await;
                                 return;
                             };
                             let sub = obs.subscribe();
@@ -1312,7 +1383,8 @@ pub(crate) fn spawn_progress_subscription(
                                     break;
                                 }
                             }
-                            let _ = sender.send(IsolatedSessionProgressEvent::Closed);
+                            let _ = flush_coalesced(&sender, &mut coalesced_delta, &mut coalesced_tokens).await;
+                            let _ = sender.send(IsolatedSessionProgressEvent::Closed).await;
                             return;
                         }
                     }

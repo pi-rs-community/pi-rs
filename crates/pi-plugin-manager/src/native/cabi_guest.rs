@@ -16,6 +16,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
+use pi_core::{AbortHandle, AbortSignal, Environment, ModelId, PluginId, ProviderId, RunId};
 use pi_plugin::{
     AgentBeforeSettleEvent, AgentEndEvent, AgentPluginContext, AgentSettledEvent, AgentStartEvent,
     BeforeAgentStartEvent, CommandContext, CommandContextParts, ContextEvent, ContextParts,
@@ -30,7 +31,6 @@ use pi_plugin::{
     UiNotification, UiSurfaceEvent, UiSurfaceFrame, UiSurfaceSnapshot, UserBashEvent,
     UserBashOverride,
 };
-use pi_core::{AbortHandle, AbortSignal, Environment, ModelId, PluginId, ProviderId, RunId};
 use pi_plugin_abi::{
     C_RESULT_OK, CAbortSignal, COwnedBuffer, CResult, CSlice, CStreamSink, FfiFuture, HostVTableV1,
     PI_C_ABI_VERSION_V1, PluginKindV1, PluginVTableV1, panic_payload_message,
@@ -69,6 +69,7 @@ fn guest_runtime() -> &'static tokio::runtime::Runtime {
 struct GuestFfiTask<F> {
     future: F,
     abort_slot: Arc<Mutex<Option<CAbortSignal>>>,
+    abort_watcher: Option<tokio::task::JoinHandle<()>>,
     host_slot: Arc<Mutex<Option<RawHostHandle>>>,
 }
 
@@ -78,6 +79,9 @@ impl<F> Drop for GuestFfiTask<F> {
             .abort_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if let Some(watcher) = self.abort_watcher.take() {
+            watcher.abort();
+        }
         *self
             .host_slot
             .lock()
@@ -97,16 +101,26 @@ impl<F: Future<Output = CResult>> Future for GuestFfiTask<F> {
     }
 }
 
-fn spawn_abort_bridge(signal: CAbortSignal) -> (AbortSignal, Arc<Mutex<Option<CAbortSignal>>>) {
+struct SpawnedAbortBridge {
+    signal: AbortSignal,
+    slot: Arc<Mutex<Option<CAbortSignal>>>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn spawn_abort_bridge(signal: CAbortSignal) -> SpawnedAbortBridge {
     let (handle, abort_signal) = AbortHandle::new();
     if signal.is_aborted() {
         handle.abort();
-        return (abort_signal, Arc::new(Mutex::new(None)));
+        return SpawnedAbortBridge {
+            signal: abort_signal,
+            slot: Arc::new(Mutex::new(None)),
+            watcher: None,
+        };
     }
     let slot = Arc::new(Mutex::new(signal.is_aborted.map(|_| signal)));
-    if signal.is_aborted.is_some() {
+    let watcher = if signal.is_aborted.is_some() {
         let watcher_slot = Arc::clone(&slot);
-        guest_runtime().spawn(async move {
+        Some(guest_runtime().spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 let guard = watcher_slot
@@ -122,9 +136,15 @@ fn spawn_abort_bridge(signal: CAbortSignal) -> (AbortSignal, Arc<Mutex<Option<CA
                     None => break,
                 }
             }
-        });
+        }))
+    } else {
+        None
+    };
+    SpawnedAbortBridge {
+        signal: abort_signal,
+        slot,
+        watcher,
     }
-    (abort_signal, slot)
 }
 
 // ---- HostVTableV1 bridge ----
@@ -612,7 +632,11 @@ unsafe extern "C" fn plugin_invoke_async_ffi(
         let plugin = Arc::clone(&inst.plugin);
         let registries = Arc::clone(&inst.registries);
 
-        let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
+        let SpawnedAbortBridge {
+            signal: abort_signal,
+            slot: abort_slot,
+            watcher: abort_watcher,
+        } = spawn_abort_bridge(signal);
         let host_slot = Arc::new(Mutex::new(raw_host));
         let bridge = HostBridge {
             slot: Arc::clone(&host_slot),
@@ -620,6 +644,7 @@ unsafe extern "C" fn plugin_invoke_async_ffi(
 
         let task = GuestFfiTask {
             abort_slot,
+            abort_watcher,
             host_slot,
             future: async move {
                 let op: PluginInvokeOp = match serde_json::from_slice(&op_bytes) {
@@ -1474,7 +1499,11 @@ mod provider_guest {
             let plugin = Arc::clone(&inst.plugin);
             let catalog = Arc::clone(&inst.catalog);
 
-            let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
+            let SpawnedAbortBridge {
+                signal: abort_signal,
+                slot: abort_slot,
+                watcher: abort_watcher,
+            } = spawn_abort_bridge(signal);
             let host_slot = Arc::new(Mutex::new(raw_host));
             let bridge = HostBridge {
                 slot: Arc::clone(&host_slot),
@@ -1482,6 +1511,7 @@ mod provider_guest {
 
             let task = GuestFfiTask {
                 abort_slot,
+                abort_watcher,
                 host_slot,
                 future: async move {
                     let op: ProviderInvokeOp = match serde_json::from_slice(&op_bytes) {
@@ -1835,7 +1865,11 @@ mod channel_guest {
             let inst = unsafe { &*(instance as *const GuestChannelInstance) };
             let plugin = Arc::clone(&inst.plugin);
 
-            let (abort_signal, abort_slot) = spawn_abort_bridge(signal);
+            let SpawnedAbortBridge {
+                signal: abort_signal,
+                slot: abort_slot,
+                watcher: abort_watcher,
+            } = spawn_abort_bridge(signal);
             let host_slot = Arc::new(Mutex::new(raw_host));
             let bridge = HostBridge {
                 slot: Arc::clone(&host_slot),
@@ -1843,6 +1877,7 @@ mod channel_guest {
 
             let task = GuestFfiTask {
                 abort_slot,
+                abort_watcher,
                 host_slot,
                 future: async move {
                     let op: ChannelInvokeOp = match serde_json::from_slice(&op_bytes) {

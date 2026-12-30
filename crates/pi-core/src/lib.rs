@@ -19,6 +19,7 @@ mod serde_support;
 pub mod session;
 mod stream;
 mod suspend;
+pub mod temp_artifacts;
 pub mod time;
 mod tool;
 mod usage;
@@ -51,6 +52,7 @@ pub use model_operations::{
 };
 pub use stream::{ContentMetadata, ResponseMetadataPatch, StreamEvent};
 pub use suspend::{SuspendHandle, SuspendKind, SuspendReason, SuspendSignal};
+pub use temp_artifacts::TempArtifactScope;
 pub use tool::{
     ConstrainedSampling, GrammarFormat, ToolDeclaration, ToolExecutionMode, ToolReference,
     ToolReplay, ToolResult, ToolSchemaStrict, ToolSpec, ToolUpdate,

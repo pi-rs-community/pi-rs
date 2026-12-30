@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 pub mod background;
 
 use async_trait::async_trait;
-use pi_plugin::{
-    Presentation, SessionExecutionOrigin, Tool, ToolCapabilities, ToolContext, ToolError,
-    ToolPresentationContext, ToolPresenter, ToolUpdateSink,
-};
 use pi_core::{
     ContentBlock, DetachHandle, DetachSignal, TextContent, ToolCallId, ToolResult, ToolSpec,
     ToolUpdate,
+};
+use pi_plugin::{
+    Presentation, SessionExecutionOrigin, Tool, ToolCapabilities, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink,
 };
 use pi_shell::{
     MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, ShellChunk, ShellOutcome, ShellRequest, TruncatedBy,
@@ -452,17 +452,24 @@ pub async fn execute_shell_tool(
     };
 
     let started_at = Instant::now();
-    let outcome = match configuration {
-        Some(configuration) => {
-            pi_shell::execute_configured_detachable(
-                request,
-                environment,
-                configuration,
-                detach_signal,
-            )
-            .await
+    let temp_scope = context.temp_artifact_scope();
+    let launch_fut = async {
+        match configuration {
+            Some(configuration) => {
+                pi_shell::execute_configured_detachable(
+                    request,
+                    environment,
+                    configuration,
+                    detach_signal,
+                )
+                .await
+            }
+            None => pi_shell::execute_detachable(request, environment, detach_signal).await,
         }
-        None => pi_shell::execute_detachable(request, environment, detach_signal).await,
+    };
+    let outcome = match temp_scope {
+        Some(scope) => pi_shell::scope_temp_artifacts(scope, launch_fut).await,
+        None => launch_fut.await,
     }
     .map_err(|error| execution(error.to_string()))?;
 
@@ -578,8 +585,7 @@ fn session_environment(
     let session_id = match context.session.id() {
         Ok(id) => id,
         Err(
-            pi_plugin::PluginContextError::Unbound
-            | pi_plugin::PluginContextError::Unavailable(_),
+            pi_plugin::PluginContextError::Unbound | pi_plugin::PluginContextError::Unavailable(_),
         ) => {
             return Ok(environment);
         }
@@ -737,11 +743,11 @@ fn format_size(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_core::{AbortHandle, ModelSelection, ThinkingLevel};
     use pi_plugin::{
         ModelsContextAccess, PluginContextEpoch, PluginContextResult, SessionContextAccess,
         UiContextAccess,
     };
-    use pi_core::{AbortHandle, ModelSelection, ThinkingLevel};
 
     fn decoded(value: &Arc<RawValue>) -> Value {
         json_value(value).unwrap()
