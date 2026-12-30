@@ -5,6 +5,7 @@
 
 extern crate self as pi_provider_core;
 
+pub use pi_macros::provider_plugin;
 #[doc(hidden)]
 pub use pi_plugin::__plugin_async_trait;
 pub use pi_plugin::{
@@ -16,7 +17,6 @@ pub use pi_plugin::{
     PrepareResult, ProviderError, ProviderHook, ProviderId, RegistriesBuilder, Result, StreamEvent,
     ThinkingBudgets, ThinkingLevel, ToolSpec,
 };
-pub use pi_macros::provider_plugin;
 
 mod auth_source;
 mod auth_store;
@@ -103,3 +103,12 @@ pub use transport::{
     post_json_with_provider_hooks, post_json_with_provider_hooks_and_retry_override,
     read_error_response, shared_reqwest_client, shared_reqwest_client_with_connect_timeout,
 };
+
+/// Parses an encoded JSON request payload into an [`Arc<serde_json::value::RawValue>`]
+/// using stack-safe deserialization (`pi_core::json::parse_raw_value`).
+pub fn encode_raw_request_payload(
+    encoded: Vec<u8>,
+) -> std::result::Result<std::sync::Arc<serde_json::value::RawValue>, ProviderError> {
+    pi_core::json::parse_raw_value(&encoded)
+        .map_err(|error| ProviderError::Protocol(error.to_string()))
+}

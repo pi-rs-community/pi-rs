@@ -1,8 +1,8 @@
 use std::time::Duration;
 
+use pi_core::AbortSignal;
 use pi_core::time::unix_timestamp_ms_u64 as now_ms;
-use pi_core::{AbortHandle, AbortSignal};
-use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_form};
+use pi_provider_core::{HttpTransport, oauth_post_form};
 use reqwest::Url;
 use serde::Deserialize;
 
@@ -86,12 +86,6 @@ struct OAuthErrorResponse {
     interval: Option<u64>,
 }
 
-pub async fn start_device_authorization() -> Result<DeviceAuthorization, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    start_device_authorization_with_transport(&transport, signal).await
-}
-
 pub async fn start_device_authorization_with_transport(
     transport: &dyn HttpTransport,
     signal: AbortSignal,
@@ -134,14 +128,6 @@ pub async fn start_device_authorization_with_transport(
         interval_seconds: response.interval.filter(|value| *value > 0).unwrap_or(5),
         expires_in_seconds: response.expires_in,
     })
-}
-
-pub async fn poll_device_authorization(
-    authorization: &DeviceAuthorization,
-) -> Result<OAuthCredential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    poll_device_authorization_with_transport(authorization, &transport, signal).await
 }
 
 pub async fn poll_device_authorization_with_transport(
@@ -191,12 +177,6 @@ pub async fn poll_device_authorization_with_transport(
             _ => return Err(oauth_failure("device token polling", status, &bytes)),
         }
     }
-}
-
-pub async fn refresh(refresh_token: &str) -> Result<OAuthCredential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    refresh_with_transport(refresh_token, &transport, signal).await
 }
 
 pub async fn refresh_with_transport(

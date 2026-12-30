@@ -102,9 +102,14 @@ impl CodexCredentials {
             .is_some_and(|expires| expires <= now_seconds().saturating_add(300))
     }
 
-    pub(crate) async fn current(&self, force: bool) -> Result<Self, ProviderError> {
+    pub(crate) async fn current(
+        &self,
+        force: bool,
+        transport: &dyn pi_provider_core::HttpTransport,
+        signal: pi_core::AbortSignal,
+    ) -> Result<Self, ProviderError> {
         self.current_with(force, |refresh| async move {
-            oauth::refresh_tokens(&refresh).await
+            oauth::refresh_tokens_with_transport(&refresh, transport, signal).await
         })
         .await
         .map_err(|error| ProviderError::Failure(format!("Codex token refresh failed: {error}")))

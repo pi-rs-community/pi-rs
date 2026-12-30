@@ -5,17 +5,17 @@ pub use catalog::github_copilot_models;
 pub use oauth::{
     DeviceAuthorization as GitHubCopilotDeviceAuthorization,
     OAuthCredential as GitHubCopilotOAuthCredential, normalize_enterprise_domain,
-    poll_device_authorization as poll_github_copilot_device_authorization,
-    refresh as refresh_github_copilot_oauth,
-    start_device_authorization as start_github_copilot_device_authorization,
+    poll_device_authorization_with_transport as poll_github_copilot_device_authorization_with_transport,
+    refresh_with_transport as refresh_github_copilot_oauth_with_transport,
+    start_device_authorization_with_transport as start_github_copilot_device_authorization_with_transport,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ContentBlock, Message, PluginId, ProviderId};
+use pi_plugin::ProviderError;
 use pi_provider_core::{HttpTransport, ReqwestTransport, insert_header};
 use pi_provider_core::{
     Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,

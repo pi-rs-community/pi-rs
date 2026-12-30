@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use base64::Engine;
-use pi_core::{AbortHandle, AbortSignal};
-use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_json};
+use pi_core::AbortSignal;
+use pi_provider_core::{HttpTransport, oauth_post_json};
 use rand::Rng;
 use reqwest::Url;
 use serde::Deserialize;
@@ -88,13 +88,6 @@ pub async fn start_oauth() -> Result<OAuthLogin, String> {
 }
 
 impl OAuthLogin {
-    pub async fn wait_for_credential(self) -> Result<OAuthCredential, String> {
-        let transport = ReqwestTransport::new();
-        let (_, signal) = AbortHandle::new();
-        self.wait_for_credential_with_transport(&transport, signal)
-            .await
-    }
-
     pub async fn wait_for_credential_with_transport(
         self,
         transport: &dyn HttpTransport,

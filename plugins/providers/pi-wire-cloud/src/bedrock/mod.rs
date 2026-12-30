@@ -517,7 +517,7 @@ impl Provider for AmazonBedrockProvider {
                 Some(context.env()),
                 force_cache,
             )?;
-            let payload = wire::raw_payload_adapter::build_request(
+            let payload = pi_provider_core::encode_raw_request_payload(
                 serde_json::to_vec(&body).map_err(|error| {
                     ProviderError::Failure(format!("failed to encode Bedrock request: {error}"))
                 })?,

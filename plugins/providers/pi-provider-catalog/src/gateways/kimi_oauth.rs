@@ -1,6 +1,10 @@
 //! Kimi Code's RFC 8628 device flow, routed through `pi_provider_core::HttpTransport`.
-use pi_core::{AbortHandle, AbortSignal};
-use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_form};
+#[cfg(test)]
+use pi_core::AbortHandle;
+use pi_core::AbortSignal;
+#[cfg(test)]
+use pi_provider_core::ReqwestTransport;
+use pi_provider_core::{HttpTransport, oauth_post_form};
 use reqwest::Url;
 use serde::Deserialize;
 use std::time::Duration;
@@ -67,10 +71,6 @@ fn credential(value: serde_json::Value) -> Result<Credential, String> {
         .saturating_add(credential.expires.saturating_mul(1000));
     Ok(credential)
 }
-pub async fn start() -> Result<DeviceAuthorization, String> {
-    let (_handle, signal) = AbortHandle::new();
-    start_with_transport(&ReqwestTransport::new(), signal).await
-}
 pub async fn start_with_transport(
     transport: &dyn HttpTransport,
     signal: AbortSignal,
@@ -113,10 +113,6 @@ async fn start_at_with_transport(
     device.expires_in = device.expires_in.max(1);
     device.host = host.to_owned();
     Ok(device)
-}
-pub async fn poll(device: &DeviceAuthorization) -> Result<Credential, String> {
-    let (_handle, signal) = AbortHandle::new();
-    poll_with_transport(device, &ReqwestTransport::new(), signal).await
 }
 pub async fn poll_with_transport(
     device: &DeviceAuthorization,
@@ -170,10 +166,6 @@ pub async fn poll_with_transport(
     })
     .await
     .map_err(|_| "Kimi device code expired".to_owned())?
-}
-pub async fn refresh(refresh: &str) -> Result<Credential, String> {
-    let (_handle, signal) = AbortHandle::new();
-    refresh_with_transport(refresh, &ReqwestTransport::new(), signal).await
 }
 pub async fn refresh_with_transport(
     refresh: &str,
@@ -297,7 +289,10 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(15), async {
             let device = start_at(&host).await.unwrap();
             assert_eq!(device.user_code, "user");
-            let token = poll(&device).await.unwrap();
+            let (_handle, signal) = AbortHandle::new();
+            let token = poll_with_transport(&device, &ReqwestTransport::new(), signal)
+                .await
+                .unwrap();
             assert_eq!(token.access, "access");
             assert!(token.expires > pi_core::time::unix_timestamp_ms_u64());
             let rotated = refresh_at(&host, &token.refresh).await.unwrap();

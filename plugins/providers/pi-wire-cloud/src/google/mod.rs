@@ -34,18 +34,6 @@ use pi_provider_core::{
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
-mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
-    use serde_json::value::RawValue;
-
-    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
-
 pub const GOOGLE_GENERATIVE_AI_API: &str = "google-generative-ai";
 pub(crate) const GOOGLE_PROVIDER_ID: &str = "google";
 pub(crate) const GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -255,9 +243,9 @@ impl Provider for GoogleCompatibleProvider {
             .unwrap_or_else(|| self.endpoint(request.model.as_str()));
         let body = request_body(&request)?;
         let payload =
-            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
-                ProviderError::Failure(format!("failed to encode Google request: {error}"))
-            })?)?;
+            pi_provider_core::encode_raw_request_payload(serde_json::to_vec(&body).map_err(
+                |error| ProviderError::Failure(format!("failed to encode Google request: {error}")),
+            )?)?;
         let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crate::{OpenAiCompatibleConfig, OpenAiResponsesCompatibleProvider};
 use async_trait::async_trait;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ModelSpec, PluginId, ProviderId};
+use pi_plugin::ProviderError;
 use pi_provider_core::{HttpTransport, ReqwestTransport};
 use pi_provider_core::{
     Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin, ProviderRegisterContext,
@@ -13,9 +13,8 @@ use pi_provider_core::{
 };
 
 pub use oauth::{
-    DeviceAuthorization, OAuthCredential, poll_device_authorization,
-    poll_device_authorization_with_transport, refresh, refresh_with_transport,
-    start_device_authorization, start_device_authorization_with_transport,
+    DeviceAuthorization, OAuthCredential, poll_device_authorization_with_transport,
+    refresh_with_transport, start_device_authorization_with_transport,
 };
 
 pub struct XAiAuthFlow;

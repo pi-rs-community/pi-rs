@@ -1,7 +1,7 @@
 //! OpenAI direct Responses token sharing. Distinct from Codex device OAuth.
 use base64::Engine;
-use pi_core::{AbortHandle, AbortSignal};
-use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_form};
+use pi_core::AbortSignal;
+use pi_provider_core::{HttpTransport, oauth_post_form};
 use rand::Rng;
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -90,14 +90,14 @@ fn callback(value: &str, state: &str) -> Result<(String, String), String> {
     Ok((required("code")?, required("client_id")?))
 }
 impl Login {
-    pub async fn complete_manual(&self, input: &str) -> Result<Credential, String> {
+    pub async fn complete_manual_with_transport(
+        &self,
+        input: &str,
+        transport: &dyn HttpTransport,
+        signal: AbortSignal,
+    ) -> Result<Credential, String> {
         let (code, client_id) = callback(input, &self.state)?;
-        exchange(&code, &self.verifier, &client_id).await
-    }
-    pub async fn wait(self) -> Result<Credential, String> {
-        let transport = ReqwestTransport::new();
-        let (_, signal) = AbortHandle::new();
-        self.wait_with_transport(&transport, signal).await
+        exchange_with_transport(&code, &self.verifier, &client_id, transport, signal).await
     }
 
     pub async fn wait_with_transport(
@@ -219,12 +219,6 @@ fn parse(value: serde_json::Value, client_id: &str) -> Result<Credential, String
         ]),
     })
 }
-async fn exchange(code: &str, verifier: &str, client_id: &str) -> Result<Credential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    exchange_with_transport(code, verifier, client_id, &transport, signal).await
-}
-
 async fn exchange_with_transport(
     code: &str,
     verifier: &str,
@@ -253,11 +247,6 @@ async fn exchange_with_transport(
         return Err("ChatGPT token exchange missing ID token".into());
     }
     parse(value, client_id)
-}
-pub async fn refresh(refresh: &str, client_id: &str) -> Result<Credential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    refresh_with_transport(refresh, client_id, &transport, signal).await
 }
 pub async fn refresh_with_transport(
     refresh: &str,

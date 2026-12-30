@@ -35,9 +35,9 @@ pub use mistral::{
 };
 pub use oauth::{
     DeviceAuthorization as OpenAiDeviceAuthorization, OAuthCredential as OpenAiOAuthCredential,
-    poll_device_authorization as poll_openai_device_authorization, refresh as refresh_openai_oauth,
+    poll_device_authorization_with_transport as poll_openai_device_authorization_with_transport,
     refresh_with_transport as refresh_openai_oauth_with_transport,
-    start_device_authorization as start_openai_device_authorization,
+    start_device_authorization_with_transport as start_openai_device_authorization_with_transport,
 };
 pub use pi_provider_core::pi_messages;
 pub use plugin::{

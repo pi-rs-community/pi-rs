@@ -197,10 +197,10 @@ pub async fn run_provider_oauth_with(
         .ok_or_else(|| format!("provider {provider:?} does not support browser/device OAuth"))?;
     let (_abort_handle, signal) = pi_core::AbortHandle::new();
     let store = pi_provider_core::CredentialStore::new();
-    let transport = pi_provider_core::ReqwestTransport::new();
+    let transport = crate::host::settings::configured_transport_for_agent_dir(agent_dir)?;
     flow.login(
         &store,
-        &transport,
+        transport.as_ref(),
         &AuthFlowPrompterAdapter(prompter),
         signal,
     )
@@ -422,10 +422,11 @@ async fn run_radius_oauth(
         false
     };
 
+    let transport = crate::host::settings::configured_transport_for_agent_dir(agent_dir)?;
     let value = if use_browser {
-        run_radius_browser_oauth(&display_name, &gateway, prompter).await?
+        run_radius_browser_oauth(&display_name, &gateway, transport.as_ref(), prompter).await?
     } else {
-        run_radius_device_oauth(&display_name, &gateway, prompter).await?
+        run_radius_device_oauth(&display_name, &gateway, transport.as_ref(), prompter).await?
     };
 
     let mut extra = BTreeMap::from([
@@ -446,9 +447,16 @@ async fn run_radius_oauth(
 async fn run_radius_device_oauth(
     display_name: &str,
     gateway: &str,
+    transport: &dyn pi_provider_core::HttpTransport,
     prompter: &dyn AuthPrompter,
 ) -> Result<crate::radius::oauth::Credential, String> {
-    let device = crate::radius::oauth::start_device_authorization(gateway).await?;
+    let (_abort, signal) = pi_core::AbortHandle::new();
+    let device = crate::radius::oauth::start_device_authorization_with_transport(
+        gateway,
+        transport,
+        signal.clone(),
+    )
+    .await?;
     prompter
         .show_device_code(&device.verification_uri, &device.user_code)
         .await;
@@ -457,18 +465,25 @@ async fn run_radius_device_oauth(
             "Waiting for {display_name} device authorization..."
         ))
         .await;
-    crate::radius::oauth::poll_device_authorization(&device).await
+    crate::radius::oauth::poll_device_authorization_with_transport(&device, transport, signal).await
 }
 
 async fn run_radius_browser_oauth(
     display_name: &str,
     gateway: &str,
+    transport: &dyn pi_provider_core::HttpTransport,
     prompter: &dyn AuthPrompter,
 ) -> Result<crate::radius::oauth::Credential, String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let (_abort, signal) = pi_core::AbortHandle::new();
     let authorization_endpoint =
-        crate::radius::oauth::discover_authorization_endpoint(gateway).await?;
+        crate::radius::oauth::discover_authorization_endpoint_with_transport(
+            gateway,
+            transport,
+            signal.clone(),
+        )
+        .await?;
     let verifier = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -580,11 +595,13 @@ async fn run_radius_browser_oauth(
                 .await;
                 return Err("Radius OAuth callback missing authorization code".to_string());
             };
-            match crate::radius::oauth::exchange_authorization_code(
+            match crate::radius::oauth::exchange_authorization_code_with_transport(
                 gateway,
                 crate::radius::RADIUS_REDIRECT_URI,
                 code,
                 &verifier,
+                transport,
+                signal,
             )
             .await
             {

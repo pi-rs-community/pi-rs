@@ -8,13 +8,13 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, DeferredHandle, Message, ModelSpec, ProviderId, ResponseMetadata,
     ResponseMetadataPatch, StopReason, StreamEvent, SystemMessage, ToolDeclaration, ToolSpec,
     Usage,
 };
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderRequest,
     ProviderStream,
@@ -26,18 +26,6 @@ use pi_provider_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-
-mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_plugin::ProviderError;
-    use pi_core::json::parse_raw_value;
-    use serde_json::value::RawValue;
-
-    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
 
 use crate::config::{OpenAiCompatibleConfig, validate_config};
 use crate::request::SessionAffinityFormat;
@@ -291,12 +279,13 @@ impl Provider for OpenAiResponsesCompatibleProvider {
                 "application/json, text/event-stream",
             );
         }
-        let payload =
-            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+        let payload = pi_provider_core::encode_raw_request_payload(
+            serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!(
                     "failed to encode OpenAI Responses request: {error}"
                 ))
-            })?)?;
+            })?,
+        )?;
         let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
@@ -452,7 +441,7 @@ impl Provider for OpenAiResponsesCompatibleProvider {
         let base_url = model.base_url.as_deref().unwrap_or(&self.config.base_url);
         let url = response_item_endpoint(base_url, &handle.id, Some("cancel"));
         let req_headers = self.json_headers(&headers, true);
-        let payload = raw_payload_adapter::build_request(b"{}".to_vec())?;
+        let payload = pi_provider_core::encode_raw_request_payload(b"{}".to_vec())?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
             &context,

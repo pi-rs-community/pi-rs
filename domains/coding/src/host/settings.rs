@@ -365,6 +365,21 @@ pub(crate) fn provider_transport_config(settings: &SettingsValues) -> ReqwestTra
     }
 }
 
+pub(crate) fn configured_transport_for_agent_dir(
+    agent_dir: &Path,
+) -> Result<std::sync::Arc<dyn pi_provider_core::HttpTransport>, String> {
+    let snapshot = SettingsManager::new(agent_dir).load(&SettingsContext::new(agent_dir, false));
+    let mut values = snapshot.effective().clone();
+    values.http_proxy = snapshot.global().http_proxy.clone();
+    let env_lookup = pi_provider_core::process_env_lookup();
+    let config = provider_transport_config(&values).with_env_overrides(&env_lookup);
+    pi_provider_core::ReqwestTransport::with_config(config)
+        .map(|transport| {
+            std::sync::Arc::new(transport) as std::sync::Arc<dyn pi_provider_core::HttpTransport>
+        })
+        .map_err(|error| error.to_string())
+}
+
 pub(crate) fn codex_transport_options(settings: &SettingsValues) -> CodexTransportOptions {
     let timeout_ms = settings
         .retry

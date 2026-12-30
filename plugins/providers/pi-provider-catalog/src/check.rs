@@ -126,8 +126,11 @@ async fn check_inner(
         return Err(());
     }
     let builtins = BuiltinProviderSet::prepare(config).map_err(|_| ())?;
+    let transport = Arc::clone(&builtins.transport);
     let radius_gateways = builtins.radius_gateway_map();
-    let models = ModelsPlugin::load(builtins.model_options(config)).map_err(|_| ())?;
+    let models =
+        ModelsPlugin::load_with_transport(builtins.model_options(config), Arc::clone(&transport))
+            .map_err(|_| ())?;
     let runtime = builtins
         .register_runtime(PiRuntime::builder(), config)
         .provider(models.clone())
@@ -187,10 +190,10 @@ async fn check_inner(
         let default_radius_gateway = config
             .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
             .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
-        let refresher = Arc::new(BuiltinOAuthRefresher::new(
-            radius_gateways,
-            default_radius_gateway,
-        ));
+        let refresher = Arc::new(
+            BuiltinOAuthRefresher::new(radius_gateways, default_radius_gateway)
+                .with_transport(transport),
+        );
         let stored = if options.no_refresh {
             config.credentials.read(provider.as_str()).map_err(|_| ())?
         } else {

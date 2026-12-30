@@ -20,7 +20,8 @@ use crate::openrouter::OpenRouterPlugin;
 use super::DynamicProviderCandidate;
 use super::config::ProviderCatalogConfig;
 use super::oauth::{
-    BuiltinOAuthRefresher, builtin_credential_source, builtin_credential_source_with_precedence,
+    BuiltinOAuthRefresher, builtin_credential_source_with_precedence_and_transport,
+    builtin_credential_source_with_transport,
 };
 use super::refresh::legacy_radius_gateway_config;
 
@@ -229,15 +230,17 @@ impl BuiltinProviderSet {
         }
         let factory_gateways = radius_gateways.clone();
         let factory_env = env_lookup.clone();
+        let factory_transport = Arc::clone(&self.transport);
         let mut options = base_options
             .with_builtin_specialized_models()
             .credential_source_factory(move |id| {
-                builtin_credential_source(
+                builtin_credential_source_with_transport(
                     credentials.clone(),
                     &factory_gateways,
                     factory_env.clone(),
                     id.as_str(),
                     None,
+                    Arc::clone(&factory_transport),
                 )
             });
         for (id, (name, gateway, _)) in &self.radius_catalogs {
@@ -278,10 +281,10 @@ impl BuiltinProviderSet {
         let default_radius_gateway = config
             .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
             .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
-        let refresher = Arc::new(BuiltinOAuthRefresher::new(
-            radius_gateways,
-            default_radius_gateway,
-        ));
+        let refresher = Arc::new(
+            BuiltinOAuthRefresher::new(radius_gateways, default_radius_gateway)
+                .with_transport(Arc::clone(&self.transport)),
+        );
         let mut environments: BTreeMap<String, Vec<String>> = BTreeMap::from([
             ("openai".to_owned(), vec!["OPENAI_API_KEY".to_owned()]),
             (
@@ -413,8 +416,8 @@ impl BuiltinProviderSet {
             radius_catalogs,
             ..
         } = self;
-        let codex_source = builtin_source(config, &radius_gateways, "openai-codex");
-        let xai_source = builtin_source(config, &radius_gateways, "xai");
+        let codex_source = builtin_source(config, &radius_gateways, "openai-codex", &transport);
+        let xai_source = builtin_source(config, &radius_gateways, "xai", &transport);
 
         let sink = register_selected_primary(
             sink,
@@ -523,7 +526,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
         .selected_api_key("openai")
         .or_else(|| config.lookup_env("OPENAI_API_KEY"))
         .or_else(|| stored_secret(stored_credentials, "openai"));
-    let openai_source = builtin_source(config, radius_gateways, "openai");
+    let openai_source = builtin_source(config, radius_gateways, "openai", transport);
     let sink = sink.try_register_provider({
         let transport = Arc::clone(transport);
         move || {
@@ -540,7 +543,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
     let anthropic_env_oauth = config.lookup_env("ANTHROPIC_OAUTH_TOKEN");
     let anthropic_env_key = config.lookup_env("ANTHROPIC_API_KEY");
     let stored_anthropic = stored_credentials.get("anthropic").cloned();
-    let anthropic_source = builtin_source(config, radius_gateways, "anthropic");
+    let anthropic_source = builtin_source(config, radius_gateways, "anthropic", transport);
     let sink = sink.register_provider({
         let transport = Arc::clone(transport);
         move || {
@@ -610,7 +613,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
         .selected_api_key("google")
         .or_else(|| config.lookup_env("GEMINI_API_KEY"))
         .or_else(|| stored_secret(stored_credentials, "google"));
-    let google_source = builtin_source(config, radius_gateways, "google");
+    let google_source = builtin_source(config, radius_gateways, "google", transport);
     let sink = sink.try_register_provider({
         let transport = Arc::clone(transport);
         move || {
@@ -635,13 +638,14 @@ fn register_vendor_providers<S: ProviderPluginSink>(
         "GOOGLE_CLOUD_LOCATION",
         "GOOGLE_APPLICATION_CREDENTIALS",
     ]);
-    let vertex_source = builtin_credential_source_with_precedence(
+    let vertex_source = builtin_credential_source_with_precedence_and_transport(
         config.credentials.clone(),
         radius_gateways,
         config.env_lookup.clone(),
         "google-vertex",
         config.selected_api_key("google-vertex"),
         CredentialPrecedence::StoredFirst,
+        Some(Arc::clone(transport)),
     );
     let sink = sink.try_register_provider({
         let transport = Arc::clone(transport);
@@ -696,7 +700,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
         .selected_api_key("mistral")
         .or_else(|| config.lookup_env("MISTRAL_API_KEY"))
         .or_else(|| stored_secret(stored_credentials, "mistral"));
-    let mistral_source = builtin_source(config, radius_gateways, "mistral");
+    let mistral_source = builtin_source(config, radius_gateways, "mistral", transport);
     let sink = sink.try_register_provider({
         let transport = Arc::clone(transport);
         move || {
@@ -723,14 +727,15 @@ fn register_vendor_providers<S: ProviderPluginSink>(
         "AZURE_OPENAI_API_VERSION",
         "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
     ]);
-    let azure_source = builtin_credential_source(
+    let azure_source = builtin_credential_source_with_transport(
         config.credentials.clone(),
         radius_gateways,
         config.env_lookup.clone(),
         "azure",
         azure_explicit,
+        Arc::clone(transport),
     );
-    let azure_compatibility_source = builtin_credential_source(
+    let azure_compatibility_source = builtin_credential_source_with_transport(
         config.credentials.clone(),
         radius_gateways,
         config.env_lookup.clone(),
@@ -738,6 +743,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
         config
             .selected_api_key("azure-openai-responses")
             .or_else(|| config.selected_api_key("azure")),
+        Arc::clone(transport),
     );
     let sink = sink.try_register_provider({
         let transport = Arc::clone(transport);
@@ -761,7 +767,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
         .selected_api_key("openrouter")
         .or_else(|| config.lookup_env("OPENROUTER_API_KEY"))
         .or_else(|| stored_secret(stored_credentials, "openrouter"));
-    let openrouter_source = builtin_source(config, radius_gateways, "openrouter");
+    let openrouter_source = builtin_source(config, radius_gateways, "openrouter", transport);
     let sink = sink.try_register_provider({
         let transport = Arc::clone(transport);
         move || {
@@ -780,7 +786,7 @@ fn register_vendor_providers<S: ProviderPluginSink>(
     let copilot_explicit = config.selected_api_key("github-copilot");
     let copilot_env_token = config.lookup_env("COPILOT_GITHUB_TOKEN");
     let copilot_env_domain = config.lookup_env("GITHUB_COPILOT_ENTERPRISE_DOMAIN");
-    let copilot_source = builtin_source(config, radius_gateways, "github-copilot");
+    let copilot_source = builtin_source(config, radius_gateways, "github-copilot", transport);
     sink.try_register_provider({
         let transport = Arc::clone(transport);
         move || {
@@ -832,10 +838,10 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
     let default_radius_gateway = config
         .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
         .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
-    let refresher = Arc::new(BuiltinOAuthRefresher::new(
-        radius_gateways.clone(),
-        default_radius_gateway,
-    ));
+    let refresher = Arc::new(
+        BuiltinOAuthRefresher::new(radius_gateways.clone(), default_radius_gateway)
+            .with_transport(Arc::clone(&transport)),
+    );
     for definition in crate::gateways::gateway_definitions() {
         let stored = stored_credentials.get(&definition.id);
         let explicit = config.selected_api_key(&definition.id);
@@ -924,13 +930,14 @@ fn register_gateway_and_cloud_providers<S: ProviderPluginSink>(
         "AWS_SESSION_TOKEN",
         "AWS_PROFILE",
     ]);
-    let bedrock_source = builtin_credential_source_with_precedence(
+    let bedrock_source = builtin_credential_source_with_precedence_and_transport(
         config.credentials.clone(),
         radius_gateways,
         config.env_lookup.clone(),
         "amazon-bedrock",
         config.selected_api_key("amazon-bedrock"),
         CredentialPrecedence::StoredFirst,
+        Some(Arc::clone(&transport)),
     );
     sink.try_register_provider(move || {
         let token = bedrock_explicit.clone().or_else(|| {
@@ -1072,13 +1079,15 @@ fn builtin_source(
     config: &ProviderCatalogConfig,
     radius_gateways: &BTreeMap<String, String>,
     provider: &str,
+    transport: &Arc<dyn HttpTransport>,
 ) -> Arc<dyn pi_provider_core::CredentialSource> {
-    builtin_credential_source(
+    builtin_credential_source_with_transport(
         config.credentials.clone(),
         radius_gateways,
         config.env_lookup.clone(),
         provider,
         config.selected_api_key(provider),
+        Arc::clone(transport),
     )
 }
 

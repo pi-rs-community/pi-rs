@@ -263,12 +263,7 @@ pub struct DetachedShellProgress {
     pub total_bytes: usize,
 }
 
-/// An in-flight shell process detached from its originating foreground tool call without killing
-/// its process tree.
-///
-/// Dropping a `DetachedShell` before [`Self::run_to_completion`] terminates the entire managed
-/// process group and aborts its pipe readers.
-pub struct DetachedShell {
+struct RunningShell {
     process_tree: process_tree::ProcessTree,
     child: tokio::process::Child,
     readers: process_tree::PipeReaders,
@@ -278,35 +273,17 @@ pub struct DetachedShell {
     started_at: std::time::Instant,
     deadline: Option<tokio::time::Instant>,
     capture_policy: CapturePolicy,
-    output_path: PathBuf,
     chunks_open: bool,
 }
 
-impl DetachedShell {
-    /// Path to the live temporary log file where combined stdout/stderr are persisted.
-    pub fn output_path(&self) -> &Path {
-        &self.output_path
-    }
-
-    /// Bounded UTF-8 tail captured up to this point.
-    pub fn output_snapshot(&self) -> String {
-        self.capture.tail_text()
-    }
-
-    /// Wall-clock duration since the shell process was spawned.
-    pub fn elapsed(&self) -> Duration {
-        self.started_at.elapsed()
-    }
-
-    /// Drives the detached process to exit, timeout, or explicit cancellation via `cancel`.
-    ///
-    /// Foreground abort signals from the original tool turn are not observed here; only `cancel`,
-    /// the original timeout `deadline`, or natural exit stops the process.
-    pub async fn run_to_completion<F>(
+impl RunningShell {
+    async fn drive<F>(
         mut self,
         cancel: AbortSignal,
-        mut on_update: F,
-    ) -> Result<ShellResult, ShellError>
+        detach_signal: DetachSignal,
+        on_chunk: Option<ShellChunkSink>,
+        mut on_detached_update: Option<F>,
+    ) -> Result<ShellOutcome, ShellError>
     where
         F: FnMut(DetachedShellProgress) + Send,
     {
@@ -350,6 +327,32 @@ impl DetachedShell {
                         let _ = self.child.start_kill();
                     }
                 }
+                () = detach_signal.wait(), if !cancelled && !timed_out && status.is_none() => {
+                    // Drain any already-buffered output chunks before handing off.
+                    while let Ok((stream, bytes)) = self.receiver.try_recv() {
+                        record_chunk(
+                            &mut self.capture,
+                            &mut self.chunk_decoders,
+                            on_chunk.as_ref(),
+                            stream,
+                            &bytes,
+                        )
+                        .await?;
+                    }
+                    // Prefer synchronous completion if the shell already exited in the same tick.
+                    if let Ok(Some(exit_status)) = self.child.try_wait() {
+                        status = Some(exit_status);
+                        shell_exit_after = Some(self.started_at.elapsed());
+                        idle_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                    } else {
+                        let output_path = self.capture.ensure_persisting().await?;
+                        return Ok(ShellOutcome::Detached(Box::new(DetachedShell {
+                            running: self,
+                            output_path,
+                        })));
+                    }
+                }
                 result = self.child.wait(), if status.is_none() => {
                     status = Some(result.map_err(|error| ShellError::Process(error.to_string()))?);
                     if !cancelled && !timed_out {
@@ -363,35 +366,41 @@ impl DetachedShell {
                             record_chunk(
                                 &mut self.capture,
                                 &mut self.chunk_decoders,
-                                None,
+                                on_chunk.as_ref(),
                                 stream,
                                 &bytes,
                             )
                             .await?;
-                            dirty = true;
-                            if last_flush.elapsed() >= UPDATE_INTERVAL {
-                                self.capture.flush_if_persisting().await?;
-                                on_update(DetachedShellProgress {
-                                    output_tail: self.capture.tail_text(),
-                                    total_bytes: self.capture.total_bytes,
-                                });
-                                last_flush = std::time::Instant::now();
-                                dirty = false;
-                                flush_deadline = None;
-                            } else if flush_deadline.is_none() {
-                                flush_deadline = Some(tokio::time::Instant::now() + UPDATE_INTERVAL);
+                            if let Some(ref mut emit_progress) = on_detached_update {
+                                dirty = true;
+                                if last_flush.elapsed() >= UPDATE_INTERVAL {
+                                    self.capture.flush_if_persisting().await?;
+                                    emit_progress(DetachedShellProgress {
+                                        output_tail: self.capture.tail_text(),
+                                        total_bytes: self.capture.total_bytes,
+                                    });
+                                    last_flush = std::time::Instant::now();
+                                    dirty = false;
+                                    flush_deadline = None;
+                                } else if flush_deadline.is_none() {
+                                    flush_deadline =
+                                        Some(tokio::time::Instant::now() + UPDATE_INTERVAL);
+                                }
                             }
                             if status.is_some() {
-                                idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(100));
+                                idle_deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(100));
                             }
                         }
                         None => self.chunks_open = false,
                     }
                 }
                 () = wait_deadline(flush_deadline), if flush_deadline.is_some() => {
-                    if dirty {
+                    if dirty
+                        && let Some(ref mut emit_progress) = on_detached_update
+                    {
                         self.capture.flush_if_persisting().await?;
-                        on_update(DetachedShellProgress {
+                        emit_progress(DetachedShellProgress {
                             output_tail: self.capture.tail_text(),
                             total_bytes: self.capture.total_bytes,
                         });
@@ -404,7 +413,14 @@ impl DetachedShell {
             }
         }
 
-        finish_chunk_stream(&mut self.capture, &mut self.chunk_decoders, None).await?;
+        // A quiet inherited pipe must not keep an invocation open forever. Active
+        // writers rearm the grace period on every chunk, up to timeout/abort.
+        finish_chunk_stream(
+            &mut self.capture,
+            &mut self.chunk_decoders,
+            on_chunk.as_ref(),
+        )
+        .await?;
         drop(self.readers);
         if cancelled || timed_out {
             finish_cancelled_process_tree(&self.process_tree, kill_deadline).await;
@@ -413,8 +429,8 @@ impl DetachedShell {
         let status = status.expect("the pipe grace timer starts only after shell exit");
         cancelled |= cancel.is_aborted();
         self.capture.finish().await?;
-        if dirty {
-            on_update(DetachedShellProgress {
+        if dirty && let Some(mut emit_progress) = on_detached_update {
+            emit_progress(DetachedShellProgress {
                 output_tail: self.capture.tail_text(),
                 total_bytes: self.capture.total_bytes,
             });
@@ -424,7 +440,7 @@ impl DetachedShell {
             .as_ref()
             .map_or_else(|| self.capture.tail_text(), |value| value.content.clone());
         let truncated = truncation.is_some();
-        Ok(ShellResult {
+        Ok(ShellOutcome::Completed(ShellResult {
             output,
             exit_code: if cancelled && matches!(self.capture_policy, CapturePolicy::UserShell) {
                 None
@@ -437,7 +453,56 @@ impl DetachedShell {
             truncated,
             truncation,
             full_output_path: self.capture.full_output_path,
-        })
+        }))
+    }
+}
+
+/// An in-flight shell process detached from its originating foreground tool call without killing
+/// its process tree.
+///
+/// Dropping a `DetachedShell` before [`Self::run_to_completion`] terminates the entire managed
+/// process group and aborts its pipe readers.
+pub struct DetachedShell {
+    running: RunningShell,
+    output_path: PathBuf,
+}
+
+impl DetachedShell {
+    /// Path to the live temporary log file where combined stdout/stderr are persisted.
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    /// Bounded UTF-8 tail captured up to this point.
+    pub fn output_snapshot(&self) -> String {
+        self.running.capture.tail_text()
+    }
+
+    /// Wall-clock duration since the shell process was spawned.
+    pub fn elapsed(&self) -> Duration {
+        self.running.started_at.elapsed()
+    }
+
+    /// Drives the detached process to exit, timeout, or explicit cancellation via `cancel`.
+    ///
+    /// Foreground abort signals from the original tool turn are not observed here; only `cancel`,
+    /// the original timeout `deadline`, or natural exit stops the process.
+    pub async fn run_to_completion<F>(
+        self,
+        cancel: AbortSignal,
+        on_update: F,
+    ) -> Result<ShellResult, ShellError>
+    where
+        F: FnMut(DetachedShellProgress) + Send,
+    {
+        match self
+            .running
+            .drive(cancel, DetachSignal::none(), None, Some(on_update))
+            .await?
+        {
+            ShellOutcome::Completed(result) => Ok(result),
+            ShellOutcome::Detached(_) => unreachable!("DetachSignal::none() never detaches"),
+        }
     }
 }
 
@@ -591,7 +656,7 @@ async fn execute_launch_outcome(
         .spawn()
         .map_err(|error| ShellError::Spawn(format_io_error(&error)))?;
     let started_at = std::time::Instant::now();
-    let mut process_tree = process_tree::ProcessTree::new(child.id());
+    let process_tree = process_tree::ProcessTree::new(child.id());
     let stdin_task = if launch.command_transport == CommandTransport::Stdin {
         let mut stdin = child
             .stdin
@@ -617,7 +682,7 @@ async fn execute_launch_outcome(
         .stderr
         .take()
         .ok_or_else(|| ShellError::Process("missing stderr pipe".to_string()))?;
-    let (sender, mut receiver) = mpsc::channel::<(ShellStream, Vec<u8>)>(64);
+    let (sender, receiver) = mpsc::channel::<(ShellStream, Vec<u8>)>(64);
     let stdout_task = tokio::spawn(read_chunks(stdout, ShellStream::Stdout, sender.clone()));
     let stderr_task = tokio::spawn(read_chunks(stderr, ShellStream::Stderr, sender.clone()));
     let readers = process_tree::PipeReaders {
@@ -629,140 +694,31 @@ async fn execute_launch_outcome(
     let deadline = request
         .timeout
         .map(|timeout| tokio::time::Instant::now() + timeout);
-    let mut capture = OutputCapture::new(capture_policy, launch.configuration.output_file_prefix);
-    let mut chunk_decoders = [
+    let capture = OutputCapture::new(capture_policy, launch.configuration.output_file_prefix);
+    let chunk_decoders = [
         ChunkDecoder::new(capture_policy),
         ChunkDecoder::new(capture_policy),
     ];
-    let mut cancelled = false;
-    let mut timed_out = false;
-    let mut chunks_open = true;
-    let mut status = None;
-    let mut shell_exit_after = None;
-    let mut idle_deadline = None;
-    let mut kill_deadline: Option<tokio::time::Instant> = None;
-    loop {
-        if status.is_some() && !chunks_open {
-            break;
-        }
-        tokio::select! {
-            biased;
-            () = request.abort_signal.wait(), if !cancelled && !timed_out => {
-                cancelled = true;
-                if process_tree.request_terminate() {
-                    kill_deadline = Some(tokio::time::Instant::now() + UNIX_TERMINATE_GRACE_PERIOD);
-                } else {
-                    let _ = child.start_kill();
-                }
-            }
-            () = wait_deadline(deadline), if deadline.is_some() && !cancelled && !timed_out => {
-                timed_out = true;
-                if process_tree.request_terminate() {
-                    kill_deadline = Some(tokio::time::Instant::now() + UNIX_TERMINATE_GRACE_PERIOD);
-                } else {
-                    let _ = child.start_kill();
-                }
-            }
-            () = wait_deadline(kill_deadline), if kill_deadline.is_some() => {
-                kill_deadline = None;
-                process_tree.terminate();
-                if status.is_none() {
-                    let _ = child.start_kill();
-                }
-            }
-            () = detach_signal.wait(), if !cancelled && !timed_out && status.is_none() => {
-                // Drain any already-buffered output chunks before handing off.
-                while let Ok((stream, bytes)) = receiver.try_recv() {
-                    record_chunk(
-                        &mut capture,
-                        &mut chunk_decoders,
-                        request.on_chunk.as_ref(),
-                        stream,
-                        &bytes,
-                    )
-                    .await?;
-                }
-                // Prefer synchronous completion if the shell already exited in the same tick.
-                if let Ok(Some(exit_status)) = child.try_wait() {
-                    status = Some(exit_status);
-                    shell_exit_after = Some(started_at.elapsed());
-                    idle_deadline =
-                        Some(tokio::time::Instant::now() + Duration::from_millis(100));
-                } else {
-                    let output_path = capture.ensure_persisting().await?;
-                    return Ok(ShellOutcome::Detached(Box::new(DetachedShell {
-                        process_tree,
-                        child,
-                        readers,
-                        receiver,
-                        capture,
-                        chunk_decoders,
-                        started_at,
-                        deadline,
-                        capture_policy,
-                        output_path,
-                        chunks_open,
-                    })));
-                }
-            }
-            result = child.wait(), if status.is_none() => {
-                status = Some(result.map_err(|error| ShellError::Process(error.to_string()))?);
-                if !cancelled && !timed_out {
-                    shell_exit_after = Some(started_at.elapsed());
-                }
-                idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(100));
-            }
-            chunk = receiver.recv(), if chunks_open => {
-                match chunk {
-                    Some((stream, bytes)) => {
-                        record_chunk(
-                            &mut capture,
-                            &mut chunk_decoders,
-                            request.on_chunk.as_ref(),
-                            stream,
-                            &bytes,
-                        )
-                        .await?;
-                        if status.is_some() {
-                            idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(100));
-                        }
-                    }
-                    None => chunks_open = false,
-                }
-            }
-            () = wait_deadline(idle_deadline), if idle_deadline.is_some() => break,
-        }
-    }
-    // A quiet inherited pipe must not keep an invocation open forever. Active
-    // writers rearm the grace period on every chunk, up to timeout/abort.
-    finish_chunk_stream(&mut capture, &mut chunk_decoders, request.on_chunk.as_ref()).await?;
-    drop(readers);
-    if cancelled || timed_out {
-        finish_cancelled_process_tree(&process_tree, kill_deadline).await;
-    }
-    process_tree.release();
-    let status = status.expect("the pipe grace timer starts only after shell exit");
-    cancelled |= request.abort_signal.is_aborted();
-    capture.finish().await?;
-    let truncation = capture.truncation();
-    let output = truncation
-        .as_ref()
-        .map_or_else(|| capture.tail_text(), |value| value.content.clone());
-    let truncated = truncation.is_some();
-    Ok(ShellOutcome::Completed(ShellResult {
-        output,
-        exit_code: if cancelled && matches!(capture_policy, CapturePolicy::UserShell) {
-            None
-        } else {
-            shell_exit_code(status)
-        },
-        cancelled,
-        timed_out,
-        shell_exit_after: shell_exit_after.filter(|_| timed_out),
-        truncated,
-        truncation,
-        full_output_path: capture.full_output_path,
-    }))
+    let running = RunningShell {
+        process_tree,
+        child,
+        readers,
+        receiver,
+        capture,
+        chunk_decoders,
+        started_at,
+        deadline,
+        capture_policy,
+        chunks_open: true,
+    };
+    running
+        .drive(
+            request.abort_signal,
+            detach_signal,
+            request.on_chunk,
+            None::<fn(DetachedShellProgress)>,
+        )
+        .await
 }
 
 async fn finish_cancelled_process_tree(
@@ -3056,5 +3012,118 @@ setInterval(() => {}, 60000);
 
         assert_eq!(scope_b.cleanup(), 1);
         assert!(!path_b.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_shell_enforces_inherited_pipe_idle_grace_and_sigkill_escalation() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Detached shell whose leader exits while a quiet background descendant inherits stdout:
+        //    must complete promptly after the 100ms pipe-idle grace window without killing the daemon.
+        let (detach_handle_1, detach_signal_1) = pi_core::DetachHandle::new();
+        let (_fg_abort_1, fg_signal_1) = AbortHandle::new();
+        let ready_1 = dir.path().join("detached_pipe_ready");
+        let cmd_1 = format!(
+            "printf 'detached-ok\\n'; printf 1 > \"{}\"; sleep 0.25; (sleep 5) &",
+            ready_1.display()
+        );
+        let outcome_task_1 = tokio::spawn(super::execute_detachable(
+            ShellRequest {
+                command: cmd_1,
+                cwd: dir.path().to_path_buf(),
+                timeout: None,
+                shell_path: Some("/bin/sh".into()),
+                abort_signal: fg_signal_1,
+                on_chunk: None,
+            },
+            BTreeMap::new(),
+            detach_signal_1,
+        ));
+        for _ in 0..100 {
+            if ready_1.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(ready_1.exists());
+        detach_handle_1.detach();
+        let super::ShellOutcome::Detached(detached_1) = outcome_task_1.await.unwrap().unwrap()
+        else {
+            panic!("expected shell to detach while running");
+        };
+        let (_bg_abort_1, bg_cancel_1) = AbortHandle::new();
+        let started_wait = std::time::Instant::now();
+        let res_1 = detached_1
+            .run_to_completion(bg_cancel_1, |_| {})
+            .await
+            .unwrap();
+        assert!(
+            started_wait.elapsed() < Duration::from_secs(2),
+            "detached shell hung waiting on quiet inherited pipe: {:?}",
+            started_wait.elapsed()
+        );
+        assert_eq!(res_1.exit_code, Some(0));
+        assert_eq!(res_1.output, "detached-ok\n");
+
+        // 2. Detached shell with SIGTERM-ignoring background child must escalate to SIGKILL on cancel.
+        let (detach_handle_2, detach_signal_2) = pi_core::DetachHandle::new();
+        let (_fg_abort_2, fg_signal_2) = AbortHandle::new();
+        let pid_file = dir.path().join("detached_stubborn.pid");
+        let cmd_2 = format!(
+            "(trap '' TERM; sh -c 'echo $$ > \"{}\" && exec sleep 30' >/dev/null 2>&1) &\nwait",
+            pid_file.display()
+        );
+        let outcome_task_2 = tokio::spawn(super::execute_detachable(
+            ShellRequest {
+                command: cmd_2,
+                cwd: dir.path().to_path_buf(),
+                timeout: None,
+                shell_path: Some("/bin/sh".into()),
+                abort_signal: fg_signal_2,
+                on_chunk: None,
+            },
+            BTreeMap::new(),
+            detach_signal_2,
+        ));
+        let mut stubborn_pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = raw.trim().parse::<i32>()
+            {
+                stubborn_pid = Some(pid);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stubborn_pid = stubborn_pid.expect("detached stubborn child must write its PID");
+        detach_handle_2.detach();
+        let super::ShellOutcome::Detached(detached_2) = outcome_task_2.await.unwrap().unwrap()
+        else {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(stubborn_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+            panic!("expected stubborn shell to detach");
+        };
+        let (bg_abort_2, bg_cancel_2) = AbortHandle::new();
+        bg_abort_2.abort();
+        let res_2 = detached_2
+            .run_to_completion(bg_cancel_2, |_| {})
+            .await
+            .unwrap();
+        assert!(res_2.cancelled);
+        let still_alive =
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(stubborn_pid), None).is_ok();
+        if still_alive {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(stubborn_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        assert!(
+            !still_alive,
+            "SIGTERM-ignoring child {stubborn_pid} survived detached shell cancellation!"
+        );
     }
 }

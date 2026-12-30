@@ -8,8 +8,8 @@ use crate::responses::{
 };
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ProviderId, StreamEvent};
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderRequest,
     ProviderStream,
@@ -21,17 +21,6 @@ use pi_provider_core::{
 };
 use serde_json::{Value, json};
 
-mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_plugin::ProviderError;
-    use pi_core::json::parse_raw_value;
-    use serde_json::value::RawValue;
-
-    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
@@ -340,11 +329,14 @@ impl Provider for OpenAiCodexProvider {
         let model_spec = request.model_spec.clone();
         let service_tier = request.service_tier.clone();
         let payload =
-            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
-                ProviderError::Failure(format!("failed to encode Codex request: {error}"))
-            })?)?;
+            pi_provider_core::encode_raw_request_payload(serde_json::to_vec(&body).map_err(
+                |error| ProviderError::Failure(format!("failed to encode Codex request: {error}")),
+            )?)?;
         let payload = context.before_provider_request(&signal, payload).await?;
-        let mut credentials = self.credentials.current(false).await?;
+        let mut credentials = self
+            .credentials
+            .current(false, self.transport.as_ref(), signal.clone())
+            .await?;
         let responses_url = self.responses_url();
 
         if self.should_attempt_websocket(&request) {
@@ -411,7 +403,9 @@ impl Provider for OpenAiCodexProvider {
             // Only retry an HTTP rejection before consuming any model stream.
             if response.status == 401 && !refreshed && credentials.source().is_some() {
                 drop(response);
-                credentials = credentials.current(true).await?;
+                credentials = credentials
+                    .current(true, self.transport.as_ref(), signal.clone())
+                    .await?;
                 refreshed = true;
                 continue;
             }

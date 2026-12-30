@@ -5,8 +5,7 @@ mod oauth;
 mod threads;
 
 pub use oauth::{
-    AnthropicOAuthToken, OAuthCredential, OAuthStart, complete_oauth,
-    complete_oauth_with_transport, refresh, refresh_with_transport, start_oauth,
+    OAuthCredential, OAuthStart, complete_oauth_with_transport, refresh_with_transport, start_oauth,
 };
 pub use threads::{
     AnthropicRuntimeScope, clear_message_thread_state, clear_scoped_message_thread_state,
@@ -683,7 +682,7 @@ async fn stream_messages(
                         .any(|entry| entry["name"] == name && entry["strict"] == true)
                 })
             });
-        let original_payload = messages::raw_payload_adapter::build_request(
+        let original_payload = pi_provider_core::encode_raw_request_payload(
             serde_json::to_vec(&built.body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode Anthropic request: {error}"))
             })?,
@@ -713,7 +712,7 @@ async fn stream_messages(
             )
         });
         let wire_payload = if let Some(ref prepared) = prepared_thread {
-            messages::raw_payload_adapter::build_request(
+            pi_provider_core::encode_raw_request_payload(
                 serde_json::to_vec(&prepared.body).map_err(|error| {
                     ProviderError::Failure(format!(
                         "failed to encode Anthropic thread request: {error}"
@@ -753,7 +752,7 @@ async fn stream_messages(
                                 "full_params materialized when thread_session_id is present",
                             ),
                         );
-                        let payload = messages::raw_payload_adapter::build_request(
+                        let payload = pi_provider_core::encode_raw_request_payload(
                             serde_json::to_vec(&created.body).map_err(|error| {
                                 ProviderError::Failure(format!(
                                     "failed to encode Anthropic retry thread request: {error}"

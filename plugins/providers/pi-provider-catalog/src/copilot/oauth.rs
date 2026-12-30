@@ -1,10 +1,8 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use pi_core::{AbortHandle, AbortSignal};
-use pi_provider_core::{
-    HttpTransport, ReqwestTransport, oauth_get, oauth_post_form, oauth_post_json,
-};
+use pi_core::AbortSignal;
+use pi_provider_core::{HttpTransport, oauth_get, oauth_post_form, oauth_post_json};
 use reqwest::Url;
 use serde::Deserialize;
 
@@ -119,14 +117,6 @@ pub fn normalize_enterprise_domain(value: &str) -> Result<Option<String>, String
     Ok(Some(host.to_ascii_lowercase()))
 }
 
-pub async fn start_device_authorization(
-    enterprise_domain: Option<&str>,
-) -> Result<DeviceAuthorization, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    start_device_authorization_with_transport(enterprise_domain, &transport, signal).await
-}
-
 pub async fn start_device_authorization_with_transport(
     enterprise_domain: Option<&str>,
     transport: &dyn HttpTransport,
@@ -167,14 +157,6 @@ pub async fn start_device_authorization_with_transport(
         expires_in_seconds: value.expires_in,
         enterprise_domain,
     })
-}
-
-pub async fn poll_device_authorization(
-    authorization: &DeviceAuthorization,
-) -> Result<OAuthCredential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    poll_device_authorization_with_transport(authorization, &transport, signal).await
 }
 
 pub async fn poll_device_authorization_with_transport(
@@ -249,15 +231,6 @@ pub async fn poll_device_authorization_with_transport(
             None => return Err("invalid GitHub device token response fields".to_string()),
         }
     }
-}
-
-pub async fn refresh(
-    github_access_token: &str,
-    enterprise_domain: Option<&str>,
-) -> Result<OAuthCredential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    refresh_with_transport(github_access_token, enterprise_domain, &transport, signal).await
 }
 
 pub async fn refresh_with_transport(

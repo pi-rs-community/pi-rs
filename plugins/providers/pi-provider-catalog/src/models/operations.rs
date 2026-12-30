@@ -7,30 +7,18 @@ mod system_one;
 
 use std::collections::BTreeMap;
 
-use pi_plugin::ProviderError;
 use pi_core::{
     AbortSignal, ClassifierContext, ClassifierModelSpec, ClassifierOptions, ClassifierResult,
     ImageModelSpec, ImagesContext, ImagesOptions, ImagesResult, ModelCallStopReason, ModelCost,
     Usage,
 };
+use pi_plugin::ProviderError;
 use pi_provider_core::ProviderCallContext;
 use pi_provider_core::{
     HttpTransport, TransportRetryOverride, collect_body_limited, insert_header,
     post_json_with_provider_hooks_and_retry_override, read_error_response,
 };
 use serde_json::Value;
-
-mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_plugin::ProviderError;
-    use pi_core::json::parse_raw_value;
-    use serde_json::value::RawValue;
-
-    pub(super) fn admit(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
 
 pub(super) struct OperationHttpError {
     pub status: Option<u16>,
@@ -96,12 +84,13 @@ impl OperationClient<'_> {
         retry_override: TransportRetryOverride<'_>,
     ) -> Result<Value, OperationHttpError> {
         let result = async {
-            let payload =
-                raw_payload_adapter::admit(serde_json::to_vec(&payload).map_err(|error| {
+            let payload = pi_provider_core::encode_raw_request_payload(
+                serde_json::to_vec(&payload).map_err(|error| {
                     ProviderError::Failure(format!(
                         "failed to encode model operation request: {error}"
                     ))
-                })?)?;
+                })?,
+            )?;
             let payload = if observe {
                 self.context
                     .before_provider_request(&self.signal, payload)

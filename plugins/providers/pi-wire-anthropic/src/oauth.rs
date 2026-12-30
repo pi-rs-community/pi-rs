@@ -1,7 +1,6 @@
 use base64::Engine;
-use pi_core::AbortHandle;
 use pi_core::time::unix_timestamp_ms_u64 as now_ms;
-use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_json};
+use pi_provider_core::{HttpTransport, oauth_post_json};
 use rand::Rng;
 use reqwest::Url;
 use serde::Deserialize;
@@ -37,8 +36,6 @@ pub struct OAuthCredential {
     pub refresh: String,
     pub expires: u64,
 }
-
-pub type AnthropicOAuthToken = OAuthCredential;
 
 impl std::fmt::Debug for OAuthCredential {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,12 +77,6 @@ pub fn start_oauth() -> Result<OAuthStart, String> {
     })
 }
 
-pub async fn complete_oauth(input: &str, verifier: &str) -> Result<OAuthCredential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    complete_oauth_with_transport(input, verifier, &transport, signal).await
-}
-
 pub async fn complete_oauth_with_transport(
     input: &str,
     verifier: &str,
@@ -115,12 +106,6 @@ pub async fn complete_oauth_with_transport(
     .await
     .map_err(|error| format!("Anthropic token exchange failed: {error}"))?;
     parse_response_bytes(status, &bytes, None, "exchange")
-}
-
-pub async fn refresh(refresh_token: &str) -> Result<OAuthCredential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    refresh_with_transport(refresh_token, &transport, signal).await
 }
 
 pub async fn refresh_with_transport(

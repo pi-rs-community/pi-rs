@@ -259,13 +259,33 @@ pub fn builtin_credential_source(
     provider: &str,
     explicit: Option<String>,
 ) -> Arc<dyn pi_provider_core::CredentialSource> {
-    builtin_credential_source_with_precedence(
+    builtin_credential_source_with_precedence_and_transport(
         credentials,
         radius_gateways,
         env_lookup,
         provider,
         explicit,
         CredentialPrecedence::EnvironmentFirst,
+        None,
+    )
+}
+
+pub fn builtin_credential_source_with_transport(
+    credentials: Arc<dyn CredentialRepository>,
+    radius_gateways: &BTreeMap<String, String>,
+    env_lookup: Option<EnvLookup>,
+    provider: &str,
+    explicit: Option<String>,
+    transport: Arc<dyn pi_provider_core::HttpTransport>,
+) -> Arc<dyn pi_provider_core::CredentialSource> {
+    builtin_credential_source_with_precedence_and_transport(
+        credentials,
+        radius_gateways,
+        env_lookup,
+        provider,
+        explicit,
+        CredentialPrecedence::EnvironmentFirst,
+        Some(transport),
     )
 }
 
@@ -277,16 +297,37 @@ pub fn builtin_credential_source_with_precedence(
     explicit: Option<String>,
     precedence: CredentialPrecedence,
 ) -> Arc<dyn pi_provider_core::CredentialSource> {
+    builtin_credential_source_with_precedence_and_transport(
+        credentials,
+        radius_gateways,
+        env_lookup,
+        provider,
+        explicit,
+        precedence,
+        None,
+    )
+}
+
+pub fn builtin_credential_source_with_precedence_and_transport(
+    credentials: Arc<dyn CredentialRepository>,
+    radius_gateways: &BTreeMap<String, String>,
+    env_lookup: Option<EnvLookup>,
+    provider: &str,
+    explicit: Option<String>,
+    precedence: CredentialPrecedence,
+    transport: Option<Arc<dyn pi_provider_core::HttpTransport>>,
+) -> Arc<dyn pi_provider_core::CredentialSource> {
     let is_radius = radius_gateways.contains_key(provider);
     let environment = provider_environment_variables(provider, false, is_radius);
     let default_radius_gateway = env_lookup
         .as_ref()
         .and_then(|lookup| lookup(crate::gateways::radius::ENV_RADIUS_GATEWAY))
         .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
-    let refresher = Arc::new(BuiltinOAuthRefresher::new(
-        radius_gateways.clone(),
-        default_radius_gateway,
-    ));
+    let mut refresher = BuiltinOAuthRefresher::new(radius_gateways.clone(), default_radius_gateway);
+    if let Some(transport) = transport {
+        refresher = refresher.with_transport(transport);
+    }
+    let refresher = Arc::new(refresher);
     Arc::new(
         AuthCredentialSource::new(credentials, provider)
             .with_explicit_key(explicit)
@@ -294,4 +335,189 @@ pub fn builtin_credential_source_with_precedence(
             .with_precedence(precedence)
             .with_refresher(refresher),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use futures::stream;
+    use pi_core::AbortSignal;
+    use pi_provider_core::{
+        Bytes, CredentialStore, HttpResponse, HttpTransport, StoredCredential, TransportError,
+    };
+    use serde_json::{json, value::RawValue};
+
+    use crate::{
+        AuthCheckDefaults, AuthCheckOptions, AuthCheckStatus, ProviderCatalogConfig,
+        check_provider_auth,
+    };
+
+    #[derive(Default)]
+    struct RecordingOAuthTransport {
+        urls: Mutex<Vec<String>>,
+    }
+
+    impl RecordingOAuthTransport {
+        fn json_response(value: serde_json::Value) -> Result<HttpResponse, TransportError> {
+            let bytes = Bytes::from(serde_json::to_vec(&value).unwrap());
+            Ok(HttpResponse {
+                status: 200,
+                content_type: Some("application/json".to_owned()),
+                headers: Vec::new(),
+                body: Box::pin(stream::once(async move { Ok(bytes) })),
+            })
+        }
+
+        fn respond(&self, url: &str) -> Result<HttpResponse, TransportError> {
+            self.urls.lock().unwrap().push(url.to_owned());
+            if url.contains("claude.com") || url.contains("anthropic.com") {
+                Self::json_response(json!({
+                    "access_token": "ant-refreshed-access",
+                    "refresh_token": "ant-refreshed-refresh",
+                    "expires_in": 3600
+                }))
+            } else if url.contains("auth.openai.com/api/accounts/oauth/token") {
+                Self::json_response(json!({
+                    "access_token": "oai-chatgpt-refreshed-access",
+                    "refresh_token": "oai-chatgpt-refreshed-refresh",
+                    "id_token": "oai-chatgpt-id-token",
+                    "scope": "openid profile offline_access chatgpt.tokens.use.direct",
+                    "expires_in": 3600
+                }))
+            } else if url.contains("auth.openai.com/oauth/token") {
+                Self::json_response(json!({
+                    "access_token": "oai-refreshed-access",
+                    "refresh_token": "oai-refreshed-refresh",
+                    "id_token": "oai-id-token",
+                    "scope": "openid profile email offline_access api.connectors.read api.connectors.invoke",
+                    "expires_in": 3600
+                }))
+            } else if url.contains("copilot_internal/v2/token") {
+                Self::json_response(json!({
+                    "token": "tid=copilot-refreshed;exp=4102444800",
+                    "expires_at": 4_102_444_800_u64
+                }))
+            } else if url.contains("githubcopilot.com/models") {
+                Self::json_response(json!({
+                    "data": [{"id": "claude-sonnet-4.6"}]
+                }))
+            } else if url.contains("kimi.com") {
+                Self::json_response(json!({
+                    "access_token": "kimi-refreshed-access",
+                    "refresh_token": "kimi-refreshed-refresh",
+                    "expires_in": 3600
+                }))
+            } else if url.contains("x.ai") {
+                Self::json_response(json!({
+                    "access_token": "xai-refreshed-access",
+                    "refresh_token": "xai-refreshed-refresh",
+                    "expires_in": 3600
+                }))
+            } else {
+                Err(TransportError::Request(format!(
+                    "unexpected OAuth URL: {url}"
+                )))
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for RecordingOAuthTransport {
+        async fn post_json(
+            &self,
+            url: &str,
+            _headers: &BTreeMap<String, String>,
+            _body: &Arc<RawValue>,
+            _signal: AbortSignal,
+        ) -> Result<HttpResponse, TransportError> {
+            self.respond(url)
+        }
+
+        async fn post_bytes(
+            &self,
+            url: &str,
+            _headers: &BTreeMap<String, String>,
+            _body: Bytes,
+            _signal: AbortSignal,
+        ) -> Result<HttpResponse, TransportError> {
+            self.respond(url)
+        }
+
+        async fn get(
+            &self,
+            url: &str,
+            _headers: &BTreeMap<String, String>,
+            _signal: AbortSignal,
+        ) -> Result<HttpResponse, TransportError> {
+            self.respond(url)
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_provider_catalog_oauth_refresh_uses_configured_transport_across_all_providers()
+    {
+        let store = Arc::new(CredentialStore::new());
+        for (provider, extra) in [
+            ("anthropic", BTreeMap::new()),
+            (
+                "openai",
+                BTreeMap::from([("clientId".to_owned(), json!("chatgpt-client-test"))]),
+            ),
+            ("openai-codex", BTreeMap::new()),
+            ("github-copilot", BTreeMap::new()),
+            ("kimi-coding", BTreeMap::new()),
+            ("xai", BTreeMap::new()),
+        ] {
+            store.insert(
+                provider,
+                StoredCredential::Oauth {
+                    access: format!("{provider}-expired-access"),
+                    refresh: format!("{provider}-refresh-token"),
+                    expires: 1.0,
+                    extra,
+                },
+            );
+        }
+
+        let transport = Arc::new(RecordingOAuthTransport::default());
+        let config = ProviderCatalogConfig::new(store).with_shared_transport(transport.clone());
+        let defaults = AuthCheckDefaults::default();
+
+        for provider in [
+            "anthropic",
+            "openai",
+            "openai-codex",
+            "github-copilot",
+            "kimi-coding",
+            "xai",
+        ] {
+            let before = transport.urls.lock().unwrap().len();
+            let result = check_provider_auth(
+                &config,
+                &defaults,
+                &AuthCheckOptions {
+                    provider: Some(provider.to_owned()),
+                    no_refresh: false,
+                    ..AuthCheckOptions::default()
+                },
+            )
+            .await;
+            let after = transport.urls.lock().unwrap().len();
+            assert!(
+                after > before,
+                "configured HttpTransport was NOT invoked when refreshing expired `{provider}` OAuth credential (status: {:?}, reason: {:?})",
+                result.status,
+                result.reason
+            );
+            assert_eq!(
+                result.status,
+                AuthCheckStatus::Ready,
+                "expected `{provider}` OAuth refresh via configured HttpTransport to leave provider Ready (reason: {:?})",
+                result.reason
+            );
+        }
+    }
 }

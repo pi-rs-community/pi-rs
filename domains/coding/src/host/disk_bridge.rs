@@ -239,17 +239,19 @@ pub fn mcp_client_auth(agent_dir: &Path) -> McpClientAuth {
     let dir = agent_dir.to_path_buf();
     let credentials: Arc<dyn CredentialRepository> = FileCredentialRepository::new(agent_dir);
     let env_lookup = process_env_lookup();
+    let transport = crate::host::settings::configured_transport_for_agent_dir(agent_dir).ok();
     build_mcp_client_auth(
         McpOAuthCredentialStore::new(agent_dir.join("mcp-auth.json")),
         Arc::new(move |provider| {
             let gateways = configured_radius_gateways_on_disk(&dir);
-            pi_provider_catalog::builtin_credential_source_with_precedence(
+            pi_provider_catalog::builtin_credential_source_with_precedence_and_transport(
                 credentials.clone(),
                 &gateways,
                 Some(env_lookup.clone()),
                 provider,
                 None,
                 pi_provider_core::CredentialPrecedence::StoredFirst,
+                transport.clone(),
             )
         }),
     )

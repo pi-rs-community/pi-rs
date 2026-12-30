@@ -8,6 +8,8 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 pub(super) const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REDIRECTS: usize = 10;
 
 use super::sse::{SseError, SseFrame};
 
@@ -139,15 +141,111 @@ impl Default for HttpBackend {
     fn default() -> Self {
         let client = reqwest::Client::builder()
             .tls_backend_preconfigured(shared_tls_config())
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("MCP HTTP client should initialize");
         Self(client)
     }
 }
 
+fn is_same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 impl HttpBackend {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_following_redirects(
+        &self,
+        mut method: Method,
+        uri: &str,
+        mut body: Option<Arc<[u8]>>,
+        session: Option<&str>,
+        cursor: Option<&str>,
+        token: Option<&str>,
+        custom: &HashMap<HeaderName, HeaderValue>,
+        request_timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, HttpBackendError> {
+        let Ok(initial_url) = reqwest::Url::parse(uri) else {
+            let mut builder =
+                self.build_request(method, uri, session, cursor, token, custom.clone())?;
+            if let Some(bytes) = body {
+                builder = builder.body(bytes.as_ref().to_vec());
+            }
+            if let Some(timeout) = request_timeout {
+                builder = builder.timeout(timeout);
+            }
+            return builder.send().await.map_err(HttpBackendError::Request);
+        };
+
+        let mut current_url = initial_url.clone();
+        let mut same_origin = true;
+
+        for hop in 0..=MAX_REDIRECTS {
+            let effective_session = same_origin.then_some(session).flatten();
+            let effective_token = same_origin.then_some(token).flatten();
+            let effective_custom = if same_origin {
+                custom.clone()
+            } else {
+                HashMap::new()
+            };
+            let mut builder = self.build_request(
+                method.clone(),
+                current_url.as_str(),
+                effective_session,
+                cursor,
+                effective_token,
+                effective_custom,
+            )?;
+            if let Some(ref bytes) = body {
+                builder = builder.body(bytes.as_ref().to_vec());
+            }
+            if let Some(timeout) = request_timeout {
+                builder = builder.timeout(timeout);
+            }
+            let response = builder.send().await.map_err(HttpBackendError::Request)?;
+            let status = response.status();
+            if !matches!(
+                status,
+                StatusCode::MOVED_PERMANENTLY
+                    | StatusCode::FOUND
+                    | StatusCode::SEE_OTHER
+                    | StatusCode::TEMPORARY_REDIRECT
+                    | StatusCode::PERMANENT_REDIRECT
+            ) || hop == MAX_REDIRECTS
+            {
+                return Ok(response);
+            }
+            let Some(location) = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(response);
+            };
+            let Ok(next_url) = current_url.join(location) else {
+                return Ok(response);
+            };
+            if !is_same_origin(&initial_url, &next_url) || !is_same_origin(&current_url, &next_url)
+            {
+                same_origin = false;
+            }
+            if (status == StatusCode::SEE_OTHER && method != Method::GET && method != Method::HEAD)
+                || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
+                    && method == Method::POST)
+            {
+                method = Method::GET;
+                body = None;
+            }
+            current_url = next_url;
+        }
+        unreachable!("redirect loop bounded by 0..=MAX_REDIRECTS")
     }
 
     pub(crate) async fn post_bytes(
@@ -159,18 +257,17 @@ impl HttpBackend {
             .as_deref()
             .is_some_and(|session| !session.is_empty());
         let response = self
-            .build_request(
+            .send_following_redirects(
                 Method::POST,
                 &request.uri,
+                Some(Arc::clone(&request.body)),
                 request.session.as_deref(),
                 None,
                 request.token.as_deref(),
-                request.headers.clone(),
-            )?
-            .body(request.body.as_ref().to_vec())
-            .send()
-            .await
-            .map_err(HttpBackendError::Request)?;
+                &request.headers,
+                None,
+            )
+            .await?;
         classify_status(&response, session_attached, request.discover_unattached)?;
         let metadata = response_metadata(&response);
         if let Some(observer) = &request.metadata_observer {
@@ -207,17 +304,17 @@ impl HttpBackend {
             .as_deref()
             .is_some_and(|session| !session.is_empty());
         let response = self
-            .build_request(
+            .send_following_redirects(
                 Method::GET,
                 &request.uri,
+                None,
                 request.session.as_deref(),
                 request.cursor.as_deref(),
                 request.token.as_deref(),
-                request.headers.clone(),
-            )?
-            .send()
-            .await
-            .map_err(HttpBackendError::Request)?;
+                &request.headers,
+                None,
+            )
+            .await?;
         classify_status(&response, session_attached, false)?;
         let metadata = response_metadata(&response);
         if let Some(observer) = &request.metadata_observer {
@@ -236,20 +333,18 @@ impl HttpBackend {
         &self,
         request: &ByteDeleteRequest,
     ) -> Result<(), HttpBackendError> {
-        let request = self.build_request(
+        self.send_following_redirects(
             Method::DELETE,
             &request.uri,
+            None,
             Some(&request.session),
             None,
             request.token.as_deref(),
-            request.headers.clone(),
-        )?;
-        request
-            .timeout(Duration::from_secs(1))
-            .send()
-            .await
-            .map(drop)
-            .map_err(HttpBackendError::Request)
+            &request.headers,
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .map(drop)
     }
 
     pub(crate) fn build_request(
@@ -261,7 +356,11 @@ impl HttpBackend {
         token: Option<&str>,
         custom: HashMap<HeaderName, HeaderValue>,
     ) -> Result<reqwest::RequestBuilder, HttpBackendError> {
-        let mut headers: HeaderMap = custom.into_iter().collect();
+        let mut headers = HeaderMap::with_capacity(custom.len() + 5);
+        for (name, mut value) in custom {
+            value.set_sensitive(true);
+            headers.insert(name, value);
+        }
         if method == Method::POST {
             headers.insert(
                 header::ACCEPT,
@@ -491,5 +590,176 @@ mod tests {
         assert_eq!(body.as_bytes(), expected);
         assert_eq!(metadata.session.as_deref(), Some("session-from-headers"));
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_authorization_session_and_custom_api_key_headers() {
+        static CRYPTO: std::sync::Once = std::sync::Once::new();
+        CRYPTO.call_once(|| {
+            crate::install_default_tls_provider();
+        });
+
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let seen_cross_origin: Arc<std::sync::Mutex<Option<axum::http::HeaderMap>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let seen_cross_clone = Arc::clone(&seen_cross_origin);
+        let router_b = axum::Router::new().route(
+            "/target",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let seen_cross_clone = Arc::clone(&seen_cross_clone);
+                async move {
+                    *seen_cross_clone.lock().unwrap() = Some(headers);
+                    let mut response =
+                        Response::new(Body::from(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+                    *response.status_mut() = StatusCode::OK;
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }),
+        );
+        let task_b = tokio::spawn(async move { axum::serve(listener_b, router_b).await.unwrap() });
+
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let cross_target = format!("http://{addr_b}/target");
+        let same_target = format!("http://{addr_a}/same-target");
+        let seen_same_origin: Arc<std::sync::Mutex<Option<axum::http::HeaderMap>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let seen_same_clone = Arc::clone(&seen_same_origin);
+        let router_a = axum::Router::new()
+            .route(
+                "/cross-redirect",
+                axum::routing::post(move || {
+                    let cross_target = cross_target.clone();
+                    async move {
+                        let mut response = Response::new(Body::empty());
+                        *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+                        response.headers_mut().insert(
+                            header::LOCATION,
+                            HeaderValue::from_str(&cross_target).unwrap(),
+                        );
+                        response
+                    }
+                }),
+            )
+            .route(
+                "/same-redirect",
+                axum::routing::post(move || {
+                    let same_target = same_target.clone();
+                    async move {
+                        let mut response = Response::new(Body::empty());
+                        *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+                        response.headers_mut().insert(
+                            header::LOCATION,
+                            HeaderValue::from_str(&same_target).unwrap(),
+                        );
+                        response
+                    }
+                }),
+            )
+            .route(
+                "/same-target",
+                axum::routing::post(move |headers: axum::http::HeaderMap| {
+                    let seen_same_clone = Arc::clone(&seen_same_clone);
+                    async move {
+                        *seen_same_clone.lock().unwrap() = Some(headers);
+                        let mut response =
+                            Response::new(Body::from(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#));
+                        *response.status_mut() = StatusCode::OK;
+                        response.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        );
+                        response
+                    }
+                }),
+            );
+        let task_a = tokio::spawn(async move { axum::serve(listener_a, router_a).await.unwrap() });
+
+        let mut custom_headers = HashMap::new();
+        custom_headers.insert(
+            http::HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("secret-api-key"),
+        );
+        custom_headers.insert(
+            http::HeaderName::from_static("x-custom-cred"),
+            HeaderValue::from_static("secret-custom"),
+        );
+
+        let backend = HttpBackend::new();
+        backend
+            .post_bytes(&BytePostRequest {
+                uri: Arc::from(format!("http://{addr_a}/cross-redirect")),
+                body: Arc::from(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.as_slice()),
+                session: Some(Arc::from("sess-secret")),
+                token: Some("secret-bearer".to_owned()),
+                headers: custom_headers.clone(),
+                max_event_bytes: 1024,
+                requires_reply: true,
+                discover_unattached: false,
+                metadata_observer: None,
+            })
+            .await
+            .unwrap();
+
+        let cross_headers = seen_cross_origin
+            .lock()
+            .unwrap()
+            .take()
+            .expect("cross-origin target must receive redirected request");
+        assert!(
+            cross_headers.get(header::AUTHORIZATION).is_none(),
+            "cross-origin redirect leaked Authorization header: {cross_headers:?}"
+        );
+        assert!(
+            cross_headers.get("x-api-key").is_none(),
+            "cross-origin redirect leaked X-Api-Key header: {cross_headers:?}"
+        );
+        assert!(
+            cross_headers.get("x-custom-cred").is_none(),
+            "cross-origin redirect leaked custom credential header: {cross_headers:?}"
+        );
+        assert!(
+            cross_headers.get("mcp-session-id").is_none(),
+            "cross-origin redirect leaked mcp-session-id header: {cross_headers:?}"
+        );
+
+        backend
+            .post_bytes(&BytePostRequest {
+                uri: Arc::from(format!("http://{addr_a}/same-redirect")),
+                body: Arc::from(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.as_slice()),
+                session: Some(Arc::from("sess-secret")),
+                token: Some("secret-bearer".to_owned()),
+                headers: custom_headers,
+                max_event_bytes: 1024,
+                requires_reply: true,
+                discover_unattached: false,
+                metadata_observer: None,
+            })
+            .await
+            .unwrap();
+
+        let same_headers = seen_same_origin
+            .lock()
+            .unwrap()
+            .take()
+            .expect("same-origin target must receive redirected request");
+        assert_eq!(
+            same_headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer secret-bearer")
+        );
+        assert_eq!(
+            same_headers.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("secret-api-key")
+        );
+
+        task_a.abort();
+        task_b.abort();
     }
 }

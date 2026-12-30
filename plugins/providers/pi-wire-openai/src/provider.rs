@@ -4,9 +4,9 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{AbortSignal, ProviderId, ResponseMetadata, StreamEvent};
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     HttpTransport, ReqwestTransport, SseDecoder, TransportError, insert_header,
     insert_openrouter_attribution_headers, is_openrouter_endpoint, post_json_with_provider_hooks,
@@ -18,8 +18,7 @@ use pi_provider_core::{
 
 use crate::config::{OpenAiCompatibleConfig, OpenAiConfig, validate_config};
 use crate::request::{
-    ResolvedOpenAiCompletionsCompat, affinity_headers_with_env, raw_payload_adapter,
-    request_body_with_env,
+    ResolvedOpenAiCompletionsCompat, affinity_headers_with_env, request_body_with_env,
 };
 use crate::stream::{ChunkState, consume_json_into};
 
@@ -129,9 +128,9 @@ impl Provider for OpenAiCompatibleProvider {
         let model_spec = request.model_spec.clone();
         let effective_provider_owned = effective_provider.to_string();
         let payload =
-            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
-                ProviderError::Failure(format!("failed to encode OpenAI request: {error}"))
-            })?)?;
+            pi_provider_core::encode_raw_request_payload(serde_json::to_vec(&body).map_err(
+                |error| ProviderError::Failure(format!("failed to encode OpenAI request: {error}")),
+            )?)?;
         let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),
@@ -342,8 +341,8 @@ fn map_transport_error(error: TransportError) -> ProviderError {
 mod tests {
     use std::sync::Mutex;
 
-    use pi_plugin::PluginError;
     use pi_core::PluginId;
+    use pi_plugin::PluginError;
     use pi_provider_core::{
         AfterProviderResponseEvent, BeforeProviderHeadersEvent, BeforeProviderRequestEvent,
         ProviderPlugin, ProviderPluginContext, ProviderPluginDriver,

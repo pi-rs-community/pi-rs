@@ -484,7 +484,7 @@ impl Provider for GoogleVertexCompatibleProvider {
         let endpoint = self.endpoint(&request, &credentials)?;
         let headers = self.headers(&request, &credentials);
         let body = request_body(&request)?;
-        let payload = super::raw_payload_adapter::build_request(
+        let payload = pi_provider_core::encode_raw_request_payload(
             serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode Google Vertex request: {error}"))
             })?,

@@ -9,7 +9,6 @@ use pi::provider::{
     AuthCredentialSource, CredentialKind, CredentialSource, ProviderCredential, StoredCredential,
     process_env_lookup, raw_metadata, resolve_configured_api_key,
 };
-use pi::providers::catalog::builtin_credential_source;
 use pi::session::PluginProviderAuthAccess;
 use pi_js_plugin::{
     JsProviderCallbackClient, JsProviderCredentialResolver, JsProviderOAuthManifest,
@@ -160,12 +159,16 @@ impl PluginProviderAuthAccess for CodingProviderAuthAccess {
             return Ok(Some(resolved));
         }
         let gateways = configured_radius_gateways_on_disk(&self.agent_dir);
-        let builtin = builtin_credential_source(
+        let transport =
+            crate::host::settings::configured_transport_for_agent_dir(&self.agent_dir).ok();
+        let builtin = pi_provider_catalog::builtin_credential_source_with_precedence_and_transport(
             FileCredentialRepository::new(&self.agent_dir),
             &gateways,
             Some(process_env_lookup()),
             provider.as_str(),
             None,
+            pi_provider_core::CredentialPrecedence::EnvironmentFirst,
+            transport,
         );
         match builtin.resolve(&signal).await {
             Ok(Some(cred)) if !cred.secret.trim().is_empty() => Ok(Some(cred.secret)),

@@ -42,7 +42,9 @@ pub use dynamic::{
 pub use models::{ModelsPlugin, ModelsPluginOptions, models_json_schema};
 pub use oauth::{
     BuiltinOAuthRefresher, builtin_credential_source, builtin_credential_source_with_precedence,
-    provider_environment_variables, read_environment_credential,
+    builtin_credential_source_with_precedence_and_transport,
+    builtin_credential_source_with_transport, provider_environment_variables,
+    read_environment_credential,
 };
 pub use pi_provider_core::{
     AuthCredentialSource, CredentialPrecedence, CredentialRepository, CredentialStore, EnvLookup,

@@ -20,18 +20,6 @@ use pi_provider_core::{
     ProviderRequest, ProviderStream,
 };
 
-mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
-    use serde_json::value::RawValue;
-
-    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
-
 pub const AZURE_OPENAI_RESPONSES_API: &str = "azure-openai-responses";
 pub const AZURE_PROVIDER_ID: &str = "azure-openai-responses";
 const DEFAULT_API_VERSION: &str = "v1";
@@ -492,10 +480,11 @@ impl Provider for AzureOpenAiResponsesProvider {
         let body = responses::azure_request_body(&wire_request)?;
         let model_spec = wire_request.model_spec.clone();
         let service_tier = wire_request.service_tier.clone();
-        let payload =
-            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+        let payload = pi_provider_core::encode_raw_request_payload(
+            serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode Azure OpenAI request: {error}"))
-            })?)?;
+            })?,
+        )?;
         let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),

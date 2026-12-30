@@ -29,18 +29,6 @@ use pi_provider_core::{
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
-mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_core::json::parse_raw_value;
-    use pi_plugin::ProviderError;
-    use serde_json::value::RawValue;
-
-    pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
-
 pub const MISTRAL_CONVERSATIONS_API: &str = "mistral-conversations";
 pub const MISTRAL_PROVIDER_ID: &str = "mistral";
 pub const MISTRAL_BASE_URL: &str = "https://api.mistral.ai";
@@ -265,10 +253,11 @@ impl Provider for MistralCompatibleProvider {
             .unwrap_or_else(|| mistral_endpoint(&self.config.base_url));
         let headers = self.headers(&request, Some(context.env()));
         let body = request_body_with_env(&request, Some(context.env()))?;
-        let payload =
-            raw_payload_adapter::build_request(serde_json::to_vec(&body).map_err(|error| {
+        let payload = pi_provider_core::encode_raw_request_payload(
+            serde_json::to_vec(&body).map_err(|error| {
                 ProviderError::Failure(format!("failed to encode Mistral request: {error}"))
-            })?)?;
+            })?,
+        )?;
         let payload = context.before_provider_request(&signal, payload).await?;
         let response = post_json_with_provider_hooks(
             self.transport.as_ref(),

@@ -3,31 +3,19 @@ use std::collections::HashMap;
 use async_stream::stream;
 use base64::Engine;
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, ContentMetadata, Environment, Message, ModelCost, ModelSpec,
     ProviderId, ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel,
     ToolCallId, Usage,
 };
+use pi_plugin::ProviderError;
 use pi_provider_core::{CacheRetention, ProviderRequest, ProviderStream};
 use pi_provider_core::{
     TransformTarget, clamp_thinking_budget_to_answer_room, resolve_cache_retention,
     split_error_tool_result_images, thinking_budget_for_level, transform_messages,
 };
 use serde_json::{Map, Value, json};
-
-pub(crate) mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_plugin::ProviderError;
-    use pi_core::json::parse_raw_value;
-    use serde_json::value::RawValue;
-
-    pub(crate) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
 
 use crate::bedrock::BEDROCK_CONVERSE_STREAM_API;
 use crate::bedrock::eventstream::{EventFrame, EventStreamDecoder};

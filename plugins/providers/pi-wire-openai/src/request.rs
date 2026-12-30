@@ -15,18 +15,6 @@ use serde_json::{Value, json};
 use crate::completions_reasoning::{CompletionsThinkingSignature, resolve_reasoning_replay};
 use crate::responses::PromptCacheKeyMode;
 
-pub(crate) mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_plugin::ProviderError;
-    use pi_core::json::parse_raw_value;
-    use serde_json::value::RawValue;
-
-    pub(crate) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OpenAiCompletionsCompat {

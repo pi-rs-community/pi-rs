@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use async_stream::stream;
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, ContentMetadata, Environment, ImageContent, Message, ModelSpec,
     ProviderId, ResponseMetadata, ResponseMetadataPatch, StopReason, StreamEvent, SystemMessage,
     ToolCallId, ToolDeclaration, ToolSpec, Usage,
 };
+use pi_plugin::ProviderError;
 use pi_provider_core::{CacheRetention, ProviderRequest, ProviderStream};
 use pi_provider_core::{
     HttpBodyStream, SseDecoder, TransformTarget, TransportError, adjust_max_tokens_for_thinking,
@@ -22,18 +22,6 @@ use pi_provider_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-
-pub(crate) mod raw_payload_adapter {
-    use std::sync::Arc;
-
-    use pi_plugin::ProviderError;
-    use pi_core::json::parse_raw_value;
-    use serde_json::value::RawValue;
-
-    pub(crate) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
-        parse_raw_value(&encoded).map_err(|error| ProviderError::Protocol(error.to_string()))
-    }
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AnthropicMode {

@@ -808,16 +808,6 @@ pub mod oauth {
         (None, format!("{prefix}: {detail}"))
     }
 
-    pub async fn discover_authorization_endpoint(gateway: &str) -> Result<String, String> {
-        let (_handle, signal) = pi_core::AbortHandle::new();
-        discover_authorization_endpoint_with_transport(
-            gateway,
-            &pi_provider_core::ReqwestTransport::new(),
-            signal,
-        )
-        .await
-    }
-
     pub async fn discover_authorization_endpoint_with_transport(
         gateway: &str,
         transport: &dyn pi_provider_core::HttpTransport,
@@ -917,24 +907,6 @@ pub mod oauth {
         })
     }
 
-    pub async fn exchange_authorization_code(
-        gateway: &str,
-        redirect_uri: &str,
-        code: &str,
-        code_verifier: &str,
-    ) -> Result<Credential, String> {
-        let (_handle, signal) = pi_core::AbortHandle::new();
-        exchange_authorization_code_with_transport(
-            gateway,
-            redirect_uri,
-            code,
-            code_verifier,
-            &pi_provider_core::ReqwestTransport::new(),
-            signal,
-        )
-        .await
-    }
-
     pub async fn exchange_authorization_code_with_transport(
         gateway: &str,
         redirect_uri: &str,
@@ -957,16 +929,6 @@ pub mod oauth {
         )
         .await
         .map_err(|(_, message)| message)
-    }
-
-    pub async fn start_device_authorization(gateway: &str) -> Result<DeviceAuthorization, String> {
-        let (_handle, signal) = pi_core::AbortHandle::new();
-        start_device_authorization_with_transport(
-            gateway,
-            &pi_provider_core::ReqwestTransport::new(),
-            signal,
-        )
-        .await
     }
 
     pub async fn start_device_authorization_with_transport(
@@ -1025,18 +987,6 @@ pub mod oauth {
         })
     }
 
-    pub async fn poll_device_authorization(
-        device: &DeviceAuthorization,
-    ) -> Result<Credential, String> {
-        let (_handle, signal) = pi_core::AbortHandle::new();
-        poll_device_authorization_with_transport(
-            device,
-            &pi_provider_core::ReqwestTransport::new(),
-            signal,
-        )
-        .await
-    }
-
     pub async fn poll_device_authorization_with_transport(
         device: &DeviceAuthorization,
         transport: &dyn pi_provider_core::HttpTransport,
@@ -1081,17 +1031,6 @@ pub mod oauth {
         })
         .await
         .map_err(|_| "Device authorization expired.".to_owned())?
-    }
-
-    pub async fn refresh(gateway: &str, refresh_token: &str) -> Result<Credential, String> {
-        let (_handle, signal) = pi_core::AbortHandle::new();
-        refresh_with_transport(
-            gateway,
-            refresh_token,
-            &pi_provider_core::ReqwestTransport::new(),
-            signal,
-        )
-        .await
     }
 
     pub async fn refresh_with_transport(
@@ -1368,9 +1307,15 @@ mod tests {
             }
         });
 
-        let discovered = oauth::discover_authorization_endpoint(&gateway)
-            .await
-            .unwrap();
+        let transport = pi_provider_core::ReqwestTransport::new();
+        let (_handle, signal) = pi_core::AbortHandle::new();
+        let discovered = oauth::discover_authorization_endpoint_with_transport(
+            &gateway,
+            &transport,
+            signal.clone(),
+        )
+        .await
+        .unwrap();
         let url = oauth::build_authorization_url(
             &discovered,
             RADIUS_REDIRECT_URI,
@@ -1382,23 +1327,32 @@ mod tests {
         assert!(url.contains("handoff=url"));
         assert!(url.contains("code_challenge=challenge-123"));
 
-        let browser_cred = oauth::exchange_authorization_code(
+        let browser_cred = oauth::exchange_authorization_code_with_transport(
             &gateway,
             RADIUS_REDIRECT_URI,
             "auth-code-1",
             "verifier-123",
+            &transport,
+            signal.clone(),
         )
         .await
         .unwrap();
         assert_eq!(browser_cred.access, "browser-access");
 
-        let device = oauth::start_device_authorization(&gateway).await.unwrap();
-        let device_cred = oauth::poll_device_authorization(&device).await.unwrap();
+        let device =
+            oauth::start_device_authorization_with_transport(&gateway, &transport, signal.clone())
+                .await
+                .unwrap();
+        let device_cred =
+            oauth::poll_device_authorization_with_transport(&device, &transport, signal.clone())
+                .await
+                .unwrap();
         assert_eq!(device_cred.access, "device-access");
 
-        let rotated = oauth::refresh(&gateway, &device_cred.refresh)
-            .await
-            .unwrap();
+        let rotated =
+            oauth::refresh_with_transport(&gateway, &device_cred.refresh, &transport, signal)
+                .await
+                .unwrap();
         assert_eq!(rotated.access, "rotated-access");
         assert_eq!(rotated.refresh, "rotated-refresh");
 

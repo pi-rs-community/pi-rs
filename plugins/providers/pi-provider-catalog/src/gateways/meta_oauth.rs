@@ -4,8 +4,12 @@
 //! `https://auth.meta.com` returns an identity token, which is exchanged for a
 //! ~24h Model API key via `https://api.meta.ai/muse-code/key`. The identity
 //! token is stored as `refresh` and the minted API key as `access`.
-use pi_core::{AbortHandle, AbortSignal};
-use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_form, oauth_post_json};
+#[cfg(test)]
+use pi_core::AbortHandle;
+use pi_core::AbortSignal;
+#[cfg(test)]
+use pi_provider_core::ReqwestTransport;
+use pi_provider_core::{HttpTransport, oauth_post_form, oauth_post_json};
 use reqwest::Url;
 use serde::Deserialize;
 use std::time::Duration;
@@ -118,11 +122,6 @@ fn error_detail(json: Option<&serde_json::Value>) -> String {
     String::new()
 }
 
-pub async fn start() -> Result<DeviceAuthorization, String> {
-    let (_handle, signal) = AbortHandle::new();
-    start_with_transport(&ReqwestTransport::new(), signal).await
-}
-
 pub async fn start_with_transport(
     transport: &dyn HttpTransport,
     signal: AbortSignal,
@@ -187,11 +186,6 @@ async fn start_at_with_transport(
         auth_host: auth_host.to_owned(),
         mint_url: mint_url.to_owned(),
     })
-}
-
-pub async fn poll(device: &DeviceAuthorization) -> Result<Credential, String> {
-    let (_handle, signal) = AbortHandle::new();
-    poll_with_transport(device, &ReqwestTransport::new(), signal).await
 }
 
 pub async fn poll_with_transport(
@@ -273,11 +267,6 @@ async fn poll_identity_token_with_transport(
     })
     .await
     .map_err(|_| "Meta device authorization expired. Please restart login.".to_owned())?
-}
-
-pub async fn refresh(identity_token: &str) -> Result<Credential, String> {
-    let (_handle, signal) = AbortHandle::new();
-    refresh_with_transport(identity_token, &ReqwestTransport::new(), signal).await
 }
 
 pub async fn refresh_with_transport(
@@ -457,7 +446,10 @@ mod tests {
             device.verification_uri,
             "https://auth.meta.com/device?user_code=META-1234"
         );
-        let initial = poll(&device).await.unwrap();
+        let (_handle, signal) = AbortHandle::new();
+        let initial = poll_with_transport(&device, &ReqwestTransport::new(), signal)
+            .await
+            .unwrap();
         assert_eq!(initial.access, "minted-key-1");
         assert_eq!(initial.refresh, "identity-token-1");
 

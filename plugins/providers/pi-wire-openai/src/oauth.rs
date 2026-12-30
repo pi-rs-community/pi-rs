@@ -1,8 +1,8 @@
 use std::time::Duration;
 
+use pi_core::AbortSignal;
 use pi_core::time::unix_timestamp_ms_u64 as now_ms;
-use pi_core::{AbortHandle, AbortSignal};
-use pi_provider_core::{HttpTransport, ReqwestTransport, oauth_post_form, oauth_post_json};
+use pi_provider_core::{HttpTransport, oauth_post_form, oauth_post_json};
 use serde::Deserialize;
 
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -98,12 +98,6 @@ impl ErrorCode {
     }
 }
 
-pub async fn start_device_authorization() -> Result<DeviceAuthorization, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    start_device_authorization_with_transport(&transport, signal).await
-}
-
 pub async fn start_device_authorization_with_transport(
     transport: &dyn HttpTransport,
     signal: AbortSignal,
@@ -134,14 +128,6 @@ pub async fn start_device_authorization_with_transport(
         interval_seconds: value.interval.max(1),
         expires_in_seconds: TIMEOUT_SECONDS,
     })
-}
-
-pub async fn poll_device_authorization(
-    authorization: &DeviceAuthorization,
-) -> Result<OAuthCredential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    poll_device_authorization_with_transport(authorization, &transport, signal).await
 }
 
 pub async fn poll_device_authorization_with_transport(
@@ -195,12 +181,6 @@ pub async fn poll_device_authorization_with_transport(
     }
 }
 
-pub async fn refresh(refresh_token: &str) -> Result<OAuthCredential, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    refresh_with_transport(refresh_token, &transport, signal).await
-}
-
 pub async fn refresh_with_transport(
     refresh_token: &str,
     transport: &dyn HttpTransport,
@@ -211,12 +191,6 @@ pub async fn refresh_with_transport(
             .await?
             .into(),
     )
-}
-
-pub(crate) async fn refresh_tokens(refresh_token: &str) -> Result<TokenResponse, String> {
-    let transport = ReqwestTransport::new();
-    let (_, signal) = AbortHandle::new();
-    refresh_tokens_with_transport(refresh_token, &transport, signal).await
 }
 
 pub(crate) async fn refresh_tokens_with_transport(

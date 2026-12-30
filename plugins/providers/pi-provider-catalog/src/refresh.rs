@@ -144,10 +144,10 @@ impl BuiltinProviderSet {
         let default_radius_gateway = config
             .lookup_env(crate::gateways::radius::ENV_RADIUS_GATEWAY)
             .map(|url| crate::gateways::radius::normalize_radius_gateway_url(&url));
-        let refresher = Arc::new(BuiltinOAuthRefresher::new(
-            radius_gateways,
-            default_radius_gateway,
-        ));
+        let refresher = Arc::new(
+            BuiltinOAuthRefresher::new(radius_gateways, default_radius_gateway)
+                .with_transport(Arc::clone(&self.transport)),
+        );
         let (_, signal) = pi_core::AbortHandle::new();
         let mut warnings = Vec::new();
         let entries = self
@@ -357,7 +357,10 @@ impl BuiltinProviderSet {
         let route = models
             .catalog_request_config(&"openrouter".into(), &signal)
             .await?;
-        let refresher = Arc::new(BuiltinOAuthRefresher::new(self.radius_gateway_map(), None));
+        let refresher = Arc::new(
+            BuiltinOAuthRefresher::new(self.radius_gateway_map(), None)
+                .with_transport(Arc::clone(&self.transport)),
+        );
         let key = match route.api_key {
             Some(key) => Some(key),
             None => AuthCredentialSource::new(config.credentials.clone(), "openrouter")
