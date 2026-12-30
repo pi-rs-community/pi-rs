@@ -976,7 +976,7 @@ pub struct CodingSessionPool {
     active_session_notify: Arc<Notify>,
     change_generation: AtomicU64,
     sqlite_repo: Option<Arc<SqliteSessionRepo>>,
-    preview_cache: Mutex<HashMap<PathBuf, CachedJsonlPreview>>,
+    preview_cache: Arc<Mutex<HashMap<PathBuf, CachedJsonlPreview>>>,
     workspace_cache: Arc<crate::cache::WorkspaceGenerationCache>,
     catalog_events: tokio::sync::broadcast::Sender<CatalogChangedEvent>,
     catalog_revision: Arc<AtomicU64>,
@@ -1064,7 +1064,7 @@ impl CodingSessionPool {
             active_session_notify: Arc::new(Notify::new()),
             change_generation: AtomicU64::new(1),
             sqlite_repo,
-            preview_cache: Mutex::new(HashMap::new()),
+            preview_cache: Arc::new(Mutex::new(HashMap::new())),
             workspace_cache: Arc::new(crate::cache::WorkspaceGenerationCache::new()),
             catalog_events,
             catalog_revision: Arc::new(AtomicU64::new(0)),
@@ -1424,14 +1424,20 @@ impl CodingSessionPool {
         MuxError::Storage(err.to_string())
     }
 
-    fn lease_contention_for(&self, session_id: &str) -> Option<LeaseContentionInfo> {
-        let repo = self.sqlite_repo.as_ref()?;
-        let active = repo.active_lease(session_id).ok()??;
-        let (own_kind, own_id, own_pid) = repo.lease_owner_identity();
-        if active.holder_kind == *own_kind && active.holder_id == own_id && active.pid == own_pid {
-            None
-        } else {
-            Some(LeaseContentionInfo::from(active))
+    fn blocking_fs_context(&self) -> BlockingPoolFsContext {
+        BlockingPoolFsContext {
+            base_cwd: self.base_config.cwd.clone(),
+            agent_dir: self.base_config.agent_dir.clone(),
+            sessions_dir: self.sessions_dir.clone(),
+            sidecar_sessions_dir: self.sidecar_sessions_dir.clone(),
+            legacy_daemon_sidecar_dir: self.legacy_daemon_sidecar_dir.clone(),
+            extra_jsonl_roots: self
+                .background
+                .as_ref()
+                .map(|bg| bg.extra_jsonl_roots())
+                .unwrap_or_default(),
+            preview_cache: Arc::clone(&self.preview_cache),
+            sqlite_repo: self.sqlite_repo.clone(),
         }
     }
 
@@ -1936,51 +1942,57 @@ impl CodingSessionPool {
             });
         }
 
-        let leased_elsewhere = self.lease_contention_for(trimmed);
-        let default_permission_mode = self
-            .settings
-            .load(&self.base_config.settings_context(false))
-            .effective()
-            .permissions
-            .default_mode
-            .clone();
+        let session_id_owned = trimmed.to_owned();
+        let fs_ctx = self.blocking_fs_context();
+        let settings = self.settings.clone();
+        let settings_ctx = self.base_config.settings_context(false);
+        run_blocking_mux("cold history", move || {
+            let leased_elsewhere = fs_ctx.lease_contention_for(&session_id_owned);
+            let default_permission_mode = settings
+                .load(&settings_ctx)
+                .effective()
+                .permissions
+                .default_mode
+                .clone();
 
-        // 2. Read-only SQLite WAL path (zero lease, zero Agent boot).
-        if let Some(ref repo) = self.sqlite_repo {
-            match repo.load_readonly_state(trimmed) {
-                Ok((header, state)) => {
-                    return history::project_cold_history_from_state(
-                        &header,
-                        &state,
-                        &self.base_config.cwd,
-                        None,
-                        default_permission_mode,
-                        include_tree,
-                        false,
-                        leased_elsewhere,
-                    );
+            // 2. Read-only SQLite WAL path (zero lease, zero Agent boot).
+            if let Some(ref repo) = fs_ctx.sqlite_repo {
+                match repo.load_readonly_state(&session_id_owned) {
+                    Ok((header, state)) => {
+                        return history::project_cold_history_from_state(
+                            &header,
+                            &state,
+                            &fs_ctx.base_cwd,
+                            None,
+                            default_permission_mode,
+                            include_tree,
+                            false,
+                            leased_elsewhere,
+                        );
+                    }
+                    Err(pi::HistoryError::NotFound(_)) => {}
+                    Err(err) => return Err(MuxError::Storage(err.to_string())),
                 }
-                Err(pi::HistoryError::NotFound(_)) => {}
-                Err(err) => return Err(MuxError::Storage(err.to_string())),
             }
-        }
 
-        // 3. Fallback to legacy `.jsonl` or sidecar `.jsonl` file on disk.
-        let path = self.resolve_session_jsonl_path(trimmed)?;
-        let bytes = fs::read(&path)?;
-        let decoded = decode_jsonl_bytes(Arc::from(bytes))
-            .map_err(|err| MuxError::Storage(err.to_string()))?;
-        let (header, state, _repair) = decoded.into_parts();
-        history::project_cold_history_from_state(
-            &header,
-            &state,
-            &self.base_config.cwd,
-            Some(&path),
-            default_permission_mode,
-            include_tree,
-            false,
-            leased_elsewhere,
-        )
+            // 3. Fallback to legacy `.jsonl` or sidecar `.jsonl` file on disk.
+            let path = fs_ctx.resolve_session_jsonl_path(&session_id_owned)?;
+            let bytes = fs::read(&path)?;
+            let decoded = decode_jsonl_bytes(Arc::from(bytes))
+                .map_err(|err| MuxError::Storage(err.to_string()))?;
+            let (header, state, _repair) = decoded.into_parts();
+            history::project_cold_history_from_state(
+                &header,
+                &state,
+                &fs_ctx.base_cwd,
+                Some(&path),
+                default_permission_mode,
+                include_tree,
+                false,
+                leased_elsewhere,
+            )
+        })
+        .await
     }
 
     /// Creates a new interactive coding session, enforcing [`TransportTrust`] confinement and
@@ -2195,54 +2207,71 @@ impl CodingSessionPool {
                 "session id must not be empty".to_owned(),
             ));
         }
-        let canonical_allowed = confinement::canonicalize_allowed_roots(allowed_roots);
 
-        if let Some(entry) = self.get_live_session(trimmed).await {
-            return self.validate_live_entry_allowed(&entry, allowed_roots, &canonical_allowed);
-        }
-
-        if let Some(ref bg) = self.background {
-            let now_ms = pi_core::time::unix_timestamp_ms();
-            if let Ok(bg_list) = bg.list_background_sessions(now_ms).await
-                && let Some(item) = bg_list.into_iter().find(|s| s.session_id == trimmed)
-            {
-                confinement::ensure_dir_within_allowed_roots(
-                    &item.cwd,
-                    allowed_roots,
-                    &canonical_allowed,
-                )?;
-                if let Some(ref wt) = item.worktree_path {
-                    confinement::ensure_dir_within_allowed_roots(
-                        wt,
-                        allowed_roots,
-                        &canonical_allowed,
-                    )?;
-                }
-                if let Some(ref preset) = item.workspace {
-                    confinement::validate_workspace_preset_allowed(
-                        &self.base_config.agent_dir,
-                        preset,
-                        allowed_roots,
-                        &canonical_allowed,
-                    )?;
-                }
-                return Ok(());
+        let live_entry = self.get_live_session(trimmed).await;
+        let bg_item = if live_entry.is_none() {
+            if let Some(ref bg) = self.background {
+                let now_ms = pi_core::time::unix_timestamp_ms();
+                bg.list_background_sessions(now_ms)
+                    .await
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|s| s.session_id == trimmed))
+            } else {
+                None
             }
-        }
-
-        if let Some(ref repo) = self.sqlite_repo
-            && let Ok(Some((sum, _))) = repo.find_by_id_including_isolated(trimmed).await
-        {
-            return self.validate_sqlite_summary_allowed(&sum, allowed_roots, &canonical_allowed);
-        }
-
-        let jsonl_path = match self.resolve_session_jsonl_path(trimmed) {
-            Ok(path) => path,
-            Err(_) if allow_missing => return Ok(()),
-            Err(err) => return Err(err),
+        } else {
+            None
         };
-        let meta = jsonl_metadata(&jsonl_path).map_err(|err| MuxError::Storage(err.to_string()))?;
-        self.validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)
+        let sql_sum = if live_entry.is_none() && bg_item.is_none() {
+            if let Some(ref repo) = self.sqlite_repo {
+                repo.find_by_id_including_isolated(trimmed)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(sum, _)| sum)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let fs_ctx = self.blocking_fs_context();
+        let allowed_owned = allowed_roots.to_vec();
+        let target_owned = trimmed.to_owned();
+        run_blocking_mux("ensure session allowed", move || {
+            let canonical_allowed = confinement::canonicalize_allowed_roots(&allowed_owned);
+            if let Some(entry) = live_entry {
+                return fs_ctx.validate_live_entry_allowed(
+                    &entry,
+                    &allowed_owned,
+                    &canonical_allowed,
+                );
+            }
+            if let Some(item) = bg_item {
+                return fs_ctx.validate_background_summary_allowed(
+                    &item,
+                    &allowed_owned,
+                    &canonical_allowed,
+                );
+            }
+            if let Some(sum) = sql_sum {
+                return fs_ctx.validate_sqlite_summary_allowed(
+                    &sum,
+                    &allowed_owned,
+                    &canonical_allowed,
+                );
+            }
+            let jsonl_path = match fs_ctx.resolve_session_jsonl_path(&target_owned) {
+                Ok(path) => path,
+                Err(_) if allow_missing => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let meta =
+                jsonl_metadata(&jsonl_path).map_err(|err| MuxError::Storage(err.to_string()))?;
+            fs_ctx.validate_jsonl_meta_allowed(&meta, &allowed_owned, &canonical_allowed)
+        })
+        .await
     }
 
     fn validate_sqlite_summary_allowed(
@@ -2251,52 +2280,11 @@ impl CodingSessionPool {
         allowed_roots: &[PathBuf],
         canonical_allowed: &[PathBuf],
     ) -> Result<(), MuxError> {
-        if allowed_roots.is_empty() {
-            return Ok(());
-        }
-        let target_cwd = preview::extract_summary_cwd(sum)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.base_config.cwd.clone());
-        confinement::ensure_dir_within_allowed_roots(
-            &target_cwd,
+        self.blocking_fs_context().validate_sqlite_summary_allowed(
+            sum,
             allowed_roots,
             canonical_allowed,
-        )?;
-        let parsed_meta = sum
-            .metadata
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-        if let Some(ref meta_val) = parsed_meta {
-            if let Some(preset) = meta_val
-                .get("pi-rs.workspace-preset")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                confinement::validate_workspace_preset_allowed(
-                    &self.base_config.agent_dir,
-                    preset,
-                    allowed_roots,
-                    canonical_allowed,
-                )?;
-            }
-            if let Some(roots) = meta_val
-                .get("pi-rs.workspace")
-                .and_then(|ws| ws.get("roots"))
-                .and_then(Value::as_array)
-            {
-                for root in roots {
-                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
-                        confinement::ensure_dir_within_allowed_roots(
-                            Path::new(path_str),
-                            allowed_roots,
-                            canonical_allowed,
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        )
     }
 
     pub fn validate_live_entry_allowed(
@@ -2305,30 +2293,11 @@ impl CodingSessionPool {
         allowed_roots: &[PathBuf],
         canonical_allowed: &[PathBuf],
     ) -> Result<(), MuxError> {
-        if allowed_roots.is_empty() {
-            return Ok(());
-        }
-        confinement::ensure_dir_within_allowed_roots(
-            entry.cwd(),
+        self.blocking_fs_context().validate_live_entry_allowed(
+            entry,
             allowed_roots,
             canonical_allowed,
-        )?;
-        if let Ok(active_cwd) = entry.session().catalog().env().require_cwd() {
-            confinement::ensure_dir_within_allowed_roots(
-                &active_cwd,
-                allowed_roots,
-                canonical_allowed,
-            )?;
-        }
-        if let Some(preset) = entry.workspace_preset() {
-            confinement::validate_workspace_preset_allowed(
-                &self.base_config.agent_dir,
-                preset,
-                allowed_roots,
-                canonical_allowed,
-            )?;
-        }
-        Ok(())
+        )
     }
 
     pub fn validate_jsonl_meta_allowed(
@@ -2337,49 +2306,11 @@ impl CodingSessionPool {
         allowed_roots: &[PathBuf],
         canonical_allowed: &[PathBuf],
     ) -> Result<(), MuxError> {
-        if allowed_roots.is_empty() {
-            return Ok(());
-        }
-        let target_cwd = meta
-            .cwd
-            .as_deref()
-            .unwrap_or(self.base_config.cwd.as_path());
-        confinement::ensure_dir_within_allowed_roots(target_cwd, allowed_roots, canonical_allowed)?;
-        let parsed_meta = meta
-            .metadata
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-        if let Some(ref meta_val) = parsed_meta {
-            if let Some(preset) = meta_val
-                .get("pi-rs.workspace-preset")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                confinement::validate_workspace_preset_allowed(
-                    &self.base_config.agent_dir,
-                    preset,
-                    allowed_roots,
-                    canonical_allowed,
-                )?;
-            }
-            if let Some(roots) = meta_val
-                .get("pi-rs.workspace")
-                .and_then(|ws| ws.get("roots"))
-                .and_then(Value::as_array)
-            {
-                for root in roots {
-                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
-                        confinement::ensure_dir_within_allowed_roots(
-                            Path::new(path_str),
-                            allowed_roots,
-                            canonical_allowed,
-                        )?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.blocking_fs_context().validate_jsonl_meta_allowed(
+            meta,
+            allowed_roots,
+            canonical_allowed,
+        )
     }
 
     /// Opens an already-live or cold session (SQLite first, legacy `.jsonl` fallback) using
@@ -2768,13 +2699,33 @@ impl CodingSessionPool {
             ));
         }
 
-        let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
-
-        // 1. Persisted SQLite isolated children (sidecars only; never subagents).
-        if let Some(ref repo) = self.sqlite_repo
+        let sql_children = if let Some(ref repo) = self.sqlite_repo
             && let Ok(children) = repo.list_isolated_children(parent).await
         {
-            for sum in children {
+            children
+        } else {
+            Vec::new()
+        };
+        let live_sidecars: Vec<Arc<InteractiveSessionEntry>> = {
+            let map = self.sessions.read().await;
+            map.values()
+                .filter(|entry| {
+                    entry.session_kind == SessionKind::Sidecar
+                        && entry.parent_session_id.as_deref() == Some(parent)
+                })
+                .cloned()
+                .collect()
+        };
+
+        let parent_owned = parent.to_owned();
+        let fs_ctx = self.blocking_fs_context();
+        let now_ms = pi_core::time::unix_timestamp_ms();
+        run_blocking_mux("list sidecars", move || {
+            let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
+            let mut worktree_cache: HashMap<PathBuf, bool> = HashMap::new();
+
+            // 1. Persisted SQLite isolated children (sidecars only; never subagents).
+            for sum in sql_children {
                 let parsed_meta = sum
                     .metadata
                     .as_deref()
@@ -2786,7 +2737,7 @@ impl CodingSessionPool {
                 if kind_str == Some("subagent") {
                     continue;
                 }
-                let unified = self.summary_from_sqlite_row(&sum);
+                let unified = fs_ctx.summary_from_sqlite_row(&sum, &mut worktree_cache);
                 if kind_str != Some("sidecar")
                     && is_subagent_first_message(unified.first_user_message.as_deref())
                 {
@@ -2794,76 +2745,68 @@ impl CodingSessionPool {
                 }
                 by_id.insert(unified.session_id.clone(), unified);
             }
-        }
 
-        // 2. Legacy `<agent_dir>/sidecar-sessions/*.jsonl` and `<agent_dir>/daemon/sidecar-sessions/*.jsonl`.
-        for root in [&self.sidecar_sessions_dir, &self.legacy_daemon_sidecar_dir] {
-            for path in discover_jsonl_files(root) {
-                let Ok(meta) = jsonl_metadata(&path) else {
-                    continue;
-                };
-                if by_id.contains_key(&meta.id) {
-                    continue;
+            // 2. Legacy `<agent_dir>/sidecar-sessions/*.jsonl` and `<agent_dir>/daemon/sidecar-sessions/*.jsonl`.
+            for root in [
+                &fs_ctx.sidecar_sessions_dir,
+                &fs_ctx.legacy_daemon_sidecar_dir,
+            ] {
+                for path in discover_jsonl_files(root) {
+                    let Ok(meta) = jsonl_metadata(&path) else {
+                        continue;
+                    };
+                    if by_id.contains_key(&meta.id) {
+                        continue;
+                    }
+                    let parsed_meta = meta
+                        .metadata
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                    let meta_parent = meta
+                        .parent_session_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            parsed_meta
+                                .as_ref()
+                                .and_then(|v| v.get("pi-rs.parent-session-id"))
+                                .and_then(Value::as_str)
+                        });
+                    if meta_parent != Some(parent_owned.as_str()) {
+                        continue;
+                    }
+                    let cwd = meta.cwd.clone().unwrap_or_else(|| fs_ctx.base_cwd.clone());
+                    let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+                    let preview = fs_ctx.cached_jsonl_preview(&path);
+                    let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
+                    let is_wt = is_worktree_cached(&mut worktree_cache, &cwd);
+                    by_id.insert(
+                        meta.id.clone(),
+                        UnifiedSessionSummary {
+                            session_id: meta.id,
+                            profile: SessionProfile::Interactive,
+                            cwd,
+                            title: preview.name,
+                            first_user_message: preview.first_user_message,
+                            workspace_preset: preview.workspace_preset,
+                            branch: None,
+                            jsonl_path: Some(path),
+                            is_running: false,
+                            in_memory: false,
+                            active_subscribers: 0,
+                            pending_approvals: 0,
+                            updated_at_ms,
+                            message_count: None,
+                            size_bytes,
+                            storage_kind: Some("jsonl".to_owned()),
+                            is_worktree: Some(is_wt),
+                        },
+                    );
                 }
-                let parsed_meta = meta
-                    .metadata
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                let meta_parent = meta
-                    .parent_session_id
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| {
-                        parsed_meta
-                            .as_ref()
-                            .and_then(|v| v.get("pi-rs.parent-session-id"))
-                            .and_then(Value::as_str)
-                    });
-                if meta_parent != Some(parent) {
-                    continue;
-                }
-                let cwd = meta
-                    .cwd
-                    .clone()
-                    .unwrap_or_else(|| self.base_config.cwd.clone());
-                let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
-                let preview = self.cached_jsonl_preview(&path);
-                let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
-                by_id.insert(
-                    meta.id.clone(),
-                    UnifiedSessionSummary {
-                        session_id: meta.id,
-                        profile: SessionProfile::Interactive,
-                        cwd: cwd.clone(),
-                        title: preview.name,
-                        first_user_message: preview.first_user_message,
-                        workspace_preset: preview.workspace_preset,
-                        branch: None,
-                        jsonl_path: Some(path),
-                        is_running: false,
-                        in_memory: false,
-                        active_subscribers: 0,
-                        pending_approvals: 0,
-                        updated_at_ms,
-                        message_count: None,
-                        size_bytes,
-                        storage_kind: Some("jsonl".to_owned()),
-                        is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
-                    },
-                );
             }
-        }
 
-        // 3. Live in-memory sidecar sessions.
-        let now_ms = pi_core::time::unix_timestamp_ms();
-        {
-            let map = self.sessions.read().await;
-            for entry in map.values() {
-                if entry.session_kind != SessionKind::Sidecar
-                    || entry.parent_session_id.as_deref() != Some(parent)
-                {
-                    continue;
-                }
+            // 3. Live in-memory sidecar sessions.
+            for entry in live_sidecars {
                 let existing = by_id.get(&entry.session_id);
                 let pending = entry.rpc_ui.pending_requests_snapshot();
                 let updated_at_ms = entry
@@ -2886,6 +2829,7 @@ impl CodingSessionPool {
                 } else {
                     "sqlite"
                 };
+                let is_wt = is_worktree_cached(&mut worktree_cache, &entry.cwd);
                 by_id.insert(
                     entry.session_id.clone(),
                     UnifiedSessionSummary {
@@ -2905,19 +2849,20 @@ impl CodingSessionPool {
                         message_count: existing.and_then(|e| e.message_count),
                         size_bytes: existing.and_then(|e| e.size_bytes),
                         storage_kind: Some(storage_kind.to_owned()),
-                        is_worktree: Some(preview::is_git_worktree_dir(&entry.cwd)),
+                        is_worktree: Some(is_wt),
                     },
                 );
             }
-        }
 
-        let mut list: Vec<UnifiedSessionSummary> = by_id.into_values().collect();
-        list.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
-        Ok(list)
+            let mut list: Vec<UnifiedSessionSummary> = by_id.into_values().collect();
+            list.sort_by(|a, b| {
+                b.updated_at_ms
+                    .cmp(&a.updated_at_ms)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            Ok(list)
+        })
+        .await
     }
 
     /// Promotes an isolated Sidecar session (`sessionKind: "sidecar"`) into a top-level main
@@ -3200,67 +3145,79 @@ impl CodingSessionPool {
             && let Ok(bg_sessions) = bg.list_background_sessions(now_ms).await
             && let Some(item) = bg_sessions.into_iter().find(|s| s.session_id == trimmed)
         {
-            let preview = self.cached_jsonl_preview(&item.session_jsonl_path);
-            let bg_cwd = item.worktree_path.unwrap_or(item.cwd);
-            return Ok(Some(UnifiedSessionSummary {
-                session_id: item.session_id,
-                profile: SessionProfile::Background,
-                cwd: bg_cwd.clone(),
-                title: preview.name,
-                first_user_message: preview.first_user_message,
-                workspace_preset: item.workspace.or(preview.workspace_preset),
-                branch: item.branch,
-                jsonl_path: Some(item.session_jsonl_path),
-                is_running: item.is_running,
-                in_memory: item.in_memory,
-                active_subscribers: 0,
-                pending_approvals: item.pending_approvals,
-                updated_at_ms: item.updated_at_ms,
-                message_count: None,
-                size_bytes: None,
-                storage_kind: Some("jsonl".to_owned()),
-                is_worktree: Some(preview::is_git_worktree_dir(&bg_cwd)),
-            }));
+            let fs_ctx = self.blocking_fs_context();
+            return run_blocking_mux("background session summary", move || {
+                let preview = fs_ctx.cached_jsonl_preview(&item.session_jsonl_path);
+                let bg_cwd = item.worktree_path.unwrap_or(item.cwd);
+                let is_wt = preview::is_git_worktree_dir(&bg_cwd);
+                Ok(Some(UnifiedSessionSummary {
+                    session_id: item.session_id,
+                    profile: SessionProfile::Background,
+                    cwd: bg_cwd,
+                    title: preview.name,
+                    first_user_message: preview.first_user_message,
+                    workspace_preset: item.workspace.or(preview.workspace_preset),
+                    branch: item.branch,
+                    jsonl_path: Some(item.session_jsonl_path),
+                    is_running: item.is_running,
+                    in_memory: item.in_memory,
+                    active_subscribers: 0,
+                    pending_approvals: item.pending_approvals,
+                    updated_at_ms: item.updated_at_ms,
+                    message_count: None,
+                    size_bytes: None,
+                    storage_kind: Some("jsonl".to_owned()),
+                    is_worktree: Some(is_wt),
+                }))
+            })
+            .await;
         }
 
         if let Some(ref repo) = self.sqlite_repo
             && let Ok(Some((sum, _))) = repo.find_by_id_including_isolated(trimmed).await
         {
-            return Ok(Some(self.summary_from_sqlite_row(&sum)));
+            let fs_ctx = self.blocking_fs_context();
+            return run_blocking_mux("sqlite session summary", move || {
+                let mut wt_cache = HashMap::new();
+                Ok(Some(fs_ctx.summary_from_sqlite_row(&sum, &mut wt_cache)))
+            })
+            .await;
         }
 
-        if let Ok(path) = self.resolve_session_jsonl_path(trimmed)
-            && let Ok(meta) = jsonl_metadata(&path)
-        {
-            let cwd = meta
-                .cwd
-                .clone()
-                .unwrap_or_else(|| self.base_config.cwd.clone());
-            let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
-            let preview = self.cached_jsonl_preview(&path);
-            let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
-            return Ok(Some(UnifiedSessionSummary {
-                session_id: meta.id,
-                profile: SessionProfile::Interactive,
-                cwd: cwd.clone(),
-                title: preview.name,
-                first_user_message: preview.first_user_message,
-                workspace_preset: preview.workspace_preset,
-                branch: None,
-                jsonl_path: Some(path),
-                is_running: false,
-                in_memory: false,
-                active_subscribers: 0,
-                pending_approvals: 0,
-                updated_at_ms,
-                message_count: None,
-                size_bytes,
-                storage_kind: Some("jsonl".to_owned()),
-                is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
-            }));
-        }
-
-        Ok(None)
+        let target_owned = trimmed.to_owned();
+        let fs_ctx = self.blocking_fs_context();
+        run_blocking_mux("jsonl session summary", move || {
+            if let Ok(path) = fs_ctx.resolve_session_jsonl_path(&target_owned)
+                && let Ok(meta) = jsonl_metadata(&path)
+            {
+                let cwd = meta.cwd.clone().unwrap_or_else(|| fs_ctx.base_cwd.clone());
+                let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+                let preview = fs_ctx.cached_jsonl_preview(&path);
+                let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
+                let is_wt = preview::is_git_worktree_dir(&cwd);
+                return Ok(Some(UnifiedSessionSummary {
+                    session_id: meta.id,
+                    profile: SessionProfile::Interactive,
+                    cwd,
+                    title: preview.name,
+                    first_user_message: preview.first_user_message,
+                    workspace_preset: preview.workspace_preset,
+                    branch: None,
+                    jsonl_path: Some(path),
+                    is_running: false,
+                    in_memory: false,
+                    active_subscribers: 0,
+                    pending_approvals: 0,
+                    updated_at_ms,
+                    message_count: None,
+                    size_bytes,
+                    storage_kind: Some("jsonl".to_owned()),
+                    is_worktree: Some(is_wt),
+                }));
+            }
+            Ok(None)
+        })
+        .await
     }
 
     pub async fn rename_session_cold_or_live(
@@ -3319,36 +3276,13 @@ impl CodingSessionPool {
         )))
     }
 
-    fn validate_background_summary_allowed(
-        &self,
-        item: &BackgroundSessionSummary,
-        allowed_roots: &[PathBuf],
-        canonical_allowed: &[PathBuf],
-    ) -> Result<(), MuxError> {
-        if allowed_roots.is_empty() {
-            return Ok(());
-        }
-        confinement::ensure_dir_within_allowed_roots(&item.cwd, allowed_roots, canonical_allowed)?;
-        if let Some(ref wt) = item.worktree_path {
-            confinement::ensure_dir_within_allowed_roots(wt, allowed_roots, canonical_allowed)?;
-        }
-        if let Some(ref preset) = item.workspace {
-            confinement::validate_workspace_preset_allowed(
-                &self.base_config.agent_dir,
-                preset,
-                allowed_roots,
-                canonical_allowed,
-            )?;
-        }
-        Ok(())
-    }
-
     pub async fn search_sessions(
         &self,
         req: InteractiveSessionSearchRequest,
         confinement: SessionQueryConfinement<'_>,
     ) -> Result<InteractiveSessionSearchResponse, MuxError> {
         const MAX_SEARCH_REGEX_SIZE_BYTES: usize = 10 * 1024 * 1024;
+        const GLOBAL_MAX_MATCHES: usize = 2_000;
 
         let query = req.query.trim();
         if query.is_empty() {
@@ -3379,17 +3313,6 @@ impl CodingSessionPool {
         } else {
             query.to_lowercase()
         };
-        let canonical_workspaces: Vec<PathBuf> = req
-            .workspaces
-            .iter()
-            .map(|ws| fs::canonicalize(ws).unwrap_or_else(|_| ws.clone()))
-            .collect();
-        let allowed_roots = confinement.allowed_roots;
-        let canonical_allowed = if allowed_roots.is_empty() {
-            Vec::new()
-        } else {
-            confinement::canonicalize_allowed_roots(allowed_roots)
-        };
         let want_interactive = confinement
             .profile
             .is_none_or(|p| p == SessionProfile::Interactive);
@@ -3397,6 +3320,8 @@ impl CodingSessionPool {
             .profile
             .is_none_or(|p| p == SessionProfile::Background);
         let role_filter = req.role.as_deref().map(str::to_ascii_lowercase);
+        let allowed_owned = confinement.allowed_roots.to_vec();
+        let requested_workspaces = req.workspaces.clone();
 
         struct SearchCandidate {
             session_id: String,
@@ -3407,15 +3332,6 @@ impl CodingSessionPool {
             live: Option<Arc<InteractiveSessionEntry>>,
         }
 
-        let mut candidates_by_id: HashMap<String, SearchCandidate> = HashMap::new();
-        let matches_workspace = |cwd: &Path| -> bool {
-            if canonical_workspaces.is_empty() {
-                return true;
-            }
-            let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            canonical_workspaces.iter().any(|ws| ws == &canon)
-        };
-
         let now_ms = pi_core::time::unix_timestamp_ms();
         let live_main_entries: Vec<Arc<InteractiveSessionEntry>> = {
             let map = self.sessions.read().await;
@@ -3424,10 +3340,6 @@ impl CodingSessionPool {
                 .cloned()
                 .collect()
         };
-        let live_main_ids: std::collections::HashSet<&str> = live_main_entries
-            .iter()
-            .map(|entry| entry.session_id.as_str())
-            .collect();
         let bg_sessions = if let Some(ref bg) = self.background {
             bg.list_background_sessions(now_ms)
                 .await
@@ -3435,219 +3347,254 @@ impl CodingSessionPool {
         } else {
             Vec::new()
         };
-        let bg_by_id: HashMap<&str, &BackgroundSessionSummary> = bg_sessions
-            .iter()
-            .map(|s| (s.session_id.as_str(), s))
-            .collect();
-        let is_unclaimed_background =
-            |id: &str| bg_by_id.contains_key(id) && !live_main_ids.contains(id);
-
-        if want_interactive
+        let sql_summaries = if want_interactive
             && let Some(ref repo) = self.sqlite_repo
-            && let Ok(sql_summaries) = repo.list().await
+            && let Ok(list) = repo.list().await
         {
-            for sum in sql_summaries {
-                if is_unclaimed_background(sum.id.as_str())
-                    || live_main_ids.contains(sum.id.as_str())
-                {
-                    continue;
-                }
-                let parsed_meta = sum
-                    .metadata
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                if is_non_main_session_metadata(parsed_meta.as_ref(), sum.storage_key.as_deref()) {
-                    continue;
-                }
-                if self
-                    .validate_sqlite_summary_allowed(&sum, allowed_roots, &canonical_allowed)
-                    .is_err()
-                {
-                    continue;
-                }
-                let cwd = preview::extract_summary_cwd(&sum)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.base_config.cwd.clone());
-                if !matches_workspace(&cwd) {
-                    continue;
-                }
-                candidates_by_id.insert(
-                    sum.id.clone(),
-                    SearchCandidate {
-                        session_id: sum.id,
-                        cwd,
-                        updated_at_ms: sum.modified_at as i64,
-                        jsonl_path: None,
-                        title_hint: None,
-                        live: None,
-                    },
-                );
-            }
-        }
+            list
+        } else {
+            Vec::new()
+        };
 
-        if want_interactive {
-            for path in discover_jsonl_files(&self.sessions_dir) {
-                let Ok(meta) = jsonl_metadata(&path) else {
-                    continue;
-                };
-                if is_unclaimed_background(meta.id.as_str())
-                    || live_main_ids.contains(meta.id.as_str())
-                    || candidates_by_id.contains_key(&meta.id)
-                {
-                    continue;
+        let fs_ctx = self.blocking_fs_context();
+        let candidates = run_blocking_mux("search candidates discovery", move || {
+            let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+            let canonical_workspaces: Vec<PathBuf> = requested_workspaces
+                .iter()
+                .map(|ws| canonicalize_cached(&mut canonical_cache, ws))
+                .collect();
+            let canonical_allowed = if allowed_owned.is_empty() {
+                Vec::new()
+            } else {
+                confinement::canonicalize_allowed_roots(&allowed_owned)
+            };
+            let mut matches_workspace = |cwd: &Path| -> bool {
+                if canonical_workspaces.is_empty() {
+                    return true;
                 }
-                let parsed_meta = meta
-                    .metadata
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                if is_non_main_session_metadata(parsed_meta.as_ref(), None) {
-                    continue;
-                }
-                if self
-                    .validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)
-                    .is_err()
-                {
-                    continue;
-                }
-                let cwd = meta
-                    .cwd
-                    .clone()
-                    .unwrap_or_else(|| self.base_config.cwd.clone());
-                if !matches_workspace(&cwd) {
-                    continue;
-                }
-                let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
-                let preview = self.cached_jsonl_preview(&path);
-                if is_subagent_first_message(preview.first_user_message.as_deref()) {
-                    continue;
-                }
-                candidates_by_id.insert(
-                    meta.id.clone(),
-                    SearchCandidate {
-                        session_id: meta.id,
-                        cwd,
-                        updated_at_ms,
-                        jsonl_path: Some(path),
-                        title_hint: preview.name.or(preview.first_user_message),
-                        live: None,
-                    },
-                );
-            }
-        }
+                let canon = canonicalize_cached(&mut canonical_cache, cwd);
+                canonical_workspaces.iter().any(|ws| ws == &canon)
+            };
 
-        if want_background {
-            for item in &bg_sessions {
-                if live_main_ids.contains(item.session_id.as_str()) {
-                    // Taken over into a live Interactive session; owned by `want_interactive`.
-                    continue;
-                }
-                if self
-                    .validate_background_summary_allowed(item, allowed_roots, &canonical_allowed)
-                    .is_err()
-                {
-                    continue;
-                }
-                let bg_cwd = item
-                    .worktree_path
-                    .clone()
-                    .unwrap_or_else(|| item.cwd.clone());
-                if !matches_workspace(&bg_cwd) {
-                    continue;
-                }
-                let preview = self.cached_jsonl_preview(&item.session_jsonl_path);
-                candidates_by_id.insert(
-                    item.session_id.clone(),
-                    SearchCandidate {
-                        session_id: item.session_id.clone(),
-                        cwd: bg_cwd,
-                        updated_at_ms: item.updated_at_ms,
-                        jsonl_path: Some(item.session_jsonl_path.clone()),
-                        title_hint: preview.name.or(preview.first_user_message),
-                        live: None,
-                    },
-                );
-            }
-        }
+            let live_main_ids: std::collections::HashSet<&str> = live_main_entries
+                .iter()
+                .map(|entry| entry.session_id.as_str())
+                .collect();
+            let bg_by_id: HashMap<&str, &BackgroundSessionSummary> = bg_sessions
+                .iter()
+                .map(|s| (s.session_id.as_str(), s))
+                .collect();
+            let is_unclaimed_background =
+                |id: &str| bg_by_id.contains_key(id) && !live_main_ids.contains(id);
 
-        if want_interactive {
-            for entry in &live_main_entries {
-                let bg_item = bg_by_id.get(entry.session_id.as_str()).copied();
-                if self
-                    .validate_live_entry_allowed(entry, allowed_roots, &canonical_allowed)
-                    .is_err()
-                    || bg_item.is_some_and(|bg| {
-                        self.validate_background_summary_allowed(
-                            bg,
-                            allowed_roots,
+            let mut candidates_by_id: HashMap<String, SearchCandidate> = HashMap::new();
+
+            if want_interactive {
+                for sum in sql_summaries {
+                    if is_unclaimed_background(sum.id.as_str())
+                        || live_main_ids.contains(sum.id.as_str())
+                    {
+                        continue;
+                    }
+                    let parsed_meta = sum
+                        .metadata
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                    if is_non_main_session_metadata(
+                        parsed_meta.as_ref(),
+                        sum.storage_key.as_deref(),
+                    ) {
+                        continue;
+                    }
+                    if fs_ctx
+                        .validate_sqlite_summary_allowed(&sum, &allowed_owned, &canonical_allowed)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let cwd = preview::extract_summary_cwd(&sum)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| fs_ctx.base_cwd.clone());
+                    if !matches_workspace(&cwd) {
+                        continue;
+                    }
+                    candidates_by_id.insert(
+                        sum.id.clone(),
+                        SearchCandidate {
+                            session_id: sum.id,
+                            cwd,
+                            updated_at_ms: sum.modified_at as i64,
+                            jsonl_path: None,
+                            title_hint: None,
+                            live: None,
+                        },
+                    );
+                }
+
+                for path in discover_jsonl_files(&fs_ctx.sessions_dir) {
+                    let Ok(meta) = jsonl_metadata(&path) else {
+                        continue;
+                    };
+                    if is_unclaimed_background(meta.id.as_str())
+                        || live_main_ids.contains(meta.id.as_str())
+                        || candidates_by_id.contains_key(&meta.id)
+                    {
+                        continue;
+                    }
+                    let parsed_meta = meta
+                        .metadata
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                    if is_non_main_session_metadata(parsed_meta.as_ref(), None) {
+                        continue;
+                    }
+                    if fs_ctx
+                        .validate_jsonl_meta_allowed(&meta, &allowed_owned, &canonical_allowed)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let cwd = meta.cwd.clone().unwrap_or_else(|| fs_ctx.base_cwd.clone());
+                    if !matches_workspace(&cwd) {
+                        continue;
+                    }
+                    let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+                    let preview = fs_ctx.cached_jsonl_preview(&path);
+                    if is_subagent_first_message(preview.first_user_message.as_deref()) {
+                        continue;
+                    }
+                    candidates_by_id.insert(
+                        meta.id.clone(),
+                        SearchCandidate {
+                            session_id: meta.id,
+                            cwd,
+                            updated_at_ms,
+                            jsonl_path: Some(path),
+                            title_hint: preview.name.or(preview.first_user_message),
+                            live: None,
+                        },
+                    );
+                }
+            }
+
+            if want_background {
+                for item in &bg_sessions {
+                    if live_main_ids.contains(item.session_id.as_str()) {
+                        continue;
+                    }
+                    if fs_ctx
+                        .validate_background_summary_allowed(
+                            item,
+                            &allowed_owned,
                             &canonical_allowed,
                         )
                         .is_err()
-                    })
-                {
-                    candidates_by_id.remove(&entry.session_id);
-                    continue;
+                    {
+                        continue;
+                    }
+                    let bg_cwd = item
+                        .worktree_path
+                        .clone()
+                        .unwrap_or_else(|| item.cwd.clone());
+                    if !matches_workspace(&bg_cwd) {
+                        continue;
+                    }
+                    let preview = fs_ctx.cached_jsonl_preview(&item.session_jsonl_path);
+                    candidates_by_id.insert(
+                        item.session_id.clone(),
+                        SearchCandidate {
+                            session_id: item.session_id.clone(),
+                            cwd: bg_cwd,
+                            updated_at_ms: item.updated_at_ms,
+                            jsonl_path: Some(item.session_jsonl_path.clone()),
+                            title_hint: preview.name.or(preview.first_user_message),
+                            live: None,
+                        },
+                    );
                 }
-                if !matches_workspace(&entry.cwd) {
-                    candidates_by_id.remove(&entry.session_id);
-                    continue;
-                }
-                let updated_at_ms = entry
-                    .jsonl_path
-                    .as_deref()
-                    .and_then(file_mtime_ms)
-                    .unwrap_or(now_ms);
-                let title_hint = entry
-                    .session
-                    .snapshot()
-                    .name
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        bg_item.and_then(|bg| {
-                            let p = self.cached_jsonl_preview(&bg.session_jsonl_path);
-                            p.name.or(p.first_user_message)
-                        })
-                    });
-                candidates_by_id.insert(
-                    entry.session_id.clone(),
-                    SearchCandidate {
-                        session_id: entry.session_id.clone(),
-                        cwd: entry.cwd.clone(),
-                        updated_at_ms,
-                        jsonl_path: entry.jsonl_path.clone(),
-                        title_hint,
-                        live: Some(Arc::clone(entry)),
-                    },
-                );
             }
-        }
 
-        let mut candidates: Vec<SearchCandidate> = candidates_by_id.into_values().collect();
-        candidates.sort_by(|a, b| {
-            b.updated_at_ms
-                .cmp(&a.updated_at_ms)
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
+            if want_interactive {
+                for entry in &live_main_entries {
+                    let bg_item = bg_by_id.get(entry.session_id.as_str()).copied();
+                    if fs_ctx
+                        .validate_live_entry_allowed(entry, &allowed_owned, &canonical_allowed)
+                        .is_err()
+                        || bg_item.is_some_and(|bg| {
+                            fs_ctx
+                                .validate_background_summary_allowed(
+                                    bg,
+                                    &allowed_owned,
+                                    &canonical_allowed,
+                                )
+                                .is_err()
+                        })
+                    {
+                        candidates_by_id.remove(&entry.session_id);
+                        continue;
+                    }
+                    if !matches_workspace(&entry.cwd) {
+                        candidates_by_id.remove(&entry.session_id);
+                        continue;
+                    }
+                    let updated_at_ms = entry
+                        .jsonl_path
+                        .as_deref()
+                        .and_then(file_mtime_ms)
+                        .unwrap_or(now_ms);
+                    let title_hint = entry
+                        .session
+                        .snapshot()
+                        .name
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            bg_item.and_then(|bg| {
+                                let p = fs_ctx.cached_jsonl_preview(&bg.session_jsonl_path);
+                                p.name.or(p.first_user_message)
+                            })
+                        });
+                    candidates_by_id.insert(
+                        entry.session_id.clone(),
+                        SearchCandidate {
+                            session_id: entry.session_id.clone(),
+                            cwd: entry.cwd.clone(),
+                            updated_at_ms,
+                            jsonl_path: entry.jsonl_path.clone(),
+                            title_hint,
+                            live: Some(Arc::clone(entry)),
+                        },
+                    );
+                }
+            }
+
+            let mut candidates: Vec<SearchCandidate> = candidates_by_id.into_values().collect();
+            candidates.sort_by(|a, b| {
+                b.updated_at_ms
+                    .cmp(&a.updated_at_ms)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            Ok(candidates)
+        })
+        .await?;
 
         let mut sessions_out = Vec::new();
         let mut total_matches = 0usize;
         let mut truncated = false;
-        const GLOBAL_MAX_MATCHES: usize = 2_000;
 
         for cand in candidates {
             let doc_opt = if let Some(ref live) = cand.live {
-                live.session
-                    .history()
-                    .shared_document()
-                    .ok()
-                    .map(|arc| (*arc).clone())
+                live.session.history().shared_document().ok()
             } else if let Some(ref repo) = self.sqlite_repo
                 && cand.jsonl_path.is_none()
                 && let Ok(doc) = repo.read_document(&cand.session_id).await
             {
-                Some(doc)
-            } else if let Some(ref path) = cand.jsonl_path {
-                pi_session_store::read_jsonl(path).ok()
+                Some(Arc::new(doc))
+            } else if let Some(path) = cand.jsonl_path {
+                run_blocking_mux("search jsonl read", move || {
+                    Ok(pi_session_store::read_jsonl(&path).ok().map(Arc::new))
+                })
+                .await?
             } else {
                 None
             };
@@ -3910,43 +3857,6 @@ impl CodingSessionPool {
         })
     }
 
-    fn summary_from_sqlite_row(&self, sum: &pi::session::SessionSummary) -> UnifiedSessionSummary {
-        let cwd = preview::extract_summary_cwd(sum)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.base_config.cwd.clone());
-        let parsed_meta = sum
-            .metadata
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-        let workspace_preset = parsed_meta
-            .as_ref()
-            .and_then(|v| v.get("pi-rs.workspace-preset"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let modified_at_ms = sum.modified_at as i64;
-        UnifiedSessionSummary {
-            session_id: sum.id.clone(),
-            profile: SessionProfile::Interactive,
-            cwd: cwd.clone(),
-            title: sum.title.clone(),
-            first_user_message: sum.first_user_message.clone(),
-            workspace_preset,
-            branch: None,
-            jsonl_path: None,
-            is_running: false,
-            in_memory: false,
-            active_subscribers: 0,
-            pending_approvals: 0,
-            updated_at_ms: modified_at_ms,
-            message_count: Some(sum.message_count as usize),
-            size_bytes: Some(sum.size_bytes),
-            storage_kind: Some("sqlite".to_owned()),
-            is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
-        }
-    }
-
     /// Lists sessions filtered by optional workspace roots and optional profile.
     pub async fn list_sessions(
         &self,
@@ -3984,31 +3894,12 @@ impl CodingSessionPool {
         limit: Option<usize>,
         confinement: SessionQueryConfinement<'_>,
     ) -> Result<Vec<UnifiedSessionSummary>, MuxError> {
-        let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
-        let canonical_filters: Vec<PathBuf> = workspace_filters
-            .iter()
-            .map(|ws| fs::canonicalize(ws).unwrap_or_else(|_| ws.clone()))
-            .collect();
-        let allowed_roots = confinement.allowed_roots;
-        let canonical_allowed = if allowed_roots.is_empty() {
-            Vec::new()
-        } else {
-            confinement::canonicalize_allowed_roots(allowed_roots)
-        };
         let want_interactive = confinement
             .profile
             .is_none_or(|p| p == SessionProfile::Interactive);
         let want_background = confinement
             .profile
             .is_none_or(|p| p == SessionProfile::Background);
-
-        let matches_ws = |cwd: &Path| -> bool {
-            if canonical_filters.is_empty() {
-                return true;
-            }
-            let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-            canonical_filters.iter().any(|f| f == &canon)
-        };
 
         let live_main_entries: Vec<Arc<InteractiveSessionEntry>> = {
             let map = self.sessions.read().await;
@@ -4017,10 +3908,6 @@ impl CodingSessionPool {
                 .cloned()
                 .collect()
         };
-        let live_main_ids: std::collections::HashSet<&str> = live_main_entries
-            .iter()
-            .map(|entry| entry.session_id.as_str())
-            .collect();
         let bg_sessions = if let Some(ref bg) = self.background {
             bg.list_background_sessions(now_ms)
                 .await
@@ -4028,305 +3915,356 @@ impl CodingSessionPool {
         } else {
             Vec::new()
         };
-        let bg_by_id: HashMap<&str, &BackgroundSessionSummary> = bg_sessions
-            .iter()
-            .map(|s| (s.session_id.as_str(), s))
-            .collect();
-        let is_unclaimed_background =
-            |id: &str| bg_by_id.contains_key(id) && !live_main_ids.contains(id);
-
-        // 1. Persisted top-level SQLite sessions (`isolated_parent_key IS NULL`).
-        if want_interactive
+        let sql_summaries = if want_interactive
             && let Some(ref repo) = self.sqlite_repo
-            && let Ok(sql_summaries) = repo.list().await
+            && let Ok(list) = repo.list().await
         {
-            let mut filtered_sql: Vec<pi::session::SessionSummary> = sql_summaries
-                .into_iter()
-                .filter(|sum| {
-                    if is_unclaimed_background(sum.id.as_str())
-                        || live_main_ids.contains(sum.id.as_str())
+            list
+        } else {
+            Vec::new()
+        };
+
+        let fs_ctx = self.blocking_fs_context();
+        let filters_owned = workspace_filters.to_vec();
+        let allowed_owned = confinement.allowed_roots.to_vec();
+        run_blocking_mux("list unified sessions", move || {
+            let mut by_id: HashMap<String, UnifiedSessionSummary> = HashMap::new();
+            let mut canonical_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
+            let mut worktree_cache: HashMap<PathBuf, bool> = HashMap::new();
+            let canonical_filters: Vec<PathBuf> = filters_owned
+                .iter()
+                .map(|ws| canonicalize_cached(&mut canonical_cache, ws))
+                .collect();
+            let canonical_allowed = if allowed_owned.is_empty() {
+                Vec::new()
+            } else {
+                confinement::canonicalize_allowed_roots(&allowed_owned)
+            };
+
+            let mut matches_ws = |cwd: &Path| -> bool {
+                if canonical_filters.is_empty() {
+                    return true;
+                }
+                let canon = canonicalize_cached(&mut canonical_cache, cwd);
+                canonical_filters.iter().any(|f| f == &canon)
+            };
+
+            let live_main_ids: std::collections::HashSet<&str> = live_main_entries
+                .iter()
+                .map(|entry| entry.session_id.as_str())
+                .collect();
+            let bg_by_id: HashMap<&str, &BackgroundSessionSummary> = bg_sessions
+                .iter()
+                .map(|s| (s.session_id.as_str(), s))
+                .collect();
+            let is_unclaimed_background =
+                |id: &str| bg_by_id.contains_key(id) && !live_main_ids.contains(id);
+
+            // 1. Persisted top-level SQLite sessions (`isolated_parent_key IS NULL`).
+            if want_interactive && !sql_summaries.is_empty() {
+                let mut filtered_sql: Vec<pi::session::SessionSummary> = sql_summaries
+                    .into_iter()
+                    .filter(|sum| {
+                        if is_unclaimed_background(sum.id.as_str())
+                            || live_main_ids.contains(sum.id.as_str())
+                        {
+                            return false;
+                        }
+                        let parsed_meta = sum
+                            .metadata
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+                        if is_non_main_session_metadata(
+                            parsed_meta.as_ref(),
+                            sum.storage_key.as_deref(),
+                        ) {
+                            return false;
+                        }
+                        if fs_ctx
+                            .validate_sqlite_summary_allowed(
+                                sum,
+                                &allowed_owned,
+                                &canonical_allowed,
+                            )
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        let cwd = preview::extract_summary_cwd(sum)
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| fs_ctx.base_cwd.clone());
+                        matches_ws(&cwd)
+                    })
+                    .collect();
+                filtered_sql.sort_by(|a, b| {
+                    (b.modified_at as i64)
+                        .cmp(&(a.modified_at as i64))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                for sum in filtered_sql {
+                    if let Some(max) = limit
+                        && max > 0
+                        && by_id.len() >= max
                     {
-                        return false;
+                        break;
                     }
-                    let parsed_meta = sum
+                    let unified = fs_ctx.summary_from_sqlite_row(&sum, &mut worktree_cache);
+                    if is_subagent_first_message(unified.first_user_message.as_deref()) {
+                        continue;
+                    }
+                    by_id.insert(unified.session_id.clone(), unified);
+                }
+            }
+
+            // 2. Un-imported legacy `.jsonl` files.
+            if want_interactive {
+                for path in discover_jsonl_files(&fs_ctx.sessions_dir) {
+                    let Ok(meta) = jsonl_metadata(&path) else {
+                        continue;
+                    };
+                    if is_unclaimed_background(meta.id.as_str())
+                        || live_main_ids.contains(meta.id.as_str())
+                        || by_id.contains_key(&meta.id)
+                    {
+                        continue;
+                    }
+                    let parsed_meta = meta
                         .metadata
                         .as_deref()
                         .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                    if is_non_main_session_metadata(
-                        parsed_meta.as_ref(),
-                        sum.storage_key.as_deref(),
-                    ) {
-                        return false;
+                    if is_non_main_session_metadata(parsed_meta.as_ref(), None) {
+                        continue;
                     }
-                    if self
-                        .validate_sqlite_summary_allowed(sum, allowed_roots, &canonical_allowed)
+                    if fs_ctx
+                        .validate_jsonl_meta_allowed(&meta, &allowed_owned, &canonical_allowed)
                         .is_err()
                     {
-                        return false;
+                        continue;
                     }
-                    let cwd = preview::extract_summary_cwd(sum)
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| self.base_config.cwd.clone());
-                    matches_ws(&cwd)
-                })
-                .collect();
-            filtered_sql.sort_by(|a, b| {
-                (b.modified_at as i64)
-                    .cmp(&(a.modified_at as i64))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-            for sum in filtered_sql {
-                if let Some(max) = limit
-                    && max > 0
-                    && by_id.len() >= max
-                {
-                    break;
+                    let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
+                    let cwd = meta.cwd.clone().unwrap_or_else(|| fs_ctx.base_cwd.clone());
+                    if !matches_ws(&cwd) {
+                        continue;
+                    }
+                    let preview = fs_ctx.cached_jsonl_preview(&path);
+                    if is_subagent_first_message(preview.first_user_message.as_deref()) {
+                        continue;
+                    }
+                    let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
+                    let is_wt = is_worktree_cached(&mut worktree_cache, &cwd);
+                    by_id.insert(
+                        meta.id.clone(),
+                        UnifiedSessionSummary {
+                            session_id: meta.id,
+                            profile: SessionProfile::Interactive,
+                            cwd,
+                            title: preview.name,
+                            first_user_message: preview.first_user_message,
+                            workspace_preset: preview.workspace_preset,
+                            branch: None,
+                            jsonl_path: Some(path),
+                            is_running: false,
+                            in_memory: false,
+                            active_subscribers: 0,
+                            pending_approvals: 0,
+                            updated_at_ms,
+                            message_count: None,
+                            size_bytes,
+                            storage_kind: Some("jsonl".to_owned()),
+                            is_worktree: Some(is_wt),
+                        },
+                    );
                 }
-                let unified = self.summary_from_sqlite_row(&sum);
-                if is_subagent_first_message(unified.first_user_message.as_deref()) {
-                    continue;
-                }
-                by_id.insert(unified.session_id.clone(), unified);
             }
-        }
 
-        // 2. Un-imported legacy `.jsonl` files.
-        if want_interactive {
-            for path in discover_jsonl_files(&self.sessions_dir) {
-                let Ok(meta) = jsonl_metadata(&path) else {
-                    continue;
-                };
-                if is_unclaimed_background(meta.id.as_str())
-                    || live_main_ids.contains(meta.id.as_str())
-                    || by_id.contains_key(&meta.id)
-                {
-                    continue;
-                }
-                let parsed_meta = meta
-                    .metadata
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-                if is_non_main_session_metadata(parsed_meta.as_ref(), None) {
-                    continue;
-                }
-                if self
-                    .validate_jsonl_meta_allowed(&meta, allowed_roots, &canonical_allowed)
-                    .is_err()
-                {
-                    continue;
-                }
-                let updated_at_ms = file_mtime_ms(&path).unwrap_or(meta.created_at);
-                let cwd = meta
-                    .cwd
-                    .clone()
-                    .unwrap_or_else(|| self.base_config.cwd.clone());
-                if !matches_ws(&cwd) {
-                    continue;
-                }
-                let preview = self.cached_jsonl_preview(&path);
-                if is_subagent_first_message(preview.first_user_message.as_deref()) {
-                    continue;
-                }
-                let size_bytes = fs::metadata(&path).ok().map(|m| m.len());
-                by_id.insert(
-                    meta.id.clone(),
-                    UnifiedSessionSummary {
-                        session_id: meta.id,
-                        profile: SessionProfile::Interactive,
-                        cwd: cwd.clone(),
-                        title: preview.name,
-                        first_user_message: preview.first_user_message,
-                        workspace_preset: preview.workspace_preset,
-                        branch: None,
-                        jsonl_path: Some(path),
-                        is_running: false,
-                        in_memory: false,
-                        active_subscribers: 0,
-                        pending_approvals: 0,
-                        updated_at_ms,
-                        message_count: None,
-                        size_bytes,
-                        storage_kind: Some("jsonl".to_owned()),
-                        is_worktree: Some(preview::is_git_worktree_dir(&cwd)),
-                    },
-                );
-            }
-        }
-
-        // 3. Optional background Always-On sessions from `pi-daemon` (excluding sessions
-        //    currently taken over into live interactive `self.sessions`).
-        if want_background {
-            for item in &bg_sessions {
-                if live_main_ids.contains(item.session_id.as_str()) {
-                    continue;
-                }
-                if self
-                    .validate_background_summary_allowed(item, allowed_roots, &canonical_allowed)
-                    .is_err()
-                {
-                    by_id.remove(&item.session_id);
-                    continue;
-                }
-                let bg_cwd = item
-                    .worktree_path
-                    .clone()
-                    .unwrap_or_else(|| item.cwd.clone());
-                if !matches_ws(&bg_cwd) {
-                    by_id.remove(&item.session_id);
-                    continue;
-                }
-                let preview = self.cached_jsonl_preview(&item.session_jsonl_path);
-                let existing = by_id.get(&item.session_id);
-                let title = preview
-                    .name
-                    .or_else(|| existing.and_then(|e| e.title.clone()));
-                let first_user_message = preview
-                    .first_user_message
-                    .or_else(|| existing.and_then(|e| e.first_user_message.clone()));
-                let workspace_preset = item
-                    .workspace
-                    .clone()
-                    .or(preview.workspace_preset)
-                    .or_else(|| existing.and_then(|e| e.workspace_preset.clone()));
-                by_id.insert(
-                    item.session_id.clone(),
-                    UnifiedSessionSummary {
-                        session_id: item.session_id.clone(),
-                        profile: SessionProfile::Background,
-                        cwd: bg_cwd.clone(),
-                        title,
-                        first_user_message,
-                        workspace_preset,
-                        branch: item.branch.clone(),
-                        jsonl_path: Some(item.session_jsonl_path.clone()),
-                        is_running: item.is_running,
-                        in_memory: item.in_memory,
-                        active_subscribers: 0,
-                        pending_approvals: item.pending_approvals,
-                        updated_at_ms: item.updated_at_ms,
-                        message_count: existing.and_then(|e| e.message_count),
-                        size_bytes: existing.and_then(|e| e.size_bytes),
-                        storage_kind: existing
-                            .and_then(|e| e.storage_kind.clone())
-                            .or_else(|| Some("jsonl".to_owned())),
-                        is_worktree: Some(preview::is_git_worktree_dir(&bg_cwd)),
-                    },
-                );
-            }
-        }
-
-        // 4. Live in-memory interactive sessions (skip ephemeral & sidecar threads).
-        if want_interactive {
-            for entry in &live_main_entries {
-                let bg_item = bg_by_id.get(entry.session_id.as_str()).copied();
-                if self
-                    .validate_live_entry_allowed(entry, allowed_roots, &canonical_allowed)
-                    .is_err()
-                    || bg_item.is_some_and(|bg| {
-                        self.validate_background_summary_allowed(
-                            bg,
-                            allowed_roots,
+            // 3. Optional background Always-On sessions from `pi-daemon` (excluding sessions
+            //    currently taken over into live interactive `self.sessions`).
+            if want_background {
+                for item in &bg_sessions {
+                    if live_main_ids.contains(item.session_id.as_str()) {
+                        continue;
+                    }
+                    if fs_ctx
+                        .validate_background_summary_allowed(
+                            item,
+                            &allowed_owned,
                             &canonical_allowed,
                         )
                         .is_err()
-                    })
-                {
-                    by_id.remove(&entry.session_id);
-                    continue;
+                    {
+                        by_id.remove(&item.session_id);
+                        continue;
+                    }
+                    let bg_cwd = item
+                        .worktree_path
+                        .clone()
+                        .unwrap_or_else(|| item.cwd.clone());
+                    if !matches_ws(&bg_cwd) {
+                        by_id.remove(&item.session_id);
+                        continue;
+                    }
+                    let preview = fs_ctx.cached_jsonl_preview(&item.session_jsonl_path);
+                    let existing = by_id.get(&item.session_id);
+                    let title = preview
+                        .name
+                        .or_else(|| existing.and_then(|e| e.title.clone()));
+                    let first_user_message = preview
+                        .first_user_message
+                        .or_else(|| existing.and_then(|e| e.first_user_message.clone()));
+                    let workspace_preset = item
+                        .workspace
+                        .clone()
+                        .or(preview.workspace_preset)
+                        .or_else(|| existing.and_then(|e| e.workspace_preset.clone()));
+                    let message_count = existing.and_then(|e| e.message_count);
+                    let size_bytes = existing.and_then(|e| e.size_bytes);
+                    let storage_kind = existing
+                        .and_then(|e| e.storage_kind.clone())
+                        .or_else(|| Some("jsonl".to_owned()));
+                    let is_wt = is_worktree_cached(&mut worktree_cache, &bg_cwd);
+                    by_id.insert(
+                        item.session_id.clone(),
+                        UnifiedSessionSummary {
+                            session_id: item.session_id.clone(),
+                            profile: SessionProfile::Background,
+                            cwd: bg_cwd,
+                            title,
+                            first_user_message,
+                            workspace_preset,
+                            branch: item.branch.clone(),
+                            jsonl_path: Some(item.session_jsonl_path.clone()),
+                            is_running: item.is_running,
+                            in_memory: item.in_memory,
+                            active_subscribers: 0,
+                            pending_approvals: item.pending_approvals,
+                            updated_at_ms: item.updated_at_ms,
+                            message_count,
+                            size_bytes,
+                            storage_kind,
+                            is_worktree: Some(is_wt),
+                        },
+                    );
                 }
-                if !matches_ws(&entry.cwd) {
-                    by_id.remove(&entry.session_id);
-                    continue;
-                }
-                let pending = entry.rpc_ui.pending_requests_snapshot();
-                let updated_at_ms = entry
-                    .jsonl_path
-                    .as_deref()
-                    .and_then(file_mtime_ms)
-                    .unwrap_or(now_ms);
-                let existing = by_id.get(&entry.session_id);
-                let bg_preview =
-                    bg_item.map(|bg| self.cached_jsonl_preview(&bg.session_jsonl_path));
-                let title = entry
-                    .session
-                    .snapshot()
-                    .name
-                    .map(|raw| raw.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| bg_preview.as_ref().and_then(|p| p.name.clone()))
-                    .or_else(|| existing.and_then(|item| item.title.clone()));
-                let first_user_message = preview::first_user_message_from_session(&entry.session)
-                    .or_else(|| {
-                        bg_preview
-                            .as_ref()
-                            .and_then(|p| p.first_user_message.clone())
-                    })
-                    .or_else(|| existing.and_then(|item| item.first_user_message.clone()));
-                let workspace_preset = entry
-                    .workspace_preset
-                    .clone()
-                    .or_else(|| bg_item.and_then(|b| b.workspace.clone()))
-                    .or_else(|| bg_preview.as_ref().and_then(|p| p.workspace_preset.clone()))
-                    .or_else(|| existing.and_then(|item| item.workspace_preset.clone()));
-                let branch = bg_item
-                    .and_then(|b| b.branch.clone())
-                    .or_else(|| existing.and_then(|item| item.branch.clone()));
-                let (live_msgs, live_bytes) = entry
-                    .session
-                    .history()
-                    .shared_document()
-                    .ok()
-                    .map(|doc| {
-                        let (_, count, bytes) = preview::extract_doc_preview_and_stats(&doc);
-                        (Some(count), Some(bytes))
-                    })
-                    .unwrap_or((
-                        existing.and_then(|e| e.message_count),
-                        existing.and_then(|e| e.size_bytes),
-                    ));
-                let storage_kind = if entry.jsonl_path.is_some() {
-                    "jsonl"
-                } else {
-                    "sqlite"
-                };
-                by_id.insert(
-                    entry.session_id.clone(),
-                    UnifiedSessionSummary {
-                        session_id: entry.session_id.clone(),
-                        profile: SessionProfile::Interactive,
-                        cwd: entry.cwd.clone(),
-                        title,
-                        first_user_message,
-                        workspace_preset,
-                        branch,
-                        jsonl_path: entry.jsonl_path.clone(),
-                        is_running: !entry.is_idle(),
-                        in_memory: true,
-                        active_subscribers: entry.active_subscribers(),
-                        pending_approvals: pending.permissions.len() + pending.extension_ui.len(),
-                        updated_at_ms,
-                        message_count: live_msgs,
-                        size_bytes: live_bytes,
-                        storage_kind: Some(storage_kind.to_owned()),
-                        is_worktree: Some(preview::is_git_worktree_dir(&entry.cwd)),
-                    },
-                );
             }
-        }
 
-        let mut list: Vec<UnifiedSessionSummary> = by_id.into_values().collect();
-        list.sort_by(|a, b| {
-            b.is_running
-                .cmp(&a.is_running)
-                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-                .then_with(|| a.session_id.cmp(&b.session_id))
-        });
-        if let Some(max) = limit
-            && max > 0
-        {
-            list.truncate(max);
-        }
-        Ok(list)
+            // 4. Live in-memory interactive sessions (skip ephemeral & sidecar threads).
+            if want_interactive {
+                for entry in &live_main_entries {
+                    let bg_item = bg_by_id.get(entry.session_id.as_str()).copied();
+                    if fs_ctx
+                        .validate_live_entry_allowed(entry, &allowed_owned, &canonical_allowed)
+                        .is_err()
+                        || bg_item.is_some_and(|bg| {
+                            fs_ctx
+                                .validate_background_summary_allowed(
+                                    bg,
+                                    &allowed_owned,
+                                    &canonical_allowed,
+                                )
+                                .is_err()
+                        })
+                    {
+                        by_id.remove(&entry.session_id);
+                        continue;
+                    }
+                    if !matches_ws(&entry.cwd) {
+                        by_id.remove(&entry.session_id);
+                        continue;
+                    }
+                    let pending = entry.rpc_ui.pending_requests_snapshot();
+                    let updated_at_ms = entry
+                        .jsonl_path
+                        .as_deref()
+                        .and_then(file_mtime_ms)
+                        .unwrap_or(now_ms);
+                    let existing = by_id.get(&entry.session_id);
+                    let bg_preview =
+                        bg_item.map(|bg| fs_ctx.cached_jsonl_preview(&bg.session_jsonl_path));
+                    let title = entry
+                        .session
+                        .snapshot()
+                        .name
+                        .map(|raw| raw.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| bg_preview.as_ref().and_then(|p| p.name.clone()))
+                        .or_else(|| existing.and_then(|item| item.title.clone()));
+                    let first_user_message =
+                        preview::first_user_message_from_session(&entry.session)
+                            .or_else(|| {
+                                bg_preview
+                                    .as_ref()
+                                    .and_then(|p| p.first_user_message.clone())
+                            })
+                            .or_else(|| existing.and_then(|item| item.first_user_message.clone()));
+                    let workspace_preset = entry
+                        .workspace_preset
+                        .clone()
+                        .or_else(|| bg_item.and_then(|b| b.workspace.clone()))
+                        .or_else(|| bg_preview.as_ref().and_then(|p| p.workspace_preset.clone()))
+                        .or_else(|| existing.and_then(|item| item.workspace_preset.clone()));
+                    let branch = bg_item
+                        .and_then(|b| b.branch.clone())
+                        .or_else(|| existing.and_then(|item| item.branch.clone()));
+                    let (live_msgs, live_bytes) = entry
+                        .session
+                        .history()
+                        .shared_document()
+                        .ok()
+                        .map(|doc| {
+                            let (_, count, bytes) = preview::extract_doc_preview_and_stats(&doc);
+                            (Some(count), Some(bytes))
+                        })
+                        .unwrap_or((
+                            existing.and_then(|e| e.message_count),
+                            existing.and_then(|e| e.size_bytes),
+                        ));
+                    let storage_kind = if entry.jsonl_path.is_some() {
+                        "jsonl"
+                    } else {
+                        "sqlite"
+                    };
+                    let is_wt = is_worktree_cached(&mut worktree_cache, &entry.cwd);
+                    by_id.insert(
+                        entry.session_id.clone(),
+                        UnifiedSessionSummary {
+                            session_id: entry.session_id.clone(),
+                            profile: SessionProfile::Interactive,
+                            cwd: entry.cwd.clone(),
+                            title,
+                            first_user_message,
+                            workspace_preset,
+                            branch,
+                            jsonl_path: entry.jsonl_path.clone(),
+                            is_running: !entry.is_idle(),
+                            in_memory: true,
+                            active_subscribers: entry.active_subscribers(),
+                            pending_approvals: pending.permissions.len()
+                                + pending.extension_ui.len(),
+                            updated_at_ms,
+                            message_count: live_msgs,
+                            size_bytes: live_bytes,
+                            storage_kind: Some(storage_kind.to_owned()),
+                            is_worktree: Some(is_wt),
+                        },
+                    );
+                }
+            }
+
+            let mut list: Vec<UnifiedSessionSummary> = by_id.into_values().collect();
+            list.sort_by(|a, b| {
+                b.is_running
+                    .cmp(&a.is_running)
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            if let Some(max) = limit
+                && max > 0
+            {
+                list.truncate(max);
+            }
+            Ok(list)
+        })
+        .await
     }
 
     pub async fn evict_idle_sessions(&self) -> usize {
@@ -4362,50 +4300,6 @@ impl CodingSessionPool {
         if let Some(ref repo) = self.sqlite_repo {
             let _ = repo.flush().await;
         }
-    }
-
-    fn cached_jsonl_preview(&self, path: &Path) -> preview::JsonlSummaryPreview {
-        let Ok(meta) = fs::metadata(path) else {
-            return preview::JsonlSummaryPreview::default();
-        };
-        let size = meta.len();
-        let mtime_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_millis()).ok())
-            .unwrap_or(0);
-
-        {
-            let cache = self
-                .preview_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get(path)
-                && entry.size == size
-                && entry.mtime_ms == mtime_ms
-            {
-                return entry.preview.clone();
-            }
-        }
-
-        let scanned = preview::scan_jsonl_summary_preview(path);
-        let mut cache = self
-            .preview_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= 1024 {
-            cache.clear();
-        }
-        cache.insert(
-            path.to_path_buf(),
-            CachedJsonlPreview {
-                size,
-                mtime_ms,
-                preview: scanned.clone(),
-            },
-        );
-        scanned
     }
 
     fn build_permission_controller(
@@ -4640,6 +4534,108 @@ impl CodingSessionPool {
     }
 
     fn resolve_session_jsonl_path(&self, session_id_or_path: &str) -> Result<PathBuf, MuxError> {
+        self.blocking_fs_context()
+            .resolve_session_jsonl_path(session_id_or_path)
+    }
+}
+
+async fn run_blocking_mux<T, F>(label: &'static str, f: F) -> Result<T, MuxError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, MuxError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| MuxError::Storage(format!("{label} task failed: {err}")))?
+}
+
+fn canonicalize_cached(cache: &mut HashMap<PathBuf, PathBuf>, raw: &Path) -> PathBuf {
+    if let Some(found) = cache.get(raw) {
+        return found.clone();
+    }
+    let resolved = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    cache.insert(raw.to_path_buf(), resolved.clone());
+    resolved
+}
+
+fn is_worktree_cached(cache: &mut HashMap<PathBuf, bool>, dir: &Path) -> bool {
+    if let Some(&found) = cache.get(dir) {
+        return found;
+    }
+    let is_wt = preview::is_git_worktree_dir(dir);
+    cache.insert(dir.to_path_buf(), is_wt);
+    is_wt
+}
+
+#[derive(Clone)]
+struct BlockingPoolFsContext {
+    base_cwd: PathBuf,
+    agent_dir: PathBuf,
+    sessions_dir: PathBuf,
+    sidecar_sessions_dir: PathBuf,
+    legacy_daemon_sidecar_dir: PathBuf,
+    extra_jsonl_roots: Vec<PathBuf>,
+    preview_cache: Arc<Mutex<HashMap<PathBuf, CachedJsonlPreview>>>,
+    sqlite_repo: Option<Arc<SqliteSessionRepo>>,
+}
+
+impl BlockingPoolFsContext {
+    fn lease_contention_for(&self, session_id: &str) -> Option<LeaseContentionInfo> {
+        let repo = self.sqlite_repo.as_ref()?;
+        let active = repo.active_lease(session_id).ok()??;
+        let (own_kind, own_id, own_pid) = repo.lease_owner_identity();
+        if active.holder_kind == *own_kind && active.holder_id == own_id && active.pid == own_pid {
+            None
+        } else {
+            Some(LeaseContentionInfo::from(active))
+        }
+    }
+
+    fn cached_jsonl_preview(&self, path: &Path) -> preview::JsonlSummaryPreview {
+        let Ok(meta) = fs::metadata(path) else {
+            return preview::JsonlSummaryPreview::default();
+        };
+        let size = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
+
+        {
+            let cache = self
+                .preview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.get(path)
+                && entry.size == size
+                && entry.mtime_ms == mtime_ms
+            {
+                return entry.preview.clone();
+            }
+        }
+
+        let scanned = preview::scan_jsonl_summary_preview(path);
+        let mut cache = self
+            .preview_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedJsonlPreview {
+                size,
+                mtime_ms,
+                preview: scanned.clone(),
+            },
+        );
+        scanned
+    }
+
+    fn resolve_session_jsonl_path(&self, session_id_or_path: &str) -> Result<PathBuf, MuxError> {
         let mut allowed_roots = vec![
             fs::canonicalize(&self.sessions_dir).unwrap_or_else(|_| self.sessions_dir.clone()),
             fs::canonicalize(&self.sidecar_sessions_dir)
@@ -4647,10 +4643,8 @@ impl CodingSessionPool {
             fs::canonicalize(&self.legacy_daemon_sidecar_dir)
                 .unwrap_or_else(|_| self.legacy_daemon_sidecar_dir.clone()),
         ];
-        if let Some(ref bg) = self.background {
-            for root in bg.extra_jsonl_roots() {
-                allowed_roots.push(fs::canonicalize(&root).unwrap_or(root));
-            }
+        for root in &self.extra_jsonl_roots {
+            allowed_roots.push(fs::canonicalize(root).unwrap_or_else(|_| root.clone()));
         }
 
         let candidate = PathBuf::from(session_id_or_path);
@@ -4679,6 +4673,206 @@ impl CodingSessionPool {
         Err(MuxError::NotFound(format!(
             "session `{session_id_or_path}` not found"
         )))
+    }
+
+    fn validate_sqlite_summary_allowed(
+        &self,
+        sum: &pi::session::SessionSummary,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let target_cwd = preview::extract_summary_cwd(sum)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.base_cwd.clone());
+        confinement::ensure_dir_within_allowed_roots(
+            &target_cwd,
+            allowed_roots,
+            canonical_allowed,
+        )?;
+        let parsed_meta = sum
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        if let Some(ref meta_val) = parsed_meta {
+            if let Some(preset) = meta_val
+                .get("pi-rs.workspace-preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                confinement::validate_workspace_preset_allowed(
+                    &self.agent_dir,
+                    preset,
+                    allowed_roots,
+                    canonical_allowed,
+                )?;
+            }
+            if let Some(roots) = meta_val
+                .get("pi-rs.workspace")
+                .and_then(|ws| ws.get("roots"))
+                .and_then(Value::as_array)
+            {
+                for root in roots {
+                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
+                        confinement::ensure_dir_within_allowed_roots(
+                            Path::new(path_str),
+                            allowed_roots,
+                            canonical_allowed,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_live_entry_allowed(
+        &self,
+        entry: &InteractiveSessionEntry,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        confinement::ensure_dir_within_allowed_roots(
+            entry.cwd(),
+            allowed_roots,
+            canonical_allowed,
+        )?;
+        if let Ok(active_cwd) = entry.session().catalog().env().require_cwd() {
+            confinement::ensure_dir_within_allowed_roots(
+                &active_cwd,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        if let Some(preset) = entry.workspace_preset() {
+            confinement::validate_workspace_preset_allowed(
+                &self.agent_dir,
+                preset,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_jsonl_meta_allowed(
+        &self,
+        meta: &pi_session_store::JsonlSessionMetadata,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        let target_cwd = meta.cwd.as_deref().unwrap_or(self.base_cwd.as_path());
+        confinement::ensure_dir_within_allowed_roots(target_cwd, allowed_roots, canonical_allowed)?;
+        let parsed_meta = meta
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        if let Some(ref meta_val) = parsed_meta {
+            if let Some(preset) = meta_val
+                .get("pi-rs.workspace-preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                confinement::validate_workspace_preset_allowed(
+                    &self.agent_dir,
+                    preset,
+                    allowed_roots,
+                    canonical_allowed,
+                )?;
+            }
+            if let Some(roots) = meta_val
+                .get("pi-rs.workspace")
+                .and_then(|ws| ws.get("roots"))
+                .and_then(Value::as_array)
+            {
+                for root in roots {
+                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
+                        confinement::ensure_dir_within_allowed_roots(
+                            Path::new(path_str),
+                            allowed_roots,
+                            canonical_allowed,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_background_summary_allowed(
+        &self,
+        item: &BackgroundSessionSummary,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        confinement::ensure_dir_within_allowed_roots(&item.cwd, allowed_roots, canonical_allowed)?;
+        if let Some(ref wt) = item.worktree_path {
+            confinement::ensure_dir_within_allowed_roots(wt, allowed_roots, canonical_allowed)?;
+        }
+        if let Some(ref preset) = item.workspace {
+            confinement::validate_workspace_preset_allowed(
+                &self.agent_dir,
+                preset,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn summary_from_sqlite_row(
+        &self,
+        sum: &pi::session::SessionSummary,
+        worktree_cache: &mut HashMap<PathBuf, bool>,
+    ) -> UnifiedSessionSummary {
+        let cwd = preview::extract_summary_cwd(sum)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.base_cwd.clone());
+        let parsed_meta = sum
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        let workspace_preset = parsed_meta
+            .as_ref()
+            .and_then(|v| v.get("pi-rs.workspace-preset"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let modified_at_ms = sum.modified_at as i64;
+        let is_wt = is_worktree_cached(worktree_cache, &cwd);
+        UnifiedSessionSummary {
+            session_id: sum.id.clone(),
+            profile: SessionProfile::Interactive,
+            cwd,
+            title: sum.title.clone(),
+            first_user_message: sum.first_user_message.clone(),
+            workspace_preset,
+            branch: None,
+            jsonl_path: None,
+            is_running: false,
+            in_memory: false,
+            active_subscribers: 0,
+            pending_approvals: 0,
+            updated_at_ms: modified_at_ms,
+            message_count: Some(sum.message_count as usize),
+            size_bytes: Some(sum.size_bytes),
+            storage_kind: Some("sqlite".to_owned()),
+            is_worktree: Some(is_wt),
+        }
     }
 }
 

@@ -1986,6 +1986,18 @@ impl App {
                 }
             }
             AppMessage::EditPreviewCompleted(_) => {}
+            AppMessage::ClipboardCopyCompleted(done) => match done.result {
+                Ok(Some(feedback)) => {
+                    if let Some(flash) = feedback.flash {
+                        self.flash(flash);
+                    }
+                    self.status = feedback.status;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.status = format!("Copy failed: {error}");
+                }
+            },
             AppMessage::TrustRequested(request) => {
                 self.viewport.screen_selection = None;
                 self.modal.trust_prompt = Some(request.into());
@@ -2768,7 +2780,7 @@ impl App {
                     && let Some(TranscriptItem::Shell { output, .. }) =
                         self.transcript.items.get_mut(index)
                 {
-                    output.push_str(&delta);
+                    append_live_shell_output(output, &delta);
                 }
             }
             AgentSessionEvent::BashExecutionEnd {
@@ -3425,6 +3437,66 @@ pub fn app_for_session_with_ports(
     app
 }
 
+pub const MAX_LIVE_SHELL_PREVIEW_BYTES: usize = 256 * 1024;
+const LIVE_SHELL_TRUNCATION_PREFIX: &str = "... [live output truncated; showing latest 256 KiB]\n";
+const LIVE_SHELL_NEWLINE_SNAP_BYTES: usize = 256;
+
+fn append_live_shell_output(output: &mut String, delta: &str) {
+    if delta.is_empty() {
+        return;
+    }
+
+    if delta.len() >= MAX_LIVE_SHELL_PREVIEW_BYTES {
+        let raw_start = delta.len() - MAX_LIVE_SHELL_PREVIEW_BYTES;
+        let mut start = delta.ceil_char_boundary(raw_start);
+        let snap_end = start
+            .saturating_add(LIVE_SHELL_NEWLINE_SNAP_BYTES)
+            .min(delta.len());
+        if let Some(nl_rel) = delta[start..snap_end].find('\n')
+            && start + nl_rel + 1 < delta.len()
+        {
+            start += nl_rel + 1;
+        }
+        output.clear();
+        output.reserve(LIVE_SHELL_TRUNCATION_PREFIX.len() + (delta.len() - start));
+        output.push_str(LIVE_SHELL_TRUNCATION_PREFIX);
+        output.push_str(&delta[start..]);
+        return;
+    }
+
+    let already_truncated = output.starts_with(LIVE_SHELL_TRUNCATION_PREFIX);
+    let body_offset = if already_truncated {
+        LIVE_SHELL_TRUNCATION_PREFIX.len()
+    } else {
+        0
+    };
+    let current_body_len = output.len() - body_offset;
+    if !already_truncated && current_body_len + delta.len() <= MAX_LIVE_SHELL_PREVIEW_BYTES {
+        output.push_str(delta);
+        return;
+    }
+
+    output.push_str(delta);
+    let total_body_len = output.len() - body_offset;
+    if total_body_len <= MAX_LIVE_SHELL_PREVIEW_BYTES {
+        return;
+    }
+
+    let excess = total_body_len - MAX_LIVE_SHELL_PREVIEW_BYTES;
+    let raw_keep_start = body_offset + excess;
+    let mut keep_start = output.ceil_char_boundary(raw_keep_start);
+    let snap_end = keep_start
+        .saturating_add(LIVE_SHELL_NEWLINE_SNAP_BYTES)
+        .min(output.len());
+    if let Some(nl_rel) = output[keep_start..snap_end].find('\n')
+        && keep_start + nl_rel + 1 < output.len()
+    {
+        keep_start += nl_rel + 1;
+    }
+    output.drain(..keep_start);
+    output.insert_str(0, LIVE_SHELL_TRUNCATION_PREFIX);
+}
+
 #[cfg(test)]
 mod persist_ui_setting_tests {
     use super::App;
@@ -3449,6 +3521,57 @@ mod persist_ui_setting_tests {
             app.status.starts_with("Failed to save setting:"),
             "persist_ui_setting must surface failure in app.status, got: {}",
             app.status
+        );
+    }
+
+    #[test]
+    fn bash_execution_update_caps_live_shell_preview_at_rolling_256_kib() {
+        use super::{App, MAX_LIVE_SHELL_PREVIEW_BYTES};
+        use crate::transcript::TranscriptItem;
+        use pi_session::AgentSessionEvent;
+
+        let mut app = App::for_test();
+        app.apply_session_event(AgentSessionEvent::BashExecutionStart {
+            id: "bash-1".to_string(),
+            command: "yes 🦀".to_string(),
+            exclude_from_context: false,
+        });
+
+        // Stream 2 MiB of multi-byte UTF-8 chunks across 256 updates (8 KiB each).
+        let unit = "line-🦀-0123456789abcdef\n";
+        let mut chunk = String::new();
+        while chunk.len() < 8 * 1024 {
+            chunk.push_str(unit);
+        }
+        let mut total_streamed = 0usize;
+        while total_streamed < 2 * 1024 * 1024 {
+            total_streamed += chunk.len();
+            app.apply_session_event(AgentSessionEvent::BashExecutionUpdate {
+                id: "bash-1".to_string(),
+                request_id: None,
+                stream: pi_shell::ShellStream::Stdout,
+                delta: chunk.clone(),
+            });
+        }
+        app.apply_session_event(AgentSessionEvent::BashExecutionUpdate {
+            id: "bash-1".to_string(),
+            request_id: None,
+            stream: pi_shell::ShellStream::Stdout,
+            delta: "FINAL_TAIL_MARKER\n".to_string(),
+        });
+
+        let Some(TranscriptItem::Shell { output, .. }) = app.transcript.items.last() else {
+            panic!("expected live TranscriptItem::Shell");
+        };
+        assert!(
+            output.len() <= MAX_LIVE_SHELL_PREVIEW_BYTES + 256,
+            "live shell preview grew to {} bytes (max allowed {})",
+            output.len(),
+            MAX_LIVE_SHELL_PREVIEW_BYTES + 256
+        );
+        assert!(
+            output.ends_with("FINAL_TAIL_MARKER\n"),
+            "rolling live shell buffer must preserve the newest output tail"
         );
     }
 }

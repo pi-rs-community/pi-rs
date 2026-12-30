@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use pi_plugin::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
 use pi_core::AbortSignal;
+use pi_plugin::{PluginContextError, PluginContextResult, SessionEntryKind, SessionEntryView};
 use pi_session::{Session, SessionEntry, SharedSessionRecord};
 use pi_tui_sdk::{
     AttachmentTransform, DiffRenderRequest, ErasedTuiOverlay, MarkdownOpts, RenderedBlock,
@@ -26,7 +26,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use tokio::sync::mpsc;
 
-use crate::clipboard::ClipboardWriter;
+use crate::clipboard::{ClipboardCopyFeedback, ClipboardWriter};
 use crate::diff::{
     SplitDiffOptions, render_diff_lines_with_width, render_split_diff, render_unified_diff,
     trim_diff_context,
@@ -1110,14 +1110,21 @@ fn apply_sync_tui_effect(
         }
         TuiEffect::CopyToClipboard { text, notice } => {
             if let Some(cb) = clipboard.as_deref_mut() {
-                match cb.set_text(&text) {
-                    Ok(()) => {
-                        app.flash(notice.as_deref().unwrap_or("Copied!"));
-                        app.status = format!("Copied {} characters", text.chars().count());
+                let feedback = ClipboardCopyFeedback {
+                    flash: Some(notice.unwrap_or_else(|| "Copied!".to_string())),
+                    status: format!("Copied {} characters", text.chars().count()),
+                };
+                match cb.set_text_with_feedback(&text, Some(feedback.clone())) {
+                    Some(Ok(())) => {
+                        if let Some(flash) = feedback.flash {
+                            app.flash(flash);
+                        }
+                        app.status = feedback.status;
                     }
-                    Err(error) => {
+                    Some(Err(error)) => {
                         app.status = format!("Copy failed: {error}");
                     }
+                    None => {}
                 }
             }
             app.host.transcript_ui_revision = app.host.transcript_ui_revision.wrapping_add(1);

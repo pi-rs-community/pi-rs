@@ -17,6 +17,7 @@ serde_stacker.workspace = true
 
 sha2 = "0.11.3"
 tempfile = "3.21.0"
+tokio = { workspace = true, features = ["rt"] }
 trash = "5.2"
 
 [dev-dependencies]

@@ -34,7 +34,10 @@ pub use pi_markdown as markdown;
 pub use pi_tui_kit::{
     RgbColor, TerminalAppearance, components, diff, system_theme, text_selection, theme,
 };
-pub use platform::clipboard::{ClipboardWriter, SystemClipboard};
+pub use platform::clipboard::{
+    CLIPBOARD_COMMAND_TIMEOUT, ClipboardCopyCompleted, ClipboardCopyFeedback, ClipboardWorker,
+    ClipboardWriter, SystemClipboard,
+};
 pub use platform::input::InputStream;
 pub use platform::keybindings::{AppAction, KeybindingsManager};
 pub use platform::terminal::{

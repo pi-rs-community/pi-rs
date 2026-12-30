@@ -6,7 +6,7 @@ use pi_session::Session;
 
 use super::keys::{reindex_transcript_search, scroll_transcript_to_row};
 use crate::bottom_pane::activate_bottom_view_for_command;
-use crate::clipboard::ClipboardWriter;
+use crate::clipboard::{ClipboardCopyFeedback, ClipboardWriter};
 use crate::commands::{EffectDone, EffectMode, completion_panel_visible, submit_editor};
 use crate::keybindings::{self};
 use crate::state::App;
@@ -456,12 +456,19 @@ pub fn selected_text_for_copy(
 }
 
 pub fn write_copied_text(app: &mut App, clipboard: &mut impl ClipboardWriter, payload: &str) {
-    match clipboard.set_text(payload) {
-        Ok(()) => {
-            app.flash("Copied!");
-            app.status = format!("Copied {} characters", payload.chars().count());
+    let feedback = ClipboardCopyFeedback {
+        flash: Some("Copied!".to_string()),
+        status: format!("Copied {} characters", payload.chars().count()),
+    };
+    match clipboard.set_text_with_feedback(payload, Some(feedback.clone())) {
+        Some(Ok(())) => {
+            if let Some(flash) = feedback.flash {
+                app.flash(flash);
+            }
+            app.status = feedback.status;
         }
-        Err(error) => app.status = format!("Copy failed: {error}"),
+        Some(Err(error)) => app.status = format!("Copy failed: {error}"),
+        None => {}
     }
 }
 
@@ -483,12 +490,19 @@ pub fn handle_copy_command(app: &mut App, clipboard: &mut impl ClipboardWriter) 
         app.status = "No assistant messages to copy yet".to_string();
         return true;
     };
-    match clipboard.set_text(text) {
-        Ok(()) => {
-            app.flash("Copied!");
-            app.status = "Copied last assistant message to clipboard".to_string();
+    let feedback = ClipboardCopyFeedback {
+        flash: Some("Copied!".to_string()),
+        status: "Copied last assistant message to clipboard".to_string(),
+    };
+    match clipboard.set_text_with_feedback(text, Some(feedback.clone())) {
+        Some(Ok(())) => {
+            if let Some(flash) = feedback.flash {
+                app.flash(flash);
+            }
+            app.status = feedback.status;
         }
-        Err(error) => app.status = format!("Copy failed: {error}"),
+        Some(Err(error)) => app.status = format!("Copy failed: {error}"),
+        None => {}
     }
     true
 }

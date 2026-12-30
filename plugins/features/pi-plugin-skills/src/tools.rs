@@ -61,6 +61,7 @@ impl SkillToolRoots {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SkillsListTool {
     catalog: SkillCatalog,
     roots: SkillToolRoots,
@@ -115,13 +116,18 @@ impl Tool for SkillsListTool {
             .get("scope")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "all");
+            .filter(|s| !s.is_empty() && *s != "all")
+            .map(str::to_owned);
 
-        let skills = collect_visible_skills(&self.catalog, &self.roots);
+        let catalog = self.catalog.clone();
+        let roots = self.roots.clone();
+        let skills = tokio::task::spawn_blocking(move || collect_visible_skills(&catalog, &roots))
+            .await
+            .map_err(|e| ToolError::Execution(format!("skills_list task failed: {e}")))?;
         let mut items = Vec::new();
         for skill in skills {
             let scope = skill_scope(&skill, &self.roots);
-            if let Some(expected) = scope_filter
+            if let Some(ref expected) = scope_filter
                 && scope != expected
             {
                 continue;
@@ -166,6 +172,7 @@ impl Tool for SkillsListTool {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SkillViewTool {
     catalog: SkillCatalog,
     roots: SkillToolRoots,
@@ -218,41 +225,45 @@ impl Tool for SkillViewTool {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ToolError::InvalidArguments("missing required `name`".into()))?;
+            .ok_or_else(|| ToolError::InvalidArguments("missing required `name`".into()))?
+            .to_owned();
         let file_path = args
             .get("file_path")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
-        let Some(skill) = find_skill_by_name(&self.catalog, &self.roots, name) else {
-            return Ok(tool_result(
-                format!("Skill `{name}` not found."),
-                json!({ "error": "not_found", "name": name }),
-                true,
-            ));
-        };
-
-        if let Some(observer) = &self.roots.activity_observer {
-            observer.used(&skill);
-        }
-
-        if let Some(rel_path) = file_path {
-            let Some(skill_doc_path) = skill.file_path() else {
-                return Ok(tool_result(
-                    format!("Inline skill `{name}` has no supporting files."),
-                    json!({ "error": "inline_skill" }),
+        let catalog = self.catalog.clone();
+        let roots = self.roots.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(skill) = find_skill_by_name(&catalog, &roots, &name) else {
+                return tool_result(
+                    format!("Skill `{name}` not found."),
+                    json!({ "error": "not_found", "name": name }),
                     true,
-                ));
+                );
             };
-            let base_dir = skill_doc_path.parent().unwrap_or(skill_doc_path);
-            let target = match resolve_safe_support_path(base_dir, rel_path, false) {
-                Ok(path) => path,
-                Err(msg) => return Ok(tool_result(msg.clone(), json!({ "error": msg }), true)),
-            };
-            match fs::read_to_string(&target) {
-                Ok(content) => {
-                    return Ok(tool_result(
+
+            if let Some(observer) = &roots.activity_observer {
+                observer.used(&skill);
+            }
+
+            if let Some(ref rel_path) = file_path {
+                let Some(skill_doc_path) = skill.file_path() else {
+                    return tool_result(
+                        format!("Inline skill `{name}` has no supporting files."),
+                        json!({ "error": "inline_skill" }),
+                        true,
+                    );
+                };
+                let base_dir = skill_doc_path.parent().unwrap_or(skill_doc_path);
+                let target = match resolve_safe_support_path(base_dir, rel_path, false) {
+                    Ok(path) => path,
+                    Err(msg) => return tool_result(msg.clone(), json!({ "error": msg }), true),
+                };
+                return match fs::read_to_string(&target) {
+                    Ok(content) => tool_result(
                         content,
                         json!({
                             "name": skill.name,
@@ -260,52 +271,55 @@ impl Tool for SkillViewTool {
                             "path": target.display().to_string(),
                         }),
                         false,
-                    ));
+                    ),
+                    Err(err) => {
+                        let msg = format!("Failed to read supporting file `{rel_path}`: {err}");
+                        tool_result(msg.clone(), json!({ "error": msg }), true)
+                    }
+                };
+            }
+
+            match skill.load_body() {
+                Ok(body) => {
+                    let location = skill
+                        .file_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "inline".to_string());
+                    let supporting = skill
+                        .file_path()
+                        .and_then(Path::parent)
+                        .map(list_support_files)
+                        .unwrap_or_default();
+                    let mut text = format!("# {}\n\n{}\n\n{}", skill.name, skill.description, body);
+                    if !supporting.is_empty() {
+                        text.push_str("\n\nSupporting files:\n");
+                        for file in &supporting {
+                            text.push_str(&format!("- {file}\n"));
+                        }
+                    }
+                    tool_result(
+                        text,
+                        json!({
+                            "name": skill.name,
+                            "description": skill.description,
+                            "location": location,
+                            "supporting_files": supporting,
+                        }),
+                        false,
+                    )
                 }
                 Err(err) => {
-                    let msg = format!("Failed to read supporting file `{rel_path}`: {err}");
-                    return Ok(tool_result(msg.clone(), json!({ "error": msg }), true));
+                    let msg = format!("Failed to load skill `{name}` body: {err}");
+                    tool_result(msg.clone(), json!({ "error": msg }), true)
                 }
             }
-        }
-
-        match skill.load_body() {
-            Ok(body) => {
-                let location = skill
-                    .file_path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "inline".to_string());
-                let supporting = skill
-                    .file_path()
-                    .and_then(Path::parent)
-                    .map(list_support_files)
-                    .unwrap_or_default();
-                let mut text = format!("# {}\n\n{}\n\n{}", skill.name, skill.description, body);
-                if !supporting.is_empty() {
-                    text.push_str("\n\nSupporting files:\n");
-                    for file in &supporting {
-                        text.push_str(&format!("- {file}\n"));
-                    }
-                }
-                Ok(tool_result(
-                    text,
-                    json!({
-                        "name": skill.name,
-                        "description": skill.description,
-                        "location": location,
-                        "supporting_files": supporting,
-                    }),
-                    false,
-                ))
-            }
-            Err(err) => {
-                let msg = format!("Failed to load skill `{name}` body: {err}");
-                Ok(tool_result(msg.clone(), json!({ "error": msg }), true))
-            }
-        }
+        })
+        .await
+        .map_err(|e| ToolError::Execution(format!("skill_view task failed: {e}")))
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct SkillManageTool {
     catalog: SkillCatalog,
     roots: SkillToolRoots,
@@ -369,21 +383,30 @@ impl Tool for SkillManageTool {
             .get("action")
             .and_then(Value::as_str)
             .map(str::trim)
-            .ok_or_else(|| ToolError::InvalidArguments("missing `action`".into()))?;
+            .ok_or_else(|| ToolError::InvalidArguments("missing `action`".into()))?
+            .to_owned();
         let name = args
             .get("name")
             .or_else(|| args.get("skill_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| ToolError::InvalidArguments("missing `name`".into()))?;
+            .ok_or_else(|| ToolError::InvalidArguments("missing `name`".into()))?
+            .to_owned();
         let explicit_scope = args
             .get("scope")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
-        match self.dispatch(action, name, explicit_scope, &args) {
+        let tool = self.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            tool.dispatch(&action, &name, explicit_scope.as_deref(), &args)
+        })
+        .await
+        .map_err(|e| ToolError::Execution(format!("skill_manage task failed: {e}")))?;
+        match outcome {
             Ok((msg, details)) => Ok(tool_result(msg, details, false)),
             Err(err) => Ok(tool_result(err.clone(), json!({ "error": err }), true)),
         }

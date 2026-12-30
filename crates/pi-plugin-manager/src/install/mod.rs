@@ -306,13 +306,26 @@ impl PluginManager {
     ) -> Result<InstalledPlugin, PluginManagerError> {
         let source = source.into();
         let (source, requirement) = normalize_install_source(&source, version)?;
-        let source = canonical_local_source(&source, &self.options.cwd)?;
         let paths = self.scope_paths(scope);
-        reject_discovered_source(&source, &paths.active)?;
+        let cwd_for_source = self.options.cwd.clone();
+        let active_for_source = paths.active.clone();
+        let source = run_blocking_io("plugin source resolution", move || {
+            let canonical = canonical_local_source(&source, &cwd_for_source)?;
+            reject_discovered_source(&canonical, &active_for_source)?;
+            Ok(canonical)
+        })
+        .await?;
         let _guard = StateGuard::acquire_async(paths.guard.clone()).await?;
-        let mut intent = read_intent(&paths.intent)?;
+        let intent_path = paths.intent.clone();
+        let lock_path = paths.lock.clone();
+        let target_for_lock = self.options.target.clone();
+        let (mut intent, previous_lock) = run_blocking_io("plugin state read", move || {
+            let intent = read_intent(&intent_path)?;
+            let lock = read_lock(&lock_path, &target_for_lock)?;
+            Ok((intent, lock))
+        })
+        .await?;
         let previous_intent = intent.clone();
-        let previous_lock = read_lock(&paths.lock, &self.options.target)?;
         let preview = self.resolve_source(&source, &requirement).await?;
         let existing_plugin = intent.plugins.iter().find(|plugin| plugin.id == preview.id);
         let sha256 = existing_plugin.and_then(|plugin| plugin.sha256.clone());
@@ -340,8 +353,13 @@ impl PluginManager {
         let mut preferred = locked_versions(&previous_lock)?;
         preferred.remove(&preview.id);
         let candidates = self.resolve_intent(&intent, &preferred).await?;
-        let lock = self.install_candidates(&paths, &intent, candidates)?;
-        self.commit_state(&paths, &previous_intent, &previous_lock, &intent, &lock)?;
+        let manager = self.clone();
+        let lock = run_blocking_io("plugin install commit", move || {
+            let lock = manager.install_candidates(&paths, &intent, candidates)?;
+            manager.commit_state(&paths, &previous_intent, &previous_lock, &intent, &lock)?;
+            Ok(lock)
+        })
+        .await?;
         lock.plugins
             .iter()
             .find(|plugin| plugin.id == preview.id)
@@ -510,9 +528,83 @@ impl PluginManager {
         scope: InstallScope,
         force: bool,
     ) -> Result<PreparedPluginReconcile, PluginManagerError> {
+        enum ReconcileInspection {
+            Empty,
+            Ready {
+                guard: StateGuard,
+                previous_lock: Option<PluginLockFile>,
+                current_lock: PluginLockFile,
+                status: ReconcileStatus,
+            },
+            NeedsUpdate {
+                guard: StateGuard,
+                intent: PluginIntentFile,
+                previous_lock: PluginLockFile,
+                previous_lock_existed: bool,
+                preferred: HashMap<String, Version>,
+            },
+        }
+
         let paths = self.scope_paths(scope);
-        if !paths.intent.exists() && !paths.lock.exists() && !paths.active.exists() {
-            return Ok(PreparedPluginReconcile {
+        let manager_for_inspect = self.clone();
+        let paths_for_inspect = paths.clone();
+        let inspection = run_blocking_io("plugin reconcile inspect", move || {
+            if !paths_for_inspect.intent.exists()
+                && !paths_for_inspect.lock.exists()
+                && !paths_for_inspect.active.exists()
+            {
+                return Ok(ReconcileInspection::Empty);
+            }
+            let guard = StateGuard::acquire(&paths_for_inspect.guard)?;
+            let intent = read_intent(&paths_for_inspect.intent)?;
+            let previous_lock_existed = paths_for_inspect.lock.exists();
+            let previous_lock =
+                read_lock(&paths_for_inspect.lock, &manager_for_inspect.options.target)?;
+            validate_lock_target(
+                &previous_lock,
+                &manager_for_inspect.options.target,
+                &paths_for_inspect.lock,
+            )?;
+            let digest = intent_digest(&intent)?;
+            let intent_current = previous_lock.intent_sha256.as_deref() == Some(digest.as_str())
+                && intent_pins_match_lock(&intent, &previous_lock);
+            let store_current = if intent_current {
+                ensure_store_entries(&paths_for_inspect, &previous_lock)?
+            } else {
+                false
+            };
+            let local_sources_current = if intent_current {
+                manager_for_inspect.local_roots_current(&intent, &previous_lock)?
+            } else {
+                false
+            };
+            if !force && intent_current && store_current && local_sources_current {
+                let status = if activation_current(&paths_for_inspect, &previous_lock)? {
+                    ReconcileStatus::Unchanged
+                } else {
+                    manager_for_inspect.activate(&paths_for_inspect, &previous_lock)?;
+                    ReconcileStatus::Repaired
+                };
+                return Ok(ReconcileInspection::Ready {
+                    guard,
+                    previous_lock: previous_lock_existed.then_some(previous_lock.clone()),
+                    current_lock: previous_lock,
+                    status,
+                });
+            }
+            let preferred = locked_versions(&previous_lock)?;
+            Ok(ReconcileInspection::NeedsUpdate {
+                guard,
+                intent,
+                previous_lock,
+                previous_lock_existed,
+                preferred,
+            })
+        })
+        .await?;
+
+        match inspection {
+            ReconcileInspection::Empty => Ok(PreparedPluginReconcile {
                 manager: self.clone(),
                 paths,
                 previous_lock: None,
@@ -520,66 +612,65 @@ impl PluginManager {
                 status: ReconcileStatus::Unchanged,
                 finished: false,
                 _guard: None,
-            });
-        }
-        let guard = StateGuard::acquire_async(paths.guard.clone()).await?;
-        let intent = read_intent(&paths.intent)?;
-        let previous_lock_existed = paths.lock.exists();
-        let previous_lock = read_lock(&paths.lock, &self.options.target)?;
-        validate_lock_target(&previous_lock, &self.options.target, &paths.lock)?;
-        let digest = intent_digest(&intent)?;
-        let intent_current = previous_lock.intent_sha256.as_deref() == Some(digest.as_str())
-            && intent_pins_match_lock(&intent, &previous_lock);
-        let store_current = if intent_current {
-            ensure_store_entries(&paths, &previous_lock)?
-        } else {
-            false
-        };
-        let local_sources_current = if intent_current {
-            self.local_roots_current(&intent, &previous_lock)?
-        } else {
-            false
-        };
-        if !force && intent_current && store_current && local_sources_current {
-            let status = if activation_current(&paths, &previous_lock)? {
-                ReconcileStatus::Unchanged
-            } else {
-                self.activate(&paths, &previous_lock)?;
-                ReconcileStatus::Repaired
-            };
-            return Ok(PreparedPluginReconcile {
+            }),
+            ReconcileInspection::Ready {
+                guard,
+                previous_lock,
+                current_lock,
+                status,
+            } => Ok(PreparedPluginReconcile {
                 manager: self.clone(),
                 paths,
-                previous_lock: previous_lock_existed.then_some(previous_lock.clone()),
-                current_lock: previous_lock,
+                previous_lock,
+                current_lock,
                 status,
                 finished: false,
                 _guard: Some(guard),
-            });
-        }
-        let preferred = locked_versions(&previous_lock)?;
-        let candidates = self.resolve_intent(&intent, &preferred).await?;
-        let lock = self.install_candidates(&paths, &intent, candidates)?;
-        write_json_atomic(&paths.lock, &lock)?;
-        if let Err(error) = self.activate(&paths, &lock) {
-            if previous_lock_existed {
-                let _ = write_json_atomic(&paths.lock, &previous_lock);
-                let _ = self.activate(&paths, &previous_lock);
-            } else {
-                let _ = remove_file_if_exists(&paths.lock);
-                let _ = remove_dir_if_exists(&paths.active);
+            }),
+            ReconcileInspection::NeedsUpdate {
+                guard,
+                intent,
+                previous_lock,
+                previous_lock_existed,
+                preferred,
+            } => {
+                let candidates = self.resolve_intent(&intent, &preferred).await?;
+                let manager_for_commit = self.clone();
+                let paths_for_commit = paths.clone();
+                let prev_lock_for_commit = previous_lock.clone();
+                let lock = run_blocking_io("plugin reconcile commit", move || {
+                    let lock = manager_for_commit.install_candidates(
+                        &paths_for_commit,
+                        &intent,
+                        candidates,
+                    )?;
+                    write_json_atomic(&paths_for_commit.lock, &lock)?;
+                    if let Err(error) = manager_for_commit.activate(&paths_for_commit, &lock) {
+                        if previous_lock_existed {
+                            let _ =
+                                write_json_atomic(&paths_for_commit.lock, &prev_lock_for_commit);
+                            let _ = manager_for_commit
+                                .activate(&paths_for_commit, &prev_lock_for_commit);
+                        } else {
+                            let _ = remove_file_if_exists(&paths_for_commit.lock);
+                            let _ = remove_dir_if_exists(&paths_for_commit.active);
+                        }
+                        return Err(error);
+                    }
+                    Ok(lock)
+                })
+                .await?;
+                Ok(PreparedPluginReconcile {
+                    manager: self.clone(),
+                    paths,
+                    previous_lock: previous_lock_existed.then_some(previous_lock),
+                    current_lock: lock,
+                    status: ReconcileStatus::Updated,
+                    finished: false,
+                    _guard: Some(guard),
+                })
             }
-            return Err(error);
         }
-        Ok(PreparedPluginReconcile {
-            manager: self.clone(),
-            paths,
-            previous_lock: previous_lock_existed.then_some(previous_lock),
-            current_lock: lock,
-            status: ReconcileStatus::Updated,
-            finished: false,
-            _guard: Some(guard),
-        })
     }
 
     fn local_roots_current(
@@ -660,7 +751,12 @@ impl PluginManager {
                     ),
                 });
             }
-            verify_intent_pins(plugin, &candidate)?;
+            let plugin_clone = plugin.clone();
+            let candidate = run_blocking_io("plugin pin verification", move || {
+                verify_intent_pins(&plugin_clone, &candidate)?;
+                Ok(candidate)
+            })
+            .await?;
             resolved.push(candidate);
         }
         Ok(resolved)
@@ -698,12 +794,19 @@ impl PluginManager {
                 self.options.cwd.join(path)
             }
         };
-        if path.exists() {
-            return resolve_local_package(&path, source, requirement, &self.options.target);
-        }
-        Err(PluginManagerError::UnsupportedSource {
-            location: source.to_string(),
+        let source_owned = source.to_string();
+        let req_clone = requirement.clone();
+        let target = self.options.target.clone();
+        run_blocking_io("local plugin package", move || {
+            if path.exists() {
+                resolve_local_package(&path, &source_owned, &req_clone, &target)
+            } else {
+                Err(PluginManagerError::UnsupportedSource {
+                    location: source_owned,
+                })
+            }
         })
+        .await
     }
 
     async fn resolve_registry(
@@ -803,7 +906,13 @@ impl PluginManager {
         validate_sha256(&artifact.sha256, manifest_url)?;
         let artifact_url = resolve_url(manifest_url, &artifact.url)?;
         let artifact_bytes = self.fetch(&artifact_url, MAX_ARTIFACT_BYTES).await?;
-        verify_hash(&artifact_bytes, &artifact.sha256, &artifact_url)?;
+        let expected_sha256 = artifact.sha256.clone();
+        let artifact_url_for_hash = artifact_url.clone();
+        let artifact_bytes = run_blocking_io("plugin artifact hash", move || {
+            verify_hash(&artifact_bytes, &expected_sha256, &artifact_url_for_hash)?;
+            Ok(artifact_bytes)
+        })
+        .await?;
         let artifact_name = artifact
             .file_name
             .clone()
@@ -1009,7 +1118,7 @@ impl PluginManager {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ScopePaths {
     intent: PathBuf,
     lock: PathBuf,
@@ -1161,6 +1270,16 @@ struct LoaderManifestPlugin<'a> {
     version: &'a str,
     kind: &'a str,
     artifact: &'a str,
+}
+
+async fn run_blocking_io<T, F>(label: &'static str, f: F) -> Result<T, PluginManagerError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, PluginManagerError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|error| invalid_data(label, format!("blocking plugin I/O task failed: {error}")))?
 }
 
 fn normalize_install_source(

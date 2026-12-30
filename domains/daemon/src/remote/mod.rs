@@ -283,7 +283,15 @@ impl RemoteGateway {
             let service_name = std::env::var("HOSTNAME")
                 .or_else(|_| std::env::var("COMPUTERNAME"))
                 .unwrap_or_else(|_| "pi-daemon".to_owned());
-            let host_id = auth.ensure_host_id(pi_core::time::unix_timestamp_ms())?;
+            let auth_for_host = auth.clone();
+            let now_ms = pi_core::time::unix_timestamp_ms();
+            let host_id = tokio::task::spawn_blocking(move || auth_for_host.ensure_host_id(now_ms))
+                .await
+                .map_err(|err| {
+                    DaemonError::Io(std::io::Error::other(format!(
+                        "ensure_host_id task failed: {err}"
+                    )))
+                })??;
             BonjourAdvertisement::start(
                 &service_name,
                 local_addr.port(),
@@ -536,7 +544,24 @@ fn daemon_err_to_api(err: DaemonError) -> (StatusCode, Json<ApiErrorBody>) {
     }
 }
 
-fn require_bearer(
+async fn run_blocking_api<T, F>(label: &'static str, f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, DaemonError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|join_err| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("{label} task failed: {join_err}"),
+            )
+        })?
+        .map_err(daemon_err_to_api)
+}
+
+async fn require_bearer(
     headers: &HeaderMap,
     state: &RemoteGatewayState,
     required_scope: Option<RemoteScope>,
@@ -551,19 +576,21 @@ fn require_bearer(
                 "unauthorized",
                 "missing Bearer authorization header",
             )
-        })?;
+        })?
+        .to_owned();
     let now_ms = pi_core::time::unix_timestamp_ms();
-    let auth = state
-        .auth
-        .authenticate_bearer(raw, now_ms)
-        .map_err(daemon_err_to_api)?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::UNAUTHORIZED,
-                "invalid_token",
-                "device token is invalid, expired, or revoked",
-            )
-        })?;
+    let auth_service = state.auth.clone();
+    let auth = run_blocking_api("bearer auth", move || {
+        auth_service.authenticate_bearer(&raw, now_ms)
+    })
+    .await?
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_token",
+            "device token is invalid, expired, or revoked",
+        )
+    })?;
     if let Some(scope) = required_scope
         && !auth.has_scope(scope)
     {
@@ -576,9 +603,11 @@ fn require_bearer(
     Ok(auth)
 }
 
-fn build_host_info(state: &RemoteGatewayState) -> Result<HostInfoResponse, DaemonError> {
+async fn build_host_info(state: &RemoteGatewayState) -> ApiResult<HostInfoResponse> {
     let now_ms = pi_core::time::unix_timestamp_ms();
-    let host_id = state.auth.ensure_host_id(now_ms)?;
+    let auth_service = state.auth.clone();
+    let host_id =
+        run_blocking_api("host info", move || auth_service.ensure_host_id(now_ms)).await?;
     let hostname = std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_else(|_| "pi-host".to_owned());
@@ -622,8 +651,8 @@ async fn host_info_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<HostInfoResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead))?;
-    let info = build_host_info(&state).map_err(daemon_err_to_api)?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead)).await?;
+    let info = build_host_info(&state).await?;
     Ok(Json(info))
 }
 
@@ -649,18 +678,19 @@ async fn pair_redeem_handler(
         ));
     }
     let now_ms = pi_core::time::unix_timestamp_ms();
-    let paired = state
-        .auth
-        .redeem_pairing_code(&req.code, &req.device_name, req.platform, now_ms)
-        .map_err(daemon_err_to_api)?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::UNAUTHORIZED,
-                "invalid_pairing_code",
-                "pairing code is invalid, expired, or locked out",
-            )
-        })?;
-    let host_info = build_host_info(&state).map_err(daemon_err_to_api)?;
+    let auth_service = state.auth.clone();
+    let paired = run_blocking_api("pair redeem", move || {
+        auth_service.redeem_pairing_code(&req.code, &req.device_name, req.platform, now_ms)
+    })
+    .await?
+    .ok_or_else(|| {
+        api_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_pairing_code",
+            "pairing code is invalid, expired, or locked out",
+        )
+    })?;
+    let host_info = build_host_info(&state).await?;
     Ok(Json(RedeemPairResponse {
         host_id: paired.host_id,
         device: paired.device,
@@ -674,12 +704,14 @@ async fn pair_issue_handler(
     State(state): State<Arc<RemoteGatewayState>>,
     Json(req): Json<IssuePairRequest>,
 ) -> ApiResult<Json<Value>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::AdminPair))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::AdminPair)).await?;
     let now_ms = pi_core::time::unix_timestamp_ms();
-    let issued = state
-        .auth
-        .issue_pairing_code(req.role, now_ms)
-        .map_err(daemon_err_to_api)?;
+    let auth_service = state.auth.clone();
+    let role = req.role;
+    let issued = run_blocking_api("pair issue", move || {
+        auth_service.issue_pairing_code(role, now_ms)
+    })
+    .await?;
     let pairing_uri = build_remote_pairing_uri(
         &issued.host_id,
         &issued.code,
@@ -700,7 +732,7 @@ async fn ws_ticket_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<WsTicketResponse>> {
-    let auth = require_bearer(&headers, &state, None)?;
+    let auth = require_bearer(&headers, &state, None).await?;
     let now_ms = pi_core::time::unix_timestamp_ms();
     let grant = state.auth.mint_ws_ticket(&auth, now_ms).map_err(|err| {
         api_error(
@@ -728,11 +760,13 @@ async fn devices_list_handler(
     Query(query): Query<DevicesListQuery>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<DevicesListResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead))?;
-    let devices = state
-        .auth
-        .list_devices(query.include_revoked)
-        .map_err(daemon_err_to_api)?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead)).await?;
+    let auth_service = state.auth.clone();
+    let include_revoked = query.include_revoked;
+    let devices = run_blocking_api("devices list", move || {
+        auth_service.list_devices(include_revoked)
+    })
+    .await?;
     Ok(Json(DevicesListResponse { devices }))
 }
 
@@ -741,7 +775,7 @@ async fn device_revoke_handler(
     AxumPath(device_id): AxumPath<String>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<Value>> {
-    let auth = require_bearer(&headers, &state, None)?;
+    let auth = require_bearer(&headers, &state, None).await?;
     if auth.device_id != device_id && !auth.has_scope(RemoteScope::AdminPair) {
         return Err(api_error(
             StatusCode::FORBIDDEN,
@@ -750,10 +784,12 @@ async fn device_revoke_handler(
         ));
     }
     let now_ms = pi_core::time::unix_timestamp_ms();
-    let revoked = state
-        .auth
-        .revoke_device(&device_id, now_ms)
-        .map_err(daemon_err_to_api)?;
+    let auth_service = state.auth.clone();
+    let device_id_for_revoke = device_id.clone();
+    let revoked = run_blocking_api("device revoke", move || {
+        auth_service.revoke_device(&device_id_for_revoke, now_ms)
+    })
+    .await?;
     let disconnected = if revoked {
         state.active_ws.revoke_device(&device_id)
     } else {
@@ -770,7 +806,7 @@ async fn projects_list_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<ProjectsResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead)).await?;
     let projects = discover_projects(&state.interactive, &state.allowed_roots).await;
     Ok(Json(ProjectsResponse { projects }))
 }
@@ -779,7 +815,7 @@ async fn sessions_list_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<SessionsResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead)).await?;
     let now_ms = pi_core::time::unix_timestamp_ms();
     let mut sessions = state
         .interactive
@@ -787,31 +823,47 @@ async fn sessions_list_handler(
         .await
         .map_err(daemon_err_to_api)?;
     if !state.allowed_roots.is_empty() {
-        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-        let agent_dir = &state.interactive.base_config().agent_dir;
-        let mut allowed_sessions = Vec::with_capacity(sessions.len());
-        for summary in sessions {
-            let cwd_allowed = fs::canonicalize(&summary.cwd).is_ok_and(|canonical_cwd| {
-                is_canonical_path_allowed(&canonical_cwd, &state.allowed_roots, &canonical_allowed)
-            });
-            if !cwd_allowed {
-                continue;
+        let allowed_roots = state.allowed_roots.clone();
+        let agent_dir = state.interactive.base_config().agent_dir.clone();
+        let prefiltered = tokio::task::spawn_blocking(move || {
+            let canonical_allowed = canonicalize_allowed_roots(&allowed_roots);
+            let mut candidates = Vec::with_capacity(sessions.len());
+            for summary in sessions {
+                let cwd_allowed = fs::canonicalize(&summary.cwd).is_ok_and(|canonical_cwd| {
+                    is_canonical_path_allowed(&canonical_cwd, &allowed_roots, &canonical_allowed)
+                });
+                if !cwd_allowed {
+                    continue;
+                }
+                if let Some(preset) = summary
+                    .workspace_preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && workspace_api::validate_workspace_preset_allowed(
+                        &agent_dir,
+                        preset,
+                        &allowed_roots,
+                        &canonical_allowed,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                candidates.push(summary);
             }
-            if let Some(preset) = summary
-                .workspace_preset
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && workspace_api::validate_workspace_preset_allowed(
-                    agent_dir,
-                    preset,
-                    &state.allowed_roots,
-                    &canonical_allowed,
-                )
-                .is_err()
-            {
-                continue;
-            }
+            candidates
+        })
+        .await
+        .map_err(|join_err| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("sessions filter task failed: {join_err}"),
+            )
+        })?;
+        let mut allowed_sessions = Vec::with_capacity(prefiltered.len());
+        for summary in prefiltered {
             if state
                 .interactive
                 .ensure_session_allowed(&summary.session_id, &state.allowed_roots, false)
@@ -832,7 +884,7 @@ async fn sessions_create_handler(
     State(state): State<Arc<RemoteGatewayState>>,
     Json(mut req): Json<CreateInteractiveSessionRequest>,
 ) -> ApiResult<Json<OpenSessionResponse>> {
-    let auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite)).await?;
     if req
         .permission_mode
         .is_some_and(|mode| mode != OwnerPermissionMode::Default)
@@ -846,87 +898,101 @@ async fn sessions_create_handler(
     }
 
     if !state.allowed_roots.is_empty() {
-        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-        let canonical_cwd = fs::canonicalize(&req.cwd).map_err(|err| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_cwd",
-                format!("project directory unavailable: {err}"),
-            )
-        })?;
-        if !canonical_cwd.is_dir() {
-            return Err(api_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_cwd",
-                "requested cwd is not a directory",
-            ));
-        }
-        if !is_canonical_path_allowed(&canonical_cwd, &state.allowed_roots, &canonical_allowed) {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                "root_not_allowed",
-                "requested cwd is outside the host's configured allowed_roots",
-            ));
-        }
-
-        let mut canonical_extras = Vec::with_capacity(req.additional_directories.len());
-        for extra_dir in &req.additional_directories {
-            let abs_extra = if extra_dir.is_absolute() {
-                extra_dir.clone()
-            } else {
-                canonical_cwd.join(extra_dir)
-            };
-            let prospective =
-                resolve_prospective_target_canonical(&abs_extra).map_err(daemon_err_to_api)?;
-            if !is_canonical_path_allowed(&prospective, &state.allowed_roots, &canonical_allowed) {
-                return Err(api_error(
-                    StatusCode::FORBIDDEN,
-                    "root_not_allowed",
-                    "additional_directories entry is outside the host's configured allowed_roots",
-                ));
-            }
-            let canonical_extra = fs::canonicalize(&abs_extra).map_err(|err| {
+        let allowed_roots = state.allowed_roots.clone();
+        let agent_dir = state.interactive.base_config().agent_dir.clone();
+        let req_cwd = req.cwd.clone();
+        let req_extras = req.additional_directories.clone();
+        let req_preset = req.workspace_preset.clone();
+        let (canonical_cwd, canonical_extras) = tokio::task::spawn_blocking(move || {
+            let canonical_allowed = canonicalize_allowed_roots(&allowed_roots);
+            let canonical_cwd = fs::canonicalize(&req_cwd).map_err(|err| {
                 api_error(
                     StatusCode::BAD_REQUEST,
-                    "invalid_additional_directory",
-                    format!("additional directory unavailable: {err}"),
+                    "invalid_cwd",
+                    format!("project directory unavailable: {err}"),
                 )
             })?;
-            if !canonical_extra.is_dir() {
+            if !canonical_cwd.is_dir() {
                 return Err(api_error(
                     StatusCode::BAD_REQUEST,
-                    "invalid_additional_directory",
-                    "additional directory is not a directory",
+                    "invalid_cwd",
+                    "requested cwd is not a directory",
                 ));
             }
-            if !is_canonical_path_allowed(
-                &canonical_extra,
-                &state.allowed_roots,
-                &canonical_allowed,
-            ) {
+            if !is_canonical_path_allowed(&canonical_cwd, &allowed_roots, &canonical_allowed) {
                 return Err(api_error(
                     StatusCode::FORBIDDEN,
                     "root_not_allowed",
-                    "additional_directories entry is outside the host's configured allowed_roots",
+                    "requested cwd is outside the host's configured allowed_roots",
                 ));
             }
-            canonical_extras.push(canonical_extra);
-        }
 
-        if let Some(ref preset_name) = req.workspace_preset {
-            validate_workspace_preset_allowed(
-                &state.interactive.base_config().agent_dir,
-                preset_name,
-                &state.allowed_roots,
-                &canonical_allowed,
-            )
-            .map_err(|err| match err {
-                DaemonError::PermissionDenied(msg) => {
-                    api_error(StatusCode::FORBIDDEN, "root_not_allowed", msg)
+            let mut canonical_extras = Vec::with_capacity(req_extras.len());
+            for extra_dir in &req_extras {
+                let abs_extra = if extra_dir.is_absolute() {
+                    extra_dir.clone()
+                } else {
+                    canonical_cwd.join(extra_dir)
+                };
+                let prospective =
+                    resolve_prospective_target_canonical(&abs_extra).map_err(daemon_err_to_api)?;
+                if !is_canonical_path_allowed(&prospective, &allowed_roots, &canonical_allowed) {
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "root_not_allowed",
+                        "additional_directories entry is outside the host's configured allowed_roots",
+                    ));
                 }
-                other => daemon_err_to_api(other),
-            })?;
-        }
+                let canonical_extra = fs::canonicalize(&abs_extra).map_err(|err| {
+                    api_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_additional_directory",
+                        format!("additional directory unavailable: {err}"),
+                    )
+                })?;
+                if !canonical_extra.is_dir() {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_additional_directory",
+                        "additional directory is not a directory",
+                    ));
+                }
+                if !is_canonical_path_allowed(&canonical_extra, &allowed_roots, &canonical_allowed)
+                {
+                    return Err(api_error(
+                        StatusCode::FORBIDDEN,
+                        "root_not_allowed",
+                        "additional_directories entry is outside the host's configured allowed_roots",
+                    ));
+                }
+                canonical_extras.push(canonical_extra);
+            }
+
+            if let Some(ref preset_name) = req_preset {
+                validate_workspace_preset_allowed(
+                    &agent_dir,
+                    preset_name,
+                    &allowed_roots,
+                    &canonical_allowed,
+                )
+                .map_err(|err| match err {
+                    DaemonError::PermissionDenied(msg) => {
+                        api_error(StatusCode::FORBIDDEN, "root_not_allowed", msg)
+                    }
+                    other => daemon_err_to_api(other),
+                })?;
+            }
+
+            Ok((canonical_cwd, canonical_extras))
+        })
+        .await
+        .map_err(|join_err| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("session confinement task failed: {join_err}"),
+            )
+        })??;
 
         // Pin validated canonical paths so symlink swaps cannot redirect `create_session`.
         req.cwd = canonical_cwd;
@@ -954,7 +1020,7 @@ async fn session_delete_handler(
     AxumPath(session_id): AxumPath<String>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<DeleteSessionResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite)).await?;
     state
         .interactive
         .ensure_session_allowed(&session_id, &state.allowed_roots, true)
@@ -976,7 +1042,7 @@ async fn session_takeover_handler(
     AxumPath(session_id): AxumPath<String>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<OpenSessionResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite)).await?;
     let entry = state
         .interactive
         .takeover_background_session_confined(&session_id, &state.allowed_roots)
@@ -999,7 +1065,7 @@ async fn session_promote_handler(
     AxumPath(session_id): AxumPath<String>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<PromoteSessionResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite)).await?;
     state
         .interactive
         .ensure_session_allowed(&session_id, &state.allowed_roots, false)
@@ -1022,7 +1088,7 @@ async fn git_status_handler(
     AxumPath(workspace_id): AxumPath<String>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<crate::remote::protocol::GitStatusResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
@@ -1039,7 +1105,7 @@ async fn git_diff_handler(
     Query(query): Query<GitDiffQuery>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<crate::remote::protocol::GitDiffResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
@@ -1063,7 +1129,7 @@ async fn git_branches_handler(
     AxumPath(workspace_id): AxumPath<String>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<GitBranchesResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
@@ -1080,7 +1146,7 @@ async fn git_branch_changes_handler(
     Query(query): Query<GitBranchChangesQuery>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<GitBranchChangesResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
@@ -1097,7 +1163,7 @@ async fn git_hunk_handler(
     State(state): State<Arc<RemoteGatewayState>>,
     Json(req): Json<GitHunkRequest>,
 ) -> ApiResult<Json<Value>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitWrite))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitWrite)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
@@ -1114,7 +1180,7 @@ async fn git_commit_handler(
     State(state): State<Arc<RemoteGatewayState>>,
     Json(req): Json<GitCommitRequest>,
 ) -> ApiResult<Json<crate::remote::protocol::GitCommitResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitWrite))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitWrite)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
@@ -1130,7 +1196,7 @@ async fn git_worktrees_handler(
     AxumPath(workspace_id): AxumPath<String>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<GitWorktreesResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::GitRead)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
@@ -1145,19 +1211,24 @@ async fn files_tree_handler(
     Query(query): Query<FileTreeQuery>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<crate::remote::protocol::FileTreeResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
             .map_err(daemon_err_to_api)?;
-    let tree = list_file_tree(
-        &workspace_id,
-        &root,
-        query.path.as_deref(),
-        query.max_depth.unwrap_or(2),
-        query.max_entries.unwrap_or(500),
-    )
-    .map_err(daemon_err_to_api)?;
+    let rel_path = query.path;
+    let max_depth = query.max_depth.unwrap_or(2);
+    let max_entries = query.max_entries.unwrap_or(500);
+    let tree = run_blocking_api("files tree", move || {
+        list_file_tree(
+            &workspace_id,
+            &root,
+            rel_path.as_deref(),
+            max_depth,
+            max_entries,
+        )
+    })
+    .await?;
     Ok(Json(tree))
 }
 
@@ -1167,7 +1238,7 @@ async fn files_content_handler(
     Query(query): Query<FileContentQuery>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<crate::remote::protocol::FileContentResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
@@ -1191,13 +1262,17 @@ async fn files_search_handler(
     Query(query): Query<FileSearchQuery>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<FileSearchResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::FilesRead)).await?;
     let root =
         resolve_allowed_workspace_root(&state.interactive, &state.allowed_roots, &workspace_id)
             .await
             .map_err(daemon_err_to_api)?;
-    let matches =
-        search_files(&root, &query.q, query.limit.unwrap_or(50)).map_err(daemon_err_to_api)?;
+    let q_for_search = query.q.clone();
+    let limit = query.limit.unwrap_or(50);
+    let matches = run_blocking_api("files search", move || {
+        search_files(&root, &q_for_search, limit)
+    })
+    .await?;
     Ok(Json(FileSearchResponse {
         workspace_id,
         query: query.q,
@@ -1210,7 +1285,7 @@ async fn blob_upload_handler(
     State(state): State<Arc<RemoteGatewayState>>,
     Json(req): Json<BlobUploadJsonRequest>,
 ) -> ApiResult<Json<crate::remote::protocol::BlobUploadResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionWrite)).await?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(req.data_base64.trim())
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_base64", err.to_string()))?;
@@ -1234,8 +1309,10 @@ async fn blob_download_handler(
     AxumPath(blob_id): AxumPath<String>,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Response> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
-    let (mime, bytes) = load_blob(&state.blobs_dir, &blob_id).map_err(daemon_err_to_api)?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead)).await?;
+    let blobs_dir = state.blobs_dir.clone();
+    let (mime, bytes) =
+        run_blocking_api("blob load", move || load_blob(&blobs_dir, &blob_id)).await?;
     let response = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
@@ -1254,31 +1331,37 @@ async fn approvals_list_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<ApprovalsListResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead))?;
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::SessionRead)).await?;
     let now_ms = pi_core::time::unix_timestamp_ms();
     let mut approvals = Vec::new();
 
     // 1. Background Always-On daemon pending approvals.
-    if let Some(runner) = state.interactive.daemon_runner()
-        && let Ok(bg_list) = runner.approvals().list_pending_approvals(None, now_ms)
-    {
-        for item in bg_list {
-            if !state.allowed_roots.is_empty()
-                && state
-                    .interactive
-                    .ensure_session_allowed(&item.session_id, &state.allowed_roots, false)
-                    .await
-                    .is_err()
-            {
-                continue;
+    if let Some(runner) = state.interactive.daemon_runner().cloned() {
+        let bg_list = tokio::task::spawn_blocking(move || {
+            runner.approvals().list_pending_approvals(None, now_ms)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+        if let Some(bg_list) = bg_list {
+            for item in bg_list {
+                if !state.allowed_roots.is_empty()
+                    && state
+                        .interactive
+                        .ensure_session_allowed(&item.session_id, &state.allowed_roots, false)
+                        .await
+                        .is_err()
+                {
+                    continue;
+                }
+                approvals.push(UnifiedApprovalItem {
+                    id: item.approval_id.clone(),
+                    session_id: item.session_id.clone(),
+                    profile: SessionProfile::Background,
+                    kind: "daemon_approval".to_owned(),
+                    payload: serde_json::to_value(item).unwrap_or(Value::Null),
+                });
             }
-            approvals.push(UnifiedApprovalItem {
-                id: item.approval_id.clone(),
-                session_id: item.session_id.clone(),
-                profile: SessionProfile::Background,
-                kind: "daemon_approval".to_owned(),
-                payload: serde_json::to_value(item).unwrap_or(Value::Null),
-            });
         }
     }
 
@@ -1337,8 +1420,17 @@ async fn models_list_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> ApiResult<Json<ModelsResponse>> {
-    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead))?;
-    let snapshot = load_offline_model_catalog(state.interactive.base_config());
+    let _auth = require_bearer(&headers, &state, Some(RemoteScope::HostRead)).await?;
+    let base_cfg = state.interactive.base_config().clone();
+    let snapshot = tokio::task::spawn_blocking(move || load_offline_model_catalog(&base_cfg))
+        .await
+        .map_err(|join_err| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("model catalog load task failed: {join_err}"),
+            )
+        })?;
     let models = json!(
         snapshot
             .entries

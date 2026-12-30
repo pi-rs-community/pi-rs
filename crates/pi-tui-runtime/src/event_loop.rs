@@ -15,7 +15,7 @@ use super::controller::{
     handle_key, handle_mouse_event, handle_paste, paste_into_composer, set_tools_expanded,
     step_selection_auto_scroll, submit_editor,
 };
-use super::platform::clipboard::{self, ClipboardWriter, SystemClipboard};
+use super::platform::clipboard::{self, ClipboardWorker, ClipboardWriter};
 use super::platform::input::InputStream as EventStream;
 use super::platform::terminal::{RgbColor, TerminalSession, UiPalette};
 use super::ports::{AuthPort, NoopAuthPort, TrustPort, TuiRuntimeChannels};
@@ -293,7 +293,7 @@ async fn run_loop(
         .extension_surface
         .set_images_enabled(surface_requests.show_images);
 
-    let mut clipboard = SystemClipboard::default();
+    let (mut clipboard, mut clipboard_receiver) = ClipboardWorker::new();
     let (login_sender, mut login_receiver) =
         tokio::sync::mpsc::unbounded_channel::<login_dialog::LoginUiEvent>();
     let (background_scan_tx, mut background_scan_rx) =
@@ -756,6 +756,10 @@ async fn run_loop(
             Some(done) = preview_receiver.recv() => {
                 app.update(AppMessage::EditPreviewCompleted(done));
             }
+            Some(done) = clipboard_receiver.recv() => {
+                app.update(AppMessage::ClipboardCopyCompleted(done));
+                sync_snapshot = false;
+            }
             Some((epoch, draft, result)) = paste_receiver.recv() => {
                 paste_pending = false;
                 if epoch == app.session.epoch && draft == app.composer.input.text() && can_paste_to_composer(&app) {
@@ -878,9 +882,19 @@ async fn run_loop(
                                             }
                                             if let Some(text) = app
                                                 .viewport.screen_selection
-                                                .and_then(|selection| surface.selected_text(selection))
+                                                .and_then(|selection| {
+                                                    controller::selected_text_for_copy(
+                                                        &app,
+                                                        &surface,
+                                                        selection,
+                                                    )
+                                                })
                                             {
-                                                let _ = clipboard.set_text(&text);
+                                                controller::write_copied_text(
+                                                    &mut app,
+                                                    &mut clipboard,
+                                                    &text,
+                                                );
                                             } else {
                                                 handle_copy_command(&mut app, &mut clipboard);
                                             }
@@ -1195,7 +1209,7 @@ struct InputLoopCtx<'a> {
     effect_sender: &'a tokio::sync::mpsc::UnboundedSender<slash_commands::EffectDone>,
     paste_sender: &'a tokio::sync::mpsc::UnboundedSender<PasteResultPayload>,
     paste_pending: &'a mut bool,
-    clipboard: &'a mut SystemClipboard,
+    clipboard: &'a mut ClipboardWorker,
     surface: &'a mut ScreenTextSurface,
     surface_dirty: &'a mut bool,
     transcript_viewport_height: &'a mut u16,
@@ -1686,7 +1700,7 @@ struct PostEventContext<'a> {
     terminal: &'a mut TerminalSession,
     events: &'a mut EventStream,
     session: &'a Session,
-    clipboard: &'a mut SystemClipboard,
+    clipboard: &'a mut ClipboardWorker,
     external_editor: Option<&'a str>,
     surface_snapshot: &'a std::sync::RwLock<pi_plugin::UiSurfaceSnapshot>,
     agent_dir: &'a Path,
@@ -1723,7 +1737,7 @@ async fn sync_post_event_state(
     let terminal: &mut TerminalSession = terminal;
     let events: &mut EventStream = events;
     let session: &Session = session;
-    let clipboard: &mut SystemClipboard = clipboard;
+    let clipboard: &mut ClipboardWorker = clipboard;
     let external_editor: Option<&str> = *external_editor;
     let surface_snapshot: &std::sync::RwLock<pi_plugin::UiSurfaceSnapshot> = surface_snapshot;
     let agent_dir: &Path = agent_dir;

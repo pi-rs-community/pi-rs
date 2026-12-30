@@ -8,7 +8,7 @@ use super::bridge::{SurfaceReceiver, SurfaceRequest};
 use super::host;
 use super::surface::ExtensionSurface;
 use crate::TerminalSession;
-use crate::clipboard::SystemClipboard;
+use crate::clipboard::{ClipboardWorker, ClipboardWriter};
 use crate::input::InputStream;
 
 pub struct StartupUi {
@@ -36,7 +36,7 @@ async fn apply_effect(
     receiver: &mut SurfaceReceiver,
     surface: &mut ExtensionSurface,
     terminal: &mut TerminalSession,
-    clipboard: &mut SystemClipboard,
+    clipboard: &mut impl ClipboardWriter,
     snapshot: &UiSurfaceSnapshot,
 ) -> Result<(), String> {
     use super::surface::Effect;
@@ -215,7 +215,7 @@ pub async fn during_startup<T>(
             }),
     );
     surface.set_images_enabled(receiver.show_images);
-    let mut clipboard = SystemClipboard::default();
+    let (mut clipboard, _clipboard_rx) = ClipboardWorker::new();
 
     let result = loop {
         let mouse_deadline = surface.mouse_deadline();

@@ -1,5 +1,6 @@
 //! Semantic application messages reduced into `App` state by the TUI model.
 
+use crate::clipboard::ClipboardCopyCompleted;
 use crate::ports::TrustPromptRequest;
 
 use crate::slash_commands::EffectDone;
@@ -12,6 +13,7 @@ use crate::transcript::EditPreviewDone;
 pub enum AppMessage {
     EffectCompleted(EffectDone),
     EditPreviewCompleted(EditPreviewDone),
+    ClipboardCopyCompleted(ClipboardCopyCompleted),
     TrustRequested(TrustPromptRequest),
     AnimationTick,
     Quit,

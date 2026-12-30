@@ -235,30 +235,76 @@ pub async fn discover_projects(
     interactive: &InteractiveSessionManager,
     allowed_roots: &[PathBuf],
 ) -> Vec<ProjectSummary> {
-    let agent_dir = &interactive.base_config().agent_dir;
-    let workspaces_path = agent_dir.join(WORKSPACES_FILE_NAME);
-    let workspaces_mtime_ms = file_mtime_ms(&workspaces_path);
     let cache_key: Vec<PathBuf> = allowed_roots.to_vec();
     let current_gen = interactive.projects_cache_generation();
-
-    {
+    let cached_candidate = {
         let cache = interactive.projects_cache().read().await;
-        if let Some(cached) = cache.get(&cache_key)
-            && cached.generation == current_gen
-            && cached.workspaces_mtime_ms == workspaces_mtime_ms
-            && cached.captured_at.elapsed() < DISCOVERED_PROJECTS_CACHE_TTL
+        cache.get(&cache_key).and_then(|cached| {
+            (cached.generation == current_gen
+                && cached.captured_at.elapsed() < DISCOVERED_PROJECTS_CACHE_TTL)
+                .then(|| (cached.workspaces_mtime_ms, cached.projects.clone()))
+        })
+    };
+
+    let agent_dir = interactive.base_config().agent_dir.clone();
+    let base_cwd = interactive.base_config().cwd.clone();
+    let sessions_dir = interactive.sessions_dir().to_path_buf();
+    let allowed_roots_owned = cache_key.clone();
+
+    let Ok((workspaces_mtime_ms, list, was_cache_hit)) = tokio::task::spawn_blocking(move || {
+        let workspaces_path = agent_dir.join(WORKSPACES_FILE_NAME);
+        let workspaces_mtime_ms = file_mtime_ms(&workspaces_path);
+        if let Some((cached_mtime, cached_projects)) = cached_candidate
+            && cached_mtime == workspaces_mtime_ms
         {
-            return cached.projects.clone();
+            return (workspaces_mtime_ms, cached_projects, true);
+        }
+        let discovered = discover_projects_blocking(
+            &agent_dir,
+            &workspaces_path,
+            &base_cwd,
+            &sessions_dir,
+            &allowed_roots_owned,
+        );
+        (workspaces_mtime_ms, discovered, false)
+    })
+    .await
+    else {
+        return Vec::new();
+    };
+
+    if !was_cache_hit && interactive.projects_cache_generation() == current_gen {
+        let mut cache = interactive.projects_cache().write().await;
+        if interactive.projects_cache_generation() == current_gen {
+            cache.insert(
+                cache_key,
+                CachedDiscoveredProjects {
+                    generation: current_gen,
+                    captured_at: Instant::now(),
+                    workspaces_mtime_ms,
+                    projects: list.clone(),
+                },
+            );
         }
     }
 
+    list
+}
+
+fn discover_projects_blocking(
+    agent_dir: &Path,
+    workspaces_path: &Path,
+    base_cwd: &Path,
+    sessions_dir: &Path,
+    allowed_roots: &[PathBuf],
+) -> Vec<ProjectSummary> {
     let canonical_allowed = canonicalize_allowed_roots(allowed_roots);
     let enforce_allowlist = !allowed_roots.is_empty();
     let mut projects_by_id: BTreeMap<String, ProjectSummary> = BTreeMap::new();
     let mut path_to_id: HashMap<PathBuf, String> = HashMap::new();
 
     // 1. Named presets from `<agent_dir>/workspaces.json`.
-    if let Ok(Some(doc)) = WorkspacesDocument::load_file(&workspaces_path) {
+    if let Ok(Some(doc)) = WorkspacesDocument::load_file(workspaces_path) {
         for preset in &doc.workspaces {
             let Ok(spec) = resolve_preset_spec(preset, agent_dir) else {
                 continue;
@@ -311,7 +357,7 @@ pub async fn discover_projects(
 
     // 2. Explicitly configured allowed_roots + daemon base cwd (filtered by allowed_roots).
     let mut seed_roots: Vec<PathBuf> = allowed_roots.to_vec();
-    seed_roots.push(interactive.base_config().cwd.clone());
+    seed_roots.push(base_cwd.to_path_buf());
     for raw in seed_roots {
         if let Ok(canonical) = fs::canonicalize(&raw)
             && canonical.is_dir()
@@ -335,7 +381,7 @@ pub async fn discover_projects(
     }
 
     // 3. Fold discovered v4 JSONL sessions into their canonical project root (filtered by allowed_roots).
-    for path in discover_jsonl_files(interactive.sessions_dir()) {
+    for path in discover_jsonl_files(sessions_dir) {
         let Ok(meta) = jsonl_metadata(&path) else {
             continue;
         };
@@ -379,22 +425,6 @@ pub async fn discover_projects(
             .cmp(&a.updated_at_ms)
             .then_with(|| a.name.cmp(&b.name))
     });
-
-    if interactive.projects_cache_generation() == current_gen {
-        let mut cache = interactive.projects_cache().write().await;
-        if interactive.projects_cache_generation() == current_gen {
-            cache.insert(
-                cache_key,
-                CachedDiscoveredProjects {
-                    generation: current_gen,
-                    captured_at: Instant::now(),
-                    workspaces_mtime_ms,
-                    projects: list.clone(),
-                },
-            );
-        }
-    }
-
     list
 }
 
@@ -594,7 +624,16 @@ pub async fn read_file_content(
     end_line: Option<usize>,
     max_bytes: Option<usize>,
 ) -> Result<FileContentResponse, DaemonError> {
-    let target = resolve_confined_path(root, rel_path)?;
+    let root_owned = root.to_path_buf();
+    let rel_owned = rel_path.to_owned();
+    let target =
+        tokio::task::spawn_blocking(move || resolve_confined_path(&root_owned, &rel_owned))
+            .await
+            .map_err(|err| {
+                DaemonError::Io(std::io::Error::other(format!(
+                    "confined path task failed: {err}"
+                )))
+            })??;
     let byte_cap = max_bytes
         .unwrap_or(DEFAULT_MAX_FILE_BYTES)
         .clamp(1024, HARD_MAX_FILE_BYTES);

@@ -181,9 +181,13 @@ pub(super) async fn ws_handler(
 
     let (pre_auth, pre_auth_permit) = if let Some(ticket) = header_ticket {
         let now_ms = pi_core::time::unix_timestamp_ms();
-        match state.auth.consume_ws_ticket(&ticket, now_ms) {
-            Ok(Some(auth)) => (Some(auth), None),
-            Ok(None) => {
+        let auth_service = state.auth.clone();
+        let ticket_res =
+            tokio::task::spawn_blocking(move || auth_service.consume_ws_ticket(&ticket, now_ms))
+                .await;
+        match ticket_res {
+            Ok(Ok(Some(auth))) => (Some(auth), None),
+            Ok(Ok(None)) => {
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(ApiErrorBody::new(
@@ -193,10 +197,20 @@ pub(super) async fn ws_handler(
                 )
                     .into_response();
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ApiErrorBody::new("auth_error", err.to_string())),
+                )
+                    .into_response();
+            }
+            Err(join_err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiErrorBody::new(
+                        "auth_error",
+                        format!("ws ticket verification task failed: {join_err}"),
+                    )),
                 )
                     .into_response();
             }
@@ -237,6 +251,22 @@ fn extract_subprotocol_ticket(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+async fn run_blocking_ws<T, F>(label: &'static str, f: F) -> Result<T, JsonRpcError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, DaemonError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|join_err| {
+            JsonRpcError::new(
+                JsonRpcErrorCode::InternalError,
+                format!("{label} task failed: {join_err}"),
+            )
+        })?
+        .map_err(daemon_err_to_jsonrpc)
 }
 
 fn daemon_err_to_jsonrpc(err: DaemonError) -> JsonRpcError {
@@ -323,9 +353,14 @@ async fn authenticate_via_initialize_frame(
                 return None;
             };
             let now_ms = pi_core::time::unix_timestamp_ms();
-            let auth = match state.auth.consume_ws_ticket(&ticket, now_ms) {
-                Ok(Some(auth)) => auth,
-                Ok(None) => {
+            let auth_service = state.auth.clone();
+            let ticket_res = tokio::task::spawn_blocking(move || {
+                auth_service.consume_ws_ticket(&ticket, now_ms)
+            })
+            .await;
+            let auth = match ticket_res {
+                Ok(Ok(Some(auth))) => auth,
+                Ok(Ok(None)) => {
                     let err = JsonRpcError::new(
                         JsonRpcErrorCode::PermissionDenied,
                         "invalid, expired, or already-used WebSocket ticket",
@@ -336,8 +371,19 @@ async fn authenticate_via_initialize_frame(
                     let _ = ws_sink.send(WsMessage::Close(None)).await;
                     return None;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let err = JsonRpcError::new(JsonRpcErrorCode::InternalError, e.to_string());
+                    if let Ok(bytes) = encode_error_ndjson(Some(&req.id), &err) {
+                        let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
+                    }
+                    let _ = ws_sink.send(WsMessage::Close(None)).await;
+                    return None;
+                }
+                Err(join_err) => {
+                    let err = JsonRpcError::new(
+                        JsonRpcErrorCode::InternalError,
+                        format!("ws ticket verification task failed: {join_err}"),
+                    );
                     if let Ok(bytes) = encode_error_ndjson(Some(&req.id), &err) {
                         let _ = send_ws_jsonrpc_bytes(ws_sink, &bytes).await;
                     }
@@ -347,7 +393,7 @@ async fn authenticate_via_initialize_frame(
             };
 
             let _ = handshake.complete_initialize();
-            let init_val = build_gateway_initialize_result(state, &auth);
+            let init_val = build_gateway_initialize_result(state, &auth).await;
             if let Ok(bytes) = encode_success_ndjson(&req.id, &init_val)
                 && !send_ws_jsonrpc_bytes(ws_sink, &bytes).await
             {
@@ -380,13 +426,16 @@ async fn authenticate_via_initialize_frame(
     }
 }
 
-fn build_gateway_initialize_result(
+async fn build_gateway_initialize_result(
     state: &RemoteGatewayState,
     auth: &AuthenticatedRemoteDevice,
 ) -> Value {
-    let host_id = state
-        .auth
-        .ensure_host_id(pi_core::time::unix_timestamp_ms())
+    let auth_service = state.auth.clone();
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let host_id = tokio::task::spawn_blocking(move || auth_service.ensure_host_id(now_ms))
+        .await
+        .ok()
+        .and_then(Result::ok)
         .unwrap_or_default();
     serde_json::to_value(InitializeResult {
         protocol_version: CONTROL_PLANE_PROTOCOL_VERSION,
@@ -718,9 +767,10 @@ async fn handle_ws_jsonrpc_request(
             .await;
         }
         let outcome = match serde_json::from_value::<InitializeParams>(req.params) {
-            Ok(_) => handshake
-                .complete_initialize()
-                .map(|()| build_gateway_initialize_result(state, auth)),
+            Ok(_) => match handshake.complete_initialize() {
+                Ok(()) => Ok(build_gateway_initialize_result(state, auth).await),
+                Err(err) => Err(err),
+            },
             Err(e) => Err(JsonRpcError::new(
                 JsonRpcErrorCode::InvalidParams,
                 format!("invalid `initialize` params: {e}"),
@@ -947,8 +997,13 @@ async fn handle_ws_jsonrpc_request(
                 .open_or_get_session_confined(&target_id, &state_clone.allowed_roots)
                 .await
                 .map_err(daemon_err_to_jsonrpc)?;
-            validate_remote_rpc_command(&state_clone, &entry, &mut cmd_json)
-                .map_err(daemon_err_to_jsonrpc)?;
+            let state_for_validate = Arc::clone(&state_clone);
+            let entry_for_validate = Arc::clone(&entry);
+            let cmd_json = run_blocking_ws("rpc command validation", move || {
+                validate_remote_rpc_command(&state_for_validate, &entry_for_validate, &mut cmd_json)
+                    .map(|()| cmd_json)
+            })
+            .await?;
             let resp = entry
                 .send_rpc_command(cmd_json, WS_RPC_COMMAND_TIMEOUT)
                 .await
@@ -1107,22 +1162,28 @@ async fn ws_create_session(
         .map(str::to_owned);
 
     if !state.allowed_roots.is_empty() {
-        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-        ensure_dir_within_allowed_roots(&cwd_path, &state.allowed_roots, &canonical_allowed)
-            .map_err(daemon_err_to_jsonrpc)?;
-        for extra in &additional_directories {
-            ensure_dir_within_allowed_roots(extra, &state.allowed_roots, &canonical_allowed)
-                .map_err(daemon_err_to_jsonrpc)?;
-        }
-        if let Some(ref preset) = workspace_preset {
-            validate_workspace_preset_allowed(
-                &state.interactive.base_config().agent_dir,
-                preset,
-                &state.allowed_roots,
-                &canonical_allowed,
-            )
-            .map_err(daemon_err_to_jsonrpc)?;
-        }
+        let allowed_roots = state.allowed_roots.clone();
+        let agent_dir = state.interactive.base_config().agent_dir.clone();
+        let cwd_for_check = cwd_path.clone();
+        let extras_for_check = additional_directories.clone();
+        let preset_for_check = workspace_preset.clone();
+        run_blocking_ws("session create confinement", move || {
+            let canonical_allowed = canonicalize_allowed_roots(&allowed_roots);
+            ensure_dir_within_allowed_roots(&cwd_for_check, &allowed_roots, &canonical_allowed)?;
+            for extra in &extras_for_check {
+                ensure_dir_within_allowed_roots(extra, &allowed_roots, &canonical_allowed)?;
+            }
+            if let Some(ref preset) = preset_for_check {
+                validate_workspace_preset_allowed(
+                    &agent_dir,
+                    preset,
+                    &allowed_roots,
+                    &canonical_allowed,
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
     }
 
     let entry = state
@@ -1828,13 +1889,13 @@ async fn resolve_ws_workspace_target(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let canonical_allowed = canonicalize_allowed_roots(&state.allowed_roots);
-        let canonical = ensure_dir_within_allowed_roots(
-            Path::new(raw_cwd),
-            &state.allowed_roots,
-            &canonical_allowed,
-        )
-        .map_err(daemon_err_to_jsonrpc)?;
+        let raw_cwd_path = PathBuf::from(raw_cwd);
+        let allowed_roots = state.allowed_roots.clone();
+        let canonical = run_blocking_ws("workspace cwd check", move || {
+            let canonical_allowed = canonicalize_allowed_roots(&allowed_roots);
+            ensure_dir_within_allowed_roots(&raw_cwd_path, &allowed_roots, &canonical_allowed)
+        })
+        .await?;
         let ws_id = folder_workspace_id(&canonical);
         return Ok((ws_id, canonical));
     }
@@ -1953,7 +2014,10 @@ async fn ws_handle_workspace_method(
             Ok(json!({ "worktrees": worktrees }))
         }
         "workspace/fileTree" => {
-            let rel = params.get("path").and_then(Value::as_str);
+            let rel = params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let max_depth = params
                 .get("maxDepth")
                 .and_then(Value::as_u64)
@@ -1964,8 +2028,10 @@ async fn ws_handle_workspace_method(
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(500);
-            let out = workspace_api::list_file_tree(&ws_id, &root, rel, max_depth, max_entries)
-                .map_err(daemon_err_to_jsonrpc)?;
+            let out = run_blocking_ws("workspace fileTree", move || {
+                workspace_api::list_file_tree(&ws_id, &root, rel.as_deref(), max_depth, max_entries)
+            })
+            .await?;
             to_val(serde_json::to_value(out))
         }
         "workspace/fileContent" => {
@@ -1996,14 +2062,18 @@ async fn ws_handle_workspace_method(
                 .get("query")
                 .or_else(|| params.get("q"))
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .unwrap_or("")
+                .to_owned();
             let limit = params
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(50);
-            let matches =
-                workspace_api::search_files(&root, q, limit).map_err(daemon_err_to_jsonrpc)?;
+            let q_for_search = q.clone();
+            let matches = run_blocking_ws("workspace fileSearch", move || {
+                workspace_api::search_files(&root, &q_for_search, limit)
+            })
+            .await?;
             Ok(json!({
                 "workspaceId": ws_id,
                 "query": q,

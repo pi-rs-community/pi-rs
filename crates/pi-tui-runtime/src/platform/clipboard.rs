@@ -1,9 +1,14 @@
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
 const OSC52_MAX_RAW_BYTES: usize = 100_000;
+const MAX_SUBPROCESS_STDERR_BYTES: u64 = 16 * 1024;
+const MAX_SUBPROCESS_STDOUT_BYTES: u64 = 64 * 1024;
+pub const CLIPBOARD_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Native image/text paste runs off the terminal event loop. Like current Pi,
 /// images become temporary file paths which the user can edit before submitting.
@@ -45,38 +50,213 @@ fn save_clipboard_image(image: arboard::ImageData<'_>) -> Result<std::path::Path
         .map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardCopyFeedback {
+    pub flash: Option<String>,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardCopyCompleted {
+    pub result: Result<Option<ClipboardCopyFeedback>, String>,
+}
+
 pub trait ClipboardWriter: Send {
     fn set_text(&mut self, text: &str) -> Result<(), String>;
+
+    /// Enqueues or performs a copy with optional UI completion feedback.
+    ///
+    /// Synchronous writers (`SystemClipboard`, test doubles) execute inline and return
+    /// `Some(result)`. Async background workers ([`ClipboardWorker`]) coalesce onto a
+    /// single background `spawn_blocking` slot, report completion via `AppMessage`, and
+    /// return `None`.
+    fn set_text_with_feedback(
+        &mut self,
+        text: &str,
+        _feedback: Option<ClipboardCopyFeedback>,
+    ) -> Option<Result<(), String>> {
+        Some(self.set_text(text))
+    }
+}
+
+struct ClipboardJob {
+    text: String,
+    feedback: Option<ClipboardCopyFeedback>,
+}
+
+#[derive(Default)]
+struct ClipboardWorkerSlot {
+    pending: Option<ClipboardJob>,
+    worker_running: bool,
+}
+
+struct WorkerRunningGuard {
+    slot: Arc<Mutex<ClipboardWorkerSlot>>,
+    disarmed: bool,
+}
+
+impl Drop for WorkerRunningGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.worker_running = false;
+        }
+    }
+}
+
+/// Bounded single-slot coalescing background clipboard worker.
+///
+/// Rapid selection or copy requests overwrite the single pending slot while an in-flight
+/// clipboard write is running on a `spawn_blocking` worker thread, preventing TUI frame
+/// stalls on slow WSL `powershell.exe`, `tmux`, or X11/Wayland clipboard backends.
+pub struct ClipboardWorker {
+    slot: Arc<Mutex<ClipboardWorkerSlot>>,
+    writer: Arc<Mutex<Box<dyn ClipboardWriter>>>,
+    completed_tx: tokio::sync::mpsc::UnboundedSender<ClipboardCopyCompleted>,
+}
+
+impl ClipboardWorker {
+    pub fn new() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<ClipboardCopyCompleted>,
+    ) {
+        Self::with_writer(Box::new(SystemClipboard::default()))
+    }
+
+    pub fn with_writer(
+        writer: Box<dyn ClipboardWriter>,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<ClipboardCopyCompleted>,
+    ) {
+        let (completed_tx, completed_rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                slot: Arc::new(Mutex::new(ClipboardWorkerSlot::default())),
+                writer: Arc::new(Mutex::new(writer)),
+                completed_tx,
+            },
+            completed_rx,
+        )
+    }
+
+    fn enqueue(&self, text: &str, feedback: Option<ClipboardCopyFeedback>) {
+        let should_spawn = {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending = Some(ClipboardJob {
+                text: text.to_owned(),
+                feedback,
+            });
+            if guard.worker_running {
+                false
+            } else {
+                guard.worker_running = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+
+        let slot = Arc::clone(&self.slot);
+        let writer = Arc::clone(&self.writer);
+        let completed_tx = self.completed_tx.clone();
+        let worker_fn = move || {
+            let mut reset_guard = WorkerRunningGuard {
+                slot: Arc::clone(&slot),
+                disarmed: false,
+            };
+            loop {
+                let job = {
+                    let mut guard = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match guard.pending.take() {
+                        Some(job) => job,
+                        None => {
+                            guard.worker_running = false;
+                            reset_guard.disarmed = true;
+                            break;
+                        }
+                    }
+                };
+                let result = {
+                    let mut w = writer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    w.set_text(&job.text)
+                };
+                let _ = completed_tx.send(ClipboardCopyCompleted {
+                    result: result.map(|()| job.feedback),
+                });
+            }
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(worker_fn);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("pi-tui-clipboard".into())
+                .spawn(worker_fn);
+        }
+    }
+}
+
+impl ClipboardWriter for ClipboardWorker {
+    fn set_text(&mut self, text: &str) -> Result<(), String> {
+        self.enqueue(text, None);
+        Ok(())
+    }
+
+    fn set_text_with_feedback(
+        &mut self,
+        text: &str,
+        feedback: Option<ClipboardCopyFeedback>,
+    ) -> Option<Result<(), String>> {
+        self.enqueue(text, feedback);
+        None
+    }
 }
 
 #[derive(Default)]
 pub struct SystemClipboard {
     native: Option<arboard::Clipboard>,
+    tmux_capability: TmuxCapabilityCache,
 }
 
 impl ClipboardWriter for SystemClipboard {
     fn set_text(&mut self, text: &str) -> Result<(), String> {
         let environment = ClipboardEnvironment::detect();
+        let Self {
+            native,
+            tmux_capability,
+        } = self;
         copy_text_with(
             text,
             environment,
-            |text| self.set_native_text(text),
+            |text| Self::set_native_text(native, text),
             wsl_clipboard_copy,
-            tmux_clipboard_copy,
+            |text| tmux_clipboard_copy(tmux_capability, text),
             osc52_copy,
         )
     }
 }
 
 impl SystemClipboard {
-    fn set_native_text(&mut self, text: &str) -> Result<(), String> {
-        if self.native.is_none() {
-            self.native = Some(
+    fn set_native_text(native: &mut Option<arboard::Clipboard>, text: &str) -> Result<(), String> {
+        if native.is_none() {
+            *native = Some(
                 arboard::Clipboard::new()
                     .map_err(|error| format!("clipboard unavailable: {error}"))?,
             );
         }
-        self.native
+        native
             .as_mut()
             .expect("clipboard initialized")
             .set_text(text.to_string())
@@ -181,7 +361,7 @@ pub fn is_wsl_session() -> bool {
 
 #[cfg(target_os = "linux")]
 fn wsl_clipboard_copy(text: &str) -> Result<(), String> {
-    run_copy_command(
+    run_copy_command_with_timeout(
         "powershell.exe",
         &[
             "-NoProfile",
@@ -189,6 +369,7 @@ fn wsl_clipboard_copy(text: &str) -> Result<(), String> {
             "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; $text = [Console]::In.ReadToEnd(); Set-Clipboard -Value $text",
         ],
         text,
+        CLIPBOARD_COMMAND_TIMEOUT,
     )
 }
 
@@ -197,35 +378,110 @@ fn wsl_clipboard_copy(_text: &str) -> Result<(), String> {
     Err("WSL clipboard unavailable on this platform".to_string())
 }
 
-fn tmux_clipboard_copy(text: &str) -> Result<(), String> {
-    let set_clipboard = command_output("tmux", &["show-options", "-gv", "set-clipboard"])?;
-    if set_clipboard.trim() == "off" {
-        return Err("clipboard forwarding is disabled".to_string());
-    }
-    let terminal_info = command_output("tmux", &["info"])?;
-    if terminal_info
-        .lines()
-        .any(|line| line.contains("Ms: [missing]"))
-    {
-        return Err("clipboard forwarding lacks the Ms capability".to_string());
-    }
-    run_copy_command("tmux", &["load-buffer", "-w", "-"], text)
+fn tmux_clipboard_copy(cache: &TmuxCapabilityCache, text: &str) -> Result<(), String> {
+    tmux_clipboard_copy_cached(
+        cache,
+        text,
+        |args| command_output_with_timeout("tmux", args, CLIPBOARD_COMMAND_TIMEOUT),
+        |payload| {
+            run_copy_command_with_timeout(
+                "tmux",
+                &["load-buffer", "-w", "-"],
+                payload,
+                CLIPBOARD_COMMAND_TIMEOUT,
+            )
+        },
+    )
 }
 
-fn command_output(program: &str, arguments: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
+#[derive(Default)]
+struct TmuxCapabilityCache {
+    probed: OnceLock<Result<(), String>>,
+}
+
+impl TmuxCapabilityCache {
+    fn check_with(&self, probe: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        self.probed.get_or_init(probe).clone()
+    }
+}
+
+fn tmux_clipboard_copy_cached(
+    cache: &TmuxCapabilityCache,
+    text: &str,
+    mut query: impl FnMut(&[&str]) -> Result<String, String>,
+    mut load_buffer: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    cache.check_with(|| {
+        let set_clipboard = query(&["show-options", "-gv", "set-clipboard"])?;
+        if set_clipboard.trim() == "off" {
+            return Err("clipboard forwarding is disabled".to_string());
+        }
+        let terminal_info = query(&["info"])?;
+        if terminal_info
+            .lines()
+            .any(|line| line.contains("Ms: [missing]"))
+        {
+            return Err("clipboard forwarding lacks the Ms capability".to_string());
+        }
+        Ok(())
+    })?;
+    load_buffer(text)
+}
+
+pub(crate) fn command_output_with_timeout(
+    program: &str,
+    arguments: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut child = Command::new(program)
         .args(arguments)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| format!("failed to spawn {program}: {error}"))?;
-    if output.status.success() {
-        String::from_utf8(output.stdout)
+
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout
+                .take(MAX_SUBPROCESS_STDOUT_BYTES)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr
+                .take(MAX_SUBPROCESS_STDERR_BYTES)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = wait_child_with_timeout(&mut child, program, timeout)?;
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if status.success() {
+        String::from_utf8(stdout)
             .map_err(|error| format!("{program} output was not UTF-8: {error}"))
     } else {
-        Err(command_failure(program, output.status, &output.stderr))
+        Err(command_failure(program, status, &stderr))
     }
 }
 
-fn run_copy_command(program: &str, arguments: &[&str], text: &str) -> Result<(), String> {
+pub(crate) fn run_copy_command_with_timeout(
+    program: &str,
+    arguments: &[&str],
+    text: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::piped())
@@ -238,20 +494,63 @@ fn run_copy_command(program: &str, arguments: &[&str], text: &str) -> Result<(),
         let _ = child.wait();
         return Err(format!("failed to open {program} stdin"));
     };
-    if let Err(error) = stdin.write_all(text.as_bytes()) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("failed to write to {program}: {error}"));
-    }
-    drop(stdin);
 
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("failed to wait for {program}: {error}"))?;
-    if output.status.success() {
-        Ok(())
+    let payload = text.as_bytes().to_vec();
+    let stdin_handle = std::thread::spawn(move || stdin.write_all(&payload));
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr
+                .take(MAX_SUBPROCESS_STDERR_BYTES)
+                .read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = wait_child_with_timeout(&mut child, program, timeout)?;
+    let write_result = stdin_handle
+        .join()
+        .map_err(|_| format!("{program} stdin writer panicked"))?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if status.success() {
+        write_result.map_err(|error| format!("failed to write to {program}: {error}"))
     } else {
-        Err(command_failure(program, output.status, &output.stderr))
+        Err(command_failure(program, status, &stderr))
+    }
+}
+
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    program: &str,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{program} timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep((deadline - now).min(backoff));
+                backoff = (backoff * 2).min(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to wait for {program}: {error}"));
+            }
+        }
     }
 }
 
@@ -430,5 +729,138 @@ mod tests {
 
         assert!(wsl_called.get());
         assert!(!terminal_called.get());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_copy_command_with_timeout_kills_sleeping_subprocess() {
+        let started = std::time::Instant::now();
+        let error = run_copy_command_with_timeout(
+            "sleep",
+            &["10"],
+            "ignored stdin payload",
+            std::time::Duration::from_millis(100),
+        )
+        .expect_err("sleeping clipboard command should time out");
+        assert!(
+            error.contains("timed out"),
+            "expected timeout error message, got: {error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "timed-out subprocess should be killed promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn clipboard_tmux_capability_probe_is_cached_across_copies() {
+        let cache = TmuxCapabilityCache::default();
+        let query_calls = Cell::new(0usize);
+        let load_calls = Cell::new(0usize);
+
+        for _ in 0..4 {
+            tmux_clipboard_copy_cached(
+                &cache,
+                "selected text",
+                |args| {
+                    query_calls.set(query_calls.get() + 1);
+                    match args {
+                        ["show-options", "-gv", "set-clipboard"] => Ok("on\n".to_string()),
+                        ["info"] => Ok("123: Ms: (string) \\033]52;%p1%s;%p2%s\\007\n".to_string()),
+                        other => panic!("unexpected tmux query: {other:?}"),
+                    }
+                },
+                |_| {
+                    load_calls.set(load_calls.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            query_calls.get(),
+            2,
+            "tmux show-options + info should only be probed once per session cache"
+        );
+        assert_eq!(load_calls.get(), 4);
+    }
+
+    #[tokio::test]
+    async fn clipboard_worker_coalesces_pending_copies_and_reports_results() {
+        struct GatedClipboard {
+            started_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: Option<std::sync::mpsc::Receiver<()>>,
+            recorded: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ClipboardWriter for GatedClipboard {
+            fn set_text(&mut self, text: &str) -> Result<(), String> {
+                if let Some(tx) = self.started_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv();
+                }
+                if text == "FAIL_ME" {
+                    return Err("backend timed out".to_string());
+                }
+                self.recorded.lock().unwrap().push(text.to_string());
+                Ok(())
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (mut worker, mut rx) = ClipboardWorker::with_writer(Box::new(GatedClipboard {
+            started_tx: Some(started_tx),
+            release_rx: Some(release_rx),
+            recorded: Arc::clone(&recorded),
+        }));
+
+        // First copy holds the worker; burst of 3 subsequent copies must coalesce to the latest.
+        assert!(
+            worker
+                .set_text_with_feedback(
+                    "first",
+                    Some(ClipboardCopyFeedback {
+                        flash: Some("Copied!".into()),
+                        status: "Copied 5 characters".into(),
+                    }),
+                )
+                .is_none()
+        );
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        worker.set_text("dropped-1").unwrap();
+        worker.set_text("dropped-2").unwrap();
+        worker.set_text_with_feedback(
+            "latest",
+            Some(ClipboardCopyFeedback {
+                flash: Some("Copied!".into()),
+                status: "Copied 6 characters".into(),
+            }),
+        );
+        let _ = release_tx.send(());
+
+        let first_done = rx.recv().await.unwrap();
+        assert_eq!(
+            first_done.result.unwrap().unwrap().status,
+            "Copied 5 characters"
+        );
+        let second_done = rx.recv().await.unwrap();
+        assert_eq!(
+            second_done.result.unwrap().unwrap().status,
+            "Copied 6 characters"
+        );
+        assert_eq!(*recorded.lock().unwrap(), vec!["first", "latest"]);
+
+        worker.set_text("FAIL_ME").unwrap();
+        let err_done = rx.recv().await.unwrap();
+        assert_eq!(err_done.result.unwrap_err(), "backend timed out");
     }
 }
