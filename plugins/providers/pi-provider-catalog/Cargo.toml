@@ -24,7 +24,7 @@ pi-session.workspace = true
 pi-wire-anthropic.workspace = true
 pi-wire-cloud.workspace = true
 pi-wire-openai.workspace = true
-rand = "0.10.5"
+rand.workspace = true
 reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -38,6 +38,6 @@ url.workspace = true
 flate2.workspace = true
 
 [dev-dependencies]
-axum = "0.8"
+axum.workspace = true
 pi-media = { workspace = true, features = ["plugin"] }
 tempfile.workspace = true

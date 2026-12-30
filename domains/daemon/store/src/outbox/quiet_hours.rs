@@ -72,7 +72,7 @@ impl QuietHoursConfig {
         let tz = parse_timezone(&self.timezone)?;
         let ts_now = Timestamp::from_millisecond(now_ms)
             .map_err(|_| DaemonError::InvalidInput(format!("timestamp out of range: {now_ms}")))?;
-        let local_now = ts_now.to_zoned(tz.clone());
+        let local_now = ts_now.to_zoned_datetime(tz.clone());
         let local_time = local_now.time();
         let local_date = local_now.date();
 

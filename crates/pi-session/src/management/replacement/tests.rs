@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use async_trait::async_trait;
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
-use pi_plugin::{Plugin, RegisterContext};
 use pi_core::{Message, ModelId, PluginId, ProviderId, UserMessage};
+use pi_plugin::{Plugin, RegisterContext};
 use pi_test_support::ScriptedProviderPlugin;
 
 use super::*;
@@ -2201,10 +2201,7 @@ async fn command_switching_session_and_transforming_input_is_not_cancelled() {
             PluginId::new("switch-command-plugin")
         }
 
-        fn register(
-            &self,
-            context: &mut pi_plugin::RegisterContext<'_>,
-        ) -> pi_plugin::Result<()> {
+        fn register(&self, context: &mut pi_plugin::RegisterContext<'_>) -> pi_plugin::Result<()> {
             context.register_command(Arc::new(SwitchAndTransformCommand))?;
             Ok(())
         }
@@ -2275,11 +2272,11 @@ async fn command_switching_session_and_transforming_input_is_not_cancelled() {
 
 #[tokio::test]
 async fn plugin_message_delivery_refreshes_stale_generation_and_respects_abort_epoch() {
+    use pi_core::{CustomMessageContent, CustomMessageInput};
     use pi_plugin::{
         PluginContextScope, PresentationMode, SendMessageOptions, SendUserMessageOptions,
         SessionContextAccess,
     };
-    use pi_core::{CustomMessageContent, CustomMessageInput};
     use pi_test_support::ScriptedTurn;
 
     struct AgentEndNotifyPlugin(tokio::sync::watch::Sender<usize>);
@@ -2625,11 +2622,11 @@ async fn plugin_abort_cancels_submission_waiting_on_stale_refresh() {
 
 #[tokio::test]
 async fn managed_plugin_context_does_not_fall_through_to_other_session_in_shared_binding() {
+    use pi_core::CustomMessageContent;
     use pi_plugin::{
         CustomEntryInput, IsolatedSessionOptions, IsolatedSessionRequest, PluginContextScope,
         PresentationMode, SessionContextAccess,
     };
-    use pi_core::CustomMessageContent;
     use pi_test_support::ScriptedTurn;
 
     type LaunchedChildHandle =

@@ -19,7 +19,7 @@ ratatui = [
 
 [dependencies]
 async-trait.workspace = true
-notify = "8.2.2"
+notify.workspace = true
 pi.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
@@ -52,18 +52,18 @@ pi-workspace = { workspace = true, features = ["plugin"] }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3.21.0"
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
 url.workspace = true
-uuid = { version = "1.18.1", features = ["v4", "v7"] }
+uuid = { workspace = true, features = ["v4", "v7"] }
 
 [dev-dependencies]
-axum = "0.8"
+axum.workspace = true
 base64.workspace = true
 futures.workspace = true
 pi-agent.workspace = true
-pi-bench = { path = "../../crates/pi-bench" }
+pi-bench.workspace = true
 pi-provider-catalog.workspace = true
 pi-session.workspace = true
 pi-test-support.workspace = true

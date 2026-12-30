@@ -3,19 +3,19 @@ use pi_provider_core::ProviderFrozenRegistriesExt;
 use pi_provider_core::ProviderRegistriesBuilderExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use pi_plugin::{
-    AgentHook, BeforeAgentStartEvent, FrozenRegistries, PluginDriver, RunSystemPrompt,
-    SystemPromptResolver,
-};
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortHandle, AssistantMessage, AssistantStream, DetachHandle, Message, ModelId, ProviderId,
     RunId, SuspendHandle, SuspendReason, ThinkingBudgets, ThinkingLevel, ToolCallId,
     ToolExecutionMode, UserMessage,
+};
+use pi_plugin::{
+    AgentHook, BeforeAgentStartEvent, FrozenRegistries, PluginDriver, RunSystemPrompt,
+    SystemPromptResolver,
 };
 use pi_provider_core::ProviderPluginDriver;
 use pi_telemetry::{HookEnd, HookOutcome, HookSpan, HookStart, SpanStatus, TelemetryContext};
@@ -108,7 +108,7 @@ pub(crate) struct AgentMutableState {
 pub(crate) struct ActiveRun {
     pub(crate) abort_handle: AbortHandle,
     pub(crate) suspend_handle: SuspendHandle,
-    pub(crate) active_detach: Arc<StdMutex<Option<DetachHandle>>>,
+    pub(crate) active_detach: Arc<Mutex<Option<DetachHandle>>>,
     pub(crate) completion: watch::Receiver<bool>,
 }
 
@@ -376,9 +376,7 @@ impl AgentRuntime {
         self
     }
 
-    pub fn terminal_permission_gate(
-        &self,
-    ) -> Option<&Arc<dyn pi_plugin::TerminalPermissionGate>> {
+    pub fn terminal_permission_gate(&self) -> Option<&Arc<dyn pi_plugin::TerminalPermissionGate>> {
         self.registries.terminal_permission_gate()
     }
 
@@ -818,10 +816,7 @@ impl Agent {
         let Some(slot) = slot else {
             return false;
         };
-        slot.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(DetachHandle::detach)
+        slot.lock().as_ref().is_some_and(DetachHandle::detach)
     }
 
     pub async fn wait_for_idle(&self) {
@@ -1324,7 +1319,7 @@ impl Agent {
         let run_id = RunId::next();
         let (completion_sender, completion) = watch::channel(false);
         let (suspend_handle, suspend_signal) = SuspendHandle::new();
-        let active_detach = Arc::new(StdMutex::new(None));
+        let active_detach = Arc::new(Mutex::new(None));
         let (snapshot, saved_prompt_state) = {
             let mut state = self.inner.mutable.lock();
             state.active_run = Some(ActiveRun {

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, AgentEvent, ModelCost, ResponseMetadataPatch, StreamEvent};
+use pi_plugin::ProviderError;
 use pi_provider_core::ProviderStream;
 
 use crate::{AgentEventSink, StreamAssembler, StreamUpdate};

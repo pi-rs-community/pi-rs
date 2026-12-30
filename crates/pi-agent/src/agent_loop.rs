@@ -1,16 +1,17 @@
 use pi_provider_core::ProviderFrozenRegistriesExt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderError};
+use parking_lot::Mutex;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, AgentContext, AgentEvent, AssistantMessage, ContentBlock, DetachHandle, Message,
     ModelId, ProviderId, RunId, StopReason, SuspendReason, SuspendSignal, TextContent,
     ThinkingBudgets, ThinkingLevel, ToolExecutionMode, ToolResult, ToolResultMessage, Usage,
 };
+use pi_plugin::{FrozenRegistries, PluginDriver, PreparedToolLoadout, ProviderError};
 use pi_provider_core::{ProviderCallContext, ProviderPluginDriver, ProviderRequest};
 use pi_telemetry::{
     AiOperation, AiRequestSpan, AiRequestStart, HookEnd, HookOutcome, HookSpan, HookStart,

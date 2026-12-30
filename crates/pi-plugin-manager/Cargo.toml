@@ -1,6 +1,6 @@
 [package]
 name = "pi-plugin-manager"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -55,7 +55,7 @@ pi-macros = { workspace = true, optional = true }
 pi-plugin-abi = { workspace = true, optional = true }
 pi-provider-core = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true, features = ["stream"] }
-ring = { version = "0.17.14", optional = true }
+ring = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 schemars = { workspace = true, optional = true }
 semver = { version = "1.0.26", features = ["serde"], optional = true }

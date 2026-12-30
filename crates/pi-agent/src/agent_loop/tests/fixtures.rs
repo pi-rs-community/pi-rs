@@ -4,16 +4,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_plugin::{
-    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginError, RegisterContext,
-    RegistriesBuilder, Tool, ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolResultEvent,
-    ToolResultPatch, ToolUpdateSink,
-};
 use pi_core::{
     AbortHandle, AbortSignal, AgentContext, AgentEvent, ContentBlock, CustomMessage,
     CustomMessageContent, Message, ModelId, PluginId, ProviderId, StopReason, TextContent,
     ThinkingLevel, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec, Usage,
     UserMessage,
+};
+use pi_plugin::{
+    AgentPluginContext, ContextEvent, ContextPatch, Plugin, PluginError, RegisterContext,
+    RegistriesBuilder, Tool, ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolResultEvent,
+    ToolResultPatch, ToolUpdateSink,
 };
 use pi_telemetry::TelemetryContext;
 pub use pi_test_support::{RawValueExt, raw_json};

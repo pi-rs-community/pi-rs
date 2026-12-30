@@ -1,6 +1,6 @@
 [package]
 name = "pi-plugin-budget"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -26,7 +26,7 @@ jiff.workspace = true
 pi-core.workspace = true
 pi-plugin.workspace = true
 pi-plugin-manager = { workspace = true, optional = true, default-features = false, features = ["abi"] }
-rusqlite = { version = "0.44.0", features = ["bundled"], optional = true }
+rusqlite = { workspace = true, features = ["bundled"], optional = true }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,6 +35,6 @@ thiserror.workspace = true
 [dev-dependencies]
 pi-agent.workspace = true
 pi-session.workspace = true
-pi-test-support = { path = "../../../crates/pi-test-support" }
-tempfile = "3.21.0"
+pi-test-support.workspace = true
+tempfile.workspace = true
 tokio.workspace = true

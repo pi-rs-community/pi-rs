@@ -6,7 +6,6 @@ use syn::{Ident, ImplItem, ItemImpl, LitStr, Token, parse_macro_input, parse_quo
 #[derive(Default)]
 struct ExportArgs {
     factory: bool,
-    ratatui: bool,
     id: Option<LitStr>,
 }
 
@@ -175,7 +174,6 @@ fn expand_export(
     implementation: &mut ItemImpl,
     kind: PluginKind,
 ) -> syn::Result<proc_macro2::TokenStream> {
-    let _ = args.ratatui;
     let Some((trait_path, _)) = &implementation.trait_ else {
         return Err(syn::Error::new_spanned(
             implementation,

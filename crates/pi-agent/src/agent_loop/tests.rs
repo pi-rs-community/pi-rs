@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_core::{ToolCall, ToolCallId, ToolSpec, UsageCost};
 use pi_plugin::{
     Tool, ToolCallBlock, ToolCallPatch, ToolContext, ToolError, ToolResultPatch, ToolUpdateSink,
 };
-use pi_core::{ToolCall, ToolCallId, ToolSpec, UsageCost};
 
 use super::*;
 use fixtures::*;
@@ -1165,8 +1165,8 @@ mod agent_loop_continue_with_agent_message {
 
 mod cooperative_suspension {
     use super::*;
-    use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
     use pi_core::{PluginId, SuspendHandle, SuspendKind, SuspendReason};
+    use pi_plugin::{AgentPluginContext, Plugin, PluginError, ToolCallEvent, ToolCallSuspend};
 
     struct QueuesFixture {
         steering: Mutex<Vec<Message>>,

@@ -3,13 +3,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_plugin::{
-    ContextParts, DetachedNestedGuard, FrozenRegistries, LazyToolCatalog, NestedToolExecutor,
-    NestedToolResult, PluginDriver, ToolError,
-};
 use pi_core::{
     AbortHandle, AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachSignal,
     Environment, RunId, ToolCall, ToolCallId, ToolExecutionMode, ToolResult, Usage,
+};
+use pi_plugin::{
+    ContextParts, DetachedNestedGuard, FrozenRegistries, LazyToolCatalog, NestedToolExecutor,
+    NestedToolResult, PluginDriver, ToolError,
 };
 use serde_json::value::RawValue;
 use tokio::sync::{oneshot, watch};

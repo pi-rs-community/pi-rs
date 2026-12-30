@@ -71,7 +71,7 @@ pub fn sign_request(
         None => host.to_string(),
     };
     let payload_hash = sha256_hex(payload);
-    let utc = now.to_zoned(TimeZone::UTC);
+    let utc = now.to_zoned_datetime(TimeZone::UTC);
     let date = format!("{:04}{:02}{:02}", utc.year(), utc.month(), utc.day());
     let amz_date = format!(
         "{date}T{:02}{:02}{:02}Z",

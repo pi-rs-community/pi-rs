@@ -1,13 +1,13 @@
 [package]
 name = "pi-plugin-skills"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
-ignore = "0.4.23"
+ignore.workspace = true
 pi-plugin.workspace = true
 async-trait.workspace = true
 pi-core.workspace = true
@@ -15,13 +15,12 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde_stacker.workspace = true
 
-sha2 = "0.11.3"
-tempfile = "3.21.0"
+sha2.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 trash = "5.2"
 
 [dev-dependencies]
 pi-test-support.workspace = true
 pi-agent.workspace = true
-tempfile = "3.21.0"
 tokio.workspace = true

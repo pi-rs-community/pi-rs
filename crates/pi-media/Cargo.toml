@@ -12,7 +12,7 @@ plugin = ["dep:pi-plugin", "dep:tokio"]
 
 [dependencies]
 base64.workspace = true
-image = { version = "0.25.8", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+image = { workspace = true, default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 pi-plugin = { workspace = true, optional = true }
 pi-core.workspace = true
 thiserror.workspace = true

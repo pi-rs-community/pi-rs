@@ -367,7 +367,7 @@ fn parse_trailing_rfc3339_offset(raw: &str) -> Result<Offset, String> {
 fn format_rfc3339_at_offset(timestamp_ms: i64, tz: &TimeZone) -> Result<String, String> {
     let ts = Timestamp::from_millisecond(timestamp_ms)
         .map_err(|_| "timestamp out of range".to_string())?;
-    let zoned = ts.to_zoned(tz.clone());
+    let zoned = ts.to_zoned_datetime(tz.clone());
     if zoned.millisecond() == 0 {
         Ok(zoned.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())
     } else {
@@ -404,7 +404,7 @@ fn format_date(date: Date) -> String {
 fn local_date_at(now_ms: i64, tz: &BudgetTimezone) -> Result<Date, String> {
     let ts = Timestamp::from_millisecond(now_ms)
         .map_err(|_| format!("timestamp {now_ms} out of range"))?;
-    Ok(ts.to_zoned(tz.to_time_zone()).date())
+    Ok(ts.to_zoned_datetime(tz.to_time_zone()).date())
 }
 
 fn local_midnight_ms(date: Date, tz: &BudgetTimezone) -> Result<i64, String> {

@@ -282,7 +282,7 @@ pub fn generate_dream_run_id() -> String {
 pub fn format_utc_date_iso(now_ms: i64) -> String {
     Timestamp::from_millisecond(now_ms)
         .unwrap_or_else(|_| Timestamp::now())
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%d")
         .to_string()
 }

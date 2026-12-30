@@ -149,7 +149,7 @@ impl ServerLog {
 }
 
 fn format_message(server: &str, params: &Arc<RawValue>, now: Timestamp) -> String {
-    let utc = now.to_zoned(TimeZone::UTC);
+    let utc = now.to_zoned_datetime(TimeZone::UTC);
     let timestamp = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         utc.year(),

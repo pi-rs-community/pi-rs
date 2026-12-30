@@ -30,7 +30,6 @@ use pi_daemon_store::{
     SignalExecutionPolicy, SignalOutputTarget, SignalRouter, TimerRunOutcome,
     inbox::pairing::require_non_empty,
 };
-use pi_js_plugin::JsPluginHost;
 use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
 use pi_rpc::schema::RpcEventFrame;
 use serde::{Deserialize, Serialize};
@@ -51,7 +50,6 @@ use self::progress_bridge::{AbortOnDrop, run_live_progress_bridge};
 use self::webhook_channel::LocalWebhookChannelPlugin;
 use crate::remote::workspace_api::prune_expired_blobs;
 use crate::remote::ws::ActiveWsRegistry;
-use crate::session_pool::SessionPool;
 
 const CONTROL_ACTION_TIMEOUT: Duration = Duration::from_millis(2_500);
 const CONTROL_DEDUPE_TTL_MS: i64 = 60_000;
@@ -324,9 +322,6 @@ pub struct DaemonRuntimeConfig {
     pub permission_config: Option<Arc<RwLock<PermissionConfig>>>,
     pub rule_persister: Option<RulePersister>,
     pub signal_router: Option<Arc<SignalRouter>>,
-    pub session_pool: Option<Arc<SessionPool>>,
-    pub js_host: Option<Arc<dyn JsPluginHost>>,
-    pub mcp_oauth_host: Option<Arc<dyn pi_mcp::McpOAuthHost>>,
     pub log_writer: Option<Arc<DaemonLogWriter>>,
     pub blobs_dir: Option<PathBuf>,
 }
@@ -344,7 +339,6 @@ impl std::fmt::Debug for DaemonRuntimeConfig {
             .field("channel_drain_timeout", &self.channel_drain_timeout)
             .field("gc_interval", &self.gc_interval)
             .field("has_signal_router", &self.signal_router.is_some())
-            .field("has_session_pool", &self.session_pool.is_some())
             .field("has_log_writer", &self.log_writer.is_some())
             .finish_non_exhaustive()
     }
@@ -370,9 +364,6 @@ impl Default for DaemonRuntimeConfig {
             permission_config: None,
             rule_persister: None,
             signal_router: None,
-            session_pool: None,
-            js_host: None,
-            mcp_oauth_host: None,
             log_writer: None,
             blobs_dir: None,
         }

@@ -53,6 +53,6 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-axum = "0.8"
+axum.workspace = true
 pi-test-support.workspace = true
-tempfile = "3.21.0"
+tempfile.workspace = true

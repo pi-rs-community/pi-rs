@@ -2,6 +2,39 @@
 [graph]
 all-features = true
 
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # Transitive via oauth2 v5.0 only; all pi-rs workspace crates migrated off chrono to jiff.
+    { id = "RUSTSEC-2026-0543", reason = "Transitive dependency of oauth2 v5.0 (pi-mcp); zero workspace crates depend on chrono directly" },
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/earendil-works/djs"]
+
 [bans]
 multiple-versions = "deny"
 wildcards = "allow"
@@ -44,7 +77,6 @@ skip = [
     { crate = "tokio-tungstenite@0.29.0", wrappers = ["axum"], reason = "Upstream axum 0.8 ws feature pins tokio-tungstenite 0.29; all workspace crates use 0.30" },
     { crate = "tungstenite@0.29.0", wrappers = ["tokio-tungstenite"], reason = "Upstream companion to tokio-tungstenite 0.29 in axum 0.8" },
     { crate = "unicode-width@0.1.14", wrappers = ["miette"], reason = "Upstream miette 7.6 vs workspace unicode-width 0.2" },
-    { crate = "walkdir@2.5.1", wrappers = ["ignore"], reason = "Upstream ignore 0.4 pins walkdir 2.5" },
     { crate = "windows-link@0.100.0", wrappers = ["jni"], reason = "Upstream jni 0.22 Windows target dep" },
     { crate = "windows-sys@0.52.0", wrappers = ["ring"], reason = "Upstream ring 0.17 Windows target dep" },
     { crate = "windows-sys@0.61.2", reason = "Upstream tokio/rustix/arboard Windows target dep alongside clap/termina windows-sys 0.101" },

@@ -76,7 +76,7 @@ fn shanghai_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> i64 {
     let shanghai = TimeZone::get("Asia/Shanghai").expect("Asia/Shanghai");
     jiff::civil::date(year as i16, month as i8, day as i8)
         .at(hour as i8, min as i8, 0, 0)
-        .to_zoned(shanghai)
+        .to_zoned_datetime(shanghai)
         .expect("unambiguous Shanghai timestamp")
         .timestamp()
         .as_millisecond()

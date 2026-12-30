@@ -596,7 +596,7 @@ fn parse_since_ms(since: Option<&str>) -> Option<i64> {
         && raw.as_bytes().get(4) == Some(&b'-')
         && raw.as_bytes().get(7) == Some(&b'-')
         && let Ok(date) = raw.parse::<Date>()
-        && let Ok(zoned) = date.at(0, 0, 0, 0).to_zoned(TimeZone::UTC)
+        && let Ok(zoned) = date.at(0, 0, 0, 0).to_zoned_datetime(TimeZone::UTC)
     {
         return Some(zoned.timestamp().as_millisecond());
     }
@@ -1068,7 +1068,7 @@ fn format_iso_ms(ms: i64) -> String {
     Timestamp::from_millisecond(ms)
         .ok()
         .map(|ts| {
-            ts.to_zoned(TimeZone::UTC)
+            ts.to_zoned_datetime(TimeZone::UTC)
                 .strftime("%Y-%m-%dT%H:%M:%SZ")
                 .to_string()
         })

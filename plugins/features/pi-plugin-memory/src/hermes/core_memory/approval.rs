@@ -155,7 +155,7 @@ impl ApprovalQueue {
         }
         fs::create_dir_all(&self.dir)?;
         let now_ts = Timestamp::now();
-        let now_utc = now_ts.to_zoned(TimeZone::UTC);
+        let now_utc = now_ts.to_zoned_datetime(TimeZone::UTC);
         let short_id = &Uuid::new_v4().simple().to_string()[..6];
         let id = format!("{}-{short_id}", now_utc.strftime("%Y%m%d%H%M%S"));
         let entry = PendingMemoryEntry {

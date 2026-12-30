@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pi_channel_sdk::{LiveProgressTarget, RunProgressStage, RunProgressView, ThreadKey};
+use pi_core::{ContentBlock, Message, StopReason, StreamEvent};
+use pi_daemon_store::PendingApproval;
 use pi_plugin::{
     AbortHandle, AbortSignal, FrameStyle, Presentation, SemanticColor, StatusIcon, ViewBlock,
     ViewLine, ViewSpan, ViewStyle,
 };
-use pi_core::{ContentBlock, Message, StopReason, StreamEvent};
-use pi_daemon_store::PendingApproval;
 use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 use tokio::sync::{mpsc, watch};
 

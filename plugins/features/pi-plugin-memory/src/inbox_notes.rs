@@ -57,7 +57,7 @@ fn format_iso_utc(now_ms: i64) -> String {
     Timestamp::from_millisecond(now_ms)
         .ok()
         .map(|ts| {
-            ts.to_zoned(TimeZone::UTC)
+            ts.to_zoned_datetime(TimeZone::UTC)
                 .strftime("%Y-%m-%dT%H:%M:%SZ")
                 .to_string()
         })

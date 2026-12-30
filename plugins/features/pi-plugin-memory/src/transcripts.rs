@@ -291,7 +291,7 @@ pub(crate) fn discover_incremental_sessions_bounded(
         let chunks = if build_chunks {
             let iso_date = Timestamp::from_millisecond(cand.mtime_ms)
                 .unwrap_or_else(|_| Timestamp::now())
-                .to_zoned(TimeZone::UTC)
+                .to_zoned_datetime(TimeZone::UTC)
                 .strftime("%Y-%m-%d")
                 .to_string();
 
@@ -412,7 +412,8 @@ fn read_incremental_turns(
             .map(|ts| {
                 format!(
                     "[{}] ",
-                    ts.to_zoned(TimeZone::UTC).strftime("%Y-%m-%d %H:%M UTC")
+                    ts.to_zoned_datetime(TimeZone::UTC)
+                        .strftime("%Y-%m-%d %H:%M UTC")
                 )
             })
             .unwrap_or_default();

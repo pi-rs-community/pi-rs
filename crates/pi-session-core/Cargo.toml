@@ -1,6 +1,6 @@
 [package]
 name = "pi-session-core"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,4 +14,4 @@ serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
 serde_stacker.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
-uuid = { version = "1.18.1", features = ["v7"] }
+uuid = { workspace = true, features = ["v7"] }

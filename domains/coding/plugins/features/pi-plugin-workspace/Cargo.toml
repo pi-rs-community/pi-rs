@@ -19,6 +19,6 @@ tokio.workspace = true
 
 [dev-dependencies]
 pi-provider-core.workspace = true
-pi = { path = "../../../../../crates/pi", default-features = false }
+pi = { workspace = true, default-features = false }
 pi-test-support.workspace = true
-tempfile = "3.21.0"
+tempfile.workspace = true

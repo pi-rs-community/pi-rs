@@ -1,6 +1,6 @@
 [package]
 name = "pi-plugin-schedule"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,11 +15,11 @@ pi-session.workspace = true
 pi-workspace = { workspace = true, features = ["plugin"] }
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3.21.0"
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
-uuid = { version = "1.18.1", features = ["v7"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 pi-agent.workspace = true

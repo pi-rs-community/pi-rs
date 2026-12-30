@@ -282,7 +282,7 @@ pub fn format_dream_history(
         let ts = jiff::Timestamp::from_millisecond(rev.published_at_ms)
             .ok()
             .map(|ts| {
-                ts.to_zoned(jiff::tz::TimeZone::UTC)
+                ts.to_zoned_datetime(jiff::tz::TimeZone::UTC)
                     .strftime("%Y-%m-%d %H:%MZ")
                     .to_string()
             })

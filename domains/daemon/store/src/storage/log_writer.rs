@@ -673,7 +673,7 @@ fn is_unquoted_value_byte(b: u8) -> bool {
 
 fn format_log_line(level: ChannelLogLevel, component: &str, message: &str) -> String {
     let timestamp = Timestamp::now()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%SZ");
     let level_tag = match level {
         ChannelLogLevel::Error => "ERROR",

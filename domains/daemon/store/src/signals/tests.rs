@@ -80,7 +80,7 @@ fn shanghai_tz() -> TimeZone {
 fn shanghai_ms(year: i32, month: u32, day: u32, hour: u32, min: u32) -> i64 {
     jiff::civil::date(year as i16, month as i8, day as i8)
         .at(hour as i8, min as i8, 0, 0)
-        .to_zoned(shanghai_tz())
+        .to_zoned_datetime(shanghai_tz())
         .expect("valid Shanghai timestamp")
         .timestamp()
         .as_millisecond()

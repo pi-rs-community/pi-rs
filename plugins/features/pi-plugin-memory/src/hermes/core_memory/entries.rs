@@ -131,7 +131,7 @@ pub(crate) fn encode_entry(
     project: Option<&str>,
 ) -> String {
     let today = Timestamp::now()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%d")
         .to_string();
     let created = created.unwrap_or(&today);
@@ -154,7 +154,7 @@ pub(crate) fn encode_entry(
 
 pub(crate) fn decode_entry(raw: &str) -> DecodedEntry {
     let today = Timestamp::now()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%d")
         .to_string();
     let fallback = || DecodedEntry {

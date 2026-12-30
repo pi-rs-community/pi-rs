@@ -25,19 +25,19 @@ pi-plugin-skills = { workspace = true, optional = true }
 pi-provider-core = { workspace = true, optional = true }
 pi-session.workspace = true
 regex.workspace = true
-same-file = { version = "1.0.6", optional = true }
+same-file = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11.3"
-tempfile = "3.21.0"
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-unicode-normalization = "0.1.25"
+unicode-normalization.workspace = true
 uuid = { workspace = true, features = ["v4", "v7"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 futures.workspace = true

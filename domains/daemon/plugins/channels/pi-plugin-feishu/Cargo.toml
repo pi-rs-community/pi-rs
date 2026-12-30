@@ -1,6 +1,6 @@
 [package]
 name = "pi-plugin-feishu"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -37,7 +37,7 @@ url.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
-axum = { version = "0.8", features = ["ws"] }
+axum = { workspace = true, features = ["ws"] }
 pi-coding.workspace = true
 pi-core.workspace = true
 pi-daemon.workspace = true

@@ -1,7 +1,8 @@
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use pi_core::time::unix_timestamp_ms as now_ms;
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -116,9 +117,7 @@ impl BatchDetachGuard {
         handle: DetachHandle,
     ) -> Self {
         if let Some(slot) = &slot {
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+            *slot.lock() = Some(handle);
         }
         Self { slot }
     }
@@ -127,9 +126,7 @@ impl BatchDetachGuard {
 impl Drop for BatchDetachGuard {
     fn drop(&mut self) {
         if let Some(slot) = &self.slot {
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *slot.lock() = None;
         }
     }
 }

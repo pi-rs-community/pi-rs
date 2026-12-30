@@ -8,10 +8,10 @@ publish = false
 
 [dependencies]
 pi-tui-sdk.workspace = true
-pulldown-cmark = "0.13"
+pulldown-cmark.workspace = true
 ratatui-core.workspace = true
 regex.workspace = true
-unicode-width = "0.2"
+unicode-width.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

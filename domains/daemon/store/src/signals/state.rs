@@ -355,8 +355,8 @@ pub(crate) fn format_local_date(
     let ts = Timestamp::from_millisecond(now_ms)
         .map_err(|_| DaemonError::InvalidInput(format!("timestamp out of range: {now_ms}")))?;
     let zoned = match timezone {
-        Some(tz) => ts.to_zoned(tz.clone()),
-        None => ts.to_zoned(TimeZone::system()),
+        Some(tz) => ts.to_zoned_datetime(tz.clone()),
+        None => ts.to_zoned_datetime(TimeZone::system()),
     };
     Ok(zoned.strftime("%Y-%m-%d").to_string())
 }

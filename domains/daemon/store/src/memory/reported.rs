@@ -388,7 +388,7 @@ fn format_notification_ledger_line(entry: &NotificationLedgerEntry) -> String {
     let ts = Timestamp::from_millisecond(entry.created_at_ms)
         .ok()
         .map(|ts| {
-            ts.to_zoned(TimeZone::UTC)
+            ts.to_zoned_datetime(TimeZone::UTC)
                 .strftime("%Y-%m-%d %H:%MZ")
                 .to_string()
         })

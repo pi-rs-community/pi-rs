@@ -97,7 +97,7 @@ pub const BUILTIN_SLASH_COMMANDS: &[BuiltinSlashCommand] = &[
     BuiltinSlashCommand {
         invocation: "/thinking",
         argument_hint: Some("<level>"),
-        completion_description: "off|minimal|low|medium|high|xhigh",
+        completion_description: "off|minimal|low|medium|high|xhigh|max",
         help_description: "change the thinking level",
     },
     BuiltinSlashCommand {

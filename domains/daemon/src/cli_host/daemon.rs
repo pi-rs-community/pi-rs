@@ -2157,7 +2157,7 @@ fn format_dreaming_timestamp(ts_ms: i64) -> String {
     jiff::Timestamp::from_millisecond(ts_ms)
         .ok()
         .map(|ts| {
-            ts.to_zoned(jiff::tz::TimeZone::UTC)
+            ts.to_zoned_datetime(jiff::tz::TimeZone::UTC)
                 .strftime("%Y-%m-%d %H:%MZ")
                 .to_string()
         })

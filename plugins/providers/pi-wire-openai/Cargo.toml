@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-async-stream = "0.3.6"
+async-stream.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 futures.workspace = true
@@ -15,7 +15,7 @@ jiff.workspace = true
 pi-plugin.workspace = true
 pi-core.workspace = true
 pi-provider-core.workspace = true
-rand = "0.10.5"
+rand.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["form"] }
 serde.workspace = true

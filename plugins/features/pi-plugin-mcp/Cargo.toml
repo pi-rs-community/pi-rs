@@ -23,9 +23,9 @@ tokio = { workspace = true, features = ["io-util", "process"] }
 url.workspace = true
 
 [dev-dependencies]
-axum = "0.8"
-http = "1"
+axum.workspace = true
+http.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
-rmcp = { version = "=3.15.0", default-features = false, features = ["client", "macros", "server", "transport-child-process", "transport-streamable-http-server"] }
+rmcp = { workspace = true, default-features = false, features = ["client", "macros", "server", "transport-child-process", "transport-streamable-http-server"] }
 rustls.workspace = true
 tokio-util.workspace = true

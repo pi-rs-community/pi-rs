@@ -19,8 +19,8 @@ harness = false
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
-clap = { version = "4.5", features = ["derive", "env"] }
-crossterm = { version = "0.29", features = ["event-stream"] }
+clap = { workspace = true, features = ["derive", "env"] }
+crossterm = { workspace = true, features = ["event-stream"] }
 dotenvy.workspace = true
 futures.workspace = true
 pi-acp.workspace = true
@@ -49,18 +49,17 @@ rpassword = "7.4"
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "signal", "net"] }
 url.workspace = true
-uuid = { version = "1.18.1", features = ["v7"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "stdio", "termios", "process"] }
+rustix = { workspace = true, features = ["fs", "stdio", "termios", "process"] }
 
 [dev-dependencies]
-axum = { version = "0.8", features = ["ws"] }
-pi-bench = { path = "../../crates/pi-bench" }
+axum = { workspace = true, features = ["ws"] }
+pi-bench.workspace = true
 pi-channel-sdk.workspace = true
 pi-coding-tools.workspace = true
 pi-plugin-codemode.workspace = true

@@ -1,104 +1,110 @@
-import { z } from "zod";
+export type ParseResult<T> = { success: true; data: T } | { success: false; error: Error };
+
+export interface StructuralGuard<T> {
+  parse(value: unknown): T;
+  safeParse(value: unknown): ParseResult<T>;
+}
+
+export function createGuard<T>(parse: (value: unknown) => T): StructuralGuard<T> {
+  return {
+    parse,
+    safeParse(value: unknown): ParseResult<T> {
+      try {
+        return { success: true, data: parse(value) };
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error : new Error(String(error)) };
+      }
+    },
+  };
+}
+
+export function expectRecord(value: unknown, label = "object"): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`Invalid ${label}: expected object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+export function assertOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new Error(`Invalid ${label}: unexpected key '${key}'`);
+    }
+  }
+}
+
+export function expectString(value: unknown, label: string, minLength = 0): string {
+  if (typeof value !== "string") throw new Error(`Invalid ${label}: expected string`);
+  if (value.length < minLength) throw new Error(`Too small: ${label} must have length >= ${minLength}`);
+  return value;
+}
+
+export function expectBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") throw new Error(`Invalid ${label}: expected boolean`);
+  return value;
+}
+
+export function expectInt(value: unknown, label: string, min = 0, max = Number.MAX_SAFE_INTEGER): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`Invalid ${label}: expected integer`);
+  }
+  if (value < min) throw new Error(`Too small: ${label} must be >= ${min}`);
+  if (value > max) throw new Error(`Too big: ${label} must be <= ${max}`);
+  return value;
+}
+
+const SEMANTIC_COLORS = [
+  "text", "muted", "dim", "accent", "info", "success", "warning", "error",
+  "border", "borderAccent", "borderMuted", "thinkingText", "toolTitle", "toolOutput",
+  "customMessageLabel", "customMessageText", "toolPendingBg", "toolSuccessBg", "toolErrorBg",
+  "customMessageBg", "selectedBg", "bashMode", "mdHeading", "mdLink", "mdLinkUrl",
+  "mdCode", "mdCodeBlock", "mdQuote", "mdListBullet", "toolDiffAdded", "toolDiffRemoved",
+  "toolDiffContext", "syntaxComment", "syntaxKeyword", "syntaxFunction", "syntaxVariable",
+  "syntaxString", "syntaxNumber", "syntaxType", "syntaxOperator", "syntaxPunctuation",
+] as const;
+const SEMANTIC_COLOR_SET = new Set<string>(SEMANTIC_COLORS);
 
 /** Built-in semantic theme colors mapped by each frontend to its active palette. */
-export const semanticColorSchema = z.enum([
-  "text",
-  "muted",
-  "dim",
-  "accent",
-  "info",
-  "success",
-  "warning",
-  "error",
-  "border",
-  "borderAccent",
-  "borderMuted",
-  "thinkingText",
-  "toolTitle",
-  "toolOutput",
-  "customMessageLabel",
-  "customMessageText",
-  "toolPendingBg",
-  "toolSuccessBg",
-  "toolErrorBg",
-  "customMessageBg",
-  "selectedBg",
-  "bashMode",
-  "mdHeading",
-  "mdLink",
-  "mdLinkUrl",
-  "mdCode",
-  "mdCodeBlock",
-  "mdQuote",
-  "mdListBullet",
-  "toolDiffAdded",
-  "toolDiffRemoved",
-  "toolDiffContext",
-  "syntaxComment",
-  "syntaxKeyword",
-  "syntaxFunction",
-  "syntaxVariable",
-  "syntaxString",
-  "syntaxNumber",
-  "syntaxType",
-  "syntaxOperator",
-  "syntaxPunctuation",
-]);
-export type SemanticColor = z.infer<typeof semanticColorSchema>;
+export type SemanticColor = (typeof SEMANTIC_COLORS)[number];
 
 /** Color reference supporting semantic tokens, theme-customizable slots, and explicit RGB. */
-export const styleColorSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("semantic"), color: semanticColorSchema }),
-  z.strictObject({ type: z.literal("slot"), key: z.string().min(1), fallback: semanticColorSchema }),
-  z.strictObject({
-    type: z.literal("rgb"),
-    r: z.number().int().min(0).max(255),
-    g: z.number().int().min(0).max(255),
-    b: z.number().int().min(0).max(255),
-  }),
-]);
-export type StyleColor = z.infer<typeof styleColorSchema>;
+export type StyleColor =
+  | { type: "semantic"; color: SemanticColor }
+  | { type: "slot"; key: string; fallback: SemanticColor }
+  | { type: "rgb"; r: number; g: number; b: number };
 
-export const styleModifiersSchema = z.strictObject({
-  bold: z.boolean().default(false),
-  italic: z.boolean().default(false),
-  dim: z.boolean().default(false),
-  underline: z.boolean().default(false),
-  strikethrough: z.boolean().default(false),
-});
-export type StyleModifiers = z.infer<typeof styleModifiersSchema>;
+export interface StyleModifiers {
+  bold?: boolean;
+  italic?: boolean;
+  dim?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+}
 
-export const viewStyleSchema = z.strictObject({
-  fg: styleColorSchema.optional(),
-  bg: styleColorSchema.optional(),
-  modifiers: styleModifiersSchema.optional(),
-});
-export type ViewStyle = z.input<typeof viewStyleSchema>;
+export interface ViewStyle {
+  fg?: StyleColor;
+  bg?: StyleColor;
+  modifiers?: StyleModifiers;
+}
 
-export const viewSpanSchema = z.strictObject({
-  text: z.string(),
-  style: viewStyleSchema.optional(),
-});
-export type ViewSpan = z.input<typeof viewSpanSchema>;
+export interface ViewSpan {
+  text: string;
+  style?: ViewStyle;
+}
 
-export const viewLineSchema = z.strictObject({
-  spans: z.array(viewSpanSchema),
-});
-export type ViewLine = z.input<typeof viewLineSchema>;
+export interface ViewLine {
+  spans: ViewSpan[];
+}
 
-export const statusIconSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("spinner"), style: viewStyleSchema.optional() }),
-  z.strictObject({ kind: z.literal("symbol"), glyph: z.string(), style: viewStyleSchema.optional() }),
-]);
-export type StatusIcon = z.input<typeof statusIconSchema>;
+export type StatusIcon =
+  | { kind: "spinner"; style?: ViewStyle }
+  | { kind: "symbol"; glyph: string; style?: ViewStyle };
 
-export const frameStyleSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("plain") }),
-  z.strictObject({ kind: z.literal("boxed"), bg: styleColorSchema.optional() }),
-  z.strictObject({ kind: z.literal("rail"), color: styleColorSchema }),
-  z.strictObject({ kind: z.literal("bordered"), title: z.string().optional(), color: styleColorSchema }),
-]);
-export type FrameStyle = z.input<typeof frameStyleSchema>;
+export type FrameStyle =
+  | { kind: "plain" }
+  | { kind: "boxed"; bg?: StyleColor }
+  | { kind: "rail"; color: StyleColor }
+  | { kind: "bordered"; title?: string; color: StyleColor };
 
 export interface TreeNode {
   icon?: StatusIcon;
@@ -127,83 +133,243 @@ export type ViewBlock =
   | { type: "image"; mimeType: string; data: string; alt?: string }
   | { type: "keyValues"; entries: [string, string][] };
 
-const treeNodeSchema: z.ZodType<TreeNode, TreeNode> = z.lazy(() =>
-  z.strictObject({
-    icon: statusIconSchema.optional(),
-    label: viewLineSchema,
-    body: z.array(viewBlockSchema).optional(),
-    children: z.array(treeNodeSchema).optional(),
-  }),
-);
+export interface Presentation {
+  frame: FrameStyle;
+  icon?: StatusIcon;
+  header: ViewLine;
+  body?: ViewBlock[];
+  footer?: ViewLine;
+  collapsible?: boolean;
+}
 
-export const viewBlockSchema: z.ZodType<ViewBlock, ViewBlock> = z.lazy(() =>
-  z.discriminatedUnion("type", [
-    z.strictObject({ type: z.literal("line"), spans: z.array(viewSpanSchema) }),
-    z.strictObject({
-      type: z.literal("paragraph"),
-      text: z.string(),
-      style: viewStyleSchema.optional(),
-      maxLines: z.number().int().nonnegative().optional(),
-      tail: z.boolean().optional(),
-    }),
-    z.strictObject({
-      type: z.literal("markdown"),
-      text: z.string(),
-      maxLines: z.number().int().nonnegative().optional(),
-    }),
-    z.strictObject({
-      type: z.literal("code"),
-      code: z.string(),
-      language: z.string().optional(),
-      startLine: z.number().int().nonnegative().optional(),
-      maxLines: z.number().int().nonnegative().optional(),
-    }),
-    z.strictObject({
-      type: z.literal("diff"),
-      diff: z.string(),
-      firstChangedLine: z.number().int().nonnegative().optional(),
-      filePath: z.string().optional(),
-      maxLines: z.number().int().nonnegative().optional(),
-      contextLines: z.number().int().nonnegative().optional(),
-      split: z.boolean().optional(),
-      splitMinWidth: z.number().int().nonnegative().optional(),
-      showExpandHint: z.boolean().optional(),
-    }),
-    z.strictObject({ type: z.literal("tree"), nodes: z.array(treeNodeSchema) }),
-    z.strictObject({
-      type: z.literal("image"),
-      mimeType: z.string(),
-      data: z.string(),
-      alt: z.string().optional(),
-    }),
-    z.strictObject({
-      type: z.literal("keyValues"),
-      entries: z.array(z.tuple([z.string(), z.string()])),
-    }),
-  ]),
-);
+export type PresentationDensity = "compact" | "comfortable";
+export type PresentationIconSet = "unicode" | "ascii" | "nerd";
 
-export const presentationSchema = z.strictObject({
-  frame: frameStyleSchema,
-  icon: statusIconSchema.optional(),
-  header: viewLineSchema,
-  body: z.array(viewBlockSchema).optional(),
-  footer: viewLineSchema.optional(),
-  collapsible: z.boolean().optional(),
+export interface PresentationPreferences {
+  density: PresentationDensity;
+  iconSet: PresentationIconSet;
+}
+
+function parseSemanticColor(value: unknown): SemanticColor {
+  if (typeof value !== "string" || !SEMANTIC_COLOR_SET.has(value)) {
+    throw new Error(`Invalid semanticColor: ${String(value)}`);
+  }
+  return value as SemanticColor;
+}
+
+function parseStyleColor(value: unknown): StyleColor {
+  const obj = expectRecord(value, "styleColor");
+  if (obj.type === "semantic") {
+    assertOnlyKeys(obj, new Set(["type", "color"]), "styleColor.semantic");
+    return { type: "semantic", color: parseSemanticColor(obj.color) };
+  }
+  if (obj.type === "slot") {
+    assertOnlyKeys(obj, new Set(["type", "key", "fallback"]), "styleColor.slot");
+    return { type: "slot", key: expectString(obj.key, "slot.key", 1), fallback: parseSemanticColor(obj.fallback) };
+  }
+  if (obj.type === "rgb") {
+    assertOnlyKeys(obj, new Set(["type", "r", "g", "b"]), "styleColor.rgb");
+    return {
+      type: "rgb",
+      r: expectInt(obj.r, "rgb.r", 0, 255),
+      g: expectInt(obj.g, "rgb.g", 0, 255),
+      b: expectInt(obj.b, "rgb.b", 0, 255),
+    };
+  }
+  throw new Error(`Invalid styleColor.type: ${String(obj.type)}`);
+}
+
+const MODIFIER_KEYS = new Set(["bold", "italic", "dim", "underline", "strikethrough"]);
+function parseViewStyle(value: unknown): ViewStyle {
+  const obj = expectRecord(value, "viewStyle");
+  assertOnlyKeys(obj, new Set(["fg", "bg", "modifiers"]), "viewStyle");
+  let modifiers: StyleModifiers | undefined;
+  if (obj.modifiers !== undefined) {
+    const m = expectRecord(obj.modifiers, "styleModifiers");
+    assertOnlyKeys(m, MODIFIER_KEYS, "styleModifiers");
+    for (const k of Object.keys(m)) if (m[k] !== undefined) expectBoolean(m[k], `modifiers.${k}`);
+    modifiers = m as StyleModifiers;
+  }
+  return {
+    ...(obj.fg !== undefined ? { fg: parseStyleColor(obj.fg) } : {}),
+    ...(obj.bg !== undefined ? { bg: parseStyleColor(obj.bg) } : {}),
+    ...(modifiers !== undefined ? { modifiers } : {}),
+  };
+}
+
+function parseViewSpan(value: unknown): ViewSpan {
+  const obj = expectRecord(value, "viewSpan");
+  assertOnlyKeys(obj, new Set(["text", "style"]), "viewSpan");
+  return {
+    text: expectString(obj.text, "viewSpan.text"),
+    ...(obj.style !== undefined ? { style: parseViewStyle(obj.style) } : {}),
+  };
+}
+
+function parseViewLine(value: unknown): ViewLine {
+  const obj = expectRecord(value, "viewLine");
+  assertOnlyKeys(obj, new Set(["spans"]), "viewLine");
+  if (!Array.isArray(obj.spans)) throw new Error("Invalid viewLine.spans");
+  return { spans: obj.spans.map(parseViewSpan) };
+}
+
+function parseStatusIcon(value: unknown): StatusIcon {
+  const obj = expectRecord(value, "statusIcon");
+  if (obj.kind === "spinner") {
+    assertOnlyKeys(obj, new Set(["kind", "style"]), "statusIcon.spinner");
+    return { kind: "spinner", ...(obj.style !== undefined ? { style: parseViewStyle(obj.style) } : {}) };
+  }
+  if (obj.kind === "symbol") {
+    assertOnlyKeys(obj, new Set(["kind", "glyph", "style"]), "statusIcon.symbol");
+    return {
+      kind: "symbol",
+      glyph: expectString(obj.glyph, "statusIcon.glyph"),
+      ...(obj.style !== undefined ? { style: parseViewStyle(obj.style) } : {}),
+    };
+  }
+  throw new Error(`Invalid statusIcon.kind: ${String(obj.kind)}`);
+}
+
+function parseFrameStyle(value: unknown): FrameStyle {
+  const obj = expectRecord(value, "frameStyle");
+  if (obj.kind === "plain") {
+    assertOnlyKeys(obj, new Set(["kind"]), "frameStyle.plain");
+    return { kind: "plain" };
+  }
+  if (obj.kind === "boxed") {
+    assertOnlyKeys(obj, new Set(["kind", "bg"]), "frameStyle.boxed");
+    return { kind: "boxed", ...(obj.bg !== undefined ? { bg: parseStyleColor(obj.bg) } : {}) };
+  }
+  if (obj.kind === "rail") {
+    assertOnlyKeys(obj, new Set(["kind", "color"]), "frameStyle.rail");
+    return { kind: "rail", color: parseStyleColor(obj.color) };
+  }
+  if (obj.kind === "bordered") {
+    assertOnlyKeys(obj, new Set(["kind", "title", "color"]), "frameStyle.bordered");
+    return {
+      kind: "bordered",
+      ...(obj.title !== undefined ? { title: expectString(obj.title, "frameStyle.title") } : {}),
+      color: parseStyleColor(obj.color),
+    };
+  }
+  throw new Error(`Invalid frameStyle.kind: ${String(obj.kind)}`);
+}
+
+function parseTreeNode(value: unknown): TreeNode {
+  const obj = expectRecord(value, "treeNode");
+  assertOnlyKeys(obj, new Set(["icon", "label", "body", "children"]), "treeNode");
+  if (obj.body !== undefined && !Array.isArray(obj.body)) throw new Error("Invalid treeNode.body");
+  if (obj.children !== undefined && !Array.isArray(obj.children)) throw new Error("Invalid treeNode.children");
+  return {
+    ...(obj.icon !== undefined ? { icon: parseStatusIcon(obj.icon) } : {}),
+    label: parseViewLine(obj.label),
+    ...(obj.body !== undefined ? { body: obj.body.map(parseViewBlock) } : {}),
+    ...(obj.children !== undefined ? { children: obj.children.map(parseTreeNode) } : {}),
+  };
+}
+
+function parseViewBlock(value: unknown): ViewBlock {
+  const obj = expectRecord(value, "viewBlock");
+  switch (obj.type) {
+    case "line":
+      assertOnlyKeys(obj, new Set(["type", "spans"]), "viewBlock.line");
+      if (!Array.isArray(obj.spans)) throw new Error("Invalid viewBlock.line.spans");
+      return { type: "line", spans: obj.spans.map(parseViewSpan) };
+    case "paragraph":
+      assertOnlyKeys(obj, new Set(["type", "text", "style", "maxLines", "tail"]), "viewBlock.paragraph");
+      return {
+        type: "paragraph",
+        text: expectString(obj.text, "paragraph.text"),
+        ...(obj.style !== undefined ? { style: parseViewStyle(obj.style) } : {}),
+        ...(obj.maxLines !== undefined ? { maxLines: expectInt(obj.maxLines, "paragraph.maxLines") } : {}),
+        ...(obj.tail !== undefined ? { tail: expectBoolean(obj.tail, "paragraph.tail") } : {}),
+      };
+    case "markdown":
+      assertOnlyKeys(obj, new Set(["type", "text", "maxLines"]), "viewBlock.markdown");
+      return {
+        type: "markdown",
+        text: expectString(obj.text, "markdown.text"),
+        ...(obj.maxLines !== undefined ? { maxLines: expectInt(obj.maxLines, "markdown.maxLines") } : {}),
+      };
+    case "code":
+      assertOnlyKeys(obj, new Set(["type", "code", "language", "startLine", "maxLines"]), "viewBlock.code");
+      return {
+        type: "code",
+        code: expectString(obj.code, "code.code"),
+        ...(obj.language !== undefined ? { language: expectString(obj.language, "code.language") } : {}),
+        ...(obj.startLine !== undefined ? { startLine: expectInt(obj.startLine, "code.startLine") } : {}),
+        ...(obj.maxLines !== undefined ? { maxLines: expectInt(obj.maxLines, "code.maxLines") } : {}),
+      };
+    case "diff":
+      assertOnlyKeys(
+        obj,
+        new Set([
+          "type", "diff", "firstChangedLine", "filePath", "maxLines",
+          "contextLines", "split", "splitMinWidth", "showExpandHint",
+        ]),
+        "viewBlock.diff",
+      );
+      return {
+        type: "diff",
+        diff: expectString(obj.diff, "diff.diff"),
+        ...(obj.firstChangedLine !== undefined ? { firstChangedLine: expectInt(obj.firstChangedLine, "diff.firstChangedLine") } : {}),
+        ...(obj.filePath !== undefined ? { filePath: expectString(obj.filePath, "diff.filePath") } : {}),
+        ...(obj.maxLines !== undefined ? { maxLines: expectInt(obj.maxLines, "diff.maxLines") } : {}),
+        ...(obj.contextLines !== undefined ? { contextLines: expectInt(obj.contextLines, "diff.contextLines") } : {}),
+        ...(obj.split !== undefined ? { split: expectBoolean(obj.split, "diff.split") } : {}),
+        ...(obj.splitMinWidth !== undefined ? { splitMinWidth: expectInt(obj.splitMinWidth, "diff.splitMinWidth") } : {}),
+        ...(obj.showExpandHint !== undefined ? { showExpandHint: expectBoolean(obj.showExpandHint, "diff.showExpandHint") } : {}),
+      };
+    case "tree":
+      assertOnlyKeys(obj, new Set(["type", "nodes"]), "viewBlock.tree");
+      if (!Array.isArray(obj.nodes)) throw new Error("Invalid tree.nodes");
+      return { type: "tree", nodes: obj.nodes.map(parseTreeNode) };
+    case "image":
+      assertOnlyKeys(obj, new Set(["type", "mimeType", "data", "alt"]), "viewBlock.image");
+      return {
+        type: "image",
+        mimeType: expectString(obj.mimeType, "image.mimeType"),
+        data: expectString(obj.data, "image.data"),
+        ...(obj.alt !== undefined ? { alt: expectString(obj.alt, "image.alt") } : {}),
+      };
+    case "keyValues":
+      assertOnlyKeys(obj, new Set(["type", "entries"]), "viewBlock.keyValues");
+      if (!Array.isArray(obj.entries)) throw new Error("Invalid keyValues.entries");
+      return {
+        type: "keyValues",
+        entries: obj.entries.map((item) => {
+          if (!Array.isArray(item) || item.length !== 2) throw new Error("Invalid keyValues tuple");
+          return [expectString(item[0], "keyValues.key"), expectString(item[1], "keyValues.val")];
+        }),
+      };
+    default:
+      throw new Error(`Invalid viewBlock.type: ${String(obj.type)}`);
+  }
+}
+
+export const presentationSchema = createGuard<Presentation>((value) => {
+  const obj = expectRecord(value, "presentation");
+  assertOnlyKeys(obj, new Set(["frame", "icon", "header", "body", "footer", "collapsible"]), "presentation");
+  if (obj.body !== undefined && !Array.isArray(obj.body)) throw new Error("Invalid presentation.body");
+  return {
+    frame: parseFrameStyle(obj.frame),
+    ...(obj.icon !== undefined ? { icon: parseStatusIcon(obj.icon) } : {}),
+    header: parseViewLine(obj.header),
+    ...(obj.body !== undefined ? { body: obj.body.map(parseViewBlock) } : {}),
+    ...(obj.footer !== undefined ? { footer: parseViewLine(obj.footer) } : {}),
+    ...(obj.collapsible !== undefined ? { collapsible: expectBoolean(obj.collapsible, "presentation.collapsible") } : {}),
+  };
 });
-export type Presentation = z.input<typeof presentationSchema>;
 
-export const presentationDensitySchema = z.enum(["compact", "comfortable"]);
-export type PresentationDensity = z.infer<typeof presentationDensitySchema>;
-
-export const presentationIconSetSchema = z.enum(["unicode", "ascii", "nerd"]);
-export type PresentationIconSet = z.infer<typeof presentationIconSetSchema>;
-
-export const presentationPreferencesSchema = z.object({
-  density: presentationDensitySchema.default("comfortable"),
-  iconSet: presentationIconSetSchema.default("unicode"),
+/** Lightweight O(1) structural guard for Rust-originated `PresentationPreferences`. */
+export const presentationPreferencesSchema = createGuard<PresentationPreferences>((value) => {
+  const obj = expectRecord(value, "presentationPreferences");
+  const density = obj.density ?? "comfortable";
+  const iconSet = obj.iconSet ?? "unicode";
+  if (density !== "compact" && density !== "comfortable") throw new Error("Invalid density");
+  if (iconSet !== "unicode" && iconSet !== "ascii" && iconSet !== "nerd") throw new Error("Invalid iconSet");
+  return { density, iconSet };
 });
-export type PresentationPreferences = z.infer<typeof presentationPreferencesSchema>;
 
 export interface ToolPresentationContext {
   toolCallId: string;

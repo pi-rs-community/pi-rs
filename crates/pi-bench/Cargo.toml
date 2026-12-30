@@ -62,5 +62,5 @@ pi-session.workspace = true
 pi-session-store.workspace = true
 pi-test-support.workspace = true
 pi-workspace = { workspace = true, features = ["plugin"] }
-tempfile = "3.27.0"
+tempfile.workspace = true
 tokio.workspace = true

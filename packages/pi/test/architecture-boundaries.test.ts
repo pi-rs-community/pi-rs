@@ -5,7 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { parseHostOperation } from "../src/protocol/extension.js";
-import type { UiMultiSelectRequest } from "../src/protocol/ui-frame.js";
+import { presentationSchema } from "../src/protocol/presentation.js";
+import { uiEventSchema, uiSnapshotSchema, type UiMultiSelectRequest } from "../src/protocol/ui-frame.js";
 import { withAgentDir } from "../src/shared/agent-dir.js";
 import { ExtensionUI } from "../src/ui/extension-ui.js";
 import { createInactiveExtensionUI } from "../src/ui/inactive-ui.js";
@@ -307,4 +308,31 @@ test("inactive UI implements multiSelect and ExtensionUI.forContext forwards abo
   const scoped = ui.forContext(controller.signal);
   assert.equal(await scoped.multiSelect(sampleRequest), undefined);
   ui.retire();
+});
+
+test("protocol presentation and ui-frame guards stay zero-zod and reject malformed frames", () => {
+  const graph = loadSourceGraph();
+  for (const mod of ["protocol/presentation.ts", "protocol/ui-frame.ts"]) {
+    const entry = graph.get(mod);
+    assert.ok(entry, `expected ${mod} in source graph`);
+    assert.equal(entry.staticExternal.includes("zod"), false, `${mod} must not import zod`);
+  }
+
+  assert.equal(
+    presentationSchema.safeParse({
+      frame: { kind: "plain" },
+      header: { spans: [{ text: "ok" }] },
+    }).success,
+    true,
+  );
+  assert.equal(
+    presentationSchema.safeParse({ frame: "invalid", header: {} }).success,
+    false,
+  );
+  assert.equal(
+    uiSnapshotSchema.safeParse({ revision: -1 }).success,
+    false,
+  );
+  assert.equal(uiEventSchema.safeParse({ type: "closed" }).success, true);
+  assert.equal(uiEventSchema.safeParse({ type: "viewport" }).success, false);
 });

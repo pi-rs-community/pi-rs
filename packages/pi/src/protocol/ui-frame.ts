@@ -1,5 +1,13 @@
-import { z } from "zod";
-import { presentationPreferencesSchema } from "./presentation.js";
+import {
+  assertOnlyKeys,
+  createGuard,
+  expectBoolean,
+  expectInt,
+  expectRecord,
+  expectString,
+  presentationPreferencesSchema,
+  type PresentationPreferences,
+} from "./presentation.js";
 
 export type UiTone = "default" | "accent" | "muted" | "success" | "warning" | "error";
 export interface UiCompletion { value: string; label: string; description?: string }
@@ -32,72 +40,269 @@ export type UiNode = { id: string } & (
   | { type: "progress"; text: string }
   | { type: "image"; data: string; mimeType: string; alt: string; width: number; height: number }
 );
-const id = z.string().min(1);
-const cells = z.number().int().min(0).max(65535);
-const completions = z.array(z.strictObject({ value: z.string(), label: z.string(), description: z.string().optional() })).default([]);
-const multiSelectOption = z.strictObject({
-  label: z.string(), searchText: z.string(), category: z.string().optional(), detailLines: z.array(z.string()).default([]),
-  readOnly: z.boolean().default(false), sortValues: z.array(z.array(z.string())).default([]),
-});
-const multiSelectAction = z.strictObject({
-  id: z.string(), key: z.string().length(1), label: z.string(), enabled: z.boolean().default(true), confirmation: z.string().optional(),
-});
-export const uiMultiSelectRequestSchema: z.ZodType<UiMultiSelectRequest> = z.strictObject({
-  title: z.string(), options: z.array(multiSelectOption), actions: z.array(multiSelectAction),
-  categories: z.array(z.tuple([z.string(), z.string()])), sortModes: z.array(z.tuple([z.string(), z.boolean()])),
-  initiallySelected: z.array(z.number().int().nonnegative()).default([]), initialQuery: z.string().default(""),
-  initialActiveCategories: z.array(z.string()).default([]), initialSortMode: z.number().int().nonnegative().default(0),
-  summaryLines: z.array(z.string()).default([]),
-}).superRefine((request, context) => {
-  const categories = new Set<string>();
-  for (const [id] of request.categories) {
-    if (!id.trim() || categories.has(id)) context.addIssue({ code: "custom", message: `Invalid or duplicate multi-select category: ${id}` });
-    categories.add(id);
+
+const TONES = new Set<string>(["default", "accent", "muted", "success", "warning", "error"]);
+const RESERVED_MULTI_SELECT_KEYS = new Set([" ", "/", "a", "n", "s", "f"]);
+const APP_ACTIONS = [
+  "clear", "interrupt", "exit", "paste", "copy", "followUp", "dequeue",
+  "newSession", "tree", "fork", "resume",
+  "modelSelect", "modelCycleForward", "modelCycleBackward",
+  "thinkingCycle", "thinkingToggle", "thinkingSave", "toolsExpand",
+] as const;
+const APP_ACTION_SET = new Set<string>(APP_ACTIONS);
+
+const expectCells = (value: unknown, label: string): number => expectInt(value, label, 0, 65535);
+const expectStringArray = (value: unknown, label: string): string[] => {
+  if (!Array.isArray(value)) throw new Error(`Invalid ${label}: expected array`);
+  return value.map((v, i) => expectString(v, `${label}[${i}]`));
+};
+
+function parseCompletions(value: unknown): UiCompletion[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error("Invalid completions");
+  return value.map((item) => {
+    const obj = expectRecord(item, "completion");
+    assertOnlyKeys(obj, new Set(["value", "label", "description"]), "completion");
+    return {
+      value: expectString(obj.value, "completion.value"),
+      label: expectString(obj.label, "completion.label"),
+      ...(obj.description !== undefined ? { description: expectString(obj.description, "completion.description") } : {}),
+    };
+  });
+}
+
+export const uiMultiSelectRequestSchema = createGuard<UiMultiSelectRequest>((value) => {
+  const obj = expectRecord(value, "multiSelectRequest");
+  assertOnlyKeys(
+    obj,
+    new Set([
+      "title", "options", "actions", "categories", "sortModes",
+      "initiallySelected", "initialQuery", "initialActiveCategories", "initialSortMode", "summaryLines",
+    ]),
+    "multiSelectRequest",
+  );
+  if (!Array.isArray(obj.options) || !Array.isArray(obj.actions) || !Array.isArray(obj.categories) || !Array.isArray(obj.sortModes)) {
+    throw new Error("Invalid multiSelectRequest arrays");
   }
-  if (request.initialActiveCategories.some((category) => !categories.has(category))) context.addIssue({ code: "custom", message: "Multi-select initial category is not registered" });
-  if (request.options.some((option) => option.category !== undefined && !categories.has(option.category))) context.addIssue({ code: "custom", message: "Multi-select option category is not registered" });
-  if (request.initiallySelected.some((index) => index >= request.options.length)) context.addIssue({ code: "custom", message: "Multi-select initial selection is out of range" });
-  if ((request.sortModes.length === 0 && request.initialSortMode !== 0) || (request.sortModes.length > 0 && request.initialSortMode >= request.sortModes.length)) context.addIssue({ code: "custom", message: "Multi-select initial sort mode is out of range" });
-  const actionIds = new Set<string>(); const actionKeys = new Set<string>();
-  for (const action of request.actions) {
-    if (!action.id.trim() || actionIds.has(action.id)) context.addIssue({ code: "custom", message: `Invalid or duplicate multi-select action: ${action.id}` });
-    if (actionKeys.has(action.key)) context.addIssue({ code: "custom", message: `Duplicate multi-select action key: ${action.key}` });
-    if ([" ", "/", "a", "n", "s", "f"].includes(action.key)) context.addIssue({ code: "custom", message: `Multi-select action key is reserved by the control: ${action.key}` });
-    actionIds.add(action.id); actionKeys.add(action.key);
+  const categories: [string, string][] = obj.categories.map((pair) => {
+    if (!Array.isArray(pair) || pair.length !== 2) throw new Error("Invalid category tuple");
+    return [expectString(pair[0], "category.id"), expectString(pair[1], "category.label")];
+  });
+  const categorySet = new Set<string>();
+  for (const [cid] of categories) {
+    if (!cid.trim() || categorySet.has(cid)) throw new Error(`Invalid or duplicate multi-select category: ${cid}`);
+    categorySet.add(cid);
   }
-});
-export const uiMultiSelectResponseSchema: z.ZodType<UiMultiSelectResponse> = z.strictObject({
-  selected: z.array(z.number().int().nonnegative()), actionId: z.string(), query: z.string(),
-  activeCategories: z.array(z.string()), sortMode: z.number().int().nonnegative(),
-});
-const node: z.ZodType<UiNode> = z.lazy(() => z.discriminatedUnion("type", [
-  z.strictObject({ id, type: z.literal("text"), text: z.string(), tone: z.enum(["default", "accent", "muted", "success", "warning", "error"]).default("default") }),
-  z.strictObject({ id, type: z.literal("custom"), lines: z.array(z.string()), interactive: z.boolean().default(false), mouse: z.boolean().default(false), instanceId: z.string().default(""), keyRelease: z.boolean().default(false), cursor: z.tuple([cells, cells]).nullish() }),
-  z.strictObject({ id, type: z.literal("markdown"), text: z.string() }),
-  z.strictObject({ id, type: z.literal("link"), text: z.string(), url: z.string() }),
-  z.strictObject({ id, type: z.literal("column"), children: z.array(node), gap: cells.default(0) }),
-  z.strictObject({ id, type: z.literal("row"), children: z.array(node), gap: cells.default(0) }),
-  z.strictObject({ id, type: z.literal("panel"), title: z.string().default(""), child: node }),
-  z.strictObject({ id, type: z.literal("scroll"), child: node, height: cells }),
-  z.strictObject({ id, type: z.literal("spacer"), height: cells.default(1) }),
-  z.strictObject({ id, type: z.literal("select"), options: z.array(z.string()), initialSelected: z.number().int().nonnegative().default(0) }),
-  z.strictObject({ id, type: z.literal("multiSelect"), request: uiMultiSelectRequestSchema }),
-  z.strictObject({ id, type: z.literal("input"), initialValue: z.string().default(""), placeholder: z.string().default(""), completions }),
-  z.strictObject({ id, type: z.literal("editor"), initialValue: z.string().default(""), placeholder: z.string().default(""), height: cells.default(6), completions }),
-  z.strictObject({ id, type: z.literal("button"), text: z.string() }),
-  z.strictObject({ id, type: z.literal("progress"), text: z.string() }),
-  z.strictObject({ id, type: z.literal("image"), data: z.string(), mimeType: z.string(), alt: z.string(), width: cells, height: cells }),
-]));
-export const uiNodeSchema = node.superRefine((root, context) => {
-  const ids = new Set<string>();
-  const visit = (value: UiNode) => {
-    if (ids.has(value.id)) context.addIssue({ code: "custom", message: `Duplicate UI node id: ${value.id}` });
-    ids.add(value.id);
-    if (value.type === "column" || value.type === "row") value.children.forEach(visit);
-    else if (value.type === "panel" || value.type === "scroll") visit(value.child);
+  const options: UiMultiSelectOption[] = obj.options.map((opt) => {
+    const o = expectRecord(opt, "multiSelectOption");
+    assertOnlyKeys(o, new Set(["label", "searchText", "category", "detailLines", "readOnly", "sortValues"]), "multiSelectOption");
+    const category = o.category !== undefined ? expectString(o.category, "option.category") : undefined;
+    if (category !== undefined && !categorySet.has(category)) throw new Error("Multi-select option category is not registered");
+    const sortValues = o.sortValues === undefined
+      ? []
+      : (Array.isArray(o.sortValues) ? o.sortValues.map((sv) => expectStringArray(sv, "sortValues")) : (() => { throw new Error("Invalid sortValues"); })());
+    return {
+      label: expectString(o.label, "option.label"),
+      searchText: expectString(o.searchText, "option.searchText"),
+      ...(category !== undefined ? { category } : {}),
+      detailLines: o.detailLines === undefined ? [] : expectStringArray(o.detailLines, "detailLines"),
+      readOnly: o.readOnly === undefined ? false : expectBoolean(o.readOnly, "option.readOnly"),
+      sortValues,
+    };
+  });
+  const actionIds = new Set<string>();
+  const actionKeys = new Set<string>();
+  const actions: UiMultiSelectAction[] = obj.actions.map((act) => {
+    const a = expectRecord(act, "multiSelectAction");
+    assertOnlyKeys(a, new Set(["id", "key", "label", "enabled", "confirmation"]), "multiSelectAction");
+    const aid = expectString(a.id, "action.id");
+    const key = expectString(a.key, "action.key", 1);
+    if (key.length !== 1) throw new Error("Invalid action.key length");
+    if (!aid.trim() || actionIds.has(aid)) throw new Error(`Invalid or duplicate multi-select action: ${aid}`);
+    if (actionKeys.has(key)) throw new Error(`Duplicate multi-select action key: ${key}`);
+    if (RESERVED_MULTI_SELECT_KEYS.has(key)) throw new Error(`Multi-select action key is reserved by the control: ${key}`);
+    actionIds.add(aid);
+    actionKeys.add(key);
+    return {
+      id: aid,
+      key,
+      label: expectString(a.label, "action.label"),
+      enabled: a.enabled === undefined ? true : expectBoolean(a.enabled, "action.enabled"),
+      ...(a.confirmation !== undefined ? { confirmation: expectString(a.confirmation, "action.confirmation") } : {}),
+    };
+  });
+  const sortModes: [string, boolean][] = obj.sortModes.map((pair) => {
+    if (!Array.isArray(pair) || pair.length !== 2) throw new Error("Invalid sortMode tuple");
+    return [expectString(pair[0], "sortMode.label"), expectBoolean(pair[1], "sortMode.asc")];
+  });
+  const initiallySelected = obj.initiallySelected === undefined
+    ? []
+    : (Array.isArray(obj.initiallySelected)
+      ? obj.initiallySelected.map((idx) => {
+          const n = expectInt(idx, "initiallySelected");
+          if (n >= options.length) throw new Error("Multi-select initial selection is out of range");
+          return n;
+        })
+      : (() => { throw new Error("Invalid initiallySelected"); })());
+  const initialActiveCategories = obj.initialActiveCategories === undefined
+    ? []
+    : expectStringArray(obj.initialActiveCategories, "initialActiveCategories");
+  if (initialActiveCategories.some((c) => !categorySet.has(c))) {
+    throw new Error("Multi-select initial category is not registered");
+  }
+  const initialSortMode = obj.initialSortMode === undefined ? 0 : expectInt(obj.initialSortMode, "initialSortMode");
+  if ((sortModes.length === 0 && initialSortMode !== 0) || (sortModes.length > 0 && initialSortMode >= sortModes.length)) {
+    throw new Error("Multi-select initial sort mode is out of range");
+  }
+  return {
+    title: expectString(obj.title, "multiSelect.title"),
+    options,
+    actions,
+    categories,
+    sortModes,
+    initiallySelected,
+    initialQuery: obj.initialQuery === undefined ? "" : expectString(obj.initialQuery, "initialQuery"),
+    initialActiveCategories,
+    initialSortMode,
+    summaryLines: obj.summaryLines === undefined ? [] : expectStringArray(obj.summaryLines, "summaryLines"),
   };
-  visit(root);
 });
+
+/** Lightweight O(1) structural guard for Rust-originated `UiMultiSelectResponse`. */
+export const uiMultiSelectResponseSchema = createGuard<UiMultiSelectResponse>((value) => {
+  const obj = expectRecord(value, "multiSelectResponse");
+  if (!Array.isArray(obj.selected) || !Array.isArray(obj.activeCategories)) {
+    throw new Error("Invalid multiSelectResponse");
+  }
+  return {
+    selected: obj.selected.map((v) => expectInt(v, "selected")),
+    actionId: expectString(obj.actionId, "actionId"),
+    query: expectString(obj.query, "query"),
+    activeCategories: obj.activeCategories.map((v) => expectString(v, "activeCategory")),
+    sortMode: expectInt(obj.sortMode, "sortMode"),
+  };
+});
+
+function parseUiNodeInner(value: unknown, ids: Set<string>): UiNode {
+  const obj = expectRecord(value, "uiNode");
+  const nodeId = expectString(obj.id, "uiNode.id", 1);
+  if (ids.has(nodeId)) throw new Error(`Duplicate UI node id: ${nodeId}`);
+  ids.add(nodeId);
+  switch (obj.type) {
+    case "text": {
+      assertOnlyKeys(obj, new Set(["id", "type", "text", "tone"]), "uiNode.text");
+      const tone = obj.tone === undefined ? "default" : expectString(obj.tone, "tone");
+      if (!TONES.has(tone)) throw new Error(`Invalid tone: ${tone}`);
+      return { id: nodeId, type: "text", text: expectString(obj.text, "text"), tone: tone as UiTone };
+    }
+    case "custom": {
+      assertOnlyKeys(obj, new Set(["id", "type", "lines", "interactive", "mouse", "instanceId", "keyRelease", "cursor"]), "uiNode.custom");
+      let cursor: [number, number] | null | undefined;
+      if (obj.cursor === null) cursor = null;
+      else if (obj.cursor !== undefined) {
+        if (!Array.isArray(obj.cursor) || obj.cursor.length !== 2) throw new Error("Invalid cursor");
+        cursor = [expectCells(obj.cursor[0], "cursor[0]"), expectCells(obj.cursor[1], "cursor[1]")];
+      }
+      return {
+        id: nodeId,
+        type: "custom",
+        lines: expectStringArray(obj.lines, "custom.lines"),
+        interactive: obj.interactive === undefined ? false : expectBoolean(obj.interactive, "interactive"),
+        mouse: obj.mouse === undefined ? false : expectBoolean(obj.mouse, "mouse"),
+        instanceId: obj.instanceId === undefined ? "" : expectString(obj.instanceId, "instanceId"),
+        keyRelease: obj.keyRelease === undefined ? false : expectBoolean(obj.keyRelease, "keyRelease"),
+        ...(cursor !== undefined ? { cursor } : {}),
+      };
+    }
+    case "markdown":
+      assertOnlyKeys(obj, new Set(["id", "type", "text"]), "uiNode.markdown");
+      return { id: nodeId, type: "markdown", text: expectString(obj.text, "markdown.text") };
+    case "link":
+      assertOnlyKeys(obj, new Set(["id", "type", "text", "url"]), "uiNode.link");
+      return { id: nodeId, type: "link", text: expectString(obj.text, "link.text"), url: expectString(obj.url, "link.url") };
+    case "column":
+    case "row":
+      assertOnlyKeys(obj, new Set(["id", "type", "children", "gap"]), `uiNode.${obj.type}`);
+      if (!Array.isArray(obj.children)) throw new Error("Invalid children");
+      return {
+        id: nodeId,
+        type: obj.type,
+        children: obj.children.map((child) => parseUiNodeInner(child, ids)),
+        gap: obj.gap === undefined ? 0 : expectCells(obj.gap, "gap"),
+      };
+    case "panel":
+      assertOnlyKeys(obj, new Set(["id", "type", "title", "child"]), "uiNode.panel");
+      return {
+        id: nodeId,
+        type: "panel",
+        title: obj.title === undefined ? "" : expectString(obj.title, "panel.title"),
+        child: parseUiNodeInner(obj.child, ids),
+      };
+    case "scroll":
+      assertOnlyKeys(obj, new Set(["id", "type", "child", "height"]), "uiNode.scroll");
+      return {
+        id: nodeId,
+        type: "scroll",
+        child: parseUiNodeInner(obj.child, ids),
+        height: expectCells(obj.height, "scroll.height"),
+      };
+    case "spacer":
+      assertOnlyKeys(obj, new Set(["id", "type", "height"]), "uiNode.spacer");
+      return { id: nodeId, type: "spacer", height: obj.height === undefined ? 1 : expectCells(obj.height, "spacer.height") };
+    case "select":
+      assertOnlyKeys(obj, new Set(["id", "type", "options", "initialSelected"]), "uiNode.select");
+      return {
+        id: nodeId,
+        type: "select",
+        options: expectStringArray(obj.options, "select.options"),
+        initialSelected: obj.initialSelected === undefined ? 0 : expectInt(obj.initialSelected, "initialSelected"),
+      };
+    case "multiSelect":
+      assertOnlyKeys(obj, new Set(["id", "type", "request"]), "uiNode.multiSelect");
+      return { id: nodeId, type: "multiSelect", request: uiMultiSelectRequestSchema.parse(obj.request) };
+    case "input":
+      assertOnlyKeys(obj, new Set(["id", "type", "initialValue", "placeholder", "completions"]), "uiNode.input");
+      return {
+        id: nodeId,
+        type: "input",
+        initialValue: obj.initialValue === undefined ? "" : expectString(obj.initialValue, "initialValue"),
+        placeholder: obj.placeholder === undefined ? "" : expectString(obj.placeholder, "placeholder"),
+        completions: parseCompletions(obj.completions),
+      };
+    case "editor":
+      assertOnlyKeys(obj, new Set(["id", "type", "initialValue", "placeholder", "height", "completions"]), "uiNode.editor");
+      return {
+        id: nodeId,
+        type: "editor",
+        initialValue: obj.initialValue === undefined ? "" : expectString(obj.initialValue, "initialValue"),
+        placeholder: obj.placeholder === undefined ? "" : expectString(obj.placeholder, "placeholder"),
+        height: obj.height === undefined ? 6 : expectCells(obj.height, "editor.height"),
+        completions: parseCompletions(obj.completions),
+      };
+    case "button":
+      assertOnlyKeys(obj, new Set(["id", "type", "text"]), "uiNode.button");
+      return { id: nodeId, type: "button", text: expectString(obj.text, "button.text") };
+    case "progress":
+      assertOnlyKeys(obj, new Set(["id", "type", "text"]), "uiNode.progress");
+      return { id: nodeId, type: "progress", text: expectString(obj.text, "progress.text") };
+    case "image":
+      assertOnlyKeys(obj, new Set(["id", "type", "data", "mimeType", "alt", "width", "height"]), "uiNode.image");
+      return {
+        id: nodeId,
+        type: "image",
+        data: expectString(obj.data, "image.data"),
+        mimeType: expectString(obj.mimeType, "image.mimeType"),
+        alt: expectString(obj.alt, "image.alt"),
+        width: expectCells(obj.width, "image.width"),
+        height: expectCells(obj.height, "image.height"),
+      };
+    default:
+      throw new Error(`Invalid uiNode.type: ${String(obj.type)}`);
+  }
+}
+
+export const uiNodeSchema = createGuard<UiNode>((value) => parseUiNodeInner(value, new Set()));
+
 export type Placement = "header" | "aboveEditor" | "belowEditor" | "footer" | "editor" | "overlay";
 export type UiOverlayPosition = { type: "cells" | "percent"; value: number };
 export type UiOverlayAnchor = "top-left" | "top-center" | "top-right" | "left-center" | "center" | "right-center" | "bottom-left" | "bottom-center" | "bottom-right";
@@ -108,86 +313,290 @@ export interface UiOverlayOptions {
   hidden?: boolean; nonCapturing?: boolean;
 }
 export interface UiRegion { id: string; placement: Placement; root: UiNode; overlay?: UiOverlayOptions }
-export const uiSnapshotSchema = z.object({
-  columns: z.number(), rows: z.number(), editorText: z.string(), toolsExpanded: z.boolean(),
-  isRunning: z.boolean().default(false),
-  transcript: z.array(z.object({ index: z.number().int().nonnegative(), fingerprint: z.string(), payload: z.record(z.string(), z.unknown()) })).default([]),
-  transcriptWidth: z.number().default(0),
-  areas: z.array(z.object({ placement: z.enum(["header", "aboveEditor", "belowEditor", "footer", "editor", "overlay"]), row: z.number(), column: z.number(), width: z.number(), height: z.number() })).default([]),
-  regions: z.array(z.object({ owner: z.string(), regionId: z.string(), focused: z.boolean(), bounds: z.object({ row: cells, col: cells, width: cells, height: cells }).nullable() })).default([]),
-  presentationPreferences: presentationPreferencesSchema.optional(),
+
+export interface UiSnapshot {
+  columns: number;
+  rows: number;
+  editorText: string;
+  toolsExpanded: boolean;
+  isRunning: boolean;
+  transcript: { index: number; fingerprint: string; payload: Record<string, unknown> }[];
+  transcriptWidth: number;
+  areas: { placement: Placement; row: number; column: number; width: number; height: number }[];
+  regions: { owner: string; regionId: string; focused: boolean; bounds: { row: number; col: number; width: number; height: number } | null }[];
+  presentationPreferences?: PresentationPreferences;
+}
+
+/** Lightweight O(1) structural guard for Rust-originated `UiSnapshot` frames. */
+export const uiSnapshotSchema = createGuard<UiSnapshot>((value) => {
+  const obj = expectRecord(value, "uiSnapshot");
+  if (typeof obj.columns !== "number" || typeof obj.rows !== "number") {
+    throw new Error("Invalid uiSnapshot dimensions");
+  }
+  const prefs = obj.presentationPreferences !== undefined
+    ? presentationPreferencesSchema.parse(obj.presentationPreferences)
+    : undefined;
+  return {
+    columns: obj.columns,
+    rows: obj.rows,
+    editorText: expectString(obj.editorText, "uiSnapshot.editorText"),
+    toolsExpanded: expectBoolean(obj.toolsExpanded, "uiSnapshot.toolsExpanded"),
+    isRunning: obj.isRunning === undefined ? false : expectBoolean(obj.isRunning, "uiSnapshot.isRunning"),
+    transcript: Array.isArray(obj.transcript) ? (obj.transcript as UiSnapshot["transcript"]) : [],
+    transcriptWidth: typeof obj.transcriptWidth === "number" ? obj.transcriptWidth : 0,
+    areas: Array.isArray(obj.areas) ? (obj.areas as UiSnapshot["areas"]) : [],
+    regions: Array.isArray(obj.regions) ? (obj.regions as UiSnapshot["regions"]) : [],
+    ...(prefs !== undefined ? { presentationPreferences: prefs } : {}),
+  };
 });
-export type UiSnapshot = z.infer<typeof uiSnapshotSchema>;
-export const uiMouseEventSchema = z.strictObject({
-  type: z.enum(["press", "release", "move", "drag", "click", "wheel"]),
-  button: z.enum(["left", "middle", "right", "none"]),
-  x: z.number().int().min(-2147483648).max(2147483647), y: z.number().int().min(-2147483648).max(2147483647),
-  screenX: cells, screenY: cells, width: cells, height: cells,
-  shift: z.boolean(), alt: z.boolean(), ctrl: z.boolean(),
-  wheelDelta: z.number().int().min(-2147483648).max(2147483647).nullish(),
-  clickCount: z.number().int().min(0).max(255).nullish(),
-});
-export type UiMouseEvent = z.infer<typeof uiMouseEventSchema>;
-export const uiMouseResultSchema = z.strictObject({
-  handled: z.boolean().default(false), capture: z.boolean().default(false), focus: z.boolean().default(false),
-  render: z.boolean().nullish(), target: z.number().int().nonnegative().nullish(), cancelled: z.boolean().default(false),
-});
-export type UiMouseResult = z.infer<typeof uiMouseResultSchema>;
-export const uiInteractionSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("change"), value: z.unknown() }),
-  z.strictObject({ type: z.literal("submit"), value: z.unknown() }),
-  z.strictObject({ type: z.literal("activate") }),
-  z.strictObject({ type: z.literal("cancel") }),
-  z.strictObject({ type: z.literal("shortcut"), key: z.string() }),
-  z.strictObject({ type: z.literal("customInput"), data: z.string() }),
-  z.strictObject({ type: z.literal("customMouse"), id: z.number().int().nonnegative(), instanceId: z.string(), target: z.number().int().nonnegative().nullish(), event: uiMouseEventSchema }),
-]);
-export type UiInteraction = z.infer<typeof uiInteractionSchema>;
-export const uiEventSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("hostResult"), id: z.number(), result: z.string().nullable(), error: z.string().nullable(), snapshot: uiSnapshotSchema }),
-  z.object({ type: z.literal("refresh"), snapshot: uiSnapshotSchema }),
-  z.object({ type: z.literal("interaction"), regionId: z.string(), nodeId: z.string(), revision: z.number().int().nonnegative(), event: uiInteractionSchema, snapshot: uiSnapshotSchema }),
-  z.object({ type: z.literal("closed") }),
-]);
-export type UiEvent = z.infer<typeof uiEventSchema>;
+
+export interface UiMouseEvent {
+  type: "press" | "release" | "move" | "drag" | "click" | "wheel";
+  button: "left" | "middle" | "right" | "none";
+  x: number;
+  y: number;
+  screenX: number;
+  screenY: number;
+  width: number;
+  height: number;
+  shift: boolean;
+  alt: boolean;
+  ctrl: boolean;
+  wheelDelta?: number | null;
+  clickCount?: number | null;
+}
+
+export interface UiMouseResult {
+  handled: boolean;
+  capture: boolean;
+  focus: boolean;
+  render?: boolean | null;
+  target?: number | null;
+  cancelled: boolean;
+}
+
+function parseUiMouseResult(value: unknown): UiMouseResult {
+  const obj = expectRecord(value, "uiMouseResult");
+  assertOnlyKeys(obj, new Set(["handled", "capture", "focus", "render", "target", "cancelled"]), "uiMouseResult");
+  if (obj.render !== undefined && obj.render !== null) expectBoolean(obj.render, "mouseResult.render");
+  if (obj.target !== undefined && obj.target !== null) expectInt(obj.target, "mouseResult.target");
+  return {
+    handled: obj.handled === undefined ? false : expectBoolean(obj.handled, "mouseResult.handled"),
+    capture: obj.capture === undefined ? false : expectBoolean(obj.capture, "mouseResult.capture"),
+    focus: obj.focus === undefined ? false : expectBoolean(obj.focus, "mouseResult.focus"),
+    ...(obj.render !== undefined ? { render: obj.render as boolean | null } : {}),
+    ...(obj.target !== undefined ? { target: obj.target as number | null } : {}),
+    cancelled: obj.cancelled === undefined ? false : expectBoolean(obj.cancelled, "mouseResult.cancelled"),
+  };
+}
+
+export type UiInteraction =
+  | { type: "change"; value?: unknown }
+  | { type: "submit"; value?: unknown }
+  | { type: "activate" }
+  | { type: "cancel" }
+  | { type: "shortcut"; key: string }
+  | { type: "customInput"; data: string }
+  | { type: "customMouse"; id: number; instanceId: string; target?: number | null; event: UiMouseEvent };
+
+export type UiEvent =
+  | { type: "hostResult"; id: number; result: string | null; error: string | null; snapshot: UiSnapshot }
+  | { type: "refresh"; snapshot: UiSnapshot }
+  | { type: "interaction"; regionId: string; nodeId: string; revision: number; event: UiInteraction; snapshot: UiSnapshot }
+  | { type: "closed" };
 export type UiComponentEvent = Extract<UiEvent, { type: "interaction" }>;
 
-const uiSurfaceCommandSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("wake") }),
-  z.strictObject({ type: z.literal("close") }),
-  z.strictObject({ type: z.literal("focus"), regionId: z.string(), nodeId: z.string() }),
-  z.strictObject({ type: z.literal("unfocus"), regionId: z.string(), target: z.discriminatedUnion("type", [
-    z.strictObject({ type: z.literal("app") }),
-    z.strictObject({ type: z.literal("region"), regionId: z.string() }),
-  ]).nullish() }),
-  z.strictObject({ type: z.literal("mouseResult"), id: z.number().int().nonnegative(), result: uiMouseResultSchema }),
-]);
-const uiAppActionSchema = z.enum([
-  "clear", "interrupt", "exit", "paste", "copy", "followUp", "dequeue",
-  "newSession", "tree", "fork", "resume",
-  "modelSelect", "modelCycleForward", "modelCycleBackward",
-  "thinkingCycle", "thinkingToggle", "thinkingSave", "toolsExpand",
-]);
-export type UiAppAction = z.infer<typeof uiAppActionSchema>;
-const uiProductCommandSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("appAction"), action: uiAppActionSchema }),
-  z.strictObject({ type: z.literal("editorText"), text: z.string(), append: z.boolean() }),
-  z.strictObject({ type: z.literal("toolsExpanded"), expanded: z.boolean() }),
-  z.strictObject({ type: z.literal("title"), title: z.string() }),
-  z.strictObject({ type: z.literal("theme"), name: z.string() }),
-  z.strictObject({ type: z.literal("progress"), active: z.boolean() }),
-  z.strictObject({ type: z.literal("programStatus"), state: z.string(), text: z.string().nullish(), progress: z.number().int().min(0).max(255).nullish() }),
-  z.strictObject({ type: z.literal("submit"), text: z.string() }),
-]);
-const uiHostOperationSchema = z.discriminatedUnion("type", [
-  z.strictObject({ type: z.literal("clipboard"), text: z.string() }),
-  z.strictObject({ type: z.literal("externalEditor"), text: z.string(), command: z.string().nullish() }),
-  z.strictObject({ type: z.literal("suspend") }),
-]);
-export const uiCommandSchema = z.discriminatedUnion("channel", [
-  z.strictObject({ channel: z.literal("surface"), command: uiSurfaceCommandSchema }),
-  z.strictObject({ channel: z.literal("product"), command: uiProductCommandSchema }),
-  z.strictObject({ channel: z.literal("host"), command: z.strictObject({ id: z.number().int().nonnegative(), operation: uiHostOperationSchema }) }),
-]);
-export type UiHostOperation = z.infer<typeof uiHostOperationSchema>;
-export type UiCommand = z.infer<typeof uiCommandSchema>;
+/** Lightweight O(1) structural guard for Rust-originated `UiEvent` frames. */
+export const uiEventSchema = createGuard<UiEvent>((value) => {
+  const obj = expectRecord(value, "uiEvent");
+  switch (obj.type) {
+    case "closed":
+      return { type: "closed" };
+    case "refresh":
+      return { type: "refresh", snapshot: uiSnapshotSchema.parse(obj.snapshot) };
+    case "hostResult":
+      if (typeof obj.id !== "number") throw new Error("Invalid hostResult.id");
+      if (obj.result !== null && typeof obj.result !== "string") throw new Error("Invalid hostResult.result");
+      if (obj.error !== null && typeof obj.error !== "string") throw new Error("Invalid hostResult.error");
+      return {
+        type: "hostResult",
+        id: obj.id,
+        result: obj.result,
+        error: obj.error,
+        snapshot: uiSnapshotSchema.parse(obj.snapshot),
+      };
+    case "interaction": {
+      const inner = expectRecord(obj.event, "uiInteraction");
+      if (typeof inner.type !== "string") throw new Error("Invalid uiInteraction.type");
+      return {
+        type: "interaction",
+        regionId: expectString(obj.regionId, "interaction.regionId"),
+        nodeId: expectString(obj.nodeId, "interaction.nodeId"),
+        revision: expectInt(obj.revision, "interaction.revision"),
+        event: inner as UiInteraction,
+        snapshot: uiSnapshotSchema.parse(obj.snapshot),
+      };
+    }
+    default:
+      throw new Error(`Invalid uiEvent.type: ${String(obj.type)}`);
+  }
+});
+
+export type UiAppAction = (typeof APP_ACTIONS)[number];
+export type UiHostOperation =
+  | { type: "clipboard"; text: string }
+  | { type: "externalEditor"; text: string; command?: string | null }
+  | { type: "suspend" };
+
+export type UiCommand =
+  | {
+      channel: "surface";
+      command:
+        | { type: "wake" }
+        | { type: "close" }
+        | { type: "focus"; regionId: string; nodeId: string }
+        | { type: "unfocus"; regionId: string; target?: { type: "app" } | { type: "region"; regionId: string } | null }
+        | { type: "mouseResult"; id: number; result: UiMouseResult };
+    }
+  | {
+      channel: "product";
+      command:
+        | { type: "appAction"; action: UiAppAction }
+        | { type: "editorText"; text: string; append: boolean }
+        | { type: "toolsExpanded"; expanded: boolean }
+        | { type: "title"; title: string }
+        | { type: "theme"; name: string }
+        | { type: "progress"; active: boolean }
+        | { type: "programStatus"; state: string; text?: string | null; progress?: number | null }
+        | { type: "submit"; text: string };
+    }
+  | { channel: "host"; command: { id: number; operation: UiHostOperation } };
+
+function parseHostOperation(value: unknown): UiHostOperation {
+  const op = expectRecord(value, "uiHostOperation");
+  switch (op.type) {
+    case "clipboard":
+      assertOnlyKeys(op, new Set(["type", "text"]), "hostOperation.clipboard");
+      return { type: "clipboard", text: expectString(op.text, "clipboard.text") };
+    case "externalEditor":
+      assertOnlyKeys(op, new Set(["type", "text", "command"]), "hostOperation.externalEditor");
+      if (op.command !== undefined && op.command !== null) expectString(op.command, "externalEditor.command");
+      return {
+        type: "externalEditor",
+        text: expectString(op.text, "externalEditor.text"),
+        ...(op.command !== undefined ? { command: op.command as string | null } : {}),
+      };
+    case "suspend":
+      assertOnlyKeys(op, new Set(["type"]), "hostOperation.suspend");
+      return { type: "suspend" };
+    default:
+      throw new Error(`Invalid hostOperation.type: ${String(op.type)}`);
+  }
+}
+
+export const uiCommandSchema = createGuard<UiCommand>((value) => {
+  const env = expectRecord(value, "uiCommand");
+  assertOnlyKeys(env, new Set(["channel", "command"]), "uiCommand");
+  const cmd = expectRecord(env.command, "uiCommand.command");
+  if (env.channel === "surface") {
+    switch (cmd.type) {
+      case "wake":
+      case "close":
+        assertOnlyKeys(cmd, new Set(["type"]), `surface.${cmd.type}`);
+        return { channel: "surface", command: { type: cmd.type } };
+      case "focus":
+        assertOnlyKeys(cmd, new Set(["type", "regionId", "nodeId"]), "surface.focus");
+        return {
+          channel: "surface",
+          command: { type: "focus", regionId: expectString(cmd.regionId, "regionId"), nodeId: expectString(cmd.nodeId, "nodeId") },
+        };
+      case "unfocus": {
+        assertOnlyKeys(cmd, new Set(["type", "regionId", "target"]), "surface.unfocus");
+        let target: { type: "app" } | { type: "region"; regionId: string } | null | undefined;
+        if (cmd.target === null) target = null;
+        else if (cmd.target !== undefined) {
+          const t = expectRecord(cmd.target, "unfocus.target");
+          if (t.type === "app") {
+            assertOnlyKeys(t, new Set(["type"]), "unfocus.target.app");
+            target = { type: "app" };
+          } else if (t.type === "region") {
+            assertOnlyKeys(t, new Set(["type", "regionId"]), "unfocus.target.region");
+            target = { type: "region", regionId: expectString(t.regionId, "target.regionId") };
+          } else {
+            throw new Error(`Invalid unfocus target: ${String(t.type)}`);
+          }
+        }
+        return {
+          channel: "surface",
+          command: {
+            type: "unfocus",
+            regionId: expectString(cmd.regionId, "regionId"),
+            ...(target !== undefined ? { target } : {}),
+          },
+        };
+      }
+      case "mouseResult":
+        assertOnlyKeys(cmd, new Set(["type", "id", "result"]), "surface.mouseResult");
+        return {
+          channel: "surface",
+          command: { type: "mouseResult", id: expectInt(cmd.id, "mouseResult.id"), result: parseUiMouseResult(cmd.result) },
+        };
+      default:
+        throw new Error(`Invalid surface command: ${String(cmd.type)}`);
+    }
+  }
+  if (env.channel === "product") {
+    switch (cmd.type) {
+      case "appAction": {
+        assertOnlyKeys(cmd, new Set(["type", "action"]), "product.appAction");
+        const action = expectString(cmd.action, "appAction.action");
+        if (!APP_ACTION_SET.has(action)) throw new Error(`Invalid appAction: ${action}`);
+        return { channel: "product", command: { type: "appAction", action: action as UiAppAction } };
+      }
+      case "editorText":
+        assertOnlyKeys(cmd, new Set(["type", "text", "append"]), "product.editorText");
+        return {
+          channel: "product",
+          command: { type: "editorText", text: expectString(cmd.text, "text"), append: expectBoolean(cmd.append, "append") },
+        };
+      case "toolsExpanded":
+        assertOnlyKeys(cmd, new Set(["type", "expanded"]), "product.toolsExpanded");
+        return { channel: "product", command: { type: "toolsExpanded", expanded: expectBoolean(cmd.expanded, "expanded") } };
+      case "title":
+        assertOnlyKeys(cmd, new Set(["type", "title"]), "product.title");
+        return { channel: "product", command: { type: "title", title: expectString(cmd.title, "title") } };
+      case "theme":
+        assertOnlyKeys(cmd, new Set(["type", "name"]), "product.theme");
+        return { channel: "product", command: { type: "theme", name: expectString(cmd.name, "name") } };
+      case "progress":
+        assertOnlyKeys(cmd, new Set(["type", "active"]), "product.progress");
+        return { channel: "product", command: { type: "progress", active: expectBoolean(cmd.active, "active") } };
+      case "programStatus":
+        assertOnlyKeys(cmd, new Set(["type", "state", "text", "progress"]), "product.programStatus");
+        if (cmd.text !== undefined && cmd.text !== null) expectString(cmd.text, "programStatus.text");
+        if (cmd.progress !== undefined && cmd.progress !== null) expectInt(cmd.progress, "programStatus.progress", 0, 255);
+        return {
+          channel: "product",
+          command: {
+            type: "programStatus",
+            state: expectString(cmd.state, "programStatus.state"),
+            ...(cmd.text !== undefined ? { text: cmd.text as string | null } : {}),
+            ...(cmd.progress !== undefined ? { progress: cmd.progress as number | null } : {}),
+          },
+        };
+      case "submit":
+        assertOnlyKeys(cmd, new Set(["type", "text"]), "product.submit");
+        return { channel: "product", command: { type: "submit", text: expectString(cmd.text, "submit.text") } };
+      default:
+        throw new Error(`Invalid product command: ${String(cmd.type)}`);
+    }
+  }
+  if (env.channel === "host") {
+    assertOnlyKeys(cmd, new Set(["id", "operation"]), "host.command");
+    return {
+      channel: "host",
+      command: { id: expectInt(cmd.id, "host.id"), operation: parseHostOperation(cmd.operation) },
+    };
+  }
+  throw new Error(`Invalid uiCommand.channel: ${String(env.channel)}`);
+});

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use parking_lot::Mutex;
 use pi_agent::PiRuntime;
 use pi_core::{AbortHandle, AbortSignal, ModelSelection};
 use serde_json::value::RawValue;
@@ -119,8 +120,8 @@ pub(crate) struct SessionSlot {
 pub(crate) struct SessionSlotInner {
     current: watch::Sender<Arc<Generation>>,
     ring: Arc<crate::EventRingBuffer>,
-    runtime_scope: std::sync::Mutex<Arc<LiveRuntimeScope>>,
-    persistence: std::sync::Mutex<SessionPersistenceSnapshot>,
+    runtime_scope: Mutex<Arc<LiveRuntimeScope>>,
+    persistence: Mutex<SessionPersistenceSnapshot>,
     owner_latch: Option<Arc<ManagedOwnerLatch>>,
     stop: Arc<SessionStop>,
     state: Arc<SessionSlotState>,
@@ -131,10 +132,7 @@ pub(crate) struct SessionSlotInner {
 
 impl Drop for SessionSlotInner {
     fn drop(&mut self) {
-        self.runtime_scope
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .close();
+        self.runtime_scope.lock().close();
     }
 }
 
@@ -143,7 +141,7 @@ pub(super) struct SessionSlotState {
     pub(super) epoch: AtomicU64,
     submission_abort_epoch: Arc<AtomicU64>,
     pub(super) closed: AtomicBool,
-    replacement: std::sync::Mutex<ReplacementCancellationState>,
+    replacement: Mutex<ReplacementCancellationState>,
 }
 
 #[derive(Default)]
@@ -167,11 +165,7 @@ impl ReplacementCancellation {
 
 impl Drop for ReplacementCancellation {
     fn drop(&mut self) {
-        let mut replacement = self
-            .state
-            .replacement
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut replacement = self.state.replacement.lock();
         if replacement
             .active
             .as_ref()
@@ -528,8 +522,8 @@ impl SessionSlot {
             inner: Arc::new(SessionSlotInner {
                 current,
                 ring,
-                runtime_scope: std::sync::Mutex::new(runtime_scope),
-                persistence: std::sync::Mutex::new(persistence),
+                runtime_scope: Mutex::new(runtime_scope),
+                persistence: Mutex::new(persistence),
                 stop: owner_latch
                     .as_ref()
                     .map_or_else(Arc::default, |latch| Arc::clone(&latch.stop)),
@@ -559,11 +553,7 @@ impl SessionSlot {
     }
 
     pub(crate) fn persistence_snapshot(&self) -> SessionPersistenceSnapshot {
-        self.inner
-            .persistence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.inner.persistence.lock().clone()
     }
 
     #[cfg(test)]
@@ -605,13 +595,7 @@ impl SessionSlot {
     }
 
     fn runtime_scope_handle(&self) -> Arc<LiveRuntimeScope> {
-        Arc::clone(
-            &self
-                .inner
-                .runtime_scope
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        Arc::clone(&self.inner.runtime_scope.lock())
     }
 
     fn require_factory(&self) -> Result<&dyn SessionGenerationFactory, SessionError> {
@@ -635,12 +619,7 @@ impl SessionSlot {
     pub(super) fn begin_managed_replacement(
         &self,
     ) -> Result<ReplacementCancellation, SessionError> {
-        let mut replacement = self
-            .inner
-            .state
-            .replacement
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut replacement = self.inner.state.replacement.lock();
         if replacement.closing || self.inner.state.closed.load(Ordering::Acquire) {
             return Err(SessionError::Closed);
         }
@@ -656,12 +635,7 @@ impl SessionSlot {
     }
 
     pub(super) fn request_close(&self) {
-        let mut replacement = self
-            .inner
-            .state
-            .replacement
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut replacement = self.inner.state.replacement.lock();
         replacement.closing = true;
         if let Some((_, abort)) = &replacement.active {
             abort.abort();
@@ -675,16 +649,8 @@ impl SessionSlot {
         persistence: SessionPersistenceSnapshot,
     ) {
         self.inner.current.send_modify(|current| {
-            *self
-                .inner
-                .runtime_scope
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&runtime_scope);
-            *self
-                .inner
-                .persistence
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = persistence;
+            *self.inner.runtime_scope.lock() = Arc::clone(&runtime_scope);
+            *self.inner.persistence.lock() = persistence;
             *current = Arc::clone(&next);
             let next_epoch = self.inner.state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
             next.events.adopt_shared_ring(

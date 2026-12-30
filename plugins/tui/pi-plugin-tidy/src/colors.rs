@@ -180,11 +180,11 @@ pub fn format_message_time(timestamp_ms: i64, format: &str, now_ms: i64) -> Stri
         return String::new();
     };
     let sys_tz = TimeZone::system();
-    let local = ts.to_zoned(sys_tz.clone());
+    let local = ts.to_zoned_datetime(sys_tz.clone());
     if format.trim() == "auto" || format.trim().is_empty() {
         let clock = format!("{:02}:{:02}", local.hour(), local.minute());
         if let Ok(now_ts) = Timestamp::from_millisecond(now_ms) {
-            let now_local = now_ts.to_zoned(sys_tz);
+            let now_local = now_ts.to_zoned_datetime(sys_tz);
             if local.date() == now_local.date() {
                 return clock;
             }

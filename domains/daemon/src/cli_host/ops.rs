@@ -2109,7 +2109,7 @@ mod tests {
 
         // Budget at 85% of $100 active cycle covering today.
         let today = jiff::Timestamp::now()
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .date();
         let start = today.strftime("%Y-%m-%d").to_string();
         let end = today
@@ -2411,7 +2411,7 @@ mod tests {
 
         // Active budget.json without budget.db yet must NOT create budget.db or daemon/.
         let today = jiff::Timestamp::now()
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .date();
         write_0600_file(
             &fresh_agent.join("budget.json"),

@@ -97,8 +97,8 @@ jobs:
         with:
           tool: cargo-deny
 
-      - name: Check dependency bans
-        run: cargo deny --locked check bans
+      - name: Check dependency advisories, bans, licenses, and sources
+        run: cargo deny --locked check advisories bans licenses sources
 
       - name: Check formatting
         run: cargo fmt --all -- --check

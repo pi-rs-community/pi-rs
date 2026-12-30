@@ -3056,7 +3056,7 @@ dependencies = [
 
 [[package]]
 name = "pi-agent"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "pi-channel-sdk"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi-core",
@@ -3165,7 +3165,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
@@ -3298,11 +3297,11 @@ dependencies = [
 
 [[package]]
 name = "pi-core"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "globset",
  "indexmap 2.15.0",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "serde",
  "serde_json",
  "serde_stacker",
@@ -3319,7 +3318,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "futures",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "notify",
  "pi",
  "pi-agent",
@@ -3385,10 +3384,10 @@ dependencies = [
 
 [[package]]
 name = "pi-daemon-store"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "pi-agent",
  "pi-channel-sdk",
  "pi-core",
@@ -3517,7 +3516,7 @@ dependencies = [
  "futures",
  "http",
  "indexmap 2.15.0",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "memchr",
  "oauth2",
  "pi-core",
@@ -3570,7 +3569,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "futures",
@@ -3585,14 +3584,14 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-abi"
-version = "0.1.0"
+version = "1.0.6"
 
 [[package]]
 name = "pi-plugin-budget"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "pi-agent",
  "pi-core",
  "pi-plugin",
@@ -3634,7 +3633,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-feishu"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3661,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-manager"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -3722,7 +3721,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "futures",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "pi-agent",
  "pi-core",
  "pi-plugin",
@@ -3746,7 +3745,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-prompts"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi-agent",
@@ -3760,10 +3759,10 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-schedule"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "pi-agent",
  "pi-core",
  "pi-plugin",
@@ -3782,10 +3781,10 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-session-search"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "pi-core",
  "pi-plugin",
  "pi-session-core",
@@ -3800,7 +3799,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-session-transfer"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi-agent",
@@ -3820,7 +3819,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-skills"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "ignore",
@@ -3855,7 +3854,7 @@ dependencies = [
 
 [[package]]
 name = "pi-plugin-subagents"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "futures",
@@ -3881,7 +3880,7 @@ name = "pi-plugin-tidy"
 version = "1.0.6"
 dependencies = [
  "async-trait",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "pi-core",
  "pi-markdown",
  "pi-plugin",
@@ -3960,7 +3959,7 @@ dependencies = [
 
 [[package]]
 name = "pi-provider-core"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "aho-corasick",
  "async-stream",
@@ -3988,7 +3987,7 @@ name = "pi-rpc"
 version = "1.0.6"
 dependencies = [
  "async-trait",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "parking_lot",
  "pi-agent",
  "pi-core",
@@ -4011,7 +4010,7 @@ dependencies = [
 
 [[package]]
 name = "pi-session"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4039,7 +4038,7 @@ dependencies = [
 
 [[package]]
 name = "pi-session-core"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "pi-core",
@@ -4082,7 +4081,7 @@ dependencies = [
 
 [[package]]
 name = "pi-shell"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "nix 0.32.0",
@@ -4094,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "pi-telemetry"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -4104,7 +4103,7 @@ dependencies = [
 
 [[package]]
 name = "pi-test-support"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "async-trait",
  "futures",
@@ -4182,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "pi-tui-sdk"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "futures",
  "pi-core",
@@ -4227,7 +4226,7 @@ dependencies = [
  "gcp_auth",
  "hex",
  "hmac",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "percent-encoding",
  "pi-core",
  "pi-plugin",
@@ -4249,7 +4248,7 @@ dependencies = [
  "base64 0.23.1",
  "dotenvy",
  "futures",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "pi-agent",
  "pi-core",
  "pi-plugin",
@@ -4268,7 +4267,7 @@ dependencies = [
 
 [[package]]
 name = "pi-workspace"
-version = "0.1.0"
+version = "1.0.6"
 dependencies = [
  "pi-core",
  "pi-plugin",

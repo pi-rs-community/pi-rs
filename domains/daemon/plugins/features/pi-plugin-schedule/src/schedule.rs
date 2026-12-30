@@ -196,7 +196,7 @@ impl PosixCron {
     fn next_after_ms(&self, tz: &TimeZone, now_ms: i64) -> Result<i64> {
         let now_ts = Timestamp::from_millisecond(now_ms)
             .map_err(|_| Error::Invalid("timestamp out of range".into()))?;
-        let now_date = now_ts.to_zoned(tz.clone()).date();
+        let now_date = now_ts.to_zoned_datetime(tz.clone()).date();
         // Start one civil day earlier so negative-offset midnight DST folds cannot be missed.
         let mut date = now_date.yesterday().unwrap_or(now_date);
         let mut best_ms: Option<i64> = None;
@@ -265,7 +265,7 @@ impl PosixCron {
     }
 
     #[cfg(test)]
-    fn matches_zoned(&self, zoned: &jiff::Zoned) -> bool {
+    fn matches_zoned(&self, zoned: &jiff::ZonedDateTime) -> bool {
         zoned.second() == 0
             && (self.minutes & (1_u64 << (zoned.minute() as u8))) != 0
             && (self.hours & (1_u32 << (zoned.hour() as u8))) != 0
@@ -538,7 +538,7 @@ mod tests {
             let tz = parse_iana_timezone(tz_name).unwrap();
             let next_ms = cron.next_after_ms(&tz, base_ms).unwrap();
             prop_assert!(next_ms > base_ms, "next_ms ({next_ms}) must exceed base_ms ({base_ms}) for `{expr}`");
-            let zoned = Timestamp::from_millisecond(next_ms).unwrap().to_zoned(tz);
+            let zoned = Timestamp::from_millisecond(next_ms).unwrap().to_zoned_datetime(tz);
             prop_assert_eq!(zoned.second(), 0);
             prop_assert!(cron.matches_zoned(&zoned), "next zoned instant {zoned} did not match `{expr}`");
         }
