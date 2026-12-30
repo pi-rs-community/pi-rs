@@ -100,8 +100,7 @@ accidental complexity:
 
 ### Sessions
 
-- Preserve the Pi v4 JSONL schema, shared mutation sequence, tree/lane semantics, and provider
-  projection rules. Unknown agent-message wire extensions must survive replay.
+- `<agent_dir>/sessions.db` (`pi-session-store` `sqlite` WAL mode with writer leases and lazy one-time legacy `.jsonl` auto-import) is the primary local session repository, while preserving the Pi v4 JSONL schema, shared mutation sequence, tree/lane semantics, import/export fidelity, and provider projection rules. Unknown agent-message wire extensions must survive replay.
 - A new `Session` exists in memory immediately, and its journal materializes on the first
   user or assistant message (`message_end`). Quit-before-prompt and shell-only use leave no resume
   entry. Reloading an unsaved session reuses its in-memory `SessionStore`; an unsaved session cannot be forked.
@@ -133,8 +132,9 @@ accidental complexity:
   do not introduce a `readable_roots` sandbox as part of project trust.
 - The reducer reconstructs interrupted session state, but full operation replay/recovery execution
   orchestration is still separate from the live runtime.
-- Native plugin packaging is local and version-locked; signed content-addressed installation and a
-  remote registry are not implemented.
+- Native plugin release manifests and install intents support optional pinned SHA-256 and Ed25519
+  signature verification over HTTPS-enforced redirects, while a hosted remote registry and automatic
+  update/rollback remain out of scope.
 
 ## Change workflow (Spec & ADR-first)
 
@@ -154,10 +154,13 @@ accidental complexity:
 
    - **Iteration:** run the smallest regression that exercises the edited interface, plus a targeted
      `cargo check -p <package>` when compilation coverage is useful. Keep this loop fast.
-   - **Default completion (and feature/intermediate commits):** run affected-package tests and
-     targeted Clippy for changed Rust packages, then `cargo fmt --all -- --check` and
-     `git diff --check`. If `packages/pi` changed, run its typecheck and relevant Node tests. Add
-     native-bridge or PTY checks only when the Node/NAPI or terminal UI seam changed.
+   - **Default completion (and feature/intermediate commits):** run affected-package tests (for
+     example `cargo test -p pi-cli` for CLI/product-TUI unit suites, `cargo test -p pi-tui-runtime`
+     for pure TUI runtime unit suites, and `cargo test -p pi-cli-integration-tests` for cross-binary
+     launcher/daemon/mux integration suites) and targeted Clippy for changed Rust packages, then
+     `cargo fmt --all -- --check` and `git diff --check`. If `packages/pi` changed, run its typecheck
+     and relevant Node tests. Add native-bridge or PTY checks only when the Node/NAPI or terminal UI
+     seam changed.
    - **Documentation only:** use `git diff --check` plus relevant link/path or generated-doc checks. Rust
      tests are not required unless the documentation change accompanies executable behavior.
    - **Main branch / PR / merge / broad impact:** before a requested commit/push/merge directly on

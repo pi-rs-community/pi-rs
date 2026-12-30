@@ -29,14 +29,13 @@ Frontends & Binaries
         │
         ▼
 Product Domains
-  domains/coding (pi-coding: workspace, settings, WorkspaceGenerationCache, coding tools)
-  domains/daemon (pi-daemon: daemon store, channel SDK, Feishu/gateway/WSS attach)
-  domains/eval   (pi-eval: offline & SWE-bench evaluation harness)
+  domains/coding (pi-coding: workspace, settings, WorkspaceGenerationCache, coding tools, mux)
+  domains/daemon (pi-daemon: state.db store, channel SDK, Feishu/schedule/gateway/WSS attach)
         │
         ▼
-Shared TUI & Protocol Layers
+Shared TUI, Evaluation & Protocol Layers
   crates/pi-tui-runtime, crates/pi-tui-kit, crates/pi-markdown, crates/pi-tui-sdk
-  crates/pi-rpc (v2 framing), crates/pi-acp, crates/pi-mcp
+  crates/pi-rpc (v2 framing), crates/pi-acp, crates/pi-mcp, crates/pi-eval
         │
         ▼
 Plugin Ecosystem & Hosts
@@ -79,9 +78,9 @@ Core Platform & Session Spine
 6. **Modular First-Class Memory & Lazy Skills:** Both Wiki (default) and slimmed Hermes (`hermes`
    feature, `<= 6k` prod LOC, zero `rusqlite`) live in `pi-plugin-memory`, sharing the `RegexSet`
    `MemorySecurityScanner` and orthogonal `pi-plugin-session-search` (SQLite FTS5 indexing only
-   `SessionExecutionOrigin::User` entries). `pi-plugin-skills` reads only the 4 KiB frontmatter
-   prefix at discovery, lazy-loads Markdown bodies on demand, and shares `WorkspaceGenerationCache`
-   with `ProductSessionFactory`.
+   top-level non-isolated sessions where `isolated_parent_key IS NULL`). `pi-plugin-skills` reads
+   only the 4 KiB frontmatter prefix at discovery, lazy-loads Markdown bodies on demand, and shares
+   `WorkspaceGenerationCache` with `ProductSessionFactory`.
 
 ## Quality & Verification Gates
 

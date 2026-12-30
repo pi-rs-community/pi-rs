@@ -68,9 +68,11 @@ install `pi-rs` in `~/.local/bin`, and point the installed `pi` command at those
 Pass `--reuse` to skip compilation and reuse existing local build outputs, or `--prebuilt [version]`
 to install a published `@pi-rs/cli` release from npm without a local Rust build.
 
-The standalone Rust adapter does not embed a JavaScript VM; when JavaScript extension configuration
-is active it exits with an actionable launcher error rather than silently omitting extensions. Use
-`cargo run -p pi-cli -- --no-extensions` for an intentional native-only run.
+The standalone Rust binary runs 100% natively without booting Node.js when no JavaScript/TypeScript
+extensions are configured (`javascript_host_required() == false`). When JavaScript extensions are
+active, native `pi` automatically hands off via `exec` into Node + `packages/pi` (`PI_JS_HOST_BIN` /
+sibling `@pi-rs/cli`), exiting with an actionable launcher error only if no Node host is installed.
+Use `cargo run -p pi-cli -- --no-extensions` for an intentional native-only run that ignores configured JS extensions.
 
 ## First use
 
@@ -428,7 +430,7 @@ pi plugin remove <plugin-id>
 
 Pass `-l` to plugin-management commands to operate on the trusted project's `.pi` configuration
 instead of the global agent directory. Repository contributors can find the native author API in
-`crates/pi-plugin/docs/native.md` and package and registry formats in
+`crates/pi-plugin-manager/docs/native.md` and package and registry formats in
 `crates/pi-plugin-manager/README.md`.
 
 ## Development
@@ -521,14 +523,13 @@ cd packages/pi && npm ci && cd ../..
 Target builds produce a standalone archive, a platform NAPI binding, and SHA-256 checksums under
 `dist/release/`. The target must match the current native host, for example
 `aarch64-apple-darwin` on Apple Silicon or `x86_64-unknown-linux-gnu` on x64 glibc Linux. On macOS
-or Linux, install a standalone archive with:
+or Linux, install the local workspace launcher and native binding (or `--prebuilt` npm release) with:
 
 ```bash
-./scripts/install-package.sh
+./scripts/install-local-pi.sh
 
-# Or choose an exact archive and destination
-INSTALL_DIR=/usr/local/bin ./scripts/install-package.sh \
-  dist/release/pi-<version>-<rust-target>.tar.gz
+# Or include the opt-in background daemon binary
+INSTALL_DIR=~/.local/bin ./scripts/install-local-pi.sh --with-daemon
 ```
 
 The npm release uses a small `@pi-rs/cli` root package plus exact-version native platform packages.

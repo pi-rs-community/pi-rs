@@ -533,39 +533,33 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 
 | 目录                                       | 职责                                                                         |
 | ------------------------------------------ | ---------------------------------------------------------------------------- |
-| `apps/pi-cli`                              | CLI、TUI 和终端生命周期 Adapter                                              |
-| `crates/pi`                                | 单入口 Rig 风格纯可编程 SDK（`providers::*`、`#[pi::tool]`、`Agent`、`AgentHarness`） |
-| `crates/pi-provider`                       | 厂商无关 HTTP/SSE 传输层、`CredentialRepository` 与单飞 OAuth 刷新           |
-| `plugins/providers/pi-provider-catalog`    | 领域无关的内置 LLM 模型目录、可编程路由、目录刷新与鉴权探测                  |
-| `crates/pi-mcp`                            | 领域无关的 MCP 协议、传输层、OAuth、配置、连接监督与 `McpToolSet` 工具投影   |
-| `plugins/features/pi-plugin-mcp`           | 第一方 MCP 插件（`McpLibrary`、`/mcp`）、会话级连接池监督与动态挂载覆盖      |
-| `plugins/features/pi-plugin-tool-images`   | 工具返回图片的多模态格式转换与模型规格缩放                                   |
-| `domains/coding`                           | Coding 默认配置、项目资源、工具与产品 generation 装配                        |
-| `crates/pi-eval`                           | 通用评测执行、评分、产物和对比报告                                           |
-| `apps/pi-eval`                             | Coding 评测配置、CLI、用例目录与结果展示                                     |
-| `crates/pi/examples/order_agent.rs`        | 使用通用 SDK 的确定性订单查询示例                                            |
-| `crates/pi-plugin`                         | 统一 Plugin 接口、准备、强类型 context、generation driver 与可选 native 导出 |
-| `crates/pi-core`                           | 消息、模型、工具数据与会话共享 wire 类型                                     |
-| `crates/pi-media`                          | 共享图片校验、缩放和格式转换                                                 |
-| `crates/pi-agent`                          | Agent façade、agent loop、stream assembly 和工具调度                         |
-| `crates/pi-runtime`                        | generation 构建、prompt 装配和原子 reload                                    |
-| `crates/pi-session`                        | Pi v4 JSONL、树/分支、压缩、恢复 reducer 和 session runtime                  |
-| `crates/pi-rpc`                            | Pi JSON 投影与 stdin/stdout RPC                                              |
-| `crates/pi-acp`                            | ACP stable-v1 会话适配器                                                     |
-| `plugins/features/pi-plugin-mcp`           | MCP 客户端与工具、本地配置管理和 `/mcp` 命令                                 |
-| `crates/pi-telemetry`                      | 强类型 Provider/harness span schema 与 sink adapter                          |
-| `crates/pi-provider`                       | Provider-neutral HTTP transport 与 SSE                                       |
-| `domains/coding/src/prompt`                | Coding 内部的系统 prompt 组装与项目上下文发现                                |
-| `domains/coding/settings`                  | 独立的 Coding 设置格式与持久化 crate（`pi-settings`）                        |
-| `apps/pi-cli/src/markdown`                 | TUI 所有的 Markdown 解析、streaming mend、语法高亮和 Ratatui 渲染            |
-| `crates/pi-plugin-macros`                  | 静态与 native 插件过程宏                                                     |
-| `crates/pi-plugin-manager`                 | Native 加载、安装与同步，以及可选的构建发布工具                              |
-| `crates/pi-js-plugin` / `bindings/pi-napi` | 强类型 JS lifecycle adapter、`package-manager` 扩展管理与 Node/NAPI 边界     |
-| `packages/pi`                              | Node 启动层、Pi extension 发现、Jiti loader 和 callback generations          |
-| `plugins/`                                 | 跨领域通用 Provider（`providers/*`）与通用编排能力（`skills`、`prompts`、`subagents`、`mcp`） |
-| `domains/coding/plugins/`                  | Coding 专属插件：基础插件 `core/`（本地文件与终端工具）与特性插件 `features/`（`workspace`/Project、`hashline-edit`、`codemode`、`memory-hermes`、`schedule`、`session-transfer`） |
-| `legacy/pi`                                | 当前 TypeScript Pi 行为参照                                                  |
-| `e2e`                                      | runtime acceptance、黑盒产品 E2E 与示例项目                                  |
+| `apps/pi-cli` / `apps/pi-launcher`         | CLI 入口、终端生命周期适配与零 Node 纯原生 `pi` 启动器                       |
+| `apps/pi-daemon` / `apps/pi-eval`          | 按需安装的后台常驻 `pi-daemon` 二进制与 Coding 评测 CLI（`pi-eval`）          |
+| `crates/pi` / `crates/pi-macros`           | 单入口纯可编程 SDK（`providers::*`、`#[pi::tool]`、`Agent`、`AgentHarness`）与过程宏 |
+| `crates/pi-core`                           | 基础消息、模型、栈安全原始 JSON、跨平台路径/文件锁与会话共享 wire 类型        |
+| `crates/pi-plugin`                         | 零膨胀统一 Plugin 接口、`Tool`/`Command`、`Presentation` IR 与不可变 `FrozenRegistries` |
+| `crates/pi-provider-core`                  | 厂商无关 HTTP/SSE 传输层、`CredentialRepository`、Prompt 缓存能力与单飞 OAuth 刷新 |
+| `crates/pi-media`                          | 共享多模态图片校验、格式转换与按模型规格自动缩放                             |
+| `crates/pi-agent`                          | `AgentEngine`、agent loop、`StreamAssembler`、`ToolScheduler` 与声明式权限策略 |
+| `crates/pi-session-core`                   | 零磁盘、零 Tokio 的 Pi v4 会话状态、上下文投影、恢复 reducer 与纯 JSONL 编解码 |
+| `crates/pi-session-store`                  | SQLite WAL 主会话仓库（`sessions.db` + 写租约围栏）与 Pi v4 `.jsonl` 互操作存储 |
+| `crates/pi-session`                        | `SessionActor`、4,096 槽 `EventRingBuffer`、原子 generation 切换、压缩与插件能力适配 |
+| `crates/pi-shell`                          | 跨平台进程组监督、Shell 词法解析与按会话隔离的临时输出文件清理               |
+| `crates/pi-tui-sdk` / `crates/pi-tui-kit`  | 插件侧 Ratatui UI 契约（`TuiPlugin`）、主题引擎、diff 视图与屏幕文本选择      |
+| `crates/pi-markdown`                       | 独立的流式 Markdown 解析/修复（`mend`）、语法高亮、LaTeX 与 Mermaid 渲染     |
+| `crates/pi-tui-runtime`                    | 基于 `SessionPort`（本地会话与远端 `pi attach` 复用）的通用 Ratatui TUI 运行时 |
+| `crates/pi-rpc` / `crates/pi-acp`          | JSON-RPC v2 与兼容 Pi NDJSON 协议桥（`pi-rpc`）及 ACP stable-v1 适配器（`pi-acp`） |
+| `crates/pi-mcp`                            | 领域无关的 MCP 协议、HTTP/stdio 传输层、OAuth、连接监督与 `McpToolSet` 工具投影 |
+| `crates/pi-telemetry` / `crates/pi-eval`   | 强类型 Provider/harness span schema（`flight-recorder`）与通用评测执行引擎    |
+| `crates/pi-plugin-abi`                     | 零依赖 `#[repr(C)]` Stable C-ABI v1（`HostVTableV1`、`PluginVTableV1`、`FfiFuture`） |
+| `crates/pi-plugin-manager`                 | C-ABI 动态库加载、强制 HTTPS 包安装与可选 Ed25519/SHA-256 签名摘要校验        |
+| `crates/pi-js-plugin` / `bindings/pi-napi` | 强类型 JS 扩展生命周期桥、异步 `package-manager` 扩展解析与 Node/NAPI 边界   |
+| `packages/pi`                              | Node 启动层、Pi 扩展发现、Jiti 加载器、零 Zod 协议帧结构守卫与扩展 UI 桥     |
+| `domains/coding`                           | Coding 默认配置、`pi-settings`、`pi-workspace`、`pi-coding-tools`、`WorkspaceGenerationCache` 与 `CodingSessionPool` 多路复用器 |
+| `domains/coding/plugins/features/*`        | Coding 特性插件（`pi-plugin-workspace`、`pi-plugin-codemode`、`pi-plugin-session-transfer`） |
+| `domains/daemon`                           | 常驻监督运行时、`pi-daemon-store`（`state.db`）、`pi-channel-sdk`、IPC/远端 WSS 网关、`pi-plugin-feishu` 与 `pi-plugin-schedule` |
+| `plugins/`                                 | 跨领域 Provider（`pi-provider-catalog`、`pi-wire-openai`、`pi-wire-anthropic`、`pi-wire-cloud`）、通用特性（`memory`、`session-search`、`skills`、`prompts`、`subagents`、`mcp`、`budget`、`tool-search`）与 TUI 插件（`tidy`、`starline`） |
+| `tests/cli-integration` / `conformance/`   | 跨二进制启动器/守护进程/多路复用集成测试，以及基于 `legacy/pi` 的 2D PTY 与 RPC 一致性套件 |
 
 依赖保持向内：核心 contracts 不拥有终端、文件发现、会话存储或厂商路由策略。详细设计、
 hook 顺序和持久化不变量见 [docs/architecture/README.md](docs/architecture/README.md)。
@@ -610,10 +604,11 @@ cd packages/pi && npm install && cd ../..
 ./scripts/package-target.sh aarch64-apple-darwin
 ```
 
-macOS 与 Linux 可安装 `dist/release/` 中匹配当前宿主的最新 archive：
+macOS 与 Linux 本地开发或预编译安装可使用 `install-local-pi.sh`（可追加 `--prebuilt` 安装 npm 发布版，或追加 `--with-daemon` 一并安装按需启用的 `pi-daemon`）：
 
 ```bash
-./scripts/install-package.sh
+./scripts/install-local-pi.sh
+./scripts/install-local-pi.sh --with-daemon
 ```
 
 发布矩阵覆盖 macOS arm64/x64、Linux glibc 2.36+ arm64/x64 与 Windows MSVC arm64/x64。GitHub
@@ -621,7 +616,7 @@ archive 是纯 Rust standalone 版本；npm 使用一个 JavaScript 根包和一
 NAPI 可选包。Release Please 维护版本/changelog PR，npm Trusted Publishing 使用短期 OIDC
 身份并自动生成 provenance，不保存长期 npm token。当前产物已有 checksum 和 native smoke
 test，但尚未签名或 notarize。发布 Interface 与产物布局见
-[apps/pi-cli/README.md](apps/pi-cli/README.md#multi-platform-packaging)。
+[apps/pi-cli/README.md](apps/pi-cli/README.md#packaging-and-release)。
 
 ## 尚未完成的边界
 

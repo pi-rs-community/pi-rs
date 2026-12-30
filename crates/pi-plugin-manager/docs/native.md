@@ -35,13 +35,24 @@ const PluginVTableV1* pi_plugin_vtable_v1(void);
 3. **Independent Guest Tokio Runtime:**
    - Guest plugins enter a lazy plugin-local Tokio runtime on every sync entrypoint and `FfiFuture::poll`
      so `tokio::spawn`, timers, and `reqwest` work without sharing host Tokio TLS.
-4. **Content-Hashed Staging & Clean `/reload`:**
-   - Artifacts are snapshotted under `<agent-dir>/cache/plugins/artifacts/<sha256>/<filename>` and
-     pinned in process memory (`ManuallyDrop<Library>`). Dropping a plugin generation invokes
+4. **Content-Hashed Staging, Integrity Pinning & Clean `/reload`:**
+   - Artifacts are snapshotted under `<agent-dir>/cache/plugins/artifacts/<sha256>/<filename>` (with
+     bounded retention of inactive staged artifact directories across reloads) and pinned in process
+     memory (`ManuallyDrop<Library>`). Dropping a plugin generation invokes
      `PluginVTableV1::destroy` on retired instances; rebuilding an artifact produces a new digest
      and loads cleanly on `/reload`.
+   - Remote plugin fetches reject HTTPS→HTTP downgrade redirects on every hop and verify optional
+     pinned `sha256` digests and Ed25519 publisher signatures declared in `pi-plugin-release.json` or
+     `PluginIntent`.
 5. **External UI Surface:**
    - External dynamic plugins render UI strictly through serializable `Presentation` and
      `UiSurfaceFrame` messages over `HostVTableV1` (see `examples/native-ui.rs` and
      `examples/native-ratatui.rs`). First-party `TuiPlugin` implementations (`tidy`, `starline`)
      remain statically linked via `pi-tui-sdk`.
+6. **Guest Host-Context Capability Scope (C-ABI v1):**
+   - `GuestPluginContext` intentionally bridges `UiContextAccess` (`notify`, `set_status`,
+     `surface`, and interactive `confirm`/`select`/`input` dialogs) alongside tool, command,
+     provider, channel, and lifecycle hook callbacks over `HostVTableV1`. Host-internal
+     `SessionContextAccess` (`ctx.session()`) and `ModelsContextAccess` (`ctx.models()`) are
+     intentionally omitted from `HostVTableV1` in C-ABI v1 and return
+     `PluginContextError::Unavailable` inside external C-ABI guests.

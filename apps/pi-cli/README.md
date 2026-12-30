@@ -373,6 +373,8 @@ Common commands:
 | `/hotkeys`                    | Show the active keyboard shortcut reference                           |
 | `/new [path]`                 | Start a new session                                                   |
 | `/resume [query\|path]`       | Find and continue a previous session                                  |
+| `/pause [reason]`             | Cleanly pause the active run after the current step                   |
+| `/continue`                   | Continue a paused, interrupted, or stopped run                        |
 | `/export [file]`              | Export the active branch as HTML or `.jsonl`                           |
 | `/import <file.jsonl>`        | Import and resume a Pi v1/v2/v3 or pi-rs v4 session                   |
 | `/share`                      | Share an HTML snapshot through a secret GitHub Gist                    |
@@ -836,7 +838,7 @@ unless autonomous shell access is intended. Existing user files remain untouched
 For a deterministic regression run:
 
 ```sh
-cargo test -p pi-plugin-memory-hermes -p pi-runtime
+cargo test -p pi-plugin-memory --features hermes -p pi-session
 ```
 
 For local experimentation, use a disposable agent directory and set `nudgeInterval` or
@@ -1088,8 +1090,11 @@ registry formats.
 
 ## Always-On daemon and Feishu channel
 
-`pi daemon`, `pi attach`, `pi approve`, and `pi reject` are built into `pi-cli` unconditionally via
-`pi-daemon-cli` and `pi-daemon` (`cargo build --release -p pi-cli`).
+`pi-cli` keeps daemon, channel, and HTTP/WebSocket gateway crates out of its default binary tree and
+forwards `pi daemon`, `pi attach`, `pi approve`, and `pi reject` to the opt-in `pi-daemon` binary.
+Install or build `pi-daemon` via `./scripts/install-local-pi.sh --with-daemon`,
+`cargo build --release -p pi-daemon-bin`, or the optional `@pi-rs/daemon` package; if `pi-daemon` is
+not installed, `pi daemon` prints actionable installation instructions and exits non-zero.
 
 `pi daemon` runs a single-owner background coding agent with SQLite-backed durable Inbox/Outbox,
 0-token deferred tool approvals, isolated Git worktrees, and live terminal takeover (`pi attach`).
@@ -1355,6 +1360,22 @@ tokens** (working immediately even when models are queued or budget-blocked):
 | `/adopt <session_id>` | Adopt an existing local Pi v4 session onto the current thread |
 | `/help` | Show available zero-Token control shortcuts |
 
+### Operational environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `PI_AGENT_DIR` | Override the global agent configuration and SQLite state directory (default `~/.pi/agent`) |
+| `PI_OFFLINE` | Set to `1` / `true` to disable live remote catalog refreshes and network probes |
+| `PI_CACHE_RETENTION` | Override provider prompt-cache retention policy (`none`, `short`, or `long`) |
+| `PI_PLUGIN_REGISTRY` | Default registry index URL for `pi plugin install` / `pi plugin search` |
+| `PI_RS_NATIVE_BINDING` | Explicit `.node` / `.dylib` / `.so` / `.dll` path loaded by `pi-launcher` and `packages/pi` |
+| `PI_NODE_BIN` / `PI_JS_HOST_BIN` | Custom Node executable or JS host entrypoint used when native `pi` `exec`s into the JS extension host |
+| `PI_DAEMON_BIN` / `PI_BIN` | Explicit `pi-daemon` or `pi` executable path for CLI↔daemon subcommand forwarding |
+| `PI_API_KEY_OVERRIDE` | Internal provider-agnostic one-shot API-key handoff scrubbed from the OS process environment immediately at startup (never passed in child `argv`) |
+| `PI_DAEMON_PERMISSION_MODE` / `PI_DAEMON_IDLE_TTL_MS` | Default daemon owner permission mode and in-memory session idle eviction TTL (ms) |
+| `PI_DAEMON_REMOTE_ADDR` / `PI_DAEMON_REMOTE_TLS_*` / `PI_REMOTE_TOKEN` | Remote HTTPS/WSS gateway bind address, TLS certificate/auto-cert flags, and client bearer token |
+| `PI_DAEMON_WEBHOOK_ADDR` / `PI_DAEMON_WEBHOOK_SECRET` | Optional loopback webhook bind address and bearer secret |
+
 ## Development
 
 CLI startup and frontend selection live in `src/lib.rs`; `pi-coding::ProductSessionFactory` assembles
@@ -1393,14 +1414,15 @@ cd packages/pi && npm install && cd ../..
 ```
 
 Target builds produce a standalone archive, a platform NAPI binding, and SHA-256 checksums under
-`dist/release/`. On macOS or Linux, install a standalone archive with:
+`dist/release/`. On macOS or Linux, install a local source build (or `--prebuilt` npm release,
+optionally with `--with-daemon`) into `~/.local/bin` via:
 
 ```bash
-./scripts/install-package.sh
+./scripts/install-local-pi.sh
+./scripts/install-local-pi.sh --with-daemon
 
-# Or choose an exact archive and destination
-INSTALL_DIR=/usr/local/bin ./scripts/install-package.sh \
-  dist/release/pi-<version>-<rust-target>.tar.gz
+# Or install a published release without a local Rust build
+INSTALL_DIR=~/.local/bin ./scripts/install-local-pi.sh --prebuilt
 ```
 
 The npm release uses a small `@pi-rs/cli` root package plus exact-version native platform packages.
@@ -1408,7 +1430,7 @@ Platform packages publish first and the root package publishes last. Release Ple
 version/changelog PR; the protected workflow publishes through npm Trusted Publishing OIDC and
 validates each accepted publish against the exact staged tarball before publishing the draft GitHub
 release; reruns verify exact registry metadata for already-published versions. See
-[`packages/pi/README.md`](../../packages/pi/README.md#distribution--发布) for the release workflow.
+[`packages/pi/README.md`](../../packages/pi/README.md#packaging-and-release) for the release workflow.
 
 Release artifacts currently use checksums and native smoke tests but are not
 Developer-ID/Authenticode signed or notarized. Never include `.env` files, API keys, or OAuth tokens

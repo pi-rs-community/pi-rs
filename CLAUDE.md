@@ -1,3 +1,7 @@
+# Claude Code Guide for `pi-rs`
+
+Read [`AGENTS.md`](AGENTS.md) first for `pi-rs` 2.0 architectural invariants, crate ownership boundaries, SQLite-first session persistence rules, owning-crate validation tiers (`cargo test -p <crate>`), and Spec/ADR-first workflow requirements.
+
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 

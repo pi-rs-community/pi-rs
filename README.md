@@ -686,39 +686,33 @@ Notes:
 
 | Directory                                  | Responsibility                                                                                 |
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| `apps/pi-cli`                              | CLI, TUI, and terminal lifecycle Adapter                                                       |
-| `crates/pi`                                | Single-crate Rig-style programmable SDK (`providers::*`, `#[pi::tool]`, `Agent`, `AgentHarness`) |
-| `crates/pi-provider`                       | Vendor-neutral HTTP/SSE transport, `CredentialRepository`, and single-flight OAuth refresh     |
-| `plugins/providers/pi-provider-catalog`    | Domain-neutral built-in LLM catalog, routing, live refresh, and auth readiness                 |
-| `crates/pi-mcp`                            | Domain-neutral MCP protocol, transports, OAuth, config, supervision, and `McpToolSet`          |
-| `plugins/features/pi-plugin-mcp`           | First-party MCP plugin (`McpLibrary`, `/mcp`), session supervision, and dynamic server overlays |
-| `plugins/features/pi-plugin-tool-images`   | Multimodal tool-result image conversion and model-profile resizing                             |
-| `domains/coding`                           | Coding defaults, resources, providers/tools and product generation assembly                    |
-| `crates/pi-eval`                           | Domain-neutral eval execution, grading, artifacts and comparisons                              |
-| `apps/pi-eval`                             | Coding eval configuration, CLI, case catalog, and result presentation                          |
-| `crates/pi/examples/order_agent.rs`        | Deterministic non-Coding SDK example                                                           |
-| `crates/pi-plugin`                         | Plugin contracts, preparation, typed contexts, generation drivers, and optional native exports |
-| `crates/pi-core`                           | Messages, models, tool data and shared session wire values                                     |
-| `crates/pi-media`                          | Shared image validation, resizing, and format conversion                                       |
-| `crates/pi-agent`                          | Agent façade, agent loop, stream assembly, and tool scheduling                                 |
-| `crates/pi-runtime`                        | Generation construction, prompt assembly, and atomic reload                                    |
-| `crates/pi-session`                        | Session history, runtime, managed generations and observation, and plugin capability adapters  |
-| `crates/pi-rpc`                            | Pi JSON projection and stdin/stdout RPC                                                        |
-| `crates/pi-acp`                            | ACP stable-v1 session adapter                                                                  |
-| `plugins/features/pi-plugin-mcp`           | MCP client/tools, local configuration management and `/mcp` commands                           |
-| `crates/pi-telemetry`                      | Typed provider/harness span schemas and sink adapters                                          |
-| `crates/pi-provider`                       | Provider-neutral HTTP transport and SSE                                                        |
-| `domains/coding/src/prompt`                | Private Coding prompt assembly and project context discovery                                   |
-| `domains/coding/settings`                  | Shared Coding settings documents and persistence (`pi-settings`)                               |
-| `apps/pi-cli/src/markdown`                 | TUI-owned Markdown parsing, streaming repair, syntax highlighting, and Ratatui rendering       |
-| `crates/pi-plugin-macros`                  | Static/native plugin procedural macros                                                         |
-| `crates/pi-plugin-manager`                 | Native loading, package installation/reconciliation, and optional build/publication tools      |
-| `crates/pi-js-plugin` / `bindings/pi-napi` | Typed JS lifecycle adapters, `package-manager` discovery/install feature, and the Node/NAPI boundary |
-| `packages/pi`                              | Node launcher, Pi extension discovery, Jiti loader, and callback generations                   |
-| `plugins/`                                 | Cross-domain LLM providers (`providers/*`) and generic agent features (`skills`, `prompts`, `subagents`, `mcp`) |
-| `domains/coding/plugins/`                  | Coding-specific plugins split into `core/` (filesystem/shell tools) and `features/` (`workspace`/Projects, `hashline-edit`, `codemode`, `memory-hermes`, `schedule`, `session-transfer`) |
-| `legacy/pi`                                | Current TypeScript Pi behavioral oracle                                                        |
-| `e2e`                                      | In-process runtime acceptance and example projects                                             |
+| `apps/pi-cli` / `apps/pi-launcher`         | CLI entrypoint, terminal lifecycle adapter, and zero-Node native `pi` launcher                 |
+| `apps/pi-daemon` / `apps/pi-eval`          | Opt-in background Always-On daemon binary (`pi-daemon`) and coding evaluation CLI (`pi-eval`)  |
+| `crates/pi` / `crates/pi-macros`           | Single-crate programmable SDK (`providers::*`, `#[pi::tool]`, `Agent`, `AgentHarness`) and proc-macros |
+| `crates/pi-core`                           | Foundational messages, models, stack-safe raw JSON, cross-platform paths/locks, and wire types |
+| `crates/pi-plugin`                         | Zero-bloat plugin contracts, `Tool`, `Command`, `Presentation` IR, and immutable `FrozenRegistries` |
+| `crates/pi-provider-core`                  | Vendor-neutral HTTP/SSE transport, `CredentialRepository`, prompt-cache metadata, and OAuth refresh |
+| `crates/pi-media`                          | Shared multimodal image validation, format conversion, and model-profile resizing              |
+| `crates/pi-agent`                          | `AgentEngine`, agent loop, `StreamAssembler`, `ToolScheduler`, and declarative permission policy |
+| `crates/pi-session-core`                   | Zero-disk, zero-Tokio Pi v4 session state, context projection, reducer, and pure JSONL codec   |
+| `crates/pi-session-store`                  | SQLite WAL primary repository (`sessions.db` + writer leases) and Pi v4 `.jsonl` journal interop |
+| `crates/pi-session`                        | `SessionActor`, 4,096-slot `EventRingBuffer`, generation swaps, compaction, and plugin adapters |
+| `crates/pi-shell`                          | Cross-platform process-tree execution, shell lexing, and session-scoped spill-file cleanup     |
+| `crates/pi-tui-sdk` / `crates/pi-tui-kit`  | Plugin-facing Ratatui contracts (`TuiPlugin`), theme engine, diff view, and screen selection   |
+| `crates/pi-markdown`                       | Standalone incremental Markdown parser/mender, syntax highlighter, LaTeX, and Mermaid renderer |
+| `crates/pi-tui-runtime`                    | Generic Ratatui TUI runtime over `SessionPort` (`LocalSessionPort` and remote `RpcClientSessionPort`) |
+| `crates/pi-rpc` / `crates/pi-acp`          | Versioned JSON-RPC v2 & legacy Pi NDJSON bridge (`pi-rpc`) and ACP stable-v1 adapter (`pi-acp`) |
+| `crates/pi-mcp`                            | Domain-neutral MCP protocol, HTTP/stdio transports, OAuth, supervision, and `McpToolSet`       |
+| `crates/pi-telemetry` / `crates/pi-eval`   | Typed provider/harness span schemas (`flight-recorder`) and domain-neutral evaluation harness  |
+| `crates/pi-plugin-abi`                     | Zero-dependency `#[repr(C)]` Stable C-ABI v1 (`HostVTableV1`, `PluginVTableV1`, `FfiFuture`)   |
+| `crates/pi-plugin-manager`                 | C-ABI dynamic loading, HTTPS-enforced package installation, optional Ed25519/SHA-256 verification |
+| `crates/pi-js-plugin` / `bindings/pi-napi` | Typed JS extension lifecycle bridge, async `package-manager` discovery, and NAPI host boundary |
+| `packages/pi`                              | Node launcher, Pi extension discovery, Jiti loader, zero-Zod protocol frame guards, and UI bridge |
+| `domains/coding`                           | Coding defaults, `pi-settings`, `pi-workspace`, `pi-coding-tools`, `WorkspaceGenerationCache`, and `CodingSessionPool` JSON-RPC mux |
+| `domains/coding/plugins/features/*`        | Coding feature plugins (`pi-plugin-workspace`, `pi-plugin-codemode`, `pi-plugin-session-transfer`) |
+| `domains/daemon`                           | Always-On supervisor, `pi-daemon-store` (`state.db`), `pi-channel-sdk`, IPC socket, remote WSS gateway, `pi-plugin-feishu`, and `pi-plugin-schedule` |
+| `plugins/`                                 | Cross-domain providers (`pi-provider-catalog`, `pi-wire-openai`, `pi-wire-anthropic`, `pi-wire-cloud`), generic features (`memory`, `session-search`, `skills`, `prompts`, `subagents`, `mcp`, `budget`, `tool-search`), and TUI plugins (`tidy`, `starline`) |
+| `tests/cli-integration` / `conformance/`   | Cross-binary launcher/daemon/mux integration tests and 2D PTY / RPC conformance against `legacy/pi` |
 
 Dependencies point inward: core contracts do not own terminal behavior, filesystem discovery,
 session storage, or vendor routing policy. See [docs/architecture/README.md](docs/architecture/README.md) for hook
@@ -733,12 +727,14 @@ The Pi core conformance subset and its oracle mapping are documented in
 ./scripts/test-core.sh
 ```
 
-Coding integration suites share one test binary to reduce linking and process initialization.
-Run all of them, or filter by the suite's module name:
+Coding, CLI, and TUI suites live directly in their owning crates:
 
 ```bash
 cargo test -p pi-coding --test integration
 cargo test -p pi-coding --test integration mcp_reload::
+cargo test -p pi-cli
+cargo test -p pi-tui-runtime
+cargo test -p pi-cli-integration-tests
 ```
 
 Native plugin loading tests reuse compiled fixture dependencies in `native-plugin-fixtures`
@@ -781,10 +777,13 @@ cd packages/pi && npm install && cd ../..
 ./scripts/package-target.sh aarch64-apple-darwin
 ```
 
-macOS and Linux can install the newest matching archive from `dist/release/`:
+macOS and Linux contributors can install a local workspace build (or a published release via
+`--prebuilt`, optionally adding `--with-daemon` to include the opt-in `pi-daemon` binary) into
+`~/.local/bin`:
 
 ```bash
-./scripts/install-package.sh
+./scripts/install-local-pi.sh
+./scripts/install-local-pi.sh --with-daemon
 ```
 
 The release matrix covers macOS arm64/x64, Linux glibc 2.36+ arm64/x64, and Windows MSVC arm64/x64.
@@ -792,7 +791,7 @@ GitHub archives are standalone Rust builds; npm uses a JavaScript root plus one 
 NAPI optional package. Release Please maintains the version/changelog PR, while npm Trusted
 Publishing supplies short-lived OIDC authentication and automatic provenance. The current artifacts
 are checksummed and smoke-tested but unsigned and not notarized. See
-[apps/pi-cli/README.md](apps/pi-cli/README.md#multi-platform-packaging) for the Release Module
+[apps/pi-cli/README.md](apps/pi-cli/README.md#packaging-and-release) for the Release Module
 Interface and artifact layout.
 
 ## Open boundaries

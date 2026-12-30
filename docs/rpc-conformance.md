@@ -431,10 +431,12 @@ to old artifacts or failures.
   tree, tracked-diff digest, input/fixture digests, binary SHA and normalization mappings. They did
   **not** cover the Node/NAPI entrypoint. Oracle regeneration from the isolated clone passed
   `--check` (`8259ed7f-5462-4415-931b-1db6e5c51040`).
-- To run those recipes with fresh pinned inputs, use `conformance/legacy-pi-core/test/C09-rpc.test.mjs` (previously `scripts/rpc/acceptance/run.mjs`):
-  `node scripts/rpc/acceptance/run.mjs --inputs <pinned-inputs.json> --evidence-dir <persistent-directory> --scenarios idle,clear-queue,models --targets rust`.
-  The runner records complete ordered stdout, exit status, input and artifact hashes, and explicit
-  normalization mappings. Run results apply only to the selected scenarios and targets.
+- Active RPC conformance verification now runs through [`conformance/legacy-pi-core/test/C09-rpc.test.mjs`](../conformance/legacy-pi-core/test/C09-rpc.test.mjs)
+  (`node --test conformance/legacy-pi-core/test/C09-rpc.test.mjs`, orchestrated by `./scripts/check-legacy-pi-core.mjs`),
+  replacing the retired 1.x `scripts/rpc/*` driver scripts referenced in the historical log entries above
+  (`scripts/rpc/acceptance/run.mjs`, `scripts/rpc/prepare-oracle.mjs`, `scripts/rpc/preflight.mjs`,
+  `scripts/rpc/generate-oracle.mjs`, and `scripts/rpc/compaction-oracle.mjs`).
+  The conformance suite records ordered stdout, exit status, and deterministic fixture comparisons against the pinned oracle.
 - **R:** duration wire red `78f6323c-0a91-47a7-9c4a-11b6d77722a4` / green
   `23d3f97e-bad6-4894-bbc8-d1a6c9118f7a`; execution distinction red
   `c1932493-2e9c-4d56-899c-0b11e71dfe0e` / green `fd6384bb-f200-4f1b-bfbe-82e42ea68ac7`.

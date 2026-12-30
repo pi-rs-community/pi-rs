@@ -14,9 +14,12 @@ fingerprints (`BUILD_FINGERPRINT` / `RATATUI_LAYOUT_HASH` are removed).
   `PluginError::Faulted`), and enters a lazy plugin-local Tokio runtime so guest `tokio::spawn` /
   `reqwest` tasks never depend on host TLS.
 - **`crates/pi-plugin-manager` (`CAbiPluginAdapter`):** Loads external `Plugin`, `ProviderPlugin`,
-  and `ChannelPlugin` libraries through content-hashed staging (`<id>-<sha256:12>.<ext>`) with
-  `ManuallyDrop<Library>` so `/reload` picks up rebuilt binaries at the same path while invoking
-  `PluginVTableV1::destroy` on retired instances. See
+  and `ChannelPlugin` libraries through content-hashed staging
+  (`<agent_dir>/cache/plugins/artifacts/<sha256>/<file_name>`) with `ManuallyDrop<Library>`,
+  HTTPS-enforced redirect fetching, optional SHA-256 / Ed25519 signature verification, and
+  C-ABI v1 `UiContextAccess`-scoped `GuestPluginContext` (`SessionContextAccess` and
+  `ModelsContextAccess` remain host-only in C-ABI v1) so `/reload` picks up rebuilt binaries while
+  invoking `PluginVTableV1::destroy` on retired instances. See
   [crates/pi-plugin-manager/docs/native.md](../../crates/pi-plugin-manager/docs/native.md).
 
 ## 2. Slimmed NAPI JS/TS Extension Host
@@ -29,15 +32,17 @@ fingerprints (`BUILD_FINGERPRINT` / `RATATUI_LAYOUT_HASH` are removed).
   into `packages/pi` + `pi-napi`.
 - **Rust-Authoritative `packages/pi`:** `compat/tools/*` delegate directly to Rust
   `pi_coding::execute_compat_tool`, protocol TS types are generated from Rust `schemars`
-  (`packages/pi/src/protocol/generated.ts`) without redundant Zod re-validation on Rust frames, and
-  `crates/pi-js-plugin` (`package-manager` feature) runs npm/git resolution asynchronously with bounded timeouts.
+  (`packages/pi/src/protocol/generated.ts`) paired with zero-Zod structural guards on
+  Rust-originated `presentation.ts` / `ui-frame.ts` payloads (retaining `zod` strictly at untrusted
+  JS-extension registration/bridge boundaries), and `crates/pi-js-plugin` (`package-manager`
+  feature) runs npm/git resolution asynchronously with bounded timeouts.
 
 ## 3. Modular Memory Stack & Orthogonal Session Search
 
 | Crate | Role | Dependencies |
 | --- | --- | --- |
 | `plugins/features/pi-plugin-memory` | Default `"wiki"` provider (`wiki_note_save`, `/dream` staging) + shared 56-pattern `RegexSet` `MemorySecurityScanner` (NFKC + invisible Unicode + threat/secret blocking + prompt fencing); optional `hermes` feature adds the slimmed `"hermes"` provider (bounded `MEMORY.md` / `USER.md` / `SOUL.md` / `STANDING.md`, atomic batch `memory` tool, approval queue, `ExternalMemoryProvider` over shared `pi_provider_core::ReqwestTransport`, non-blocking cancellable background `review/`) | Zero `rusqlite`, zero `pi-coding-tools`, zero `pi-workspace` |
-| `plugins/features/pi-plugin-session-search` | Orthogonal SQLite FTS5 `session_search` tool (Browse / Discovery / Read / Scroll) incrementally indexing ONLY `SessionExecutionOrigin::User` entries from `<agent_dir>/sessions.db` into `<agent_dir>/cache/session-search-fts.db`; available under Wiki, Hermes, and memory-disabled modes | `rusqlite` bundled |
+| `plugins/features/pi-plugin-session-search` | Orthogonal SQLite FTS5 `session_search` tool (Browse / Discovery / Read / Scroll) incrementally indexing ONLY top-level non-isolated sessions (`isolated_parent_key IS NULL`) from `<agent_dir>/sessions.db` into `<agent_dir>/cache/session-search-fts.db`; available under Wiki, Hermes, and memory-disabled modes | `rusqlite` bundled |
 
 ## 4. Lazy `SKILL.md` Loading & `WorkspaceGenerationCache`
 
