@@ -72,6 +72,8 @@ pub struct ColdSessionHistory {
     pub is_live: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leased_elsewhere: Option<LeaseContentionInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_checkpoints: Vec<Value>,
 }
 
 /// Projects a [`ColdSessionHistory`] directly from a read-only `(SessionHeader, SessionState)`
@@ -153,6 +155,7 @@ pub fn project_cold_history_from_state(
     };
 
     let stats = build_cold_stats_json(&header.id, &document, session_file);
+    let subagent_checkpoints = extract_subagent_checkpoints(&document);
 
     Ok(ColdSessionHistory {
         session_id: header.id.clone(),
@@ -170,7 +173,38 @@ pub fn project_cold_history_from_state(
         stats,
         is_live,
         leased_elsewhere,
+        subagent_checkpoints,
     })
+}
+
+pub(super) fn extract_subagent_checkpoints(document: &SessionDocument) -> Vec<Value> {
+    document
+        .entries
+        .iter()
+        .filter_map(|record| {
+            let SessionEntry::Custom(custom) = record.entry.as_ref() else {
+                return None;
+            };
+            if custom.custom_type != "pi.subagents.agent" {
+                return None;
+            }
+            let data = custom
+                .data
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                .unwrap_or(Value::Null);
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_owned(), json!(record.id));
+            if let Some(ref parent_id) = record.parent_id {
+                obj.insert("parentId".to_owned(), json!(parent_id));
+            }
+            obj.insert("timestamp".to_owned(), json!(record.timestamp_ms));
+            obj.insert("type".to_owned(), json!("custom"));
+            obj.insert("customType".to_owned(), json!(custom.custom_type));
+            obj.insert("data".to_owned(), data);
+            Some(Value::Object(obj))
+        })
+        .collect()
 }
 
 fn user_entry_text_for_fork(record: &SessionRecord) -> Option<String> {

@@ -429,24 +429,36 @@ impl<'a> IsolatedSessions<'a> {
         let parent_session_id = parent.store().id().to_owned();
         let parent_location = parent.store().location();
         let child_session_id = uuid::Uuid::now_v7().to_string();
-        let (persistence, created_at) = if parent_location.is_persistent()
+        let (persistence, created_at, child_metadata) = if parent_location.is_persistent()
             && let Some(repo) = manager.factory.session_repository()
         {
             let mut child_header = SessionHeader::new(child_session_id.clone());
             child_header.metadata = parent_header.metadata.clone();
+            let _ = child_header.set_metadata_value("pi-rs.session-kind", Some(&"subagent"));
             child_header.extra = parent_header.extra.clone();
             let created_at = child_header.created_at;
             let journal = repo
                 .create_child(&parent_location, &child_header)
                 .await
                 .map_err(SessionError::from)?;
-            (SessionPersistenceConfig::Journal(journal), Some(created_at))
+            (
+                SessionPersistenceConfig::Journal(journal),
+                Some(created_at),
+                child_header.metadata,
+            )
         } else {
-            (SessionPersistenceConfig::Ephemeral, None)
+            let mut child_header = SessionHeader::new(child_session_id.clone());
+            child_header.metadata = parent_header.metadata.clone();
+            let _ = child_header.set_metadata_value("pi-rs.session-kind", Some(&"subagent"));
+            (
+                SessionPersistenceConfig::Ephemeral,
+                None,
+                child_header.metadata,
+            )
         };
         let target = SessionTarget::Create {
             persistence,
-            metadata: parent_header.metadata,
+            metadata: child_metadata,
             wire_fields: parent_header.extra,
             parent_session_id: None,
             session_id: Some(child_session_id),

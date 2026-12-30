@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use pi_session_core::{HistoryError, decode_jsonl_bytes};
+use pi_core::{ContentBlock, Message};
+use pi_session_core::{HistoryError, SessionEntry, SessionMutation, decode_jsonl_bytes};
 use pi_session_jsonl::comparable_path;
 use rusqlite::Connection;
 
@@ -177,8 +178,29 @@ fn decode_candidate(
             return skipped();
         }
     };
-    let loaded = decoded.into_loaded(Some(cand.mtime_ms as f64));
-    let storage_key = match &isolated_parent_key {
+    let mut loaded = decoded.into_loaded(Some(cand.mtime_ms as f64));
+    let is_subagent_marker = has_subagent_user_marker(&loaded.mutations);
+    let effective_isolated_parent_key = isolated_parent_key.or_else(|| {
+        is_subagent_marker.then(|| format!("{db_key_prefix}/__isolated_subagent__"))
+    });
+    if effective_isolated_parent_key.is_some() {
+        let existing_kind = loaded
+            .header
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+            .and_then(|v| {
+                v.get("pi-rs.session-kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+        if existing_kind.is_none() {
+            let _ = loaded
+                .header
+                .set_metadata_value("pi-rs.session-kind", Some(&"subagent"));
+        }
+    }
+    let storage_key = match &effective_isolated_parent_key {
         Some(parent_key) => format!("{parent_key}/isolated/{}", loaded.header.id),
         None => format!("{db_key_prefix}/{}", loaded.header.id),
     };
@@ -186,7 +208,7 @@ fn decode_candidate(
     let session = match prepare_session_insert(
         &loaded.header,
         storage_key,
-        isolated_parent_key,
+        effective_isolated_parent_key,
         None,
         updated_at_ms,
         &loaded.mutations,
@@ -206,6 +228,42 @@ fn decode_candidate(
         size: cand.size,
         session: Some(session),
     }
+}
+
+fn has_subagent_user_marker(mutations: &[SessionMutation]) -> bool {
+    for mutation in mutations {
+        if let SessionMutation::Entry { record, .. } = mutation
+            && let SessionEntry::Message(msg_entry) = record.entry.as_ref()
+            && let Some(Message::User(user)) = msg_entry.message.as_standard()
+        {
+            return user.content.iter().any(|block| match block {
+                ContentBlock::Text(text) => text.text.trim_start().starts_with("<!-- pi-rs-agent:"),
+                _ => false,
+            });
+        }
+    }
+    false
+}
+
+pub(crate) fn infer_parent_session_id_from_isolated_path(path: &str) -> Option<String> {
+    let mut prev_component: Option<&str> = None;
+    for component in Path::new(path).components() {
+        let Some(name) = component.as_os_str().to_str() else {
+            prev_component = None;
+            continue;
+        };
+        if name == "isolated" {
+            if let Some(parent_stem) = prev_component {
+                return infer_session_id_from_stem(parent_stem);
+            }
+            return None;
+        }
+        if let Some(parent_stem) = name.strip_suffix(".isolated") {
+            return infer_session_id_from_stem(parent_stem);
+        }
+        prev_component = Some(name);
+    }
+    None
 }
 
 fn infer_session_id_from_stem(stem: &str) -> Option<String> {
@@ -259,7 +317,14 @@ fn collect_legacy_jsonl_files(root: &Path) -> Vec<LegacyCandidate> {
                 }
                 let dir_name = entry.file_name();
                 let dir_str = dir_name.to_string_lossy();
-                if let Some(stem) = dir_str.strip_suffix(".isolated") {
+                if dir_str == "isolated" {
+                    let parent_stem = dir
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    stack.push((path, depth + 1, parent_stem));
+                } else if let Some(stem) = dir_str.strip_suffix(".isolated") {
                     stack.push((path, depth + 1, Some(stem.to_owned())));
                 } else if isolated_parent_stem.is_none() {
                     stack.push((path, depth + 1, None));

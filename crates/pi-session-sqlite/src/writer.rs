@@ -133,6 +133,10 @@ enum WriteCommand {
         updated_at_ms: i64,
         reply: Reply<bool>,
     },
+    RepairMisclassifiedIsolated {
+        db_key_prefix: String,
+        reply: Reply<usize>,
+    },
     BarrierSync {
         reply: Reply<()>,
     },
@@ -398,6 +402,20 @@ impl SqliteWriterHandle {
         rx.await.map_err(|_| writer_closed_err())?
     }
 
+    pub(crate) fn repair_misclassified_isolated_sync(
+        &self,
+        db_key_prefix: String,
+    ) -> Result<usize, HistoryError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WriteCommand::RepairMisclassifiedIsolated {
+                db_key_prefix,
+                reply: Reply::Sync(tx),
+            })
+            .map_err(|_| writer_closed_err())?;
+        rx.recv().map_err(|_| writer_closed_err())?
+    }
+
     pub(crate) async fn barrier_sync(&self) -> Result<(), HistoryError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -506,6 +524,7 @@ fn fail_command(cmd: WriteCommand, err: HistoryError) {
         WriteCommand::RenewLease { reply, .. } => reply.send(Err(err)),
         WriteCommand::ReleaseLease { reply, .. } => reply.send(Err(err)),
         WriteCommand::PromoteIsolated { reply, .. } => reply.send(Err(err)),
+        WriteCommand::RepairMisclassifiedIsolated { reply, .. } => reply.send(Err(err)),
         WriteCommand::BarrierSync { reply } => reply.send(Err(err)),
     }
 }
@@ -581,6 +600,13 @@ fn execute_single_command(conn: &Connection, cmd: WriteCommand) -> CommandOutcom
             reply,
         } => match exec_promote_isolated(conn, &session_id, &new_storage_key, updated_at_ms) {
             Ok(promoted) => ok_reply(reply, promoted),
+            Err(err) => err_reply(reply, err),
+        },
+        WriteCommand::RepairMisclassifiedIsolated {
+            db_key_prefix,
+            reply,
+        } => match exec_repair_misclassified_isolated(conn, &db_key_prefix) {
+            Ok(count) => ok_reply(reply, count),
             Err(err) => err_reply(reply, err),
         },
         WriteCommand::BarrierSync { reply } => ok_reply(reply, ()),
@@ -1019,6 +1045,170 @@ fn exec_promote_isolated(
         )
         .map_err(|err| sqlite_err("failed to promote isolated session", err))?;
     Ok(changed > 0)
+}
+
+fn ensure_session_kind_in_json(
+    header_json: &str,
+    metadata_json: Option<&str>,
+    default_kind: &str,
+) -> (String, Option<String>) {
+    let mut meta_val: serde_json::Value = metadata_json
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+    let has_kind = meta_val
+        .get("pi-rs.session-kind")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_kind {
+        return (header_json.to_owned(), metadata_json.map(ToOwned::to_owned));
+    }
+    if !meta_val.is_object() {
+        meta_val = serde_json::Value::Object(Default::default());
+    }
+    if let Some(meta_obj) = meta_val.as_object_mut() {
+        meta_obj.insert(
+            "pi-rs.session-kind".to_owned(),
+            serde_json::Value::String(default_kind.to_owned()),
+        );
+    }
+    let updated_metadata_json = serde_json::to_string(&meta_val).ok();
+
+    let updated_header_json = serde_json::from_str::<serde_json::Value>(header_json)
+        .ok()
+        .and_then(|mut header_val| {
+            if let Some(obj) = header_val.as_object_mut() {
+                let meta_entry = obj
+                    .entry("metadata".to_owned())
+                    .or_insert_with(|| serde_json::Value::Object(Default::default()));
+                if !meta_entry.is_object() {
+                    *meta_entry = serde_json::Value::Object(Default::default());
+                }
+                if let Some(meta_obj) = meta_entry.as_object_mut() {
+                    meta_obj
+                        .entry("pi-rs.session-kind".to_owned())
+                        .or_insert_with(|| serde_json::Value::String(default_kind.to_owned()));
+                }
+            }
+            serde_json::to_string(&header_val).ok()
+        })
+        .unwrap_or_else(|| header_json.to_owned());
+
+    (updated_header_json, updated_metadata_json)
+}
+
+fn exec_repair_misclassified_isolated(
+    conn: &Connection,
+    db_key_prefix: &str,
+) -> Result<usize, HistoryError> {
+    let mut candidates: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Top-level rows imported from `<parent>/isolated/*.jsonl` or `<parent>.isolated/*.jsonl`.
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT s.session_id, s.header_json, s.metadata_json, i.path
+                 FROM sessions s
+                 JOIN imported_jsonl_files i ON i.session_id = s.session_id
+                 WHERE s.isolated_parent_key IS NULL
+                   AND (i.path LIKE '%/isolated/%' OR i.path LIKE '%.isolated/%')",
+            )
+            .map_err(|err| sqlite_err("failed to query misclassified imported isolated rows", err))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|err| sqlite_err("failed to scan misclassified imported isolated rows", err))?;
+        for row in rows {
+            let (sid, header_json, metadata_json, path) =
+                row.map_err(|err| sqlite_err("failed to decode imported isolated row", err))?;
+            if seen.insert(sid.clone()) {
+                candidates.push((sid, header_json, metadata_json, path));
+            }
+        }
+    }
+
+    // 2. Remaining top-level rows whose first user message starts with `<!-- pi-rs-agent:`.
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT s.session_id, s.header_json, s.metadata_json
+                 FROM sessions s
+                 WHERE s.isolated_parent_key IS NULL
+                   AND EXISTS (
+                       SELECT 1 FROM session_entries e
+                       WHERE e.session_id = s.session_id
+                         AND e.kind = 'message'
+                         AND e.seq = (
+                             SELECT MIN(e2.seq) FROM session_entries e2
+                             WHERE e2.session_id = s.session_id
+                               AND e2.kind = 'message'
+                               AND e2.payload_json LIKE '%\"role\":\"user\"%'
+                         )
+                         AND e.payload_json LIKE '%<!-- pi-rs-agent:%'
+                   )",
+            )
+            .map_err(|err| sqlite_err("failed to query misclassified subagent marker rows", err))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(|err| sqlite_err("failed to scan misclassified subagent marker rows", err))?;
+        for row in rows {
+            let (sid, header_json, metadata_json) =
+                row.map_err(|err| sqlite_err("failed to decode subagent marker row", err))?;
+            if seen.insert(sid.clone()) {
+                candidates.push((sid, header_json, metadata_json, None));
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let mut update_stmt = conn
+        .prepare_cached(
+            "UPDATE sessions
+             SET storage_key = ?2,
+                 isolated_parent_key = ?3,
+                 header_json = ?4,
+                 metadata_json = ?5
+             WHERE session_id = ?1 AND isolated_parent_key IS NULL",
+        )
+        .map_err(|err| sqlite_err("failed to prepare isolated repair update", err))?;
+
+    let mut repaired = 0usize;
+    for (sid, header_json, metadata_json, import_path) in candidates {
+        let parent_id = import_path
+            .as_deref()
+            .and_then(crate::migrate_jsonl::infer_parent_session_id_from_isolated_path)
+            .unwrap_or_else(|| "__isolated_subagent__".to_owned());
+        let parent_key = format!("{db_key_prefix}/{parent_id}");
+        let new_storage_key = format!("{parent_key}/isolated/{sid}");
+        let (updated_header_json, updated_metadata_json) =
+            ensure_session_kind_in_json(&header_json, metadata_json.as_deref(), "subagent");
+        let changed = update_stmt
+            .execute(params![
+                sid,
+                new_storage_key,
+                parent_key,
+                updated_header_json,
+                updated_metadata_json
+            ])
+            .map_err(|err| sqlite_err("failed to repair misclassified isolated session", err))?;
+        repaired += changed;
+    }
+    Ok(repaired)
 }
 
 pub(crate) fn prepare_session_insert(

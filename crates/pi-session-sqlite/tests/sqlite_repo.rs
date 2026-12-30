@@ -505,3 +505,144 @@ async fn sqlite_repo_discovers_deep_nested_and_post_open_jsonl_skips_corrupt_onc
         "reloaded compaction retained_tail must share the exact Arc allocation with the arena entry"
     );
 }
+
+#[tokio::test]
+async fn legacy_isolated_subdirectory_imports_as_isolated_child_excluded_from_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_root = dir.path().join("sessions");
+    let bucket_dir = legacy_root.join("--workspace-demo--");
+    let parent_stem = "2026-12-21T12-51-17-130Z_parent-iso-1";
+    let parent_file = bucket_dir.join(format!("{parent_stem}.jsonl"));
+    let child_file = bucket_dir
+        .join(parent_stem)
+        .join("isolated")
+        .join("child-iso-1.jsonl");
+    std::fs::create_dir_all(child_file.parent().unwrap()).unwrap();
+
+    let parent_header = SessionHeader::new("parent-iso-1");
+    let mut parent_state = SessionState::new();
+    let (_, pb) = parent_state
+        .prepare_append_message(Message::user(UserMessage::text("main prompt", 10)))
+        .unwrap();
+    parent_state.apply(pb);
+    let parent_jsonl =
+        pi_session_core::encode_session_jsonl(&parent_header, &parent_state.mutations()).unwrap();
+    std::fs::write(&parent_file, parent_jsonl).unwrap();
+
+    let child_header = SessionHeader::new("child-iso-1");
+    let mut child_state = SessionState::new();
+    let (_, cb) = child_state
+        .prepare_append_message(Message::user(UserMessage::text(
+            "<!-- pi-rs-agent:agent-iso-1 -->\nreview task",
+            20,
+        )))
+        .unwrap();
+    child_state.apply(cb);
+    let child_jsonl =
+        pi_session_core::encode_session_jsonl(&child_header, &child_state.mutations()).unwrap();
+    std::fs::write(&child_file, child_jsonl).unwrap();
+
+    let db_path = dir.path().join("sessions.db");
+    let repo = SqliteSessionRepo::open(&db_path, Some(&legacy_root)).unwrap();
+
+    let top_level = repo.list().await.unwrap();
+    let top_ids: Vec<&str> = top_level.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        top_ids,
+        vec!["parent-iso-1"],
+        "legacy <parent>/isolated/<child>.jsonl must NOT appear in top-level repo.list()"
+    );
+
+    let children = repo.list_isolated_children("parent-iso-1").await.unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, "child-iso-1");
+    let child_meta = children[0]
+        .metadata
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok());
+    assert_eq!(
+        child_meta
+            .as_ref()
+            .and_then(|v| v.get("pi-rs.session-kind"))
+            .and_then(serde_json::Value::as_str),
+        Some("subagent")
+    );
+
+    let (loaded_header, loaded_state) = repo.load_readonly_state("child-iso-1").unwrap();
+    assert_eq!(loaded_header.id, "child-iso-1");
+    assert_eq!(loaded_state.context(&loaded_header).unwrap().messages.len(), 1);
+}
+
+#[tokio::test]
+async fn repairs_previously_misclassified_isolated_subagents_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("sessions.db");
+
+    // Seed an existing DB with one real main session and two misclassified subagents
+    // (both persisted with `isolated_parent_key = NULL`):
+    // - `child-imported`: recorded in `imported_jsonl_files` under `<parent>/isolated/`
+    // - `child-untracked`: no `imported_jsonl_files` row, first user message starts with `<!-- pi-rs-agent:`
+    {
+        let repo = SqliteSessionRepo::open(&db_path, None).unwrap();
+        for (sid, text) in [
+            ("parent-repair-1", "normal user prompt"),
+            ("child-imported", "<!-- pi-rs-agent:a1 -->\nimported child"),
+            ("child-untracked", "<!-- pi-rs-agent:a2 -->\nuntracked child"),
+        ] {
+            let h = SessionHeader::new(sid);
+            let mut journal = repo.create(&h).await.unwrap();
+            let mut state = SessionState::new();
+            let (_, batch) = state
+                .prepare_append_message(Message::user(UserMessage::text(text, 100)))
+                .unwrap();
+            state.apply(batch.clone());
+            journal.materialize(&h, batch.mutations()).await.unwrap();
+            journal.sync().await.unwrap();
+        }
+        repo.flush().await.unwrap();
+    }
+
+    // Record `child-imported` as having been imported from a legacy `/isolated/` path.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO imported_jsonl_files (path, mtime_ns, size, session_id)
+             VALUES (?1, 1, 10, 'child-imported')",
+            [
+                "/tmp/sessions/--demo--/2026-12-21T12-51-17-130Z_parent-repair-1/isolated/child-imported.jsonl",
+            ],
+        )
+        .unwrap();
+    }
+
+    // Reopening the repository must automatically repair both misclassified subagents in-place.
+    let reopened = SqliteSessionRepo::open(&db_path, None).unwrap();
+    let top_level = reopened.list().await.unwrap();
+    let top_ids: Vec<&str> = top_level.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(
+        top_ids,
+        vec!["parent-repair-1"],
+        "repaired subagent rows must be excluded from repo.list()"
+    );
+
+    let children = reopened
+        .list_isolated_children("parent-repair-1")
+        .await
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, "child-imported");
+
+    // Both repaired children must remain readable via read-only lookup for subagent transcript viewing.
+    assert_eq!(
+        reopened.load_readonly_state("child-imported").unwrap().0.id,
+        "child-imported"
+    );
+    assert_eq!(
+        reopened
+            .load_readonly_state("child-untracked")
+            .unwrap()
+            .0
+            .id,
+        "child-untracked"
+    );
+}

@@ -124,6 +124,7 @@ impl SqliteSessionRepo {
                 &last_legacy_tree_hash,
             )?;
         }
+        let _ = writer.repair_misclassified_isolated_sync(db_key_prefix.clone())?;
 
         let lease_owner = DefaultLeaseOwner {
             holder_kind,
