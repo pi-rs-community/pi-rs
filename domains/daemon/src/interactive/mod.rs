@@ -659,13 +659,14 @@ impl InteractiveSessionManager {
         now_ms: i64,
         workspace_filters: &[PathBuf],
         limit: Option<usize>,
+        profile: Option<SessionProfile>,
     ) -> Result<Vec<UnifiedSessionSummary>, DaemonError> {
         self.pool
             .list_unified_sessions_filtered(
                 now_ms,
                 workspace_filters,
                 limit,
-                pi_coding::mux::SessionQueryConfinement::unconfined(),
+                pi_coding::mux::SessionQueryConfinement::unconfined().with_profile(profile),
             )
             .await
             .map_err(mux_err_to_daemon)

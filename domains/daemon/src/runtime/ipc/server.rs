@@ -540,30 +540,24 @@ async fn dispatch_jsonrpc_ipc_request(
             || !workspace_filters.is_empty()
             || limit.is_some()
         {
+            let wanted_profile = match profile {
+                Some("interactive") => Some(crate::interactive::SessionProfile::Interactive),
+                Some("background") => Some(crate::interactive::SessionProfile::Background),
+                _ => None,
+            };
             let now_ms = pi_core::time::unix_timestamp_ms();
-            let mut entries = if let Some(mgr) = interactive_manager(state) {
-                mgr.list_unified_sessions_filtered(now_ms, &workspace_filters, limit)
-                    .await
-                    .map_err(daemon_error_to_jsonrpc)?
+            let entries = if let Some(mgr) = interactive_manager(state) {
+                mgr.list_unified_sessions_filtered(
+                    now_ms,
+                    &workspace_filters,
+                    limit,
+                    wanted_profile,
+                )
+                .await
+                .map_err(daemon_error_to_jsonrpc)?
             } else {
                 Vec::new()
             };
-            if profile == Some("interactive") {
-                entries
-                    .retain(|item| item.profile == crate::interactive::SessionProfile::Interactive);
-            }
-            if !workspace_filters.is_empty() {
-                entries.retain(|item| {
-                    let canon =
-                        std::fs::canonicalize(&item.cwd).unwrap_or_else(|_| item.cwd.clone());
-                    workspace_filters.iter().any(|ws| ws == &canon)
-                });
-            }
-            if let Some(max) = limit
-                && max > 0
-            {
-                entries.truncate(max);
-            }
             let sessions: Vec<Value> = entries
                 .into_iter()
                 .map(|item| {

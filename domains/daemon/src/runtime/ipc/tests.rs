@@ -7,8 +7,8 @@ use pi_channel_sdk::{
     ChannelPluginDriver, ChannelPluginFactory, ChannelPrincipal, InboundEnvelope, InboundKind,
     ReplyPolicy, ThreadKey,
 };
-use pi_plugin::PrepareError;
 use pi_core::Message;
+use pi_plugin::PrepareError;
 use pi_rpc::schema::{RpcEventFrame, RpcStreamEvent};
 
 use super::*;
@@ -2627,7 +2627,10 @@ async fn daemon_sock_speaks_unified_jsonrpc_handshake_daemon_and_session_methods
         IncomingJsonRpc::Response {
             result: Err(err), ..
         } => {
-            assert_eq!(err.code, -32000, "expected -32000 before initialize: {err:?}");
+            assert_eq!(
+                err.code, -32000,
+                "expected -32000 before initialize: {err:?}"
+            );
         }
         other => panic!("expected -32000 error response before initialize, got {other:?}"),
     }
@@ -2651,7 +2654,10 @@ async fn daemon_sock_speaks_unified_jsonrpc_handshake_daemon_and_session_methods
         IncomingJsonRpc::Response {
             result: Ok(val), ..
         } => {
-            assert_eq!(val.get("runtimeMode").and_then(Value::as_str), Some("daemon"));
+            assert_eq!(
+                val.get("runtimeMode").and_then(Value::as_str),
+                Some("daemon")
+            );
         }
         other => panic!("expected initialize success response, got {other:?}"),
     }
@@ -2885,7 +2891,10 @@ async fn review_regressions_daemon_sock_pair_role_concurrent_approval_ui_notify_
     }));
     match next_frame(&mut lines).await {
         IncomingJsonRpc::Notification(notif) => {
-            assert_eq!(notif.method, "ui/notify", "setStatus must be ui/notify: {notif:?}");
+            assert_eq!(
+                notif.method, "ui/notify",
+                "setStatus must be ui/notify: {notif:?}"
+            );
         }
         other => panic!("setStatus must not be a ServerRequest: {other:?}"),
     }
@@ -2911,7 +2920,10 @@ async fn review_regressions_daemon_sock_pair_role_concurrent_approval_ui_notify_
             other => panic!("unexpected frame waiting for replay subscribe: {other:?}"),
         }
     };
-    assert_eq!(sub_replay["mode"], "replay", "expected replay mode: {sub_replay}");
+    assert_eq!(
+        sub_replay["mode"], "replay",
+        "expected replay mode: {sub_replay}"
+    );
     assert_eq!(sub_replay["replayedCount"], 1);
     // Drain the 1 replayed `ui/notify` notification.
     let _ = next_frame(&mut lines).await;
@@ -2933,7 +2945,9 @@ async fn review_regressions_daemon_sock_pair_role_concurrent_approval_ui_notify_
         match next_frame(&mut lines).await {
             IncomingJsonRpc::Request(req) if req.method == "permission/request" => break req.id,
             IncomingJsonRpc::Notification(_) => continue,
-            other => panic!("expected permission/request before turn/bash completes, got {other:?}"),
+            other => {
+                panic!("expected permission/request before turn/bash completes, got {other:?}")
+            }
         }
     };
 
@@ -2974,7 +2988,8 @@ async fn review_regressions_daemon_sock_pair_role_concurrent_approval_ui_notify_
 }
 
 #[tokio::test]
-async fn daemon_sock_full_sqlite_lifecycle_search_cold_rename_multiclient_fork_and_js_host_capability() {
+async fn daemon_sock_full_sqlite_lifecycle_search_cold_rename_multiclient_fork_and_js_host_capability()
+ {
     use pi_rpc::jsonrpc::{IncomingJsonRpc, parse_incoming_jsonrpc};
     use serde_json::{Value, json};
     use std::path::Path;
@@ -2992,8 +3007,9 @@ async fn daemon_sock_full_sqlite_lifecycle_search_cold_rename_multiclient_fork_a
     coding_cfg.discover_extensions = false;
     coding_cfg.load_mcp_config = false;
     coding_cfg.features = pi_coding::Features::none();
-    let interactive =
-        Arc::new(crate::interactive::InteractiveSessionManager::new_standalone(coding_cfg).unwrap());
+    let interactive = Arc::new(
+        crate::interactive::InteractiveSessionManager::new_standalone(coding_cfg).unwrap(),
+    );
 
     let driver = Arc::new(ChannelPluginDriver::empty());
     let host: Arc<dyn DaemonSessionHost> = Arc::new(RecordingHost::default());
@@ -3263,4 +3279,183 @@ async fn daemon_sock_full_sqlite_lifecycle_search_cold_rename_multiclient_fork_a
 
     let _ = rpc_call(&mut lines_a, &mut write_a, "stop", "daemon/stop", json!({})).await;
     running.stop_and_join().await.unwrap();
+}
+
+#[tokio::test]
+async fn daemon_sock_session_list_interactive_limit_not_displaced_by_newer_background_session() {
+    use pi_rpc::jsonrpc::{IncomingJsonRpc, parse_incoming_jsonrpc};
+    use pi_workspace::SessionHeaderWorkspaceExt as _;
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let project_dir = root.join("project");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let daemon_dir = pi_daemon_store::PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    drop(daemon_dir);
+
+    let mut coding_cfg = pi_coding::Config::new(project_dir.clone(), agent_dir.clone());
+    coding_cfg.discover_extensions = false;
+    coding_cfg.load_mcp_config = false;
+    coding_cfg.features = pi_coding::Features::none();
+
+    let runner = Arc::new(crate::host::DaemonSessionRunner::new(coding_cfg, store).unwrap());
+    let interactive = Arc::new(
+        crate::interactive::InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner)),
+    );
+
+    // 1. Seed an older cold Interactive `.jsonl` session with an explicitly older mtime (`now - 60s`).
+    let int_dir = interactive.sessions_dir().to_path_buf();
+    std::fs::create_dir_all(&int_dir).unwrap();
+    let int_jsonl = int_dir.join("older-interactive.jsonl");
+    let interactive_id = "older-interactive-sess";
+    let int_header = pi_session::SessionHeader::new(interactive_id)
+        .with_cwd(&project_dir)
+        .unwrap();
+    let int_state = pi_session::SessionState::new();
+    let (_, int_mut) = int_state
+        .prepare_append_message(pi_core::Message::user(pi_core::UserMessage::text(
+            "older interactive prompt",
+            1_000,
+        )))
+        .unwrap();
+    pi_session_store::create_jsonl_journal(&int_jsonl, int_header, int_mut.mutations())
+        .await
+        .unwrap();
+    let older_mtime = std::time::SystemTime::now() - Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&int_jsonl)
+        .unwrap()
+        .set_modified(older_mtime)
+        .unwrap();
+
+    // 2. Adopt a newer durable Background session onto `runner` so its `updated_at_ms` ranks #1.
+    let bg_seed_path = root.join("bg-seed.jsonl");
+    let bg_header = pi_session::SessionHeader::new("bg-newer-sess")
+        .with_cwd(&project_dir)
+        .unwrap();
+    let bg_state = pi_session::SessionState::new();
+    let (_, bg_mut) = bg_state
+        .prepare_append_message(pi_core::Message::user(pi_core::UserMessage::text(
+            "newer background prompt",
+            pi_core::time::unix_timestamp_ms(),
+        )))
+        .unwrap();
+    pi_session_store::create_jsonl_journal(&bg_seed_path, bg_header, bg_mut.mutations())
+        .await
+        .unwrap();
+    let handoff = DaemonSessionHost::handoff_session(
+        runner.as_ref(),
+        &ThreadKey::new("feishu", "chat-bg-newer"),
+        bg_seed_path.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(handoff.session_id, interactive_id);
+
+    // 3. Query `session/list` over `daemon.sock`:
+    //    - Unfiltered `{ "limit": 1 }` ranks the newer Background session first.
+    //    - Filtered `{ "profile": "interactive", "limit": 1 }` must return `interactive_id`!
+    let driver = Arc::new(ChannelPluginDriver::empty());
+    let host_dyn: Arc<dyn DaemonSessionHost> = runner;
+    let bound = DaemonRuntime::bind(
+        &agent_dir,
+        DaemonRuntimeConfig {
+            interactive_sessions: Some(Arc::clone(&interactive)),
+            ..DaemonRuntimeConfig::default()
+        },
+        move |_| Ok((Arc::clone(&driver), Arc::clone(&host_dyn), None)),
+    )
+    .unwrap();
+    let sock_path = bound.socket_path().to_path_buf();
+    let running = bound.spawn();
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut lines = BufReader::new(r).lines();
+
+    for frame in [
+        json!({
+            "jsonrpc": "2.0",
+            "id": "init",
+            "method": "initialize",
+            "params": { "protocolVersion": 1 }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "list-all-limit-1",
+            "method": "session/list",
+            "params": { "limit": 1 }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": "list-int-limit-1",
+            "method": "session/list",
+            "params": {
+                "profile": "interactive",
+                "limit": 1
+            }
+        }),
+    ] {
+        let mut raw = serde_json::to_vec(&frame).unwrap();
+        raw.push(b'\n');
+        w.write_all(&raw).await.unwrap();
+    }
+    w.flush().await.unwrap();
+
+    let mut all_res = None;
+    let mut list_res = None;
+    while all_res.is_none() || list_res.is_none() {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let IncomingJsonRpc::Response {
+            id,
+            result: Ok(val),
+        } = parse_incoming_jsonrpc(line.as_bytes())
+        {
+            if id.as_key_str() == "list-all-limit-1" {
+                all_res = Some(val);
+            } else if id.as_key_str() == "list-int-limit-1" {
+                list_res = Some(val);
+            }
+        }
+    }
+
+    let all_sessions = all_res.unwrap();
+    assert_eq!(all_sessions["sessions"][0]["sessionId"], handoff.session_id);
+    assert_eq!(all_sessions["sessions"][0]["profile"], "background");
+
+    let list_res = list_res.unwrap();
+    let sessions = list_res["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "newer Background session must not displace Interactive session under limit=1: {list_res}"
+    );
+    assert_eq!(sessions[0]["sessionId"], interactive_id);
+    assert_eq!(sessions[0]["profile"], "interactive");
+
+    let mut stop_raw = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": "stop",
+        "method": "daemon/stop",
+        "params": {}
+    }))
+    .unwrap();
+    stop_raw.push(b'\n');
+    w.write_all(&stop_raw).await.unwrap();
+    w.flush().await.unwrap();
+    let _ = lines.next_line().await;
+    running.stop_and_join().await.unwrap();
+    interactive.shutdown_all().await;
 }

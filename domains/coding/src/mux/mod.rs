@@ -3331,6 +3331,30 @@ impl CodingSessionPool {
         )))
     }
 
+    fn validate_background_summary_allowed(
+        &self,
+        item: &BackgroundSessionSummary,
+        allowed_roots: &[PathBuf],
+        canonical_allowed: &[PathBuf],
+    ) -> Result<(), MuxError> {
+        if allowed_roots.is_empty() {
+            return Ok(());
+        }
+        confinement::ensure_dir_within_allowed_roots(&item.cwd, allowed_roots, canonical_allowed)?;
+        if let Some(ref wt) = item.worktree_path {
+            confinement::ensure_dir_within_allowed_roots(wt, allowed_roots, canonical_allowed)?;
+        }
+        if let Some(ref preset) = item.workspace {
+            confinement::validate_workspace_preset_allowed(
+                &self.base_config.agent_dir,
+                preset,
+                allowed_roots,
+                canonical_allowed,
+            )?;
+        }
+        Ok(())
+    }
+
     pub async fn search_sessions(
         &self,
         req: InteractiveSessionSearchRequest,
@@ -3405,6 +3429,17 @@ impl CodingSessionPool {
         };
 
         let now_ms = pi_core::time::unix_timestamp_ms();
+        let live_main_entries: Vec<Arc<InteractiveSessionEntry>> = {
+            let map = self.sessions.read().await;
+            map.values()
+                .filter(|entry| entry.session_kind != SessionKind::Sidecar && !entry.ephemeral)
+                .cloned()
+                .collect()
+        };
+        let live_main_ids: std::collections::HashSet<&str> = live_main_entries
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
         let bg_sessions = if let Some(ref bg) = self.background {
             bg.list_background_sessions(now_ms)
                 .await
@@ -3412,15 +3447,21 @@ impl CodingSessionPool {
         } else {
             Vec::new()
         };
-        let bg_session_ids: std::collections::HashSet<&str> =
-            bg_sessions.iter().map(|s| s.session_id.as_str()).collect();
+        let bg_by_id: HashMap<&str, &BackgroundSessionSummary> = bg_sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s))
+            .collect();
+        let is_unclaimed_background =
+            |id: &str| bg_by_id.contains_key(id) && !live_main_ids.contains(id);
 
         if want_interactive
             && let Some(ref repo) = self.sqlite_repo
             && let Ok(sql_summaries) = repo.list().await
         {
             for sum in sql_summaries {
-                if bg_session_ids.contains(sum.id.as_str()) {
+                if is_unclaimed_background(sum.id.as_str())
+                    || live_main_ids.contains(sum.id.as_str())
+                {
                     continue;
                 }
                 let parsed_meta = sum
@@ -3461,7 +3502,8 @@ impl CodingSessionPool {
                 let Ok(meta) = jsonl_metadata(&path) else {
                     continue;
                 };
-                if bg_session_ids.contains(meta.id.as_str())
+                if is_unclaimed_background(meta.id.as_str())
+                    || live_main_ids.contains(meta.id.as_str())
                     || candidates_by_id.contains_key(&meta.id)
                 {
                     continue;
@@ -3507,37 +3549,15 @@ impl CodingSessionPool {
 
         if want_background {
             for item in &bg_sessions {
-                if !allowed_roots.is_empty() {
-                    if confinement::ensure_dir_within_allowed_roots(
-                        &item.cwd,
-                        allowed_roots,
-                        &canonical_allowed,
-                    )
+                if live_main_ids.contains(item.session_id.as_str()) {
+                    // Taken over into a live Interactive session; owned by `want_interactive`.
+                    continue;
+                }
+                if self
+                    .validate_background_summary_allowed(item, allowed_roots, &canonical_allowed)
                     .is_err()
-                    {
-                        continue;
-                    }
-                    if let Some(ref wt) = item.worktree_path
-                        && confinement::ensure_dir_within_allowed_roots(
-                            wt,
-                            allowed_roots,
-                            &canonical_allowed,
-                        )
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    if let Some(ref preset) = item.workspace
-                        && confinement::validate_workspace_preset_allowed(
-                            &self.base_config.agent_dir,
-                            preset,
-                            allowed_roots,
-                            &canonical_allowed,
-                        )
-                        .is_err()
-                    {
-                        continue;
-                    }
+                {
+                    continue;
                 }
                 let bg_cwd = item
                     .worktree_path
@@ -3562,14 +3582,19 @@ impl CodingSessionPool {
         }
 
         if want_interactive {
-            let map = self.sessions.read().await;
-            for entry in map.values() {
-                if entry.session_kind == SessionKind::Sidecar || entry.ephemeral {
-                    continue;
-                }
+            for entry in &live_main_entries {
+                let bg_item = bg_by_id.get(entry.session_id.as_str()).copied();
                 if self
                     .validate_live_entry_allowed(entry, allowed_roots, &canonical_allowed)
                     .is_err()
+                    || bg_item.is_some_and(|bg| {
+                        self.validate_background_summary_allowed(
+                            bg,
+                            allowed_roots,
+                            &canonical_allowed,
+                        )
+                        .is_err()
+                    })
                 {
                     candidates_by_id.remove(&entry.session_id);
                     continue;
@@ -3588,7 +3613,13 @@ impl CodingSessionPool {
                     .snapshot()
                     .name
                     .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        bg_item.and_then(|bg| {
+                            let p = self.cached_jsonl_preview(&bg.session_jsonl_path);
+                            p.name.or(p.first_user_message)
+                        })
+                    });
                 candidates_by_id.insert(
                     entry.session_id.clone(),
                     SearchCandidate {
@@ -4033,6 +4064,17 @@ impl CodingSessionPool {
             canonical_filters.iter().any(|f| f == &canon)
         };
 
+        let live_main_entries: Vec<Arc<InteractiveSessionEntry>> = {
+            let map = self.sessions.read().await;
+            map.values()
+                .filter(|entry| entry.session_kind != SessionKind::Sidecar && !entry.ephemeral)
+                .cloned()
+                .collect()
+        };
+        let live_main_ids: std::collections::HashSet<&str> = live_main_entries
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
         let bg_sessions = if let Some(ref bg) = self.background {
             bg.list_background_sessions(now_ms)
                 .await
@@ -4040,8 +4082,12 @@ impl CodingSessionPool {
         } else {
             Vec::new()
         };
-        let bg_session_ids: std::collections::HashSet<&str> =
-            bg_sessions.iter().map(|s| s.session_id.as_str()).collect();
+        let bg_by_id: HashMap<&str, &BackgroundSessionSummary> = bg_sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s))
+            .collect();
+        let is_unclaimed_background =
+            |id: &str| bg_by_id.contains_key(id) && !live_main_ids.contains(id);
 
         // 1. Persisted top-level SQLite sessions (`isolated_parent_key IS NULL`).
         if want_interactive
@@ -4051,7 +4097,9 @@ impl CodingSessionPool {
             let mut filtered_sql: Vec<pi::session::SessionSummary> = sql_summaries
                 .into_iter()
                 .filter(|sum| {
-                    if bg_session_ids.contains(sum.id.as_str()) {
+                    if is_unclaimed_background(sum.id.as_str())
+                        || live_main_ids.contains(sum.id.as_str())
+                    {
                         return false;
                     }
                     let parsed_meta = sum
@@ -4102,7 +4150,10 @@ impl CodingSessionPool {
                 let Ok(meta) = jsonl_metadata(&path) else {
                     continue;
                 };
-                if bg_session_ids.contains(meta.id.as_str()) || by_id.contains_key(&meta.id) {
+                if is_unclaimed_background(meta.id.as_str())
+                    || live_main_ids.contains(meta.id.as_str())
+                    || by_id.contains_key(&meta.id)
+                {
                     continue;
                 }
                 let parsed_meta = meta
@@ -4156,45 +4207,24 @@ impl CodingSessionPool {
             }
         }
 
-        // 3. Optional background Always-On sessions from `pi-daemon`.
+        // 3. Optional background Always-On sessions from `pi-daemon` (excluding sessions
+        //    currently taken over into live interactive `self.sessions`).
         if want_background {
-            for item in bg_sessions {
-                if !allowed_roots.is_empty() {
-                    if confinement::ensure_dir_within_allowed_roots(
-                        &item.cwd,
-                        allowed_roots,
-                        &canonical_allowed,
-                    )
-                    .is_err()
-                    {
-                        by_id.remove(&item.session_id);
-                        continue;
-                    }
-                    if let Some(ref wt) = item.worktree_path
-                        && confinement::ensure_dir_within_allowed_roots(
-                            wt,
-                            allowed_roots,
-                            &canonical_allowed,
-                        )
-                        .is_err()
-                    {
-                        by_id.remove(&item.session_id);
-                        continue;
-                    }
-                    if let Some(ref preset) = item.workspace
-                        && confinement::validate_workspace_preset_allowed(
-                            &self.base_config.agent_dir,
-                            preset,
-                            allowed_roots,
-                            &canonical_allowed,
-                        )
-                        .is_err()
-                    {
-                        by_id.remove(&item.session_id);
-                        continue;
-                    }
+            for item in &bg_sessions {
+                if live_main_ids.contains(item.session_id.as_str()) {
+                    continue;
                 }
-                let bg_cwd = item.worktree_path.unwrap_or(item.cwd);
+                if self
+                    .validate_background_summary_allowed(item, allowed_roots, &canonical_allowed)
+                    .is_err()
+                {
+                    by_id.remove(&item.session_id);
+                    continue;
+                }
+                let bg_cwd = item
+                    .worktree_path
+                    .clone()
+                    .unwrap_or_else(|| item.cwd.clone());
                 if !matches_ws(&bg_cwd) {
                     by_id.remove(&item.session_id);
                     continue;
@@ -4209,19 +4239,20 @@ impl CodingSessionPool {
                     .or_else(|| existing.and_then(|e| e.first_user_message.clone()));
                 let workspace_preset = item
                     .workspace
+                    .clone()
                     .or(preview.workspace_preset)
                     .or_else(|| existing.and_then(|e| e.workspace_preset.clone()));
                 by_id.insert(
                     item.session_id.clone(),
                     UnifiedSessionSummary {
-                        session_id: item.session_id,
+                        session_id: item.session_id.clone(),
                         profile: SessionProfile::Background,
                         cwd: bg_cwd.clone(),
                         title,
                         first_user_message,
                         workspace_preset,
-                        branch: item.branch,
-                        jsonl_path: Some(item.session_jsonl_path),
+                        branch: item.branch.clone(),
+                        jsonl_path: Some(item.session_jsonl_path.clone()),
                         is_running: item.is_running,
                         in_memory: item.in_memory,
                         active_subscribers: 0,
@@ -4240,14 +4271,19 @@ impl CodingSessionPool {
 
         // 4. Live in-memory interactive sessions (skip ephemeral & sidecar threads).
         if want_interactive {
-            let map = self.sessions.read().await;
-            for entry in map.values() {
-                if entry.session_kind == SessionKind::Sidecar || entry.ephemeral {
-                    continue;
-                }
+            for entry in &live_main_entries {
+                let bg_item = bg_by_id.get(entry.session_id.as_str()).copied();
                 if self
                     .validate_live_entry_allowed(entry, allowed_roots, &canonical_allowed)
                     .is_err()
+                    || bg_item.is_some_and(|bg| {
+                        self.validate_background_summary_allowed(
+                            bg,
+                            allowed_roots,
+                            &canonical_allowed,
+                        )
+                        .is_err()
+                    })
                 {
                     by_id.remove(&entry.session_id);
                     continue;
@@ -4263,21 +4299,32 @@ impl CodingSessionPool {
                     .and_then(file_mtime_ms)
                     .unwrap_or(now_ms);
                 let existing = by_id.get(&entry.session_id);
+                let bg_preview =
+                    bg_item.map(|bg| self.cached_jsonl_preview(&bg.session_jsonl_path));
                 let title = entry
                     .session
                     .snapshot()
                     .name
                     .map(|raw| raw.trim().to_owned())
                     .filter(|s| !s.is_empty())
+                    .or_else(|| bg_preview.as_ref().and_then(|p| p.name.clone()))
                     .or_else(|| existing.and_then(|item| item.title.clone()));
-                let first_user_message = existing
-                    .and_then(|item| item.first_user_message.clone())
-                    .or_else(|| preview::first_user_message_from_session(&entry.session));
+                let first_user_message = preview::first_user_message_from_session(&entry.session)
+                    .or_else(|| {
+                        bg_preview
+                            .as_ref()
+                            .and_then(|p| p.first_user_message.clone())
+                    })
+                    .or_else(|| existing.and_then(|item| item.first_user_message.clone()));
                 let workspace_preset = entry
                     .workspace_preset
                     .clone()
+                    .or_else(|| bg_item.and_then(|b| b.workspace.clone()))
+                    .or_else(|| bg_preview.as_ref().and_then(|p| p.workspace_preset.clone()))
                     .or_else(|| existing.and_then(|item| item.workspace_preset.clone()));
-                let branch = existing.and_then(|item| item.branch.clone());
+                let branch = bg_item
+                    .and_then(|b| b.branch.clone())
+                    .or_else(|| existing.and_then(|item| item.branch.clone()));
                 let (live_msgs, live_bytes) = entry
                     .session
                     .history()
@@ -6750,5 +6797,217 @@ mod tests {
             vec!["allowed-sess-1".to_owned()],
             "off-root SQLite transcripts must not be loaded into sqlite_preview_cache"
         );
+    }
+
+    #[tokio::test]
+    async fn taken_over_background_session_lists_and_searches_solely_as_interactive_with_branch_intact()
+     {
+        struct MockBackgroundBridge {
+            items: Vec<BackgroundSessionSummary>,
+            extra_roots: Vec<PathBuf>,
+        }
+
+        #[async_trait]
+        impl BackgroundSessionBridge for MockBackgroundBridge {
+            async fn list_background_sessions(
+                &self,
+                _now_ms: i64,
+            ) -> Result<Vec<BackgroundSessionSummary>, MuxError> {
+                Ok(self.items.clone())
+            }
+
+            fn is_session_leased_in_background(&self, _session_id: &str) -> bool {
+                false
+            }
+
+            async fn release_background_lease(
+                &self,
+                session_id: &str,
+            ) -> Result<BackgroundLeaseRelease, MuxError> {
+                let found = self
+                    .items
+                    .iter()
+                    .find(|i| i.session_id == session_id)
+                    .ok_or_else(|| MuxError::NotFound(session_id.to_owned()))?;
+                Ok(BackgroundLeaseRelease {
+                    session_id: found.session_id.clone(),
+                    session_jsonl_path: found.session_jsonl_path.clone(),
+                })
+            }
+
+            fn extra_jsonl_roots(&self) -> Vec<PathBuf> {
+                self.extra_roots.clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let proj_dir = dir.path().join("proj");
+        let bg_threads_dir = agent_dir.join("daemon").join("threads");
+        for p in [&agent_dir, &proj_dir, &bg_threads_dir] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+
+        let taken_path = bg_threads_dir.join("bg-taken-over.jsonl");
+        let taken_header = pi::session::SessionHeader::new("bg-taken-over")
+            .with_cwd(&proj_dir)
+            .unwrap();
+        let taken_state = pi::session::SessionState::new();
+        let (_, taken_mut) = taken_state
+            .prepare_append_message(Message::user(pi_core::UserMessage::text(
+                "taken over SHARED_TAKEOVER_TOKEN prompt",
+                1_000,
+            )))
+            .unwrap();
+        pi_session_store::create_jsonl_journal(&taken_path, taken_header, taken_mut.mutations())
+            .await
+            .unwrap();
+
+        let idle_bg_path = bg_threads_dir.join("bg-still-idle.jsonl");
+        let idle_bg_header = pi::session::SessionHeader::new("bg-still-idle")
+            .with_cwd(&proj_dir)
+            .unwrap();
+        let idle_bg_state = pi::session::SessionState::new();
+        let (_, idle_bg_mut) = idle_bg_state
+            .prepare_append_message(Message::user(pi_core::UserMessage::text(
+                "background SHARED_TAKEOVER_TOKEN prompt",
+                2_000,
+            )))
+            .unwrap();
+        pi_session_store::create_jsonl_journal(
+            &idle_bg_path,
+            idle_bg_header,
+            idle_bg_mut.mutations(),
+        )
+        .await
+        .unwrap();
+
+        let bridge = Arc::new(MockBackgroundBridge {
+            items: vec![
+                BackgroundSessionSummary {
+                    session_id: "bg-taken-over".to_owned(),
+                    cwd: proj_dir.clone(),
+                    worktree_path: None,
+                    workspace: None,
+                    branch: Some("pi/daemon-wt-taken-over".to_owned()),
+                    session_jsonl_path: taken_path.clone(),
+                    is_running: false,
+                    in_memory: false,
+                    pending_approvals: 0,
+                    updated_at_ms: 5_000,
+                },
+                BackgroundSessionSummary {
+                    session_id: "bg-still-idle".to_owned(),
+                    cwd: proj_dir.clone(),
+                    worktree_path: None,
+                    workspace: None,
+                    branch: Some("pi/daemon-wt-idle".to_owned()),
+                    session_jsonl_path: idle_bg_path.clone(),
+                    is_running: false,
+                    in_memory: false,
+                    pending_approvals: 0,
+                    updated_at_ms: 6_000,
+                },
+            ],
+            extra_roots: vec![bg_threads_dir.clone()],
+        });
+
+        let mut opts =
+            CodingSessionPoolOptions::local_mux(Config::new(proj_dir.clone(), agent_dir));
+        opts.background = Some(bridge);
+        let pool = Arc::new(CodingSessionPool::open(opts).unwrap());
+
+        // Hydrate `bg-taken-over` into live `self.sessions` (simulating interactive takeover).
+        let live_entry = pool
+            .open_or_get_session(
+                SubscribeMuxSessionRequest::for_id("bg-taken-over"),
+                &TransportTrust::LocalTrusted,
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_entry.session_id(), "bg-taken-over");
+
+        let now_ms = pi_core::time::unix_timestamp_ms();
+
+        // 1. `profile: Some(SessionProfile::Interactive)` MUST return `bg-taken-over` as Interactive
+        //    with `branch == Some("pi/daemon-wt-taken-over")` preserved!
+        let interactive_only = pool
+            .list_unified_sessions_filtered(
+                now_ms,
+                &[],
+                None,
+                SessionQueryConfinement::unconfined()
+                    .with_profile(Some(SessionProfile::Interactive)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(interactive_only.len(), 1);
+        assert_eq!(interactive_only[0].session_id, "bg-taken-over");
+        assert_eq!(interactive_only[0].profile, SessionProfile::Interactive);
+        assert!(interactive_only[0].in_memory);
+        assert_eq!(
+            interactive_only[0].branch.as_deref(),
+            Some("pi/daemon-wt-taken-over"),
+            "taken-over Interactive session must preserve background branch fallback"
+        );
+
+        // 2. `profile: Some(SessionProfile::Background)` MUST exclude `bg-taken-over` and only list `bg-still-idle`.
+        let background_only = pool
+            .list_unified_sessions_filtered(
+                now_ms,
+                &[],
+                None,
+                SessionQueryConfinement::unconfined()
+                    .with_profile(Some(SessionProfile::Background)),
+            )
+            .await
+            .unwrap();
+        let bg_ids: Vec<&str> = background_only
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(
+            bg_ids,
+            vec!["bg-still-idle"],
+            "taken-over live Interactive session must not appear under SessionProfile::Background"
+        );
+
+        // 3. `search_sessions` with `SessionProfile::Background` vs `SessionProfile::Interactive`
+        //    must likewise partition `bg-taken-over` strictly into `Interactive`.
+        let search_req = InteractiveSessionSearchRequest {
+            query: "SHARED_TAKEOVER_TOKEN".to_owned(),
+            ..Default::default()
+        };
+        let bg_search = pool
+            .search_sessions(
+                search_req.clone(),
+                SessionQueryConfinement::unconfined()
+                    .with_profile(Some(SessionProfile::Background)),
+            )
+            .await
+            .unwrap();
+        let bg_search_ids: Vec<&str> = bg_search
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(bg_search_ids, vec!["bg-still-idle"]);
+
+        let int_search = pool
+            .search_sessions(
+                search_req,
+                SessionQueryConfinement::unconfined()
+                    .with_profile(Some(SessionProfile::Interactive)),
+            )
+            .await
+            .unwrap();
+        let int_search_ids: Vec<&str> = int_search
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(int_search_ids, vec!["bg-taken-over"]);
+
+        pool.shutdown_all().await;
     }
 }
