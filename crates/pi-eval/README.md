@@ -3,7 +3,7 @@
 Domain-neutral evaluation over the shared managed-session lifecycle. `EvalRunner`
 creates an isolated fixture workspace, runs prompts, commands, and reloads, grades
 observations, and persists native session JSONL plus schema-v1 evaluation artifacts.
-`pi-coding-eval` composes the Coding product on this runner; this crate has no Coding
+`apps/pi-eval` (`pi-eval-cli::coding`) composes the Coding product on this runner; this crate has no Coding
 or JavaScript-host dependency.
 
 A target preparer receives `EvalRunContext` once per run and returns

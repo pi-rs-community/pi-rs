@@ -19,6 +19,6 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
 pi-session-core.workspace = true
-pi-session-sqlite.workspace = true
+pi-session-store = { workspace = true, features = ["sqlite"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

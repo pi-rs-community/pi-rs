@@ -7,6 +7,8 @@ mod context;
 mod custom_provider;
 mod generation;
 mod manifest;
+#[cfg(feature = "package-manager")]
+pub mod package_manager;
 mod projection;
 #[cfg(test)]
 mod tool_result_patch_tests;

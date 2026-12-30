@@ -1076,7 +1076,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
     let path = directory.path().join("resume.jsonl");
     let settings = GenerationSettings::default();
 
-    pi_session_jsonl::create_jsonl_journal(
+    pi_session_store::create_jsonl_journal(
         &path,
         crate::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("resume"),
@@ -1097,7 +1097,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
             None,
         )
         .unwrap(),
-        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+        pi_session_store::open_jsonl_journal(&path).await.unwrap(),
         Default::default(),
     )
     .await
@@ -1120,7 +1120,7 @@ async fn explicit_model_wins_over_the_model_saved_in_a_resumed_session() {
             None,
         )
         .unwrap(),
-        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+        pi_session_store::open_jsonl_journal(&path).await.unwrap(),
         SessionOptions::default().initial_model(initial_model_request(
             config.requested_provider.as_deref(),
             config.model.as_deref(),

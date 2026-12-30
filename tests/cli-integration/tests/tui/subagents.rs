@@ -931,7 +931,7 @@ async fn real_subagents_plugin_publishes_live_activities_via_isolated_progress_b
     #[async_trait::async_trait]
     impl SessionGenerationFactory for SubagentProgressFactory {
         fn session_repository(&self) -> Option<Arc<dyn pi_session::SessionRepository>> {
-            Some(Arc::new(pi_session_jsonl::JsonlSessionRepo::new(
+            Some(Arc::new(pi_session_store::JsonlSessionRepo::new(
                 &self.sessions_root,
             )))
         }

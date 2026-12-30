@@ -59,7 +59,7 @@ pi-coding-tools.workspace = true
 pi-plugin-skills.workspace = true
 pi-rpc.workspace = true
 pi-session.workspace = true
-pi-session-jsonl.workspace = true
+pi-session-store.workspace = true
 pi-test-support.workspace = true
 pi-workspace = { workspace = true, features = ["plugin"] }
 tempfile = "3.27.0"

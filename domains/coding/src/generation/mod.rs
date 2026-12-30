@@ -27,14 +27,14 @@ use pi::session::{
     default_allocate_new_session, validate_initial_model_scope,
 };
 use pi_contract::{PluginContext, PresentationMode};
-use pi_js_package_manager::PackageManager as JsPackageManager;
+use pi_js_plugin::package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsResourceDiscoverReason,
 };
 use pi_plugin_manager::loader::NativePluginLoaderOptions;
 use pi_plugin_mcp::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
-use pi_session_jsonl::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
-use pi_session_sqlite::SqliteSessionRepo;
+use pi_session_store::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
+use pi_session_store::SqliteSessionRepo;
 use pi_settings::{SettingsContext, SettingsManager};
 use pi_workspace::SessionHeaderWorkspaceExt;
 
@@ -179,11 +179,11 @@ impl ProductSessionFactory {
         let db_path = self.config.agent_dir.join("sessions.db");
         let legacy_root = self.config.agent_dir.join("sessions");
         let holder_kind = if self.daemon_native_only {
-            pi_session_sqlite::LeaseHolderKind::Daemon
+            pi_session_store::LeaseHolderKind::Daemon
         } else if self.presentation_mode == PresentationMode::Rpc {
-            pi_session_sqlite::LeaseHolderKind::Rpc
+            pi_session_store::LeaseHolderKind::Rpc
         } else {
-            pi_session_sqlite::LeaseHolderKind::Cli
+            pi_session_store::LeaseHolderKind::Cli
         };
         let holder_id = holder_kind.as_str().to_owned();
         let repo = SqliteSessionRepo::open_with_lease_owner(
@@ -316,7 +316,7 @@ impl SessionGenerationFactory for ProductSessionFactory {
     ) -> Result<pi::session::SessionStore, SessionError> {
         let path = Path::new(locator);
         if path.extension() == Some(std::ffi::OsStr::new("jsonl")) {
-            let opened = pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+            let opened = pi_session_store::open_jsonl_journal_with_sync_policy(
                 path,
                 self.config.session_sync_policy,
             )

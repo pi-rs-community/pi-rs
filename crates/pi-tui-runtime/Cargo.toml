@@ -26,7 +26,7 @@ pi-media.workspace = true
 pi-provider-core.workspace = true
 pi-rpc.workspace = true
 pi-session.workspace = true
-pi-session-jsonl.workspace = true
+pi-session-store.workspace = true
 pi-settings.workspace = true
 pi-shell.workspace = true
 pi-tui-kit = { workspace = true, features = ["widgets"] }

@@ -2403,7 +2403,7 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
     let _crashed_claim = inbox.claim_next_ready(2_000, 4).unwrap().unwrap();
 
     {
-        let opened = pi_session_jsonl::open_jsonl_journal(&session_jsonl)
+        let opened = pi_session_store::open_jsonl_journal(&session_jsonl)
             .await
             .unwrap();
         let handle =
@@ -2529,7 +2529,7 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
 
     // Inspect `.jsonl` transcript: `"Read notes.txt and summarize"` must appear ONCE (not twice!)
     // and the replayed `read` ToolResult must NOT be an interrupted error (`is_error == false`).
-    let doc = pi_session_jsonl::read_jsonl(&session_jsonl).unwrap();
+    let doc = pi_session_store::read_jsonl(&session_jsonl).unwrap();
     let runtime_msgs = doc.context().unwrap().runtime_messages();
     let matching_user_count = runtime_msgs
         .iter()
@@ -2580,7 +2580,7 @@ async fn recovered_from_crash_claim_resumes_interrupted_run_without_duplicating_
     let _crashed_cb_claim = inbox.claim_next_ready(3_000, 4).unwrap().unwrap();
 
     {
-        let opened = pi_session_jsonl::open_jsonl_journal(&session_jsonl)
+        let opened = pi_session_store::open_jsonl_journal(&session_jsonl)
             .await
             .unwrap();
         let handle =
@@ -3569,7 +3569,7 @@ async fn fork_of_migrated_jsonl_session_stays_in_sqlite_search_truncation_is_exa
         CreateInteractiveSessionRequest, InteractiveSessionManager, InteractiveSessionSearchRequest,
     };
     use pi_session::SessionRepository;
-    use pi_session_sqlite::SqliteSessionRepo;
+    use pi_session_store::SqliteSessionRepo;
 
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();

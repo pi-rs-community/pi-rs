@@ -30,8 +30,8 @@ use pi_core::{ContentBlock, Message, ThinkingLevel};
 use pi_js_plugin::JsPluginHost;
 use pi_rpc::schema::RpcEventFrame;
 use pi_rpc::ui::{RpcChannelReceiver, RpcChannelSender, RpcConnection, RpcUiBridge};
-use pi_session_jsonl::{JsonlSessionRepo, decode_jsonl_bytes, jsonl_metadata};
-use pi_session_sqlite::{LeaseHolderKind, SessionLease, SqliteSessionRepo};
+use pi_session_store::{JsonlSessionRepo, decode_jsonl_bytes, jsonl_metadata};
+use pi_session_store::{LeaseHolderKind, SessionLease, SqliteSessionRepo};
 use pi_settings::SettingsManager;
 use pi_workspace::CodingContextExt as _;
 use serde::{Deserialize, Serialize};
@@ -2330,7 +2330,7 @@ impl CodingSessionPool {
 
     pub fn validate_jsonl_meta_allowed(
         &self,
-        meta: &pi_session_jsonl::JsonlSessionMetadata,
+        meta: &pi_session_store::JsonlSessionMetadata,
         allowed_roots: &[PathBuf],
         canonical_allowed: &[PathBuf],
     ) -> Result<(), MuxError> {
@@ -3508,7 +3508,7 @@ impl CodingSessionPool {
             {
                 Some(doc)
             } else if let Some(ref path) = cand.jsonl_path {
-                pi_session_jsonl::read_jsonl(path).ok()
+                pi_session_store::read_jsonl(path).ok()
             } else {
                 None
             };

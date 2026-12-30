@@ -1,4 +1,4 @@
-use pi_channel_kit::{SlashCommandKind, parse_slash_command};
+use pi_channel_sdk::kit::{SlashCommandKind, parse_slash_command};
 use pi_channel_sdk::{ControlAction, InboundAttachment, InboundKind, ReplyPolicy};
 
 pub(super) fn build_inbound_kind(

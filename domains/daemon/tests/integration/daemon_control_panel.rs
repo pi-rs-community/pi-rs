@@ -15,7 +15,7 @@ use pi_daemon::{
     PrivateDaemonDir, WorkspaceEnterMode,
 };
 use pi_plugin_workspace::NamedWorkspacePreset;
-use pi_session_jsonl::read_jsonl;
+use pi_session_store::read_jsonl;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 

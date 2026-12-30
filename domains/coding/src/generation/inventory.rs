@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use pi_core::PluginId;
-use pi_js_package_manager::ResolvedExtensionIdentity;
+use pi_js_plugin::package_manager::ResolvedExtensionIdentity;
 use pi_plugin_manager::install::PreparedPluginReconcile;
 use pi_plugin_manager::loader::NativePlugins;
 

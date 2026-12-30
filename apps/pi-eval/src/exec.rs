@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{ArgGroup, Args, ValueEnum};
-use pi_coding_eval::{
+use crate::coding::{
     CodingEvalCase, CodingEvalHarness, CodingEvalSystemPrompt, CodingEvalVariant, CodingFeatureFlag,
 };
 use pi_eval::{

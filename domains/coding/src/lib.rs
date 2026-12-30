@@ -49,7 +49,7 @@ pub use host::{
 pub use pi::provider::{StoredCredential, pkce_s256_challenge};
 pub use pi::providers::catalog::{AuthCheckOptions, AuthCheckResult, AuthCheckStatus};
 pub use pi_coding_tools::support::resolve_read_path;
-pub use pi_plugin_memory_hermes::curator;
+pub use pi_plugin_memory::hermes::curator;
 pub use pi_plugin_workspace::{
     WorkspacePlugin, parse_workspace_preset_metadata, workspace_session_directory_name,
 };
@@ -58,14 +58,13 @@ pub use pi_provider_catalog::{
     ModelsPlugin, ModelsPluginOptions, auth_catalog_builtin_provider_ids, builtin_oauth_flow,
     builtin_provider_supports_oauth,
 };
-pub use pi_session_jsonl as session_jsonl;
-pub use pi_session_jsonl::{
+pub use pi_session_store as session_store;
+pub use pi_session_store::jsonl as session_jsonl;
+pub use pi_session_store::sqlite as session_sqlite;
+pub use pi_session_store::{
     ExactSessionIdResolution, JsonlJournal, JsonlSessionMetadata, JsonlSessionRepo,
-    NewSessionTarget, SyncPolicy, stage_session_import,
-};
-pub use pi_session_sqlite as session_sqlite;
-pub use pi_session_sqlite::{
-    LeaseHolderKind, SessionLease, SessionLeaseInfo, SqliteJournal, SqliteSessionRepo,
+    LeaseHolderKind, NewSessionTarget, SessionLease, SessionLeaseInfo, SqliteJournal,
+    SqliteSessionRepo, SyncPolicy, stage_session_import,
 };
 pub use pi_workspace::{
     AGENT_DIR_ENV_KEY, CodingContextExt, CodingHostContext, MissingWorkspaceError,
@@ -96,7 +95,7 @@ pub fn jsonl_session_options_with_sync_policy(
     sync_policy: SyncPolicy,
 ) -> Result<pi::CreateSessionOptions, pi::HistoryError> {
     Ok(pi::CreateSessionOptions::journal(Box::new(
-        pi_session_jsonl::JsonlJournal::deferred_with_sync_policy(path, sync_policy)?,
+        pi_session_store::JsonlJournal::deferred_with_sync_policy(path, sync_policy)?,
     )))
 }
 
@@ -120,7 +119,7 @@ pub fn builtin_tool_presenters() -> pi::plugin::PresentationRegistry {
         ),
         (
             PluginId::new("memory-hermes"),
-            Arc::new(pi_plugin_memory_hermes::HermesMemoryPresenter),
+            Arc::new(pi_plugin_memory::hermes::HermesMemoryPresenter),
         ),
         (
             PluginId::new("session-search"),

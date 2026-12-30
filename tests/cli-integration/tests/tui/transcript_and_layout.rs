@@ -1684,7 +1684,7 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     let cwd = std::fs::canonicalize(directory.path()).unwrap();
     let sessions = cwd.join("sessions");
     let previous_path = sessions.join("previous.jsonl");
-    let previous_opened = pi_session_jsonl::create_jsonl_journal(
+    let previous_opened = pi_session_store::create_jsonl_journal(
         &previous_path,
         pi_coding::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("previous"),
@@ -1761,7 +1761,7 @@ async fn app_new_defers_session_discovery_until_resume_and_scanner_handles_facts
     let session = Session::create_standalone(
         runtime,
         pi_session::SessionPersistenceConfig::Journal(Box::new(
-            pi_session_jsonl::JsonlJournal::deferred(&current_path).unwrap(),
+            pi_session_store::JsonlJournal::deferred(&current_path).unwrap(),
         )),
         Default::default(),
     )

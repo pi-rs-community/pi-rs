@@ -3,7 +3,7 @@
 README.md
 apps/pi-cli/README.md
 crates/pi-acp/README.md
-crates/pi-js-package-manager/README.md
+crates/pi-js-plugin/README.md
 plugins/features/pi-plugin-mcp/README.md
 crates/pi-media/README.md
 crates/pi-plugin-manager/README.md

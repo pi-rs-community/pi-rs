@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustPromptRequest, ProjectTrustService};
-use pi_js_package_manager::PackageManager as JsPackageManager;
+use pi_js_plugin::package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{JsPluginHost, JsProjectTrustDecision, JsProjectTrustRequest};
 use pi_settings::{SettingsContext, SettingsManager};
 use tokio::sync::mpsc;

@@ -18,6 +18,7 @@ pub use pi_macros::channel_plugin;
 pub const CHANNEL_PLUGIN_ABI_VERSION: u32 = 5;
 
 mod driver;
+pub mod kit;
 mod types;
 
 pub use driver::{

@@ -74,7 +74,7 @@ fn streaming_token_delta_without_hooks_stays_within_allocation_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("alloc-stream.jsonl");
         let opened =
-            pi_session_jsonl::create_jsonl_journal(&path, SessionHeader::new("alloc-stream"), &[])
+            pi_session_store::create_jsonl_journal(&path, SessionHeader::new("alloc-stream"), &[])
                 .await
                 .unwrap();
 

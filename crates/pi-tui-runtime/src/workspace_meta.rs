@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use pi_core::{ContentBlock, Environment, Message};
 use pi_session::CreateSessionOptions;
-use pi_session_jsonl::{JsonlJournal, SyncPolicy};
+use pi_session_store::{JsonlJournal, SyncPolicy};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 

@@ -2096,7 +2096,7 @@ pub(super) fn validate_remote_rpc_command(
                 ));
             }
             if !state.allowed_roots.is_empty() {
-                let meta = pi_session_jsonl::jsonl_metadata(&canonical_target).map_err(|err| {
+                let meta = pi_session_store::jsonl_metadata(&canonical_target).map_err(|err| {
                     pi_daemon_store::DaemonError::InvalidInput(format!(
                         "invalid session file metadata: {err}"
                     ))
@@ -2285,7 +2285,7 @@ mod tests {
         let header = pi_session::SessionHeader::new("secret-bg-1")
             .with_cwd(&secret_dir)
             .unwrap();
-        pi_session_jsonl::create_jsonl_journal(&secret_jsonl, header, &[])
+        pi_session_store::create_jsonl_journal(&secret_jsonl, header, &[])
             .await
             .unwrap();
 

@@ -285,7 +285,7 @@ async fn ctrl_b_backgrounds_blocking_bash_and_unblocks_queued_steer() {
     #[async_trait::async_trait]
     impl SessionGenerationFactory for BackgroundBashFactory {
         fn session_repository(&self) -> Option<Arc<dyn pi_session::SessionRepository>> {
-            Some(Arc::new(pi_session_jsonl::JsonlSessionRepo::new(
+            Some(Arc::new(pi_session_store::JsonlSessionRepo::new(
                 &self.sessions_root,
             )))
         }
@@ -774,7 +774,7 @@ async fn ctrl_b_backgrounds_codemode_survives_reload_and_rebinds_to_g2() {
     #[async_trait::async_trait]
     impl SessionGenerationFactory for BackgroundCodemodeFactory {
         fn session_repository(&self) -> Option<Arc<dyn pi_session::SessionRepository>> {
-            Some(Arc::new(pi_session_jsonl::JsonlSessionRepo::new(
+            Some(Arc::new(pi_session_store::JsonlSessionRepo::new(
                 &self.sessions_root,
             )))
         }

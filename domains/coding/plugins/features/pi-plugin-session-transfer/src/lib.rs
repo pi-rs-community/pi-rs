@@ -561,13 +561,13 @@ mod tests {
             &self,
             locator: &str,
         ) -> Result<pi_session::SessionStore, SessionError> {
-            let opened = pi_session_jsonl::open_jsonl_journal(locator).await?;
+            let opened = pi_session_store::open_jsonl_journal(locator).await?;
             pi_session::SessionStore::from_opened(opened, tokio::runtime::Handle::current())
                 .map_err(SessionError::from)
         }
 
         fn normalize_storage_key(&self, locator: &str) -> String {
-            pi_session_jsonl::comparable_path(Path::new(locator))
+            pi_session_store::comparable_path(Path::new(locator))
                 .to_string_lossy()
                 .into_owned()
         }
@@ -675,7 +675,7 @@ mod tests {
             lifecycle: lifecycle.clone(),
         });
         let initial_path = session_directory.join("current.jsonl");
-        let initial_opened = pi_session_jsonl::create_jsonl_journal(
+        let initial_opened = pi_session_store::create_jsonl_journal(
             &initial_path,
             pi_session::SessionHeader::new("transfer-fixture")
                 .with_cwd(&workspace)
@@ -799,7 +799,7 @@ mod tests {
                 )
                 .unwrap();
             } else {
-                let opened = pi_session_jsonl::create_jsonl_journal(
+                let opened = pi_session_store::create_jsonl_journal(
                     &source,
                     pi_session::SessionHeader::new("portable")
                         .with_cwd(directory.path())
@@ -826,7 +826,7 @@ mod tests {
                 .create_session(
                     TestCreateSessionOptionsWorkspaceExt::with_cwd(
                         pi_session::CreateSessionOptions::journal(Box::new(
-                            pi_session_jsonl::JsonlJournal::deferred(
+                            pi_session_store::JsonlJournal::deferred(
                                 session_directory.join("current.jsonl"),
                             )
                             .unwrap(),
@@ -866,7 +866,7 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
@@ -893,7 +893,7 @@ mod tests {
             .create_session(
                 TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
-                        pi_session_jsonl::JsonlJournal::deferred(
+                        pi_session_store::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
                         )
                         .unwrap(),
@@ -952,7 +952,7 @@ mod tests {
         .expect("detached replacement did not publish");
         assert_eq!(handle.location().file_path(), Some(staged_path.as_path()));
         assert!(staged_path.exists());
-        let reopened = pi_session_jsonl::open_jsonl_journal(&staged_path)
+        let reopened = pi_session_store::open_jsonl_journal(&staged_path)
             .await
             .unwrap();
         pi_session::SessionStore::from_opened(reopened, tokio::runtime::Handle::current())
@@ -970,7 +970,7 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
@@ -1000,7 +1000,7 @@ mod tests {
             .create_session(
                 TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
-                        pi_session_jsonl::JsonlJournal::deferred(
+                        pi_session_store::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
                         )
                         .unwrap(),
@@ -1049,7 +1049,7 @@ mod tests {
                 .unwrap()
                 .starts_with(&expected_prefix)
         );
-        let document = pi_session_jsonl::read_jsonl(&staged_path).unwrap();
+        let document = pi_session_store::read_jsonl(&staged_path).unwrap();
         assert_eq!(document.name.as_deref(), Some("continued"));
         sessions.shutdown().await.unwrap();
     }
@@ -1060,7 +1060,7 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
@@ -1089,7 +1089,7 @@ mod tests {
             .create_session(
                 TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
-                        pi_session_jsonl::JsonlJournal::deferred(
+                        pi_session_store::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
                         )
                         .unwrap(),
@@ -1119,7 +1119,7 @@ mod tests {
         let session_directory = directory.path().join("sessions");
         std::fs::create_dir(&session_directory).unwrap();
         let source = directory.path().join("portable.jsonl");
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             &source,
             pi_session::SessionHeader::new("portable")
                 .with_cwd(directory.path())
@@ -1146,7 +1146,7 @@ mod tests {
             .create_session(
                 TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
-                        pi_session_jsonl::JsonlJournal::deferred(
+                        pi_session_store::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
                         )
                         .unwrap(),
@@ -1235,7 +1235,7 @@ mod tests {
             .create_session(
                 TestCreateSessionOptionsWorkspaceExt::with_cwd(
                     pi_session::CreateSessionOptions::journal(Box::new(
-                        pi_session_jsonl::JsonlJournal::deferred(
+                        pi_session_store::JsonlJournal::deferred(
                             session_directory.join("current.jsonl"),
                         )
                         .unwrap(),

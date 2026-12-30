@@ -5,7 +5,7 @@ use pi::SessionRepository;
 use pi_plugin_manager::HOST_TARGET;
 use pi_plugin_manager::loader::{NativePluginLoader, NativePluginLoaderOptions};
 use pi_plugin_manager::native::NATIVE_PLUGIN_ABI_VERSION;
-use pi_session_jsonl::JsonlSessionRepo;
+use pi_session_store::JsonlSessionRepo;
 use pi_settings::{SettingsContext, SettingsManager};
 use serde::Serialize;
 

@@ -5,10 +5,19 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod cli;
+
 use clap::{Parser, Subcommand};
 use pi_daemon::cli_host::{self, DaemonCliEnv, DaemonHostCommand};
-use pi_daemon_cli::{AttachExit, AttachOptions, DaemonCommand, DaemonHostDispatcher};
 use pi_js_plugin::JsPluginHost;
+
+pub use cli::{
+    AttachExit, AttachOptions, DaemonCommand, DaemonDevicesAction, DaemonDevicesCommand,
+    DaemonDreamAction, DaemonDreamSubcommand, DaemonHostDispatcher, DaemonServiceAction,
+    DaemonServiceCommand, DaemonSignalsAction, DaemonSignalsCommand, DaemonWorktreeAction,
+    DaemonWorktreeCommand, SessionTakeoverTarget, daemon_socket_path, dispatch_daemon_command,
+    run_attach,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -310,7 +319,7 @@ fn find_sibling_or_path_pi() -> PathBuf {
 
 fn exec_takeover_in_pi(
     cli: &DaemonCli,
-    resume_target: pi_daemon_cli::SessionTakeoverTarget,
+    resume_target: SessionTakeoverTarget,
 ) -> Result<i32, String> {
     let pi_bin = find_sibling_or_path_pi();
     let mut cmd = std::process::Command::new(&pi_bin);
@@ -405,7 +414,7 @@ pub async fn run_cli(
 
     match &cli.command {
         DaemonCliCommand::Daemon(command) => {
-            pi_daemon_cli::dispatch_daemon_command(command, &dispatcher).await
+            dispatch_daemon_command(command, &dispatcher).await
         }
         DaemonCliCommand::Approve {
             approval_id,
@@ -449,7 +458,7 @@ pub async fn run_cli(
                 fullscreen: cli.fullscreen || !cli.no_fullscreen,
             };
             let registries = pi_coding::builtin_tui_registries(&agent_dir, &cwd, cli.approve);
-            match pi_daemon_cli::run_attach(&options, registries).await? {
+            match run_attach(&options, registries).await? {
                 AttachExit::Detached => Ok(0),
                 AttachExit::Takeover(resume_target) => exec_takeover_in_pi(&cli, resume_target),
             }
@@ -508,7 +517,6 @@ mod tests {
 
     #[test]
     fn parses_daemon_dream_subcommands() {
-        use pi_daemon_cli::DaemonDreamSubcommand;
 
         let parse = |args: &[&str]| {
             let mut argv: Vec<OsString> = vec!["pi-daemon".into()];

@@ -28,6 +28,6 @@ uuid = { version = "1.18.1", features = ["v4", "v7"] }
 pi-provider-core.workspace = true
 pi-agent.workspace = true
 pi-session.workspace = true
-pi-session-jsonl.workspace = true
+pi-session-store.workspace = true
 pi-test-support.workspace = true
 tempfile = "3.21.0"

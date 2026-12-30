@@ -24,8 +24,7 @@ notify = "8.2.2"
 pi.workspace = true
 pi-agent.workspace = true
 pi-core.workspace = true
-pi-js-package-manager.workspace = true
-pi-js-plugin.workspace = true
+pi-js-plugin = { workspace = true, features = ["package-manager"] }
 pi-media.workspace = true
 pi-contract.workspace = true
 pi-provider-core.workspace = true
@@ -37,8 +36,7 @@ pi-provider-catalog.workspace = true
 pi-plugin-manager.workspace = true
 pi-mcp.workspace = true
 pi-plugin-mcp.workspace = true
-pi-plugin-memory-hermes.workspace = true
-pi-plugin-memory.workspace = true
+pi-plugin-memory = { workspace = true, features = ["hermes"] }
 pi-plugin-session-search.workspace = true
 pi-wire-openai.workspace = true
 pi-plugin-session-transfer.workspace = true
@@ -47,8 +45,7 @@ pi-plugin-tidy = { workspace = true, optional = true }
 pi-plugin-tool-search.workspace = true
 pi-plugin-workspace.workspace = true
 pi-rpc.workspace = true
-pi-session-jsonl.workspace = true
-pi-session-sqlite.workspace = true
+pi-session-store = { workspace = true, features = ["sqlite"] }
 pi-settings.workspace = true
 pi-shell.workspace = true
 pi-telemetry = { workspace = true, features = ["flight-recorder"] }

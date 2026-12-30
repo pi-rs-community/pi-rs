@@ -83,8 +83,8 @@ pi
 
 ### 从源码运行
 
-仓库开发要求 Rust 1.100 或更新版本以及 Node.js 20 或更新版本。仓库通过
-`rust-toolchain.toml` 固定使用 Rust 1.100.1。
+仓库开发要求 Rust 1.101 或更新版本以及 Node.js 20 或更新版本。仓库通过
+`rust-toolchain.toml` 固定使用 Rust 1.101.0。
 
 ```bash
 git clone https://github.com/pi-rs-community/pi-rs.git
@@ -542,9 +542,8 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 | `plugins/features/pi-plugin-tool-images`   | 工具返回图片的多模态格式转换与模型规格缩放                                   |
 | `domains/coding`                           | Coding 默认配置、项目资源、工具与产品 generation 装配                        |
 | `crates/pi-eval`                           | 通用评测执行、评分、产物和对比报告                                           |
-| `domains/coding/eval`                      | Coding 评测配置与隔离产品环境准备（`pi-coding-eval`）                        |
-| `apps/pi-eval`                             | 评测 CLI、用例目录与结果展示                                                 |
-| `examples/order-agent`                     | 使用通用 SDK 的确定性订单查询示例                                            |
+| `apps/pi-eval`                             | Coding 评测配置、CLI、用例目录与结果展示                                     |
+| `crates/pi/examples/order_agent.rs`        | 使用通用 SDK 的确定性订单查询示例                                            |
 | `crates/pi-plugin`                         | 统一 Plugin 接口、准备、强类型 context、generation driver 与可选 native 导出 |
 | `crates/pi-core`                           | 消息、模型、工具数据与会话共享 wire 类型                                     |
 | `crates/pi-media`                          | 共享图片校验、缩放和格式转换                                                 |
@@ -561,8 +560,7 @@ Agent 状态。Manager 会选择准确的 host target、保留声明顺序、校
 | `apps/pi-cli/src/markdown`                 | TUI 所有的 Markdown 解析、streaming mend、语法高亮和 Ratatui 渲染            |
 | `crates/pi-plugin-macros`                  | 静态与 native 插件过程宏                                                     |
 | `crates/pi-plugin-manager`                 | Native 加载、安装与同步，以及可选的构建发布工具                              |
-| `crates/pi-js-package-manager`             | Pi 兼容的 JS/TS 发现与本地/npm/git package 管理                              |
-| `crates/pi-js-plugin` / `bindings/pi-napi` | 强类型 JS lifecycle adapter 与 Node/NAPI 边界                                |
+| `crates/pi-js-plugin` / `bindings/pi-napi` | 强类型 JS lifecycle adapter、`package-manager` 扩展管理与 Node/NAPI 边界     |
 | `packages/pi`                              | Node 启动层、Pi extension 发现、Jiti loader 和 callback generations          |
 | `plugins/`                                 | 跨领域通用 Provider（`providers/*`）与通用编排能力（`skills`、`prompts`、`subagents`、`mcp`） |
 | `domains/coding/plugins/`                  | Coding 专属插件：基础插件 `core/`（本地文件与终端工具）与特性插件 `features/`（`workspace`/Project、`hashline-edit`、`codemode`、`memory-hermes`、`schedule`、`session-transfer`） |

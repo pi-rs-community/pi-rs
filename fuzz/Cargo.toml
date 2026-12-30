@@ -13,7 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 pi-agent = { path = "../crates/pi-agent" }
 pi-markdown = { path = "../crates/pi-markdown" }
-pi-session-jsonl = { path = "../crates/pi-session-jsonl" }
+pi-session-store = { path = "../crates/pi-session-store" }
 pi-tui-runtime = { path = "../crates/pi-tui-runtime" }
 
 [[bin]]

@@ -51,7 +51,7 @@ use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
     resolve_preset_spec,
 };
-use pi_session_jsonl::JsonlSessionRepo;
+use pi_session_store::JsonlSessionRepo;
 use pi_settings::SettingsManager;
 use pi_workspace::WorkspaceSpec;
 pub use pi_workspace::worktrees::{ManagedWorktree, ManagedWorktreeService};
@@ -1160,7 +1160,7 @@ impl DaemonSessionRunner {
             ))
         })?;
         let read_path = canonical.clone();
-        let doc = tokio::task::spawn_blocking(move || pi_session_jsonl::read_jsonl(&read_path))
+        let doc = tokio::task::spawn_blocking(move || pi_session_store::read_jsonl(&read_path))
             .await
             .map_err(|err| {
                 DaemonError::TransientStorage(format!("adopt_session blocking task failed: {err}"))

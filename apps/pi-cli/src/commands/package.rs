@@ -1,6 +1,6 @@
 use std::io::IsTerminal;
 
-use pi_js_package_manager::{
+use pi_js_plugin::package_manager::{
     ManageOperation, ManageResult, PackageManager, PackageScope, ResolveRequest,
 };
 use pi_settings::SettingsManager;
@@ -166,7 +166,7 @@ fn update_confirmation(requested_source: Option<&str>) -> String {
     )
 }
 
-fn render_packages(packages: &[&pi_js_package_manager::ConfiguredPackage]) {
+fn render_packages(packages: &[&pi_js_plugin::package_manager::ConfiguredPackage]) {
     for package in packages {
         let filtered = if package.filtered { " (filtered)" } else { "" };
         println!("  {}{filtered}", package.source);

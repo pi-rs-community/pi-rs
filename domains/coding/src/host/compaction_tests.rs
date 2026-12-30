@@ -103,7 +103,7 @@ fn options(root: &Path, compaction: Value) -> SessionOptions {
 
 async fn seed(path: &Path, total_tokens: u64, model: &str) {
     use crate::SessionHeaderWorkspaceExt;
-    let opened = pi_session_jsonl::create_jsonl_journal(
+    let opened = pi_session_store::create_jsonl_journal(
         path,
         SessionHeader::new("compaction-settings")
             .with_cwd(path.parent().unwrap())
@@ -191,7 +191,7 @@ async fn model_overrides_reach_manual_pre_prompt_post_run_and_overflow_preparati
         };
         let session = Session::open_standalone(
             runtime(root.path(), turns, preparations.clone()),
-            pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+            pi_session_store::open_jsonl_journal(&path).await.unwrap(),
             options(
                 root.path(),
                 json!({
@@ -256,7 +256,7 @@ async fn selected_model_changes_budget_and_policy_without_mutating_ordinary_sett
             ],
             preparations.clone(),
         ),
-        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+        pi_session_store::open_jsonl_journal(&path).await.unwrap(),
         options.clone(),
     )
     .await
@@ -303,7 +303,7 @@ async fn resumed_model_resolves_its_override_not_the_runtime_bootstrap_model() {
     let preparations: Preparations = Arc::default();
     let session = Session::open_standalone(
         runtime(root.path(), vec![], preparations.clone()),
-        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+        pi_session_store::open_jsonl_journal(&path).await.unwrap(),
         options(
             root.path(),
             json!({"enabled":false, "reserveTokens":10,
@@ -328,7 +328,7 @@ async fn invalid_selected_model_settings_fail_lazily_and_toggles_still_work() {
     let preparations: Preparations = Arc::default();
     let session = Session::open_standalone(
         runtime(root.path(), vec![], preparations.clone()),
-        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+        pi_session_store::open_jsonl_journal(&path).await.unwrap(),
         options(
             root.path(),
             json!({"keepRecentTokens":150,

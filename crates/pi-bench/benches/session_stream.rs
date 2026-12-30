@@ -230,7 +230,7 @@ impl Fixture {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("session.jsonl");
         let opened =
-            pi_session_jsonl::create_jsonl_journal(&path, SessionHeader::new("bench-stream"), &[])
+            pi_session_store::create_jsonl_journal(&path, SessionHeader::new("bench-stream"), &[])
                 .await?;
         let log = SessionStore::from_opened(opened, tokio::runtime::Handle::current())?;
         let payload = "x".repeat(PAYLOAD_BYTES);
@@ -270,7 +270,7 @@ impl Fixture {
             .build()?;
         let session = Session::open_standalone(
             runtime,
-            pi_session_jsonl::open_jsonl_journal(&path).await?,
+            pi_session_store::open_jsonl_journal(&path).await?,
             SessionOptions::default().compaction(CompactionSettings {
                 enabled: false,
                 ..CompactionSettings::default()
@@ -287,7 +287,7 @@ impl Fixture {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("session-5mb.jsonl");
         let opened =
-            pi_session_jsonl::create_jsonl_journal(&path, SessionHeader::new("bench-5mb"), &[])
+            pi_session_store::create_jsonl_journal(&path, SessionHeader::new("bench-5mb"), &[])
                 .await?;
         let payload: Arc<str> = Arc::from("z".repeat(payload_bytes));
         let runtime = PiRuntime::builder()

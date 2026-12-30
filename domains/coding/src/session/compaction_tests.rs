@@ -378,7 +378,7 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
             .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("session.jsonl");
-        let opened = pi_session_jsonl::create_jsonl_journal(
+        let opened = pi_session_store::create_jsonl_journal(
             &path,
             crate::SessionHeaderWorkspaceExt::with_cwd(
                 SessionHeader::new("oracle"),
@@ -430,7 +430,7 @@ async fn current_oracle_live_summary_requests_match_initial_split_and_incrementa
         let settings = serde_json::from_value(case["settings"].clone()).unwrap();
         let session = Session::open_standalone(
             runtime,
-            pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+            pi_session_store::open_jsonl_journal(&path).await.unwrap(),
             SessionOptions::default()
                 .compaction(settings)
                 .compaction_policy(std::sync::Arc::new(CodingCompactionPolicy)),
@@ -471,7 +471,7 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("session.jsonl");
-    let opened = pi_session_jsonl::create_jsonl_journal(
+    let opened = pi_session_store::create_jsonl_journal(
         &path,
         crate::SessionHeaderWorkspaceExt::with_cwd(
             SessionHeader::new("branch-budget"),
@@ -520,7 +520,7 @@ async fn branch_metadata_includes_first_over_budget_tool_call_but_not_its_prompt
         .unwrap();
     let session = Session::open_standalone(
         runtime,
-        pi_session_jsonl::open_jsonl_journal(&path).await.unwrap(),
+        pi_session_store::open_jsonl_journal(&path).await.unwrap(),
         SessionOptions::default()
             .context_window(100)
             .branch_summary_reserve_tokens(98)
@@ -598,7 +598,7 @@ async fn coding_branch_summary_uses_file_tracking_and_the_legacy_wrapper() {
     let session = Session::create_standalone(
         runtime,
         SessionPersistenceConfig::Journal(Box::new(
-            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+            pi_session_store::JsonlJournal::deferred(directory.path().join("session.jsonl"))
                 .unwrap(),
         )),
         SessionOptions::default().compaction_policy(std::sync::Arc::new(CodingCompactionPolicy)),
@@ -689,7 +689,7 @@ async fn coding_session_configuration_preserves_file_metadata_in_compaction() {
     let session = Session::create_standalone(
         runtime,
         SessionPersistenceConfig::Journal(Box::new(
-            pi_session_jsonl::JsonlJournal::deferred(directory.path().join("session.jsonl"))
+            pi_session_store::JsonlJournal::deferred(directory.path().join("session.jsonl"))
                 .unwrap(),
         )),
         options,

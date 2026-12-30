@@ -456,7 +456,7 @@ impl InteractiveSessionManager {
 
     pub(crate) fn validate_jsonl_meta_allowed(
         &self,
-        meta: &pi_session_jsonl::JsonlSessionMetadata,
+        meta: &pi_session_store::JsonlSessionMetadata,
         allowed_roots: &[PathBuf],
         canonical_allowed: &[PathBuf],
     ) -> Result<(), DaemonError> {

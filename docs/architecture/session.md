@@ -6,8 +6,7 @@
 | --- | --- |
 | `crates/pi-session-core` | Storage-agnostic Pi v4 wire schema (`SessionHeader`, `SessionMutation`, `SessionRecord`, `SessionEntry`), in-memory tree/lane `SessionState`, `SessionJournal` & `SessionRepository` traits, and v4 JSONL codec |
 | `crates/pi-session` | Live `Session` / `SessionManager` lifecycle, `EventRingBuffer` fanout, durable queues, compaction orchestration, generation transitions, fork/branch navigation, and crash-safe recovery reduction |
-| `crates/pi-session-sqlite` | Primary WAL-backed SQLite repository (`<agent_dir>/sessions.db`), atomic writer leases (`LeaseHolderKind::{Cli, Rpc, Daemon}`), isolated child sessions, and lazy one-time auto-import of legacy `.jsonl` sessions |
-| `crates/pi-session-jsonl` | Local `.jsonl` Pi v4 journal adapter (`SyncPolicy::{Strict, Boundary}`), torn-tail repair, atomic fork staging, and non-destructive v1/v2/v3 session import |
+| `crates/pi-session-store` | Local persistence adapters: `sqlite` feature for the primary WAL-backed SQLite repository (`<agent_dir>/sessions.db`), atomic writer leases (`LeaseHolderKind::{Cli, Rpc, Daemon}`), isolated child sessions, and lazy one-time auto-import of legacy `.jsonl` sessions; `jsonl` (default feature) for local `.jsonl` Pi v4 journals (`SyncPolicy::{Strict, Boundary}`), torn-tail repair, atomic fork staging, and non-destructive v1/v2/v3 session import |
 
 ## Storage & Materialization Invariants
 
@@ -17,7 +16,7 @@
 2. **Primary SQLite Repository + JSONL Interop:** `ProductSessionFactory::sqlite_session_repository`
    opens `<agent_dir>/sessions.db` in WAL mode with lease enforcement (`LeaseHolderKind`) and runs a
    one-time import of legacy `<agent_dir>/sessions/**/*.jsonl` files. Explicit `.jsonl` locators
-   continue to open directly via `pi-session-jsonl` for Pi v4 interchange and `/export` / `/import`.
+   continue to open directly via `pi-session-store`'s `jsonl` adapter for Pi v4 interchange and `/export` / `/import`.
 3. **Tree & Lane Semantics:** Every entry records `(id, seq, parent_id, lane)` so branches, forks,
    and subagent isolated sessions (`isolated_parent_key`) remain cleanly separated. `SessionState`
    repairs dangling assistant tool calls before every provider request.

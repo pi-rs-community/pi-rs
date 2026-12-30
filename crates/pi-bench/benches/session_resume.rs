@@ -88,7 +88,7 @@ impl SessionFixture {
     ) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
-        let opened = executor.block_on(pi_session_jsonl::create_jsonl_journal(
+        let opened = executor.block_on(pi_session_store::create_jsonl_journal(
             &path,
             SessionHeader::new(format!("bench-{name}")),
             &[],
@@ -166,7 +166,7 @@ impl SessionFixture {
     ) -> BenchResult<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(format!("{name}.jsonl"));
-        let journal = pi_session_jsonl::JsonlJournal::deferred(&path)?;
+        let journal = pi_session_store::JsonlJournal::deferred(&path)?;
         let log = SessionStore::deferred(
             SessionHeader::new(format!("bench-{name}")),
             Box::new(journal),
@@ -264,7 +264,7 @@ impl SessionFixture {
 
     fn verify(&self, executor: &tokio::runtime::Runtime) -> Result<(), String> {
         let opened = executor
-            .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
+            .block_on(pi_session_store::open_jsonl_journal(&self.path))
             .map_err(|error| error.to_string())?;
         let (header, state) = opened.into_state().map_err(|error| error.to_string())?;
         let document = state.document(&header);
@@ -319,7 +319,7 @@ impl SessionFixture {
             parameters.clone(),
             || {
                 let opened = executor
-                    .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
+                    .block_on(pi_session_store::open_jsonl_journal(&self.path))
                     .map_err(|error| error.to_string())?;
                 let log = SessionStore::from_opened(opened, executor.handle().clone())
                     .map_err(|error| error.to_string())?;
@@ -347,7 +347,7 @@ impl SessionFixture {
         )?);
 
         let opened = executor
-            .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
+            .block_on(pi_session_store::open_jsonl_journal(&self.path))
             .map_err(|error| error.to_string())?;
         let log = SessionStore::from_opened(opened, executor.handle().clone())
             .map_err(|error| error.to_string())?;
@@ -458,7 +458,7 @@ impl SessionFixture {
             self.expected_entries, self.expected_records, self.file_bytes
         ));
         let opened = executor
-            .block_on(pi_session_jsonl::open_jsonl_journal(&self.path))
+            .block_on(pi_session_store::open_jsonl_journal(&self.path))
             .map_err(|error| error.to_string())?;
         let log = SessionStore::from_opened(opened, executor.handle().clone())
             .map_err(|error| error.to_string())?;

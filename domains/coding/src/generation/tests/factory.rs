@@ -502,7 +502,7 @@ async fn product_factory_defers_dynamic_provider_commit_until_session_activation
     let prepared = factory
         .prepare_generation(SessionGenerationRequest {
             storage_key: Some(
-                pi_session_jsonl::comparable_path(&session_path)
+                pi_session_store::comparable_path(&session_path)
                     .to_string_lossy()
                     .into_owned(),
             ),
@@ -866,7 +866,7 @@ async fn runtime_extension_mcp_mutations_publish_through_whole_generation_reload
     );
 
     let resume_path = agent_dir.join("runtime-extension-mcp-resume.jsonl");
-    let resume_opened = pi_session_jsonl::create_jsonl_journal(
+    let resume_opened = pi_session_store::create_jsonl_journal(
         &resume_path,
         crate::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("resume-target"),
@@ -2214,7 +2214,7 @@ async fn js_extension_can_override_builtin_memory_tool_when_memory_feature_is_en
     // `ActiveToolsChange` lists `read`/`wiki_note_save` and does NOT list `"memory"`).
     let resume_path = agent_dir.join("sessions/pre-ext.jsonl");
     std::fs::create_dir_all(resume_path.parent().unwrap()).unwrap();
-    pi_session_jsonl::create_jsonl_journal(
+    pi_session_store::create_jsonl_journal(
         &resume_path,
         pi_workspace::SessionHeaderWorkspaceExt::with_cwd(
             pi_session::SessionHeader::new("pre-ext"),
@@ -2808,7 +2808,7 @@ async fn product_session_factory_defaults_repository_sessions_to_sqlite_wal_stor
             1,
         )))
         .unwrap();
-    let _ = pi_session_jsonl::create_jsonl_journal(
+    let _ = pi_session_store::create_jsonl_journal(
         &legacy_path,
         legacy_header,
         legacy_batch.mutations(),

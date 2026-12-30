@@ -36,7 +36,7 @@ pub(crate) struct EmbeddedCardImage {
 
 /// Splits Markdown text into UTF-8 and fenced-code-block safe chunks, each `<= max_bytes`.
 pub(crate) fn split_markdown_chunks(body: &str, max_bytes: usize) -> Vec<String> {
-    pi_channel_kit::chunk_markdown_with_fences(body, max_bytes)
+    pi_channel_sdk::kit::chunk_markdown_with_fences(body, max_bytes)
 }
 
 /// Builds a Schema 2.0 streaming (or terminal) live progress card for CardKit v1 / PATCH updates.

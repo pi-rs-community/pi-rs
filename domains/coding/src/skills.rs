@@ -8,25 +8,25 @@ use pi::skills::{
     SkillLoaderOptions, SkillOverridePatterns, SkillPathEntry, SkillPrecedenceTier,
     management::SkillLibrary,
 };
-use pi_plugin_memory_hermes::{HermesMemoryPlugin, discover_managed_skill_roots};
+use pi_plugin_memory::hermes::{HermesMemoryPlugin, discover_managed_skill_roots};
 use pi_settings::{SettingsContext, SettingsManager};
 
 use crate::host::settings::GenerationSettings;
 use crate::{Config, ProjectTrustEvaluation, ProjectTrustService};
 
 fn package_skill_entry(
-    resource: &pi_js_package_manager::ResolvedSkillResource,
+    resource: &pi_js_plugin::package_manager::ResolvedSkillResource,
     tier: SkillPrecedenceTier,
 ) -> SkillPathEntry {
     let scope = match resource.scope {
-        pi_js_package_manager::ResolvedResourceScope::Workspace
-        | pi_js_package_manager::ResolvedResourceScope::Project => CommandSourceScope::Project,
-        pi_js_package_manager::ResolvedResourceScope::User => CommandSourceScope::User,
-        pi_js_package_manager::ResolvedResourceScope::Temporary => CommandSourceScope::Temporary,
+        pi_js_plugin::package_manager::ResolvedResourceScope::Workspace
+        | pi_js_plugin::package_manager::ResolvedResourceScope::Project => CommandSourceScope::Project,
+        pi_js_plugin::package_manager::ResolvedResourceScope::User => CommandSourceScope::User,
+        pi_js_plugin::package_manager::ResolvedResourceScope::Temporary => CommandSourceScope::Temporary,
     };
     let origin = match resource.origin {
-        pi_js_package_manager::ResolvedResourceOrigin::Package => CommandSourceOrigin::Package,
-        pi_js_package_manager::ResolvedResourceOrigin::TopLevel => CommandSourceOrigin::TopLevel,
+        pi_js_plugin::package_manager::ResolvedResourceOrigin::Package => CommandSourceOrigin::Package,
+        pi_js_plugin::package_manager::ResolvedResourceOrigin::TopLevel => CommandSourceOrigin::TopLevel,
     };
     SkillPathEntry::new(&resource.path)
         .with_tier(tier)
@@ -191,7 +191,7 @@ pub fn desktop_skill_library(
     config.discover_extensions = false;
     let mut settings = GenerationSettings::from_snapshot(&config, &snapshot);
     let installed_resources =
-        pi_js_package_manager::PackageManager::new(config.javascript_resolve_request(trusted))
+        pi_js_plugin::package_manager::PackageManager::new(config.javascript_resolve_request(trusted))
             .installed_skill_resources();
     settings.skill_paths.extend(
         installed_resources

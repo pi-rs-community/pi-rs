@@ -26,7 +26,7 @@ use pi_session::{
     ForkPosition, ModelChangeEntry, QueueKind, Session, SessionEntry, SessionHeader,
     SessionMutation, SessionOptions, SessionRecord, SessionStore, ThinkingLevelEntry,
 };
-use pi_session_jsonl::{ExactSessionIdResolution, JsonlSessionRepo, SyncPolicy};
+use pi_session_store::{ExactSessionIdResolution, JsonlSessionRepo, SyncPolicy};
 use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 use tempfile::TempDir;
 
@@ -65,7 +65,7 @@ fn main() -> BenchResult {
                     assert_eq!(ids.len(), batch);
                     assert_eq!(fixture.log.stats().message_count, 4_096 + batch as u64);
                     assert_eq!(
-                        pi_session_jsonl::read_jsonl(&fixture.path)?
+                        pi_session_store::read_jsonl(&fixture.path)?
                             .stats
                             .message_count,
                         4_096 + batch as u64
@@ -93,7 +93,7 @@ fn main() -> BenchResult {
                             position: Some(ForkPosition::At),
                         },
                     )?;
-                    let staged = executor.block_on(pi_session_jsonl::stage_jsonl_fork(
+                    let staged = executor.block_on(pi_session_store::stage_jsonl_fork(
                         fixture.directory.path().join("fork.jsonl"),
                         prepared,
                     ))?;
@@ -104,7 +104,7 @@ fn main() -> BenchResult {
                 },
                 |fixture, fork| {
                     assert_eq!(fork.stats().message_count, kept as u64);
-                    let disk = pi_session_jsonl::read_jsonl(fork.session_file().unwrap())?;
+                    let disk = pi_session_store::read_jsonl(fork.session_file().unwrap())?;
                     assert_eq!(fork.load()?.log, disk.log);
                     assert_eq!(fixture.log.stats().message_count, history as u64);
                     Ok(())
@@ -182,7 +182,7 @@ fn main() -> BenchResult {
                 };
                 assert_eq!(fixture.session()?.snapshot().agent.messages.len(), messages);
                 assert_eq!(
-                    pi_session_jsonl::read_jsonl(&fixture.storage.path)?
+                    pi_session_store::read_jsonl(&fixture.storage.path)?
                         .stats
                         .message_count,
                     messages as u64
@@ -240,7 +240,7 @@ fn main() -> BenchResult {
                 let expected = fixture.initial_messages + 11;
                 assert_eq!(fixture.session.snapshot().agent.messages.len(), expected);
                 assert_eq!(
-                    pi_session_jsonl::read_jsonl(&fixture.storage.path)?
+                    pi_session_store::read_jsonl(&fixture.storage.path)?
                         .stats
                         .message_count,
                     expected as u64
@@ -275,7 +275,7 @@ fn main() -> BenchResult {
                 assert_eq!(cleared.follow_up.len(), count);
                 assert!(fixture.session()?.snapshot().queue.follow_up.is_empty());
                 let opened = executor
-                    .block_on(pi_session_jsonl::open_jsonl_journal(&fixture.storage.path))?;
+                    .block_on(pi_session_store::open_jsonl_journal(&fixture.storage.path))?;
                 let restored = executor.block_on(Session::open_standalone(
                     runtime(fixture.storage.directory.path())?,
                     opened,
@@ -354,8 +354,8 @@ fn main() -> BenchResult {
             Ok((directory, path))
         },
         |(_dir, path)| -> BenchResult<usize> {
-            let decoded = pi_session_jsonl::read_jsonl(&*path)?;
-            let opened = executor.block_on(pi_session_jsonl::open_jsonl_journal(path.as_path()))?;
+            let decoded = pi_session_store::read_jsonl(&*path)?;
+            let opened = executor.block_on(pi_session_store::open_jsonl_journal(path.as_path()))?;
             let store = SessionStore::from_opened(opened, executor.handle().clone())?;
             let query = BranchQuery {
                 entries: EntryQuery {
@@ -506,7 +506,7 @@ impl Seed {
         file.write_all(&self.0)?;
         file.sync_all()?;
         drop(file);
-        let opened = executor.block_on(pi_session_jsonl::open_jsonl_journal(&path))?;
+        let opened = executor.block_on(pi_session_store::open_jsonl_journal(&path))?;
         let log = SessionStore::from_opened(opened, executor.handle().clone())?;
         Ok(StoreFixture {
             log,
@@ -560,7 +560,7 @@ impl<'a> RuntimeFixture<'a> {
         if let Some(runtime) = self.runtime.take() {
             let opened =
                 self.executor
-                    .block_on(pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+                    .block_on(pi_session_store::open_jsonl_journal_with_sync_policy(
                         &self.storage.path,
                         self.sync_policy,
                     ))?;
@@ -722,7 +722,7 @@ impl<'a> ToolRuntimeFixture<'a> {
                 ScriptedTurn::Text("done".into()),
             ]))
             .build()?;
-        let opened = executor.block_on(pi_session_jsonl::open_jsonl_journal_with_sync_policy(
+        let opened = executor.block_on(pi_session_store::open_jsonl_journal_with_sync_policy(
             &storage.path,
             sync_policy,
         ))?;

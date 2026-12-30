@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_coding_eval::{CodingEvalCase, CodingEvalSystemPrompt, CodingEvalVariant};
+use crate::coding::{CodingEvalCase, CodingEvalSystemPrompt, CodingEvalVariant};
 use pi_contract::{
     DirectCompletionRequest, Plugin, RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
@@ -1232,7 +1232,7 @@ mod tests {
     use axum::http::header::CONTENT_TYPE;
     use axum::routing::post;
     use pi_coding::Config;
-    use pi_coding_eval::CodingEvalHarness;
+    use crate::coding::CodingEvalHarness;
     use pi_eval::ArtifactStore;
 
     use super::*;
