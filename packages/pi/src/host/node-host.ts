@@ -25,6 +25,7 @@ const NATIVE_DAEMON_SUBCOMMANDS: ReadonlySet<string> = new Set<NativeDaemonSubco
 const TOP_LEVEL_LONG_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "mode",
   "acp-permission-timeout",
+  "permission-mode",
   "cwd",
   "workspace",
   "add-dir",
@@ -40,6 +41,7 @@ const TOP_LEVEL_LONG_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   "agent-dir",
   "plugin",
   "extension",
+  "mcp-server",
   "tools",
   "skill",
   "prompt-template",

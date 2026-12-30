@@ -442,42 +442,27 @@ impl Generation {
                         )
                         .await?,
                 );
-            } else if reason == crate::CompactionReason::Manual
-                && self
-                    .log
-                    .find_open_operations(crate::MAIN_LANE, Some(1))?
-                    .is_empty()
-            {
+            } else if reason == crate::CompactionReason::Manual {
                 let op_id = crate::next_unique_id("compaction");
                 let entry_id = crate::next_unique_id("entry");
-                self.log
-                    .append_records_batch([
-                        crate::NewLaneRecord {
-                            id: op_id.clone(),
-                            lane: crate::MAIN_LANE.to_string(),
-                            record: std::sync::Arc::new(crate::LaneRecordEntry::OperationStarted {
-                                source_leaf_id: self.log.leaf_id(),
-                                intent: crate::OperationIntent::Compaction {
-                                    custom_instructions: custom_instructions.clone(),
-                                    result_entry_id: entry_id.clone(),
-                                },
-                            }),
+                if self
+                    .activity
+                    .begin_standalone_operation(
+                        op_id.clone(),
+                        self.log.leaf_id(),
+                        crate::OperationIntent::Compaction {
+                            custom_instructions: custom_instructions.clone(),
+                            result_entry_id: entry_id.clone(),
                         },
-                        crate::NewLaneRecord {
-                            id: crate::next_unique_id("step"),
-                            lane: crate::MAIN_LANE.to_string(),
-                            record: std::sync::Arc::new(crate::LaneRecordEntry::StepAttempt {
-                                run_id: op_id.clone(),
-                                step: crate::StepKind::Compaction,
-                                attempt: 1,
-                                result_entry_id: entry_id.clone(),
-                                compaction_reason: Some(reason),
-                            }),
-                        },
-                    ])
-                    .await?;
-                standalone_operation_id = Some(op_id);
-                provisioned_result_id = Some(entry_id);
+                        crate::StepKind::Compaction,
+                        entry_id.clone(),
+                        Some(reason),
+                    )
+                    .await?
+                {
+                    standalone_operation_id = Some(op_id);
+                    provisioned_result_id = Some(entry_id);
+                }
             }
         }
         let generated = match replacement {
@@ -504,13 +489,12 @@ impl Generation {
         };
         if signal.is_aborted() {
             let error = SessionError::Cancelled("session compaction");
-            let _ = self
-                .finish_standalone_compaction(
-                    standalone_operation_id.as_deref(),
-                    crate::OperationOutcome::Aborted,
-                    None,
-                )
-                .await;
+            self.finish_standalone_compaction_best_effort(
+                standalone_operation_id.as_deref(),
+                crate::OperationOutcome::Aborted,
+                None,
+            )
+            .await;
             self.publish_compaction_failure(reason, &error, from_extension)
                 .await;
             return Err(error);
@@ -529,13 +513,12 @@ impl Generation {
                         }),
                     )
                 };
-                let _ = self
-                    .finish_standalone_compaction(
-                        standalone_operation_id.as_deref(),
-                        outcome.0,
-                        outcome.1,
-                    )
-                    .await;
+                self.finish_standalone_compaction_best_effort(
+                    standalone_operation_id.as_deref(),
+                    outcome.0,
+                    outcome.1,
+                )
+                .await;
                 self.publish_compaction_failure(reason, &error, from_extension)
                     .await;
                 return Err(error);
@@ -610,6 +593,15 @@ impl Generation {
                 })
             }
             Err(error) => {
+                self.finish_standalone_compaction_best_effort(
+                    standalone_operation_id.as_deref(),
+                    crate::OperationOutcome::Failed,
+                    Some(crate::OperationError {
+                        code: "compaction_persist_failed".to_string(),
+                        message: error.to_string(),
+                    }),
+                )
+                .await;
                 self.publish_compaction_failure(reason, &error, from_extension)
                     .await;
                 Err(error)
@@ -624,20 +616,31 @@ impl Generation {
         error: Option<crate::OperationError>,
     ) -> Result<(), SessionError> {
         if let Some(op_id) = standalone_operation_id {
-            self.log
-                .append_record(crate::NewLaneRecord {
-                    id: crate::next_unique_id("compaction-finish"),
-                    lane: crate::MAIN_LANE.to_string(),
-                    record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
-                        run_id: op_id.to_string(),
-                        outcome,
-                        error,
-                        suspend_reason: None,
-                    }),
-                })
+            self.activity
+                .finish_standalone_operation(op_id, outcome, error)
                 .await?;
         }
         Ok(())
+    }
+
+    async fn finish_standalone_compaction_best_effort(
+        &self,
+        standalone_operation_id: Option<&str>,
+        outcome: crate::OperationOutcome,
+        error: Option<crate::OperationError>,
+    ) {
+        if let Err(finish_error) = self
+            .finish_standalone_compaction(standalone_operation_id, outcome, error)
+            .await
+        {
+            self.record_session_diagnostic(
+                pi_plugin::SessionHook::Compact,
+                format!(
+                    "failed recording OperationFinished for compaction {}: {finish_error}",
+                    standalone_operation_id.unwrap_or("unknown")
+                ),
+            );
+        }
     }
 
     async fn publish_compaction_failure(

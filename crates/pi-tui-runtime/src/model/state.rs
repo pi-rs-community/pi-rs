@@ -12,8 +12,8 @@ use crate::ports::{
     TrustPromptRequest as ProjectTrustPromptRequest,
 };
 use crate::workspace_meta::assistant_text;
-use pi_plugin::CommandSpec;
 use pi_core::{AgentEvent, Message, ModelSpec, StopReason, StreamEvent, ThinkingLevel, ToolCallId};
+use pi_plugin::CommandSpec;
 use pi_session::{
     AgentSessionEvent, AgentSessionSnapshot, CacheMissTracker, QueueSnapshot, Session,
     SessionEntry, SessionRuntimeInventory, StartupResourceDiagnostic, StartupResourceEntry,
@@ -1365,10 +1365,14 @@ impl App {
         *self = next;
     }
 
-    pub fn persist_ui_setting(&self, update: pi_settings::UiSettingUpdate) {
-        if let Some(agent_dir) = self.host.agent_dir.as_deref() {
-            let _ = pi_settings::SettingsManager::new(agent_dir).set_ui_setting(update);
+    pub fn persist_ui_setting(&mut self, update: pi_settings::UiSettingUpdate) -> bool {
+        if let Some(agent_dir) = self.host.agent_dir.as_deref()
+            && let Err(err) = pi_settings::SettingsManager::new(agent_dir).set_ui_setting(update)
+        {
+            self.status = format!("Failed to save setting: {err}");
+            return false;
         }
+        true
     }
 
     pub fn flash(&mut self, message: impl Into<String>) {
@@ -3419,4 +3423,32 @@ pub fn app_for_session_with_ports(
         .auth_port
         .is_oauth_authenticated(Some(agent_dir), &app.session.provider);
     app
+}
+
+#[cfg(test)]
+mod persist_ui_setting_tests {
+    use super::App;
+
+    #[test]
+    fn persist_ui_setting_surfaces_disk_failure_in_status_and_returns_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        // Make `settings.json` a directory so `set_ui_setting` fails deterministically.
+        std::fs::create_dir_all(agent_dir.join("settings.json")).unwrap();
+
+        let mut app = App::for_test();
+        app.host.agent_dir = Some(agent_dir);
+        app.status = "Ready".to_string();
+
+        let saved = app.persist_ui_setting(pi_settings::UiSettingUpdate::HideThinkingBlock(true));
+        assert!(
+            !saved,
+            "persist_ui_setting must return false when disk write fails"
+        );
+        assert!(
+            app.status.starts_with("Failed to save setting:"),
+            "persist_ui_setting must surface failure in app.status, got: {}",
+            app.status
+        );
+    }
 }

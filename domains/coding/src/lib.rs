@@ -40,8 +40,8 @@ pub use host::{
     AGENT_SCHEMAS_DIR_NAME, Config, EPHEMERAL_MCP_SERVERS_ENV, EphemeralMcpServer, Features,
     OfflineModelCatalogEntry, OfflineModelCatalogSnapshot, Pi, PiBuilder, ProjectTrustError,
     ProjectTrustEvaluation, ProjectTrustOption, ProjectTrustPromptRequest, ProjectTrustService,
-    ResolvedCodingWorkspace, SettingsPermissionRuleStore, default_agent_dir, load_coding_workspace, load_offline_model_catalog,
-    mcp_client_auth, parse_ephemeral_mcp_env, parse_ephemeral_mcp_spec,
+    ResolvedCodingWorkspace, SettingsPermissionRuleStore, default_agent_dir, load_coding_workspace,
+    load_offline_model_catalog, mcp_client_auth, parse_ephemeral_mcp_env, parse_ephemeral_mcp_spec,
     resolve_configured_session_dir, resolve_workspace_preset, resolve_workspace_preset_cwd,
     resolve_workspace_preset_name, spawn_sync_agent_schemas, sync_agent_schemas,
     workspace_settings_context,
@@ -79,6 +79,11 @@ pub use session::{
 };
 pub use session::{CodingCompactionPolicy, CodingShellExecutor};
 pub use session_workspace::CreateSessionOptionsWorkspaceExt;
+
+/// Scrubbed process-handoff environment variable carrying an explicit `--api-key` override
+/// across `pi daemon start`, `pi attach --takeover`, and JS-host re-exec without exposing
+/// secrets in process `argv` or coercing non-OpenAI providers into `OPENAI_API_KEY`.
+pub const PI_API_KEY_OVERRIDE_ENV: &str = "PI_API_KEY_OVERRIDE";
 
 /// Returns [`pi::CreateSessionOptions`] configured for deferred local JSONL persistence at `path`
 /// using [`SyncPolicy::Boundary`].

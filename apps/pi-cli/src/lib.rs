@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::sync::Arc;
 
+pub use cli::scrub_api_key_override_env;
 use cli::{
     AuthCommand, Cli, CliCommand, JS_HOST_EXEC_GUARD_ENV, OutputMode,
     ensure_javascript_host_available, evaluate_noninteractive_project_trust,
@@ -21,14 +22,22 @@ use modes::{
     rpc::RpcSignals, run_mode_with_shutdown,
 };
 use pi_coding::ProductSessionFactory;
-use pi_plugin::PresentationMode;
 use pi_js_plugin::JsPluginHost;
+use pi_plugin::PresentationMode;
 use pi_session::{PluginContextBinding, SessionManager};
 use pi_settings::SettingsManager;
 
 /// Runs the product using the process argument vector and only native Rust plugins.
 pub async fn run_from_env() -> Result<(), String> {
-    completed_with_exit_code(run_from_env_with_exit_code().await?)
+    let arguments: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let is_auth_check = is_auth_check_arguments(&arguments, false);
+    completed_with_exit_code(
+        run_from_args_with_exit_code(arguments).await?,
+        is_auth_check,
+    )
 }
 
 pub use pi_coding::execute_compat_tool;
@@ -48,6 +57,7 @@ pub async fn run_from_args_with_exit_code(arguments: Vec<String>) -> Result<i32,
     if let Some(result) = try_forward_daemon_argv(&arguments) {
         return result;
     }
+    let raw_arguments = arguments.clone();
     let cli = match Cli::try_parse_pi_from(arguments) {
         Ok(cli) => cli,
         Err(error)
@@ -64,7 +74,7 @@ pub async fn run_from_args_with_exit_code(arguments: Vec<String>) -> Result<i32,
             return Ok(error.exit_code());
         }
     };
-    run_with_exit_code(cli, None, BTreeMap::new()).await
+    run_with_exit_code(&raw_arguments, cli, None, BTreeMap::new()).await
 }
 
 /// Runs the product as a Node-hosted application. `arguments` excludes the
@@ -73,7 +83,11 @@ pub async fn run_with_js_host(
     arguments: Vec<String>,
     js_host: Arc<dyn JsPluginHost>,
 ) -> Result<(), String> {
-    completed_with_exit_code(run_with_js_host_and_exit_code(arguments, js_host).await?)
+    let is_auth_check = is_auth_check_arguments(&arguments, true);
+    completed_with_exit_code(
+        run_with_js_host_and_exit_code(arguments, js_host).await?,
+        is_auth_check,
+    )
 }
 
 /// Node-hosted CLI entry point preserving readiness command exit codes.
@@ -84,6 +98,7 @@ pub async fn run_with_js_host_and_exit_code(
     if let Some(result) = try_forward_daemon_argv(&arguments) {
         return result;
     }
+    let raw_arguments = arguments.clone();
     let (arguments, extension_flag_values) = split_extension_flags(arguments);
     let cli = match Cli::try_parse_pi_from(arguments) {
         Ok(cli) => cli,
@@ -98,19 +113,37 @@ pub async fn run_with_js_host_and_exit_code(
         }
         Err(error) => return Err(error.to_string()),
     };
-    run_with_exit_code(cli, Some(js_host), extension_flag_values).await
+    run_with_exit_code(&raw_arguments, cli, Some(js_host), extension_flag_values).await
 }
 
-fn completed_with_exit_code(code: i32) -> Result<(), String> {
+fn is_auth_check_arguments(arguments: &[String], split_extensions: bool) -> bool {
+    let candidate = if split_extensions {
+        split_extension_flags(arguments.to_vec()).0
+    } else {
+        arguments.to_vec()
+    };
+    matches!(
+        Cli::try_parse_pi_from(candidate),
+        Ok(Cli {
+            command: Some(CliCommand::Auth {
+                command: AuthCommand::Check { .. },
+            }),
+            ..
+        })
+    )
+}
+
+fn completed_with_exit_code(code: i32, is_auth_check: bool) -> Result<(), String> {
     match code {
         0 => Ok(()),
-        1 => Err("authentication is not ready".into()),
-        2 => Err("authentication configuration is invalid".into()),
+        1 if is_auth_check => Err("authentication is not ready".into()),
+        2 if is_auth_check => Err("authentication configuration is invalid".into()),
         code => Err(format!("command exited with status {code}")),
     }
 }
 
 async fn run_with_exit_code(
+    raw_arguments: &[String],
     cli: Cli,
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
@@ -159,6 +192,7 @@ async fn run_with_exit_code(
                 false,
                 std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
             )
+            .map(|plan| plan.with_forwarded_args(raw_arguments))
         {
             return try_exec_js_host(&plan);
         }
@@ -173,16 +207,23 @@ async fn run_with_exit_code(
     let signals = (cli.jsonrpc || cli.mode.is_some_and(OutputMode::is_rpc))
         .then(RpcSignals::new)
         .transpose()?;
-    run(cli, js_host, extension_flag_values, signals.as_ref()).await?;
-    Ok(signals.as_ref().map_or(0, RpcSignals::exit_code))
+    run(
+        raw_arguments,
+        cli,
+        js_host,
+        extension_flag_values,
+        signals.as_ref(),
+    )
+    .await
 }
 
 async fn run(
+    raw_arguments: &[String],
     mut cli: Cli,
     js_host: Option<Arc<dyn JsPluginHost>>,
     extension_flag_values: BTreeMap<String, serde_json::Value>,
     rpc_signals: Option<&RpcSignals>,
-) -> Result<(), String> {
+) -> Result<i32, String> {
     let mut config = resolve_app_config(&cli)?;
     config.extension_flag_values = extension_flag_values;
     let settings = SettingsManager::new(&config.agent_dir);
@@ -199,7 +240,7 @@ async fn run(
 
     let curator_command = if let Some(CliCommand::Curator { arguments }) = &cli.command {
         match commands::curator::dispatch(&cli, &config, &settings, arguments).await? {
-            CuratorDispatch::CompletedLocal => return Ok(()),
+            CuratorDispatch::CompletedLocal => return Ok(0),
             CuratorDispatch::SessionCommand(command) => {
                 cli.print = true;
                 Some(command)
@@ -211,10 +252,12 @@ async fn run(
 
     // Plugin, credential, and package management work without starting a model session.
     if let Some(CliCommand::Plugin { command }) = &cli.command {
-        return commands::plugin::run(&cli, &config, command, &settings).await;
+        commands::plugin::run(&cli, &config, command, &settings).await?;
+        return Ok(0);
     }
     if let Some(CliCommand::Auth { command }) = &cli.command {
-        return commands::auth::run(&config.agent_dir, command).await;
+        commands::auth::run(&config.agent_dir, command).await?;
+        return Ok(0);
     }
     if let Some(
         command @ (CliCommand::Install { .. }
@@ -223,7 +266,8 @@ async fn run(
         | CliCommand::Update { .. }),
     ) = &cli.command
     {
-        return commands::package::run(&cli, &config, command, &settings).await;
+        commands::package::run(&cli, &config, command, &settings).await?;
+        return Ok(0);
     }
 
     // Native-first zero-Node fast path: if JS extensions are already required (global,
@@ -245,9 +289,10 @@ async fn run(
             &settings,
             None,
             std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
-        ) {
-            let code = try_exec_js_host(&plan)?;
-            return completed_with_exit_code(code);
+        )
+        .map(|plan| plan.with_forwarded_args(raw_arguments))
+        {
+            return try_exec_js_host(&plan);
         }
     }
 
@@ -309,12 +354,12 @@ async fn run(
             None,
             std::env::var_os(JS_HOST_EXEC_GUARD_ENV).is_some(),
         )
+        .map(|plan| plan.with_forwarded_args(raw_arguments))
     {
         // Drop `launch` before spawning Node (critical on Windows so any resumed
         // SQLite session lease is released prior to child process startup).
         drop(launch);
-        let code = try_exec_js_host(&plan)?;
-        return completed_with_exit_code(code);
+        return try_exec_js_host(&plan);
     }
     ensure_javascript_host_available(&config, trust.trusted(), js_host.is_some(), &settings)?;
 
@@ -371,6 +416,7 @@ async fn run(
     let (tui_overlay_launcher, tui_overlays, tui_repaint) =
         pi_tui_runtime::ratatui_host::tui_overlay_channel();
     let mut factory = ProductSessionFactory::new(config, trust.service.clone(), settings)
+        .with_explicit_jsonl_persistence(use_explicit_jsonl)
         .with_plugin_context(cli_mode.presentation_mode(), plugin_context_binding.clone())
         .with_plugin_ui_bridge(plugin_ui)
         .with_permission_controller(Arc::clone(&permission_controller));
@@ -383,8 +429,7 @@ async fn run(
         factory = factory.with_generation_binding(move |generation| {
             // Managed child generations have their own observers; only the RPC
             // frontend's user session publishes directly on this connection.
-            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User
-            {
+            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
                 bridge.bind_generation(generation);
             }
         });
@@ -393,8 +438,7 @@ async fn run(
         factory = factory.with_generation_binding(move |generation| {
             // Managed child generations have their own observers; only the JSON
             // frontend's user session emits NDJSON on stdout.
-            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User
-            {
+            if generation.catalog().execution_origin() == pi_plugin::SessionExecutionOrigin::User {
                 stream.bind_generation(generation);
             }
         });
@@ -405,7 +449,7 @@ async fn run(
     let sessions = SessionManager::new(factory);
 
     if matches!(cli_mode, CliMode::Acp) {
-        return modes::acp::run_acp_stdio(
+        modes::acp::run_acp_stdio(
             &cli,
             sessions,
             &session_path,
@@ -413,7 +457,8 @@ async fn run(
             trust.requests,
             plugin_context_binding,
         )
-        .await;
+        .await?;
+        return Ok(0);
     }
 
     let startup = async {
@@ -533,7 +578,8 @@ async fn run(
         Some(ui) => ui.flush().await,
         None => Ok(()),
     };
-    finish_run(finish_run(result, shutdown), flushed)
+    finish_run(finish_run(result, shutdown), flushed)?;
+    Ok(rpc_signals.map_or(0, RpcSignals::exit_code))
 }
 
 #[doc(hidden)]
@@ -633,7 +679,8 @@ mod diagnostic_tests {
 
     #[test]
     fn stdio_mode_rpc_defaults_to_legacy_v1_and_explicit_v2_opts_in() {
-        let legacy_default = Cli::try_parse_from(["pi", "--mode", "rpc"]).expect("parse --mode rpc");
+        let legacy_default =
+            Cli::try_parse_from(["pi", "--mode", "rpc"]).expect("parse --mode rpc");
         assert_eq!(legacy_default.mode, Some(OutputMode::Rpc));
         assert_eq!(
             stdio_rpc_protocol_mode(&legacy_default),
@@ -648,8 +695,8 @@ mod diagnostic_tests {
             Ok(CliMode::Rpc)
         ));
 
-        let legacy_explicit =
-            Cli::try_parse_from(["pi", "--mode", "rpc", "--rpc-v1-compat"]).expect("parse v1 compat");
+        let legacy_explicit = Cli::try_parse_from(["pi", "--mode", "rpc", "--rpc-v1-compat"])
+            .expect("parse v1 compat");
         assert_eq!(
             stdio_rpc_protocol_mode(&legacy_explicit),
             RpcProtocolMode::V1Compat
@@ -675,8 +722,7 @@ mod diagnostic_tests {
             Ok(CliMode::Rpc)
         ));
 
-        let jsonrpc_by_flag =
-            Cli::try_parse_from(["pi", "--jsonrpc"]).expect("parse --jsonrpc");
+        let jsonrpc_by_flag = Cli::try_parse_from(["pi", "--jsonrpc"]).expect("parse --jsonrpc");
         assert_eq!(
             stdio_rpc_protocol_mode(&jsonrpc_by_flag),
             RpcProtocolMode::JsonRpc
@@ -716,6 +762,60 @@ mod diagnostic_tests {
                 "[Extension issues] Failed to load extension \"/tmp/ext.ts\": Cannot find module 'x'",
                 "[Native plugin issues] failed to initialize (/tmp/plugin.dylib)",
             ]
+        );
+    }
+
+    struct DummyJsHost;
+
+    #[async_trait::async_trait]
+    impl pi_js_plugin::JsCallbackDispatcher for DummyJsHost {
+        async fn invoke(
+            &self,
+            _invocation: pi_js_plugin::JsInvocation,
+            _context: pi_plugin::PluginContextHandle,
+        ) -> Result<serde_json::Value, pi_js_plugin::JsCallbackError> {
+            Err(pi_js_plugin::JsCallbackError::new("unused"))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl pi_js_plugin::JsPluginHost for DummyJsHost {
+        async fn prepare_generation(
+            &self,
+            _request: pi_js_plugin::JsGenerationRequest,
+        ) -> Result<pi_js_plugin::JsGenerationManifest, pi_js_plugin::JsCallbackError> {
+            Err(pi_js_plugin::JsCallbackError::new(
+                "unused in subcommand exit test",
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn non_auth_command_nonzero_exit_does_not_report_auth_readiness_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let err = super::run_with_js_host(
+            vec![
+                "--agent-dir".into(),
+                agent_dir.to_string_lossy().into_owned(),
+                "--cwd".into(),
+                cwd.to_string_lossy().into_owned(),
+                "mcp".into(),
+                "unknown-subcommand".into(),
+            ],
+            std::sync::Arc::new(DummyJsHost),
+        )
+        .await
+        .expect_err("unknown mcp subcommand should return non-zero exit error");
+
+        assert!(
+            !err.contains("authentication is not ready")
+                && !err.contains("authentication configuration is invalid"),
+            "non-auth subcommand exit must not map to auth check message: {err}"
         );
     }
 }

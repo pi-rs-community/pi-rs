@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use pi_core::{ContextCategory, PromptContribution, ToolExecutionMode};
 use pi_plugin::{
     AbortSignal, AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command,
     CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin, PluginError,
@@ -11,7 +12,6 @@ use pi_plugin::{
     TerminalPermissionGate, ToolCallBlock, ToolCallPatch, ToolContext, ToolError, ToolOrigin,
     UiContext,
 };
-use pi_core::{ContextCategory, PromptContribution, ToolExecutionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
@@ -197,6 +197,21 @@ impl InteractivePermissionController {
         if trimmed.is_empty() {
             return Err("permission rule must not be empty".to_owned());
         }
+        let added = {
+            let mut rules_guard = self
+                .rules
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let added = rules_guard.add_rule(bucket, trimmed);
+            if added {
+                let compiled = rules_guard.compile();
+                *self
+                    .compiled_rules
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = compiled;
+            }
+            added
+        };
         if persist
             && let Some(store) = self
                 .rule_store
@@ -205,18 +220,6 @@ impl InteractivePermissionController {
                 .clone()
         {
             store.add_rule(bucket, trimmed)?;
-        }
-        let mut rules_guard = self
-            .rules
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let added = rules_guard.add_rule(bucket, trimmed);
-        if added {
-            let compiled = rules_guard.compile();
-            *self
-                .compiled_rules
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = compiled;
         }
         Ok(added)
     }
@@ -513,11 +516,18 @@ impl TerminalPermissionGate for InteractivePermissionGate {
                             .filter(|r| !r.is_empty())
                             .map(ToOwned::to_owned)
                             .or(suggested_rule);
-                        if let Some(rule_to_save) = chosen_rule {
-                            let _ = self.inner.controller.add_rule(
+                        if let Some(rule_to_save) = chosen_rule
+                            && let Err(err) = self.inner.controller.add_rule(
                                 PermissionRuleBucket::Allow,
                                 &rule_to_save,
                                 true,
+                            )
+                        {
+                            let _ = ctx.ui.notify(
+                                NoticeLevel::Warning,
+                                format!(
+                                    "Allowed `{rule_to_save}` for this session, but failed saving rule to settings.json: {err}"
+                                ),
                             );
                         }
                         Ok(None)
@@ -1125,5 +1135,42 @@ mod tests {
             .unwrap();
         assert!(batch.messages[0].is_error);
         assert!(executed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn allow_always_retains_in_memory_rule_when_disk_store_fails() {
+        struct FailingRuleStore;
+        impl InteractiveRuleStore for FailingRuleStore {
+            fn add_rule(&self, _bucket: PermissionRuleBucket, _rule: &str) -> Result<bool, String> {
+                Err("simulated read-only settings.json".to_owned())
+            }
+            fn remove_rule(
+                &self,
+                _bucket: PermissionRuleBucket,
+                _rule: &str,
+            ) -> Result<bool, String> {
+                Err("simulated read-only settings.json".to_owned())
+            }
+        }
+
+        let controller = InteractivePermissionController::new(
+            OwnerPermissionMode::Default,
+            PermissionRuleSet::default(),
+        )
+        .with_rule_store(Arc::new(FailingRuleStore));
+
+        let err = controller
+            .add_rule(PermissionRuleBucket::Allow, "Bash(cargo test *)", true)
+            .expect_err("disk failure should still be reported to caller");
+        assert!(err.contains("simulated read-only settings.json"));
+        assert!(
+            controller
+                .rules()
+                .allow
+                .iter()
+                .any(|rule| rule == "Bash(cargo test *)"),
+            "in-memory rules must retain the session rule even when disk persistence fails"
+        );
+        assert_eq!(controller.compiled_rules().allow.len(), 1);
     }
 }

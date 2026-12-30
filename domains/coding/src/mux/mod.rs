@@ -1340,10 +1340,8 @@ impl CodingSessionPool {
         &self.project_trust
     }
 
-    pub fn sqlite_repo(&self) -> &SqliteSessionRepo {
-        self.sqlite_repo
-            .as_deref()
-            .expect("SQLite session repository unavailable")
+    pub fn sqlite_repo(&self) -> Option<&SqliteSessionRepo> {
+        self.sqlite_repo.as_deref()
     }
 
     pub fn sqlite_repo_opt(&self) -> Option<&Arc<SqliteSessionRepo>> {
@@ -2942,18 +2940,25 @@ impl CodingSessionPool {
         }
 
         // Inspect live entry without dropping it until we know whether it is SQLite- or JSONL-backed.
-        let (live_jsonl_path, cwd_hint, live_is_sqlite) = {
+        let (live_jsonl_path, cwd_hint, live_ephemeral, live_is_sqlite) = {
             let guard = self.sessions.read().await;
             if let Some(entry) = guard.get(trimmed) {
                 (
                     entry.jsonl_path.clone(),
                     Some(entry.cwd.clone()),
+                    entry.ephemeral,
                     entry.jsonl_path.is_none() && !entry.ephemeral,
                 )
             } else {
-                (None, None, false)
+                (None, None, false, false)
             }
         };
+
+        if live_ephemeral {
+            return Err(MuxError::InvalidInput(format!(
+                "sidecar session `{trimmed}` has no persisted journal to promote yet"
+            )));
+        }
 
         // 1. SQLite sidecar promotion path.
         if let Some(ref repo) = self.sqlite_repo {
@@ -3007,8 +3012,8 @@ impl CodingSessionPool {
 
         // 2. Legacy `.jsonl` sidecar promotion path.
         let src_path = match live_jsonl_path {
-            Some(p) if p.is_file() => p,
-            _ => self.resolve_session_jsonl_path(trimmed)?,
+            Some(p) => p,
+            None => self.resolve_session_jsonl_path(trimmed)?,
         };
         if !src_path.is_file() {
             return Err(MuxError::InvalidInput(format!(
@@ -4531,7 +4536,9 @@ impl CodingSessionPool {
                 }
             });
         if let Some(ref repo) = self.sqlite_repo {
-            factory = factory.with_sqlite_repo(Arc::clone(repo));
+            factory = factory
+                .with_sqlite_repo(Arc::clone(repo))
+                .with_explicit_jsonl_persistence(false);
         }
         if let Some(ref budget) = self.budget_service {
             factory = factory.with_budget_service(Arc::clone(budget));
@@ -5123,7 +5130,13 @@ mod tests {
         assert_eq!(history.session_id, sid);
         assert!(!history.is_live);
         assert_eq!(pool.live_session_count(), 0);
-        assert!(pool.sqlite_repo().active_lease(&sid).unwrap().is_none());
+        assert!(
+            pool.sqlite_repo()
+                .unwrap()
+                .active_lease(&sid)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             history
                 .messages
@@ -5250,7 +5263,14 @@ mod tests {
             .await
             .expect("expected session/parked notification");
         assert_eq!(parked.session_id, sid);
-        assert!(pool_a.sqlite_repo().active_lease(&sid).unwrap().is_none());
+        assert!(
+            pool_a
+                .sqlite_repo()
+                .unwrap()
+                .active_lease(&sid)
+                .unwrap()
+                .is_none()
+        );
 
         // Simulate external terminal `pi -c` opening the session and appending a turn.
         let ext_repo = SqliteSessionRepo::open_with_lease_owner(
@@ -5616,7 +5636,11 @@ mod tests {
         );
         for sid in &sids {
             assert!(
-                pool.sqlite_repo().active_lease(sid).unwrap().is_none(),
+                pool.sqlite_repo()
+                    .unwrap()
+                    .active_lease(sid)
+                    .unwrap()
+                    .is_none(),
                 "lease for {sid} must be cleared after shutdown_all"
             );
         }
@@ -5655,7 +5679,7 @@ mod tests {
      {
         let dir = tempfile::tempdir().unwrap();
         let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
-        let repo = pool.sqlite_repo();
+        let repo = pool.sqlite_repo().unwrap();
 
         // 1. Seed parent main session in SQLite.
         let mut parent_header = pi::session::SessionHeader::new("main-parent-1");
@@ -5774,7 +5798,7 @@ mod tests {
     async fn get_cold_history_exposes_subagent_checkpoints_for_cold_hydrated_clients() {
         let dir = tempfile::tempdir().unwrap();
         let pool = CodingSessionPool::open_local_for_test(dir.path()).unwrap();
-        let repo = pool.sqlite_repo();
+        let repo = pool.sqlite_repo().unwrap();
 
         let mut header = pi::session::SessionHeader::new("main-with-subagent-cp");
         header.set_cwd(dir.path()).unwrap();
@@ -6646,7 +6670,7 @@ mod tests {
 
         let cfg = Config::new(allowed_dir.clone(), agent_dir.clone());
         let pool = Arc::new(CodingSessionPool::open_local(cfg).unwrap());
-        let repo = pool.sqlite_repo();
+        let repo = pool.sqlite_repo().unwrap();
 
         // Seed 1 older allowed-root SQLite session first so its `modified_at` is strictly older
         // than the 5 off-root sessions seeded afterwards.

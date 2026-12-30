@@ -221,7 +221,10 @@ pub struct InteractiveSessionManager {
 
 impl InteractiveSessionManager {
     /// Constructs an interactive session manager wired to the live [`DaemonSessionRunner`].
-    pub fn from_daemon_runner(runner: Arc<DaemonSessionRunner>) -> Self {
+    pub fn from_daemon_runner(
+        runner: Arc<DaemonSessionRunner>,
+        idle_ttl: Option<Duration>,
+    ) -> Result<Self, DaemonError> {
         let base_config = runner.base_config().clone();
         let settings = runner.settings().clone();
         let project_trust = runner.project_trust().clone();
@@ -234,6 +237,7 @@ impl InteractiveSessionManager {
             project_trust: project_trust.clone(),
             settings: settings.clone(),
         });
+        let effective_idle_ttl = idle_ttl.unwrap_or(DEFAULT_INTERACTIVE_IDLE_TTL);
         let holder_id = format!("daemon-{}-{}", std::process::id(), Uuid::now_v7());
         let pool = CodingSessionPool::open(CodingSessionPoolOptions {
             base_config,
@@ -246,18 +250,18 @@ impl InteractiveSessionManager {
             lease_holder_kind: LeaseHolderKind::Daemon,
             lease_holder_id: holder_id,
             lease_ttl_ms: 60_000,
-            idle_ttl: DEFAULT_INTERACTIVE_IDLE_TTL,
-            idle_park_policy: IdleParkPolicy::disabled_focused(DEFAULT_INTERACTIVE_IDLE_TTL),
+            idle_ttl: effective_idle_ttl,
+            idle_park_policy: IdleParkPolicy::disabled_focused(effective_idle_ttl),
             sidecar_sessions_dir: Some(sidecar_sessions_dir),
         })
-        .expect("CodingSessionPool initialization from daemon runner must succeed");
+        .map_err(mux_err_to_daemon)?;
 
-        Self {
+        Ok(Self {
             pool: Arc::new(pool),
             daemon_runner: Some(runner),
             projects_cache_gen: AtomicU64::new(1),
             projects_cache: RwLock::new(HashMap::new()),
-        }
+        })
     }
 
     /// Constructs a standalone interactive session manager (useful for tests or headless remote mode).
@@ -302,18 +306,6 @@ impl InteractiveSessionManager {
             projects_cache_gen: AtomicU64::new(1),
             projects_cache: RwLock::new(HashMap::new()),
         })
-    }
-
-    pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
-        if let Some(pool) = Arc::get_mut(&mut self.pool) {
-            let owned = std::mem::replace(
-                pool,
-                CodingSessionPool::open_local(pool.base_config().clone())
-                    .expect("placeholder pool"),
-            );
-            *pool = owned.with_idle_ttl(idle_ttl);
-        }
-        self
     }
 
     pub fn pool(&self) -> &Arc<CodingSessionPool> {

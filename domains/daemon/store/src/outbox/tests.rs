@@ -130,6 +130,10 @@ async fn alert_run_without_outbox_send_is_silent_while_conversational_prompt_aut
             prompt: "check pipeline".to_owned(),
             workspace_hint: Some("svc-order".to_owned()),
             chain_depth: 0,
+            timeout_seconds: None,
+            cwd: None,
+            workspace: None,
+            options: None,
         },
     );
     let timer_ctx = RunOutboxContext::for_inbound(&timer_env);

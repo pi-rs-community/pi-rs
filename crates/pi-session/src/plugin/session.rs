@@ -6,6 +6,7 @@ use crate::{
     SharedSessionRecord, UsageAttribution,
 };
 use async_trait::async_trait;
+use pi_core::{AbortSignal, AssistantMessage, CustomMessageContent, CustomMessageInput, Usage};
 use pi_plugin::{
     CompactOptions, CustomEntryInput, CustomEntryReceipt, DirectCompletionRequest, ForkOptions,
     IsolatedFollowUpReceipt, IsolatedMessageReceipt, IsolatedSessionId, IsolatedSessionOutcome,
@@ -14,7 +15,6 @@ use pi_plugin::{
     PluginContextScope, SendMessageOptions, SendUserMessageOptions, SessionContextAccess,
     SessionEntryKind, SessionEntryView, SessionSnapshot, SessionUsageAdjustment,
 };
-use pi_core::{AbortSignal, AssistantMessage, CustomMessageContent, CustomMessageInput, Usage};
 use serde::Serialize;
 use serde_json::json;
 use serde_json::value::RawValue;
@@ -361,7 +361,14 @@ impl SessionContextAccess for PiPluginContext {
     fn compact(&self, options: CompactOptions) -> Result<(), PluginContextError> {
         let session = self.session()?;
         self.runtime.spawn(async move {
-            let _ = session.compact(options.custom_instructions).await;
+            if let Err(error) = session.compact(options.custom_instructions).await
+                && matches!(error, crate::SessionError::History(_))
+            {
+                session.record_session_diagnostic(
+                    pi_plugin::SessionHook::Compact,
+                    format!("background compaction storage failure: {error}"),
+                );
+            }
         });
         Ok(())
     }

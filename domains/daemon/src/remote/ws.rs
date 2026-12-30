@@ -2447,8 +2447,10 @@ mod tests {
             .resolve_approval(&approval_id, ApprovalAction::Approve, "local-owner", now_ms)
             .unwrap();
 
-        let interactive =
-            Arc::new(crate::interactive::InteractiveSessionManager::from_daemon_runner(runner));
+        let interactive = Arc::new(
+            crate::interactive::InteractiveSessionManager::from_daemon_runner(runner, None)
+                .unwrap(),
+        );
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let state = RemoteGatewayState {
             auth,

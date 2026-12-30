@@ -34,8 +34,6 @@ use pi_coding::{
     jsonl_session_options,
 };
 use pi_coding_tools::bash::BashToolOptions;
-use pi_plugin::PresentationMode;
-use pi_plugin::SessionExecutionOrigin;
 use pi_daemon_store::{
     AccessProfile, ApprovalGatePlugin, ApprovalService, AutoClassifierConfig,
     DEFAULT_AUTO_CLASSIFIER_TIMEOUT_MS, DREAM_SESSION_FILENAME, DaemonError, DaemonHomeMemory,
@@ -46,6 +44,8 @@ use pi_daemon_store::{
     UnattendedPolicy, is_dream_thread,
 };
 use pi_js_plugin::JsPluginHost;
+use pi_plugin::PresentationMode;
+use pi_plugin::SessionExecutionOrigin;
 use pi_plugin_memory::{DreamService, WikiMemoryConfig, WikiMemoryStore, load_wiki_memory_config};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspacesDocument, resolve_preset_instructions,
@@ -232,6 +232,7 @@ pub struct DaemonSessionRunner {
     worktrees: ManagedWorktreeService,
     budget_service: Arc<pi_plugin_budget::BudgetService>,
     sqlite_lease_repo: Option<Arc<pi_coding::SqliteSessionRepo>>,
+    startup_sqlite_lease_warning: Option<String>,
     owner_manager: SessionManager,
     guest_manager: SessionManager,
     schedule_enabled: Option<bool>,
@@ -466,22 +467,23 @@ impl DaemonSessionRunner {
             .prompt_debounce_ms
             .unwrap_or(0);
 
-        let sqlite_lease_repo = match pi_coding::SqliteSessionRepo::open_with_lease_owner(
-            config.agent_dir.join("sessions.db"),
-            Some(&config.agent_dir.join("sessions")),
-            pi_coding::LeaseHolderKind::Daemon,
-            "daemon",
-            60_000,
-        ) {
-            Ok(repo) => Some(repo),
-            Err(err) => {
-                eprintln!(
-                    "pi-daemon: could not open {} for cross-process session leases: {err}",
-                    config.agent_dir.join("sessions.db").display()
-                );
-                None
-            }
-        };
+        let (sqlite_lease_repo, startup_sqlite_lease_warning) =
+            match pi_coding::SqliteSessionRepo::open_with_lease_owner(
+                config.agent_dir.join("sessions.db"),
+                Some(&config.agent_dir.join("sessions")),
+                pi_coding::LeaseHolderKind::Daemon,
+                "daemon",
+                60_000,
+            ) {
+                Ok(repo) => (Some(repo), None),
+                Err(err) => (
+                    None,
+                    Some(format!(
+                        "could not open {} for cross-process session leases: {err}",
+                        config.agent_dir.join("sessions.db").display()
+                    )),
+                ),
+            };
 
         Ok(Self {
             base_config: config,
@@ -501,6 +503,7 @@ impl DaemonSessionRunner {
             worktrees,
             budget_service,
             sqlite_lease_repo,
+            startup_sqlite_lease_warning,
             owner_manager,
             guest_manager,
             schedule_enabled: None,
@@ -679,6 +682,9 @@ impl DaemonSessionRunner {
     }
 
     pub fn with_log_sink(mut self, sink: Arc<dyn ChannelLogSink>) -> Self {
+        if let Some(warning) = self.startup_sqlite_lease_warning.take() {
+            sink.log(ChannelLogLevel::Warn, "daemon.session_store", &warning);
+        }
         self.log_sink = Some(sink);
         self.rebuild_dream_service();
         self

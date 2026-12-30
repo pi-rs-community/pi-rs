@@ -440,6 +440,84 @@ impl DaemonSessionRunner {
             None => effective_chain_depth_for_claim(claim),
         };
 
+        let is_pure_timer_claim = !claim.envelopes.is_empty()
+            && claim
+                .envelopes
+                .iter()
+                .all(|env| matches!(env.kind, InboundKind::TimerWake { .. }));
+        if is_pure_timer_claim {
+            let timer_source = self.timer_source();
+            let already_settled_or_unknown = claim.recovered_from_crash
+                || claim.envelopes.iter().any(|env| {
+                    match (&env.kind, env.external_message_id.as_deref()) {
+                        (InboundKind::TimerWake { job_id, .. }, Some(run_id)) => {
+                            timer_source.is_settled_or_unknown_run(job_id, run_id)
+                        }
+                        _ => false,
+                    }
+                });
+            if already_settled_or_unknown {
+                self.inbox.complete_claim(&claim.claim_id, now_ms)?;
+                return Ok(DaemonClaimOutcome {
+                    claim_id: claim.claim_id.clone(),
+                    thread: claim.thread.clone(),
+                    session_id: String::new(),
+                    session_file: None,
+                    active_cwd: self.home_dir.clone(),
+                    active_workspace: None,
+                    assistant_text: None,
+                    finalize_outcome: FinalizeRunOutcome::SilentRun,
+                    diagnostics: Vec::new(),
+                    deferred_for_approval: false,
+                });
+            }
+        }
+
+        let mut timer_timeout_seconds: Option<u64> = None;
+        let mut timer_direct_workspace: Option<pi_workspace::WorkspaceSpec> = None;
+        let mut timer_options: Option<pi_plugin::IsolatedSessionOptions> = None;
+        if is_pure_timer_claim {
+            for env in &claim.envelopes {
+                if let InboundKind::TimerWake {
+                    ref workspace_hint,
+                    timeout_seconds,
+                    ref cwd,
+                    ref workspace,
+                    ref options,
+                    ..
+                } = env.kind
+                {
+                    if let Some(secs) = timeout_seconds.filter(|&s| s > 0) {
+                        timer_timeout_seconds =
+                            Some(timer_timeout_seconds.map_or(secs, |cur| cur.min(secs)));
+                    }
+                    if workspace_hint
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                        && timer_direct_workspace.is_none()
+                    {
+                        timer_direct_workspace = workspace
+                            .as_ref()
+                            .and_then(|raw| {
+                                serde_json::from_value::<pi_workspace::WorkspaceSpec>(raw.clone())
+                                    .ok()
+                            })
+                            .or_else(|| {
+                                cwd.as_deref()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .map(pi_workspace::WorkspaceSpec::from_cwd)
+                            });
+                    }
+                    if timer_options.is_none()
+                        && let Some(ref opts) = *options
+                    {
+                        timer_options = Some((**opts).clone());
+                    }
+                }
+            }
+        }
+
         // Handle pure out-of-band `Control` actions (`Interrupt` / `AdoptSession`) before booting an LLM turn.
         if claim.envelopes.len() == 1
             && let InboundKind::Control { ref action } = claim.envelopes[0].kind
@@ -819,6 +897,30 @@ impl DaemonSessionRunner {
 
         let session_id = cached.session.id();
         cached_state.set_session_id_hint(session_id.clone());
+        if cached_state.active_workspace_name().is_none()
+            && let Some(direct_spec) = timer_direct_workspace
+        {
+            cached_state.apply_direct_workspace(direct_spec);
+        }
+        if let Some(ref opts) = timer_options {
+            if !cached.manual_model_override
+                && let Some(ref model) = opts.model
+            {
+                let _ = cached
+                    .session
+                    .config()
+                    .set_model_with_hooks(model.provider.clone(), model.model_id.clone())
+                    .await;
+            }
+            if let Some(thinking) = opts.thinking_level {
+                let _ = cached.session.config().set_thinking_level(thinking).await;
+            }
+            if let Some(ref tools) = opts.active_tools {
+                let mut filtered = tools.clone();
+                filtered.retain(|name| name != "schedule");
+                let _ = cached.session.config().set_active_tools(filtered).await;
+            }
+        }
         run_ctx = run_ctx
             .with_allowed_attachment_roots(cached_state.allowed_attachment_roots())
             .with_agent_dir(self.base_config.agent_dir.clone());
@@ -883,69 +985,138 @@ impl DaemonSessionRunner {
             SessionInput::new(prompt_text).with_images(inbound_images)
         };
         let mut circuit_broken_recovery: Option<(String, u32)> = None;
-        let mut prompt_result = if claim.recovered_from_crash
-            && !has_approval_decision
-            && cached.session.pending_recovery().is_some()
-        {
-            match cached
-                .session
-                .resume_interrupted(ReplayOptions::default())
-                .await
+        let run_turn = async {
+            let mut prompt_result = if claim.recovered_from_crash
+                && !has_approval_decision
+                && cached.session.pending_recovery().is_some()
             {
-                Ok(ResumeOutcome::Completed(Some(agent_outcome))) => {
-                    Ok(PromptOutcome::Agent(agent_outcome))
+                match cached
+                    .session
+                    .resume_interrupted(ReplayOptions::default())
+                    .await
+                {
+                    Ok(ResumeOutcome::Completed(Some(agent_outcome))) => {
+                        Ok(PromptOutcome::Agent(agent_outcome))
+                    }
+                    Ok(ResumeOutcome::Completed(None)) => Ok(PromptOutcome::Handled),
+                    Ok(ResumeOutcome::NothingToResume) => {
+                        cached.session.prompt(session_input).await
+                    }
+                    Ok(ResumeOutcome::CircuitBroken { run_id, attempts }) => {
+                        circuit_broken_recovery = Some((run_id, attempts));
+                        Ok(PromptOutcome::Handled)
+                    }
+                    Err(err) => Err(err),
                 }
-                Ok(ResumeOutcome::Completed(None)) => Ok(PromptOutcome::Handled),
-                Ok(ResumeOutcome::NothingToResume) => cached.session.prompt(session_input).await,
-                Ok(ResumeOutcome::CircuitBroken { run_id, attempts }) => {
-                    circuit_broken_recovery = Some((run_id, attempts));
-                    Ok(PromptOutcome::Handled)
+            } else {
+                cached.session.prompt(session_input).await
+            };
+
+            // Residual steer reconciliation: if a live `steer` arrived just as the final non-tool turn
+            // finished (missing the active loop's steer drain), drain the stranded queue right here
+            // before ending the claim so the user's steer message is never orphaned.
+            const MAX_RESIDUAL_STEER_CONTINUATIONS: usize = 2;
+            for _ in 0..MAX_RESIDUAL_STEER_CONTINUATIONS {
+                let Ok(ref outcome) = prompt_result else {
+                    break;
+                };
+                if extract_run_finish_error(outcome).is_some() {
+                    break;
                 }
-                Err(err) => Err(err),
+                let approvals_now = self
+                    .approvals
+                    .list_approvals(Some(&session_id))
+                    .map(|a| a.len())
+                    .unwrap_or(approvals_before);
+                if approvals_now > approvals_before {
+                    break;
+                }
+                if !cached.session.has_pending_messages() {
+                    break;
+                }
+                let Ok(cleared) = cached.session.queue().clear().await else {
+                    break;
+                };
+                let residual_texts: Vec<String> = cleared
+                    .steering
+                    .into_iter()
+                    .chain(cleared.follow_up)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if residual_texts.is_empty() {
+                    break;
+                }
+                let follow_text = residual_texts.join("\n\n");
+                cached_state.append_steered_user_prompt(&follow_text);
+                prompt_result = cached.session.prompt(SessionInput::new(follow_text)).await;
             }
-        } else {
-            cached.session.prompt(session_input).await
+            prompt_result
         };
 
-        // Residual steer reconciliation: if a live `steer` arrived just as the final non-tool turn
-        // finished (missing the active loop's steer drain), drain the stranded queue right here
-        // before ending the claim so the user's steer message is never orphaned.
-        const MAX_RESIDUAL_STEER_CONTINUATIONS: usize = 2;
-        for _ in 0..MAX_RESIDUAL_STEER_CONTINUATIONS {
-            let Ok(ref outcome) = prompt_result else {
-                break;
-            };
-            if extract_run_finish_error(outcome).is_some() {
-                break;
+        let timed_prompt_result = match timer_timeout_seconds {
+            Some(secs) => tokio::time::timeout(std::time::Duration::from_secs(secs), run_turn)
+                .await
+                .map_err(|_| secs),
+            None => Ok(run_turn.await),
+        };
+
+        let prompt_result = match timed_prompt_result {
+            Ok(res) => res,
+            Err(secs) => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    cached.session.abort_and_wait(),
+                )
+                .await;
+                if let Some(guard) = observer_guard {
+                    guard.finish().await;
+                }
+                let timeout_msg = format!("scheduled job timed out after {secs}s");
+                if let Some(ref sink) = active_live_sink {
+                    emit_rpc_event(
+                        sink,
+                        &session_id,
+                        RpcStreamEvent::RunFinished {
+                            claim_id: Some(claim.claim_id.clone()),
+                            deferred_for_approval: false,
+                            error: Some(timeout_msg.clone()),
+                        },
+                    );
+                }
+                let timeout_now_ms = advance_claim_now_ms(now_ms);
+                state_cleanup_guard.clear();
+                self.touch_cached_session(&target_thread, &session_id, &cached_jsonl_path);
+                self.inbox.complete_claim(&claim.claim_id, timeout_now_ms)?;
+                if let Some(ref ticker) = self.timer_ticker {
+                    ticker.settle_claim(
+                        claim,
+                        TimerRunOutcome::timed_out(
+                            timeout_now_ms,
+                            Some(session_id.clone()),
+                            timeout_msg,
+                        ),
+                    )?;
+                }
+                return Ok(DaemonClaimOutcome {
+                    claim_id: claim.claim_id.clone(),
+                    thread: target_thread,
+                    session_id,
+                    session_file: cached
+                        .session
+                        .location()
+                        .file_path()
+                        .map(Path::to_path_buf)
+                        .or(Some(cached_jsonl_path)),
+                    active_cwd: cached_state.active_cwd(),
+                    active_workspace: cached_state.active_workspace_name(),
+                    assistant_text: None,
+                    finalize_outcome: FinalizeRunOutcome::SilentRun,
+                    diagnostics: Vec::new(),
+                    deferred_for_approval: false,
+                });
             }
-            let approvals_now = self
-                .approvals
-                .list_approvals(Some(&session_id))
-                .map(|a| a.len())
-                .unwrap_or(approvals_before);
-            if approvals_now > approvals_before {
-                break;
-            }
-            if !cached.session.has_pending_messages() {
-                break;
-            }
-            let Ok(cleared) = cached.session.queue().clear().await else {
-                break;
-            };
-            let residual_texts: Vec<String> = cleared
-                .steering
-                .into_iter()
-                .chain(cleared.follow_up)
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if residual_texts.is_empty() {
-                break;
-            }
-            let follow_text = residual_texts.join("\n\n");
-            cached_state.append_steered_user_prompt(&follow_text);
-            prompt_result = cached.session.prompt(SessionInput::new(follow_text)).await;
-        }
+        };
 
         if let Some(guard) = observer_guard {
             guard.finish().await;

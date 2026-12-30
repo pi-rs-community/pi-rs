@@ -130,17 +130,18 @@ pub async fn execute_app_action(
             app.transcript.hide_thinking_block = !app.transcript.hide_thinking_block;
             app.host.ui_settings.hide_thinking_block = app.transcript.hide_thinking_block;
             app.transcript.overrides_revision = app.transcript.overrides_revision.wrapping_add(1);
-            app.persist_ui_setting(pi_settings::UiSettingUpdate::HideThinkingBlock(
+            if app.persist_ui_setting(pi_settings::UiSettingUpdate::HideThinkingBlock(
                 app.transcript.hide_thinking_block,
-            ));
-            app.status = format!(
-                "Thinking blocks: {}",
-                if app.transcript.hide_thinking_block {
-                    "hidden"
-                } else {
-                    "visible"
-                }
-            );
+            )) {
+                app.status = format!(
+                    "Thinking blocks: {}",
+                    if app.transcript.hide_thinking_block {
+                        "hidden"
+                    } else {
+                        "visible"
+                    }
+                );
+            }
             true
         }
         A::ThinkingCycle => {
@@ -167,14 +168,15 @@ pub async fn execute_app_action(
                 serde_json::Value::String(app.session.thinking.clone()),
             ) {
                 let model_key = format!("{}/{}", app.session.provider, app.session.model);
-                app.persist_ui_setting(pi_settings::UiSettingUpdate::ModelThinkingLevel {
+                if app.persist_ui_setting(pi_settings::UiSettingUpdate::ModelThinkingLevel {
                     model_key: model_key.clone(),
                     level: Some(level),
-                });
-                app.status = format!(
-                    "Saved thinking level '{}' for {model_key}",
-                    app.session.thinking
-                );
+                }) {
+                    app.status = format!(
+                        "Saved thinking level '{}' for {model_key}",
+                        app.session.thinking
+                    );
+                }
             }
             true
         }

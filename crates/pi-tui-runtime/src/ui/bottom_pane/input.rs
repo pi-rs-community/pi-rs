@@ -328,11 +328,12 @@ pub async fn handle_bottom_pane_view_key(
             if let Some((_, model)) = filtered_models(app).get(selected) {
                 let provider = model.provider.to_string();
                 let id = model.id.to_string();
-                app.persist_ui_setting(pi_settings::UiSettingUpdate::DefaultModel {
+                if app.persist_ui_setting(pi_settings::UiSettingUpdate::DefaultModel {
                     provider: provider.clone(),
                     model: id.clone(),
-                });
-                app.status = format!("Default model saved: {provider}/{id}");
+                }) {
+                    app.status = format!("Default model saved: {provider}/{id}");
+                }
             }
             return true;
         }
@@ -498,10 +499,13 @@ pub async fn handle_bottom_pane_view_key(
             let selected_keys = app.modal.scoped_models_picker.selected_keys();
             app.host.ui_settings.enabled_models = selected_keys.clone();
             app.modal.scoped_models_picker.dirty = false;
-            app.persist_ui_setting(pi_settings::UiSettingUpdate::EnabledModels(selected_keys));
+            let saved =
+                app.persist_ui_setting(pi_settings::UiSettingUpdate::EnabledModels(selected_keys));
             app.pop_bottom_view();
             app.modal.selector_mut().reset_transient();
-            app.status = "Saved scoped models".to_string();
+            if saved {
+                app.status = "Saved scoped models".to_string();
+            }
             return true;
         }
         _ => {}
@@ -697,9 +701,12 @@ pub async fn handle_bottom_pane_view_key(
                         app.modal.theme_preview_backup = None;
                         app.set_theme_by_name(&name, app.viewport.appearance.get());
                         let persisted = (name != theme::SYSTEM_THEME_NAME).then(|| name.clone());
-                        app.persist_ui_setting(pi_settings::UiSettingUpdate::Theme(persisted));
+                        let saved =
+                            app.persist_ui_setting(pi_settings::UiSettingUpdate::Theme(persisted));
                         app.pop_bottom_view();
-                        app.status = format!("Theme: {name}");
+                        if saved {
+                            app.status = format!("Theme: {name}");
+                        }
                     }
                     return true;
                 }
@@ -857,12 +864,13 @@ fn apply_setting_row(app: &mut App, row: settings_view::SettingRowKind) {
                 }
                 app.transcript.overrides_revision =
                     app.transcript.overrides_revision.wrapping_add(1);
-                app.persist_ui_setting(update);
-                app.status = format!(
-                    "{}: {}",
-                    row.label(),
-                    app.host.ui_settings.value_label(row, &app.session.thinking)
-                );
+                if app.persist_ui_setting(update) {
+                    app.status = format!(
+                        "{}: {}",
+                        row.label(),
+                        app.host.ui_settings.value_label(row, &app.session.thinking)
+                    );
+                }
             }
         }
     }

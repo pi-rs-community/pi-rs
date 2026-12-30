@@ -24,12 +24,57 @@ type OpenRouterCatalogCache = HashMap<u64, (Instant, Arc<[Arc<pi_core::ModelSpec
 struct OpenRouterSwrState {
     entries: OpenRouterCatalogCache,
     in_flight: HashSet<u64>,
+    last_errors: HashMap<u64, String>,
 }
 
 #[derive(Default)]
 struct RadiusSwrState {
     entries: HashMap<u64, (Instant, Vec<pi_core::AnyModelSpec>)>,
     in_flight: HashSet<u64>,
+    last_errors: HashMap<u64, String>,
+}
+
+struct InFlightGuard<S: 'static> {
+    state: &'static Mutex<S>,
+    remove_fn: fn(&mut S, u64),
+    key: u64,
+}
+
+impl<S: 'static> InFlightGuard<S> {
+    fn new(state: &'static Mutex<S>, remove_fn: fn(&mut S, u64), key: u64) -> Self {
+        Self {
+            state,
+            remove_fn,
+            key,
+        }
+    }
+}
+
+impl<S: 'static> Drop for InFlightGuard<S> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (self.remove_fn)(&mut guard, self.key);
+    }
+}
+
+fn remove_radius_in_flight(state: &mut RadiusSwrState, key: u64) {
+    state.in_flight.remove(&key);
+}
+
+fn remove_openrouter_in_flight(state: &mut OpenRouterSwrState, key: u64) {
+    state.in_flight.remove(&key);
+}
+
+fn redact_refresh_error(error: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        error.to_owned()
+    } else {
+        error.replace(trimmed, "<redacted>")
+    }
 }
 
 fn openrouter_swr() -> &'static Mutex<OpenRouterSwrState> {
@@ -160,9 +205,14 @@ impl BuiltinProviderSet {
             let now = Instant::now();
             let mut swr_fresh = false;
             {
-                let guard = radius_swr()
+                let mut guard = radius_swr()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(prev_err) = guard.last_errors.remove(&swr_key) {
+                    warnings.push(format!(
+                        "Radius background catalog refresh failed: {prev_err}"
+                    ));
+                }
                 if let Some((fetched_at, cached_all)) = guard.entries.get(&swr_key) {
                     let chats = chat_models_from_all(cached_all);
                     if !chats.is_empty() || !cached_all.is_empty() {
@@ -182,13 +232,15 @@ impl BuiltinProviderSet {
                 self.radius_catalogs
                     .insert(id.clone(), (name, gateway.clone(), fallback));
                 if !swr_fresh && tokio::runtime::Handle::try_current().is_ok() {
-                    let should_spawn = {
+                    let in_flight_guard = {
                         let mut guard = radius_swr()
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.in_flight.insert(swr_key)
+                        guard.in_flight.insert(swr_key).then(|| {
+                            InFlightGuard::new(radius_swr(), remove_radius_in_flight, swr_key)
+                        })
                     };
-                    if should_spawn {
+                    if let Some(in_flight_guard) = in_flight_guard {
                         let bg_id = id;
                         let bg_gateway = gateway;
                         let bg_key = key_secret.to_owned();
@@ -196,6 +248,7 @@ impl BuiltinProviderSet {
                         let bg_proxy = config.http_proxy.clone();
                         let bg_writer = config.radius_cache_writer.clone();
                         tokio::spawn(async move {
+                            let _in_flight_guard = in_flight_guard;
                             let fetched = crate::gateways::radius::fetch_radius_catalog_all_models(
                                 &bg_id,
                                 &bg_gateway,
@@ -209,17 +262,30 @@ impl BuiltinProviderSet {
                             let mut guard = radius_swr()
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.in_flight.remove(&swr_key);
-                            if let Ok((Some(all_models), true)) = fetched {
-                                if guard.entries.len() >= MAX_SWR_CACHE_ENTRIES {
-                                    guard.entries.clear();
+                            match fetched {
+                                Ok((Some(all_models), true)) => {
+                                    guard.last_errors.remove(&swr_key);
+                                    if guard.entries.len() >= MAX_SWR_CACHE_ENTRIES {
+                                        guard.entries.clear();
+                                    }
+                                    guard
+                                        .entries
+                                        .insert(swr_key, (Instant::now(), all_models.clone()));
+                                    drop(guard);
+                                    if let Some(writer) = bg_writer {
+                                        writer(bg_id, all_models);
+                                    }
                                 }
-                                guard
-                                    .entries
-                                    .insert(swr_key, (Instant::now(), all_models.clone()));
-                                drop(guard);
-                                if let Some(writer) = bg_writer {
-                                    writer(bg_id, all_models);
+                                Ok(_) => {
+                                    guard.last_errors.remove(&swr_key);
+                                }
+                                Err(err) => {
+                                    if guard.last_errors.len() >= MAX_SWR_CACHE_ENTRIES {
+                                        guard.last_errors.clear();
+                                    }
+                                    guard
+                                        .last_errors
+                                        .insert(swr_key, redact_refresh_error(&err, &bg_key));
                                 }
                             }
                         });
@@ -278,10 +344,10 @@ impl BuiltinProviderSet {
     pub(super) async fn refresh_openrouter(
         &mut self,
         config: &ProviderCatalogConfig,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         use pi_provider_core::CredentialSource;
         if config.is_effectively_offline() {
-            return Ok(());
+            return Ok(None);
         }
         let (_, signal) = pi_core::AbortHandle::new();
         let models = self
@@ -310,7 +376,7 @@ impl BuiltinProviderSet {
                 .map(|value| value.secret),
         };
         let Some(key) = key else {
-            return Ok(());
+            return Ok(None);
         };
         let base_url = route
             .base_url
@@ -320,29 +386,39 @@ impl BuiltinProviderSet {
         let swr_key = cache_fingerprint(&[&base_url, &key]);
         let now = Instant::now();
         let mut swr_fresh = false;
+        let mut previous_warning = None;
         {
-            let guard = openrouter_swr()
+            let mut guard = openrouter_swr()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(prev_err) = guard.last_errors.remove(&swr_key) {
+                previous_warning = Some(format!(
+                    "OpenRouter background catalog refresh failed: {prev_err}"
+                ));
+            }
             if let Some((fetched_at, cached)) = guard.entries.get(&swr_key) {
                 self.openrouter_catalog = Arc::clone(cached);
                 swr_fresh = now.saturating_duration_since(*fetched_at) < CATALOG_SWR_TTL;
             }
         }
         if swr_fresh || tokio::runtime::Handle::try_current().is_err() {
-            return Ok(());
+            return Ok(previous_warning);
         }
-        let should_spawn = {
+        let in_flight_guard = {
             let mut guard = openrouter_swr()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.in_flight.insert(swr_key)
+            guard
+                .in_flight
+                .insert(swr_key)
+                .then(|| InFlightGuard::new(openrouter_swr(), remove_openrouter_in_flight, swr_key))
         };
-        if should_spawn {
+        if let Some(in_flight_guard) = in_flight_guard {
             let baseline_shared = Arc::clone(&self.openrouter_catalog);
             let bg_headers = route.headers;
             let bg_proxy = config.http_proxy.clone();
             tokio::spawn(async move {
+                let _in_flight_guard = in_flight_guard;
                 let baseline = baseline_shared
                     .iter()
                     .map(|model| (**model).clone())
@@ -358,18 +434,28 @@ impl BuiltinProviderSet {
                 let mut guard = openrouter_swr()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.in_flight.remove(&swr_key);
-                if let Ok(models) = refreshed {
-                    if guard.entries.len() >= MAX_SWR_CACHE_ENTRIES {
-                        guard.entries.clear();
+                match refreshed {
+                    Ok(models) => {
+                        guard.last_errors.remove(&swr_key);
+                        if guard.entries.len() >= MAX_SWR_CACHE_ENTRIES {
+                            guard.entries.clear();
+                        }
+                        let shared: Arc<[Arc<pi_core::ModelSpec>]> =
+                            models.into_iter().map(Arc::new).collect();
+                        guard.entries.insert(swr_key, (Instant::now(), shared));
                     }
-                    let shared: Arc<[Arc<pi_core::ModelSpec>]> =
-                        models.into_iter().map(Arc::new).collect();
-                    guard.entries.insert(swr_key, (Instant::now(), shared));
+                    Err(err) => {
+                        if guard.last_errors.len() >= MAX_SWR_CACHE_ENTRIES {
+                            guard.last_errors.clear();
+                        }
+                        guard
+                            .last_errors
+                            .insert(swr_key, redact_refresh_error(&err, &key));
+                    }
                 }
             });
         }
-        Ok(())
+        Ok(previous_warning)
     }
 }
 
@@ -380,4 +466,112 @@ pub(super) fn legacy_radius_gateway_config(
     let (StoredCredential::ApiKey { extra, .. } | StoredCredential::Oauth { extra, .. }) =
         stored.get(provider)?;
     extra.get("gatewayConfig").cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    struct EmptyCredentials;
+
+    #[async_trait::async_trait]
+    impl pi_provider_core::CredentialRepository for EmptyCredentials {
+        fn read_all(&self) -> Result<BTreeMap<String, StoredCredential>, String> {
+            Ok(BTreeMap::new())
+        }
+
+        async fn resolve_or_refresh(
+            &self,
+            _provider: &str,
+            _signal: &pi_core::AbortSignal,
+            _refresh: Box<
+                dyn FnOnce(StoredCredential) -> pi_provider_core::OAuthRefreshFuture + Send,
+            >,
+        ) -> Result<Option<StoredCredential>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn aborted_openrouter_swr_refresh_cleans_up_in_flight_via_drop_guard() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling listener");
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let api_key = "sk-test-swr-abort-guard";
+        let swr_key = cache_fingerprint(&[&base_url, api_key]);
+        openrouter_swr()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
+            .remove(&swr_key);
+
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((_stream, _peer)) = listener.accept() {
+                let _ = accepted_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut config = ProviderCatalogConfig::new(Arc::new(EmptyCredentials));
+            config.models_document = Some((
+                "test-models.json".to_owned(),
+                serde_json::json!({
+                    "providers": {
+                        "openrouter": {
+                            "baseUrl": base_url,
+                            "apiKey": api_key
+                        }
+                    }
+                })
+                .to_string(),
+            ));
+            let mut providers = BuiltinProviderSet::prepare(&config).unwrap();
+            providers.models_snapshot = Some(
+                crate::models::ModelsPlugin::load_with_transport(
+                    providers.model_options(&config),
+                    providers.transport.clone(),
+                )
+                .unwrap(),
+            );
+            providers.refresh_openrouter(&config).await.unwrap();
+            for _ in 0..50 {
+                if accepted_rx.try_recv().is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        assert!(
+            openrouter_swr()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .in_flight
+                .contains(&swr_key),
+            "in_flight should track the active SWR refresh before abort"
+        );
+
+        // Shut down the runtime immediately so the parked background SWR future is cancelled/dropped.
+        rt.shutdown_background();
+        let _ = release_tx.send(());
+        let _ = server_thread.join();
+
+        assert!(
+            !openrouter_swr()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .in_flight
+                .contains(&swr_key),
+            "Drop guard must remove swr_key from in_flight when the background refresh task is aborted"
+        );
+    }
 }

@@ -101,8 +101,9 @@ impl BuiltinProviderSet {
             None => ResourceDiagnostic::for_source(DiagnosticKind::Warning, "models", message),
         };
         let mut diagnostics = Vec::new();
-        if let Err(message) = providers.refresh_openrouter(config).await {
-            diagnostics.push(make_diagnostic(message));
+        match providers.refresh_openrouter(config).await {
+            Ok(Some(warning)) | Err(warning) => diagnostics.push(make_diagnostic(warning)),
+            Ok(None) => {}
         }
         for message in providers.refresh_radius_catalogs(config).await {
             diagnostics.push(make_diagnostic(message));

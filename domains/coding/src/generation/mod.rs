@@ -26,15 +26,15 @@ use pi::session::{
     SessionPersistenceSnapshot, SessionRepository, SessionRuntimeInventory, SessionStartReason,
     default_allocate_new_session, validate_initial_model_scope,
 };
-use pi_plugin::{PluginContext, PresentationMode};
 use pi_js_plugin::package_manager::PackageManager as JsPackageManager;
 use pi_js_plugin::{
     JsGenerationRequest, JsPluginGeneration, JsPluginHost, JsResourceDiscoverReason,
 };
+use pi_plugin::{PluginContext, PresentationMode};
 use pi_plugin_manager::loader::NativePluginLoaderOptions;
 use pi_plugin_mcp::{DynamicMcpCandidate, DynamicMcpRegistry, McpSessionCache};
-use pi_session_store::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
 use pi_session_store::SqliteSessionRepo;
+use pi_session_store::{JsonlJournal, JsonlSessionRepo, NewSessionTarget};
 use pi_settings::{SettingsContext, SettingsManager};
 use pi_workspace::SessionHeaderWorkspaceExt;
 
@@ -122,6 +122,8 @@ pub struct ProductSessionFactory {
     shared_transport: Arc<Mutex<Option<CachedHostTransport>>>,
     workspace_cache: Arc<WorkspaceGenerationCache>,
     sqlite_repo: Arc<Mutex<Option<Arc<SqliteSessionRepo>>>>,
+    sqlite_open_error: Arc<Mutex<Option<String>>>,
+    explicit_jsonl_persistence: Option<bool>,
     #[cfg(feature = "ratatui")]
     tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher,
 }
@@ -161,6 +163,8 @@ impl ProductSessionFactory {
             shared_transport: Arc::new(Mutex::new(None)),
             workspace_cache: Arc::new(WorkspaceGenerationCache::new()),
             sqlite_repo: Arc::new(Mutex::new(None)),
+            sqlite_open_error: Arc::new(Mutex::new(None)),
+            explicit_jsonl_persistence: None,
             #[cfg(feature = "ratatui")]
             tui_overlay_launcher: pi_tui_sdk::TuiOverlayLauncher::unavailable(),
         }
@@ -186,21 +190,46 @@ impl ProductSessionFactory {
             pi_session_store::LeaseHolderKind::Cli
         };
         let holder_id = holder_kind.as_str().to_owned();
-        let repo = SqliteSessionRepo::open_with_lease_owner(
+        match SqliteSessionRepo::open_with_lease_owner(
             &db_path,
             Some(&legacy_root),
             holder_kind,
             holder_id,
             60_000,
-        )?;
-        *guard = Some(Arc::clone(&repo));
-        Ok(repo)
+        ) {
+            Ok(repo) => {
+                *self
+                    .sqlite_open_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                *guard = Some(Arc::clone(&repo));
+                Ok(repo)
+            }
+            Err(err) => {
+                *self
+                    .sqlite_open_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!(
+                    "Failed to open SQLite session repository {}: {err}",
+                    db_path.display()
+                ));
+                Err(err)
+            }
+        }
     }
 
     /// Supplies a shared [`SqliteSessionRepo`] (with caller-owned lease identity) to be reused
     /// across all sessions created or opened by this factory.
     pub fn with_sqlite_repo(mut self, repo: Arc<SqliteSessionRepo>) -> Self {
         self.sqlite_repo = Arc::new(Mutex::new(Some(repo)));
+        self
+    }
+
+    /// Records whether the caller explicitly requested JSONL file persistence (`--session` /
+    /// `--session-dir`) versus default SQLite persistence (`false`), so workspace-switched new
+    /// sessions remain on [`SqliteSessionRepo`] unless explicit JSONL persistence was configured.
+    pub fn with_explicit_jsonl_persistence(mut self, explicit_jsonl: bool) -> Self {
+        self.explicit_jsonl_persistence = Some(explicit_jsonl);
         self
     }
 
@@ -298,16 +327,9 @@ impl SessionGenerationFactory for ProductSessionFactory {
     }
 
     fn session_repository(&self) -> Option<Arc<dyn SessionRepository>> {
-        match self.sqlite_session_repository() {
-            Ok(repo) => Some(repo),
-            Err(err) => {
-                eprintln!(
-                    "pi: failed to open SQLite session repository {}: {err}",
-                    self.config.agent_dir.join("sessions.db").display()
-                );
-                None
-            }
-        }
+        self.sqlite_session_repository()
+            .ok()
+            .map(|repo| repo as Arc<dyn SessionRepository>)
     }
 
     async fn open_session_store(
@@ -363,15 +385,16 @@ impl SessionGenerationFactory for ProductSessionFactory {
         let (target_preset, _) =
             pi_plugin_workspace::parse_workspace_preset_metadata(Some(metadata.as_ref()));
         let (persistence, session_id) = match request.current_persistence {
-            SessionPersistenceSnapshot::Persistent(location) if location.file_path().is_none() => {
-                (SessionPersistenceConfig::Repository, None)
-            }
-            SessionPersistenceSnapshot::Persistent(_) => {
+            SessionPersistenceSnapshot::Ephemeral => (SessionPersistenceConfig::Ephemeral, None),
+            SessionPersistenceSnapshot::Persistent(location) => {
+                let prefer_sqlite_repo = (location.file_path().is_none()
+                    || self.explicit_jsonl_persistence == Some(false))
+                    && self.session_repository().is_some();
                 let agent_dir = self.config.agent_dir.clone();
                 let sync_policy = self.config.session_sync_policy;
                 let settings = self.settings.clone();
                 let target_cwd = target_spec.cwd().to_path_buf();
-                let (journal, session_id) = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     let settings_context = crate::host::workspace_settings_context(
                         &agent_dir,
                         &target_cwd,
@@ -381,6 +404,9 @@ impl SessionGenerationFactory for ProductSessionFactory {
                     let target_settings = settings.load(&settings_context);
                     let custom_session_dir =
                         crate::host::resolve_configured_session_dir(&target_settings, &target_cwd);
+                    if prefer_sqlite_repo && custom_session_dir.is_none() {
+                        return Ok::<_, SessionError>((SessionPersistenceConfig::Repository, None));
+                    }
                     let repo = JsonlSessionRepo::new(agent_dir.join("sessions"))
                         .with_sync_policy(sync_policy);
                     let target: NewSessionTarget = if let Some(dir) = &custom_session_dir {
@@ -393,18 +419,16 @@ impl SessionGenerationFactory for ProductSessionFactory {
                     };
                     let journal =
                         JsonlJournal::deferred_with_sync_policy(target.path, sync_policy)?;
-                    Ok::<_, SessionError>((journal, target.id))
+                    Ok::<_, SessionError>((
+                        SessionPersistenceConfig::Journal(Box::new(journal)),
+                        Some(target.id),
+                    ))
                 })
                 .await
                 .map_err(|error| {
                     SessionError::storage(format!("session allocation task failed: {error}"))
-                })??;
-                (
-                    SessionPersistenceConfig::Journal(Box::new(journal)),
-                    Some(session_id),
-                )
+                })??
             }
-            SessionPersistenceSnapshot::Ephemeral => (SessionPersistenceConfig::Ephemeral, None),
         };
 
         Ok(AllocatedSessionTarget {
@@ -509,6 +533,19 @@ impl SessionGenerationFactory for ProductSessionFactory {
         settings
             .diagnostics
             .extend(resolved_workspace.diagnostics.clone());
+        if let Some(sqlite_err) = self
+            .sqlite_open_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            settings.diagnostics.push(ResourceDiagnostic {
+                kind: DiagnosticKind::Warning,
+                message: sqlite_err,
+                path: Some(config.agent_dir.join("sessions.db")),
+                source: Some("session_store".to_string()),
+            });
+        }
         let workspace_plugin = resolved_workspace.into_plugin();
 
         let js_phase = self
@@ -894,6 +931,9 @@ impl ProductSessionFactory {
         request: NewSessionAllocationRequest<'_>,
     ) -> Result<AllocatedSessionTarget, SessionError> {
         let mut allocated = default_allocate_new_session(request.clone())?;
+        if self.explicit_jsonl_persistence == Some(false) && self.session_repository().is_some() {
+            return Ok(allocated);
+        }
         if let SessionPersistenceSnapshot::Persistent(SessionLocation::File { path, .. }) =
             &request.current_persistence
             && let Some(parent_dir) = path

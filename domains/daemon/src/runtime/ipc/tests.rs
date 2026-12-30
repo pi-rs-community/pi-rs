@@ -3307,7 +3307,11 @@ async fn daemon_sock_session_list_interactive_limit_not_displaced_by_newer_backg
 
     let runner = Arc::new(crate::host::DaemonSessionRunner::new(coding_cfg, store).unwrap());
     let interactive = Arc::new(
-        crate::interactive::InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner)),
+        crate::interactive::InteractiveSessionManager::from_daemon_runner(
+            Arc::clone(&runner),
+            None,
+        )
+        .unwrap(),
     );
 
     // 1. Seed an older cold Interactive `.jsonl` session with an explicitly older mtime (`now - 60s`).

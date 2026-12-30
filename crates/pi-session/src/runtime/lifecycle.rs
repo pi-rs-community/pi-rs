@@ -555,7 +555,12 @@ impl Generation {
             .session_shutdown(self.session_dispatch_context(), &event)
             .await;
         // Flush any buffered journal writes before retiring capabilities and closing.
-        let _ = self.log.sync().await;
+        if let Err(error) = self.log.sync().await {
+            self.record_session_diagnostic(
+                pi_plugin::SessionHook::Shutdown,
+                format!("failed syncing session journal during shutdown: {error}"),
+            );
+        }
         // Hooks have finished their authorized checkpoint writes. Retire their
         // capabilities, freeze further observer publications, and project the
         // accepted tail before the Drop guard closes leases. This is not an I/O
@@ -566,6 +571,22 @@ impl Generation {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.lifecycle.phase() == LifecyclePhase::Closed
+    }
+
+    pub(crate) fn record_session_diagnostic(
+        &self,
+        hook: impl Into<pi_plugin::PluginHook>,
+        message: String,
+    ) {
+        self.events
+            .publish_plugin_error(pi_plugin::PluginDiagnostic {
+                plugin_id: pi_plugin::PluginId::new("pi-session"),
+                hook: hook.into(),
+                generation: Some(self.runtime.generation()),
+                source_path: None,
+                raw_message: None,
+                message,
+            });
     }
 
     /// Automatic freshness replacement must never interrupt another admitted

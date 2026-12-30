@@ -7,12 +7,12 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use pi_coding::{ProjectTrustEvaluation, ProjectTrustService};
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_daemon_store::{
     AccessProfile, DaemonHomeMemory, OwnerPermissionMode, PermissionConfig, RunOutboxContext,
     SignalExecutionPolicy, SignalWorkspaceAccess, intersect_permission_mode,
 };
+use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_plugin_memory::{WikiMemoryConfig, WikiMemoryStore};
 use pi_plugin_workspace::{
     NamedWorkspacePreset, WORKSPACES_FILE_NAME, WorkspaceContextFile, WorkspacesDocument,
@@ -396,6 +396,27 @@ impl DaemonSessionState {
     pub(super) fn apply_persisted(&self, persisted: &PersistedDaemonWorkspaceState) {
         let instructions = self.load_preset_instructions_best_effort(&persisted.workspace_name);
         self.apply_persisted_with_instructions(persisted, instructions);
+    }
+
+    pub(super) fn apply_direct_workspace(&self, spec: WorkspaceSpec) {
+        self.set_project_trusted(evaluate_repo_resource_trust(
+            &self.project_trust,
+            spec.cwd(),
+        ));
+        let context_files = discover_workspace_context_files(&spec);
+        let mut ws = self
+            .workspace
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ws = DaemonWorkspaceState {
+            workspace_name: None,
+            mode: None,
+            snapshot: spec.snapshot(),
+            confine_to_roots: false,
+            worktree: None,
+            workspace_instructions: None,
+            context_files,
+        };
     }
 
     pub(super) fn apply_persisted_with_instructions(

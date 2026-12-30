@@ -1651,6 +1651,7 @@ async fn remote_sidecar_promote_without_journal_preserves_live_session() {
         .json(&json!({
             "cwd": repo_dir,
             "sessionKind": "sidecar",
+            "ephemeral": true,
         }))
         .send()
         .await
@@ -1659,12 +1660,9 @@ async fn remote_sidecar_promote_without_journal_preserves_live_session() {
         .await
         .unwrap();
     let sidecar_id = created["sessionId"].as_str().unwrap().to_owned();
-    let sidecar_path = created["snapshot"]["jsonlPath"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    // Simulate a live sidecar whose journal file has not yet materialized on disk.
-    let _ = fs::remove_file(&sidecar_path);
+    if let Some(sidecar_path) = created["snapshot"]["jsonlPath"].as_str() {
+        let _ = fs::remove_file(sidecar_path);
+    }
     assert!(interactive.get_live_session(&sidecar_id).await.is_some());
 
     let promote_resp = http

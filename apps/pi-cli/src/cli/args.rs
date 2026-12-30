@@ -580,15 +580,15 @@ pub fn normalize_pi_arg(argument: OsString) -> OsString {
     }
 }
 
-struct BuiltinFlagSchema {
-    subcommands: BTreeSet<String>,
-    long_options: BTreeSet<String>,
-    long_value_options: BTreeSet<String>,
-    short_value_options: BTreeSet<String>,
+pub(crate) struct BuiltinFlagSchema {
+    pub(crate) subcommands: BTreeSet<String>,
+    pub(crate) long_options: BTreeSet<String>,
+    pub(crate) long_value_options: BTreeSet<String>,
+    pub(crate) short_value_options: BTreeSet<String>,
 }
 
 impl BuiltinFlagSchema {
-    fn global() -> &'static Self {
+    pub(crate) fn global() -> &'static Self {
         static SCHEMA: OnceLock<BuiltinFlagSchema> = OnceLock::new();
         SCHEMA.get_or_init(Self::from_clap)
     }
@@ -728,4 +728,68 @@ pub fn split_extension_flags(
         values.insert(name.to_string(), value);
     }
     (cli_arguments, values)
+}
+
+#[cfg(test)]
+mod flag_schema_sync_tests {
+    use super::*;
+
+    fn extract_ts_string_set(source: &str, const_name: &str) -> BTreeSet<String> {
+        let marker = format!("const {const_name}");
+        let start = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing `{marker}` in packages/pi/src/host/node-host.ts"));
+        let rest = &source[start..];
+        let set_open = rest
+            .find("new Set([")
+            .unwrap_or_else(|| panic!("missing `new Set([` for `{const_name}`"));
+        let after_open = &rest[set_open + "new Set([".len()..];
+        let set_close = after_open
+            .find("])")
+            .unwrap_or_else(|| panic!("missing `])` for `{const_name}`"));
+        let body = &after_open[..set_close];
+
+        let mut items = BTreeSet::new();
+        for line in body.lines() {
+            let trimmed = line.trim().trim_end_matches(',');
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected double-quoted string literal in `{const_name}`, got `{trimmed}`"
+                    )
+                });
+            items.insert(unquoted.to_owned());
+        }
+        items
+    }
+
+    #[test]
+    fn node_host_top_level_value_option_sets_match_clap_cli_schema() {
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let node_host_path = workspace_root.join("packages/pi/src/host/node-host.ts");
+        let source = std::fs::read_to_string(&node_host_path)
+            .unwrap_or_else(|err| panic!("failed reading {}: {err}", node_host_path.display()));
+
+        let ts_long = extract_ts_string_set(&source, "TOP_LEVEL_LONG_VALUE_OPTIONS");
+        let ts_short = extract_ts_string_set(&source, "TOP_LEVEL_SHORT_VALUE_OPTIONS");
+        let schema = BuiltinFlagSchema::global();
+
+        assert_eq!(
+            ts_long, schema.long_value_options,
+            "TOP_LEVEL_LONG_VALUE_OPTIONS in packages/pi/src/host/node-host.ts drifted from Cli::command()"
+        );
+        assert_eq!(
+            ts_short, schema.short_value_options,
+            "TOP_LEVEL_SHORT_VALUE_OPTIONS in packages/pi/src/host/node-host.ts drifted from Cli::command()"
+        );
+    }
 }

@@ -53,7 +53,20 @@ impl DaemonCliEnv {
             .clone()
             .or_else(pi_coding::default_agent_dir)
             .ok_or_else(|| "cannot determine agent directory; pass --agent-dir".to_owned())?;
-        Ok(pi_coding::Config::new(cwd, agent_dir))
+        let mut config = pi_coding::Config::new(cwd, agent_dir);
+        config.api_key = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV)
+                    .ok()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+            });
+        Ok(config)
     }
 }
 

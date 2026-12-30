@@ -200,6 +200,33 @@ impl CodingTimerSource {
         }
         Ok(all_jobs)
     }
+
+    pub(super) fn is_settled_or_unknown_run(&self, job_id: &str, run_id: &str) -> bool {
+        let (store_roots, _) = self.collect_store_roots_and_preset_map();
+        for root in store_roots {
+            let jobs_path = root.join("jobs.json");
+            let Ok(raw) = fs::read_to_string(&jobs_path) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(runs) = doc.get("runs").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for run in runs {
+                let matches_id = run.get("id").and_then(serde_json::Value::as_str) == Some(run_id)
+                    && run.get("job_id").and_then(serde_json::Value::as_str) == Some(job_id);
+                if matches_id {
+                    let status = run.get("status").and_then(serde_json::Value::as_str);
+                    if status != Some("running") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 impl DueTimerSource for CodingTimerSource {
@@ -224,12 +251,23 @@ impl DueTimerSource for CodingTimerSource {
                 let canonical_job_cwd =
                     fs::canonicalize(&claim.job.cwd).unwrap_or_else(|_| claim.job.cwd.clone());
                 let workspace_hint = cwd_to_preset_name.get(&canonical_job_cwd).cloned();
+                let timeout_seconds = Some(claim.job.timeout_seconds);
+                let job_workspace = claim
+                    .job
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| serde_json::to_value(ws).ok());
+                let job_options = Some(claim.job.options.clone());
 
                 due_jobs.push(
                     DueTimerJob::new(run_id, job_id, job_name, prompt)
                         .with_workspace_hint(workspace_hint)
                         .with_chain_depth(chain_depth)
                         .with_scheduled_at_ms(scheduled_at_ms)
+                        .with_timeout_seconds(timeout_seconds)
+                        .with_cwd(Some(canonical_job_cwd))
+                        .with_workspace(job_workspace)
+                        .with_options(job_options)
                         .with_on_settle(move |outcome: TimerRunOutcome| {
                             let status = if outcome.timed_out {
                                 pi_plugin_schedule::Status::TimedOut

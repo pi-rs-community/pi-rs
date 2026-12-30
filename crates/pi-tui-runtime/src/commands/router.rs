@@ -83,8 +83,9 @@ fn dispatch_command(
             app.set_theme_by_name(theme_arg, app.viewport.appearance.get());
             let persisted = (!theme_arg.eq_ignore_ascii_case(theme::SYSTEM_THEME_NAME))
                 .then(|| app.host.ui_settings.theme_name.clone());
-            app.persist_ui_setting(pi_settings::UiSettingUpdate::Theme(persisted));
-            app.status = format!("Theme: {}", app.host.ui_settings.theme_name);
+            if app.persist_ui_setting(pi_settings::UiSettingUpdate::Theme(persisted)) {
+                app.status = format!("Theme: {}", app.host.ui_settings.theme_name);
+            }
         } else {
             app.status = format!("Unknown theme: {theme_arg}");
         }

@@ -197,6 +197,7 @@ fn global_timer_ticker_enqueues_due_jobs_into_durable_inbox_without_double_claim
             prompt,
             workspace_hint,
             chain_depth: 3,
+            ..
         } if job_id == "job-followup-1"
             && job_name == "recheck-deploy"
             && prompt == "Verify rollout pods are Ready"
@@ -270,6 +271,10 @@ fn human_prompt_and_approval_decision_reset_effective_chain_depth_to_zero() {
                     prompt: "check status".to_owned(),
                     workspace_hint: None,
                     chain_depth: 5,
+                    timeout_seconds: None,
+                    cwd: None,
+                    workspace: None,
+                    options: None,
                 },
             )
             .with_dedupe_key("timer:j-5:r-1"),
@@ -331,6 +336,10 @@ fn human_prompt_and_approval_decision_reset_effective_chain_depth_to_zero() {
                     prompt: "recheck".to_owned(),
                     workspace_hint: None,
                     chain_depth: 4,
+                    timeout_seconds: None,
+                    cwd: None,
+                    workspace: None,
+                    options: None,
                 },
             )
             .with_dedupe_key("timer:j-4:r-1"),
@@ -589,6 +598,10 @@ fn non_human_alert_and_control_claims_preserve_thread_chain_depth_until_human_re
                     prompt: "check pod".to_owned(),
                     workspace_hint: None,
                     chain_depth: 5,
+                    timeout_seconds: None,
+                    cwd: None,
+                    workspace: None,
+                    options: None,
                 },
             )
             .with_dedupe_key("timer:j-depth-5:r-1"),

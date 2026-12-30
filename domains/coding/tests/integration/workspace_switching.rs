@@ -566,6 +566,111 @@ async fn same_repo_workspace_presets_override_project_settings_across_switch_and
     host.sessions().shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn default_sqlite_persistence_stays_on_sqlite_across_workspace_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let agent_dir = root.join("agent");
+    let ws_a = root.join("ws-alpha");
+    let ws_b = root.join("ws-beta");
+    for dir in [&agent_dir, &ws_a, &ws_b] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(
+        agent_dir.join("workspaces.json"),
+        json!([
+            { "name": "alpha", "primaryRoot": ws_a, "default": true },
+            { "name": "beta", "primaryRoot": ws_b }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut config = base_config(&ws_a, &agent_dir);
+    config.workspace_preset = Some("alpha".into());
+    let initial = pi_coding::load_coding_workspace(&config).unwrap();
+
+    let (trust, _) = pi_coding::ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = pi_coding::ProductSessionFactory::new(
+        config,
+        trust,
+        pi_settings::SettingsManager::new(&agent_dir),
+    )
+    .with_explicit_jsonl_persistence(false)
+    .with_plugin_context(
+        PresentationMode::Tui,
+        pi_session::PluginContextBinding::new(),
+    );
+    let manager = pi_session::SessionManager::new(factory);
+
+    // 1. Start a default SQLite-backed session and switch workspaces -> stays on SQLite (no .jsonl).
+    let mut create = pi_session::CreateSessionOptions::repository()
+        .with_workspace(&initial.spec)
+        .unwrap();
+    if let Some(meta) = initial.session_metadata() {
+        create = create.metadata(meta);
+    }
+    let session = manager.create_session(create).await.unwrap();
+    assert!(session.history().session_file().is_none());
+
+    let outcome = session.prompt("/workspace beta").await.unwrap();
+    assert!(matches!(outcome, PromptOutcome::Handled));
+    assert_eq!(
+        session.catalog().env().cwd().as_deref(),
+        Some(ws_b.as_path())
+    );
+    assert!(
+        session.history().session_file().is_none(),
+        "default SQLite session must remain on SqliteSessionRepo across workspace switch"
+    );
+    assert!(
+        session
+            .location()
+            .storage_key()
+            .is_some_and(|key| key.starts_with("sqlite://")),
+        "expected sqlite:// storage key after workspace switch, got {:?}",
+        session.location()
+    );
+
+    // 2. Even if an older legacy .jsonl file was opened in default SQLite mode, switching
+    //    workspaces allocates the new session on SqliteSessionRepo rather than writing new .jsonl files.
+    let legacy_jsonl = agent_dir.join("sessions/legacy-alpha.jsonl");
+    let legacy_session = manager
+        .create_session(
+            pi_coding::jsonl_session_options(&legacy_jsonl)
+                .unwrap()
+                .with_workspace(&initial.spec)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_session.history().session_file(),
+        Some(legacy_jsonl.as_path())
+    );
+    let outcome = legacy_session.prompt("/workspace beta").await.unwrap();
+    assert!(matches!(outcome, PromptOutcome::Handled));
+    assert!(
+        legacy_session.history().session_file().is_none(),
+        "switched session must no longer be backed by a .jsonl file"
+    );
+    assert!(
+        legacy_session
+            .location()
+            .storage_key()
+            .is_some_and(|key| key.starts_with("sqlite://")),
+        "workspace switch from legacy .jsonl in default SQLite mode must switch to SqliteSessionRepo"
+    );
+
+    manager.shutdown().await.unwrap();
+}
+
 fn collect_last_notice(subscription: &mut pi_session::AgentSessionSubscription) -> String {
     let mut notices = Vec::new();
     while let Ok(revisioned) = subscription.events.try_recv() {

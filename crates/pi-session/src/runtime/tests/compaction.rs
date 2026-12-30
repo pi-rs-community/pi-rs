@@ -385,3 +385,124 @@ async fn context_budget_uses_session_limits_and_clears_after_compaction_and_rest
     assert!(reopened.context_budget().is_none());
     reopened.shutdown().await;
 }
+
+#[tokio::test]
+async fn manual_compaction_persist_error_records_failed_operation_without_wedging_main_lane() {
+    struct FailCompactionEntryJournal {
+        inner: Box<dyn crate::SessionJournal>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::SessionJournal for FailCompactionEntryJournal {
+        fn location(&self) -> &crate::SessionLocation {
+            self.inner.location()
+        }
+
+        fn is_materialized(&self) -> bool {
+            self.inner.is_materialized()
+        }
+
+        async fn modified_at_ms(&self) -> Result<Option<f64>, crate::HistoryError> {
+            self.inner.modified_at_ms().await
+        }
+
+        async fn materialize(
+            &mut self,
+            header: &SessionHeader,
+            backlog: &[crate::SessionMutation],
+        ) -> Result<bool, crate::HistoryError> {
+            self.inner.materialize(header, backlog).await
+        }
+
+        async fn append(
+            &mut self,
+            batch: &[crate::SessionMutation],
+            durability: crate::CommitDurability,
+        ) -> Result<(), crate::HistoryError> {
+            let has_compaction_entry = batch.iter().any(|mutation| {
+                matches!(
+                    mutation,
+                    crate::SessionMutation::Entry { record, .. }
+                        if matches!(record.entry.as_ref(), SessionEntry::Compaction(_))
+                )
+            });
+            if has_compaction_entry {
+                return Err(crate::HistoryError::Storage(
+                    "simulated compaction entry write failure".to_string(),
+                ));
+            }
+            self.inner.append(batch, durability).await
+        }
+
+        async fn sync(&mut self) -> Result<(), crate::HistoryError> {
+            self.inner.sync().await
+        }
+    }
+
+    let repo = InMemorySessionRepository::new();
+    let runtime = scripted_runtime([
+        ScriptedTurn::Text("first answer".into()),
+        ScriptedTurn::Text("## Summary\nCompacted summary".into()),
+        ScriptedTurn::Text("second answer".into()),
+    ]);
+    let inner_journal = repo
+        .create(&SessionHeader::new("compaction-persist-fail"))
+        .await
+        .unwrap();
+    let session = Generation::create_with_journal(
+        runtime,
+        Box::new(FailCompactionEntryJournal {
+            inner: inner_journal,
+        }),
+        SessionOptions::default().compaction(CompactionSettings {
+            keep_recent_tokens: 1,
+            ..CompactionSettings::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    session.prompt("first turn").await.unwrap();
+    let err = session
+        .compact(None)
+        .await
+        .expect_err("compaction entry append failure must surface error");
+    assert!(
+        err.to_string()
+            .contains("simulated compaction entry write failure"),
+        "unexpected compaction error: {err}"
+    );
+
+    let open_ops = session
+        .store()
+        .find_open_operations(crate::MAIN_LANE, None)
+        .unwrap();
+    assert!(
+        open_ops.is_empty(),
+        "failed compaction entry append must close OperationStarted with OperationFinished(Failed): {open_ops:#?}"
+    );
+
+    let finished_records = session
+        .store()
+        .find_records(&crate::RecordQuery {
+            lane: Some(crate::MAIN_LANE.to_string()),
+            record_type: Some(crate::LaneRecordType::OperationFinished),
+            order: crate::EntryOrder::NewestFirst,
+            limit: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            finished_records.first().map(|r| r.record.as_ref()),
+            Some(crate::LaneRecordEntry::OperationFinished {
+                outcome: crate::OperationOutcome::Failed,
+                ..
+            })
+        ),
+        "expected OperationFinished(Failed) for failed standalone compaction, got {finished_records:#?}"
+    );
+
+    session.prompt("second turn").await.unwrap();
+    session.shutdown().await;
+}

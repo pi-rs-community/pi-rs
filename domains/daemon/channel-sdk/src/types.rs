@@ -289,6 +289,14 @@ pub enum InboundKind {
         workspace_hint: Option<String>,
         #[serde(default)]
         chain_depth: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<std::path::PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<Box<pi_plugin::IsolatedSessionOptions>>,
     },
     ApprovalDecision {
         approval_id: String,

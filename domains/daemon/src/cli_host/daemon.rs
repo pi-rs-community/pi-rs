@@ -679,8 +679,13 @@ async fn run_start(
     if let Some(secret) = webhook_secret {
         cmd.env("PI_DAEMON_WEBHOOK_SECRET", secret);
     }
-    if let Some(ref key) = cli.api_key {
-        cmd.env("OPENAI_API_KEY", key);
+    if let Some(key) = cli
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        cmd.env(pi_coding::PI_API_KEY_OVERRIDE_ENV, key);
     }
 
     cmd.stdin(Stdio::null())
@@ -1175,11 +1180,92 @@ where
     })
 }
 
+const KNOWN_SECRET_ENV_VARS: &[&str] = &[
+    "FEISHU_APP_SECRET",
+    "PI_DAEMON_WEBHOOK_SECRET",
+    "PI_API_KEY_OVERRIDE",
+    "PI_REMOTE_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_API_KEY",
+    "GOOGLE_CLOUD_ACCESS_TOKEN",
+    "GOOGLE_OAUTH_ACCESS_TOKEN",
+    "XAI_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "MOONSHOT_API_KEY",
+    "KIMI_API_KEY",
+    "MINIMAX_API_KEY",
+    "MINIMAX_CN_API_KEY",
+    "ZAI_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AZURE_OPENAI_API_KEY",
+    "RADIUS_API_KEY",
+    "COPILOT_GITHUB_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "HF_TOKEN",
+];
+
+fn extract_env_var_references(raw: &str) -> Vec<&str> {
+    let mut refs = Vec::new();
+    let mut rest = raw;
+    while let Some(dollar_idx) = rest.find('$') {
+        rest = &rest[dollar_idx + 1..];
+        if let Some(braced) = rest.strip_prefix('{') {
+            if let Some(close_idx) = braced.find('}') {
+                let name = braced[..close_idx].trim();
+                if !name.is_empty() {
+                    refs.push(name);
+                }
+                rest = &braced[close_idx + 1..];
+            } else {
+                break;
+            }
+        } else {
+            let end = rest
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if !name.is_empty() {
+                refs.push(name);
+            }
+            rest = &rest[end..];
+        }
+    }
+    refs
+}
+
 pub(super) fn collect_known_secrets(
     agent_dir: &Path,
     webhook_secret: Option<&str>,
     api_key: Option<&str>,
 ) -> Vec<String> {
+    collect_known_secrets_with_env(agent_dir, webhook_secret, api_key, |key| {
+        std::env::var(key).ok()
+    })
+}
+
+pub(super) fn collect_known_secrets_with_env<F>(
+    agent_dir: &Path,
+    webhook_secret: Option<&str>,
+    api_key: Option<&str>,
+    get_env: F,
+) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut secrets = Vec::new();
     let mut push_secret = |candidate: Option<&str>| {
         if let Some(trimmed) = candidate.map(str::trim).filter(|s| !s.is_empty())
@@ -1191,13 +1277,57 @@ pub(super) fn collect_known_secrets(
 
     push_secret(webhook_secret);
     push_secret(api_key);
-    for env_key in [
-        "FEISHU_APP_SECRET",
-        "PI_DAEMON_WEBHOOK_SECRET",
-        "OPENAI_API_KEY",
-    ] {
-        if let Ok(val) = std::env::var(env_key) {
+    for env_key in KNOWN_SECRET_ENV_VARS {
+        if let Some(val) = get_env(env_key) {
             push_secret(Some(&val));
+        }
+    }
+
+    let models_path = agent_dir.join("models.json");
+    if let Ok(meta) = fs::symlink_metadata(&models_path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+        && meta.len() <= MAX_CHANNELS_CONFIG_BYTES
+        && let Ok(raw) = fs::read_to_string(&models_path)
+        && let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(providers) = root.get("providers").and_then(serde_json::Value::as_object)
+    {
+        for provider_cfg in providers.values() {
+            let Some(obj) = provider_cfg.as_object() else {
+                continue;
+            };
+            if let Some(raw_key) = obj
+                .get("apiKey")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('!'))
+            {
+                let env_refs = extract_env_var_references(raw_key);
+                if !env_refs.is_empty() {
+                    for env_name in env_refs {
+                        if let Some(val) = get_env(env_name) {
+                            push_secret(Some(&val));
+                        }
+                    }
+                } else if raw_key
+                    .chars()
+                    .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+                    && let Some(val) = get_env(raw_key)
+                {
+                    push_secret(Some(&val));
+                } else {
+                    push_secret(Some(raw_key));
+                }
+            }
+            if let Some(headers) = obj.get("headers").and_then(serde_json::Value::as_object) {
+                for header_val in headers.values().filter_map(serde_json::Value::as_str) {
+                    for env_name in extract_env_var_references(header_val) {
+                        if let Some(val) = get_env(env_name) {
+                            push_secret(Some(&val));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1228,7 +1358,7 @@ pub(super) fn collect_known_secrets(
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                && let Ok(val) = std::env::var(env_name)
+                && let Some(val) = get_env(env_name)
             {
                 push_secret(Some(&val));
             }
@@ -1851,10 +1981,10 @@ async fn run_single_daemon_worker(
         engine_options,
     )?;
 
-    let mut interactive = InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner_arc));
-    if let Some(ms) = idle_ttl_ms {
-        interactive = interactive.with_idle_ttl(Duration::from_millis(ms));
-    }
+    let interactive = InteractiveSessionManager::from_daemon_runner(
+        Arc::clone(&runner_arc),
+        idle_ttl_ms.map(Duration::from_millis),
+    )?;
     let interactive_arc = Arc::new(interactive);
     bound.attach_interactive_sessions(Arc::clone(&interactive_arc));
 
@@ -3035,5 +3165,66 @@ mod tests {
         );
         assert_eq!(exe_native, fake_native);
         assert!(args_native.is_empty());
+    }
+
+    #[test]
+    fn collect_known_secrets_redacts_catalog_provider_env_vars_and_models_json_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("models.json"),
+            serde_json::json!({
+                "providers": {
+                    "custom-env": {
+                        "baseUrl": "https://api.example.com/v1",
+                        "apiKey": "${CUSTOM_GATEWAY_TOKEN}",
+                        "headers": {
+                            "X-Extra-Auth": "Bearer $EXTRA_HEADER_SECRET"
+                        }
+                    },
+                    "custom-name": {
+                        "baseUrl": "https://api.example.com/v1",
+                        "apiKey": "NAMED_PROVIDER_KEY"
+                    },
+                    "custom-inline": {
+                        "baseUrl": "https://api.example.com/v1",
+                        "apiKey": "sk-inline-secret-value"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let env_map = std::collections::HashMap::from([
+            ("ANTHROPIC_API_KEY", "sk-ant-secret-1"),
+            ("GEMINI_API_KEY", "gem-secret-2"),
+            ("OPENROUTER_API_KEY", "or-secret-3"),
+            ("PI_API_KEY_OVERRIDE", "override-secret-4"),
+            ("GITHUB_TOKEN", "ghp-secret-5"),
+            ("CUSTOM_GATEWAY_TOKEN", "gw-secret-6"),
+            ("EXTRA_HEADER_SECRET", "hdr-secret-7"),
+            ("NAMED_PROVIDER_KEY", "named-secret-8"),
+        ]);
+
+        let secrets = collect_known_secrets_with_env(dir.path(), None, None, |key| {
+            env_map.get(key).map(|v| (*v).to_owned())
+        });
+
+        for expected in [
+            "sk-ant-secret-1",
+            "gem-secret-2",
+            "or-secret-3",
+            "override-secret-4",
+            "ghp-secret-5",
+            "gw-secret-6",
+            "hdr-secret-7",
+            "named-secret-8",
+            "sk-inline-secret-value",
+        ] {
+            assert!(
+                secrets.iter().any(|s| s == expected),
+                "expected `{expected}` in collected secrets: {secrets:?}"
+            );
+        }
     }
 }

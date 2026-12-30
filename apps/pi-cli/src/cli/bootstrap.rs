@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use pi_js_plugin::package_manager::PackageManager as JsPackageManager;
 use pi_session::OpenedJournal;
@@ -8,6 +9,33 @@ use pi_settings::SettingsManager;
 use super::Cli;
 
 pub type AppConfig = pi_coding::Config;
+
+static SCRUBBED_API_KEY_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Captures `PI_API_KEY_OVERRIDE` into process-local memory and removes it from the process
+/// environment so child shell/tool processes never inherit it.
+///
+/// # Safety
+/// Must be called on the main thread before spawning the Tokio runtime or any background threads.
+pub unsafe fn scrub_api_key_override_env() {
+    let captured = std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV)
+        .ok()
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty());
+    // SAFETY: caller guarantees single-threaded startup before any worker threads exist.
+    unsafe {
+        std::env::remove_var(pi_coding::PI_API_KEY_OVERRIDE_ENV);
+    }
+    let _ = SCRUBBED_API_KEY_OVERRIDE.set(captured);
+}
+
+pub(crate) fn current_api_key_override() -> Option<String> {
+    std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV)
+        .ok()
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty())
+        .or_else(|| SCRUBBED_API_KEY_OVERRIDE.get().cloned().flatten())
+}
 
 pub struct PreparedSessionLaunch {
     pub startup_name: Option<String>,
@@ -92,6 +120,7 @@ pub fn resolve_app_config(cli: &Cli) -> Result<AppConfig, String> {
         .api_key
         .clone()
         .filter(|key| !key.trim().is_empty())
+        .or_else(current_api_key_override)
         .or_else(|| {
             (config.provider == "openai-compatible")
                 .then(|| std::env::var("OPENAI_API_KEY").ok())
@@ -275,8 +304,7 @@ pub async fn prepare_session_launch(
 
     config.session_path = session_path;
     let mut sqlite_resumed = None;
-    if !session_exists
-        && use_sqlite_default
+    if use_sqlite_default
         && (cli.session_id.is_some() || cli.continue_session)
         && (config.agent_dir.join("sessions.db").exists()
             || config.agent_dir.join("sessions").exists())
@@ -391,6 +419,13 @@ pub struct JsHostExecPlan {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub entrypoint: PathBuf,
+}
+
+impl JsHostExecPlan {
+    pub fn with_forwarded_args(mut self, arguments: &[String]) -> Self {
+        self.args.extend(arguments.iter().cloned());
+        self
+    }
 }
 
 fn discover_js_host_entrypoint(explicit_entrypoint: Option<&std::path::Path>) -> Option<PathBuf> {
@@ -529,6 +564,9 @@ pub(crate) fn try_forward_daemon_argv(arguments: &[String]) -> Option<Result<i32
 
     let mut cmd = std::process::Command::new(&daemon_bin);
     cmd.args(&forwarded);
+    if let Some(key) = current_api_key_override() {
+        cmd.env(pi_coding::PI_API_KEY_OVERRIDE_ENV, key);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -550,31 +588,8 @@ pub(crate) fn try_forward_daemon_argv(arguments: &[String]) -> Option<Result<i32
     }
 }
 
-fn detect_daemon_subcommand_index(arguments: &[String]) -> Option<usize> {
-    const LONG_VALUE_OPTS: &[&str] = &[
-        "mode",
-        "acp-permission-timeout",
-        "permission-mode",
-        "cwd",
-        "workspace",
-        "add-dir",
-        "session",
-        "session-dir",
-        "session-id",
-        "name",
-        "model",
-        "thinking",
-        "base-url",
-        "api-key",
-        "provider",
-        "agent-dir",
-        "plugin",
-        "extension",
-        "mcp-server",
-        "tools",
-        "skill",
-        "prompt-template",
-    ];
+pub(crate) fn detect_daemon_subcommand_index(arguments: &[String]) -> Option<usize> {
+    let schema = super::args::BuiltinFlagSchema::global();
     let mut consumes_next = false;
     for (idx, arg) in arguments.iter().enumerate() {
         if consumes_next {
@@ -588,12 +603,12 @@ fn detect_daemon_subcommand_index(arguments: &[String]) -> Option<usize> {
             let (name, has_eq) = long
                 .split_once('=')
                 .map_or((long, false), |(n, _)| (n, true));
-            if !has_eq && LONG_VALUE_OPTS.contains(&name) {
+            if !has_eq && schema.long_value_options.contains(name) {
                 consumes_next = true;
             }
             continue;
         }
-        if matches!(arg.as_str(), "-n" | "-e" | "-t") {
+        if schema.short_value_options.contains(arg.as_str()) {
             consumes_next = true;
             continue;
         }
@@ -676,10 +691,10 @@ pub(crate) fn resolve_mux_js_host_exec_plan(
 
 pub(crate) fn try_exec_js_host(plan: &JsHostExecPlan) -> Result<i32, String> {
     let mut command = std::process::Command::new(&plan.program);
-    command
-        .args(&plan.args)
-        .args(std::env::args_os().skip(1))
-        .env(JS_HOST_EXEC_GUARD_ENV, "1");
+    command.args(&plan.args).env(JS_HOST_EXEC_GUARD_ENV, "1");
+    if let Some(key) = current_api_key_override() {
+        command.env(pi_coding::PI_API_KEY_OVERRIDE_ENV, key);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -740,12 +755,8 @@ mod tests {
     #[test]
     fn discovers_npm_sibling_cli_js_entrypoint_from_platform_package_exe() {
         let dir = tempfile::tempdir().unwrap();
-        let platform_exe = dir
-            .path()
-            .join("node_modules/@pi-rs/cli-darwin-arm64/pi");
-        let cli_js = dir
-            .path()
-            .join("node_modules/@pi-rs/cli/dist/bin/pi.js");
+        let platform_exe = dir.path().join("node_modules/@pi-rs/cli-darwin-arm64/pi");
+        let cli_js = dir.path().join("node_modules/@pi-rs/cli/dist/bin/pi.js");
         std::fs::create_dir_all(platform_exe.parent().unwrap()).unwrap();
         std::fs::create_dir_all(cli_js.parent().unwrap()).unwrap();
         std::fs::write(&platform_exe, "#!/bin/sh\n").unwrap();
@@ -755,6 +766,37 @@ mod tests {
         assert_eq!(
             found.map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
             Some(std::fs::canonicalize(&cli_js).unwrap())
+        );
+    }
+
+    #[test]
+    fn detect_daemon_subcommand_index_uses_builtin_flag_schema() {
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            detect_daemon_subcommand_index(&args(&[
+                "--permission-mode",
+                "auto",
+                "daemon",
+                "status"
+            ])),
+            Some(2)
+        );
+        assert_eq!(
+            detect_daemon_subcommand_index(&args(&["--permission-mode", "daemon", "hello"])),
+            None
+        );
+        assert_eq!(
+            detect_daemon_subcommand_index(&args(&[
+                "--mcp-server",
+                "demo={\"command\":\"echo\"}",
+                "daemon",
+                "status"
+            ])),
+            Some(2)
+        );
+        assert_eq!(
+            detect_daemon_subcommand_index(&args(&["--mcp-server", "daemon", "hello"])),
+            None
         );
     }
 }

@@ -215,6 +215,21 @@ enum SessionCommand {
         intents: Vec<pi_agent::ToolExecutionIntent>,
         reply: oneshot::Sender<Result<Vec<String>, String>>,
     },
+    BeginStandaloneOperation {
+        op_id: String,
+        source_leaf_id: Option<String>,
+        intent: OperationIntent,
+        step: StepKind,
+        result_entry_id: String,
+        compaction_reason: Option<crate::CompactionReason>,
+        reply: oneshot::Sender<Result<bool, SessionError>>,
+    },
+    FinishStandaloneOperation {
+        op_id: String,
+        outcome: OperationOutcome,
+        error: Option<OperationError>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
 }
 
 /// Single sequential per-session actor owning `LaneState`, active run, and durable queues.
@@ -460,6 +475,40 @@ impl SessionActor {
                 }
                 SessionCommand::RecordToolBatchStarted { intents, reply } => {
                     let res = self.handle_record_tool_batch_started(intents).await;
+                    self.publish_view();
+                    let _ = reply.send(res);
+                }
+                SessionCommand::BeginStandaloneOperation {
+                    op_id,
+                    source_leaf_id,
+                    intent,
+                    step,
+                    result_entry_id,
+                    compaction_reason,
+                    reply,
+                } => {
+                    let res = self
+                        .handle_begin_standalone_operation(
+                            op_id,
+                            source_leaf_id,
+                            intent,
+                            step,
+                            result_entry_id,
+                            compaction_reason,
+                        )
+                        .await;
+                    self.publish_view();
+                    let _ = reply.send(res);
+                }
+                SessionCommand::FinishStandaloneOperation {
+                    op_id,
+                    outcome,
+                    error,
+                    reply,
+                } => {
+                    let res = self
+                        .handle_finish_standalone_operation(&op_id, outcome, error)
+                        .await;
                     self.publish_view();
                     let _ = reply.send(res);
                 }
@@ -1459,6 +1508,89 @@ impl SessionActor {
         Ok(())
     }
 
+    async fn handle_begin_standalone_operation(
+        &mut self,
+        op_id: String,
+        source_leaf_id: Option<String>,
+        intent: OperationIntent,
+        step: StepKind,
+        result_entry_id: String,
+        compaction_reason: Option<crate::CompactionReason>,
+    ) -> Result<bool, SessionError> {
+        if self.active_run.is_some()
+            || self.lane_state.operation.is_some()
+            || !self
+                .log
+                .find_open_operations(MAIN_LANE, Some(1))?
+                .is_empty()
+        {
+            return Ok(false);
+        }
+        self.lane_state.leaf_id = self.log.leaf_id();
+        self.apply_lane_actions_batch(
+            vec![
+                LaneAction::BeginOperation {
+                    run_id: op_id.clone(),
+                    source_leaf_id,
+                    intent,
+                },
+                LaneAction::StepAttempt {
+                    record_id: next_unique_id("step"),
+                    run_id: op_id,
+                    step,
+                    attempt: 1,
+                    result_entry_id,
+                    compaction_reason,
+                },
+            ],
+            CommitDurability::Durable,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    async fn handle_finish_standalone_operation(
+        &mut self,
+        op_id: &str,
+        outcome: OperationOutcome,
+        error: Option<OperationError>,
+    ) -> Result<(), SessionError> {
+        self.lane_state.leaf_id = self.log.leaf_id();
+        if self
+            .lane_state
+            .operation
+            .as_ref()
+            .is_some_and(|op| op.id == op_id)
+        {
+            self.apply_lane_action(
+                LaneAction::FinishOperation {
+                    record_id: next_unique_id("op-finish"),
+                    run_id: op_id.to_string(),
+                    outcome,
+                    error,
+                    suspend_reason: None,
+                },
+                CommitDurability::Durable,
+            )
+            .await?;
+        } else {
+            self.log
+                .append_record(NewLaneRecord {
+                    id: next_unique_id("op-finish"),
+                    lane: MAIN_LANE.to_string(),
+                    record: Arc::new(LaneRecordEntry::OperationFinished {
+                        run_id: op_id.to_string(),
+                        outcome,
+                        error,
+                        suspend_reason: None,
+                    }),
+                })
+                .await?;
+            self.lane_state.operation = None;
+        }
+        Ok(())
+    }
+
     async fn handle_absorb_abandoned_queues(
         &mut self,
         missing_initial_messages: Vec<ProvisionedEntry>,
@@ -2214,6 +2346,43 @@ impl SessionActorHandle {
             run_id,
             step,
             compaction_reason,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn begin_standalone_operation(
+        &self,
+        op_id: String,
+        source_leaf_id: Option<String>,
+        intent: OperationIntent,
+        step: StepKind,
+        result_entry_id: String,
+        compaction_reason: Option<crate::CompactionReason>,
+    ) -> Result<bool, SessionError> {
+        self.call(|reply| SessionCommand::BeginStandaloneOperation {
+            op_id,
+            source_leaf_id,
+            intent,
+            step,
+            result_entry_id,
+            compaction_reason,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn finish_standalone_operation(
+        &self,
+        op_id: &str,
+        outcome: OperationOutcome,
+        error: Option<OperationError>,
+    ) -> Result<(), SessionError> {
+        let op_id = op_id.to_owned();
+        self.call(|reply| SessionCommand::FinishStandaloneOperation {
+            op_id,
+            outcome,
+            error,
             reply,
         })
         .await

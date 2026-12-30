@@ -862,22 +862,66 @@ impl DurableInbox {
     }
 
     /// Transitions any orphaned `'claimed'` leases left over from an abnormal daemon termination
-    /// back into `'pending'` recovery state. Returns the number of recovered claims.
+    /// back into `'pending'` recovery state (while settling at-most-once pure `TimerWake` claims
+    /// as `'completed'` instead of replaying them unlocked). Returns the number of re-queued claims.
     pub fn recover_orphaned_claims(&self, now_ms: i64) -> Result<usize, DaemonError> {
         let recovered = self.store.with_immediate_tx(|tx| {
-            let recovered = tx
-                .execute(
-                    "UPDATE inbox_events
-                     SET status = 'pending',
-                         claim_id = NULL,
-                         claimed_at_ms = NULL,
-                         recovered_from_crash = 1,
-                         ready_at_ms = MIN(ready_at_ms, ?1),
-                         updated_at_ms = ?1
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT seq, envelopes_json
+                     FROM inbox_events
                      WHERE status = 'claimed'",
-                    params![now_ms],
                 )
                 .map_err(classify_sqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(classify_sqlite_error)?;
+            let mut claimed_rows = Vec::new();
+            for row in rows {
+                claimed_rows.push(row.map_err(classify_sqlite_error)?);
+            }
+            drop(stmt);
+
+            let mut recovered = 0usize;
+            for (seq, envelopes_json) in claimed_rows {
+                let is_at_most_once_timer = serde_json::from_str::<Vec<InboundEnvelope>>(
+                    &envelopes_json,
+                )
+                .is_ok_and(|envelopes| {
+                    !envelopes.is_empty()
+                        && envelopes
+                            .iter()
+                            .all(|env| matches!(env.kind, InboundKind::TimerWake { .. }))
+                });
+                if is_at_most_once_timer {
+                    tx.execute(
+                        "UPDATE inbox_events
+                         SET status = 'completed',
+                             completed_at_ms = ?1,
+                             updated_at_ms = ?1
+                         WHERE seq = ?2 AND status = 'claimed'",
+                        params![now_ms, seq],
+                    )
+                    .map_err(classify_sqlite_error)?;
+                } else {
+                    let updated = tx
+                        .execute(
+                            "UPDATE inbox_events
+                             SET status = 'pending',
+                                 claim_id = NULL,
+                                 claimed_at_ms = NULL,
+                                 recovered_from_crash = 1,
+                                 ready_at_ms = MIN(ready_at_ms, ?1),
+                                 updated_at_ms = ?1
+                             WHERE seq = ?2 AND status = 'claimed'",
+                            params![now_ms, seq],
+                        )
+                        .map_err(classify_sqlite_error)?;
+                    recovered += updated;
+                }
+            }
             Ok(recovered)
         })?;
         if recovered > 0 {

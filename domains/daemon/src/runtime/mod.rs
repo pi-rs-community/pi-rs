@@ -21,7 +21,6 @@ use pi_channel_sdk::{
     InboundEnvelope, InboundKind, InboxAdmitError, InboxReceipt, InboxSink, OutboundLevel,
     ReplyPolicy, ThreadKey,
 };
-use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
 use pi_daemon_store::{
     AdmitOutcome, ApprovalService, DEFAULT_RETENTION_MS, DaemonError, DaemonLogWriter, DaemonStore,
     DreamOutcomeStatus, DreamingState, DurableInbox, DurableOutbox, GlobalTimerTicker, InboxClaim,
@@ -32,6 +31,7 @@ use pi_daemon_store::{
     inbox::pairing::require_non_empty,
 };
 use pi_js_plugin::JsPluginHost;
+use pi_plugin::{AbortHandle, AbortSignal, PrepareContext};
 use pi_rpc::schema::RpcEventFrame;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -1303,6 +1303,15 @@ impl ClaimSettlementGuard {
         }
     }
 
+    fn is_timer_wake(&self) -> bool {
+        !self.claim.envelopes.is_empty()
+            && self
+                .claim
+                .envelopes
+                .iter()
+                .all(|env| matches!(env.kind, InboundKind::TimerWake { .. }))
+    }
+
     fn settle_ok(&mut self, session_id: &str, now_ms: i64) -> Result<(), DaemonError> {
         let complete_res = self
             .state
@@ -1312,6 +1321,25 @@ impl ClaimSettlementGuard {
             let _ = ticker.settle_claim(
                 &self.claim,
                 TimerRunOutcome::completed(now_ms, Some(session_id.to_owned()), String::new()),
+            );
+        }
+        self.settled = true;
+        complete_res
+    }
+
+    fn settle_timed_out(&mut self, now_ms: i64, timeout_secs: u64) -> Result<(), DaemonError> {
+        let complete_res = self
+            .state
+            .inbox
+            .complete_claim(&self.claim.claim_id, now_ms);
+        if let Some(ref ticker) = self.state.timer_ticker {
+            let _ = ticker.settle_claim(
+                &self.claim,
+                TimerRunOutcome::timed_out(
+                    now_ms,
+                    None,
+                    format!("scheduled job timed out after {timeout_secs}s"),
+                ),
             );
         }
         self.settled = true;
@@ -1329,7 +1357,7 @@ impl ClaimSettlementGuard {
             self.settled = true;
             return Ok(());
         }
-        let res = if self.state.stop_signal.is_aborted() {
+        let res = if self.state.stop_signal.is_aborted() && !self.is_timer_wake() {
             self.state
                 .inbox
                 .release_claim_for_recovery(&self.claim.claim_id, now_ms)
@@ -1356,7 +1384,7 @@ impl Drop for ClaimSettlementGuard {
                 TimerRunOutcome::failed(now_ms, None, "claim execution panicked or aborted"),
             );
         }
-        if self.state.stop_signal.is_aborted() {
+        if self.state.stop_signal.is_aborted() && !self.is_timer_wake() {
             let _ = self
                 .state
                 .inbox
@@ -1707,11 +1735,33 @@ impl BoundDaemonRuntime {
                             }
                             let run_state = Arc::clone(&state);
                             active_runs.spawn(async move {
+                                let timer_deadline_secs = claim
+                                    .envelopes
+                                    .iter()
+                                    .filter_map(|env| match env.kind {
+                                        InboundKind::TimerWake {
+                                            timeout_seconds: Some(secs),
+                                            ..
+                                        } if secs > 0 => Some(secs),
+                                        _ => None,
+                                    })
+                                    .min();
                                 let mut settle_guard = ClaimSettlementGuard::new(
                                     claim.clone(),
                                     Arc::clone(&run_state),
                                 );
-                                let res = run_state.host.execute_claim(claim).await;
+                                let exec_outcome = match timer_deadline_secs {
+                                    Some(secs) => {
+                                        // Allow the host up to +5s grace to abort and settle its own turn cleanly.
+                                        tokio::time::timeout(
+                                            Duration::from_secs(secs.saturating_add(5)),
+                                            run_state.host.execute_claim(claim),
+                                        )
+                                        .await
+                                        .map_err(|_| secs)
+                                    }
+                                    None => Ok(run_state.host.execute_claim(claim).await),
+                                };
                                 let finish_now = pi_core::time::unix_timestamp_ms();
                                 if is_ordinary {
                                     update_max_timestamp(
@@ -1719,11 +1769,21 @@ impl BoundDaemonRuntime {
                                         finish_now,
                                     );
                                 }
-                                let settle_res = match &res {
-                                    Ok(outcome) => {
-                                        settle_guard.settle_ok(&outcome.session_id, finish_now)
+                                let (settle_res, res) = match exec_outcome {
+                                    Ok(Ok(outcome)) => (
+                                        settle_guard.settle_ok(&outcome.session_id, finish_now),
+                                        Ok(outcome),
+                                    ),
+                                    Ok(Err(err)) => {
+                                        let sr = settle_guard.settle_err(&err, finish_now);
+                                        (sr, Err(err))
                                     }
-                                    Err(err) => settle_guard.settle_err(err, finish_now),
+                                    Err(secs) => (
+                                        settle_guard.settle_timed_out(finish_now, secs),
+                                        Err(DaemonError::TransientStorage(format!(
+                                            "scheduled job timed out after {secs}s"
+                                        ))),
+                                    ),
                                 };
                                 let _ = run_state
                                     .outbox_dispatcher

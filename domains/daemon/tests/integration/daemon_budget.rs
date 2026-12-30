@@ -151,6 +151,10 @@ async fn daemon_budget_breach_sends_deduplicated_owner_digest_and_never_retries(
                         prompt: "run scheduled sweep".into(),
                         workspace_hint: None,
                         chain_depth: 0,
+                        timeout_seconds: None,
+                        cwd: None,
+                        workspace: None,
+                        options: None,
                     },
                 )
                 .with_dedupe_key(format!("wake-{idx}")),
@@ -241,6 +245,10 @@ async fn daemon_warn_threshold_enqueues_owner_digest_and_records_daemon_origin()
                         prompt: "check health".into(),
                         workspace_hint: None,
                         chain_depth: 0,
+                        timeout_seconds: None,
+                        cwd: None,
+                        workspace: None,
+                        options: None,
                     },
                 )
                 .with_dedupe_key(format!("warn-wake-{idx}")),

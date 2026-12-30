@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub mod cli;
 
@@ -198,6 +198,39 @@ fn strip_optional_daemon_prefix(args: Vec<OsString>) -> Vec<OsString> {
     out
 }
 
+static SCRUBBED_API_KEY_OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+
+/// Captures `PI_API_KEY_OVERRIDE` into process-local memory and removes it from the process
+/// environment so child shell/tool processes never inherit it.
+///
+/// # Safety
+/// Must be called on the main thread before spawning the Tokio runtime or any background threads.
+pub unsafe fn scrub_api_key_override_env() {
+    let captured = std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV)
+        .ok()
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty());
+    // SAFETY: caller guarantees single-threaded startup before any worker threads exist.
+    unsafe {
+        std::env::remove_var(pi_coding::PI_API_KEY_OVERRIDE_ENV);
+    }
+    let _ = SCRUBBED_API_KEY_OVERRIDE.set(captured);
+}
+
+fn resolve_api_key_override(explicit: Option<&str>) -> Option<String> {
+    explicit
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var(pi_coding::PI_API_KEY_OVERRIDE_ENV)
+                .ok()
+                .map(|val| val.trim().to_owned())
+                .filter(|val| !val.is_empty())
+        })
+        .or_else(|| SCRUBBED_API_KEY_OVERRIDE.get().cloned().flatten())
+}
+
 fn resolve_daemon_config(cli: &DaemonCli) -> Result<pi_coding::Config, String> {
     let agent_dir = cli
         .agent_dir
@@ -207,8 +240,7 @@ fn resolve_daemon_config(cli: &DaemonCli) -> Result<pi_coding::Config, String> {
     let cwd = match &cli.cwd {
         Some(path) => std::fs::canonicalize(path)
             .map_err(|err| format!("cannot access cwd {}: {err}", path.display()))?,
-        None => std::fs::canonicalize(".")
-            .map_err(|err| format!("cannot access cwd .: {err}"))?,
+        None => std::fs::canonicalize(".").map_err(|err| format!("cannot access cwd .: {err}"))?,
     };
     let mut config = pi_coding::Config::new(cwd, agent_dir);
     config.workspace_preset = cli.workspace.clone();
@@ -218,16 +250,12 @@ fn resolve_daemon_config(cli: &DaemonCli) -> Result<pi_coding::Config, String> {
         .requested_provider
         .clone()
         .unwrap_or_else(|| "openai-compatible".to_string());
-    config.api_key = cli
-        .api_key
-        .clone()
-        .filter(|k| !k.trim().is_empty())
-        .or_else(|| {
-            (config.provider == "openai-compatible")
-                .then(|| std::env::var("OPENAI_API_KEY").ok())
-                .flatten()
-                .filter(|k| !k.trim().is_empty())
-        });
+    config.api_key = resolve_api_key_override(cli.api_key.as_deref()).or_else(|| {
+        (config.provider == "openai-compatible")
+            .then(|| std::env::var("OPENAI_API_KEY").ok())
+            .flatten()
+            .filter(|k| !k.trim().is_empty())
+    });
     config.trust_override = cli
         .approve
         .then_some(true)
@@ -264,7 +292,7 @@ fn build_daemon_env(cli: &DaemonCli) -> DaemonCliEnv {
         provider: cli.provider.clone(),
         workspace: cli.workspace.clone(),
         native_plugins: cli.native_plugins.clone(),
-        api_key: cli.api_key.clone(),
+        api_key: resolve_api_key_override(cli.api_key.as_deref()),
     }
 }
 
@@ -317,10 +345,10 @@ fn find_sibling_or_path_pi() -> PathBuf {
     PathBuf::from(bin_name)
 }
 
-fn exec_takeover_in_pi(
+fn build_takeover_pi_command(
     cli: &DaemonCli,
     resume_target: SessionTakeoverTarget,
-) -> Result<i32, String> {
+) -> (PathBuf, std::process::Command) {
     let pi_bin = find_sibling_or_path_pi();
     let mut cmd = std::process::Command::new(&pi_bin);
     if let Some(agent_dir) = &cli.agent_dir {
@@ -358,8 +386,8 @@ fn exec_takeover_in_pi(
     if let Some(provider) = &cli.provider {
         cmd.arg("--provider").arg(provider);
     }
-    if let Some(api_key) = &cli.api_key {
-        cmd.arg("--api-key").arg(api_key);
+    if let Some(api_key) = resolve_api_key_override(cli.api_key.as_deref()) {
+        cmd.env(pi_coding::PI_API_KEY_OVERRIDE_ENV, api_key);
     }
     for plugin in &cli.native_plugins {
         cmd.arg("--plugin").arg(plugin);
@@ -372,6 +400,14 @@ fn exec_takeover_in_pi(
             cmd.arg("--session-id").arg(storage_key);
         }
     }
+    (pi_bin, cmd)
+}
+
+fn exec_takeover_in_pi(
+    cli: &DaemonCli,
+    resume_target: SessionTakeoverTarget,
+) -> Result<i32, String> {
+    let (pi_bin, mut cmd) = build_takeover_pi_command(cli, resume_target);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -413,9 +449,7 @@ pub async fn run_cli(
     };
 
     match &cli.command {
-        DaemonCliCommand::Daemon(command) => {
-            dispatch_daemon_command(command, &dispatcher).await
-        }
+        DaemonCliCommand::Daemon(command) => dispatch_daemon_command(command, &dispatcher).await,
         DaemonCliCommand::Approve {
             approval_id,
             session,
@@ -441,9 +475,7 @@ pub async fn run_cli(
                 .agent_dir
                 .clone()
                 .or_else(pi_coding::default_agent_dir)
-                .ok_or_else(|| {
-                    "cannot determine agent directory; pass --agent-dir".to_owned()
-                })?;
+                .ok_or_else(|| "cannot determine agent directory; pass --agent-dir".to_owned())?;
             let cwd = cli
                 .cwd
                 .clone()
@@ -517,7 +549,6 @@ mod tests {
 
     #[test]
     fn parses_daemon_dream_subcommands() {
-
         let parse = |args: &[&str]| {
             let mut argv: Vec<OsString> = vec!["pi-daemon".into()];
             argv.extend(args.iter().map(OsString::from));
@@ -587,5 +618,64 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn takeover_command_passes_api_key_via_env_override_without_exposing_cli_argv() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = DaemonCli::try_parse_from(strip_optional_daemon_prefix(vec![
+            "pi-daemon".into(),
+            "--agent-dir".into(),
+            dir.path().into(),
+            "--provider".into(),
+            "anthropic".into(),
+            "--api-key".into(),
+            "sk-ant-secret-takeover".into(),
+            "attach".into(),
+            "sess-123".into(),
+            "--takeover".into(),
+        ]))
+        .expect("parse takeover cli");
+
+        let cfg = resolve_daemon_config(&cli).expect("resolve daemon config");
+        assert_eq!(cfg.provider, "anthropic");
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-ant-secret-takeover"));
+
+        let (_pi_bin, cmd) = build_takeover_pi_command(
+            &cli,
+            SessionTakeoverTarget {
+                session_id: "sess-123".into(),
+                storage_key: Some("sess-123".into()),
+                cwd: dir.path().to_path_buf(),
+                worktree_path: None,
+                branch: None,
+            },
+        );
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == "--api-key" || arg.contains("sk-ant-secret-takeover")),
+            "takeover argv must never expose --api-key secret: {argv:?}"
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.contains(&(
+                pi_coding::PI_API_KEY_OVERRIDE_ENV.to_owned(),
+                Some("sk-ant-secret-takeover".to_owned()),
+            )),
+            "takeover command must pass secret via PI_API_KEY_OVERRIDE env: {envs:?}"
+        );
     }
 }

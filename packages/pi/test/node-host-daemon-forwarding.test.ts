@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { PiNodeHost } from "../src/index.js";
+import { detectNativeDaemonSubcommand } from "../src/host/node-host.js";
 import type { NativeBinding } from "../src/host/native-binding.js";
 import { CompatibilityResolver } from "../src/runtime/compatibility-resolver.js";
 import { ExtensionHost } from "../src/runtime/extension-host.js";
@@ -319,4 +320,23 @@ test("runs daemon run and start via NAPI runPi with lazy ExtensionHost while kee
     else process.env.PI_RS_NATIVE_BIN = prevBin;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("detectNativeDaemonSubcommand consumes --permission-mode and --mcp-server values without misclassifying prompts", () => {
+  assert.equal(
+    detectNativeDaemonSubcommand(["--permission-mode", "auto", "daemon", "status"]),
+    "daemon",
+  );
+  assert.equal(
+    detectNativeDaemonSubcommand(["--permission-mode", "daemon", "hello"]),
+    undefined,
+  );
+  assert.equal(
+    detectNativeDaemonSubcommand(["--mcp-server", 'demo={"command":"echo"}', "daemon", "status"]),
+    "daemon",
+  );
+  assert.equal(
+    detectNativeDaemonSubcommand(["--mcp-server", "daemon", "hello"]),
+    undefined,
+  );
 });

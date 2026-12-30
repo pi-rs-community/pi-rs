@@ -2742,7 +2742,8 @@ async fn interactive_gateway_session_supports_reload_fork_and_runs_shutdown_hook
             .unwrap()
             .with_js_plugin_host(Arc::clone(&js_host) as Arc<dyn pi_js_plugin::JsPluginHost>),
     );
-    let interactive = InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner));
+    let interactive =
+        InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner), None).unwrap();
 
     let entry = interactive
         .create_session(CreateInteractiveSessionRequest {
@@ -3795,4 +3796,169 @@ async fn fork_of_migrated_jsonl_session_stays_in_sqlite_search_truncation_is_exa
     );
 
     mgr.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn scheduled_job_executes_in_non_preset_cwd_enforces_timeout_and_skips_unknown_orphan_replay()
+{
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let project_dir = sandbox.path().join("non-preset-project");
+    fs::create_dir_all(agent_dir.join("schedule")).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::write(project_dir.join("marker.txt"), "NON_PRESET_OK\n").unwrap();
+    let canonical_project = fs::canonicalize(&project_dir).unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![(
+            "call-read-1",
+            "read",
+            json!({ "path": "marker.txt" }),
+        )]),
+        ScriptedTurn::Reply("Read marker from non-preset cwd."),
+        ScriptedTurn::DelayedReply {
+            delay: std::time::Duration::from_secs(3),
+            content: "Late response after timeout",
+        },
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let job_cwd_id = "00000000-0000-7000-8000-000000000001";
+    let job_timeout_id = "00000000-0000-7000-8000-000000000002";
+    let job_orphan_id = "00000000-0000-7000-8000-000000000003";
+
+    fs::write(
+        agent_dir.join("schedule/jobs.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 1,
+            "jobs": [
+                {
+                    "id": job_cwd_id,
+                    "name": "non-preset-check",
+                    "cwd": canonical_project,
+                    "prompt": "Read marker.txt",
+                    "schedule": { "kind": "once", "at": 500 },
+                    "options": { "context": "fresh" },
+                    "enabled": true,
+                    "next_run_at": 500,
+                    "manual_requested": false,
+                    "timeout_seconds": 10,
+                    "max_runs": 1,
+                    "runs": 0,
+                    "notify": false,
+                    "chain_depth": 0
+                },
+                {
+                    "id": job_timeout_id,
+                    "name": "slow-job",
+                    "cwd": canonical_project,
+                    "prompt": "Wait slowly",
+                    "schedule": { "kind": "once", "at": 600 },
+                    "options": { "context": "fresh" },
+                    "enabled": true,
+                    "next_run_at": 600,
+                    "manual_requested": false,
+                    "timeout_seconds": 1,
+                    "max_runs": 1,
+                    "runs": 0,
+                    "notify": false,
+                    "chain_depth": 0
+                }
+            ],
+            "runs": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let mut cfg = Config::new(sandbox.path().to_path_buf(), agent_dir.clone());
+    cfg.features = Features::none();
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.offline = true;
+    cfg.trust_override = Some(true);
+
+    let mut runner = DaemonSessionRunner::new(cfg.clone(), store.clone()).unwrap();
+    let ticker = pi_daemon_store::GlobalTimerTicker::new(
+        Arc::new(runner.timer_source()),
+        runner.inbox().clone(),
+    );
+    runner = runner.with_timer_ticker(ticker.clone());
+
+    let report = ticker.tick_once(1_000).unwrap();
+    assert_eq!(report.enqueued, 2);
+
+    // 1. First due job (`job_cwd_id`) has no named preset (`workspace_hint == None`), so it must execute in `job.cwd`.
+    let outcome1 = runner
+        .execute_next_ready(1_000, 1)
+        .await
+        .unwrap()
+        .expect("job_cwd_id claim");
+    assert_eq!(
+        outcome1.active_cwd, canonical_project,
+        "scheduled job without preset must execute in job.cwd rather than daemon home"
+    );
+
+    // 2. Second due job (`job_timeout_id`) has `timeout_seconds = 1` and must settle as `Status::TimedOut`.
+    let _ = runner.execute_next_ready(1_000, 1).await;
+    let jobs_after: Value =
+        serde_json::from_str(&fs::read_to_string(agent_dir.join("schedule/jobs.json")).unwrap())
+            .unwrap();
+    let timeout_run = jobs_after["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["job_id"] == job_timeout_id)
+        .expect("run record for job_timeout_id");
+    assert_eq!(
+        timeout_run["status"].as_str(),
+        Some("timed_out"),
+        "expired job.timeout_seconds must settle schedule run as Status::TimedOut: {timeout_run}"
+    );
+
+    // 3. Orphaned claimed TimerWake whose run was already marked Status::Unknown ("not replayed")
+    //    must NOT be re-queued or re-executed on daemon recovery.
+    let requests_before_recovery = provider.captured_requests().len();
+    runner
+        .inbox()
+        .admit_trusted(
+            InboundEnvelope::new(
+                ThreadKey::new("schedule", format!("job:{job_orphan_id}")),
+                ChannelPrincipal::new("system:timer").with_verified_owner(true),
+                InboundKind::TimerWake {
+                    job_id: job_orphan_id.to_owned(),
+                    job_name: "orphan-job".to_owned(),
+                    prompt: "Should never replay".to_owned(),
+                    workspace_hint: None,
+                    chain_depth: 0,
+                    timeout_seconds: None,
+                    cwd: None,
+                    workspace: None,
+                    options: None,
+                },
+            )
+            .with_dedupe_key(format!("timer:{job_orphan_id}:run-orphan-1"))
+            .with_external_message_id("run-orphan-1"),
+            2_000,
+        )
+        .unwrap();
+    let _claimed_orphan = runner.inbox().claim_next_ready(2_000, 4).unwrap().unwrap();
+    let _ = runner.inbox().recover_orphaned_claims(2_500).unwrap();
+    let replayed = runner.execute_next_ready(2_500, 4).await.unwrap();
+    assert_eq!(
+        provider.captured_requests().len(),
+        requests_before_recovery,
+        "at-most-once orphaned TimerWake must never issue another LLM request on recovery (got {replayed:?})"
+    );
+
+    runner.shutdown().await.unwrap();
 }

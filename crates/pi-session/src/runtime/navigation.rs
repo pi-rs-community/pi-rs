@@ -199,45 +199,30 @@ impl Generation {
                 usage: summary.usage,
             }
         } else {
-            if provisioned_summary_id.is_none()
-                && self
-                    .log
-                    .find_open_operations(crate::MAIN_LANE, Some(1))?
-                    .is_empty()
-            {
+            if provisioned_summary_id.is_none() {
                 let op_id = crate::next_unique_id("navigation");
                 let summary_id = crate::next_unique_id("entry");
-                self.log
-                    .append_records_batch([
-                        crate::NewLaneRecord {
-                            id: op_id.clone(),
-                            lane: crate::MAIN_LANE.to_string(),
-                            record: std::sync::Arc::new(crate::LaneRecordEntry::OperationStarted {
-                                source_leaf_id: previous_leaf.clone(),
-                                intent: crate::OperationIntent::Navigation {
-                                    target_id: Some(leaf_id.to_string()),
-                                    summarize: true,
-                                    custom_instructions: preparation.custom_instructions.clone(),
-                                    label: preparation.label.clone(),
-                                    summary_entry_id: Some(summary_id.clone()),
-                                },
-                            }),
+                if self
+                    .activity
+                    .begin_standalone_operation(
+                        op_id.clone(),
+                        previous_leaf.clone(),
+                        crate::OperationIntent::Navigation {
+                            target_id: Some(leaf_id.to_string()),
+                            summarize: true,
+                            custom_instructions: preparation.custom_instructions.clone(),
+                            label: preparation.label.clone(),
+                            summary_entry_id: Some(summary_id.clone()),
                         },
-                        crate::NewLaneRecord {
-                            id: crate::next_unique_id("step"),
-                            lane: crate::MAIN_LANE.to_string(),
-                            record: std::sync::Arc::new(crate::LaneRecordEntry::StepAttempt {
-                                run_id: op_id.clone(),
-                                step: crate::StepKind::BranchSummary,
-                                attempt: 1,
-                                result_entry_id: summary_id.clone(),
-                                compaction_reason: None,
-                            }),
-                        },
-                    ])
-                    .await?;
-                standalone_operation_id = Some(op_id);
-                provisioned_summary_id = Some(summary_id);
+                        crate::StepKind::BranchSummary,
+                        summary_id.clone(),
+                        None,
+                    )
+                    .await?
+                {
+                    standalone_operation_id = Some(op_id);
+                    provisioned_summary_id = Some(summary_id);
+                }
             }
             match self
                 .generate_branch_summary(&preparation, signal.clone())
@@ -257,20 +242,7 @@ impl Generation {
                                 }),
                             )
                         };
-                        let _ = self
-                            .log
-                            .append_record(crate::NewLaneRecord {
-                                id: crate::next_unique_id("navigation-finish"),
-                                lane: crate::MAIN_LANE.to_string(),
-                                record: std::sync::Arc::new(
-                                    crate::LaneRecordEntry::OperationFinished {
-                                        run_id: op_id.clone(),
-                                        outcome,
-                                        error: op_err,
-                                        suspend_reason: None,
-                                    },
-                                ),
-                            })
+                        self.finish_standalone_navigation_best_effort(op_id, outcome, op_err)
                             .await;
                     }
                     return Err(error);
@@ -279,19 +251,12 @@ impl Generation {
         };
         if signal.is_aborted() {
             if let Some(op_id) = &standalone_operation_id {
-                let _ = self
-                    .log
-                    .append_record(crate::NewLaneRecord {
-                        id: crate::next_unique_id("navigation-finish"),
-                        lane: crate::MAIN_LANE.to_string(),
-                        record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
-                            run_id: op_id.clone(),
-                            outcome: crate::OperationOutcome::Aborted,
-                            error: None,
-                            suspend_reason: None,
-                        }),
-                    })
-                    .await;
+                self.finish_standalone_navigation_best_effort(
+                    op_id,
+                    crate::OperationOutcome::Aborted,
+                    None,
+                )
+                .await;
             }
             return Err(SessionError::Cancelled("session tree navigation"));
         }
@@ -305,31 +270,54 @@ impl Generation {
                 from_extension,
             )
             .await;
-        if let Some(op_id) = &standalone_operation_id {
-            let (outcome, op_err) = match &committed_id {
-                Ok(_) => (crate::OperationOutcome::Completed, None),
-                Err(error) => (
-                    crate::OperationOutcome::Failed,
-                    Some(crate::OperationError {
-                        code: "navigation_commit_failed".to_string(),
-                        message: error.to_string(),
-                    }),
-                ),
-            };
-            self.log
-                .append_record(crate::NewLaneRecord {
-                    id: crate::next_unique_id("navigation-finish"),
-                    lane: crate::MAIN_LANE.to_string(),
-                    record: std::sync::Arc::new(crate::LaneRecordEntry::OperationFinished {
-                        run_id: op_id.clone(),
-                        outcome,
-                        error: op_err,
-                        suspend_reason: None,
-                    }),
-                })
-                .await?;
+        match committed_id {
+            Ok(id) => {
+                if let Some(op_id) = &standalone_operation_id {
+                    self.activity
+                        .finish_standalone_operation(
+                            op_id,
+                            crate::OperationOutcome::Completed,
+                            None,
+                        )
+                        .await?;
+                }
+                Ok(id)
+            }
+            Err(error) => {
+                if let Some(op_id) = &standalone_operation_id {
+                    self.finish_standalone_navigation_best_effort(
+                        op_id,
+                        crate::OperationOutcome::Failed,
+                        Some(crate::OperationError {
+                            code: "navigation_commit_failed".to_string(),
+                            message: error.to_string(),
+                        }),
+                    )
+                    .await;
+                }
+                Err(error)
+            }
         }
-        committed_id
+    }
+
+    async fn finish_standalone_navigation_best_effort(
+        &self,
+        op_id: &str,
+        outcome: crate::OperationOutcome,
+        error: Option<crate::OperationError>,
+    ) {
+        if let Err(finish_error) = self
+            .activity
+            .finish_standalone_operation(op_id, outcome, error)
+            .await
+        {
+            self.record_session_diagnostic(
+                pi_plugin::SessionHook::Tree,
+                format!(
+                    "failed recording OperationFinished for navigation {op_id}: {finish_error}"
+                ),
+            );
+        }
     }
 
     async fn generate_branch_summary(

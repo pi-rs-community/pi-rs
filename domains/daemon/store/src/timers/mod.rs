@@ -69,6 +69,21 @@ impl TimerRunOutcome {
             timed_out: false,
         }
     }
+
+    pub fn timed_out(
+        finished_at_ms: i64,
+        session_id: Option<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            finished_at_ms,
+            session_id,
+            output: String::new(),
+            error: Some(error.into()),
+            aborted: false,
+            timed_out: true,
+        }
+    }
 }
 
 /// Opaque per-job execution lease held in memory while a claimed timer run is queued or running.
@@ -110,6 +125,10 @@ pub struct DueTimerJob {
     pub thread: Option<ThreadKey>,
     pub chain_depth: u32,
     pub scheduled_at_ms: Option<i64>,
+    pub timeout_seconds: Option<u64>,
+    pub cwd: Option<std::path::PathBuf>,
+    pub workspace: Option<serde_json::Value>,
+    pub options: Option<pi_plugin::IsolatedSessionOptions>,
     lease: Option<Box<dyn TimerJobLease>>,
 }
 
@@ -125,6 +144,10 @@ impl fmt::Debug for DueTimerJob {
             .field("thread", &self.thread)
             .field("chain_depth", &self.chain_depth)
             .field("scheduled_at_ms", &self.scheduled_at_ms)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("cwd", &self.cwd)
+            .field("workspace", &self.workspace)
+            .field("options", &self.options)
             .field("has_lease", &self.lease.is_some())
             .finish()
     }
@@ -146,6 +169,10 @@ impl DueTimerJob {
             thread: None,
             chain_depth: 0,
             scheduled_at_ms: None,
+            timeout_seconds: None,
+            cwd: None,
+            workspace: None,
+            options: None,
             lease: None,
         }
     }
@@ -167,6 +194,26 @@ impl DueTimerJob {
 
     pub fn with_scheduled_at_ms(mut self, scheduled_at_ms: Option<i64>) -> Self {
         self.scheduled_at_ms = scheduled_at_ms;
+        self
+    }
+
+    pub fn with_timeout_seconds(mut self, timeout_seconds: Option<u64>) -> Self {
+        self.timeout_seconds = timeout_seconds;
+        self
+    }
+
+    pub fn with_cwd(mut self, cwd: Option<std::path::PathBuf>) -> Self {
+        self.cwd = cwd;
+        self
+    }
+
+    pub fn with_workspace(mut self, workspace: Option<serde_json::Value>) -> Self {
+        self.workspace = workspace;
+        self
+    }
+
+    pub fn with_options(mut self, options: Option<pi_plugin::IsolatedSessionOptions>) -> Self {
+        self.options = options;
         self
     }
 
@@ -389,6 +436,10 @@ impl GlobalTimerTicker {
                 prompt: job.prompt.clone(),
                 workspace_hint: job.workspace_hint.clone(),
                 chain_depth: job.chain_depth,
+                timeout_seconds: job.timeout_seconds,
+                cwd: job.cwd.clone(),
+                workspace: job.workspace.clone(),
+                options: job.options.clone().map(Box::new),
             };
             let envelope = InboundEnvelope::new(thread, sender, kind)
                 .with_dedupe_key(dedupe_key.clone())
