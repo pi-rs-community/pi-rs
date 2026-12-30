@@ -6,7 +6,7 @@ use serde_json::value::RawValue;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use pi_core::json::parse_raw_value;
+use pi_core::json::{StackSafeValue, parse_raw_value};
 
 pub(super) fn result_schema_raw(structured: Option<&Arc<RawValue>>) -> Arc<RawValue> {
     struct Properties<'a> {
@@ -43,11 +43,12 @@ pub(super) fn result_schema_raw(structured: Option<&Arc<RawValue>>) -> Arc<RawVa
         }
     }
     let structured = structured.map(|structured| {
-        let value: Value = pi_core::json::deserialize_unbounded_str(structured.get())
+        let mut value: StackSafeValue = pi_core::json::deserialize_unbounded_str(structured.get())
             .expect("MCP structured result schema is valid JSON");
-        let bytes = serde_json::to_vec(&relocate(value))
-            .expect("relocated MCP structured result schema serializes");
-        parse_raw_value(&bytes).expect("relocated MCP structured result schema is valid JSON")
+        relocate_in_place(&mut value);
+        value
+            .to_arc_raw_value()
+            .expect("relocated MCP structured result schema is valid JSON")
     });
     let bytes = serde_json::to_vec(&Envelope {
         structured: structured.as_deref(),
@@ -83,39 +84,46 @@ fn boolean_schema() -> &'static RawValue {
         .as_ref()
 }
 
-fn relocate(value: Value) -> Value {
-    match value {
-        Value::Array(values) => Value::Array(values.into_iter().map(relocate).collect()),
-        Value::Object(mut values) => {
-            for (key, value) in &mut values {
-                if key == "$ref"
-                    && let Some(reference) = value.as_str()
-                    && (reference == "#" || reference.starts_with("#/"))
-                {
-                    *value =
-                        Value::String(format!("#/properties/structuredContent{}", &reference[1..]));
-                } else if matches!(key.as_str(), "const" | "enum" | "default" | "examples") {
-                    // Data can contain keys named $ref; those are not schema references.
-                } else if matches!(
-                    key.as_str(),
-                    "properties"
-                        | "patternProperties"
-                        | "dependentSchemas"
-                        | "dependencies"
-                        | "$defs"
-                        | "definitions"
-                ) && value.is_object()
-                {
-                    for schema in value.as_object_mut().unwrap().values_mut() {
-                        *schema = relocate(std::mem::take(schema));
+fn relocate_in_place(root: &mut Value) {
+    let mut stack = vec![root];
+    while let Some(current) = stack.pop() {
+        match current {
+            Value::Array(items) => {
+                stack.extend(items.iter_mut());
+            }
+            Value::Object(values) => {
+                for (key, value) in values.iter_mut() {
+                    if key == "$ref"
+                        && let Some(reference) = value.as_str()
+                        && (reference == "#" || reference.starts_with("#/"))
+                    {
+                        *value = Value::String(format!(
+                            "#/properties/structuredContent{}",
+                            &reference[1..]
+                        ));
+                    } else if matches!(key.as_str(), "const" | "enum" | "default" | "examples") {
+                        // Data can contain keys named $ref; those are not schema references.
+                    } else if matches!(
+                        key.as_str(),
+                        "properties"
+                            | "patternProperties"
+                            | "dependentSchemas"
+                            | "dependencies"
+                            | "$defs"
+                            | "definitions"
+                    ) {
+                        if let Value::Object(map) = value {
+                            stack.extend(map.values_mut());
+                        } else {
+                            stack.push(value);
+                        }
+                    } else {
+                        stack.push(value);
                     }
-                } else {
-                    *value = relocate(std::mem::take(value));
                 }
             }
-            Value::Object(values)
+            _ => {}
         }
-        value => value,
     }
 }
 
@@ -165,5 +173,30 @@ mod tests {
         assert_eq!(inner["examples"][0]["$ref"], "#/literal");
         assert_eq!(inner["anyOf"][0]["$ref"], "https://example.test/schema");
         assert_eq!(schema(None)["properties"]["structuredContent"], json!({}));
+    }
+
+    #[test]
+    fn relocates_25k_deep_output_schema_on_2mib_stack() {
+        std::thread::Builder::new()
+            .name("mcp-schema-25k".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 25_000;
+                let mut schema_text = String::with_capacity(depth * 2 + 48);
+                schema_text.extend(std::iter::repeat_n('[', depth));
+                schema_text.push_str(r##"{"$ref":"#/$defs/Leaf"}"##);
+                schema_text.extend(std::iter::repeat_n(']', depth));
+                let input = parse_raw_value(schema_text.as_bytes()).unwrap();
+
+                let relocated = result_schema_raw(Some(&input));
+                assert!(
+                    relocated
+                        .get()
+                        .contains(r##""$ref":"#/properties/structuredContent/$defs/Leaf""##)
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

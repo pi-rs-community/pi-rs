@@ -27,30 +27,77 @@ pub fn user_home_dir() -> Option<PathBuf> {
     user_home_dir_from(|key| std::env::var_os(key))
 }
 
+fn has_windows_drive_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Expands a leading `~`, `~/...`, or `~\...` against `user_home_dir_from(lookup)`.
 pub fn expand_tilde_with(path: &Path, lookup: impl Fn(&str) -> Option<OsString>) -> PathBuf {
     if path == Path::new("~") {
         return user_home_dir_from(lookup).unwrap_or_else(|| path.to_path_buf());
     }
-    if let Ok(rest) = path.strip_prefix("~") {
-        if let Some(home) = user_home_dir_from(lookup) {
-            return if rest.as_os_str().is_empty() {
-                home
-            } else {
-                home.join(rest)
-            };
-        }
-        return path.to_path_buf();
-    }
-    if let Some(raw) = path.to_str()
-        && let Some(rest) = raw.strip_prefix("~\\")
-        && let Some(home) = user_home_dir_from(lookup)
-    {
-        return if rest.is_empty() {
-            home
+    if let Some(raw) = path.to_str() {
+        let (rest, backslash_separators) = if let Some(rest) = raw.strip_prefix("~/") {
+            (
+                rest,
+                cfg!(windows) || rest.trim_start_matches('/').starts_with('\\'),
+            )
+        } else if let Some(rest) = raw.strip_prefix("~\\") {
+            (rest, true)
         } else {
-            home.join(rest)
+            return path.to_path_buf();
         };
+        let trimmed = if backslash_separators {
+            rest.trim_start_matches(['/', '\\'])
+        } else {
+            rest.trim_start_matches('/')
+        };
+        if has_windows_drive_prefix(trimmed) {
+            return path.to_path_buf();
+        }
+        if backslash_separators
+            && trimmed
+                .split(['/', '\\'])
+                .filter(|seg| !seg.is_empty())
+                .any(has_windows_drive_prefix)
+        {
+            return path.to_path_buf();
+        }
+        let Some(home) = user_home_dir_from(lookup) else {
+            return path.to_path_buf();
+        };
+        if trimmed.is_empty() {
+            return home;
+        }
+        let mut expanded = home;
+        if backslash_separators {
+            for segment in trimmed.split(['/', '\\']).filter(|seg| !seg.is_empty()) {
+                expanded.push(segment);
+            }
+        } else {
+            for segment in trimmed.split('/').filter(|seg| !seg.is_empty()) {
+                expanded.push(segment);
+            }
+        }
+        return expanded;
+    }
+    if let Ok(rest) = path.strip_prefix("~") {
+        if rest
+            .components()
+            .any(|component| matches!(component, Component::Prefix(_)))
+        {
+            return path.to_path_buf();
+        }
+        if let Some(home) = user_home_dir_from(lookup) {
+            let mut expanded = home;
+            for component in rest.components() {
+                if !matches!(component, Component::RootDir | Component::Prefix(_)) {
+                    expanded.push(component.as_os_str());
+                }
+            }
+            return expanded;
+        }
     }
     path.to_path_buf()
 }
@@ -221,6 +268,55 @@ mod tests {
             "child process failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn expand_tilde_blocks_root_and_drive_escapes_and_normalizes_backslash_segments() {
+        let unix_home = |key: &str| match key {
+            "HOME" => Some(OsString::from("/home/alice")),
+            _ => None,
+        };
+        assert_eq!(
+            expand_tilde_with(Path::new(r"~\/etc/passwd"), unix_home),
+            PathBuf::from("/home/alice").join("etc").join("passwd")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new(r"~/\etc\passwd"), unix_home),
+            PathBuf::from("/home/alice").join("etc").join("passwd")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("~//project"), unix_home),
+            PathBuf::from("/home/alice").join("project")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new(r"~\dir\project"), unix_home),
+            PathBuf::from("/home/alice").join("dir").join("project")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new(r"~\C:\Windows"), unix_home),
+            PathBuf::from(r"~\C:\Windows")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new(r"~/C:\Windows"), unix_home),
+            PathBuf::from(r"~/C:\Windows")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("~/C:/Windows"), unix_home),
+            PathBuf::from("~/C:/Windows")
+        );
+
+        let windows_home = |key: &str| match key {
+            "USERPROFILE" => Some(OsString::from(r"C:\Users\alice")),
+            _ => None,
+        };
+        assert_eq!(
+            expand_tilde_with(Path::new(r"~\dir\project"), windows_home),
+            PathBuf::from(r"C:\Users\alice").join("dir").join("project")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new(r"~\C:\Windows"), windows_home),
+            PathBuf::from(r"~\C:\Windows")
         );
     }
 }

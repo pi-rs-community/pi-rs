@@ -37,7 +37,7 @@ pub fn session_header_json(header: &SessionHeader) -> Result<Value, String> {
         value["cwd"] = raw_json_value(cwd)?;
     }
     if let Some(metadata) = &header.metadata {
-        let metadata = raw_json_value(metadata)?;
+        let metadata = raw_json_stack_safe(metadata)?;
         if let Some(parent) = metadata
             .get("pi.coding-agent.parentSession")
             .and_then(Value::as_str)
@@ -259,12 +259,12 @@ pub(crate) fn session_entry_json(
         && custom.custom_type.starts_with("pi.coding-agent.legacy.")
         && let Some(original) = &custom.data
     {
-        let mut original = raw_json_value(original)?;
+        let mut original = raw_json_stack_safe(original)?;
         if original.is_object() {
             original["id"] = json!(record.id);
             original["parentId"] = json!(record.parent_id);
             original["timestamp"] = json!(timestamp_string(record.timestamp_ms)?);
-            return Ok(original);
+            return Ok(original.into_inner());
         }
     }
     let mut object = Map::new();
@@ -748,8 +748,12 @@ pub(crate) fn tool_result_json(result: &ToolResult) -> Result<Value, String> {
     Ok(Value::Object(object))
 }
 
-pub(crate) fn raw_json_value(raw: &RawValue) -> Result<Value, String> {
+pub(crate) fn raw_json_stack_safe(raw: &RawValue) -> Result<pi_core::json::StackSafeValue, String> {
     pi_core::json::deserialize_unbounded_str(raw.get()).map_err(|error| error.to_string())
+}
+
+pub(crate) fn raw_json_value(raw: &RawValue) -> Result<Value, String> {
+    raw_json_stack_safe(raw).map(pi_core::json::StackSafeValue::into_inner)
 }
 
 fn insert_optional<T: Serialize>(

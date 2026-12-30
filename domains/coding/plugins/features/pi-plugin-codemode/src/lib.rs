@@ -427,19 +427,101 @@ fn parse_input(input: &RawValue) -> Result<Source, ToolError> {
     parse_input_with_options(input, false)
 }
 
+#[derive(Clone, Copy, Default)]
+enum BackgroundField {
+    #[default]
+    NullOrAbsent,
+    Bool(bool),
+    InvalidType,
+}
+
+impl<'de> Deserialize<'de> for BackgroundField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BackgroundVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BackgroundVisitor {
+            type Value = BackgroundField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a boolean or null")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(BackgroundField::Bool(v))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(BackgroundField::NullOrAbsent)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(BackgroundField::NullOrAbsent)
+            }
+
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                deserializer.deserialize_any(self)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(BackgroundField::InvalidType)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(BackgroundField::InvalidType)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(BackgroundField::InvalidType)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(BackgroundField::InvalidType)
+            }
+
+            fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                Ok(BackgroundField::InvalidType)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(BackgroundField::InvalidType)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(BackgroundField::InvalidType)
+            }
+        }
+
+        deserializer.deserialize_any(BackgroundVisitor)
+    }
+}
+
 fn parse_input_with_options(input: &RawValue, allow_background: bool) -> Result<Source, ToolError> {
     #[derive(Deserialize)]
     struct Input {
         code: String,
         #[serde(default)]
-        background: Option<Value>,
+        background: BackgroundField,
     }
     let input: Input = pi_core::json::deserialize_unbounded_str(input.get())
         .map_err(|_| ToolError::InvalidArguments("expected {code: string}".into()))?;
     let json_background = match input.background {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => flag,
-        Some(_) => {
+        BackgroundField::NullOrAbsent => false,
+        BackgroundField::Bool(flag) => flag,
+        BackgroundField::InvalidType => {
             return Err(ToolError::InvalidArguments(
                 "Invalid background: must be a boolean".into(),
             ));
@@ -2518,3 +2600,40 @@ use vm::{Reply, VmInput};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stack_safety_tests {
+    use super::*;
+
+    #[test]
+    fn parse_input_rejects_25k_deep_invalid_background_on_2mib_stack() {
+        std::thread::Builder::new()
+            .name("codemode-bg-depth".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let deep = format!("{}0{}", "[".repeat(25_000), "]".repeat(25_000));
+                let raw_with_code = pi_core::json::parse_raw_value(
+                    format!("{{\"code\":\"1\",\"background\":{deep}}}").as_bytes(),
+                )
+                .unwrap();
+                let err = parse_input_with_options(&raw_with_code, true).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("Invalid background: must be a boolean"),
+                    "unexpected error: {err}"
+                );
+
+                let raw_missing_code =
+                    pi_core::json::parse_raw_value(format!("{{\"background\":{deep}}}").as_bytes())
+                        .unwrap();
+                let missing_err = parse_input_with_options(&raw_missing_code, true).unwrap_err();
+                assert!(
+                    missing_err.to_string().contains("expected {code: string}"),
+                    "unexpected error: {missing_err}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}

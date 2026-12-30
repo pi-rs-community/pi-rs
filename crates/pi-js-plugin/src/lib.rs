@@ -54,5 +54,6 @@ where
 }
 
 pub(crate) fn serialize_json_value<T: Serialize>(value: &T) -> Result<Value, serde_json::Error> {
-    deserialize_json(&serde_json::to_vec(value)?)
+    deserialize_json::<pi_core::json::StackSafeValue>(&serde_json::to_vec(value)?)
+        .map(pi_core::json::StackSafeValue::into_inner)
 }

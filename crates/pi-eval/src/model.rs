@@ -238,6 +238,22 @@ pub enum EvalTranscriptEvent {
     },
 }
 
+impl Drop for EvalTranscriptEvent {
+    fn drop(&mut self) {
+        match self {
+            Self::ToolCall { arguments, .. } => {
+                pi_core::json::drop_json_value(std::mem::take(arguments));
+            }
+            Self::ToolResult { details, .. } => {
+                if let Some(details) = details.take() {
+                    pi_core::json::drop_json_value(details);
+                }
+            }
+            Self::Message { .. } | Self::Custom { .. } => {}
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvalUsage {

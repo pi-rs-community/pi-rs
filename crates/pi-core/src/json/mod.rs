@@ -5,7 +5,7 @@ mod raw;
 
 pub use error::{JsonError, JsonErrorKind, JsonSyntaxCode};
 pub use raw::{
-    JsonKind, deserialize_map_unbounded_str, deserialize_seq_unbounded_str,
+    JsonKind, StackSafeValue, deserialize_map_unbounded_str, deserialize_seq_unbounded_str,
     deserialize_unbounded_slice, deserialize_unbounded_str, drop_json_value, empty_raw_object,
-    parse_raw_value, raw_value_kind,
+    parse_raw_value, raw_value_kind, serialize_json_value_to_vec,
 };

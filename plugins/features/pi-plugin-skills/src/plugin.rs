@@ -328,7 +328,7 @@ impl Plugin for SkillsPlugin {
             None => self.catalog.skills(),
         };
         if let Some(state) = &event.prompt_state {
-            let mut options: serde_json::Value =
+            let mut options: pi_core::json::StackSafeValue =
                 pi_core::json::deserialize_unbounded_str(state.options().get())
                     .map_err(|error| PluginError::Failure(error.to_string()))?;
             if options.get("skills").is_some() {
@@ -347,11 +347,9 @@ impl Plugin for SkillsPlugin {
                         obj.remove("skillCatalogRevision");
                     }
                 }
-                let raw_options = Arc::from(
-                    serde_json::value::to_raw_value(&options)
-                        .map_err(|error| PluginError::Failure(error.to_string()))?,
-                );
-                pi_core::json::drop_json_value(options);
+                let raw_options = options
+                    .to_arc_raw_value()
+                    .map_err(|error| PluginError::Failure(error.to_string()))?;
                 return Ok(BeforeAgentStartPatch {
                     prompt_state: Some(
                         state
@@ -361,7 +359,6 @@ impl Plugin for SkillsPlugin {
                     ..Default::default()
                 });
             }
-            pi_core::json::drop_json_value(options);
         }
         let hidden = event
             .prompt_state
@@ -416,5 +413,125 @@ impl Plugin for SkillsPlugin {
             messages: Vec::new(),
             prompt_state: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod stack_safety_tests {
+    use super::*;
+    use pi_core::{AbortHandle, ModelId, ProviderId, RunId, json::parse_raw_value};
+    use pi_plugin::{RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver};
+    use serde_json::value::RawValue;
+
+    struct DeepPromptResolver {
+        initial_options: Arc<RawValue>,
+        fail_on_update: bool,
+    }
+
+    impl SystemPromptResolver for DeepPromptResolver {
+        fn render(
+            &self,
+            active_tools: &[String],
+            options: Option<&Arc<RawValue>>,
+        ) -> Result<RenderedSystemPrompt, String> {
+            if options.is_some() && self.fail_on_update {
+                return Err("simulated with_options failure".to_string());
+            }
+            Ok(RenderedSystemPrompt {
+                text: "base".to_string(),
+                options: options
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&self.initial_options)),
+                sections: None,
+                transcript_sections: None,
+                forced: false,
+                active_tools: active_tools.to_vec(),
+                hidden_tools: Vec::new(),
+                contributions: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn before_agent_start_handles_25k_deep_prompt_options_and_error_drop_on_2mib_stack() {
+        std::thread::Builder::new()
+            .name("skills-options-25k".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let deep = format!("{}0{}", "[".repeat(25_000), "]".repeat(25_000));
+                    let raw_options =
+                        parse_raw_value(format!("{{\"skills\":[],\"deep\":{deep}}}").as_bytes())
+                            .unwrap();
+                    let plugin =
+                        SkillsPlugin::from_catalog(SkillCatalog::from_skills(Vec::new()), false);
+
+                    // 1. Success path: updates `skills`, re-serializes 25k-deep `options`, and drops it.
+                    let ok_state = RunSystemPrompt::new(
+                        Arc::new(DeepPromptResolver {
+                            initial_options: Arc::clone(&raw_options),
+                            fail_on_update: false,
+                        }),
+                        &[],
+                    )
+                    .unwrap();
+                    let (_, signal) = AbortHandle::new();
+                    let patch = plugin
+                        .before_agent_start(
+                            AgentPluginContext::unavailable_for_testing(
+                                PluginId::new("skills"),
+                                RunId::new("run-ok"),
+                                signal,
+                            ),
+                            BeforeAgentStartEvent {
+                                prompt_state: Some(ok_state),
+                                system_prompt: "base".into(),
+                                input_messages: Vec::new(),
+                                active_tools: Vec::new(),
+                                provider_id: ProviderId::new("provider"),
+                                model_id: ModelId::new("model"),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    assert!(patch.prompt_state.is_some());
+
+                    // 2. Early-`?` error path: `with_options` fails while `options` is alive, exercising RAII `StackSafeValue::drop`.
+                    let err_state = RunSystemPrompt::new(
+                        Arc::new(DeepPromptResolver {
+                            initial_options: raw_options,
+                            fail_on_update: true,
+                        }),
+                        &[],
+                    )
+                    .unwrap();
+                    let (_, signal) = AbortHandle::new();
+                    let err = plugin
+                        .before_agent_start(
+                            AgentPluginContext::unavailable_for_testing(
+                                PluginId::new("skills"),
+                                RunId::new("run-err"),
+                                signal,
+                            ),
+                            BeforeAgentStartEvent {
+                                prompt_state: Some(err_state),
+                                system_prompt: "base".into(),
+                                input_messages: Vec::new(),
+                                active_tools: Vec::new(),
+                                provider_id: ProviderId::new("provider"),
+                                model_id: ModelId::new("model"),
+                            },
+                        )
+                        .await
+                        .unwrap_err();
+                    assert!(err.to_string().contains("simulated with_options failure"));
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

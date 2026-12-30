@@ -481,8 +481,7 @@ async fn handle_line_jsonrpc(
     permissions: Option<Arc<InteractivePermissionController>>,
 ) -> Result<(), String> {
     use crate::jsonrpc::{
-        IncomingJsonRpc, JsonRpcError, JsonRpcErrorCode, encode_error_ndjson,
-        encode_success_ndjson,
+        IncomingJsonRpc, JsonRpcError, JsonRpcErrorCode, encode_error_ndjson, encode_success_ndjson,
     };
 
     let output = &bridge.output;
@@ -505,7 +504,8 @@ async fn handle_line_jsonrpc(
         IncomingJsonRpc::Notification(notif) => {
             if notif.method == "$/cancelRequest"
                 && let Some(id_val) = notif.params.get("id")
-                && let Ok(cancel_id) = serde_json::from_value::<crate::jsonrpc::JsonRpcId>(id_val.clone())
+                && let Ok(cancel_id) =
+                    serde_json::from_value::<crate::jsonrpc::JsonRpcId>(id_val.clone())
             {
                 bridge.cancel_pending_by_id(&cancel_id);
             }
@@ -791,7 +791,9 @@ fn extract_summary_cwd(summary: &pi_session::SessionSummary) -> Option<String> {
         .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
 }
 
-fn extract_document_title_and_messages(doc: &pi_session::SessionDocument) -> (Option<String>, usize) {
+fn extract_document_title_and_messages(
+    doc: &pi_session::SessionDocument,
+) -> (Option<String>, usize) {
     let mut first_user: Option<String> = None;
     let mut msg_count = 0usize;
     for rec in &doc.entries {
@@ -833,8 +835,14 @@ async fn repo_list_sessions(
     let Some(repo) = session.session_repository() else {
         return Ok(json!({ "sessions": [] }));
     };
-    let cwd_filter = params.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let limit = params.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+    let cwd_filter = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
     let summaries = repo
         .list()
         .await
@@ -889,12 +897,15 @@ async fn repo_get_session_summary(
             format!("no repository configured to inspect session `{session_id}`"),
         ));
     };
-    let doc = repo.read_document(session_id).await.map_err(|err| match err {
-        pi_session::HistoryError::NotFound(_) => {
-            JsonRpcError::new(JsonRpcErrorCode::SessionNotFound, err.to_string())
-        }
-        other => JsonRpcError::new(JsonRpcErrorCode::InternalError, other.to_string()),
-    })?;
+    let doc = repo
+        .read_document(session_id)
+        .await
+        .map_err(|err| match err {
+            pi_session::HistoryError::NotFound(_) => {
+                JsonRpcError::new(JsonRpcErrorCode::SessionNotFound, err.to_string())
+            }
+            other => JsonRpcError::new(JsonRpcErrorCode::InternalError, other.to_string()),
+        })?;
     let (title, message_count) = extract_document_title_and_messages(&doc);
     let summary_meta = repo.find_by_id(&doc.header.id).await.ok().flatten();
     Ok(json!({
@@ -949,7 +960,10 @@ async fn repo_search_sessions(
     } else {
         None
     };
-    let cwd_filter = params.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let cwd_filter = params
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
     let limit = params
         .get("limit")
         .and_then(Value::as_u64)
@@ -2925,7 +2939,7 @@ fn tree_json(document: &SessionDocument) -> Result<Vec<Value>, String> {
             && let Some(target_id) = custom
                 .data
                 .as_ref()
-                .and_then(|data| crate::json_wire::raw_json_value(data).ok())
+                .and_then(|data| crate::json_wire::raw_json_stack_safe(data).ok())
                 .and_then(|data| {
                     data.get("targetId")
                         .and_then(Value::as_str)

@@ -101,6 +101,142 @@ pub fn drop_json_value(root: serde_json::Value) {
     }
 }
 
+/// Serializes a [`serde_json::Value`] to UTF-8 JSON bytes iteratively without
+/// recursing on the calling thread's stack.
+pub fn serialize_json_value_to_vec(root: &serde_json::Value) -> Result<Vec<u8>, serde_json::Error> {
+    enum Step<'a> {
+        Value(&'a serde_json::Value),
+        ArrayNext {
+            iter: std::slice::Iter<'a, serde_json::Value>,
+            first: bool,
+        },
+        ObjectNext {
+            iter: serde_json::map::Iter<'a>,
+            first: bool,
+        },
+    }
+
+    let mut out = Vec::new();
+    let mut stack = vec![Step::Value(root)];
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Value(value) => match value {
+                serde_json::Value::Null => out.extend_from_slice(b"null"),
+                serde_json::Value::Bool(true) => out.extend_from_slice(b"true"),
+                serde_json::Value::Bool(false) => out.extend_from_slice(b"false"),
+                serde_json::Value::Number(number) => serde_json::to_writer(&mut out, number)?,
+                serde_json::Value::String(text) => serde_json::to_writer(&mut out, text)?,
+                serde_json::Value::Array(items) => {
+                    if items.is_empty() {
+                        out.extend_from_slice(b"[]");
+                    } else {
+                        out.push(b'[');
+                        stack.push(Step::ArrayNext {
+                            iter: items.iter(),
+                            first: true,
+                        });
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    if map.is_empty() {
+                        out.extend_from_slice(b"{}");
+                    } else {
+                        out.push(b'{');
+                        stack.push(Step::ObjectNext {
+                            iter: map.iter(),
+                            first: true,
+                        });
+                    }
+                }
+            },
+            Step::ArrayNext { mut iter, first } => match iter.next() {
+                Some(item) => {
+                    if !first {
+                        out.push(b',');
+                    }
+                    stack.push(Step::ArrayNext { iter, first: false });
+                    stack.push(Step::Value(item));
+                }
+                None => out.push(b']'),
+            },
+            Step::ObjectNext { mut iter, first } => match iter.next() {
+                Some((key, item)) => {
+                    if !first {
+                        out.push(b',');
+                    }
+                    serde_json::to_writer(&mut out, key)?;
+                    out.push(b':');
+                    stack.push(Step::ObjectNext { iter, first: false });
+                    stack.push(Step::Value(item));
+                }
+                None => out.push(b'}'),
+            },
+        }
+    }
+
+    Ok(out)
+}
+
+/// RAII wrapper around [`serde_json::Value`] that drops arbitrarily deep JSON
+/// trees iteratively on [`Drop`] and supports non-recursive serialization.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StackSafeValue(pub serde_json::Value);
+
+impl StackSafeValue {
+    pub const fn new(value: serde_json::Value) -> Self {
+        Self(value)
+    }
+
+    /// Extracts the inner [`serde_json::Value`] without running iterative drop.
+    pub fn into_inner(mut self) -> serde_json::Value {
+        std::mem::take(&mut self.0)
+    }
+
+    /// Serializes this value to UTF-8 JSON bytes iteratively without call-stack recursion.
+    pub fn to_vec(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serialize_json_value_to_vec(&self.0)
+    }
+
+    /// Converts this value into a validated [`Arc<RawValue>`] without call-stack recursion.
+    pub fn to_arc_raw_value(&self) -> Result<Arc<RawValue>, JsonError> {
+        let bytes = self.to_vec().map_err(map_error)?;
+        parse_raw_value(&bytes)
+    }
+}
+
+impl std::ops::Deref for StackSafeValue {
+    type Target = serde_json::Value;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StackSafeValue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<serde_json::Value> for StackSafeValue {
+    fn from(value: serde_json::Value) -> Self {
+        Self(value)
+    }
+}
+
+impl<'de> Deserialize<'de> for StackSafeValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(Self)
+    }
+}
+
+impl Drop for StackSafeValue {
+    fn drop(&mut self) {
+        drop_json_value(std::mem::take(&mut self.0));
+    }
+}
+
 pub fn parse_raw_value(input: &[u8]) -> Result<Arc<RawValue>, JsonError> {
     if let Err(error) = std::str::from_utf8(input) {
         return Err(JsonError::new(
@@ -160,10 +296,13 @@ mod tests {
                 assert!(value_slice.is_array());
                 drop_json_value(value_slice);
 
-                let value_str: serde_json::Value = deserialize_unbounded_str(deep_20k_str)
-                    .expect("20,000-deep Value str must parse on 2 MiB stack");
+                let value_str: StackSafeValue = deserialize_unbounded_str(deep_20k_str)
+                    .expect("20,000-deep StackSafeValue str must parse on 2 MiB stack");
                 assert!(value_str.is_array());
-                drop_json_value(value_str);
+                let reencoded = value_str
+                    .to_arc_raw_value()
+                    .expect("20,000-deep StackSafeValue must serialize iteratively");
+                assert_eq!(reencoded.get(), deep_20k_str);
             })
             .unwrap()
             .join()

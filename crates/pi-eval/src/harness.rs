@@ -653,8 +653,9 @@ fn observe(
 }
 
 fn raw_json_value(raw: &RawValue) -> Value {
-    pi_core::json::deserialize_unbounded_str(raw.get())
+    pi_core::json::deserialize_unbounded_str::<pi_core::json::StackSafeValue>(raw.get())
         .expect("validated raw JSON deserializes as a value")
+        .into_inner()
 }
 
 fn content_text(content: &[ContentBlock]) -> String {
