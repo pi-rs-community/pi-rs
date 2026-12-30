@@ -301,7 +301,8 @@ impl WorkspaceGenerationCache {
     }
 
     pub(crate) fn invalidate_commands(&self, cwd: Option<&Path>) {
-        let target_canon = cwd.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let target_canon =
+            cwd.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         let matches_cwd = |entry_cwd: &Path| -> bool {
             let Some(ref target) = target_canon else {
                 return true;
@@ -321,7 +322,8 @@ impl WorkspaceGenerationCache {
     }
 
     pub(crate) fn invalidate_settings(&self, cwd: Option<&Path>) {
-        let target_canon = cwd.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let target_canon =
+            cwd.map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         let matches_cwd = |entry_cwd: &Path| -> bool {
             let Some(ref target) = target_canon else {
                 return true;
@@ -649,7 +651,7 @@ fn codex_watched_paths() -> Vec<WatchedPath> {
     let mut paths = Vec::new();
     if let Some(home) = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .or_else(|| pi_core::path::user_home_dir().map(|h| h.join(".codex")))
     {
         paths.push(WatchedPath::capture(home.join("auth.json")));
     }
@@ -935,7 +937,9 @@ mod tests {
         // `watched_command_roots_for` returns discovered roots for proj_a.
         let roots = cache.watched_command_roots_for(&proj_a);
         assert!(
-            roots.iter().any(|p| p.ends_with("skill-a") || p.ends_with("skills")),
+            roots
+                .iter()
+                .any(|p| p.ends_with("skill-a") || p.ends_with("skills")),
             "expected watched command roots for proj_a, got {roots:?}"
         );
 

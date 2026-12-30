@@ -37,12 +37,15 @@ pub fn format_cwd_for_footer(cwd: &str, home: Option<&str>) -> String {
     let Some(home) = home.filter(|h| !h.is_empty()) else {
         return cwd.to_string();
     };
-    let home_trimmed = home.trim_end_matches('/');
+    let home_trimmed = home.trim_end_matches(['/', '\\']);
+    if home_trimmed.is_empty() {
+        return cwd.to_string();
+    }
     if cwd == home_trimmed {
         return "~".to_string();
     }
     if let Some(rest) = cwd.strip_prefix(home_trimmed)
-        && rest.starts_with('/')
+        && rest.starts_with(['/', '\\'])
     {
         return format!("~{rest}");
     }
@@ -178,7 +181,10 @@ pub fn has_transient_status(status: &str, queued_count: usize) -> bool {
 
 fn cached_home_dir() -> Option<&'static str> {
     static HOME: OnceLock<Option<String>> = OnceLock::new();
-    HOME.get_or_init(|| std::env::var("HOME").ok()).as_deref()
+    HOME.get_or_init(|| {
+        pi_core::path::user_home_dir().and_then(|home| home.into_os_string().into_string().ok())
+    })
+    .as_deref()
 }
 
 fn has_multiple_providers(model_specs: &[ModelSpec]) -> bool {
@@ -457,5 +463,26 @@ mod tests {
                 |s| s.content.contains("92.5%") && s.style.fg == theme.fg_color(FgToken::Error)
             )
         );
+    }
+
+    #[test]
+    fn format_cwd_for_footer_handles_unix_and_windows_home_directories() {
+        assert_eq!(
+            format_cwd_for_footer("/Users/dev/project", Some("/Users/dev")),
+            "~/project"
+        );
+        assert_eq!(
+            format_cwd_for_footer(r"C:\Users\dev\project", Some(r"C:\Users\dev")),
+            r"~\project"
+        );
+        assert_eq!(
+            format_cwd_for_footer(r"C:\Users\dev", Some(r"C:\Users\dev\")),
+            "~"
+        );
+        assert_eq!(
+            format_cwd_for_footer(r"C:\Users\dev2\project", Some(r"C:\Users\dev")),
+            r"C:\Users\dev2\project"
+        );
+        assert_eq!(format_cwd_for_footer("/workspace", Some("/")), "/workspace");
     }
 }

@@ -19,26 +19,7 @@ struct SystemBrowser;
 impl BrowserOpener for SystemBrowser {
     async fn open(&self, url: &str) -> Result<(), ()> {
         // Arguments are not shell-expanded. Never log the callback or tokens.
-        #[cfg(target_os = "macos")]
-        let mut command = tokio::process::Command::new("open");
-        #[cfg(target_os = "windows")]
-        let mut command = {
-            let mut c = tokio::process::Command::new("rundll32");
-            c.arg("url.dll,FileProtocolHandler");
-            c
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let mut command = tokio::process::Command::new("xdg-open");
-        command
-            .arg(url)
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        match tokio::time::timeout(Duration::from_secs(5), command.status()).await {
-            Ok(Ok(status)) if status.success() => Ok(()),
-            _ => Err(()),
-        }
+        pi_core::browser::open_external_http_url(url).map_err(|_| ())
     }
 }
 

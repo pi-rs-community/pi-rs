@@ -2,6 +2,7 @@
 mod abort;
 mod agent_context;
 mod assistant_stream;
+pub mod browser;
 mod context_usage;
 mod detach;
 mod environment;

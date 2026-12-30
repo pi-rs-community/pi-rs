@@ -149,36 +149,7 @@ impl AuthPort for NoopAuthPort {
 
 /// Opens an `http://` or `https://` URL in the OS default browser.
 pub fn open_browser(url: &str) -> Result<(), String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err(format!("refusing to open non-http(s) URL: {url}"));
-    }
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-
-    match status {
-        Ok(code) if code.success() => Ok(()),
-        Ok(code) => Err(format!("browser opener exited with {code}")),
-        Err(error) => Err(error.to_string()),
-    }
+    crate::open_external_http_url(url)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1188,10 +1159,7 @@ impl SessionPort for RpcClientSessionPort {
             .get("worktreePath")
             .and_then(Value::as_str)
             .map(PathBuf::from);
-        let branch = val
-            .get("branch")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let branch = val.get("branch").and_then(Value::as_str).map(str::to_owned);
         let storage_key = val
             .get("storageKey")
             .or_else(|| val.get("sessionJsonlPath"))
@@ -1296,5 +1264,32 @@ fn parse_remote_snapshot(
         session_name,
         messages,
         pending_approvals,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn open_external_http_url_rejects_non_http_and_control_chars_and_builds_rundll32_for_windows() {
+        for forbidden in [
+            "file:///System/Applications/Calculator.app",
+            "javascript:alert(1)",
+            "https://example.com/\n--flag",
+            "https://example.com/\0",
+        ] {
+            assert!(
+                crate::open_external_http_url(forbidden).is_err(),
+                "expected {forbidden:?} to be rejected before spawning"
+            );
+            assert!(
+                super::open_browser(forbidden).is_err(),
+                "expected open_browser to reject {forbidden:?}"
+            );
+        }
+        let oauth_url = "https://auth.example.com/authorize?client_id=demo&state=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A8989%2Fcb";
+        assert_eq!(
+            pi_core::browser::browser_command_for_os("windows", oauth_url),
+            Ok(("rundll32", vec!["url.dll,FileProtocolHandler", oauth_url]))
+        );
     }
 }

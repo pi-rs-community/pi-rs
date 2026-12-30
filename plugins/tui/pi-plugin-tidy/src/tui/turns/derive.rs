@@ -602,8 +602,16 @@ pub(crate) fn derive_turns(
             }
         }
         let llm_metrics = TurnLlmMetrics {
-            ttft_ms: (ttft_cnt > 0).then(|| ttft_sum / ttft_cnt as f64),
-            tps: (out_sum > 0.0 && dur_sum > 0.0).then(|| out_sum / (dur_sum / 1_000.0)),
+            ttft_ms: if ttft_cnt > 0 {
+                Some(ttft_sum / ttft_cnt as f64)
+            } else {
+                None
+            },
+            tps: if out_sum > 0.0 && dur_sum > 0.0 {
+                Some(out_sum / (dur_sum / 1_000.0))
+            } else {
+                None
+            },
         };
 
         let has_process = matches!(

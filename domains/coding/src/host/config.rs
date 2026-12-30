@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pi_core::ThinkingLevel;
 use pi_js_plugin::package_manager::ResolveRequest as JsResolveRequest;
@@ -350,22 +350,13 @@ impl Config {
 
 pub fn default_agent_dir() -> Option<PathBuf> {
     std::env::var_os("PI_AGENT_DIR")
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".pi").join("agent"))
-        })
+        .or_else(|| pi_core::path::user_home_dir().map(|home| home.join(".pi").join("agent")))
 }
 
 pub fn expand_tilde_path(path: &str) -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        if path == "~" {
-            return PathBuf::from(home);
-        }
-        if let Some(relative) = path.strip_prefix("~/") {
-            return PathBuf::from(home).join(relative);
-        }
-    }
-    PathBuf::from(path)
+    pi_core::path::expand_tilde(Path::new(path))
 }
 
 #[cfg(test)]
@@ -408,5 +399,48 @@ mod tests {
         .unwrap();
         assert_eq!(from_array.len(), 1);
         assert_eq!(from_array[0].name, "pie_browser");
+    }
+
+    #[test]
+    fn default_agent_dir_and_expand_tilde_path_use_windows_userprofile_when_home_unset() {
+        const CHILD_ENV: &str = "PI_CODING_CONFIG_USERPROFILE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let expected_home = PathBuf::from(r"C:\Users\dev");
+            assert_eq!(
+                default_agent_dir(),
+                Some(expected_home.join(".pi").join("agent"))
+            );
+            assert_eq!(expand_tilde_path("~"), expected_home);
+            assert_eq!(
+                expand_tilde_path("~/sessions"),
+                expected_home.join("sessions")
+            );
+            assert_eq!(
+                expand_tilde_path(r"~\sessions"),
+                expected_home.join("sessions")
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "host::config::tests::default_agent_dir_and_expand_tilde_path_use_windows_userprofile_when_home_unset",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env_remove("PI_AGENT_DIR")
+            .env_remove("HOME")
+            .env_remove("HOMEDRIVE")
+            .env_remove("HOMEPATH")
+            .env("USERPROFILE", r"C:\Users\dev")
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            output.status.success(),
+            "child process failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

@@ -808,7 +808,7 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
         if let Some(link) = block.links.iter().find(|link| {
             link.line == rel_line && target_col >= link.col_start && target_col < link.col_end
         }) {
-            open_url_in_browser(&link.url);
+            let _ = crate::open_external_http_url(&link.url);
             return;
         }
         if let Some(spot) = block
@@ -861,29 +861,7 @@ fn handle_transcript_click(app: &mut App, column: u16, row: u16) {
 }
 
 pub fn open_http_url_in_browser(url: &str) {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return;
-    }
-    open_url_in_browser(trimmed);
-}
-
-fn open_url_in_browser(url: &str) {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://"))
-    {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(trimmed).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
-    #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", trimmed])
-        .spawn();
+    let _ = crate::open_external_http_url(url);
 }
 
 pub fn handle_mouse_event(

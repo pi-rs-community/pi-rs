@@ -350,21 +350,7 @@ pub fn validate_environment_value(label: &str, value: &str) -> Result<(), String
 }
 
 pub fn open_browser(url: &str) -> Result<(), String> {
-    let status = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).status()
-    } else if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .status()
-    } else {
-        std::process::Command::new("xdg-open").arg(url).status()
-    }
-    .map_err(|error| error.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("browser opener exited with {status}"))
-    }
+    pi_core::browser::open_external_http_url(url)
 }
 
 pub fn provider_catalog(agent_dir: &Path) -> Result<Vec<String>, String> {

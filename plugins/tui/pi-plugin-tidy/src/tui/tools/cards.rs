@@ -201,6 +201,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
                 )
             });
 
+        let original_len = body_view.lines.len();
         let (trimmed_lines, leading_blank) = trim_blank_line_edges_with_offset(body_view.lines);
         let body_len = trimmed_lines.len();
         body_view.lines = trimmed_lines;
@@ -213,7 +214,7 @@ impl ToolWidgetRenderer for TidyToolWidgetRenderer {
             body_view.lines.push(Line::default());
         }
 
-        if leading_blank > 0 || body_len < body_view.lines.len() {
+        if leading_blank > 0 || body_len < original_len {
             body_view.host_attachments = host.transform_attachments(
                 body_view.host_attachments,
                 AttachmentTransform {
@@ -1365,5 +1366,217 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
         format!("{prefix}…")
     } else {
         prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use pi_core::ToolCallId;
+    use pi_plugin::{
+        ActivityId, ActivityLookup, ActivitySnapshot, Environment, PresentationDensity,
+    };
+    use pi_tui_sdk::{DefaultTuiTheme, RenderedBlock, TranscriptEntryMeta};
+
+    struct NoActivities;
+
+    impl ActivityLookup for NoActivities {
+        fn get(&self, _id: &ActivityId) -> Option<&ActivitySnapshot> {
+            None
+        }
+
+        fn by_tool_call(&self, _tool_call_id: &ToolCallId) -> Option<&ActivitySnapshot> {
+            None
+        }
+
+        fn all(&self) -> Vec<&ActivitySnapshot> {
+            Vec::new()
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RowAttachments(Vec<usize>);
+
+    struct RecordingHost {
+        theme: DefaultTuiTheme,
+        transforms: Mutex<Vec<AttachmentTransform>>,
+    }
+
+    impl RecordingHost {
+        fn new() -> Self {
+            Self {
+                theme: DefaultTuiTheme::default(),
+                transforms: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl TuiHost for RecordingHost {
+        fn scroll_offset(&self, _key: u64) -> usize {
+            0
+        }
+
+        fn theme(&self) -> &dyn TuiTheme {
+            &self.theme
+        }
+
+        fn render_entry_default(&self, _index: usize, _width: usize) -> Option<RenderedBlock> {
+            None
+        }
+
+        fn render_tool_body(
+            &self,
+            _index: usize,
+            _width: usize,
+            _expanded: bool,
+            _unframed: bool,
+        ) -> Option<RenderedView> {
+            None
+        }
+
+        fn render_markdown(&self, source: &str, _opts: MarkdownOpts<'_>) -> RenderedView {
+            RenderedView::from_lines(vec![Line::from(source.to_string())])
+        }
+
+        fn transform_attachments(
+            &self,
+            attachments: Option<Arc<dyn std::any::Any + Send + Sync>>,
+            transform: AttachmentTransform,
+        ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            self.transforms.lock().unwrap().push(transform);
+            let rows = attachments?.downcast_ref::<RowAttachments>()?.0.clone();
+            let kept: Vec<usize> = rows
+                .into_iter()
+                .filter(|row| *row >= transform.skip_rows)
+                .map(|row| row - transform.skip_rows)
+                .filter(|rel_row| transform.max_rows.is_none_or(|max| *rel_row < max))
+                .map(|rel_row| rel_row + transform.row_offset)
+                .collect();
+            (!kept.is_empty()).then(|| Arc::new(RowAttachments(kept)) as _)
+        }
+
+        fn merge_attachments(
+            &self,
+            attachments: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+            let mut merged = Vec::new();
+            for item in attachments {
+                if let Some(rows) = item.downcast_ref::<RowAttachments>() {
+                    merged.extend_from_slice(&rows.0);
+                }
+            }
+            (!merged.is_empty()).then(|| Arc::new(RowAttachments(merged)) as _)
+        }
+
+        fn render_diff(&self, _req: DiffRenderRequest<'_>) -> Option<Vec<Line<'static>>> {
+            None
+        }
+
+        fn highlight_code(&self, _lang: &str, source: &str) -> Vec<Line<'static>> {
+            vec![Line::from(source.to_string())]
+        }
+
+        fn render_latex(
+            &self,
+            source: &str,
+            _render_math: bool,
+            _width: usize,
+        ) -> Vec<Line<'static>> {
+            vec![Line::from(source.to_string())]
+        }
+    }
+
+    #[test]
+    fn trailing_blank_trim_with_zero_leading_blanks_clips_attachments_to_body_len() {
+        let renderer =
+            TidyToolWidgetRenderer::new(Arc::new(TidyUiState::new(TidyConfig::default())));
+        let host = RecordingHost::new();
+        let activities = NoActivities;
+        let runtime_env = Environment::builder()
+            .metadata("cwd", &"/workspace")
+            .expect("cwd metadata")
+            .build();
+        let env = TuiLayoutEnv {
+            width: 80,
+            pad: 1,
+            tools_expanded: true,
+            hide_thinking: false,
+            is_running: false,
+            animation_frame: 0,
+            now_ms: 1_700_000_000_000,
+            activities: &activities,
+            density: PresentationDensity::Comfortable,
+            icon_set: PresentationIconSet::Unicode,
+            active_provider: "acme",
+            active_model: "demo-model",
+            expand_hint: "ctrl+o",
+            code_block_indent: "  ",
+            hyperlinks: false,
+            show_images: false,
+            expanded_tool_max_lines: None,
+            metrics: Default::default(),
+            env: &runtime_env,
+        };
+        let entry = TranscriptEntry {
+            index: 0,
+            item_version: 0,
+            meta_version: 0,
+            kind: TranscriptEntryKind::Tool {
+                id: ToolCallId::new("call-1"),
+                name: "custom_widget".into(),
+                detail: None,
+                input: None,
+                output: Some("alpha\nbeta".into()),
+                render_result: None,
+                state: TranscriptToolState::Succeeded,
+                started_elapsed_ms: None,
+                expanded: true,
+                preview_diff: None,
+                has_extension_override: true,
+            },
+            meta: TranscriptEntryMeta::default(),
+        };
+
+        let view = renderer
+            .render_tool(
+                &entry,
+                80,
+                true,
+                true,
+                &env,
+                &host,
+                &|_entry, _w, _expanded, _unframed, _env, _host| {
+                    let mut body = RenderedView::from_lines(vec![
+                        Line::from("alpha"),
+                        Line::from("beta"),
+                        Line::default(),
+                        Line::default(),
+                        Line::default(),
+                    ]);
+                    body.host_attachments = Some(Arc::new(RowAttachments(vec![0, 4])));
+                    Some(body)
+                },
+            )
+            .expect("rendered tool view");
+
+        assert_eq!(view.lines.len(), 2);
+        let transforms = host.transforms.lock().unwrap().clone();
+        assert_eq!(
+            transforms,
+            vec![AttachmentTransform {
+                skip_rows: 0,
+                max_rows: Some(2),
+                ..AttachmentTransform::default()
+            }]
+        );
+        let kept = view
+            .host_attachments
+            .expect("row 0 attachment retained")
+            .downcast_ref::<RowAttachments>()
+            .expect("RowAttachments")
+            .clone();
+        assert_eq!(kept, RowAttachments(vec![0]));
     }
 }

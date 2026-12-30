@@ -5,10 +5,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use pi_core::ModelSpec;
 use pi_plugin::{
     CommandCatalogEntry, CommandSource, CommandSourceInfo, CommandSourceScope, CommandSpec,
 };
-use pi_core::ModelSpec;
 
 use crate::session_catalog::{SessionChoice, compact_path, format_session_age, unix_time_ms};
 use crate::state::App;
@@ -705,19 +705,22 @@ fn complete_file_path_in_input(app: &mut App) -> bool {
         .map(|idx| idx + 1)
         .unwrap_or(0);
     let token = &input[token_start..];
-    if !(token.contains('/') || token.starts_with('.') || token.starts_with('~')) {
+    if !(token.contains(['/', '\\']) || token.starts_with('.') || token.starts_with('~')) {
         return false;
     }
-    let expanded = if let Some(rest) = token.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        std::path::PathBuf::from(home).join(rest)
+    let expanded = if token.starts_with("~/") || token.starts_with("~\\") {
+        let tilde_expanded = pi_core::path::expand_tilde(std::path::Path::new(token));
+        if tilde_expanded == std::path::Path::new(token) {
+            std::path::Path::new(&app.session.cwd).join(token)
+        } else {
+            tilde_expanded
+        }
     } else if std::path::Path::new(token).is_absolute() {
         std::path::PathBuf::from(token)
     } else {
         std::path::Path::new(&app.session.cwd).join(token)
     };
-    let (dir, partial) = if token.ends_with('/') {
+    let (dir, partial) = if token.ends_with(['/', '\\']) {
         (expanded.as_path(), "")
     } else {
         (
@@ -748,7 +751,7 @@ fn complete_file_path_in_input(app: &mut App) -> bool {
     let Some((first_name, is_dir)) = matches.first() else {
         return false;
     };
-    let dir_prefix = match token.rfind('/') {
+    let dir_prefix = match token.rfind(['/', '\\']) {
         Some(idx) => &token[..=idx],
         None => "",
     };

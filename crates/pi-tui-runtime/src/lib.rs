@@ -84,6 +84,10 @@ pub const fn scrollbar_mode(
     }
 }
 
+pub fn open_external_http_url(url: &str) -> Result<(), String> {
+    pi_core::browser::open_external_http_url(url)
+}
+
 pub fn most_recent_session_path(
     probe_path: &Path,
     cwd: &Path,

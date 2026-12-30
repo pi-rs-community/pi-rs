@@ -156,8 +156,7 @@ fn current_setting_paths_use_scope_bases_and_expand_tilde() {
     assert_eq!(resolved[0], global.join("skills/global"));
     assert_eq!(resolved[1], project.join("../shared"));
     assert_eq!(resolved[2], absolute);
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
+    if let Some(home) = pi_core::path::user_home_dir() {
         assert_eq!(expand_tilde_path("~"), home);
         assert_eq!(setting_path("~/skills", &global), home.join("skills"));
     }

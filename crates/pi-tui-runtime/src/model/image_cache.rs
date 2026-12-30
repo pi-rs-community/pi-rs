@@ -4,7 +4,7 @@
 //! cached base64/decoded payload bytes strictly within [`MAX_INLINE_IMAGE_CACHE_BYTES`] (32 MiB).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -256,10 +256,13 @@ impl InlineImageCache {
 }
 
 fn resolve_local_image_target(trimmed: &str, cwd: &str) -> Option<(PathBuf, &'static str)> {
-    let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        PathBuf::from(home).join(rest)
+    let expanded = if trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let tilde_expanded = pi_core::path::expand_tilde(Path::new(trimmed));
+        if tilde_expanded == Path::new(trimmed) {
+            PathBuf::from(cwd).join(tilde_expanded)
+        } else {
+            tilde_expanded
+        }
     } else {
         let path = PathBuf::from(trimmed);
         if path.is_absolute() {

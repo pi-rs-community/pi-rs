@@ -147,13 +147,22 @@ fn message_choice_text(message: &Message) -> String {
     }
 }
 
-pub fn compact_path(path: &str) -> String {
-    let Ok(home) = std::env::var("HOME") else {
+fn compact_path_with_home(path: &str, home: Option<&Path>) -> String {
+    let Some(home) = home.and_then(Path::to_str).filter(|h| !h.is_empty()) else {
         return path.to_string();
     };
-    path.strip_prefix(&home)
-        .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    let home_trimmed = home.trim_end_matches(['/', '\\']);
+    if home_trimmed.is_empty() {
+        return path.to_string();
+    }
+    path.strip_prefix(home_trimmed)
+        .filter(|suffix| suffix.is_empty() || suffix.starts_with(['/', '\\']))
         .map_or_else(|| path.to_string(), |suffix| format!("~{suffix}"))
+}
+
+pub fn compact_path(path: &str) -> String {
+    let home = pi_core::path::user_home_dir();
+    compact_path_with_home(path, home.as_deref())
 }
 
 pub fn discover_session_choices(current_path: &Path, current_cwd: &Path) -> Vec<SessionChoice> {
@@ -588,4 +597,38 @@ pub fn unix_time_ms() -> u64 {
         .map_or(0, |duration| {
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compact_path_with_home;
+    use std::path::Path;
+
+    #[test]
+    fn compact_path_supports_unix_and_windows_home_roots() {
+        assert_eq!(
+            compact_path_with_home("/Users/dev/project", Some(Path::new("/Users/dev"))),
+            "~/project"
+        );
+        assert_eq!(
+            compact_path_with_home("/Users/dev", Some(Path::new("/Users/dev/"))),
+            "~"
+        );
+        assert_eq!(
+            compact_path_with_home(r"C:\Users\dev\project", Some(Path::new(r"C:\Users\dev"))),
+            r"~\project"
+        );
+        assert_eq!(
+            compact_path_with_home(r"C:\Users\dev", Some(Path::new(r"C:\Users\dev\"))),
+            "~"
+        );
+        assert_eq!(
+            compact_path_with_home(r"C:\Users\dev2\project", Some(Path::new(r"C:\Users\dev"))),
+            r"C:\Users\dev2\project"
+        );
+        assert_eq!(
+            compact_path_with_home("/etc/hosts", Some(Path::new("/"))),
+            "/etc/hosts"
+        );
+    }
 }
