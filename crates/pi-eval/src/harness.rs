@@ -4,15 +4,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use pi_core::time::unix_timestamp_ms as now_ms;
+use pi_core::{ContentBlock, Message, PluginId, StopReason, Usage};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
 };
-use pi_core::time::unix_timestamp_ms as now_ms;
-use pi_core::{ContentBlock, Message, PluginId, StopReason, Usage};
 use pi_session::{
     PromptOutcome, Session, SessionGenerationOverlay, SessionManager, SessionManagerError,
 };
-use serde::Deserialize;
 use serde_json::{Value, value::RawValue};
 
 use crate::limits::{MaxTurnsPlugin, max_turns_error_message};
@@ -654,9 +653,8 @@ fn observe(
 }
 
 fn raw_json_value(raw: &RawValue) -> Value {
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    Value::deserialize(&mut deserializer).expect("validated raw JSON deserializes as a value")
+    pi_core::json::deserialize_unbounded_str(raw.get())
+        .expect("validated raw JSON deserializes as a value")
 }
 
 fn content_text(content: &[ContentBlock]) -> String {

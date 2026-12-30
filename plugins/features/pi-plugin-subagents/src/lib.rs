@@ -17,11 +17,11 @@ mod tool;
 
 use std::sync::Arc;
 
+use pi_core::{ContentBlock, Message, PluginId};
 use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin,
     PluginError, RegisterContext,
 };
-use pi_core::{ContentBlock, Message, PluginId};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
@@ -51,9 +51,7 @@ fn parse_json<T>(raw: &RawValue) -> serde_json::Result<T>
 where
     T: DeserializeOwned,
 {
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    T::deserialize(&mut deserializer)
+    pi_core::json::deserialize_unbounded_str(raw.get())
 }
 
 #[cfg(test)]

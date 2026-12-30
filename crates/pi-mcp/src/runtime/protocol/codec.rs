@@ -2,7 +2,6 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use pi_core::json::{JsonError, JsonKind, parse_raw_value};
-use serde::Deserializer;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
@@ -292,11 +291,7 @@ impl<'de> Visitor<'de> for MembersVisitor {
     }
 }
 fn raw_members(document: &RawValue) -> Result<Vec<(String, Arc<RawValue>)>, serde_json::Error> {
-    let mut deserializer = serde_json::Deserializer::from_str(document.get());
-    deserializer.disable_recursion_limit();
-    let value = deserializer.deserialize_map(MembersVisitor)?;
-    deserializer.end()?;
-    Ok(value)
+    pi_core::json::deserialize_map_unbounded_str(document.get(), MembersVisitor)
 }
 struct ArrayVisitor;
 impl<'de> Visitor<'de> for ArrayVisitor {
@@ -313,9 +308,5 @@ impl<'de> Visitor<'de> for ArrayVisitor {
     }
 }
 fn raw_array(document: &RawValue) -> Result<Vec<Arc<RawValue>>, serde_json::Error> {
-    let mut deserializer = serde_json::Deserializer::from_str(document.get());
-    deserializer.disable_recursion_limit();
-    let value = deserializer.deserialize_seq(ArrayVisitor)?;
-    deserializer.end()?;
-    Ok(value)
+    pi_core::json::deserialize_seq_unbounded_str(document.get(), ArrayVisitor)
 }

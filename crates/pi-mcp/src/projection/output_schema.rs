@@ -1,6 +1,6 @@
 //! Pi's model-facing MCP CallToolResult envelope and nested schema references.
 use serde::ser::SerializeMap;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use std::sync::Arc;
@@ -43,9 +43,7 @@ pub(super) fn result_schema_raw(structured: Option<&Arc<RawValue>>) -> Arc<RawVa
         }
     }
     let structured = structured.map(|structured| {
-        let mut deserializer = serde_json::Deserializer::from_str(structured.get());
-        deserializer.disable_recursion_limit();
-        let value = Value::deserialize(&mut deserializer)
+        let value: Value = pi_core::json::deserialize_unbounded_str(structured.get())
             .expect("MCP structured result schema is valid JSON");
         let bytes = serde_json::to_vec(&relocate(value))
             .expect("relocated MCP structured result schema serializes");

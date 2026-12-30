@@ -50,11 +50,7 @@ pub(crate) fn deserialize_json<T>(bytes: &[u8]) -> Result<T, serde_json::Error>
 where
     T: for<'de> Deserialize<'de>,
 {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
-    deserializer.end()?;
-    Ok(value)
+    pi_core::json::deserialize_unbounded_slice(bytes)
 }
 
 pub(crate) fn serialize_json_value<T: Serialize>(value: &T) -> Result<Value, serde_json::Error> {

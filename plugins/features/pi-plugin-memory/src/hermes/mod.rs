@@ -1,4 +1,3 @@
-
 //! Slimmed, first-class Hermes durable memory plugin (`"provider": "hermes"` in `memory.json`).
 
 mod commands;
@@ -18,13 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use pi_core::{AbortHandle, PluginId, RunId};
 use pi_plugin::{
     AgentEndEvent, AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, MessageEndEvent, MessageEndPatch, NoticeLevel, Plugin, PluginError,
     RegisterContext, SessionExecutionOrigin, ToolCallBlock, ToolCallEvent, ToolCallPatch,
     TurnEndEvent,
 };
-use pi_core::{AbortHandle, PluginId, RunId};
 use pi_session::{
     SessionBeforeCompactEvent, SessionPluginContext, SessionShutdownEvent, SessionShutdownReason,
     SessionStartEvent,
@@ -60,11 +59,7 @@ pub use providers::{
 pub const HERMES_MEMORY_PLUGIN_ID: &str = "memory-hermes";
 
 pub(crate) fn parse_json<T: DeserializeOwned>(raw: &RawValue) -> serde_json::Result<T> {
-    let mut de = serde_json::Deserializer::from_str(raw.get());
-    de.disable_recursion_limit();
-    let value = T::deserialize(&mut de)?;
-    de.end()?;
-    Ok(value)
+    pi_core::json::deserialize_unbounded_str(raw.get())
 }
 
 pub(crate) fn raw_json<T: Serialize>(value: &T) -> Arc<RawValue> {

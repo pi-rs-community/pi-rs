@@ -15,7 +15,7 @@ use pi_session::{
     AgentMessage, AgentSessionEvent, CompactionEntry, GenerationHandle, SessionDocument,
     SessionEntry, SessionHeader, SessionRecord,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json, value::RawValue};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -749,12 +749,7 @@ pub(crate) fn tool_result_json(result: &ToolResult) -> Result<Value, String> {
 }
 
 pub(crate) fn raw_json_value(raw: &RawValue) -> Result<Value, String> {
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    let value = Value::deserialize(serde_stacker::Deserializer::new(&mut deserializer))
-        .map_err(|error| error.to_string())?;
-    deserializer.end().map_err(|error| error.to_string())?;
-    Ok(value)
+    pi_core::json::deserialize_unbounded_str(raw.get()).map_err(|error| error.to_string())
 }
 
 fn insert_optional<T: Serialize>(

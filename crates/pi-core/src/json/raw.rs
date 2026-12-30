@@ -38,55 +38,9 @@ pub fn raw_value_kind(value: &RawValue) -> JsonKind {
     }
 }
 
-pub const MAX_JSON_DEPTH: usize = 2048;
-
-fn check_json_depth(input: &[u8]) -> Result<(), usize> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (offset, &byte) in input.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        match byte {
-            b'"' => in_string = true,
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > MAX_JSON_DEPTH {
-                    return Err(offset);
-                }
-            }
-            b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn ensure_json_depth(input: &[u8]) -> Result<(), serde_json::Error> {
-    if let Err(offset) = check_json_depth(input) {
-        return Err(serde::de::Error::custom(format!(
-            "JSON nesting depth exceeds maximum of {MAX_JSON_DEPTH} at byte {offset}"
-        )));
-    }
-    Ok(())
-}
-
 pub fn deserialize_unbounded_slice<'de, T: Deserialize<'de>>(
     input: &'de [u8],
 ) -> Result<T, serde_json::Error> {
-    ensure_json_depth(input)?;
     let mut deserializer = serde_json::Deserializer::from_slice(input);
     deserializer.disable_recursion_limit();
     let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
@@ -97,7 +51,6 @@ pub fn deserialize_unbounded_slice<'de, T: Deserialize<'de>>(
 pub fn deserialize_unbounded_str<'de, T: Deserialize<'de>>(
     input: &'de str,
 ) -> Result<T, serde_json::Error> {
-    ensure_json_depth(input.as_bytes())?;
     let mut deserializer = serde_json::Deserializer::from_str(input);
     deserializer.disable_recursion_limit();
     let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
@@ -105,11 +58,10 @@ pub fn deserialize_unbounded_str<'de, T: Deserialize<'de>>(
     Ok(value)
 }
 
-pub(crate) fn deserialize_map_unbounded_str<'de, V: serde::de::Visitor<'de>>(
+pub fn deserialize_map_unbounded_str<'de, V: serde::de::Visitor<'de>>(
     input: &'de str,
     visitor: V,
 ) -> Result<V::Value, serde_json::Error> {
-    ensure_json_depth(input.as_bytes())?;
     let mut deserializer = serde_json::Deserializer::from_str(input);
     deserializer.disable_recursion_limit();
     let value = serde::de::Deserializer::deserialize_map(
@@ -120,17 +72,40 @@ pub(crate) fn deserialize_map_unbounded_str<'de, V: serde::de::Visitor<'de>>(
     Ok(value)
 }
 
+pub fn deserialize_seq_unbounded_str<'de, V: serde::de::Visitor<'de>>(
+    input: &'de str,
+    visitor: V,
+) -> Result<V::Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    deserializer.disable_recursion_limit();
+    let value = serde::de::Deserializer::deserialize_seq(
+        serde_stacker::Deserializer::new(&mut deserializer),
+        visitor,
+    )?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+/// Iteratively drops an arbitrarily deep [`serde_json::Value`] without
+/// recursing on the calling thread's stack.
+pub fn drop_json_value(root: serde_json::Value) {
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Array(children) => stack.extend(children),
+            serde_json::Value::Object(map) => {
+                stack.extend(map.into_iter().map(|(_, child)| child));
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn parse_raw_value(input: &[u8]) -> Result<Arc<RawValue>, JsonError> {
     if let Err(error) = std::str::from_utf8(input) {
         return Err(JsonError::new(
             JsonErrorKind::InvalidUtf8,
             u64::try_from(error.valid_up_to()).ok(),
-        ));
-    }
-    if let Err(offset) = check_json_depth(input) {
-        return Err(JsonError::new(
-            JsonErrorKind::Syntax(JsonSyntaxCode::UnexpectedToken),
-            u64::try_from(offset).ok(),
         ));
     }
     let mut deserializer = serde_json::Deserializer::from_slice(input);
@@ -164,32 +139,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nested_arrays_beyond_max_depth_on_2mib_stack() {
+    fn parses_20k_and_100k_deep_nested_json_on_2mib_stack_without_overflow() {
         std::thread::Builder::new()
-            .name("json-depth-cap".into())
+            .name("json-stacker-deep".into())
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
-                let too_deep = nested_array_bytes(2_500);
-                let too_deep_str = std::str::from_utf8(&too_deep).unwrap();
-                assert!(
-                    parse_raw_value(&too_deep).is_err(),
-                    "2,500-deep array must be rejected by MAX_JSON_DEPTH"
-                );
-                assert!(
-                    deserialize_unbounded_slice::<serde_json::Value>(&too_deep).is_err(),
-                    "2,500-deep slice must be rejected before overflowing worker stack"
-                );
-                assert!(
-                    deserialize_unbounded_str::<serde_json::Value>(too_deep_str).is_err(),
-                    "2,500-deep str must be rejected before overflowing worker stack"
-                );
+                let raw_100k = nested_array_bytes(100_000);
+                let parsed_100k =
+                    parse_raw_value(&raw_100k).expect("100,000-deep raw JSON must parse");
+                assert_eq!(parsed_100k.get().len(), raw_100k.len());
 
-                let boundary_exceeded = nested_array_bytes(MAX_JSON_DEPTH + 1);
-                assert!(parse_raw_value(&boundary_exceeded).is_err());
-                assert!(
-                    deserialize_unbounded_slice::<serde::de::IgnoredAny>(&boundary_exceeded)
-                        .is_err()
-                );
+                let deep_20k = nested_array_bytes(20_000);
+                let deep_20k_str = std::str::from_utf8(&deep_20k).unwrap();
+                let parsed_20k =
+                    parse_raw_value(&deep_20k).expect("20,000-deep raw JSON must parse");
+                assert_eq!(parsed_20k.get().len(), deep_20k.len());
+
+                let value_slice: serde_json::Value = deserialize_unbounded_slice(&deep_20k)
+                    .expect("20,000-deep Value slice must parse on 2 MiB stack");
+                assert!(value_slice.is_array());
+                drop_json_value(value_slice);
+
+                let value_str: serde_json::Value = deserialize_unbounded_str(deep_20k_str)
+                    .expect("20,000-deep Value str must parse on 2 MiB stack");
+                assert!(value_str.is_array());
+                drop_json_value(value_str);
             })
             .unwrap()
             .join()
@@ -197,53 +171,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_1024_deep_nested_arrays_on_2mib_stack() {
-        std::thread::Builder::new()
-            .name("json-stacker-1024".into())
-            .stack_size(2 * 1024 * 1024)
-            .spawn(|| {
-                let valid = nested_array_bytes(1_024);
-                let valid_str = std::str::from_utf8(&valid).unwrap();
-                let raw = parse_raw_value(&valid).expect("1,024-deep raw JSON must parse");
-                assert_eq!(raw.get().len(), valid.len());
+    fn rejects_invalid_utf8_syntax_and_trailing_data() {
+        let invalid_utf8 = parse_raw_value(&[b'"', 0xff, b'"']).unwrap_err();
+        assert_eq!(invalid_utf8.kind, JsonErrorKind::InvalidUtf8);
 
-                let value: serde_json::Value = deserialize_unbounded_slice(&valid)
-                    .expect("1,024-deep Value slice must parse on 2 MiB stack");
-                assert!(value.is_array());
+        let eof_err = parse_raw_value(b"[[[").unwrap_err();
+        assert_eq!(
+            eof_err.kind,
+            JsonErrorKind::Syntax(JsonSyntaxCode::UnexpectedEof)
+        );
+        assert!(deserialize_unbounded_slice::<serde_json::Value>(b"[[[").is_err());
 
-                let from_str_value: serde_json::Value = deserialize_unbounded_str(valid_str)
-                    .expect("1,024-deep Value str must parse on 2 MiB stack");
-                assert!(from_str_value.is_array());
-
-                let at_cap = nested_array_bytes(MAX_JSON_DEPTH);
-                assert!(parse_raw_value(&at_cap).is_ok());
-                assert!(deserialize_unbounded_slice::<serde::de::IgnoredAny>(&at_cap).is_ok());
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-    }
-
-    #[test]
-    fn brackets_in_strings_and_flat_siblings_do_not_trip_depth_cap() {
-        let mut string_payload = String::from("\"escaped \\\" \\\\ ");
-        string_payload.extend(std::iter::repeat_n('[', 3_000));
-        string_payload.extend(std::iter::repeat_n('{', 3_000));
-        string_payload.push('"');
-        assert!(parse_raw_value(string_payload.as_bytes()).is_ok());
-        let decoded: String = deserialize_unbounded_str(&string_payload).unwrap();
-        assert!(decoded.contains("[[[["));
-
-        let mut siblings = String::from("[");
-        for idx in 0..3_000 {
-            if idx > 0 {
-                siblings.push(',');
-            }
-            siblings.push_str("{}");
-        }
-        siblings.push(']');
-        assert!(parse_raw_value(siblings.as_bytes()).is_ok());
-        let arr: Vec<serde_json::Value> = deserialize_unbounded_str(&siblings).unwrap();
-        assert_eq!(arr.len(), 3_000);
+        let trailing_err = parse_raw_value(b"{} trailing").unwrap_err();
+        assert_eq!(
+            trailing_err.kind,
+            JsonErrorKind::Syntax(JsonSyntaxCode::TrailingData)
+        );
+        assert!(deserialize_unbounded_str::<serde_json::Value>("{} trailing").is_err());
     }
 }

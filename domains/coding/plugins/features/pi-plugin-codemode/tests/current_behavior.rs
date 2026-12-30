@@ -9,16 +9,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use base64::Engine;
+use pi_core::{
+    AbortHandle, AbortSignal, AnyModelSpec, ClassifierContext, ClassifierOptions, ClassifierResult,
+    ImagesContext, ImagesOptions, ImagesResult, ModelId, ModelType, ProviderId, ToolCallId,
+    ToolExecutionMode, ToolResult, ToolSpec,
+};
 use pi_plugin::{
     ContextParts, ModelsContextAccess, NestedToolExecutor, NestedToolResult, PluginContextEpoch,
     PluginContextError, PluginContextResult, PluginContextScope, PluginDriver, RegistriesBuilder,
     SessionContextAccess, ToolContext, ToolDiscovery, ToolError, ToolInfo, ToolNamespace,
     ToolUpdateSink, UiContextAccess,
-};
-use pi_core::{
-    AbortHandle, AbortSignal, AnyModelSpec, ClassifierContext, ClassifierOptions, ClassifierResult,
-    ImagesContext, ImagesOptions, ImagesResult, ModelId, ModelType, ProviderId, ToolCallId,
-    ToolExecutionMode, ToolResult, ToolSpec,
 };
 use pi_plugin_codemode::{CodemodeOptions, ConfiguredCodemodePlugin};
 use serde::Deserialize;
@@ -33,11 +33,7 @@ fn deserialize<T>(bytes: &[u8]) -> T
 where
     T: for<'de> Deserialize<'de>,
 {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer)).unwrap();
-    deserializer.end().unwrap();
-    value
+    pi_core::json::deserialize_unbounded_slice(bytes).unwrap()
 }
 
 fn value(raw: &RawValue) -> Value {

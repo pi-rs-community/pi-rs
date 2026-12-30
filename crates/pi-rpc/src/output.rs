@@ -189,6 +189,7 @@ fn write_fd(
 /// mutating the descriptor's flags.
 #[cfg(unix)]
 pub struct NonblockingSafeFdWriter {
+    #[allow(clippy::type_complexity)]
     tx: Option<
         std::sync::mpsc::SyncSender<(Vec<u8>, Option<oneshot::Sender<std::io::Result<()>>>)>,
     >,

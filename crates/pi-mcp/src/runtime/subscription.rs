@@ -2,7 +2,6 @@ use serde_json::value::RawValue;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use serde::Deserialize;
 use tokio::sync::mpsc;
 
 use crate::peer::{McpNotification, McpPeer, McpPeerError, McpRequestHandle};
@@ -538,11 +537,7 @@ fn decode_filter(document: &Arc<RawValue>) -> Result<McpSubscriptionFilter, McpP
             "subscription filter must be an object".into(),
         ));
     }
-    let mut de = serde_json::Deserializer::from_str(document.get());
-    de.disable_recursion_limit();
-    let filter =
-        Filter::deserialize(&mut de).map_err(|error| McpPeerError::Protocol(error.to_string()))?;
-    de.end()
+    let filter: Filter = pi_core::json::deserialize_unbounded_str(document.get())
         .map_err(|error| McpPeerError::Protocol(error.to_string()))?;
     Ok(McpSubscriptionFilter {
         tools_list_changed: filter.tools_list_changed,

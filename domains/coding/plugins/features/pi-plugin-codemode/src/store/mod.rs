@@ -33,11 +33,7 @@ struct StoreEntryData {
 }
 
 fn deserialize_raw<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, serde_json::Error> {
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(value)
+    pi_core::json::deserialize_unbounded_str(raw.get())
 }
 
 pub(crate) fn read(context: &ToolContext) -> Result<CodemodeStore, ToolError> {

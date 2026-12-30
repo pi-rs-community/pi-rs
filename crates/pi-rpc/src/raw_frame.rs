@@ -5,7 +5,6 @@ use std::io::BufRead;
 use std::sync::Arc;
 
 use pi_core::json::{JsonError, JsonKind, parse_raw_value};
-use serde::Deserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
@@ -200,11 +199,7 @@ fn deserialize_head(raw: &RawValue) -> Result<RpcHead, serde_json::Error> {
             Ok(head)
         }
     }
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    let head = deserializer.deserialize_map(HeadVisitor)?;
-    deserializer.end()?;
-    Ok(head)
+    pi_core::json::deserialize_map_unbounded_str(raw.get(), HeadVisitor)
 }
 
 pub(crate) struct RawRpcReader {

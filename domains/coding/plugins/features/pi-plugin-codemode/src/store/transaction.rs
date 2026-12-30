@@ -5,7 +5,6 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use pi_core::json::parse_raw_value;
-use serde::Deserializer;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
@@ -412,15 +411,8 @@ fn decode_logical(bytes: Vec<u8>) -> Result<StoreWrites, StoreError> {
     }
 
     let raw = parse_raw_value(&bytes)?;
-    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    deserializer.disable_recursion_limit();
-    let writes = deserializer
-        .deserialize_map(LogicalVisitor)
-        .map_err(|error| StoreError::new(error.to_string()))?;
-    deserializer
-        .end()
-        .map_err(|error| StoreError::new(error.to_string()))?;
-    Ok(writes)
+    pi_core::json::deserialize_map_unbounded_str(raw.get(), LogicalVisitor)
+        .map_err(|error| StoreError::new(error.to_string()))
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use pi_core::json::parse_raw_value;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::transaction::StoreError;
@@ -48,9 +48,7 @@ pub(super) fn record_format(document: &Arc<RawValue>) -> Result<Option<u64>, Sto
         }
     }
 
-    let mut deserializer = serde_json::Deserializer::from_str(document.get());
-    deserializer.disable_recursion_limit();
-    match deserializer.deserialize_map(FormatVisitor) {
+    match pi_core::json::deserialize_map_unbounded_str(document.get(), FormatVisitor) {
         Ok(value) => Ok(value),
         Err(error) if error.to_string().starts_with("invalid type") => Ok(None),
         Err(error) => Err(StoreError::new(error.to_string())),
@@ -118,15 +116,8 @@ pub(super) fn decode_current_record(document: &Arc<RawValue>) -> Result<CurrentR
         }
     }
 
-    let mut deserializer = serde_json::Deserializer::from_str(document.get());
-    deserializer.disable_recursion_limit();
-    let record = deserializer
-        .deserialize_map(RecordVisitor)
-        .map_err(|error| StoreError::new(error.to_string()))?;
-    deserializer
-        .end()
-        .map_err(|error| StoreError::new(error.to_string()))?;
-    Ok(record)
+    pi_core::json::deserialize_map_unbounded_str(document.get(), RecordVisitor)
+        .map_err(|error| StoreError::new(error.to_string()))
 }
 
 pub(super) fn encode_current_record(

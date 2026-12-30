@@ -652,7 +652,7 @@ fn parse_entry(
                         value
                             .as_str()
                             .map(|value| (name.clone(), value.to_owned()))
-                            .ok_or_else(&invalid_transport)
+                            .ok_or_else(invalid_transport)
                     })
                     .collect::<Result<_, _>>()?,
                 Some(_) => return Err(invalid_transport()),

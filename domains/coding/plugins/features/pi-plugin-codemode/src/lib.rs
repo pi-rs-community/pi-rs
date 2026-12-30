@@ -32,17 +32,17 @@ use pi_coding_tools::support::background::{
     INITIAL_TAIL_MAX_BYTES, INITIAL_TAIL_MAX_LINES, PREVIEW_TAIL_MAX_BYTES, PREVIEW_TAIL_MAX_LINES,
     SETTLED_TAIL_MAX_BYTES, SETTLED_TAIL_MAX_LINES, bound_tail, truncate_single_line, unix_now_ms,
 };
-use pi_plugin::{
-    ActivityStatus, AgentPluginContext, AgentSettledEvent, DetachedNestedGuard, ModelsContext,
-    NestedToolExecutor, NestedToolResult, NoticeLevel, Plugin, PluginError, RegisterContext,
-    ScopeContext, SessionContext, SessionExecutionOrigin, Tool, ToolContext, ToolError,
-    ToolLoadout, ToolLoadoutChanges, ToolUpdateSink,
-};
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortHandle, AbortSignal, ConstrainedSampling, ContentBlock, DetachHandle, DetachSignal,
     GrammarFormat, PluginId, ToolCallId, ToolExecutionMode, ToolReplay, ToolResult, ToolSpec,
     ToolUpdate, Usage,
+};
+use pi_plugin::{
+    ActivityStatus, AgentPluginContext, AgentSettledEvent, DetachedNestedGuard, ModelsContext,
+    NestedToolExecutor, NestedToolResult, NoticeLevel, Plugin, PluginError, RegisterContext,
+    ScopeContext, SessionContext, SessionExecutionOrigin, Tool, ToolContext, ToolError,
+    ToolLoadout, ToolLoadoutChanges, ToolUpdateSink,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -434,12 +434,7 @@ fn parse_input_with_options(input: &RawValue, allow_background: bool) -> Result<
         #[serde(default)]
         background: Option<Value>,
     }
-    let mut deserializer = serde_json::Deserializer::from_str(input.get());
-    deserializer.disable_recursion_limit();
-    let input = Input::deserialize(&mut deserializer)
-        .map_err(|_| ToolError::InvalidArguments("expected {code: string}".into()))?;
-    deserializer
-        .end()
+    let input: Input = pi_core::json::deserialize_unbounded_str(input.get())
         .map_err(|_| ToolError::InvalidArguments("expected {code: string}".into()))?;
     let json_background = match input.background {
         None | Some(Value::Null) => false,
@@ -465,11 +460,7 @@ fn deserialize_json<T>(bytes: &[u8]) -> Result<T, serde_json::Error>
 where
     T: for<'de> Deserialize<'de>,
 {
-    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
-    deserializer.disable_recursion_limit();
-    let value = T::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
-    deserializer.end()?;
-    Ok(value)
+    pi_core::json::deserialize_unbounded_slice(bytes)
 }
 
 struct CancelOnDrop(AbortHandle);

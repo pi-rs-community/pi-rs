@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use pi_plugin::PresentationMode;
 use pi_core::{AssistantMessage, Message, StreamEvent, ToolExecutionMode};
+use pi_plugin::PresentationMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -296,11 +296,12 @@ pub enum JsHostOperation {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod wire_tests {
     use std::sync::Arc;
 
-    use pi_plugin::{AgentHook, PresentationMode};
     use pi_core::{StreamEvent, ToolExecutionMode};
+    use pi_plugin::{AgentHook, PresentationMode};
     use serde_json::json;
 
     use super::{

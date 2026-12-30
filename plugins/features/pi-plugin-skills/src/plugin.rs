@@ -5,12 +5,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use pi_core::{PluginId, xml::escape_xml};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Command, CommandContext,
     CommandError, CommandOutcome, CommandSpec, Plugin, PluginError, RegisterContext,
 };
-use pi_core::{PluginId, xml::escape_xml};
-use serde::Deserialize;
 
 use crate::catalog::{
     FormattedSkillPrompt, SkillActivityObserver, SkillCatalog, SkillDiagnostic, SkillFileReadTool,
@@ -329,14 +328,9 @@ impl Plugin for SkillsPlugin {
             None => self.catalog.skills(),
         };
         if let Some(state) = &event.prompt_state {
-            let mut deserializer = serde_json::Deserializer::from_str(state.options().get());
-            deserializer.disable_recursion_limit();
-            let mut options =
-                serde_json::Value::deserialize(serde_stacker::Deserializer::new(&mut deserializer))
+            let mut options: serde_json::Value =
+                pi_core::json::deserialize_unbounded_str(state.options().get())
                     .map_err(|error| PluginError::Failure(error.to_string()))?;
-            deserializer
-                .end()
-                .map_err(|error| PluginError::Failure(error.to_string()))?;
             if options.get("skills").is_some() {
                 if self.prompt_projector.is_none() {
                     options["skills"] = self.cached_entries_json().clone();
@@ -353,15 +347,21 @@ impl Plugin for SkillsPlugin {
                         obj.remove("skillCatalogRevision");
                     }
                 }
-                let options = Arc::from(
+                let raw_options = Arc::from(
                     serde_json::value::to_raw_value(&options)
                         .map_err(|error| PluginError::Failure(error.to_string()))?,
                 );
+                pi_core::json::drop_json_value(options);
                 return Ok(BeforeAgentStartPatch {
-                    prompt_state: Some(state.with_options(options).map_err(PluginError::Failure)?),
+                    prompt_state: Some(
+                        state
+                            .with_options(raw_options)
+                            .map_err(PluginError::Failure)?,
+                    ),
                     ..Default::default()
                 });
             }
+            pi_core::json::drop_json_value(options);
         }
         let hidden = event
             .prompt_state

@@ -2,8 +2,8 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use pi_core::json::{JsonKind, parse_raw_value};
+use serde::Serialize;
 use serde::de::{MapAccess, SeqAccess, Visitor};
-use serde::{Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 #[derive(Clone, Debug)]
@@ -326,13 +326,8 @@ impl<'de> Visitor<'de> for MembersVisitor {
     }
 }
 pub(crate) fn raw_members(value: &RawValue) -> Result<Vec<(String, Arc<RawValue>)>, WireError> {
-    let mut de = serde_json::Deserializer::from_str(value.get());
-    de.disable_recursion_limit();
-    let values = de
-        .deserialize_map(MembersVisitor)
-        .map_err(|_| WireError::InvalidField("object"))?;
-    de.end().map_err(|_| WireError::InvalidField("object"))?;
-    Ok(values)
+    pi_core::json::deserialize_map_unbounded_str(value.get(), MembersVisitor)
+        .map_err(|_| WireError::InvalidField("object"))
 }
 struct ArrayVisitor;
 impl<'de> Visitor<'de> for ArrayVisitor {
@@ -349,13 +344,8 @@ impl<'de> Visitor<'de> for ArrayVisitor {
     }
 }
 pub(crate) fn raw_array(value: &RawValue) -> Result<Vec<Arc<RawValue>>, WireError> {
-    let mut de = serde_json::Deserializer::from_str(value.get());
-    de.disable_recursion_limit();
-    let values = de
-        .deserialize_seq(ArrayVisitor)
-        .map_err(|_| WireError::InvalidField("array"))?;
-    de.end().map_err(|_| WireError::InvalidField("array"))?;
-    Ok(values)
+    pi_core::json::deserialize_seq_unbounded_str(value.get(), ArrayVisitor)
+        .map_err(|_| WireError::InvalidField("array"))
 }
 
 #[cfg(test)]

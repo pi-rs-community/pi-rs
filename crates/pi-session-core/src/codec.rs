@@ -2105,57 +2105,35 @@ mod tests {
     }
 
     #[test]
-    fn jsonl_codec_enforces_max_json_depth_on_2mib_stack() {
+    fn jsonl_codec_decodes_20k_deep_mutations_on_2mib_stack() {
         std::thread::Builder::new()
-            .name("codec-depth-cap".into())
+            .name("codec-deep-stacker".into())
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
                 let hdr_line = String::from_utf8(encode_header_line(&header()).unwrap()).unwrap();
+                let deep_nested = format!("{}0{}", "[".repeat(20_000), "]".repeat(20_000));
 
-                let valid_nested = format!("{}0{}", "[".repeat(512), "]".repeat(512));
-                let valid_line = format!(
-                    "{{\"kind\":\"entry\",\"id\":\"e1\",\"seq\":1,\"parentId\":null,\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"custom\",\"customType\":\"deep\",\"data\":{valid_nested}}}\n"
+                let custom_line = format!(
+                    "{{\"kind\":\"entry\",\"id\":\"e1\",\"seq\":1,\"parentId\":null,\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"custom\",\"customType\":\"deep\",\"data\":{deep_nested}}}\n"
                 );
                 assert!(
-                    decode_jsonl_bytes(Arc::from(format!("{hdr_line}{valid_line}").into_bytes()))
+                    decode_jsonl_bytes(Arc::from(format!("{hdr_line}{custom_line}").into_bytes()))
                         .is_ok()
                 );
 
-                let valid_fast_msg = format!(
-                    "{{\"kind\":\"entry\",\"id\":\"e2\",\"seq\":1,\"parentId\":null,\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}],\"timestamp\":1,\"extra\":{valid_nested}}}}}\n"
+                let fast_msg = format!(
+                    "{{\"kind\":\"entry\",\"id\":\"e2\",\"seq\":1,\"parentId\":null,\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}],\"timestamp\":1,\"extra\":{deep_nested}}}}}\n"
                 );
-                assert!(try_decode_fast_message_entry(valid_fast_msg.trim_end().as_bytes()).is_some());
+                assert!(try_decode_fast_message_entry(fast_msg.trim_end().as_bytes()).is_some());
                 assert!(
-                    decode_jsonl_bytes(Arc::from(
-                        format!("{hdr_line}{valid_fast_msg}").into_bytes()
-                    ))
-                    .is_ok()
+                    decode_jsonl_bytes(Arc::from(format!("{hdr_line}{fast_msg}").into_bytes()))
+                        .is_ok()
                 );
 
-                let excessive_nested = format!("{}0{}", "[".repeat(2_500), "]".repeat(2_500));
-                let excessive_entry = format!(
-                    "{{\"kind\":\"entry\",\"id\":\"e3\",\"seq\":1,\"parentId\":null,\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"hi\"}}],\"timestamp\":1,\"extra\":{excessive_nested}}}}}\n"
+                let fast_record = format!(
+                    "{{\"kind\":\"record\",\"id\":\"tool-1\",\"seq\":1,\"lane\":\"main\",\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"tool_started\",\"runId\":\"run-1\",\"assistantEntryId\":\"a1\",\"toolIndex\":0,\"toolCallId\":\"c1\",\"toolName\":\"read\",\"effectiveArgs\":{{\"deep\":{deep_nested}}},\"resultEntryId\":\"r1\",\"replay\":\"safe\"}}\n"
                 );
-                assert!(
-                    try_decode_fast_message_entry(excessive_entry.trim_end().as_bytes()).is_none()
-                );
-                assert!(
-                    decode_jsonl_bytes(Arc::from(
-                        format!("{hdr_line}{excessive_entry}").into_bytes()
-                    ))
-                    .is_err()
-                );
-
-                let excessive_record = format!(
-                    "{{\"kind\":\"record\",\"id\":\"tool-1\",\"seq\":1,\"lane\":\"main\",\"timestamp\":\"1970-01-01T00:00:01Z\",\"type\":\"tool_started\",\"runId\":\"run-1\",\"assistantEntryId\":\"a1\",\"toolIndex\":0,\"toolCallId\":\"c1\",\"toolName\":\"read\",\"effectiveArgs\":{excessive_nested},\"resultEntryId\":\"r1\",\"replay\":\"safe\"}}\n"
-                );
-                assert!(try_decode_fast_record(excessive_record.trim_end().as_bytes()).is_none());
-                assert!(
-                    decode_jsonl_bytes(Arc::from(
-                        format!("{hdr_line}{excessive_record}").into_bytes()
-                    ))
-                    .is_err()
-                );
+                assert!(try_decode_fast_record(fast_record.trim_end().as_bytes()).is_some());
             })
             .unwrap()
             .join()
