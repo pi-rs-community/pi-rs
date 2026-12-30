@@ -15,12 +15,12 @@ use crate::{
 use async_stream::try_stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::{
     AbortSignal, ContentBlock, ContentMetadata, Message, ProviderId, ResponseMetadata,
     ResponseMetadataPatch, StopReason, StreamEvent, SystemMessage, TextContent, ThinkingLevel,
     ToolCallId, ToolDeclaration, Usage,
 };
+use pi_plugin::ProviderError;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -32,7 +32,18 @@ use crate::{
 
 pub const PI_MESSAGES_API: &str = "pi-messages";
 
-#[derive(Debug, Clone)]
+struct RedactedHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|key| (key, &"[REDACTED]")))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct PiMessagesConfig {
     pub base_url: String,
     pub api_key: Option<String>,
@@ -40,6 +51,20 @@ pub struct PiMessagesConfig {
     pub provider_name: String,
     pub headers: BTreeMap<String, String>,
     pub default_cache_retention: Option<CacheRetention>,
+}
+
+impl std::fmt::Debug for PiMessagesConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PiMessagesConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("provider_id", &self.provider_id)
+            .field("provider_name", &self.provider_name)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("default_cache_retention", &self.default_cache_retention)
+            .finish()
+    }
 }
 
 impl PiMessagesConfig {

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_plugin::{ProviderError, RegistriesBuilder};
 use pi_core::{AbortHandle, AbortSignal, ModelId, ProviderId, ThinkingLevel};
+use pi_plugin::{ProviderError, RegistriesBuilder};
 use pi_provider_catalog::models::{ModelsPlugin, ModelsPluginOptions};
 use pi_provider_core::{HttpResponse, HttpTransport, TransportError};
 use pi_provider_core::{Provider, ProviderAvailability, ProviderCallContext, ProviderRequest};
@@ -84,7 +84,7 @@ impl Fixture {
         std::fs::write(root.join("provider-header"), "provider-initial\n").unwrap();
         std::fs::write(root.join("model-header"), "model-initial\n").unwrap();
         // The key does not exist yet. Loading and availability checks must not run the helper.
-        let mut options = ModelsPluginOptions::new(path);
+        let mut options = ModelsPluginOptions::for_agent_dir(root);
         if let Some(key) = runtime_key {
             options = options.runtime_api_key("helper-gateway", key);
         }

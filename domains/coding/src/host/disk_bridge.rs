@@ -94,7 +94,9 @@ pub(crate) fn load_provider_catalog_config_with_codex(
     let models_path = config.agent_dir.join("models.json");
     match std::fs::read_to_string(&models_path) {
         Ok(content) => {
-            catalog = catalog.with_models_document(models_path.display().to_string(), content);
+            catalog = catalog
+                .with_models_document(models_path.display().to_string(), content)
+                .with_allow_command_values(true);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -904,21 +906,21 @@ pub(crate) fn load_offline_model_catalog_specs_from_snapshot(
         sink.0.push(Arc::new(models_plugin));
     }
 
-    let frozen =
-        match pi_plugin::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0) {
-            Ok((_, _, frozen)) => frozen,
-            Err(error) => {
-                diagnostics.push(error.to_string());
-                return OfflineModelCatalogSpecs {
-                    default_provider: settings.values.default_provider.clone(),
-                    default_model: settings.values.default_model.clone(),
-                    default_thinking_level,
-                    default_permission_mode,
-                    diagnostics,
-                    ..OfflineModelCatalogSpecs::default()
-                };
-            }
-        };
+    let frozen = match pi_plugin::RegistriesBuilder::new().register_plugin_sets(Vec::new(), sink.0)
+    {
+        Ok((_, _, frozen)) => frozen,
+        Err(error) => {
+            diagnostics.push(error.to_string());
+            return OfflineModelCatalogSpecs {
+                default_provider: settings.values.default_provider.clone(),
+                default_model: settings.values.default_model.clone(),
+                default_thinking_level,
+                default_permission_mode,
+                diagnostics,
+                ..OfflineModelCatalogSpecs::default()
+            };
+        }
+    };
 
     let available = frozen.model_runtime().available_models();
     let scope_patterns = settings.values.enabled_models.clone().unwrap_or_default();

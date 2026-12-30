@@ -27,7 +27,18 @@ const PI_MESSAGES_API: &str = "pi-messages";
 
 type ConfigSamplingParamsByThinkingLevel = BTreeMap<String, BTreeMap<String, Value>>;
 
-#[derive(Debug, Clone)]
+struct RedactedHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|key| (key, &"[REDACTED]")))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct PreparedProvider {
     pub id: ProviderId,
     pub name: Option<String>,
@@ -44,7 +55,31 @@ pub(crate) struct PreparedProvider {
     pub replace_models: bool,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for PreparedProvider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedProvider")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("api", &self.api)
+            .field("oauth_radius", &self.oauth_radius)
+            .field("base_url", &self.base_url)
+            .field("compat", &self.compat)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "runtime_api_key",
+                &self.runtime_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("auth_header", &self.auth_header)
+            .field("models", &self.models)
+            .field("model_overrides", &self.model_overrides)
+            .field("replace_models", &self.replace_models)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct PreparedModel {
     pub kind: ModelType,
     pub output: Vec<ModelInput>,
@@ -56,7 +91,21 @@ pub(crate) struct PreparedModel {
     pub catalog_headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default)]
+impl std::fmt::Debug for PreparedModel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedModel")
+            .field("kind", &self.kind)
+            .field("output", &self.output)
+            .field("id", &self.id)
+            .field("spec", &self.spec)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("catalog_headers", &RedactedHeaders(&self.catalog_headers))
+            .finish()
+    }
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct PreparedOverride {
     pub name: Option<String>,
     pub reasoning: Option<bool>,
@@ -73,6 +122,30 @@ pub(crate) struct PreparedOverride {
     pub compat: Option<Value>,
 }
 
+impl std::fmt::Debug for PreparedOverride {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PreparedOverride")
+            .field("name", &self.name)
+            .field("reasoning", &self.reasoning)
+            .field("thinking_level_map", &self.thinking_level_map)
+            .field("input", &self.input)
+            .field("input_limits", &self.input_limits)
+            .field("prompt_cache", &self.prompt_cache)
+            .field(
+                "sampling_params_by_thinking_level",
+                &self.sampling_params_by_thinking_level,
+            )
+            .field("cost", &self.cost)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .field("sampling_params", &self.sampling_params)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("compat", &self.compat)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PreparedCostOverride {
     pub input: Option<f64>,
@@ -83,7 +156,7 @@ pub(crate) struct PreparedCostOverride {
     pub tiers: Option<Vec<ModelCostTier>>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[derive(Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 struct ModelsFile {
@@ -95,7 +168,7 @@ struct ModelsFile {
     providers: BTreeMap<String, ProviderDefinition>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema, Validate)]
+#[derive(Clone, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 struct ProviderDefinition {
@@ -121,7 +194,7 @@ struct ProviderDefinition {
     model_overrides: BTreeMap<String, ModelOverride>,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema, Validate)]
+#[derive(Clone, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 struct ModelDefinition {
@@ -190,7 +263,7 @@ enum ModelsOAuthConfig {
     Radius,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema, Validate)]
+#[derive(Clone, Default, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 struct ModelOverride {
@@ -2097,5 +2170,45 @@ mod typed_model_tests {
             &BTreeMap::new(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn debug_format_redacts_secrets() {
+        let runtime_keys =
+            BTreeMap::from([(ProviderId::new("custom"), "sk-runtime-secret".to_string())]);
+        let prepared = compile_models_document(
+            "models.json",
+            r#"{
+              "providers": {
+                "custom": {
+                  "baseUrl": "https://gateway.example/v1",
+                  "api": "openai-completions",
+                  "apiKey": "sk-test-secret",
+                  "headers": { "X-Provider-Auth": "provider-header-secret" },
+                  "models": [{
+                    "id": "demo-model",
+                    "headers": { "X-Model-Auth": "model-header-secret" }
+                  }],
+                  "modelOverrides": {
+                    "demo-model": {
+                      "headers": { "X-Override-Auth": "override-header-secret" }
+                    }
+                  }
+                }
+              }
+            }"#,
+            &runtime_keys,
+        )
+        .unwrap();
+        let dbg = format!("{prepared:?}");
+        assert!(dbg.contains("[REDACTED]"), "got: {dbg}");
+        assert!(!dbg.contains("sk-test-secret"), "got: {dbg}");
+        assert!(!dbg.contains("sk-runtime-secret"), "got: {dbg}");
+        assert!(!dbg.contains("provider-header-secret"), "got: {dbg}");
+        assert!(!dbg.contains("model-header-secret"), "got: {dbg}");
+        assert!(!dbg.contains("override-header-secret"), "got: {dbg}");
+        assert!(dbg.contains("X-Provider-Auth"), "got: {dbg}");
+        assert!(dbg.contains("X-Model-Auth"), "got: {dbg}");
+        assert!(dbg.contains("X-Override-Auth"), "got: {dbg}");
     }
 }

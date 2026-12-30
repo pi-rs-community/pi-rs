@@ -7,8 +7,8 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
-use pi_plugin::{ProviderError, RegistriesBuilder};
 use pi_core::{AbortHandle, AbortSignal, AnyModelSpec, ModelCallStopReason, ModelType};
+use pi_plugin::{ProviderError, RegistriesBuilder};
 use pi_provider_catalog::models::{ModelsPlugin, ModelsPluginOptions};
 use pi_provider_core::ProviderCallContext;
 use pi_provider_core::{
@@ -172,7 +172,7 @@ async fn cloudflare_queries_and_requests_use_current_account_without_mutating_th
 async fn queries_check_templates_without_executing_credential_commands() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("must-not-exist");
-    let options = ModelsPluginOptions::new(directory.path().join("models.json"))
+    let options = ModelsPluginOptions::for_agent_dir(directory.path())
         .base_provider_config("command", json!({"api":"typesafe-system-one","baseUrl":"http://fixture.invalid","apiKey":format!("!touch '{}'; printf secret", marker.display()),"models":[{"type":"classifier","id":"judge","headers":{"Authorization":"Bearer request-only-test-secret","X-Command":format!("!touch {}",marker.display())}}]}))
         .base_provider_config("missing-env", json!({"api":"typesafe-system-one","baseUrl":"http://fixture.invalid","apiKey":"$PI_CODEMODE_AVAILABILITY_TEST_UNSET_826147","models":[{"type":"classifier","id":"judge"}]}));
     let transport = Arc::new(Transport::default());

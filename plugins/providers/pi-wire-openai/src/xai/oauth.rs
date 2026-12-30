@@ -14,7 +14,7 @@ const DEFAULT_TOKEN_LIFETIME_SECONDS: u64 = 3_600;
 const REFRESH_SKEW_MS: u64 = 5 * 60 * 1_000;
 const MAX_RESPONSE_BYTES: usize = 256 * 1_024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeviceAuthorization {
     pub device_code: String,
     pub user_code: String,
@@ -24,14 +24,45 @@ pub struct DeviceAuthorization {
     pub expires_in_seconds: u64,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for DeviceAuthorization {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceAuthorization")
+            .field("device_code", &"[REDACTED]")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field(
+                "verification_uri_complete",
+                &self
+                    .verification_uri_complete
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("interval_seconds", &self.interval_seconds)
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct OAuthCredential {
     pub access: String,
     pub refresh: String,
     pub expires: u64,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for OAuthCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthCredential")
+            .field("access", &"[REDACTED]")
+            .field("refresh", &"[REDACTED]")
+            .field("expires", &self.expires)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 struct DeviceCodeResponse {
     device_code: String,
     user_code: String,
@@ -41,7 +72,7 @@ struct DeviceCodeResponse {
     expires_in: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,

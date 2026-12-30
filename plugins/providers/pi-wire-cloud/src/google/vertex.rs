@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use gcp_auth::TokenProvider;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, ModelSpec, PluginId, ProviderId};
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header, post_json_with_provider_hooks,
     read_error_response,
@@ -154,7 +154,18 @@ impl ProviderPlugin for GoogleVertexPlugin {
     }
 }
 
-#[derive(Debug, Clone)]
+pub(crate) struct RedactedHeaders<'a>(pub(crate) &'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|key| (key, &"[REDACTED]")))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct GoogleVertexCompatibleConfig {
     pub provider_id: ProviderId,
     pub base_url: Option<String>,
@@ -165,6 +176,26 @@ pub struct GoogleVertexCompatibleConfig {
     pub application_credentials: Option<PathBuf>,
     pub headers: BTreeMap<String, String>,
     pub allow_adc: bool,
+}
+
+impl std::fmt::Debug for GoogleVertexCompatibleConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GoogleVertexCompatibleConfig")
+            .field("provider_id", &self.provider_id)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("project", &self.project)
+            .field("location", &self.location)
+            .field("application_credentials", &self.application_credentials)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .field("allow_adc", &self.allow_adc)
+            .finish()
+    }
 }
 
 impl GoogleVertexCompatibleConfig {
@@ -1016,5 +1047,22 @@ mod tests {
             capture.body["systemInstruction"]["parts"][0]["text"],
             "system"
         );
+    }
+
+    #[test]
+    fn debug_format_redacts_secrets() {
+        let mut cfg = GoogleVertexCompatibleConfig::with_api_key(
+            "https://aiplatform.googleapis.com",
+            "sk-test-secret",
+        )
+        .access_token("ya29.vertex-access-secret");
+        cfg.headers
+            .insert("Authorization".into(), "Bearer vertex-header-secret".into());
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"), "got: {dbg}");
+        assert!(!dbg.contains("sk-test-secret"), "got: {dbg}");
+        assert!(!dbg.contains("ya29.vertex-access-secret"), "got: {dbg}");
+        assert!(!dbg.contains("vertex-header-secret"), "got: {dbg}");
+        assert!(dbg.contains("Authorization"), "got: {dbg}");
     }
 }

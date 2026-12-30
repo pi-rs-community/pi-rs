@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use pi_plugin::{AgentPluginContext, BeforeAgentStartEvent};
 use pi_core::{
     glob_overrides::{GlobOverrideMatcher, normalize_lexical},
     path::absolute_from_current_dir as absolute,
     xml::escape_xml,
 };
+use pi_plugin::{AgentPluginContext, BeforeAgentStartEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::frontmatter::{ParsedSkillDocument, load_skill_body, load_skill_metadata_with_stamp};
@@ -228,12 +228,8 @@ pub struct SkillLoaderOptions {
     /// Includes project roots, agent-dir skills, and the user `~/.agents/skills` root.
     pub include_defaults: bool,
     pub enable_commands: bool,
-    #[serde(default = "default_project_trusted")]
+    #[serde(default)]
     pub project_trusted: bool,
-}
-
-fn default_project_trusted() -> bool {
-    true
 }
 
 impl SkillLoaderOptions {
@@ -249,8 +245,13 @@ impl SkillLoaderOptions {
             fallback_paths: Vec::new(),
             include_defaults: true,
             enable_commands: true,
-            project_trusted: true,
+            project_trusted: false,
         }
+    }
+
+    pub fn with_project_trusted(mut self, project_trusted: bool) -> Self {
+        self.project_trusted = project_trusted;
+        self
     }
 }
 

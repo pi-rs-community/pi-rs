@@ -7,7 +7,18 @@ use serde_json::value::RawValue;
 
 use super::auth_source::{OAuthRefreshFuture, needs_oauth_refresh};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+struct RedactedMapKeys<'a, V>(&'a BTreeMap<String, V>);
+
+impl<V> std::fmt::Debug for RedactedMapKeys<'_, V> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|key| (key, &"[REDACTED]")))
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StoredCredential {
     ApiKey {
@@ -25,6 +36,26 @@ pub enum StoredCredential {
         #[serde(flatten)]
         extra: BTreeMap<String, serde_json::Value>,
     },
+}
+
+impl std::fmt::Debug for StoredCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApiKey { key, env, extra } => formatter
+                .debug_struct("StoredCredential::ApiKey")
+                .field("key", &key.as_ref().map(|_| "[REDACTED]"))
+                .field("env", &RedactedMapKeys(env))
+                .field("extra", &RedactedMapKeys(extra))
+                .finish(),
+            Self::Oauth { expires, extra, .. } => formatter
+                .debug_struct("StoredCredential::Oauth")
+                .field("access", &"[REDACTED]")
+                .field("refresh", &"[REDACTED]")
+                .field("expires", expires)
+                .field("extra", &RedactedMapKeys(extra))
+                .finish(),
+        }
+    }
 }
 
 impl StoredCredential {
@@ -401,6 +432,36 @@ mod tests {
             a_calls.load(Ordering::SeqCst),
             1,
             "same provider must refresh once"
+        );
+    }
+
+    #[test]
+    fn debug_format_redacts_secrets() {
+        let mut api_cred = StoredCredential::api_key("sk-test-secret");
+        if let StoredCredential::ApiKey { env, extra, .. } = &mut api_cred {
+            env.insert(
+                "GOOGLE_CLOUD_ACCESS_TOKEN".into(),
+                "ya29.secret-env-token".into(),
+            );
+            extra.insert(
+                "sessionToken".into(),
+                serde_json::Value::String("extra-secret-token".into()),
+            );
+        }
+        let api_dbg = format!("{api_cred:?}");
+        assert!(api_dbg.contains("[REDACTED]"), "got: {api_dbg}");
+        assert!(!api_dbg.contains("sk-test-secret"), "got: {api_dbg}");
+        assert!(!api_dbg.contains("ya29.secret-env-token"), "got: {api_dbg}");
+        assert!(!api_dbg.contains("extra-secret-token"), "got: {api_dbg}");
+        assert!(api_dbg.contains("GOOGLE_CLOUD_ACCESS_TOKEN"));
+
+        let oauth_cred = StoredCredential::oauth("sk-test-secret", "refresh-test-secret", 12345.0);
+        let oauth_dbg = format!("{oauth_cred:?}");
+        assert!(oauth_dbg.contains("[REDACTED]"), "got: {oauth_dbg}");
+        assert!(!oauth_dbg.contains("sk-test-secret"), "got: {oauth_dbg}");
+        assert!(
+            !oauth_dbg.contains("refresh-test-secret"),
+            "got: {oauth_dbg}"
         );
     }
 }

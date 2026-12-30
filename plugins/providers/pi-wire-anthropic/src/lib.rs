@@ -5,8 +5,8 @@ mod oauth;
 mod threads;
 
 pub use oauth::{
-    OAuthCredential, OAuthStart, complete_oauth, complete_oauth_with_transport, refresh,
-    refresh_with_transport, start_oauth,
+    AnthropicOAuthToken, OAuthCredential, OAuthStart, complete_oauth,
+    complete_oauth_with_transport, refresh, refresh_with_transport, start_oauth,
 };
 pub use threads::{
     AnthropicRuntimeScope, clear_message_thread_state, clear_scoped_message_thread_state,
@@ -20,8 +20,8 @@ use messages::{
     AnthropicMode, AnthropicSessionAffinityFormat, AnthropicStreamOptions, build_request_with_env,
     compatibility_with_base_url, stream_with_options,
 };
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, Environment, ModelSpec, PluginId, ProviderId, ThinkingLevel};
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     CacheRetention, Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
     ProviderRegisterContext, ProviderRequest, ProviderStream,
@@ -70,12 +70,35 @@ enum AnthropicCredential {
     ClaudeCodeOAuth(String),
 }
 
-#[derive(Debug, Clone)]
+struct RedactedHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|key| (key, &"[REDACTED]")))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct AnthropicCompatibleConfig {
     pub provider_id: ProviderId,
     pub base_url: String,
     pub api_key: Option<String>,
     pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for AnthropicCompatibleConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AnthropicCompatibleConfig")
+            .field("provider_id", &self.provider_id)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("headers", &RedactedHeaders(&self.headers))
+            .finish()
+    }
 }
 
 impl AnthropicCompatibleConfig {

@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header, read_error_response,
 };
@@ -150,7 +150,18 @@ impl ProviderPlugin for AmazonBedrockPlugin {
     }
 }
 
-#[derive(Debug, Clone)]
+struct RedactedHeaders<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|key| (key, &"[REDACTED]")))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct BedrockConfig {
     pub provider_id: ProviderId,
     pub base_url: Option<String>,
@@ -159,6 +170,24 @@ pub struct BedrockConfig {
     pub skip_auth: bool,
     pub credential_settings: AwsCredentialSettings,
     pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for BedrockConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BedrockConfig")
+            .field("provider_id", &self.provider_id)
+            .field("base_url", &self.base_url)
+            .field("region", &self.region)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("skip_auth", &self.skip_auth)
+            .field("credential_settings", &self.credential_settings)
+            .field("headers", &RedactedHeaders(&self.headers))
+            .finish()
+    }
 }
 
 impl BedrockConfig {

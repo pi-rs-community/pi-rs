@@ -14,7 +14,7 @@ const DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
 const TIMEOUT_SECONDS: u64 = 15 * 60;
 const MAX_RESPONSE_BYTES: usize = 256 * 1_024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeviceAuthorization {
     pub device_auth_id: String,
     pub user_code: String,
@@ -23,14 +23,38 @@ pub struct DeviceAuthorization {
     pub expires_in_seconds: u64,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for DeviceAuthorization {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceAuthorization")
+            .field("device_auth_id", &"[REDACTED]")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("interval_seconds", &self.interval_seconds)
+            .field("expires_in_seconds", &self.expires_in_seconds)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct OAuthCredential {
     pub access: String,
     pub refresh: String,
     pub expires: u64,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for OAuthCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthCredential")
+            .field("access", &"[REDACTED]")
+            .field("refresh", &"[REDACTED]")
+            .field("expires", &self.expires)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 struct DeviceResponse {
     device_auth_id: String,
     user_code: String,
@@ -38,13 +62,13 @@ struct DeviceResponse {
     interval: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct DeviceTokenResponse {
     authorization_code: String,
     code_verifier: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub(crate) struct TokenResponse {
     pub(crate) access_token: String,
     pub(crate) refresh_token: String,

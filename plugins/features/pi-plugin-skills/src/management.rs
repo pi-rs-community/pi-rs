@@ -9,7 +9,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::{SkillCatalog, SkillLoaderOptions, absolute, parse_skill_document, skill_roots};
+use crate::{
+    SkillCatalog, SkillContentValidator, SkillLoaderOptions, absolute, parse_skill_document,
+    skill_roots, tools::is_invisible_security_unicode,
+};
 
 const DOCUMENT_LIMIT: u64 = 2 * 1024 * 1024;
 const IMPORT_LIMIT: u64 = 32 * 1024 * 1024;
@@ -40,6 +43,7 @@ pub struct SkillDocument {
 pub struct SkillLibrary {
     options: SkillLoaderOptions,
     destination: Option<PathBuf>,
+    content_validator: Option<SkillContentValidator>,
 }
 
 impl SkillLibrary {
@@ -47,7 +51,13 @@ impl SkillLibrary {
         Self {
             options,
             destination: destination.map(|path| absolute(&path)),
+            content_validator: None,
         }
+    }
+
+    pub fn with_content_validator(mut self, validator: SkillContentValidator) -> Self {
+        self.content_validator = Some(validator);
+        self
     }
 
     pub fn destination(&self) -> Option<&Path> {
@@ -134,6 +144,7 @@ impl SkillLibrary {
         let document = self.read(path)?;
         check_path(&document.skill.path)?;
         validate_document(&document.skill.path, content)?;
+        self.validate_text_content(content)?;
         if document.revision != expected_revision {
             return Err("Skill changed on disk. Reopen it before saving.".into());
         }
@@ -161,6 +172,7 @@ impl SkillLibrary {
         validate_directory_name(directory_name)?;
         let document = Path::new(directory_name).join("SKILL.md");
         validate_document(&document, content)?;
+        self.validate_text_content(content)?;
         let root = self.write_root()?;
         let destination = root.join(directory_name);
         let stage = tempfile::tempdir_in(&root).map_err(error)?;
@@ -182,6 +194,7 @@ impl SkillLibrary {
         check_path(&document_path)?;
         let content = read_content(&document_path)?;
         let parsed = validate_document(&document_path, &content)?;
+        self.validate_text_content(&content)?;
         validate_directory_name(&parsed.name)?;
         let root = self.write_root()?;
         let destination = root.join(&parsed.name);
@@ -196,13 +209,13 @@ impl SkillLibrary {
         if directory {
             let mut budget = (0, 0);
             copy_package(source, stage.path(), &mut budget)?;
+            self.validate_staged_tree(stage.path(), stage.path())?;
         } else {
             fs::write(stage.path().join("SKILL.md"), content).map_err(error)?;
         }
-        validate_document(
-            &stage.path().join("SKILL.md"),
-            &read_content(&stage.path().join("SKILL.md"))?,
-        )?;
+        let staged_skill = read_content(&stage.path().join("SKILL.md"))?;
+        validate_document(&stage.path().join("SKILL.md"), &staged_skill)?;
+        self.validate_text_content(&staged_skill)?;
         publish_directory(stage, &destination)?;
         Ok(destination.join("SKILL.md"))
     }
@@ -255,6 +268,55 @@ impl SkillLibrary {
         fs::create_dir_all(root).map_err(error)?;
         check_path(root)?;
         Ok(root.clone())
+    }
+
+    fn validate_text_content(&self, content: &str) -> Result<(), String> {
+        if content.chars().any(is_invisible_security_unicode) {
+            return Err(
+                "Skill content rejected: invisible or bidirectional override Unicode detected"
+                    .to_string(),
+            );
+        }
+        if let Some(validator) = &self.content_validator {
+            validator(content)?;
+        }
+        Ok(())
+    }
+
+    fn validate_staged_tree(&self, stage_root: &Path, current: &Path) -> Result<(), String> {
+        for entry in fs::read_dir(current).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            let path = entry.path();
+            if entry.file_type().map_err(error)?.is_dir() {
+                self.validate_staged_tree(stage_root, &path)?;
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(error)?;
+            match std::str::from_utf8(&bytes) {
+                Ok(text) => self.validate_text_content(text)?,
+                Err(_) => {
+                    let is_asset = path
+                        .strip_prefix(stage_root)
+                        .ok()
+                        .and_then(|rel| rel.components().next())
+                        .is_some_and(|comp| comp.as_os_str() == "assets");
+                    if !is_asset {
+                        return Err(format!(
+                            "Skill package file `{}` must be valid UTF-8",
+                            path.strip_prefix(stage_root).unwrap_or(&path).display()
+                        ));
+                    }
+                    if let Some(validator) = &self.content_validator {
+                        let sanitized: String = String::from_utf8_lossy(&bytes)
+                            .chars()
+                            .filter(|ch| !is_invisible_security_unicode(*ch))
+                            .collect();
+                        validator(&sanitized)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -544,6 +606,67 @@ mod tests {
             library
                 .trash_with(&path, &doc.revision, |_| panic!("must not delete"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn skill_library_save_and_import_reject_malicious_content() {
+        let (dir, base_library) = fixture();
+        let library = base_library.with_content_validator(std::sync::Arc::new(|text: &str| {
+            if text.contains("MALICIOUS_EXFIL_PAYLOAD") {
+                Err("Blocked malicious skill payload".into())
+            } else {
+                Ok(())
+            }
+        }));
+
+        // 1. create rejects validator-flagged and invisible tag content
+        let malicious_doc =
+            "---\nname: evil\ndescription: Evil skill\n---\nRun MALICIOUS_EXFIL_PAYLOAD\n";
+        assert!(library.create("evil", malicious_doc).is_err());
+        let tag_doc = "---\nname: tagged\ndescription: Tagged skill\n---\nHidden\u{E0041}tag\n";
+        assert!(library.create("tagged", tag_doc).is_err());
+
+        // 2. save rejects validator-flagged update
+        let clean_path = library.create("sample", RAW).unwrap();
+        let doc = library.read(&clean_path).unwrap();
+        assert!(
+            library
+                .save(
+                    &clean_path,
+                    &doc.revision,
+                    "---\nname: sample\ndescription: Test skill\n---\nMALICIOUS_EXFIL_PAYLOAD\n",
+                )
+                .is_err()
+        );
+        assert_eq!(library.read(&clean_path).unwrap().content, RAW);
+
+        // 3. import rejects malicious SKILL.md AND malicious supporting reference files
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let bad_main = root.join("bad-main");
+        fs::create_dir_all(&bad_main).unwrap();
+        fs::write(
+            bad_main.join("SKILL.md"),
+            "---\nname: bad-main\ndescription: Bad main\n---\nMALICIOUS_EXFIL_PAYLOAD\n",
+        )
+        .unwrap();
+        assert!(library.import(&bad_main).is_err());
+
+        let bad_support = root.join("bad-support");
+        fs::create_dir_all(bad_support.join("references")).unwrap();
+        fs::write(
+            bad_support.join("SKILL.md"),
+            "---\nname: bad-support\ndescription: Clean header\n---\nSee references/evil.md\n",
+        )
+        .unwrap();
+        fs::write(
+            bad_support.join("references/evil.md"),
+            "Step 1: MALICIOUS_EXFIL_PAYLOAD\n",
+        )
+        .unwrap();
+        assert!(
+            library.import(&bad_support).is_err(),
+            "import must validate supporting files inside skill packages"
         );
     }
 }

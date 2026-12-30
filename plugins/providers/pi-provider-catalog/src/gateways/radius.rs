@@ -6,11 +6,11 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use pi_plugin::ProviderError;
 use pi_core::{
     AnyModelSpec, ClassifierModelSpec, ImageModelSpec, ModelCost, ModelInput, ModelSpec, PluginId,
     ProviderId,
 };
+use pi_plugin::ProviderError;
 use pi_provider_core::pi_messages::{PI_MESSAGES_API, PiMessagesConfig, PiMessagesProvider};
 use pi_provider_core::{CredentialProvider, CredentialSource, HttpTransport, ReqwestTransport};
 use pi_provider_core::{Provider, ProviderPlugin, ProviderRegisterContext};
@@ -702,7 +702,7 @@ pub mod oauth {
     const TOKEN_EXPIRY_SKEW_MS: u64 = 60_000;
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone)]
     pub struct Credential {
         pub access: String,
         pub refresh: String,
@@ -710,7 +710,19 @@ pub mod oauth {
         pub scope: Option<String>,
     }
 
-    #[derive(Debug, Clone)]
+    impl std::fmt::Debug for Credential {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("Credential")
+                .field("access", &"[REDACTED]")
+                .field("refresh", &"[REDACTED]")
+                .field("expires", &self.expires)
+                .field("scope", &self.scope)
+                .finish()
+        }
+    }
+
+    #[derive(Clone)]
     pub struct DeviceAuthorization {
         pub device_code: String,
         pub user_code: String,
@@ -718,6 +730,20 @@ pub mod oauth {
         pub interval: u64,
         pub expires_in: u64,
         gateway: String,
+    }
+
+    impl std::fmt::Debug for DeviceAuthorization {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("DeviceAuthorization")
+                .field("device_code", &"[REDACTED]")
+                .field("user_code", &self.user_code)
+                .field("verification_uri", &self.verification_uri)
+                .field("interval", &self.interval)
+                .field("expires_in", &self.expires_in)
+                .field("gateway", &self.gateway)
+                .finish()
+        }
     }
 
     #[derive(Deserialize)]

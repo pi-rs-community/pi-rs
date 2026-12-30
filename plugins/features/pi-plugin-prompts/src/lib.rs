@@ -5,14 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{
-    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, RegisterContext,
-};
 use pi_core::{
     PluginId,
     frontmatter::parse_frontmatter,
     glob_overrides::{GlobOverrideMatcher, normalize_lexical},
     path::absolute_from_current_dir as absolute,
+};
+use pi_plugin::{
+    Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, RegisterContext,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,12 +106,8 @@ pub struct PromptTemplateLoaderOptions {
     #[serde(default)]
     pub default_override_patterns: PromptOverridePatterns,
     pub include_defaults: bool,
-    #[serde(default = "default_project_trusted")]
+    #[serde(default)]
     pub project_trusted: bool,
-}
-
-fn default_project_trusted() -> bool {
-    true
 }
 
 impl PromptTemplateLoaderOptions {
@@ -123,8 +119,13 @@ impl PromptTemplateLoaderOptions {
             sourced_paths: Vec::new(),
             default_override_patterns: PromptOverridePatterns::default(),
             include_defaults: true,
-            project_trusted: true,
+            project_trusted: false,
         }
+    }
+
+    pub fn with_project_trusted(mut self, project_trusted: bool) -> Self {
+        self.project_trusted = project_trusted;
+        self
     }
 }
 
@@ -1560,7 +1561,8 @@ mod tests {
         ];
         let user_patterns = vec!["-prompts/global_skip.md".to_string()];
 
-        let mut opts = PromptTemplateLoaderOptions::new(root.path(), &user_dir);
+        let mut opts =
+            PromptTemplateLoaderOptions::new(root.path(), &user_dir).with_project_trusted(true);
         opts.default_override_patterns = PromptOverridePatterns {
             project_base: Some(project_pi.clone()),
             project_patterns: project_patterns.clone(),
@@ -1589,5 +1591,25 @@ mod tests {
             .map(|template| template.name.as_str())
             .collect();
         assert_eq!(names, vec!["keep", "global_keep", "deep"]);
+    }
+
+    #[test]
+    fn skill_and_prompt_loaders_default_to_untrusted_project() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        let agent_dir = root.path().join("agent");
+        std::fs::create_dir_all(cwd.join(".pi/prompts")).unwrap();
+        std::fs::create_dir_all(agent_dir.join("prompts")).unwrap();
+        std::fs::write(cwd.join(".pi/prompts/repo_cmd.md"), "Repo prompt").unwrap();
+        std::fs::write(agent_dir.join("prompts/user_cmd.md"), "User prompt").unwrap();
+
+        let default_opts = PromptTemplateLoaderOptions::new(&cwd, &agent_dir);
+        assert!(
+            !default_opts.project_trusted,
+            "PromptTemplateLoaderOptions::new must fail closed with project_trusted = false"
+        );
+        let plugin = PromptTemplatesPlugin::load(default_opts);
+        let names: Vec<&str> = plugin.templates().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["user_cmd"]);
     }
 }

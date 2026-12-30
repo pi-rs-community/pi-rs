@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pi_plugin::ProviderError;
 use pi_core::AbortSignal;
+use pi_plugin::ProviderError;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
@@ -13,11 +13,33 @@ use crate::bedrock::sigv4::AwsCredentials;
 const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 
-#[derive(Debug, Clone)]
+struct RedactedEnvMap<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedEnvMap<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_map()
+            .entries(self.0.keys().map(|key| (key, &"[REDACTED]")))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct AwsCredentialSettings {
     pub values: BTreeMap<String, String>,
     pub prefer_profile: bool,
     pub allow_default_files: bool,
+}
+
+impl std::fmt::Debug for AwsCredentialSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AwsCredentialSettings")
+            .field("values", &RedactedEnvMap(&self.values))
+            .field("prefer_profile", &self.prefer_profile)
+            .field("allow_default_files", &self.allow_default_files)
+            .finish()
+    }
 }
 
 impl AwsCredentialSettings {

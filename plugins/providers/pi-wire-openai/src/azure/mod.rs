@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::responses;
 use async_trait::async_trait;
-use pi_plugin::ProviderError;
 use pi_core::{AbortSignal, PluginId, ProviderId};
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     HttpTransport, ReqwestTransport, TransportError, insert_header, post_json_with_provider_hooks,
     read_error_response,
@@ -23,8 +23,8 @@ use pi_provider_core::{
 mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -237,7 +237,7 @@ fn credential_provider(
     ))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AzureOpenAiResponsesConfig {
     pub provider_id: ProviderId,
     pub base_url: Option<String>,
@@ -245,6 +245,20 @@ pub struct AzureOpenAiResponsesConfig {
     pub api_version: String,
     pub deployment_names: BTreeMap<String, String>,
     pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for AzureOpenAiResponsesConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AzureOpenAiResponsesConfig")
+            .field("provider_id", &self.provider_id)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_version", &self.api_version)
+            .field("deployment_names", &self.deployment_names)
+            .field("headers", &crate::config::RedactedHeaders(&self.headers))
+            .finish()
+    }
 }
 
 impl AzureOpenAiResponsesConfig {
@@ -954,5 +968,18 @@ mod tests {
             .unwrap(),
             "https://demo.openai.azure.com/openai/v1/responses?api-version=v1"
         );
+    }
+
+    #[test]
+    fn debug_format_redacts_secrets() {
+        let mut cfg =
+            AzureOpenAiResponsesConfig::new("https://demo.openai.azure.com", "sk-test-secret");
+        cfg.headers
+            .insert("api-key".into(), "azure-header-secret".into());
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"), "got: {dbg}");
+        assert!(!dbg.contains("sk-test-secret"), "got: {dbg}");
+        assert!(!dbg.contains("azure-header-secret"), "got: {dbg}");
+        assert!(dbg.contains("api-key"), "got: {dbg}");
     }
 }

@@ -355,9 +355,9 @@ pub fn open_browser(url: &str) -> Result<(), String> {
 
 pub fn provider_catalog(agent_dir: &Path) -> Result<Vec<String>, String> {
     let mut providers = crate::auth_catalog_builtin_provider_ids();
-    let models_path = agent_dir.join("models.json");
-    let configured = crate::ModelsPlugin::load(crate::ModelsPluginOptions::new(&models_path))
-        .map_err(|error| error.to_string())?;
+    let configured =
+        crate::ModelsPlugin::load(crate::ModelsPluginOptions::for_agent_dir(agent_dir))
+            .map_err(|error| error.to_string())?;
     providers.extend(
         configured
             .provider_ids()

@@ -17,12 +17,12 @@ use std::sync::Arc;
 use async_stream::stream;
 use async_trait::async_trait;
 use futures::StreamExt;
-use pi_plugin::ProviderError;
 use pi_core::time::unix_timestamp_ms as now_ms;
 use pi_core::{
     AbortSignal, ContentBlock, Message, PluginId, ProviderId, ResponseMetadata,
     ResponseMetadataPatch, StopReason, StreamEvent, ThinkingLevel, ToolCallId, Usage,
 };
+use pi_plugin::ProviderError;
 use pi_provider_core::{
     HttpBodyStream, HttpTransport, ReqwestTransport, SseDecoder, TransformTarget, TransportError,
     insert_header, post_json_with_provider_hooks, read_error_response, transform_messages,
@@ -37,8 +37,8 @@ use serde_json::{Value, json, value::RawValue};
 mod raw_payload_adapter {
     use std::sync::Arc;
 
-    use pi_plugin::ProviderError;
     use pi_core::json::parse_raw_value;
+    use pi_plugin::ProviderError;
     use serde_json::value::RawValue;
 
     pub(super) fn build_request(encoded: Vec<u8>) -> Result<Arc<RawValue>, ProviderError> {
@@ -134,12 +134,24 @@ impl ProviderPlugin for GooglePlugin {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GoogleCompatibleConfig {
     pub provider_id: ProviderId,
     pub base_url: String,
     pub api_key: Option<String>,
     pub headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for GoogleCompatibleConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GoogleCompatibleConfig")
+            .field("provider_id", &self.provider_id)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("headers", &vertex::RedactedHeaders(&self.headers))
+            .finish()
+    }
 }
 
 impl GoogleCompatibleConfig {

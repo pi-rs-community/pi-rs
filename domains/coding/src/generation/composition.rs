@@ -33,11 +33,11 @@ use pi_plugin_codemode::{CodemodeMode, CodemodeOptions, ConfiguredCodemodePlugin
 #[cfg(feature = "ratatui")]
 use pi_plugin_manager::loader::NativePluginDescriptor;
 use pi_plugin_manager::loader::NativePlugins;
+use pi_plugin_memory::hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_memory::{
     HERMES_MEMORY_PROVIDER_ID, MemorySecurityScanner, WIKI_MEMORY_PROVIDER_ID,
     WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryPlugin, WikiMemoryStore, load_memory_profile,
 };
-use pi_plugin_memory::hermes::{HermesMemoryPlugin, managed_skill_roots};
 use pi_plugin_session_search::SessionSearchPlugin;
 use pi_plugin_session_transfer::SessionTransferPlugin;
 use pi_plugin_tool_search::ToolSearchPlugin;
@@ -1093,9 +1093,9 @@ pub(crate) fn build_prompt_template_loader_options(
     settings: &GenerationSettings,
     project_trusted: bool,
 ) -> PromptTemplateLoaderOptions {
-    let mut options = PromptTemplateLoaderOptions::new(&config.cwd, &config.agent_dir);
+    let mut options = PromptTemplateLoaderOptions::new(&config.cwd, &config.agent_dir)
+        .with_project_trusted(project_trusted);
     options.include_defaults = false;
-    options.project_trusted = project_trusted;
 
     // 1. Explicit CLI `-e` package prompts survive `--no-prompt-templates`.
     for resource in settings
@@ -1276,8 +1276,12 @@ fn package_prompt_entry(
         ),
     };
     let origin = match resource.origin {
-        pi_js_plugin::package_manager::ResolvedResourceOrigin::Package => CommandSourceOrigin::Package,
-        pi_js_plugin::package_manager::ResolvedResourceOrigin::TopLevel => CommandSourceOrigin::TopLevel,
+        pi_js_plugin::package_manager::ResolvedResourceOrigin::Package => {
+            CommandSourceOrigin::Package
+        }
+        pi_js_plugin::package_manager::ResolvedResourceOrigin::TopLevel => {
+            CommandSourceOrigin::TopLevel
+        }
     };
     PromptPathEntry::new(&resource.path, kind).with_source_info(CommandSourceInfo {
         path: String::new(),

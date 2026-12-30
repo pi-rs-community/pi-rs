@@ -7,12 +7,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_core::{ContentBlock, TextContent, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{
     FrameStyle, Presentation, PresentationDensity, PresentationIconSet, SemanticColor, StatusIcon,
     StyleColor, Tool, ToolContext, ToolError, ToolPresentationContext, ToolPresenter,
     ToolUpdateSink, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
-use pi_core::{ContentBlock, TextContent, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde_json::{Value, json, value::RawValue};
 
 use crate::catalog::{SkillActivityObserver, SkillCatalog, SkillInfo, SkillOrigin};
@@ -654,17 +654,7 @@ impl SkillManageTool {
         if content.len() > MAX_SKILL_DOCUMENT_BYTES {
             return Err("Skill document exceeds 2 MiB limit".to_string());
         }
-        if content.chars().any(|ch| {
-            matches!(
-                ch,
-                '\u{200b}'
-                    | '\u{200c}'
-                    | '\u{200d}'
-                    | '\u{2060}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )
-        }) {
+        if content.chars().any(is_invisible_security_unicode) {
             return Err(
                 "Skill content rejected: invisible or bidirectional override Unicode detected"
                     .to_string(),
@@ -675,6 +665,22 @@ impl SkillManageTool {
         }
         Ok(())
     }
+}
+
+#[inline]
+pub(crate) fn is_invisible_security_unicode(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200D}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2062}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 fn validate_slug(name: &str) -> Result<(), String> {

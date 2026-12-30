@@ -27,6 +27,7 @@ pub struct ProviderCatalogConfig {
     inline_store: Option<CredentialStore>,
     pub models_document: Option<(String, String)>,
     pub models_read_error: Option<String>,
+    pub allow_command_values: bool,
     pub primary_provider: String,
     pub primary_base_url: String,
     pub primary_api_key: Option<String>,
@@ -54,6 +55,7 @@ impl std::fmt::Debug for ProviderCatalogConfig {
                 "models_source",
                 &self.models_document.as_ref().map(|(source, _)| source),
             )
+            .field("allow_command_values", &self.allow_command_values)
             .field(
                 "provider_model_configs",
                 &self.provider_model_configs.keys().collect::<Vec<_>>(),
@@ -80,6 +82,7 @@ impl ProviderCatalogConfig {
             inline_store: None,
             models_document: None,
             models_read_error: None,
+            allow_command_values: false,
             primary_provider: DEFAULT_PRIMARY_PROVIDER.to_owned(),
             primary_base_url: DEFAULT_PRIMARY_BASE_URL.to_owned(),
             primary_api_key: None,
@@ -141,6 +144,12 @@ impl ProviderCatalogConfig {
         content: impl Into<String>,
     ) -> Self {
         self.models_document = Some((source_label.into(), content.into()));
+        self
+    }
+
+    /// Explicitly gates `!command` credential/header values for user-scoped `<agent_dir>/models.json`.
+    pub fn with_allow_command_values(mut self, allow: bool) -> Self {
+        self.allow_command_values = allow;
         self
     }
 

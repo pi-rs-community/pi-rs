@@ -18,11 +18,22 @@ const MAX_REQUEST_BYTES: usize = 16 * 1_024;
 const MAX_RESPONSE_BYTES: usize = 256 * 1_024;
 const PERMANENT_EXPIRY_MS: u64 = 9_007_199_254_740_991;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuthCredential {
     pub access: String,
     pub refresh: String,
     pub expires: u64,
+}
+
+impl std::fmt::Debug for OAuthCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthCredential")
+            .field("access", &"[REDACTED]")
+            .field("refresh", &"[REDACTED]")
+            .field("expires", &self.expires)
+            .finish()
+    }
 }
 
 pub struct OAuthLogin {
@@ -33,7 +44,7 @@ pub struct OAuthLogin {
     listener: TcpListener,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct KeyResponse {
     key: String,
 }

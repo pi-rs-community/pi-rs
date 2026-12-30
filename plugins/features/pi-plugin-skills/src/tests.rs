@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_agent::PiRuntime;
-use pi_plugin::{AgentPluginContext, BeforeAgentStartEvent, CommandOutcome, Plugin};
 use pi_core::{AbortHandle, ModelId, PluginId, ProviderId, RunId};
+use pi_plugin::{AgentPluginContext, BeforeAgentStartEvent, CommandOutcome, Plugin};
 use pi_test_support::ScriptedProviderPlugin;
 
 use crate::plugin::render_skill_invocation;
@@ -836,7 +836,7 @@ fn ignore_files_agents_mode_override_patterns_and_missing_cli_paths() {
     std::fs::write(&non_md, "not markdown").unwrap();
     let missing = directory.path().join("does-not-exist");
 
-    let mut options = SkillLoaderOptions::new(&cwd, &agent_dir);
+    let mut options = SkillLoaderOptions::new(&cwd, &agent_dir).with_project_trusted(true);
     options.default_override_patterns = SkillOverridePatterns {
         project_base: Some(cwd.join(".pi")),
         project_patterns: vec!["-skills/drop".into()],
@@ -1038,7 +1038,8 @@ fn trusted_projects_search_ancestor_agents_skills_to_git_root() {
     )
     .unwrap();
 
-    let plugin = SkillsPlugin::load(SkillLoaderOptions::new(&cwd, &agent_dir));
+    let plugin =
+        SkillsPlugin::load(SkillLoaderOptions::new(&cwd, &agent_dir).with_project_trusted(true));
 
     assert!(plugin.skills().iter().any(|skill| skill.name == "shared"));
 }
@@ -1128,7 +1129,8 @@ fn default_skills_loader_stays_domain_neutral_without_custom_repo_roots() {
     )
     .unwrap();
 
-    let plugin = SkillsPlugin::load(SkillLoaderOptions::new(&cwd, &agent_dir));
+    let plugin =
+        SkillsPlugin::load(SkillLoaderOptions::new(&cwd, &agent_dir).with_project_trusted(true));
     assert!(!plugin.skills().iter().any(|skill| skill.name == "release"));
 }
 
@@ -1713,4 +1715,35 @@ fn load_with_watched_paths_discovers_parallel_catalog_deterministically_and_capt
             path.display()
         );
     }
+}
+
+#[test]
+fn skill_and_prompt_loaders_default_to_untrusted_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path().join("project");
+    let agent_dir = directory.path().join("agent");
+    std::fs::create_dir_all(cwd.join(".pi/skills/repo-skill")).unwrap();
+    std::fs::create_dir_all(agent_dir.join("skills/user-skill")).unwrap();
+    std::fs::write(
+        cwd.join(".pi/skills/repo-skill/SKILL.md"),
+        "---\nname: repo-skill\ndescription: Untrusted repo skill\n---\nbody",
+    )
+    .unwrap();
+    std::fs::write(
+        agent_dir.join("skills/user-skill/SKILL.md"),
+        "---\nname: user-skill\ndescription: Trusted user skill\n---\nbody",
+    )
+    .unwrap();
+
+    let default_options = SkillLoaderOptions::new(&cwd, &agent_dir);
+    assert!(
+        !default_options.project_trusted,
+        "SkillLoaderOptions::new must fail closed with project_trusted = false"
+    );
+    let catalog = SkillCatalog::load(&default_options);
+    assert!(
+        !catalog.skills().iter().any(|s| s.name == "repo-skill"),
+        "default SkillLoaderOptions must not load project .pi/skills without explicit trust"
+    );
+    assert!(catalog.skills().iter().any(|s| s.name == "user-skill"));
 }

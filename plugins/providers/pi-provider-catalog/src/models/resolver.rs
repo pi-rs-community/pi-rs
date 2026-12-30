@@ -15,14 +15,31 @@ pub(crate) enum ResolveError {
 
 /// Request-time resolution. Commands may return rotating credentials, so neither
 /// successful output nor failures can be cached across calls (matching current Pi).
-#[derive(Default)]
-pub(crate) struct ConfigValueResolver {}
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ConfigValueResolver {
+    allow_command_values: bool,
+}
 
 impl ConfigValueResolver {
+    pub fn new() -> Self {
+        Self {
+            allow_command_values: false,
+        }
+    }
+
+    pub fn with_allow_command_values(mut self, allow: bool) -> Self {
+        self.allow_command_values = allow;
+        self
+    }
+
     /// Pi treats commands as configured without running them during availability
-    /// checks. Literal templates are available only while every variable is set.
+    /// checks when command values are permitted. Literal templates are available
+    /// only while every variable is set.
     pub fn is_configured(&self, configured: &str) -> bool {
-        configured.starts_with('!') || resolve_template(configured, None).is_ok()
+        if configured.starts_with('!') {
+            return self.allow_command_values;
+        }
+        resolve_template(configured, None).is_ok()
     }
 
     pub async fn resolve(
@@ -43,6 +60,11 @@ impl ConfigValueResolver {
         signal: &AbortSignal,
     ) -> Result<String, ResolveError> {
         if let Some(command) = configured.strip_prefix('!') {
+            if !self.allow_command_values {
+                return Err(ResolveError::Failed(format!(
+                    "failed to resolve {description}: shell command values (`!command`) require user-scoped models.json opt-in"
+                )));
+            }
             return self.resolve_command(command, description, signal).await;
         }
         resolve_template(configured, provider_env).map_err(|name| {
@@ -177,7 +199,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn command_failure_does_not_disclose_command_or_output() {
-        let resolver = ConfigValueResolver::default();
+        let resolver = ConfigValueResolver::new().with_allow_command_values(true);
         let (_, signal) = pi_core::AbortHandle::new();
         let error = resolver
             .resolve(
@@ -197,7 +219,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn command_empty_output_is_rejected() {
-        let resolver = ConfigValueResolver::default();
+        let resolver = ConfigValueResolver::new().with_allow_command_values(true);
         let (_, signal) = pi_core::AbortHandle::new();
         assert!(matches!(
             resolver
@@ -210,7 +232,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn command_resolution_remains_abortable() {
-        let resolver = ConfigValueResolver::default();
+        let resolver = ConfigValueResolver::new().with_allow_command_values(true);
         let (handle, signal) = pi_core::AbortHandle::new();
         let resolution = resolver.resolve("!exec sleep 30", "API key", &signal);
         let abort = async {
@@ -228,7 +250,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn command_resolution_retains_the_timeout() {
-        let resolver = ConfigValueResolver::default();
+        let resolver = ConfigValueResolver::new().with_allow_command_values(true);
         let (_, signal) = pi_core::AbortHandle::new();
         let result = tokio::time::timeout(
             COMMAND_TIMEOUT + Duration::from_secs(5),
@@ -261,5 +283,34 @@ mod tests {
             resolve_template("Bearer $EMPTY_TOKEN", Some(&env)),
             Err("EMPTY_TOKEN".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_value_resolver_blocks_bang_commands_unless_opted_in() {
+        let default_resolver = ConfigValueResolver::new();
+        assert!(!default_resolver.is_configured("!printf 'sk-from-cmd'"));
+        let (_, signal) = pi_core::AbortHandle::new();
+        let err = default_resolver
+            .resolve(
+                "!printf 'sk-from-cmd'",
+                "API key for provider demo",
+                &signal,
+            )
+            .await
+            .expect_err("default ConfigValueResolver must block !command values");
+        assert!(err.to_string().contains("API key for provider demo"));
+
+        let opted_in = ConfigValueResolver::new().with_allow_command_values(true);
+        assert!(opted_in.is_configured("!printf 'sk-from-cmd'"));
+        let resolved = opted_in
+            .resolve(
+                "!printf 'sk-from-cmd'",
+                "API key for provider demo",
+                &signal,
+            )
+            .await
+            .expect("explicitly opted-in ConfigValueResolver must allow !command");
+        assert_eq!(resolved, "sk-from-cmd");
     }
 }

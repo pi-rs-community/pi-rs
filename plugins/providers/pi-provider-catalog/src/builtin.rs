@@ -221,7 +221,8 @@ impl BuiltinProviderSet {
         let credentials = config.credentials.clone();
         let radius_gateways = self.radius_gateway_map();
         let env_lookup = config.env_lookup.clone();
-        let mut base_options = crate::models::ModelsPluginOptions::programmatic();
+        let mut base_options = crate::models::ModelsPluginOptions::programmatic()
+            .with_allow_command_values(config.allow_command_values);
         if let Some((label, content)) = &config.models_document {
             base_options = base_options.with_models_document(label, content);
         }

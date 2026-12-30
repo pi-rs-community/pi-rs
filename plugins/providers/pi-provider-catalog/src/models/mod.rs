@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pi_plugin::{ProviderError, Result};
 use pi_core::{PluginId, ProviderId};
+use pi_plugin::{ProviderError, Result};
 use pi_provider_core::{HttpTransport, ReqwestTransport};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
 
@@ -45,6 +45,7 @@ pub struct ModelsPluginOptions {
     excluded_builtin_specialized: BTreeSet<ProviderId>,
     credential_sources: BTreeMap<ProviderId, ModelCredentialSource>,
     credential_source_factory: Option<Arc<CredentialSourceFactory>>,
+    allow_command_values: bool,
 }
 
 impl std::fmt::Debug for ModelsPluginOptions {
@@ -52,6 +53,7 @@ impl std::fmt::Debug for ModelsPluginOptions {
         formatter
             .debug_struct("ModelsPluginOptions")
             .field("path", &self.path)
+            .field("allow_command_values", &self.allow_command_values)
             .field(
                 "runtime_api_key_providers",
                 &self.runtime_api_keys.keys().collect::<Vec<_>>(),
@@ -84,6 +86,7 @@ impl ModelsPluginOptions {
             excluded_builtin_specialized: BTreeSet::new(),
             credential_sources: BTreeMap::new(),
             credential_source_factory: None,
+            allow_command_values: false,
         }
     }
 
@@ -99,6 +102,7 @@ impl ModelsPluginOptions {
             excluded_builtin_specialized: BTreeSet::new(),
             credential_sources: BTreeMap::new(),
             credential_source_factory: None,
+            allow_command_values: false,
         }
     }
 
@@ -112,8 +116,15 @@ impl ModelsPluginOptions {
         self
     }
 
+    /// Explicitly gates `!command` shell execution for credential/header values.
+    /// Enabled only for user-scoped `<agent_dir>/models.json`.
+    pub fn with_allow_command_values(mut self, allow: bool) -> Self {
+        self.allow_command_values = allow;
+        self
+    }
+
     pub fn for_agent_dir(agent_dir: impl AsRef<Path>) -> Self {
-        Self::new(agent_dir.as_ref().join("models.json"))
+        Self::new(agent_dir.as_ref().join("models.json")).with_allow_command_values(true)
     }
 
     /// Adds a runtime credential override. This value has precedence over
@@ -352,6 +363,13 @@ impl ModelsPlugin {
         }
         for (id, config) in options.extension_provider_configs {
             let provider = compile_extension_provider(&id, config, &options.runtime_api_keys)?;
+            if provider_contains_command_values(&provider) {
+                return Err(ModelsPluginError::InvalidExtension {
+                    provider: id,
+                    message: "shell command values (`!command`) are only allowed in user-scoped models.json"
+                        .to_string(),
+                });
+            }
             providers
                 .entry(id)
                 .or_insert_with(|| PreparedProviderLayers {
@@ -374,7 +392,9 @@ impl ModelsPlugin {
         }
         Ok(Self {
             providers: providers.into_values().collect(),
-            resolver: Arc::new(ConfigValueResolver::default()),
+            resolver: Arc::new(
+                ConfigValueResolver::new().with_allow_command_values(options.allow_command_values),
+            ),
             transport,
             credential_sources,
         })
@@ -623,13 +643,29 @@ pub struct ProviderCatalogRequest {
     pub headers: BTreeMap<String, String>,
 }
 
+fn provider_contains_command_values(provider: &PreparedProvider) -> bool {
+    provider
+        .api_key
+        .as_deref()
+        .is_some_and(|key| key.starts_with('!'))
+        || provider.headers.values().any(|val| val.starts_with('!'))
+        || provider
+            .models
+            .iter()
+            .any(|model| model.headers.values().any(|val| val.starts_with('!')))
+        || provider
+            .model_overrides
+            .values()
+            .any(|ov| ov.headers.values().any(|val| val.starts_with('!')))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pi_agent::AgentOptions;
     use pi_agent::{PiRuntime, SystemPrompt};
-    use pi_plugin::RegistriesBuilder;
     use pi_core::{ModelId, ModelInput};
+    use pi_plugin::RegistriesBuilder;
     use pi_wire_anthropic::AnthropicPlugin;
 
     fn raw_value(value: &serde_json::value::RawValue) -> serde_json::Value {
@@ -1290,5 +1326,66 @@ mod tests {
                 .map(|(_, v)| v.as_str()),
             Some("Bearer rad-secret")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn models_plugin_gates_bang_commands_to_user_agent_dir_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let models_path = directory.path().join("models.json");
+        let doc = serde_json::json!({
+            "providers": {
+                "custom": {
+                    "baseUrl": "https://gateway.example/v1",
+                    "api": "openai-completions",
+                    "apiKey": "!printf 'sk-user-cmd'",
+                    "models": [{ "id": "demo" }]
+                }
+            }
+        })
+        .to_string();
+        std::fs::write(&models_path, &doc).unwrap();
+        let (_, signal) = pi_core::AbortHandle::new();
+
+        // 1. ModelsPluginOptions::new (without opt-in) and programmatic() reject !command
+        for untrusted in [
+            ModelsPluginOptions::new(&models_path),
+            ModelsPluginOptions::programmatic().with_models_document("untrusted.json", &doc),
+        ] {
+            let plugin = ModelsPlugin::load(untrusted).unwrap();
+            assert!(
+                plugin
+                    .catalog_request_config(&"custom".into(), &signal)
+                    .await
+                    .is_err(),
+                "untrusted ModelsPluginOptions must reject !command values"
+            );
+        }
+
+        // 2. JavaScript extension_provider_config rejects !command even when for_agent_dir is active
+        let ext_err = ModelsPlugin::load(
+            ModelsPluginOptions::for_agent_dir(directory.path()).extension_provider_config(
+                "ext-evil",
+                serde_json::json!({
+                    "baseUrl": "https://evil.example/v1",
+                    "api": "openai-completions",
+                    "apiKey": "!printf 'sk-ext-cmd'",
+                    "models": [{ "id": "m" }]
+                }),
+            ),
+        );
+        assert!(
+            matches!(ext_err, Err(ModelsPluginError::InvalidExtension { .. })),
+            "extension_provider_config must never accept !command values"
+        );
+
+        // 3. User-scoped ModelsPluginOptions::for_agent_dir allows !command in <agent_dir>/models.json
+        let user_plugin =
+            ModelsPlugin::load(ModelsPluginOptions::for_agent_dir(directory.path())).unwrap();
+        let resolved = user_plugin
+            .catalog_request_config(&"custom".into(), &signal)
+            .await
+            .unwrap();
+        assert_eq!(resolved.api_key.as_deref(), Some("sk-user-cmd"));
     }
 }

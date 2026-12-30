@@ -16,14 +16,25 @@ const DEFAULT_MINT_URL: &str = "https://api.meta.ai/muse-code/key";
 const API_KEY_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_OAUTH_RESPONSE_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Credential {
     pub access: String,
     pub refresh: String,
     pub expires: u64,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Credential")
+            .field("access", &"[REDACTED]")
+            .field("refresh", &"[REDACTED]")
+            .field("expires", &self.expires)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct DeviceAuthorization {
     pub device_code: String,
     pub user_code: String,
@@ -32,6 +43,21 @@ pub struct DeviceAuthorization {
     pub expires_in: u64,
     auth_host: String,
     mint_url: String,
+}
+
+impl std::fmt::Debug for DeviceAuthorization {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceAuthorization")
+            .field("device_code", &"[REDACTED]")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("interval", &self.interval)
+            .field("expires_in", &self.expires_in)
+            .field("auth_host", &self.auth_host)
+            .field("mint_url", &self.mint_url)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]

@@ -15,20 +15,43 @@ const SCOPES: &str = "org:create_api_key user:profile user:inference user:sessio
 const REFRESH_SKEW_MS: u64 = 5 * 60 * 1_000;
 const MAX_RESPONSE_BYTES: usize = 256 * 1_024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuthStart {
     pub url: String,
     pub verifier: String,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for OAuthStart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthStart")
+            .field("url", &self.url)
+            .field("verifier", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct OAuthCredential {
     pub access: String,
     pub refresh: String,
     pub expires: u64,
 }
 
-#[derive(Debug, Deserialize)]
+pub type AnthropicOAuthToken = OAuthCredential;
+
+impl std::fmt::Debug for OAuthCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthCredential")
+            .field("access", &"[REDACTED]")
+            .field("refresh", &"[REDACTED]")
+            .field("expires", &self.expires)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
@@ -202,6 +225,30 @@ mod tests {
             parse_authorization_input("http://localhost:53692/callback?code=abc&state=state")
                 .unwrap(),
             ("abc".to_string(), Some("state".to_string()))
+        );
+    }
+
+    #[test]
+    fn debug_format_redacts_secrets() {
+        let cred = OAuthCredential {
+            access: "sk-ant-oat-secret-access".to_string(),
+            refresh: "sk-ant-ort-secret-refresh".to_string(),
+            expires: 99_999,
+        };
+        let dbg = format!("{cred:?}");
+        assert!(dbg.contains("[REDACTED]"), "got: {dbg}");
+        assert!(!dbg.contains("sk-ant-oat-secret-access"), "got: {dbg}");
+        assert!(!dbg.contains("sk-ant-ort-secret-refresh"), "got: {dbg}");
+
+        let start = OAuthStart {
+            url: "https://claude.ai/oauth/authorize".to_string(),
+            verifier: "pkce-verifier-secret".to_string(),
+        };
+        let start_dbg = format!("{start:?}");
+        assert!(start_dbg.contains("[REDACTED]"), "got: {start_dbg}");
+        assert!(
+            !start_dbg.contains("pkce-verifier-secret"),
+            "got: {start_dbg}"
         );
     }
 }

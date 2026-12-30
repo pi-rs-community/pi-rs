@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use pi_agent::AgentOptions;
 use pi_agent::PiRuntime;
+use pi_core::{ModelSpec, PluginId, ThinkingLevel};
 use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, Plugin, RegisterContext,
 };
-use pi_core::{ModelSpec, PluginId, ThinkingLevel};
 use pi_plugin_prompts::{PromptTemplateLoaderOptions, PromptTemplatesPlugin};
 use pi_plugin_skills::{SkillLoaderOptions, SkillsPlugin};
 use pi_provider_core::{ProviderPlugin, ProviderRegisterContext};
@@ -151,12 +151,12 @@ fn manager_with_repo_and_plugin(
                     .provider(ScriptedProviderPlugin::scripted([]))
                     .provider(Models(models.clone()))
                     .plugin(PromptTemplatesPlugin::load(
-                        PromptTemplateLoaderOptions::new(&cwd, cwd.join("agent")),
+                        PromptTemplateLoaderOptions::new(&cwd, cwd.join("agent"))
+                            .with_project_trusted(true),
                     ))
-                    .plugin(SkillsPlugin::load(SkillLoaderOptions::new(
-                        &cwd,
-                        cwd.join("agent"),
-                    )))
+                    .plugin(SkillsPlugin::load(
+                        SkillLoaderOptions::new(&cwd, cwd.join("agent")).with_project_trusted(true),
+                    ))
                     .plugin(CatalogCommands)
                     .agent_options(AgentOptions {
                         provider_id: "scripted".into(),
@@ -1390,8 +1390,8 @@ async fn last_assistant_text_matches_executed_legacy_oracle() {
 
 #[tokio::test]
 async fn rpc_get_state_reports_pending_recovery_and_resume_interrupted_streams_completion() {
-    use pi_plugin::{Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink};
     use pi_core::{ToolCallId, ToolReplay, ToolResult};
+    use pi_plugin::{Tool, ToolContext, ToolError, ToolSpec, ToolUpdateSink};
     use pi_session::{
         LaneRecordEntry, MAIN_LANE, NewLaneRecord, OperationIntent, ProvisionedEntry, StepKind,
     };
@@ -1919,11 +1919,11 @@ async fn get_runs_and_persisted_messages_expose_run_boundaries_and_normalized_ph
 async fn suspend_and_continue_suspended_round_trip_over_rpc_and_get_state() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use pi_core::{ToolCall, ToolCallId, ToolExecutionMode};
     use pi_plugin::{
         Plugin, PluginId, RegisterContext, Tool, ToolContext, ToolError, ToolResult, ToolSpec,
         ToolUpdateSink,
     };
-    use pi_core::{ToolCall, ToolCallId, ToolExecutionMode};
     use pi_test_support::{ScriptedProviderPlugin, ScriptedTurn};
 
     let entered = Arc::new(tokio::sync::Notify::new());
