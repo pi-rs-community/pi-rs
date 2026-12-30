@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_channel_sdk::{ChannelPluginDriver, ThreadKey};
-use pi_plugin::{
-    CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
-    ToolUpdateSink,
-};
 use pi_core::{ToolCallId, ToolResult, ToolSpec};
 use pi_daemon_store::{
     ChannelThreadContextTool, DaemonHomeMemory, DaemonHomePathKind, RunOutboxContext,
     SIGNALS_CONFIG_FILE_NAME, apply_chain_depth_to_environment,
+};
+use pi_plugin::{
+    CoreError, RegistriesBuilder, Tool, ToolContext, ToolError, ToolLoadout, ToolLoadoutChanges,
+    ToolUpdateSink,
 };
 use pi_plugin_memory::{WIKI_NOTE_SAVE_TOOL_NAME, WikiMemoryStore, WikiNoteSaveTool};
 use pi_plugin_schedule::{ScheduleOptions, SchedulePlugin};
@@ -389,6 +389,14 @@ impl Tool for DaemonBoundTool {
         self.inner.validate_arguments(input)
     }
 
+    fn security_profile(&self, args: &RawValue) -> pi_plugin::ToolSecurityProfile {
+        self.inner.security_profile(args)
+    }
+
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        self.inner.permission_profile(args)
+    }
+
     async fn execute(
         &self,
         context: ToolContext,
@@ -442,6 +450,10 @@ fn build_schedule_tool_for_cwd(
 
 #[async_trait]
 impl Tool for DaemonDynamicScheduleTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        self.prototype.permission_profile(args)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.prototype.spec()
     }
@@ -502,6 +514,10 @@ impl DaemonDynamicThreadContextTool {
 
 #[async_trait]
 impl Tool for DaemonDynamicThreadContextTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        self.prototype.permission_profile(args)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.prototype.spec()
     }
@@ -560,6 +576,10 @@ impl DaemonDynamicWikiNoteSaveTool {
 
 #[async_trait]
 impl Tool for DaemonDynamicWikiNoteSaveTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        self.prototype.permission_profile(args)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.prototype.spec()
     }

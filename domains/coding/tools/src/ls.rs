@@ -9,12 +9,12 @@ use crate::support::{
     truncate_lines_by_bytes,
 };
 use async_trait::async_trait;
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
     Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,
 };
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use serde_json::{Map, Value, json, value::RawValue};
 use std::sync::Arc;
 
@@ -105,6 +105,12 @@ impl Plugin for LsPlugin {
 impl Tool for LsTool {
     fn replay_policy(&self) -> pi_core::ToolReplay {
         pi_core::ToolReplay::Safe
+    }
+
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only()
+            .with_target_paths(crate::support::extract_raw_str_arg(args, "path"))
+            .with_rule_name("Ls")
     }
 
     fn spec(&self) -> ToolSpec {

@@ -12,8 +12,15 @@ pub fn openrouter_shared_models() -> Arc<[Arc<ModelSpec>]> {
         flate2::read::GzDecoder::new(&compressed[..])
             .read_to_end(&mut json)
             .expect("decompress checked-in openrouter chat catalog");
-        let models: Vec<ModelSpec> =
+        let mut models: Vec<ModelSpec> =
             serde_json::from_slice(&json).expect("checked-in openrouter chat catalog");
+        for model in &mut models {
+            if model.api == "anthropic-messages"
+                && let Some(cache) = model.prompt_cache.as_deref_mut()
+            {
+                cache.budget_thinking_invalidates_replay = true;
+            }
+        }
         models.into_iter().map(Arc::new).collect()
     }))
 }

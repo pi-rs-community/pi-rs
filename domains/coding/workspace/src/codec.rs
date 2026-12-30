@@ -158,6 +158,19 @@ pub fn attach_coding_environment(
         if let Ok(raw) = serde_json::value::to_raw_value(&host.project_trusted) {
             builder = builder.metadata_raw(PROJECT_TRUSTED_ENV_KEY, Arc::from(raw));
         }
+        if !builder.contains_metadata("homeDir")
+            && let Some(home) = pi_core::path::user_home_dir()
+            && let Ok(raw) = serde_json::value::to_raw_value(&home)
+        {
+            builder = builder.metadata_raw("homeDir", Arc::from(raw));
+        }
+        if !builder.contains_metadata("PI_CACHE_RETENTION")
+            && let Ok(retention) = std::env::var("PI_CACHE_RETENTION")
+            && !retention.is_empty()
+            && let Ok(raw) = serde_json::value::to_raw_value(&retention)
+        {
+            builder = builder.metadata_raw("PI_CACHE_RETENTION", Arc::from(raw));
+        }
         builder = builder.extension(host);
     }
     builder

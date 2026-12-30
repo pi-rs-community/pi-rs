@@ -75,6 +75,10 @@ impl SkillsListTool {
 
 #[async_trait]
 impl Tool for SkillsListTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only().with_rule_name("SkillsList")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: SKILLS_LIST_TOOL_NAME.to_string(),
@@ -186,6 +190,10 @@ impl SkillViewTool {
 
 #[async_trait]
 impl Tool for SkillViewTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only().with_rule_name("SkillView")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: SKILL_VIEW_TOOL_NAME.to_string(),
@@ -333,6 +341,10 @@ impl SkillManageTool {
 
 #[async_trait]
 impl Tool for SkillManageTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::external_side_effect().with_rule_name("SkillManage")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: SKILL_MANAGE_TOOL_NAME.to_string(),

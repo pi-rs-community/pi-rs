@@ -664,6 +664,9 @@ impl GenerationComponents<'_> {
                     Arc::clone(&controller),
                     is_subagent,
                 )
+                .with_plan_mode_instructions(
+                    "Permission mode is currently `plan` (read-only). You may inspect files, search code, and run safe read-only commands, but you MUST NOT edit files or execute mutating shell commands. Present a clear, concrete plan for user review.",
+                )
             });
         }
         if let Some(budget_service) = self.budget_service

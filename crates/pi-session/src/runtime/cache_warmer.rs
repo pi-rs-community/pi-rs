@@ -130,23 +130,20 @@ pub fn get_cache_warming_delay_ms(ttl_ms: u64) -> Option<u64> {
 }
 
 fn lookup_env_cache_retention(env: Option<&Environment>) -> Option<String> {
-    if let Some(env) = env {
-        for key in ["providerEnv", "env"] {
-            if let Ok(Some(map)) = env.metadata::<BTreeMap<String, String>>(key)
-                && let Some(value) = map.get("PI_CACHE_RETENTION").filter(|v| !v.is_empty())
-            {
-                return Some(value.clone());
-            }
-        }
-        if let Ok(Some(value)) = env.metadata::<String>("PI_CACHE_RETENTION")
-            && !value.is_empty()
+    let env = env?;
+    for key in ["providerEnv", "env"] {
+        if let Ok(Some(map)) = env.metadata::<BTreeMap<String, String>>(key)
+            && let Some(value) = map.get("PI_CACHE_RETENTION").filter(|v| !v.is_empty())
         {
-            return Some(value);
+            return Some(value.clone());
         }
     }
-    std::env::var("PI_CACHE_RETENTION")
-        .ok()
-        .filter(|value| !value.is_empty())
+    if let Ok(Some(value)) = env.metadata::<String>("PI_CACHE_RETENTION")
+        && !value.is_empty()
+    {
+        return Some(value);
+    }
+    None
 }
 
 /// Lifetime of the prompt cache entry written by a request, from `model.prompt_cache`
@@ -157,6 +154,9 @@ pub fn get_prompt_cache_ttl_ms(
     explicit_retention: Option<CacheRetention>,
     env: Option<&Environment>,
 ) -> Option<u64> {
+    if !model.supports_prompt_cache_warming() {
+        return None;
+    }
     let retention = match explicit_retention {
         Some(retention) => retention,
         None => match lookup_env_cache_retention(env).as_deref() {
@@ -177,19 +177,9 @@ pub fn get_prompt_cache_ttl_ms(
 }
 
 /// Whether replaying a request with a one-token output cap leaves its prompt-cache
-/// entry untouched. Anthropic's budget-based thinking (models without
-/// `compat.forceAdaptiveThinking == true`) derives `budget_tokens` from `max_tokens`,
-/// which Anthropic keys the message cache on.
+/// entry untouched.
 pub fn is_cache_warming_replayable(model: &ModelSpec, thinking_level: ThinkingLevel) -> bool {
-    if thinking_level == ThinkingLevel::Off || model.api != "anthropic-messages" {
-        return true;
-    }
-    model
-        .compat
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
-        .and_then(|value| value.get("forceAdaptiveThinking")?.as_bool())
-        .unwrap_or(false)
+    model.is_prompt_cache_warming_replayable(thinking_level)
 }
 
 /// Evaluates whether refreshing a `prompt_tokens`-sized cache entry pays for itself.
@@ -872,11 +862,11 @@ mod tests {
 
     use async_trait::async_trait;
     use pi_agent::PiRuntime;
-    use pi_plugin::ProviderError;
     use pi_core::{
         AbortSignal, ModelCost, ModelId, ModelPromptCache, ModelSpec, PluginId, ProviderId,
         ResponseMetadata, StopReason, StreamEvent, ThinkingLevel, Usage, UsageCost,
     };
+    use pi_plugin::ProviderError;
     use pi_provider_core::{
         Provider, ProviderAvailability, ProviderCallContext, ProviderPlugin,
         ProviderRegisterContext, ProviderRequest, ProviderStream, provider_stream_from_iter,
@@ -905,6 +895,7 @@ mod tests {
         spec.prompt_cache = Some(Box::new(ModelPromptCache {
             short: Some(300.0),
             long: Some(3600.0),
+            budget_thinking_invalidates_replay: true,
         }));
         if adaptive {
             spec.compat = Some(Arc::from(
@@ -1245,5 +1236,69 @@ mod tests {
             Some(CacheWarmingAction::Stop)
         );
         session.close().await.unwrap();
+    }
+
+    #[test]
+    fn cache_warmer_ignores_ambient_env_and_uses_model_spec_capability_instead_of_vendor_api_name()
+    {
+        const CHILD_SENTINEL: &str = "PI_SESSION_CACHE_WARMER_NO_AMBIENT_ENV_CHILD";
+        if std::env::var_os(CHILD_SENTINEL).is_some() {
+            assert_eq!(
+                std::env::var("PI_CACHE_RETENTION").as_deref(),
+                Ok("none"),
+                "child process must run with ambient PI_CACHE_RETENTION=none"
+            );
+            let mut model = ModelSpec::new(
+                "custom-provider",
+                "custom-model",
+                "Custom Model",
+                "custom-vendor-wire",
+            );
+            model.reasoning = true;
+            model.prompt_cache = Some(Box::new(ModelPromptCache {
+                short: Some(300.0),
+                long: Some(3600.0),
+                budget_thinking_invalidates_replay: true,
+            }));
+
+            assert!(
+                model.supports_prompt_cache_warming(),
+                "ModelSpec with positive prompt_cache must report supports_prompt_cache_warming()"
+            );
+            assert!(
+                !is_cache_warming_replayable(&model, ThinkingLevel::High),
+                "replayability must consult ModelSpec metadata instead of hardcoding model.api == anthropic-messages"
+            );
+            assert_eq!(
+                get_prompt_cache_ttl_ms(&model, None, Some(&Environment::empty())),
+                Some(300_000),
+                "cache_warmer must ignore ambient std::env PI_CACHE_RETENTION=none when omitted from Environment"
+            );
+            let long_env = Environment::builder()
+                .metadata("PI_CACHE_RETENTION", &"long")
+                .unwrap()
+                .build();
+            assert_eq!(
+                get_prompt_cache_ttl_ms(&model, None, Some(&long_env)),
+                Some(3_600_000),
+                "cache_warmer must honor Environment-supplied PI_CACHE_RETENTION"
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("runtime::cache_warmer::tests::cache_warmer_ignores_ambient_env_and_uses_model_spec_capability_instead_of_vendor_api_name")
+            .arg("--nocapture")
+            .env(CHILD_SENTINEL, "1")
+            .env("PI_CACHE_RETENTION", "none")
+            .output()
+            .expect("spawn child test");
+        assert!(
+            output.status.success(),
+            "child test failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

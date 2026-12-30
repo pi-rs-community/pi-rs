@@ -8,11 +8,11 @@ use crate::support::{
     with_file_mutation_queue,
 };
 use async_trait::async_trait;
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
     Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink,
 };
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use serde_json::{Value, json, value::RawValue};
 use similar::ChangeTag;
 mod replacement;
@@ -52,6 +52,13 @@ impl Plugin for EditPlugin {
 
 #[async_trait]
 impl Tool for EditTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::mutating_file(crate::support::extract_raw_str_arg(
+            args, "path",
+        ))
+        .with_rule_name("Edit")
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut tool = with_prompt(
             spec(

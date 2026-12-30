@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pi_plugin::{IsolatedSessionRequest, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{
     CustomMessageContent, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec, ToolUpdate,
 };
+use pi_plugin::{IsolatedSessionRequest, Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
@@ -122,6 +122,42 @@ struct EmptyInput {}
 
 #[async_trait]
 impl Tool for AgentTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        match self.kind {
+            AgentToolKind::Spawn => {
+                let agent = serde_json::from_str::<Value>(args.get())
+                    .ok()
+                    .and_then(|v| {
+                        v.get("agent")
+                            .or_else(|| v.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                pi_plugin::ToolPermissionProfile::delegation(agent)
+            }
+            AgentToolKind::Wait => {
+                pi_plugin::ToolPermissionProfile::read_only().with_rule_name("WaitAgent")
+            }
+            AgentToolKind::List => {
+                pi_plugin::ToolPermissionProfile::read_only().with_rule_name("ListAgents")
+            }
+            AgentToolKind::Interrupt => {
+                pi_plugin::ToolPermissionProfile::owner_preauthorized_state()
+                    .with_rule_name("InterruptAgent")
+            }
+            AgentToolKind::SendMessage => pi_plugin::ToolPermissionProfile::external_side_effect()
+                .with_rule_name("SendMessage"),
+            AgentToolKind::FollowUp => pi_plugin::ToolPermissionProfile::external_side_effect()
+                .with_rule_name("FollowupTask"),
+            AgentToolKind::Pause => pi_plugin::ToolPermissionProfile::external_side_effect()
+                .with_rule_name("PauseAgent"),
+            AgentToolKind::Resume => pi_plugin::ToolPermissionProfile::external_side_effect()
+                .with_rule_name("ResumeAgent"),
+        }
+    }
+
     fn spec(&self) -> ToolSpec {
         let profiles = self.catalog.profile_names();
         let (name, label, description, properties, required, guidelines) = match self.kind {

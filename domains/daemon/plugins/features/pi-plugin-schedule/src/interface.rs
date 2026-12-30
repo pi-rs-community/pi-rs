@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{
     Command, CommandContext, CommandError, CommandOutcome, CommandSpec, IsolatedSessionOptions,
     NoticeLevel, SessionExecutionOrigin, Tool, ToolContext, ToolError, ToolUpdateSink,
 };
-use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_workspace::CodingContextExt;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -259,6 +259,28 @@ fn tool_parameters() -> Arc<RawValue> {
 
 #[async_trait]
 impl Tool for ScheduleTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        let action = serde_json::from_str::<serde_json::Value>(args.get())
+            .ok()
+            .and_then(|v| {
+                v.get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let base = match action.as_deref() {
+            Some("list" | "history") => pi_plugin::ToolPermissionProfile::read_only(),
+            _ => pi_plugin::ToolPermissionProfile::external_side_effect(),
+        };
+        if let Some(act) = action {
+            base.with_rule_name("Schedule")
+                .with_rule_specifier(Some(act))
+        } else {
+            base
+        }
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,

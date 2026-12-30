@@ -8,6 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use pi_core::{
+    AbortHandle, AbortSignal, CustomMessageContent, CustomMessageInput, PluginId, ToolCallId,
+    ToolExecutionMode, ToolResult, ToolSpec,
+};
 use pi_plugin::{
     ActivityId, ActivitySnapshot, ActivityStatus, Command, CommandContext, CommandError,
     CommandOutcome, CommandSpec, FrameStyle, MessagePresentationContext, MessagePresenter,
@@ -15,10 +19,6 @@ use pi_plugin::{
     SendMessageOptions, SessionContext, SessionPluginContext, SessionShutdownEvent,
     SessionShutdownReason, SessionStartEvent, StyleColor, Tool, ToolContext, ToolError,
     ToolUpdateSink, ViewBlock, ViewLine, ViewSpan, ViewStyle,
-};
-use pi_core::{
-    AbortHandle, AbortSignal, CustomMessageContent, CustomMessageInput, PluginId, ToolCallId,
-    ToolExecutionMode, ToolResult, ToolSpec,
 };
 use serde_json::{Value, json, value::RawValue};
 use tokio::task::JoinHandle;
@@ -1180,6 +1180,14 @@ impl BackgroundTaskTool {
 
 #[async_trait]
 impl Tool for BackgroundTaskTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        match crate::support::extract_raw_str_arg(args, "action").as_deref() {
+            Some("stop") => pi_plugin::ToolPermissionProfile::owner_preauthorized_state()
+                .with_rule_name("BgTask"),
+            _ => pi_plugin::ToolPermissionProfile::read_only().with_rule_name("BgTask"),
+        }
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut tool = spec(
             "bg_task",

@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+use pi_plugin::{RegisterContext, Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde_json::{Value, json, value::RawValue};
 
 use super::tool_json;
@@ -32,6 +32,14 @@ struct ExternalMemoryTool {
 
 #[async_trait]
 impl Tool for ExternalMemoryTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        if self.spec.name == "memory_search" {
+            pi_plugin::ToolPermissionProfile::read_only().with_rule_name("MemorySearch")
+        } else {
+            pi_plugin::ToolPermissionProfile::external_side_effect()
+        }
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,

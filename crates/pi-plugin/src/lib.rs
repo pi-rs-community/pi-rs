@@ -106,7 +106,8 @@ pub use tool::{
     DetachedNestedGuard, MAX_TOOL_UPDATE_CHANNEL_CAPACITY, NestedToolExecutor, NestedToolResult,
     PreparedToolLoadout, TerminalPermissionGate, Tool, ToolCapabilities, ToolContext,
     ToolDiscovery, ToolEffect, ToolError, ToolExposure, ToolInfo, ToolLoadout, ToolLoadoutChanges,
-    ToolNamespace, ToolOrigin, ToolSecurityProfile, ToolUpdateReceiver, ToolUpdateSink,
+    ToolNamespace, ToolOrigin, ToolPermissionEffect, ToolPermissionProfile, ToolSecurityProfile,
+    ToolUpdateReceiver, ToolUpdateSink,
 };
 pub use ui::{UiComponent, UiComponentUpdate, UiComponentWaker};
 #[doc(hidden)]

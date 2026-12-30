@@ -5,14 +5,14 @@ use std::time::Instant;
 use pi_core::time::unix_timestamp_ms as now_ms;
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use pi_plugin::{
-    AgentHook, ContextParts, FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent,
-    ToolContext, ToolResultEvent, ToolUpdateSink,
-};
 use pi_core::{
     AbortSignal, AgentContext, AgentEvent, AssistantMessage, DetachHandle, DetachSignal,
     Environment, Message, RunId, SuspendReason, ToolCall, ToolCallId, ToolExecutionMode,
     ToolReplay, ToolResult, ToolResultMessage,
+};
+use pi_plugin::{
+    AgentHook, ContextParts, FrozenRegistries, LazyToolCatalog, PluginDriver, Tool, ToolCallEvent,
+    ToolContext, ToolResultEvent, ToolUpdateSink,
 };
 use pi_telemetry::{
     HookEnd, HookOutcome, HookSpan, HookStart, SpanStatus, TelemetryContext, ToolEnd,
@@ -846,6 +846,10 @@ impl ToolScheduler {
                 } else {
                     self.finish_hook_span(hook_span, HookOutcome::Completed, false);
                     if let Some(gate) = self.active_terminal_permission_gate() {
+                        let perm_profile = pi_plugin::catch_sync_unwind(|| {
+                            tool.permission_profile(&effective_args)
+                        })
+                        .ok();
                         let gate_outcome = tokio::select! {
                             biased;
                             () = signal.wait() => {
@@ -856,7 +860,7 @@ impl ToolScheduler {
                                     result: failed_tool_result("Operation aborted"),
                                 };
                             }
-                            res = gate.check(&call.name, &effective_args, &tool_context) => res,
+                            res = gate.check_with_profile(&call.name, &effective_args, perm_profile.as_ref(), &tool_context) => res,
                         };
                         match gate_outcome {
                             Ok(Some(gate_patch)) => {
@@ -1199,6 +1203,9 @@ impl ToolScheduler {
                         }
                     }
                     if let Some(gate) = self.active_terminal_permission_gate() {
+                        let perm_profile =
+                            pi_plugin::catch_sync_unwind(|| tool.permission_profile(&final_args))
+                                .ok();
                         let gate_outcome = tokio::select! {
                             biased;
                             () = signal.wait() => {
@@ -1209,7 +1216,7 @@ impl ToolScheduler {
                                     result: failed_tool_result("Operation aborted"),
                                 };
                             },
-                            res = gate.check(&call.name, &final_args, &tool_context) => res,
+                            res = gate.check_with_profile(&call.name, &final_args, perm_profile.as_ref(), &tool_context) => res,
                         };
                         match gate_outcome {
                             Ok(Some(gate_patch)) => {
@@ -1711,11 +1718,11 @@ mod tests {
     use std::time::Duration;
 
     use async_trait::async_trait;
+    use pi_core::{AbortHandle, ModelId, PluginId, ProviderId, StopReason, ToolSpec, Usage};
     use pi_plugin::{
         AgentPluginContext, Plugin, PluginError, RegisterContext, RegistriesBuilder, ToolCallEvent,
         ToolError, ToolResultEvent, ToolResultPatch,
     };
-    use pi_core::{AbortHandle, ModelId, PluginId, ProviderId, StopReason, ToolSpec, Usage};
     use pi_test_support::{RawValueExt, raw_json};
     use serde_json::value::RawValue;
 

@@ -159,6 +159,10 @@ impl fmt::Debug for EnvironmentBuilder {
 }
 
 impl EnvironmentBuilder {
+    pub fn contains_metadata(&self, key: &str) -> bool {
+        self.metadata.contains_key(key)
+    }
+
     pub fn metadata_raw(mut self, key: impl Into<String>, value: Arc<RawValue>) -> Self {
         self.metadata.insert(key.into(), value);
         self

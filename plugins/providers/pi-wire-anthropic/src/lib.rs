@@ -583,8 +583,15 @@ impl Provider for AnthropicCompatibleProvider {
 fn anthropic_shared_models() -> &'static [Arc<ModelSpec>] {
     static CATALOG: std::sync::OnceLock<Vec<Arc<ModelSpec>>> = std::sync::OnceLock::new();
     CATALOG.get_or_init(|| {
-        let models: Vec<ModelSpec> = serde_json::from_str(include_str!("data/anthropic.json"))
+        let mut models: Vec<ModelSpec> = serde_json::from_str(include_str!("data/anthropic.json"))
             .expect("checked-in anthropic catalog");
+        for model in &mut models {
+            if model.api == ANTHROPIC_MESSAGES_API
+                && let Some(cache) = model.prompt_cache.as_deref_mut()
+            {
+                cache.budget_thinking_invalidates_replay = true;
+            }
+        }
         models.into_iter().map(Arc::new).collect()
     })
 }

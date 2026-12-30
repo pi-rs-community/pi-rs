@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::future::join_all;
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -132,6 +132,10 @@ pub(crate) fn create_resource_tools(mut servers: Vec<Arc<ConnectedServer>>) -> V
 
 #[async_trait]
 impl Tool for ResourceTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only()
+    }
+
     fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         result.structured_content.clone()
     }

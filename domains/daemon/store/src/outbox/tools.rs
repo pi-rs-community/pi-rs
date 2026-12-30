@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use pi_channel_sdk::{
     ChannelPluginDriver, OutboundAttachment, OutboundAttachmentKind, OutboundLevel, ThreadKey,
 };
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue};
 
@@ -451,6 +451,10 @@ pub fn outbox_send_tool(outbox: DurableOutbox) -> Arc<dyn Tool> {
 
 #[async_trait]
 impl Tool for OutboxSendTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only().with_rule_name("OutboxSend")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,
@@ -724,6 +728,10 @@ pub fn channel_thread_context_tool(driver: Arc<ChannelPluginDriver>) -> Arc<dyn 
 
 #[async_trait]
 impl Tool for ChannelThreadContextTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only().with_rule_name("ChannelThreadContext")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,

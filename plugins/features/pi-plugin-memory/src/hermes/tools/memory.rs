@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde_json::{Value, json, value::RawValue};
 
 use super::{optional_string, required, store_error, tool_json};
@@ -201,6 +201,10 @@ impl MemoryTool {
 
 #[async_trait]
 impl Tool for MemoryTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::owner_preauthorized_state().with_rule_name("Memory")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,

@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_core::{ContentBlock, TextContent, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{
     FrameStyle, Presentation, PresentationDensity, PresentationIconSet, SemanticColor, StatusIcon,
     StyleColor, Tool, ToolContext, ToolError, ToolPresentationContext, ToolPresenter,
     ToolUpdateSink, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
-use pi_core::{ContentBlock, TextContent, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde_json::{Value, json, value::RawValue};
 
 use crate::index::{
@@ -42,6 +42,10 @@ impl SessionSearchTool {
 
 #[async_trait]
 impl Tool for SessionSearchTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only().with_rule_name("SessionSearch")
+    }
+
     fn spec(&self) -> ToolSpec {
         let parameters = json!({
             "type": "object",

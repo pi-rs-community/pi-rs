@@ -15,12 +15,12 @@ pub use ranker::{
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{
     FrameStyle, Plugin, Presentation, PresentationDensity, PresentationIconSet, RegisterContext,
     SemanticColor, StyleColor, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan, ViewStyle,
 };
-use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde_json::{Value, json, value::RawValue};
 
 pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
@@ -250,6 +250,10 @@ struct ToolSearchTool {
 impl Tool for ToolSearchTool {
     fn replay_policy(&self) -> pi_plugin::ToolReplay {
         pi_plugin::ToolReplay::Safe
+    }
+
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only().with_rule_name("ToolSearch")
     }
 
     fn model_only(&self) -> bool {

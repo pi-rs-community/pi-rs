@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{
     AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
     RegisterContext, Tool, ToolContext, ToolDiscovery, ToolError, ToolExposure, ToolNamespace,
     ToolUpdateSink,
 };
-use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde_json::value::RawValue;
 
 use super::{ConnectedServer, McpToolDescriptor, McpToolSet};
@@ -130,6 +130,14 @@ impl McpTool {
 
 #[async_trait]
 impl Tool for McpTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        if self.execution_mode == ToolExecutionMode::Parallel {
+            pi_plugin::ToolPermissionProfile::read_only()
+        } else {
+            pi_plugin::ToolPermissionProfile::external_side_effect()
+        }
+    }
+
     fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
         // Respect hook replacement/invalidation of the typed CallToolResult.
         result.structured_content.clone()

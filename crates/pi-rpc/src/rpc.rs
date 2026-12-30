@@ -2311,6 +2311,7 @@ async fn authorize_rpc_bash(
 
     let canonical_args = json!({ "command": command });
     let (decision, is_high_risk) = pi_agent::permissions::InteractivePolicyEvaluator::new()
+        .with_environment(session.catalog().env())
         .evaluate(mode, &rules, "bash", &canonical_args);
 
     match decision {

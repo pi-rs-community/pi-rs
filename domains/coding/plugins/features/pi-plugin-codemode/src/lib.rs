@@ -323,6 +323,10 @@ fn loadout_fingerprint(loadout: &ToolLoadout) -> u64 {
 
 #[async_trait]
 impl Tool for CodemodeTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::external_side_effect().with_rule_name("Codemode")
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut parameters = json!({
             "type": "object",

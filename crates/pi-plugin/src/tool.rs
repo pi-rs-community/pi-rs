@@ -69,6 +69,159 @@ pub struct ToolSecurityProfile {
     pub commands: Vec<String>,
 }
 
+/// Orthogonal permission classification declared by a [`Tool`] without requiring
+/// `pi-agent` to hardcode product tool names.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolPermissionEffect {
+    ReadOnly,
+    MutatingFile,
+    Shell,
+    Delegation,
+    #[default]
+    ExternalSideEffect,
+}
+
+/// Declarative permission metadata derived from a [`Tool`] and its candidate JSON arguments.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolPermissionProfile {
+    pub effect_kind: ToolPermissionEffect,
+    /// Explicit `Plan`-mode eligibility override (`Some(true)` allows in `Plan`,
+    /// `Some(false)` blocks in `Plan`, `None` delegates `Shell` commands to the
+    /// read-only shell command classifier).
+    pub plan_readonly: Option<bool>,
+    /// Whether non-`Plan` owner modes (`Default`, `AcceptEdits`, `Auto`) permit
+    /// execution without prompting unless matched by `deny`/`ask`/high-risk rules.
+    pub owner_preauthorized: bool,
+    /// Candidate target file/directory paths extracted from the tool's arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_paths: Vec<String>,
+    /// Candidate shell command string when `effect_kind == ToolPermissionEffect::Shell`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_command: Option<String>,
+    /// Optional canonical rule prefix for `permissions.allow` suggestions (e.g. `"Read"`, `"Bash"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    /// Optional narrow specifier for `Rule(specifier)` matching & suggestions (e.g. agent name or action).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_specifier: Option<String>,
+}
+
+impl Default for ToolPermissionProfile {
+    fn default() -> Self {
+        Self::external_side_effect()
+    }
+}
+
+impl ToolPermissionProfile {
+    pub fn read_only() -> Self {
+        Self {
+            effect_kind: ToolPermissionEffect::ReadOnly,
+            plan_readonly: Some(true),
+            owner_preauthorized: true,
+            target_paths: Vec::new(),
+            shell_command: None,
+            rule_name: None,
+            rule_specifier: None,
+        }
+    }
+
+    pub fn owner_preauthorized_state() -> Self {
+        Self {
+            effect_kind: ToolPermissionEffect::ExternalSideEffect,
+            plan_readonly: Some(false),
+            owner_preauthorized: true,
+            target_paths: Vec::new(),
+            shell_command: None,
+            rule_name: None,
+            rule_specifier: None,
+        }
+    }
+
+    pub fn mutating_file(target_paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            effect_kind: ToolPermissionEffect::MutatingFile,
+            plan_readonly: Some(false),
+            owner_preauthorized: false,
+            target_paths: target_paths.into_iter().map(Into::into).collect(),
+            shell_command: None,
+            rule_name: None,
+            rule_specifier: None,
+        }
+    }
+
+    pub fn shell(command: Option<String>) -> Self {
+        Self {
+            effect_kind: ToolPermissionEffect::Shell,
+            plan_readonly: None,
+            owner_preauthorized: false,
+            target_paths: Vec::new(),
+            shell_command: command,
+            rule_name: Some("Bash".to_owned()),
+            rule_specifier: None,
+        }
+    }
+
+    pub fn delegation(specifier: Option<String>) -> Self {
+        Self {
+            effect_kind: ToolPermissionEffect::Delegation,
+            plan_readonly: Some(false),
+            owner_preauthorized: false,
+            target_paths: Vec::new(),
+            shell_command: None,
+            rule_name: Some("SpawnAgent".to_owned()),
+            rule_specifier: specifier,
+        }
+    }
+
+    pub fn external_side_effect() -> Self {
+        Self {
+            effect_kind: ToolPermissionEffect::ExternalSideEffect,
+            plan_readonly: Some(false),
+            owner_preauthorized: false,
+            target_paths: Vec::new(),
+            shell_command: None,
+            rule_name: None,
+            rule_specifier: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_target_paths(
+        mut self,
+        target_paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.target_paths = target_paths.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn with_plan_readonly(mut self, plan_readonly: Option<bool>) -> Self {
+        self.plan_readonly = plan_readonly;
+        self
+    }
+
+    #[must_use]
+    pub fn with_owner_preauthorized(mut self, owner_preauthorized: bool) -> Self {
+        self.owner_preauthorized = owner_preauthorized;
+        self
+    }
+
+    #[must_use]
+    pub fn with_rule_name(mut self, rule_name: impl Into<String>) -> Self {
+        self.rule_name = Some(rule_name.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_rule_specifier(mut self, specifier: Option<String>) -> Self {
+        self.rule_specifier = specifier;
+        self
+    }
+}
+
 impl std::ops::BitOr for ToolCapabilities {
     type Output = Self;
 
@@ -713,6 +866,10 @@ impl Tool for ScopedTool {
         self.inner.security_profile(args)
     }
 
+    fn permission_profile(&self, args: &RawValue) -> ToolPermissionProfile {
+        self.inner.permission_profile(args)
+    }
+
     fn supports_preview_diff(&self) -> bool {
         self.allowed && self.inner.supports_preview_diff()
     }
@@ -819,6 +976,11 @@ pub trait Tool: Send + Sync {
         ToolSecurityProfile::default()
     }
 
+    /// Returns declarative permission classification used by `pi-agent` permission evaluation.
+    fn permission_profile(&self, _args: &RawValue) -> ToolPermissionProfile {
+        ToolPermissionProfile::external_side_effect()
+    }
+
     /// Whether this tool produces inline unified diff previews prior to completion.
     fn supports_preview_diff(&self) -> bool {
         false
@@ -853,6 +1015,17 @@ pub trait TerminalPermissionGate: Send + Sync {
         final_args: &Arc<RawValue>,
         ctx: &ToolContext,
     ) -> Result<Option<crate::ToolCallPatch>, ToolError>;
+
+    async fn check_with_profile(
+        &self,
+        tool_name: &str,
+        final_args: &Arc<RawValue>,
+        profile: Option<&ToolPermissionProfile>,
+        ctx: &ToolContext,
+    ) -> Result<Option<crate::ToolCallPatch>, ToolError> {
+        let _ = profile;
+        self.check(tool_name, final_args, ctx).await
+    }
 }
 
 #[cfg(test)]

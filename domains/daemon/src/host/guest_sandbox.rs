@@ -6,15 +6,15 @@ use pi_channel_sdk::{
     ChannelLogLevel, ChannelLogSink, ChannelPluginDriver, ChannelPrincipal, InboundEnvelope,
     InboundKind, OutboundLevel,
 };
-use pi_plugin::{
-    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
-    RegisterContext, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext, ToolError,
-    ToolUpdateSink,
-};
 use pi_core::{PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_daemon_store::{
     AdmitOutcome, ChannelThreadContextTool, DurableOutbox, OutboxEnqueueRequest, RunOutboxContext,
     SignalExecutionPolicy, SignalRouter,
+};
+use pi_plugin::{
+    AgentPluginContext, BeforeAgentStartEvent, BeforeAgentStartPatch, Plugin, PluginError,
+    RegisterContext, Tool, ToolCallBlock, ToolCallEvent, ToolCallPatch, ToolContext, ToolError,
+    ToolUpdateSink,
 };
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
@@ -248,6 +248,10 @@ impl GuestThreadContextTool {
 
 #[async_trait]
 impl Tool for GuestThreadContextTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        self.prototype.permission_profile(args)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.prototype.spec()
     }
@@ -311,6 +315,10 @@ impl EscalateToOwnerTool {
 
 #[async_trait]
 impl Tool for EscalateToOwnerTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only().with_rule_name("EscalateToOwner")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,

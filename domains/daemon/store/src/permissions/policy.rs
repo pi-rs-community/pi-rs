@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 pub use pi_agent::permissions::risk::{
-    DeterministicPolicyOutcome, PolicyDecision, detect_builtin_high_risk, intersect_permission_mode,
+    DeterministicPolicyOutcome, PolicyDecision, intersect_permission_mode,
 };
 use pi_agent::permissions::risk::{
-    finalize_ask, is_core_readonly_builtin, is_owner_always_allowed_builtin,
-    is_owner_readonly_first_party_builtin, summarize_snippet,
+    detect_builtin_high_risk_with_profile, finalize_ask, pascal_case_rule_name,
+    suggest_allow_rule_with_profile, summarize_snippet,
 };
-use pi_plugin::AgentPluginContext;
+use pi_plugin::{AgentPluginContext, ToolPermissionProfile};
 use serde_json::Value;
 
 use super::home_guard::{
@@ -496,8 +496,8 @@ impl UnattendedPolicy {
 
                 // Always-allowed read-only builtins, read-only first-party tools, and host-verified
                 // read-only MCP tools (`readOnlyHint: true`).
-                if is_owner_always_allowed_builtin(tool)
-                    || is_owner_readonly_first_party_builtin(tool)
+                if is_daemon_owner_always_allowed_builtin(tool)
+                    || is_daemon_owner_readonly_first_party_builtin(tool)
                     || self.extra_readonly_tools.contains(tool)
                 {
                     return Decided(PolicyDecision::Allow);
@@ -649,7 +649,7 @@ impl UnattendedPolicy {
             return evaluate_signal_workspace_enter(sig, OwnerPermissionMode::Plan, canonical_args)
                 .is_allow();
         }
-        if is_core_readonly_builtin(tool)
+        if is_daemon_core_readonly_builtin(tool)
             || matches!(
                 tool,
                 "session_search"
@@ -747,6 +747,102 @@ fn evaluate_signal_workspace_enter(
     }
 }
 
+fn is_daemon_core_readonly_builtin(tool: &str) -> bool {
+    matches!(
+        tool,
+        "read"
+            | "grep"
+            | "find"
+            | "ls"
+            | "tool_search"
+            | "outbox_send"
+            | "channel_thread_context"
+            | "mcp_resources"
+    )
+}
+
+fn is_daemon_owner_always_allowed_builtin(tool: &str) -> bool {
+    is_daemon_core_readonly_builtin(tool)
+        || matches!(
+            tool,
+            "workspace_enter" | "checkpoint_save" | "session_search" | "memory_search" | "memory"
+        )
+}
+
+fn is_daemon_owner_readonly_first_party_builtin(tool: &str) -> bool {
+    matches!(
+        tool,
+        "skill_view" | "skills_list" | "wait_agent" | "list_agents" | "interrupt_agent"
+    )
+}
+
+fn daemon_tool_permission_profile(
+    tool_name: &str,
+    canonical_args: &Value,
+) -> ToolPermissionProfile {
+    let canonical = canonicalize_rule_tool_name(tool_name);
+    let paths = pi_agent::permissions::rules::extract_file_paths(&canonical, canonical_args);
+    match canonical.as_str() {
+        "read" | "grep" | "find" | "ls" => ToolPermissionProfile::read_only()
+            .with_target_paths(paths)
+            .with_rule_name(pascal_case_rule_name(&canonical)),
+        "write" | "edit" | "hashline_edit" | "apply_patch" => {
+            ToolPermissionProfile::mutating_file(paths)
+                .with_rule_name(pascal_case_rule_name(&canonical))
+        }
+        "bash" => ToolPermissionProfile::shell(
+            canonical_args
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+        "spawn_agent" => {
+            let agent = canonical_args
+                .get("agent")
+                .or_else(|| canonical_args.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            ToolPermissionProfile::delegation(agent)
+        }
+        "schedule" => {
+            let action = canonical_args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let base = match action.as_deref() {
+                Some("list" | "history") => ToolPermissionProfile::read_only(),
+                _ => ToolPermissionProfile::external_side_effect(),
+            };
+            if let Some(act) = action {
+                base.with_rule_name("Schedule")
+                    .with_rule_specifier(Some(act))
+            } else {
+                base
+            }
+        }
+        _ if is_daemon_core_readonly_builtin(&canonical)
+            || is_daemon_owner_readonly_first_party_builtin(&canonical)
+            || matches!(canonical.as_str(), "session_search" | "memory_search") =>
+        {
+            ToolPermissionProfile::read_only().with_target_paths(paths)
+        }
+        "workspace_enter" | "checkpoint_save" | "memory" | "wiki_note_save" => {
+            ToolPermissionProfile::owner_preauthorized_state().with_target_paths(paths)
+        }
+        _ => ToolPermissionProfile::external_side_effect().with_target_paths(paths),
+    }
+}
+
+/// Detects permanent built-in high-risk actions for daemon approval evaluation.
+pub fn detect_builtin_high_risk(tool_name: &str, canonical_args: &Value) -> Option<String> {
+    let profile = daemon_tool_permission_profile(tool_name, canonical_args);
+    detect_builtin_high_risk_with_profile(tool_name, canonical_args, Some(&profile))
+}
+
 /// Suggests a narrow, safe `permissions.allow` rule for an approval card's "Remember Rule" button.
 ///
 /// Returns `None` for any call matching built-in high-risk guardrails, daemon `instructions.md`
@@ -755,5 +851,15 @@ pub fn suggest_allow_rule(tool_name: &str, canonical_args: &Value) -> Option<Str
     if tool_targets_instructions_md_stateless(tool_name, canonical_args) {
         return None;
     }
-    pi_agent::permissions::risk::suggest_allow_rule(tool_name, canonical_args)
+    if canonicalize_rule_tool_name(tool_name) == "schedule"
+        && canonical_args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty() || s.contains(['(', ')', '*', '\n', '\r']))
+    {
+        return None;
+    }
+    let profile = daemon_tool_permission_profile(tool_name, canonical_args);
+    suggest_allow_rule_with_profile(tool_name, canonical_args, Some(&profile))
 }

@@ -11,12 +11,12 @@ use crate::support::{
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::{WalkBuilder, WalkState};
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
     Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,
 };
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use serde_json::{Map, Value, json, value::RawValue};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -135,6 +135,12 @@ impl Plugin for FindPlugin {
 impl Tool for FindTool {
     fn replay_policy(&self) -> pi_core::ToolReplay {
         pi_core::ToolReplay::Safe
+    }
+
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only()
+            .with_target_paths(crate::support::extract_raw_str_arg(args, "path"))
+            .with_rule_name("Find")
     }
 
     fn spec(&self) -> ToolSpec {

@@ -14,12 +14,12 @@ use grep_searcher::{
     BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch,
 };
 use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
     Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
     ViewStyle,
 };
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use serde_json::{Map, Value, json, value::RawValue};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -188,6 +188,12 @@ impl Tool for GrepTool {
         pi_core::ToolReplay::Safe
     }
 
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only()
+            .with_target_paths(crate::support::extract_raw_str_arg(args, "path"))
+            .with_rule_name("Grep")
+    }
+
     fn spec(&self) -> ToolSpec {
         with_prompt(
             spec(
@@ -221,6 +227,10 @@ impl Tool for GrepTool {
 impl Tool for ConfiguredGrepTool {
     fn replay_policy(&self) -> pi_core::ToolReplay {
         pi_core::ToolReplay::Safe
+    }
+
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        GrepTool.permission_profile(args)
     }
 
     fn spec(&self) -> ToolSpec {

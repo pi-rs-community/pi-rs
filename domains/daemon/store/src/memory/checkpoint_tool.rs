@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
+use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 
@@ -123,6 +123,11 @@ pub fn checkpoint_save_tool(outbox: DurableOutbox) -> Arc<dyn Tool> {
 
 #[async_trait]
 impl Tool for CheckpointSaveTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::owner_preauthorized_state()
+            .with_rule_name("CheckpointSave")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,

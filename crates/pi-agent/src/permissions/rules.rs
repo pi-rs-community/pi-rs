@@ -243,9 +243,25 @@ impl CompiledPermissionRules {
         tool_name: &str,
         canonical_args: &Value,
     ) -> Option<&'a PermissionRule> {
-        self.deny
-            .iter()
-            .find(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Restrict))
+        self.match_deny_with_context(tool_name, canonical_args, None, None)
+    }
+
+    pub fn match_deny_with_context<'a>(
+        &'a self,
+        tool_name: &str,
+        canonical_args: &Value,
+        profile: Option<&pi_plugin::ToolPermissionProfile>,
+        home_dir: Option<&str>,
+    ) -> Option<&'a PermissionRule> {
+        self.deny.iter().find(|rule| {
+            rule.matches_with_context(
+                tool_name,
+                canonical_args,
+                profile,
+                home_dir,
+                RuleMatchMode::Restrict,
+            )
+        })
     }
 
     pub fn match_ask<'a>(
@@ -253,9 +269,25 @@ impl CompiledPermissionRules {
         tool_name: &str,
         canonical_args: &Value,
     ) -> Option<&'a PermissionRule> {
-        self.ask
-            .iter()
-            .find(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Restrict))
+        self.match_ask_with_context(tool_name, canonical_args, None, None)
+    }
+
+    pub fn match_ask_with_context<'a>(
+        &'a self,
+        tool_name: &str,
+        canonical_args: &Value,
+        profile: Option<&pi_plugin::ToolPermissionProfile>,
+        home_dir: Option<&str>,
+    ) -> Option<&'a PermissionRule> {
+        self.ask.iter().find(|rule| {
+            rule.matches_with_context(
+                tool_name,
+                canonical_args,
+                profile,
+                home_dir,
+                RuleMatchMode::Restrict,
+            )
+        })
     }
 
     pub fn match_allow<'a>(
@@ -263,9 +295,25 @@ impl CompiledPermissionRules {
         tool_name: &str,
         canonical_args: &Value,
     ) -> Option<&'a PermissionRule> {
-        self.allow
-            .iter()
-            .find(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Allow))
+        self.match_allow_with_context(tool_name, canonical_args, None, None)
+    }
+
+    pub fn match_allow_with_context<'a>(
+        &'a self,
+        tool_name: &str,
+        canonical_args: &Value,
+        profile: Option<&pi_plugin::ToolPermissionProfile>,
+        home_dir: Option<&str>,
+    ) -> Option<&'a PermissionRule> {
+        self.allow.iter().find(|rule| {
+            rule.matches_with_context(
+                tool_name,
+                canonical_args,
+                profile,
+                home_dir,
+                RuleMatchMode::Allow,
+            )
+        })
     }
 }
 
@@ -404,73 +452,152 @@ impl PermissionRule {
     }
 
     fn matches(&self, tool_name: &str, canonical_args: &Value, mode: RuleMatchMode) -> bool {
+        self.matches_with_context(tool_name, canonical_args, None, None, mode)
+    }
+
+    fn matches_with_context(
+        &self,
+        tool_name: &str,
+        canonical_args: &Value,
+        profile: Option<&pi_plugin::ToolPermissionProfile>,
+        home_dir: Option<&str>,
+        mode: RuleMatchMode,
+    ) -> bool {
         let canonical_tool = canonicalize_rule_tool_name(tool_name);
-        if !wildcard_match(&self.tool_pattern, &canonical_tool) {
+        let rule_alias = profile
+            .and_then(|p| p.rule_name.as_deref())
+            .map(canonicalize_rule_tool_name);
+        let name_matched = tool_identifier_matches(&self.tool_pattern, &canonical_tool)
+            || rule_alias
+                .as_deref()
+                .is_some_and(|alias| tool_identifier_matches(&self.tool_pattern, alias));
+        if !name_matched {
             return false;
         }
         let Some(ref spec) = self.specifier else {
             return true;
         };
 
-        match canonical_tool.as_str() {
-            "bash" => {
-                let Some(cmd) = canonical_args.get("command").and_then(Value::as_str) else {
+        if let Some(prof) = profile {
+            if prof.effect_kind == pi_plugin::ToolPermissionEffect::Shell
+                || prof.shell_command.is_some()
+            {
+                let Some(cmd) = prof
+                    .shell_command
+                    .as_deref()
+                    .or_else(|| canonical_args.get("command").and_then(Value::as_str))
+                else {
                     return false;
                 };
-                match mode {
+                return match mode {
                     RuleMatchMode::Restrict => bash_matches_restrict_pattern(cmd, spec),
                     RuleMatchMode::Allow => bash_matches_allow_pattern(cmd, spec),
-                }
+                };
             }
-            "read" | "write" | "edit" | "hashline_edit" | "apply_patch" | "ls" | "find"
-            | "grep" => {
-                let paths = extract_file_paths(canonical_tool.as_str(), canonical_args);
+            if !prof.target_paths.is_empty()
+                || prof.effect_kind == pi_plugin::ToolPermissionEffect::MutatingFile
+            {
+                let fallback_paths;
+                let paths: &[String] = if !prof.target_paths.is_empty() {
+                    &prof.target_paths
+                } else {
+                    fallback_paths = extract_file_paths(&canonical_tool, canonical_args);
+                    &fallback_paths
+                };
                 if paths.is_empty() {
                     return false;
                 }
-                match mode {
-                    RuleMatchMode::Restrict => paths.iter().any(|p| path_glob_matches(spec, p)),
-                    RuleMatchMode::Allow => paths.iter().all(|p| path_glob_matches(spec, p)),
-                }
+                return match mode {
+                    RuleMatchMode::Restrict => paths
+                        .iter()
+                        .any(|p| path_glob_matches_with_home(spec, p, home_dir)),
+                    RuleMatchMode::Allow => paths
+                        .iter()
+                        .all(|p| path_glob_matches_with_home(spec, p, home_dir)),
+                };
             }
-            "schedule" => canonical_args
-                .get("action")
-                .and_then(Value::as_str)
-                .is_some_and(|action| wildcard_match(spec, action.trim())),
-            "spawn_agent" => canonical_args
-                .get("agent")
-                .or_else(|| canonical_args.get("name"))
-                .or_else(|| canonical_args.get("role"))
-                .and_then(Value::as_str)
-                .is_some_and(|agent| wildcard_match(spec, agent.trim())),
-            _ => {
-                let rendered = canonical_json_string(canonical_args);
-                wildcard_match(spec, &rendered)
+            if let Some(ref rule_spec) = prof.rule_specifier {
+                return wildcard_match(spec, rule_spec.trim());
             }
         }
+
+        // Structural JSON fallback when a tool does not declare explicit shell/path/specifier hints.
+        if let Some(cmd) = canonical_args.get("command").and_then(Value::as_str)
+            && canonical_args
+                .as_object()
+                .is_some_and(|map| !map.contains_key("path") && !map.contains_key("action"))
+        {
+            return match mode {
+                RuleMatchMode::Restrict => bash_matches_restrict_pattern(cmd, spec),
+                RuleMatchMode::Allow => bash_matches_allow_pattern(cmd, spec),
+            };
+        }
+        let paths = extract_file_paths(&canonical_tool, canonical_args);
+        if !paths.is_empty() {
+            return match mode {
+                RuleMatchMode::Restrict => paths
+                    .iter()
+                    .any(|p| path_glob_matches_with_home(spec, p, home_dir)),
+                RuleMatchMode::Allow => paths
+                    .iter()
+                    .all(|p| path_glob_matches_with_home(spec, p, home_dir)),
+            };
+        }
+        for key in ["action", "agent", "name", "role"] {
+            if let Some(val) = canonical_args.get(key).and_then(Value::as_str) {
+                return wildcard_match(spec, val.trim());
+            }
+        }
+        let rendered = canonical_json_string(canonical_args);
+        wildcard_match(spec, &rendered)
     }
 }
 
+fn tool_identifier_matches(pattern: &str, candidate: &str) -> bool {
+    wildcard_match(pattern, candidate)
+        || (!pattern.contains(['*', '?'])
+            && pattern.replace(['_', '-'], "") == candidate.replace(['_', '-'], ""))
+}
+
+/// Normalizes PascalCase or mixed-case rule identifiers (for example `SpawnAgent`,
+/// `HashlineEdit`, `Read`) into lowercase `snake_case` without hardcoding tool tables.
 pub fn canonicalize_rule_tool_name(raw: &str) -> String {
     let trimmed = raw.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
-        "bash" => "bash".to_owned(),
-        "read" => "read".to_owned(),
-        "write" => "write".to_owned(),
-        "edit" => "edit".to_owned(),
-        "hashline_edit" | "hashlineedit" => "hashline_edit".to_owned(),
-        "apply_patch" | "applypatch" => "apply_patch".to_owned(),
-        "grep" => "grep".to_owned(),
-        "find" | "glob" => "find".to_owned(),
-        "ls" => "ls".to_owned(),
-        "agent" | "spawn_agent" | "spawnagent" => "spawn_agent".to_owned(),
-        "schedule" => "schedule".to_owned(),
-        "codemode" => "codemode".to_owned(),
-        _ => trimmed.to_owned(),
+    if trimmed.is_empty() {
+        return String::new();
     }
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    if !has_upper {
+        return trimmed.to_owned();
+    }
+    if !trimmed.contains('_') && !trimmed.contains('-') && !trimmed.contains('*') {
+        let chars: Vec<char> = trimmed.chars().collect();
+        let mut out = String::with_capacity(trimmed.len() + 4);
+        for (idx, &ch) in chars.iter().enumerate() {
+            if ch.is_ascii_uppercase() {
+                if idx > 0 {
+                    let prev = chars[idx - 1];
+                    let next_is_lower = chars
+                        .get(idx + 1)
+                        .is_some_and(|next| next.is_ascii_lowercase());
+                    if prev.is_ascii_lowercase()
+                        || prev.is_ascii_digit()
+                        || (prev.is_ascii_uppercase() && next_is_lower)
+                    {
+                        out.push('_');
+                    }
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    trimmed.to_ascii_lowercase()
 }
 
-pub fn extract_file_paths(tool: &str, canonical_args: &Value) -> Vec<String> {
+pub fn extract_file_paths(_tool: &str, canonical_args: &Value) -> Vec<String> {
     let mut paths = Vec::new();
     for key in ["path", "file_path", "file", "dir", "directory", "target"] {
         if let Some(p) = canonical_args.get(key).and_then(Value::as_str) {
@@ -480,11 +607,10 @@ pub fn extract_file_paths(tool: &str, canonical_args: &Value) -> Vec<String> {
             }
         }
     }
-    if tool == "apply_patch"
-        && let Some(patch_text) = canonical_args
-            .get("patch")
-            .or_else(|| canonical_args.get("input"))
-            .and_then(Value::as_str)
+    if let Some(patch_text) = canonical_args
+        .get("patch")
+        .or_else(|| canonical_args.get("input"))
+        .and_then(Value::as_str)
     {
         for line in patch_text.lines() {
             let trimmed = line.trim();
@@ -512,10 +638,37 @@ pub fn normalize_path_for_match(raw: &str) -> String {
     stripped.to_owned()
 }
 
-fn expand_tilde_if_home(path: &str) -> Option<String> {
-    let home = std::env::var_os("HOME")?;
-    let home_str = home.to_string_lossy();
-    let home_norm = home_str.trim_end_matches('/');
+/// Resolves the user home directory strictly from an injected [`pi_core::Environment`]
+/// without reading ambient `std::env`.
+pub fn extract_home_from_env(env: Option<&pi_core::Environment>) -> Option<String> {
+    let env = env?;
+    if let Ok(Some(home)) = env.metadata::<String>("homeDir") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(normalize_path_for_match(trimmed));
+        }
+    }
+    if let Ok(Some(map)) = env.metadata::<std::collections::BTreeMap<String, String>>("env")
+        && let Some(path) =
+            pi_core::path::user_home_dir_from(|key| map.get(key).map(std::ffi::OsString::from))
+    {
+        return Some(normalize_path_for_match(&path.to_string_lossy()));
+    }
+    pi_core::path::user_home_dir_from(|key| {
+        env.metadata::<String>(key)
+            .ok()
+            .flatten()
+            .map(std::ffi::OsString::from)
+    })
+    .map(|path| normalize_path_for_match(&path.to_string_lossy()))
+}
+
+fn expand_tilde_with_home(path: &str, home_dir: Option<&str>) -> Option<String> {
+    let home = home_dir?;
+    let home_norm = home.trim_end_matches('/');
+    if home_norm.is_empty() {
+        return None;
+    }
     if path == "~" {
         Some(home_norm.to_owned())
     } else {
@@ -524,7 +677,12 @@ fn expand_tilde_if_home(path: &str) -> Option<String> {
     }
 }
 
+#[allow(dead_code)]
 fn path_glob_matches(pattern: &str, candidate: &str) -> bool {
+    path_glob_matches_with_home(pattern, candidate, None)
+}
+
+fn path_glob_matches_with_home(pattern: &str, candidate: &str, home_dir: Option<&str>) -> bool {
     let pat_norm = normalize_path_for_match(pattern);
     let cand_norm = normalize_path_for_match(candidate);
 
@@ -539,10 +697,11 @@ fn path_glob_matches(pattern: &str, candidate: &str) -> bool {
         return true;
     }
 
-    // Match after expanding `~/` against `$HOME` on either side so `~/.ssh/*` matches
-    // `/Users/alice/.ssh/id_rsa` and vice versa.
-    let pat_expanded = expand_tilde_if_home(&pat_norm).unwrap_or_else(|| pat_norm.clone());
-    let cand_expanded = expand_tilde_if_home(&cand_norm).unwrap_or_else(|| cand_norm.clone());
+    // Match after expanding `~/` against the Environment-supplied home directory on either side.
+    let pat_expanded =
+        expand_tilde_with_home(&pat_norm, home_dir).unwrap_or_else(|| pat_norm.clone());
+    let cand_expanded =
+        expand_tilde_with_home(&cand_norm, home_dir).unwrap_or_else(|| cand_norm.clone());
     path_segments_glob_match(&pat_expanded, &cand_expanded)
 }
 

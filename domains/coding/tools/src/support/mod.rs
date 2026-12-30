@@ -16,8 +16,8 @@ pub use pi_workspace::{
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use pi_plugin::{ToolContext, ToolError};
 use pi_core::{ToolExecutionMode, ToolSpec};
+use pi_plugin::{ToolContext, ToolError};
 
 /// Returns the Coding workspace execution directory from `context`, or an actionable execution error
 /// if no Coding workspace is attached to the active [`pi_core::Environment`].
@@ -25,6 +25,16 @@ pub fn require_tool_cwd(context: &ToolContext) -> Result<PathBuf, ToolError> {
     context
         .require_cwd()
         .map_err(|error| execution(error.to_string()))
+}
+
+pub(crate) fn extract_raw_str_arg(args: &RawValue, key: &str) -> Option<String> {
+    serde_json::from_str::<Value>(args.get())
+        .ok()?
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 use serde_json::{Value, json, value::RawValue};
 use unicode_normalization::UnicodeNormalization as _;

@@ -299,9 +299,11 @@ struct ModelOverride {
 
 #[allow(dead_code)]
 #[derive(JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct ModelPromptCacheSchema {
     short: Option<f64>,
     long: Option<f64>,
+    budget_thinking_invalidates_replay: Option<bool>,
 }
 
 fn validate_prompt_cache(value: &Option<ModelPromptCache>, _: &()) -> garde::Result {
@@ -1329,6 +1331,11 @@ impl ModelDefinition {
         );
         spec.input_limits = definition.input_limits.map(Box::new);
         spec.prompt_cache = definition.prompt_cache.map(Box::new);
+        if spec.api == ANTHROPIC_MESSAGES_API
+            && let Some(cache) = spec.prompt_cache.as_deref_mut()
+        {
+            cache.budget_thinking_invalidates_replay = true;
+        }
         spec.sampling_params_by_thinking_level = definition
             .sampling_params_by_thinking_level
             .map(raw_sampling_levels)
@@ -1372,6 +1379,8 @@ pub(crate) fn apply_override(spec: &mut ModelSpec, value: &PreparedOverride) {
         let base = spec.prompt_cache.get_or_insert_with(Box::default);
         base.short = cache.short.or(base.short);
         base.long = cache.long.or(base.long);
+        base.budget_thinking_invalidates_replay |=
+            cache.budget_thinking_invalidates_replay || spec.api == ANTHROPIC_MESSAGES_API;
     }
     if let Some(levels) = &value.sampling_params_by_thinking_level {
         let base = spec

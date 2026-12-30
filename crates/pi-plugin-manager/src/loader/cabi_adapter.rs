@@ -14,6 +14,10 @@ use pi_channel_sdk::{
     LiveProgressTarget, OutboundDelivery, OutboundReceipt, RunProgressView, ThreadContextMessage,
     ThreadKey,
 };
+use pi_core::{
+    AbortHandle, AbortSignal, AnyModelSpec, ModelSpec, PluginId, ProviderId, StreamEvent,
+    ToolCallId, ToolReplay, ToolResult, ToolSpec,
+};
 use pi_plugin::prelude::async_trait;
 use pi_plugin::{
     AgentBeforeSettleEvent, AgentEndEvent, AgentHookInterests, AgentPluginContext,
@@ -28,10 +32,6 @@ use pi_plugin::{
     ToolContext, ToolError, ToolExecutionEndEvent, ToolExecutionStartEvent,
     ToolExecutionUpdateEvent, ToolResultEvent, ToolResultPatch, ToolSecurityProfile, ToolUpdate,
     ToolUpdateSink, TurnEndEvent, TurnStartEvent, UserBashEvent, UserBashOverride, UserBashResult,
-};
-use pi_core::{
-    AbortHandle, AbortSignal, AnyModelSpec, ModelSpec, PluginId, ProviderId, StreamEvent,
-    ToolCallId, ToolReplay, ToolResult, ToolSpec,
 };
 use pi_plugin_abi::{
     C_RESULT_ABORTED, C_RESULT_INVALID_OPTIONS, C_RESULT_NONE, C_RESULT_OK, C_RESULT_PANIC,
@@ -48,8 +48,6 @@ use serde_json::value::RawValue;
 use tokio::sync::mpsc;
 
 use super::{NativePluginError, PinnedLibrary};
-#[cfg(feature = "channel-abi")]
-use crate::native::wire::{ChannelDescribeWire, ChannelInvokeOp, InboxAdmitErrorWire};
 use crate::native::wire::{
     BeforeAgentStartPatchWire, CommandDescriptorWire, CommandOutcomeWire, ContextPatchWire,
     HostCallAsyncOp, HostCallSyncOp, HostContextErrorWire, InputPatchWire, MessageEndPatchWire,
@@ -59,6 +57,8 @@ use crate::native::wire::{
     SessionIdentityWire, ToolCallPatchWire, ToolDescriptorWire, ToolResultPatchWire,
     ToolResultWire, env_to_map, json_value_to_raw,
 };
+#[cfg(feature = "channel-abi")]
+use crate::native::wire::{ChannelDescribeWire, ChannelInvokeOp, InboxAdmitErrorWire};
 
 // ---- Shared owned C-ABI instance with deterministic destroy on Drop ----
 
@@ -1302,6 +1302,29 @@ impl Tool for CAbiToolAdapter {
             .ok()
             .and_then(|text| serde_json::from_str::<ToolSecurityProfile>(text).ok())
             .unwrap_or_default()
+    }
+
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        let sec = self.security_profile(args);
+        let paths: Vec<String> = sec
+            .target_paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        match sec.effect {
+            pi_plugin::ToolEffect::ReadOnly => {
+                pi_plugin::ToolPermissionProfile::read_only().with_target_paths(paths)
+            }
+            pi_plugin::ToolEffect::Mutating => {
+                pi_plugin::ToolPermissionProfile::mutating_file(paths)
+            }
+            pi_plugin::ToolEffect::ShellOrProcess => {
+                pi_plugin::ToolPermissionProfile::shell(sec.commands.into_iter().next())
+            }
+            pi_plugin::ToolEffect::Network | pi_plugin::ToolEffect::Unknown => {
+                pi_plugin::ToolPermissionProfile::external_side_effect().with_target_paths(paths)
+            }
+        }
     }
 
     async fn prepare_arguments(

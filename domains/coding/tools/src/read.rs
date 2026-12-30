@@ -12,16 +12,16 @@ use crate::support::{
     resolve_read_path, spec, with_prompt,
 };
 use async_trait::async_trait;
-use pi_plugin::{
-    Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
-    ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
-    ViewStyle,
-};
 use pi_core::{
     AbortSignal, ContentBlock, ModelImageResizeOptions, ModelInput, PluginId, ToolCallId,
     ToolResult, ToolSpec,
 };
 use pi_media::image::{ImagePolicy, detect_mime_type, process_image};
+use pi_plugin::{
+    Plugin, Presentation, RegisterContext, SemanticColor, Tool, ToolContext, ToolError,
+    ToolPresentationContext, ToolPresenter, ToolUpdateSink, ViewBlock, ViewLine, ViewSpan,
+    ViewStyle,
+};
 use serde_json::{Value, json, value::RawValue};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -286,6 +286,12 @@ impl Tool for ReadTool {
         pi_core::ToolReplay::Safe
     }
 
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::read_only()
+            .with_target_paths(crate::support::extract_raw_str_arg(args, "path"))
+            .with_rule_name("Read")
+    }
+
     fn spec(&self) -> ToolSpec {
         let mut tool = with_prompt(
             spec(
@@ -329,6 +335,10 @@ impl Tool for ReadTool {
 impl Tool for ConfiguredReadTool {
     fn replay_policy(&self) -> pi_core::ToolReplay {
         pi_core::ToolReplay::Safe
+    }
+
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        ReadTool.permission_profile(args)
     }
 
     fn spec(&self) -> ToolSpec {

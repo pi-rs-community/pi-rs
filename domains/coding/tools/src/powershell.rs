@@ -7,11 +7,11 @@ use crate::bash::{
 };
 use crate::support::{execution, json_value, raw_json, require_str};
 use async_trait::async_trait;
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
     Plugin, Presentation, RegisterContext, Tool, ToolCapabilities, ToolContext, ToolError,
     ToolPresentationContext, ToolPresenter, ToolUpdateSink,
 };
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_shell::ShellConfiguration;
 use serde_json::{Value, value::RawValue};
 
@@ -133,6 +133,14 @@ impl Plugin for ConfiguredPowerShellPlugin {
 
 #[async_trait]
 impl Tool for PowerShellTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::shell(crate::support::extract_raw_str_arg(
+            args, "command",
+        ))
+        .with_plan_readonly(Some(false))
+        .with_rule_name("PowerShell")
+    }
+
     fn spec(&self) -> ToolSpec {
         powershell_spec(true)
     }
@@ -157,6 +165,10 @@ impl Tool for PowerShellTool {
 
 #[async_trait]
 impl Tool for ConfiguredPowerShellTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        PowerShellTool.permission_profile(args)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec_for(ToolCapabilities::TOP_LEVEL_DEFAULT)
     }

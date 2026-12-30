@@ -243,10 +243,24 @@ impl crate::TerminalPermissionGate for ChainedTerminalPermissionGate {
         final_args: &Arc<serde_json::value::RawValue>,
         ctx: &crate::ToolContext,
     ) -> std::result::Result<Option<crate::ToolCallPatch>, crate::ToolError> {
+        self.check_with_profile(tool_name, final_args, None, ctx)
+            .await
+    }
+
+    async fn check_with_profile(
+        &self,
+        tool_name: &str,
+        final_args: &Arc<serde_json::value::RawValue>,
+        profile: Option<&crate::ToolPermissionProfile>,
+        ctx: &crate::ToolContext,
+    ) -> std::result::Result<Option<crate::ToolCallPatch>, crate::ToolError> {
         let mut current_args = Arc::clone(final_args);
         let mut combined: Option<crate::ToolCallPatch> = None;
         for gate in &self.gates {
-            if let Some(patch) = gate.check(tool_name, &current_args, ctx).await? {
+            if let Some(patch) = gate
+                .check_with_profile(tool_name, &current_args, profile, ctx)
+                .await?
+            {
                 if let Some(ref next_args) = patch.arguments {
                     current_args = Arc::clone(next_args);
                 }

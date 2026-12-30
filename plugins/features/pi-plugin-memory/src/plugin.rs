@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use pi_core::{Environment, PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use pi_plugin::{
     AgentPluginContext, AgentSettledEvent, AgentStartEvent, BeforeAgentStartEvent,
     BeforeAgentStartPatch, InputContext, InputEvent, InputPatch, NoticeLevel, Plugin, PluginError,
@@ -12,7 +13,6 @@ use pi_plugin::{
     SessionPluginContext, SessionShutdownEvent, SessionStartEvent, Tool, ToolCallBlock,
     ToolCallEvent, ToolCallPatch, ToolContext, ToolError, ToolUpdateSink,
 };
-use pi_core::{Environment, PluginId, ToolCallId, ToolExecutionMode, ToolResult, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::task::JoinHandle;
@@ -89,6 +89,10 @@ impl WikiNoteSaveTool {
 
 #[async_trait]
 impl Tool for WikiNoteSaveTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::owner_preauthorized_state().with_rule_name("WikiNoteSave")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,
@@ -619,11 +623,11 @@ mod tests {
     use super::*;
     use crate::config::WikiMemoryConfig;
     use crate::inbox_notes::save_inbox_note;
-    use pi_plugin::{
-        AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver,
-    };
     use pi_core::{
         AgentContext, AssistantMessage, Environment, ModelId, ProviderId, RunId, ToolCall,
+    };
+    use pi_plugin::{
+        AbortHandle, RegistriesBuilder, RenderedSystemPrompt, RunSystemPrompt, SystemPromptResolver,
     };
     use serde_json::json;
 

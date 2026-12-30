@@ -5,9 +5,16 @@ use pi_core::ModelSpec;
 pub(crate) fn github_copilot_shared_models() -> &'static [Arc<ModelSpec>] {
     static CATALOG: OnceLock<Vec<Arc<ModelSpec>>> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let models: Vec<ModelSpec> =
+        let mut models: Vec<ModelSpec> =
             serde_json::from_str(include_str!("../data/github-copilot.json"))
                 .expect("checked-in github-copilot chat catalog");
+        for model in &mut models {
+            if model.api == "anthropic-messages"
+                && let Some(cache) = model.prompt_cache.as_deref_mut()
+            {
+                cache.budget_thinking_invalidates_replay = true;
+            }
+        }
         models.into_iter().map(Arc::new).collect()
     })
 }

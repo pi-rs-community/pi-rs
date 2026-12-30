@@ -1,16 +1,20 @@
 //! Unified declarative permission policy shared across interactive frontends (CLI, TUI, RPC,
 //! `--print`) and unattended daemon turns (`PromptInteractive` vs `SuspendUnattended`).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use pi_plugin::{ToolPermissionEffect, ToolPermissionProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::risk::{
-    PolicyDecision, detect_builtin_high_risk, is_core_readonly_builtin,
-    is_owner_always_allowed_builtin, is_owner_readonly_first_party_builtin, summarize_snippet,
+    PolicyDecision, detect_builtin_high_risk_with_profile, infer_fallback_permission_profile,
+    summarize_snippet,
 };
-use super::rules::{CompiledPermissionRules, OwnerPermissionMode, PermissionRuleSet};
+use super::rules::{
+    CompiledPermissionRules, OwnerPermissionMode, PermissionRuleSet, extract_home_from_env,
+};
 use super::shell_classifier::is_safe_readonly_shell_command;
 
 /// Execution venue deciding how approval-required calls settle.
@@ -54,6 +58,8 @@ pub struct PermissionPolicy {
     mode: OwnerPermissionMode,
     compiled_rules: CompiledPermissionRules,
     extra_readonly_tools: BTreeSet<String>,
+    plan_mode_instructions: Option<String>,
+    home_dir: Option<String>,
 }
 
 impl PermissionPolicy {
@@ -62,6 +68,8 @@ impl PermissionPolicy {
             mode,
             compiled_rules: rules.compile(),
             extra_readonly_tools: BTreeSet::new(),
+            plan_mode_instructions: None,
+            home_dir: None,
         }
     }
 
@@ -73,6 +81,8 @@ impl PermissionPolicy {
             mode,
             compiled_rules,
             extra_readonly_tools: BTreeSet::new(),
+            plan_mode_instructions: None,
+            home_dir: None,
         }
     }
 
@@ -90,6 +100,25 @@ impl PermissionPolicy {
         self
     }
 
+    #[must_use]
+    pub fn with_plan_mode_instructions(mut self, instructions: impl Into<String>) -> Self {
+        let text = instructions.into();
+        if !text.trim().is_empty() {
+            self.plan_mode_instructions = Some(text);
+        }
+        self
+    }
+
+    pub fn plan_mode_instructions(&self) -> Option<&str> {
+        self.plan_mode_instructions.as_deref()
+    }
+
+    #[must_use]
+    pub fn with_environment(mut self, env: &pi_core::Environment) -> Self {
+        self.home_dir = extract_home_from_env(Some(env));
+        self
+    }
+
     pub fn mode(&self) -> OwnerPermissionMode {
         self.mode
     }
@@ -99,33 +128,31 @@ impl PermissionPolicy {
     }
 
     pub fn is_plan_readonly_call(&self, tool: &str, canonical_args: &Value) -> bool {
-        if is_core_readonly_builtin(tool)
-            || matches!(
-                tool,
-                "session_search"
-                    | "memory_search"
-                    | "skill_view"
-                    | "skills_list"
-                    | "wait_agent"
-                    | "list_agents"
-            )
-            || self.extra_readonly_tools.contains(tool)
-        {
+        self.is_plan_readonly_with_profile(tool, canonical_args, None)
+    }
+
+    pub fn is_plan_readonly_with_profile(
+        &self,
+        tool: &str,
+        canonical_args: &Value,
+        profile: Option<&ToolPermissionProfile>,
+    ) -> bool {
+        if self.extra_readonly_tools.contains(tool) {
             return true;
         }
-        if tool == "schedule" {
-            return matches!(
-                canonical_args.get("action").and_then(Value::as_str),
-                Some("list" | "history")
-            );
+        let eff = profile
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| Cow::Owned(infer_fallback_permission_profile(tool, canonical_args)));
+        match eff.plan_readonly {
+            Some(allowed) => allowed,
+            None => {
+                eff.effect_kind == ToolPermissionEffect::Shell
+                    && eff
+                        .shell_command
+                        .as_deref()
+                        .is_some_and(is_safe_readonly_shell_command)
+            }
         }
-        if tool == "bash" {
-            return canonical_args
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(is_safe_readonly_shell_command);
-        }
-        false
     }
 
     pub fn decide_interactive(
@@ -133,10 +160,25 @@ impl PermissionPolicy {
         tool_name: &str,
         canonical_args: &Value,
     ) -> (PermissionDecision, bool) {
-        self.evaluate(
+        self.evaluate_with_profile(
             PermissionExecutionTarget::Interactive,
             tool_name,
             canonical_args,
+            None,
+        )
+    }
+
+    pub fn decide_interactive_with_profile(
+        &self,
+        tool_name: &str,
+        canonical_args: &Value,
+        profile: Option<&ToolPermissionProfile>,
+    ) -> (PermissionDecision, bool) {
+        self.evaluate_with_profile(
+            PermissionExecutionTarget::Interactive,
+            tool_name,
+            canonical_args,
+            profile,
         )
     }
 
@@ -145,10 +187,11 @@ impl PermissionPolicy {
         tool_name: &str,
         canonical_args: &Value,
     ) -> (PermissionDecision, bool) {
-        self.evaluate(
+        self.evaluate_with_profile(
             PermissionExecutionTarget::Unattended,
             tool_name,
             canonical_args,
+            None,
         )
     }
 
@@ -159,9 +202,27 @@ impl PermissionPolicy {
         tool_name: &str,
         canonical_args: &Value,
     ) -> (PermissionDecision, bool) {
+        self.evaluate_with_profile(target, tool_name, canonical_args, None)
+    }
+
+    pub fn evaluate_with_profile(
+        &self,
+        target: PermissionExecutionTarget,
+        tool_name: &str,
+        canonical_args: &Value,
+        profile: Option<&ToolPermissionProfile>,
+    ) -> (PermissionDecision, bool) {
         let tool = tool_name.trim();
         let mode = self.mode;
         let rules = &self.compiled_rules;
+        let eff: Cow<'_, ToolPermissionProfile> = if self.extra_readonly_tools.contains(tool) {
+            Cow::Owned(ToolPermissionProfile::read_only())
+        } else {
+            profile.map(Cow::Borrowed).unwrap_or_else(|| {
+                Cow::Owned(infer_fallback_permission_profile(tool, canonical_args))
+            })
+        };
+        let home_dir = self.home_dir.as_deref();
 
         let settle_ask = |summary: String| -> PermissionDecision {
             match mode {
@@ -183,7 +244,9 @@ impl PermissionPolicy {
         };
 
         // 1. Explicit `deny` overrides everything, including `Bypass`.
-        if let Some(rule) = rules.match_deny(tool, canonical_args) {
+        if let Some(rule) =
+            rules.match_deny_with_context(tool, canonical_args, Some(&eff), home_dir)
+        {
             return (
                 PermissionDecision::Deny {
                     reason: format!("Tool `{tool}` is denied by `permissions.deny` rule `{rule}`."),
@@ -194,7 +257,8 @@ impl PermissionPolicy {
 
         // 2. Explicit `ask` overrides `allow` and mode defaults (skipped only in `Bypass`).
         if mode != OwnerPermissionMode::Bypass
-            && let Some(rule) = rules.match_ask(tool, canonical_args)
+            && let Some(rule) =
+                rules.match_ask_with_context(tool, canonical_args, Some(&eff), home_dir)
         {
             return (
                 settle_ask(format!(
@@ -205,14 +269,17 @@ impl PermissionPolicy {
         }
 
         // 3. Explicit `allow` rules (Plan mode remains strictly read-only).
-        if rules.match_allow(tool, canonical_args).is_some() {
+        if rules
+            .match_allow_with_context(tool, canonical_args, Some(&eff), home_dir)
+            .is_some()
+        {
             if mode == OwnerPermissionMode::Plan
-                && !self.is_plan_readonly_call(tool, canonical_args)
+                && !self.is_plan_readonly_with_profile(tool, canonical_args, Some(&eff))
             {
                 return (
                     PermissionDecision::Deny {
                         reason: format!(
-                            "Tool `{tool}` is denied in `plan` mode (read-only inspection only)."
+                            "Tool `{tool}` is denied in `plan` mode (read-only inspection only). Switch out of Plan mode to modify files or run mutating commands."
                         ),
                     },
                     false,
@@ -223,18 +290,19 @@ impl PermissionPolicy {
 
         // 4. Built-in high-risk guardrails (skipped only in `Bypass`).
         if mode != OwnerPermissionMode::Bypass
-            && let Some(risk_reason) = detect_builtin_high_risk(tool, canonical_args)
+            && let Some(risk_reason) =
+                detect_builtin_high_risk_with_profile(tool, canonical_args, Some(&eff))
         {
             return (settle_ask(risk_reason), true);
         }
 
-        // 5. Orthogonal mode defaults.
+        // 5. Orthogonal mode defaults driven declaratively by `ToolPermissionProfile`.
         if mode == OwnerPermissionMode::Bypass {
             return (PermissionDecision::Allow, false);
         }
 
         if mode == OwnerPermissionMode::Plan {
-            if self.is_plan_readonly_call(tool, canonical_args) {
+            if self.is_plan_readonly_with_profile(tool, canonical_args, Some(&eff)) {
                 return (PermissionDecision::Allow, false);
             }
             return (
@@ -247,24 +315,22 @@ impl PermissionPolicy {
             );
         }
 
-        if is_owner_always_allowed_builtin(tool)
-            || is_owner_readonly_first_party_builtin(tool)
-            || self.extra_readonly_tools.contains(tool)
-        {
+        if eff.owner_preauthorized || eff.effect_kind == ToolPermissionEffect::ReadOnly {
             return (PermissionDecision::Allow, false);
         }
 
-        match tool {
-            "write" | "edit" | "hashline_edit" | "apply_patch" => {
+        match eff.effect_kind {
+            ToolPermissionEffect::ReadOnly => (PermissionDecision::Allow, false),
+            ToolPermissionEffect::MutatingFile => {
                 if matches!(
                     mode,
                     OwnerPermissionMode::AcceptEdits | OwnerPermissionMode::Auto
                 ) {
                     return (PermissionDecision::Allow, false);
                 }
-                let target_hint = canonical_args
-                    .get("path")
-                    .and_then(Value::as_str)
+                let target_hint = eff
+                    .target_paths
+                    .first()
                     .map(|path| format!(" on `{}`", summarize_snippet(path, 80)))
                     .unwrap_or_default();
                 (
@@ -274,9 +340,10 @@ impl PermissionPolicy {
                     false,
                 )
             }
-            "bash" | "powershell" => match canonical_args.get("command").and_then(Value::as_str) {
+            ToolPermissionEffect::Shell => match eff.shell_command.as_deref() {
                 Some(cmd) => {
-                    if (tool == "bash" && is_safe_readonly_shell_command(cmd))
+                    let shell_readonly_eligible = eff.plan_readonly != Some(false);
+                    if (shell_readonly_eligible && is_safe_readonly_shell_command(cmd))
                         || mode == OwnerPermissionMode::Auto
                     {
                         (PermissionDecision::Allow, false)
@@ -298,19 +365,19 @@ impl PermissionPolicy {
                     false,
                 ),
             },
-            "spawn_agent" => {
+            ToolPermissionEffect::Delegation => {
                 if mode == OwnerPermissionMode::Auto {
                     (PermissionDecision::Allow, false)
                 } else {
                     (
-                        settle_ask(
-                            "Spawning a subagent via `spawn_agent` requires approval.".to_owned(),
-                        ),
+                        settle_ask(format!(
+                            "Spawning a subagent via `{tool}` requires approval."
+                        )),
                         false,
                     )
                 }
             }
-            _ => (
+            ToolPermissionEffect::ExternalSideEffect => (
                 settle_ask(format!("Tool `{tool}` requires approval to execute.")),
                 false,
             ),

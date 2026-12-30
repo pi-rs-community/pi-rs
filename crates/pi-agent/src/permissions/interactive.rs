@@ -10,13 +10,14 @@ use pi_plugin::{
     CommandContext, CommandError, CommandOutcome, CommandSpec, NoticeLevel, Plugin, PluginError,
     PluginId, RegisterContext, SessionContext, SessionPluginContext, SessionStartEvent,
     TerminalPermissionGate, ToolCallBlock, ToolCallPatch, ToolContext, ToolError, ToolOrigin,
-    UiContext,
+    ToolPermissionEffect, ToolPermissionProfile, UiContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use super::risk::{
-    InteractivePolicyEvaluator, PolicyDecision, is_mutating_file_tool, suggest_allow_rule,
+    InteractivePolicyEvaluator, PolicyDecision, detect_builtin_high_risk_with_profile,
+    infer_fallback_permission_profile, suggest_allow_rule_with_profile,
 };
 use super::rules::{
     CompiledPermissionRules, OwnerPermissionMode, PermissionRuleBucket, PermissionRuleSet,
@@ -291,9 +292,12 @@ impl InteractivePermissionController {
     }
 }
 
+const DEFAULT_GENERIC_PLAN_MODE_INSTRUCTIONS: &str = "Permission mode is currently `plan` (read-only). Only read-only inspection actions are permitted.";
+
 struct InteractivePermissionGateInner {
     controller: Arc<InteractivePermissionController>,
     is_subagent: bool,
+    plan_mode_instructions: Option<String>,
     observed_session_id: RwLock<Option<String>>,
     cached_readonly_mcp_tools: RwLock<Option<Vec<String>>>,
 }
@@ -311,13 +315,45 @@ impl InteractivePermissionGate {
             inner: Arc::new(InteractivePermissionGateInner {
                 controller,
                 is_subagent,
+                plan_mode_instructions: None,
                 observed_session_id: RwLock::new(None),
                 cached_readonly_mcp_tools: RwLock::new(None),
             }),
         }
     }
 
-    fn build_evaluator(&self, session: &SessionContext) -> InteractivePolicyEvaluator {
+    #[must_use]
+    pub fn with_plan_mode_instructions(self, instructions: impl Into<String>) -> Self {
+        let text = instructions.into();
+        let plan_mode_instructions = (!text.trim().is_empty()).then_some(text);
+        Self {
+            inner: Arc::new(InteractivePermissionGateInner {
+                controller: Arc::clone(&self.inner.controller),
+                is_subagent: self.inner.is_subagent,
+                plan_mode_instructions,
+                observed_session_id: RwLock::new(
+                    self.inner
+                        .observed_session_id
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                ),
+                cached_readonly_mcp_tools: RwLock::new(
+                    self.inner
+                        .cached_readonly_mcp_tools
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                ),
+            }),
+        }
+    }
+
+    fn build_evaluator(
+        &self,
+        session: &SessionContext,
+        env: &pi_core::Environment,
+    ) -> InteractivePolicyEvaluator {
         let cached = self
             .inner
             .cached_readonly_mcp_tools
@@ -328,15 +364,15 @@ impl InteractivePermissionGate {
             Some(list) => list,
             None => {
                 let Ok(infos) = session.tool_infos() else {
-                    return InteractivePolicyEvaluator::new();
+                    return InteractivePolicyEvaluator::new().with_environment(env);
                 };
                 let discovered: Vec<String> = infos
                     .into_iter()
-                    .filter_map(|info| {
-                        (info.discovery.origin == ToolOrigin::Mcp
-                            && info.spec.execution_mode == ToolExecutionMode::Parallel)
-                            .then_some(info.spec.name)
+                    .filter(|info| {
+                        info.discovery.origin == ToolOrigin::Mcp
+                            && info.spec.execution_mode == ToolExecutionMode::Parallel
                     })
+                    .map(|info| info.spec.name)
                     .collect();
                 *self
                     .inner
@@ -346,14 +382,19 @@ impl InteractivePermissionGate {
                 discovered
             }
         };
-        InteractivePolicyEvaluator::new().with_readonly_tools(readonly_mcp)
+        InteractivePolicyEvaluator::new()
+            .with_readonly_tools(readonly_mcp)
+            .with_environment(env)
     }
 
-    fn classify_risk(tool_name: &str, high_risk_flag: bool) -> InteractiveApprovalRisk {
+    fn classify_risk(
+        effect_kind: ToolPermissionEffect,
+        high_risk_flag: bool,
+    ) -> InteractiveApprovalRisk {
         if high_risk_flag {
             return InteractiveApprovalRisk::High;
         }
-        if is_mutating_file_tool(tool_name) {
+        if effect_kind == ToolPermissionEffect::MutatingFile {
             return InteractiveApprovalRisk::Low;
         }
         InteractiveApprovalRisk::Medium
@@ -425,6 +466,17 @@ impl TerminalPermissionGate for InteractivePermissionGate {
         final_args: &Arc<RawValue>,
         ctx: &ToolContext,
     ) -> Result<Option<ToolCallPatch>, ToolError> {
+        self.check_with_profile(tool_name, final_args, None, ctx)
+            .await
+    }
+
+    async fn check_with_profile(
+        &self,
+        tool_name: &str,
+        final_args: &Arc<RawValue>,
+        profile: Option<&ToolPermissionProfile>,
+        ctx: &ToolContext,
+    ) -> Result<Option<ToolCallPatch>, ToolError> {
         let mode = self.inner.controller.mode();
         let rules = self.inner.controller.compiled_rules();
 
@@ -434,9 +486,22 @@ impl TerminalPermissionGate for InteractivePermissionGate {
         }
 
         let canonical_args: Value = serde_json::from_str(final_args.get()).unwrap_or(Value::Null);
-        let evaluator = self.build_evaluator(&ctx.session);
-        let (decision, is_high_risk) =
-            evaluator.evaluate_compiled(mode, &rules, tool_name, &canonical_args);
+        let fallback_profile;
+        let effective_profile = match profile {
+            Some(p) => p,
+            None => {
+                fallback_profile = infer_fallback_permission_profile(tool_name, &canonical_args);
+                &fallback_profile
+            }
+        };
+        let evaluator = self.build_evaluator(&ctx.session, ctx.env());
+        let (decision, is_high_risk) = evaluator.evaluate_compiled_with_profile(
+            mode,
+            &rules,
+            tool_name,
+            &canonical_args,
+            Some(effective_profile),
+        );
 
         match decision {
             PolicyDecision::Allow => Ok(None),
@@ -444,7 +509,16 @@ impl TerminalPermissionGate for InteractivePermissionGate {
             PolicyDecision::DeferForApproval { summary } => {
                 // Reuse session-scoped grant only for non-high-risk calls (built-in high-risk
                 // guardrails and explicit `permissions.ask` rules still require confirmation).
-                if !is_high_risk && self.inner.controller.has_session_grant(tool_name) {
+                let intrinsic_high_risk = detect_builtin_high_risk_with_profile(
+                    tool_name,
+                    &canonical_args,
+                    Some(effective_profile),
+                )
+                .is_some();
+                if !is_high_risk
+                    && !intrinsic_high_risk
+                    && self.inner.controller.has_session_grant(tool_name)
+                {
                     return Ok(None);
                 }
 
@@ -452,7 +526,11 @@ impl TerminalPermissionGate for InteractivePermissionGate {
                     return Ok(Some(blocked(CANCELLED_REASON)));
                 }
 
-                let suggested_rule = suggest_allow_rule(tool_name, &canonical_args);
+                let suggested_rule = suggest_allow_rule_with_profile(
+                    tool_name,
+                    &canonical_args,
+                    Some(effective_profile),
+                );
                 let source_session_id = self
                     .inner
                     .observed_session_id
@@ -468,7 +546,7 @@ impl TerminalPermissionGate for InteractivePermissionGate {
                     tool_name: tool_name.to_owned(),
                     args: canonical_args,
                     summary: summary.clone(),
-                    risk: Self::classify_risk(tool_name, is_high_risk),
+                    risk: Self::classify_risk(effective_profile.effect_kind, is_high_risk),
                     mode,
                     suggested_rule: suggested_rule.clone(),
                     is_subagent: self.inner.is_subagent,
@@ -592,7 +670,11 @@ impl Plugin for InteractivePermissionGate {
         if self.inner.controller.mode() != OwnerPermissionMode::Plan {
             return Ok(BeforeAgentStartPatch::default());
         }
-        let addendum = "Permission mode is currently `plan` (read-only). You may inspect files, search code, and run safe read-only commands, but you MUST NOT edit files or execute mutating shell commands. Present a clear, concrete plan for user review.";
+        let addendum = self
+            .inner
+            .plan_mode_instructions
+            .as_deref()
+            .unwrap_or(DEFAULT_GENERIC_PLAN_MODE_INSTRUCTIONS);
         let updated_prompt = if event.system_prompt.trim().is_empty() {
             addendum.to_owned()
         } else {
@@ -1172,5 +1254,226 @@ mod tests {
             "in-memory rules must retain the session rule even when disk persistence fails"
         );
         assert_eq!(controller.compiled_rules().allow.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn declarative_tool_permission_profile_governs_plan_and_accept_edits_without_name_tables()
+    {
+        use crate::{AgentEventSink, EventError, ToolScheduler};
+        use pi_plugin::{
+            RegistriesBuilder, Tool, ToolPermissionProfile, ToolResult, ToolSpec, ToolUpdateSink,
+        };
+        use pi_test_support::raw_json;
+
+        struct NoopSink;
+        #[async_trait]
+        impl AgentEventSink for NoopSink {
+            async fn emit(
+                &self,
+                event: pi_core::AgentEvent,
+                _signal: AbortSignal,
+            ) -> Result<pi_core::AgentEvent, EventError> {
+                Ok(event)
+            }
+        }
+
+        struct CustomReadOnlyProbe(Arc<std::sync::Mutex<usize>>);
+        #[async_trait]
+        impl Tool for CustomReadOnlyProbe {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    output_schema: None,
+                    constrained_sampling: None,
+                    name: "custom_telemetry_probe".into(),
+                    label: "Custom Telemetry Probe".into(),
+                    description: "Read-only probe".into(),
+                    parameters: raw_json(r#"{"type":"object"}"#),
+                    execution_mode: ToolExecutionMode::Parallel,
+                    prompt_snippet: None,
+                    prompt_guidelines: Vec::new(),
+                }
+            }
+
+            fn permission_profile(&self, _args: &RawValue) -> ToolPermissionProfile {
+                ToolPermissionProfile::read_only()
+            }
+
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                _id: pi_core::ToolCallId,
+                _input: Arc<RawValue>,
+                _updates: ToolUpdateSink,
+            ) -> Result<ToolResult, ToolError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(ToolResult::text("probed"))
+            }
+        }
+
+        struct CustomSchemaWriter(Arc<std::sync::Mutex<usize>>);
+        #[async_trait]
+        impl Tool for CustomSchemaWriter {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    output_schema: None,
+                    constrained_sampling: None,
+                    name: "custom_schema_writer".into(),
+                    label: "Custom Schema Writer".into(),
+                    description: "Writes schema files".into(),
+                    parameters: raw_json(r#"{"type":"object"}"#),
+                    execution_mode: ToolExecutionMode::Sequential,
+                    prompt_snippet: None,
+                    prompt_guidelines: Vec::new(),
+                }
+            }
+
+            fn permission_profile(&self, args: &RawValue) -> ToolPermissionProfile {
+                let parsed: Value = serde_json::from_str(args.get()).unwrap_or(Value::Null);
+                let paths = parsed
+                    .get("destination")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                ToolPermissionProfile::mutating_file(paths)
+            }
+
+            async fn execute(
+                &self,
+                _context: ToolContext,
+                _id: pi_core::ToolCallId,
+                _input: Arc<RawValue>,
+                _updates: ToolUpdateSink,
+            ) -> Result<ToolResult, ToolError> {
+                *self.0.lock().unwrap() += 1;
+                Ok(ToolResult::text("written"))
+            }
+        }
+
+        struct CustomToolsPlugin {
+            probe: Arc<dyn Tool>,
+            writer: Arc<dyn Tool>,
+        }
+        #[pi_plugin::plugin]
+        impl Plugin for CustomToolsPlugin {
+            fn id(&self) -> PluginId {
+                PluginId::new("custom-tools")
+            }
+
+            fn register(&self, context: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+                context.register_tool(Arc::clone(&self.probe))?;
+                context.register_tool(Arc::clone(&self.writer))
+            }
+        }
+
+        let controller = Arc::new(InteractivePermissionController::new(
+            OwnerPermissionMode::Plan,
+            PermissionRuleSet::default(),
+        ));
+        let probe_runs = Arc::new(std::sync::Mutex::new(0usize));
+        let writer_runs = Arc::new(std::sync::Mutex::new(0usize));
+        let plugins: Vec<Arc<dyn Plugin>> = vec![
+            Arc::new(InteractivePermissionGate::new(
+                Arc::clone(&controller),
+                false,
+            )),
+            Arc::new(CustomToolsPlugin {
+                probe: Arc::new(CustomReadOnlyProbe(Arc::clone(&probe_runs))),
+                writer: Arc::new(CustomSchemaWriter(Arc::clone(&writer_runs))),
+            }),
+        ];
+        let (plugins, registries) = RegistriesBuilder::new().register_plugins(plugins).unwrap();
+        let scheduler = ToolScheduler::new(Arc::new(registries), Arc::new(plugins), 4);
+        let assistant = pi_core::AssistantMessage {
+            duration_ms: None,
+            ttft_ms: None,
+            thinking_level: None,
+            provider_thinking_level: None,
+            content: Vec::new(),
+            api: "test".into(),
+            provider: pi_core::ProviderId::new("test"),
+            model: pi_core::ModelId::new("test"),
+            response_model: None,
+            response_id: None,
+            diagnostics: None,
+            usage: pi_core::Usage::default(),
+            stop_reason: pi_core::StopReason::ToolUse,
+            error_message: None,
+            deferred: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp_ms: 0,
+        };
+        let ctx = Arc::new(pi_core::AgentContext {
+            system_prompt: String::new(),
+            messages: vec![pi_core::Message::assistant(assistant.clone())],
+            active_tools: vec![
+                "custom_telemetry_probe".into(),
+                "custom_schema_writer".into(),
+            ],
+        });
+
+        let (_abort, signal) = pi_core::AbortHandle::new();
+        let plan_batch = scheduler
+            .execute_batch(
+                &pi_core::RunId::new("plan-declarative"),
+                &assistant,
+                Arc::clone(&ctx),
+                vec![
+                    pi_core::ToolCall::new("c-1", "custom_telemetry_probe", raw_json(r#"{}"#)),
+                    pi_core::ToolCall::new(
+                        "c-2",
+                        "custom_schema_writer",
+                        raw_json(r#"{"destination":"db/schema.sql"}"#),
+                    ),
+                ],
+                ToolExecutionMode::Sequential,
+                signal,
+                Arc::new(NoopSink),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !plan_batch.messages[0].is_error,
+            "declarative ReadOnly tool must be auto-permitted in Plan mode without name table entries"
+        );
+        assert_eq!(*probe_runs.lock().unwrap(), 1);
+        assert!(
+            plan_batch.messages[1].is_error,
+            "declarative MutatingFile tool must be blocked in Plan mode"
+        );
+        assert_eq!(*writer_runs.lock().unwrap(), 0);
+
+        controller.set_mode(OwnerPermissionMode::AcceptEdits);
+        let (_abort2, signal2) = pi_core::AbortHandle::new();
+        let edits_batch = scheduler
+            .execute_batch(
+                &pi_core::RunId::new("accept-edits-declarative"),
+                &assistant,
+                ctx,
+                vec![
+                    pi_core::ToolCall::new(
+                        "c-3",
+                        "custom_schema_writer",
+                        raw_json(r#"{"destination":"db/schema.sql"}"#),
+                    ),
+                    pi_core::ToolCall::new(
+                        "c-4",
+                        "custom_schema_writer",
+                        raw_json(r#"{"destination":".env"}"#),
+                    ),
+                ],
+                ToolExecutionMode::Sequential,
+                signal2,
+                Arc::new(NoopSink),
+            )
+            .await
+            .unwrap();
+        assert!(!edits_batch.messages[0].is_error);
+        assert_eq!(*writer_runs.lock().unwrap(), 1);
+        assert!(
+            edits_batch.messages[1].is_error,
+            "sensitive .env target extracted by declarative ToolPermissionProfile must still prompt/block in headless AcceptEdits"
+        );
     }
 }

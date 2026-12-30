@@ -7,11 +7,11 @@ use crate::support::{
     snapshot_and_atomic_replace, spec,
 };
 use async_trait::async_trait;
+use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use pi_plugin::{
     Plugin, Presentation, RegisterContext, Tool, ToolContext, ToolError, ToolPresentationContext,
     ToolPresenter, ToolUpdateSink,
 };
-use pi_core::{PluginId, ToolCallId, ToolResult, ToolSpec};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -81,6 +81,13 @@ impl Plugin for HashlineEditPlugin {
 
 #[async_trait]
 impl Tool for HashlineEditTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::mutating_file(crate::support::extract_raw_str_arg(
+            args, "path",
+        ))
+        .with_rule_name("HashlineEdit")
+    }
+
     fn spec(&self) -> ToolSpec {
         spec(
             "hashline_edit",

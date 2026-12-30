@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_coding_tools::support::{execution, json_value, resolve_to_cwd};
-use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_core::{ToolCallId, ToolResult, ToolSpec};
+use pi_plugin::{Tool, ToolContext, ToolError, ToolUpdateSink};
 use pi_workspace::{CodingContextExt, WorkspaceSnapshot, attach_coding_environment};
 use serde_json::{Value, value::RawValue};
 
@@ -185,8 +185,32 @@ impl<T: Tool> Tool for WorkspaceBoundTool<T> {
         self.inner.spec()
     }
 
+    fn spec_for(&self, capabilities: pi_plugin::ToolCapabilities) -> ToolSpec {
+        self.inner.spec_for(capabilities)
+    }
+
     fn replay_policy(&self) -> pi_core::ToolReplay {
         self.inner.replay_policy()
+    }
+
+    fn security_profile(&self, args: &RawValue) -> pi_plugin::ToolSecurityProfile {
+        self.inner.security_profile(args)
+    }
+
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        self.inner.permission_profile(args)
+    }
+
+    fn supports_preview_diff(&self) -> bool {
+        self.inner.supports_preview_diff()
+    }
+
+    fn preview_diff(
+        &self,
+        cwd: &std::path::Path,
+        args: &RawValue,
+    ) -> Result<Option<String>, ToolError> {
+        self.inner.preview_diff(cwd, args)
     }
 
     async fn prepare_arguments(

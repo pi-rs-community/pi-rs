@@ -153,6 +153,12 @@ impl pi_plugin::Plugin for ConfiguredBashPlugin {
 
 #[async_trait]
 impl Tool for BashTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::shell(crate::support::extract_raw_str_arg(
+            args, "command",
+        ))
+    }
+
     fn spec(&self) -> ToolSpec {
         shell_tool_spec(
             "bash",
@@ -255,6 +261,10 @@ impl ConfiguredBashTool {
 
 #[async_trait]
 impl Tool for ConfiguredBashTool {
+    fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        BashTool.permission_profile(args)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec_for(ToolCapabilities::TOP_LEVEL_DEFAULT)
     }

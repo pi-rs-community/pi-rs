@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use pi_plugin::{ToolPermissionEffect, ToolPermissionProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -116,6 +118,7 @@ pub fn finalize_ask(mode: OwnerPermissionMode, summary: String) -> PolicyDecisio
 #[derive(Debug, Clone, Default)]
 pub struct InteractivePolicyEvaluator {
     extra_readonly_tools: BTreeSet<String>,
+    home_dir: Option<String>,
 }
 
 impl InteractivePolicyEvaluator {
@@ -136,34 +139,15 @@ impl InteractivePolicyEvaluator {
         self
     }
 
+    pub fn with_environment(mut self, env: &pi_core::Environment) -> Self {
+        self.home_dir = super::rules::extract_home_from_env(Some(env));
+        self
+    }
+
     pub fn is_plan_readonly_call(&self, tool: &str, canonical_args: &Value) -> bool {
-        if is_core_readonly_builtin(tool)
-            || matches!(
-                tool,
-                "session_search"
-                    | "memory_search"
-                    | "skill_view"
-                    | "skills_list"
-                    | "wait_agent"
-                    | "list_agents"
-            )
-            || self.extra_readonly_tools.contains(tool)
-        {
-            return true;
-        }
-        if tool == "schedule" {
-            return matches!(
-                canonical_args.get("action").and_then(Value::as_str),
-                Some("list" | "history")
-            );
-        }
-        if tool == "bash" {
-            return canonical_args
-                .get("command")
-                .and_then(Value::as_str)
-                .is_some_and(is_safe_readonly_shell_command);
-        }
-        false
+        let policy = PermissionPolicy::new(OwnerPermissionMode::Plan, PermissionRuleSet::default())
+            .with_readonly_tools(self.extra_readonly_tools.iter().cloned());
+        policy.is_plan_readonly_call(tool, canonical_args)
     }
 
     /// Evaluates one interactive tool call and reports both the [`PolicyDecision`] and whether a
@@ -187,97 +171,196 @@ impl InteractivePolicyEvaluator {
         tool_name: &str,
         canonical_args: &Value,
     ) -> (PolicyDecision, bool) {
-        let policy = PermissionPolicy::from_compiled(mode, rules.clone())
+        self.evaluate_compiled_with_profile(mode, rules, tool_name, canonical_args, None)
+    }
+
+    pub fn evaluate_compiled_with_profile(
+        &self,
+        mode: OwnerPermissionMode,
+        rules: &CompiledPermissionRules,
+        tool_name: &str,
+        canonical_args: &Value,
+        profile: Option<&ToolPermissionProfile>,
+    ) -> (PolicyDecision, bool) {
+        let mut policy = PermissionPolicy::from_compiled(mode, rules.clone())
             .with_readonly_tools(self.extra_readonly_tools.iter().cloned());
-        let (decision, high_risk) = policy.decide_interactive(tool_name, canonical_args);
+        if let Some(ref home) = self.home_dir
+            && let Ok(env) = pi_core::Environment::builder().metadata("homeDir", home)
+        {
+            policy = policy.with_environment(&env.build());
+        }
+        let (decision, high_risk) =
+            policy.decide_interactive_with_profile(tool_name, canonical_args, profile);
         (decision.into_policy_decision(), high_risk)
     }
 }
 
+/// Minimal structural fallback used ONLY when `PermissionPolicy` / `InteractivePolicyEvaluator`
+/// is invoked standalone without a live `pi_plugin::Tool` instance (e.g. unit tests or `!bash`).
+pub(crate) fn infer_fallback_permission_profile(
+    tool_name: &str,
+    canonical_args: &Value,
+) -> ToolPermissionProfile {
+    let canonical = canonicalize_rule_tool_name(tool_name);
+    let paths = extract_file_paths(&canonical, canonical_args);
+    match canonical.as_str() {
+        "read" | "grep" | "find" | "ls" => ToolPermissionProfile::read_only()
+            .with_target_paths(paths)
+            .with_rule_name(pascal_case_rule_name(&canonical)),
+        "write" | "edit" => ToolPermissionProfile::mutating_file(paths)
+            .with_rule_name(pascal_case_rule_name(&canonical)),
+        "bash" => ToolPermissionProfile::shell(
+            canonical_args
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        ),
+        _ => ToolPermissionProfile::external_side_effect().with_target_paths(paths),
+    }
+}
+
+pub fn pascal_case_rule_name(snake: &str) -> String {
+    if snake.contains("__") {
+        return snake.to_owned();
+    }
+    let mut out = String::with_capacity(snake.len());
+    for segment in snake.split(['_', '-']).filter(|s| !s.is_empty()) {
+        let mut chars = segment.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    if out.is_empty() {
+        snake.to_owned()
+    } else {
+        out
+    }
+}
+
 /// Suggests a narrow, safe `permissions.allow` rule for an approval card's "Always Allow" button.
-///
-/// Returns `None` for any call matching built-in high-risk guardrails, compound/redirected shell
-/// commands, or arbitrary shell/script interpreters (`sh`, `bash`, `python3`, `node`, `eval`, etc.)
-/// so dangerous actions remain one-time approval only.
 pub fn suggest_allow_rule(tool_name: &str, canonical_args: &Value) -> Option<String> {
+    suggest_allow_rule_with_profile(tool_name, canonical_args, None)
+}
+
+pub fn suggest_allow_rule_with_profile(
+    tool_name: &str,
+    canonical_args: &Value,
+    profile: Option<&ToolPermissionProfile>,
+) -> Option<String> {
     let tool = tool_name.trim();
-    if tool.is_empty() || detect_builtin_high_risk(tool, canonical_args).is_some() {
+    if tool.is_empty() {
+        return None;
+    }
+    let eff: Cow<'_, ToolPermissionProfile> = profile
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(infer_fallback_permission_profile(tool, canonical_args)));
+    if detect_builtin_high_risk_with_profile(tool, canonical_args, Some(&eff)).is_some() {
         return None;
     }
 
-    match tool {
-        "bash" => {
-            let cmd = canonical_args.get("command").and_then(Value::as_str)?;
-            suggest_safe_bash_allow_rule(cmd)
-        }
-        "read" => Some("Read".to_owned()),
-        "write" => Some("Write".to_owned()),
-        "edit" => Some("Edit".to_owned()),
-        "hashline_edit" => Some("HashlineEdit".to_owned()),
-        "apply_patch" => Some("ApplyPatch".to_owned()),
-        "spawn_agent" => {
-            let agent = canonical_args
-                .get("agent")
-                .or_else(|| canonical_args.get("name"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains(['(', ')', '*', '\n', '\r']));
-            match agent {
-                Some(agent) => Some(format!("SpawnAgent({agent})")),
-                None => Some("SpawnAgent".to_owned()),
-            }
-        }
-        "schedule" => {
-            let action = canonical_args
-                .get("action")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains(['(', ')', '*', '\n', '\r']))?;
-            Some(format!("Schedule({action})"))
-        }
-        other => (!other.contains(['(', ')', '\n', '\r'])).then(|| other.to_owned()),
+    if eff.effect_kind == ToolPermissionEffect::Shell && eff.plan_readonly != Some(false) {
+        let cmd = eff
+            .shell_command
+            .as_deref()
+            .or_else(|| canonical_args.get("command").and_then(Value::as_str))?;
+        return suggest_safe_bash_allow_rule(cmd);
     }
+
+    if let Some(ref spec) = eff.rule_specifier {
+        let clean = spec.trim();
+        if !clean.is_empty() && !clean.contains(['(', ')', '*', '\n', '\r']) {
+            let prefix = eff
+                .rule_name
+                .clone()
+                .unwrap_or_else(|| pascal_case_rule_name(&canonicalize_rule_tool_name(tool)));
+            return Some(format!("{prefix}({clean})"));
+        }
+    }
+
+    if let Some(ref prefix) = eff.rule_name {
+        return (!prefix.contains(['(', ')', '\n', '\r'])).then(|| prefix.clone());
+    }
+
+    if matches!(
+        eff.effect_kind,
+        ToolPermissionEffect::MutatingFile | ToolPermissionEffect::Delegation
+    ) {
+        let prefix = pascal_case_rule_name(&canonicalize_rule_tool_name(tool));
+        return (!prefix.contains(['(', ')', '\n', '\r'])).then_some(prefix);
+    }
+
+    (!tool.contains(['(', ')', '\n', '\r'])).then(|| tool.to_owned())
 }
 
 /// Detects permanent built-in high-risk actions that always prompt for approval (in `Default`,
 /// `AcceptEdits`, and `Auto`) or deny (in `Plan` / `DontAsk`), unless explicitly pre-authorized by
 /// `permissions.allow` or skipped in direct-Owner `Bypass`.
 pub fn detect_builtin_high_risk(tool_name: &str, canonical_args: &Value) -> Option<String> {
+    detect_builtin_high_risk_with_profile(tool_name, canonical_args, None)
+}
+
+pub fn detect_builtin_high_risk_with_profile(
+    tool_name: &str,
+    canonical_args: &Value,
+    profile: Option<&ToolPermissionProfile>,
+) -> Option<String> {
     let tool = canonicalize_rule_tool_name(tool_name);
-    match tool.as_str() {
-        "read" => {
-            for path in extract_file_paths(tool.as_str(), canonical_args) {
-                if is_sensitive_credential_path(&path) {
+    let eff: Cow<'_, ToolPermissionProfile> = profile
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(infer_fallback_permission_profile(&tool, canonical_args)));
+
+    match eff.effect_kind {
+        ToolPermissionEffect::ReadOnly => {
+            let fallback_paths;
+            let paths: &[String] = if !eff.target_paths.is_empty() {
+                &eff.target_paths
+            } else {
+                fallback_paths = extract_file_paths(&tool, canonical_args);
+                &fallback_paths
+            };
+            for path in paths {
+                if is_sensitive_credential_path(path) {
                     return Some(format!(
                         "Accessing sensitive path `{}` via `{tool}` requires owner approval.",
-                        summarize_snippet(&path, 80)
+                        summarize_snippet(path, 80)
                     ));
                 }
             }
             None
         }
-        "write" | "edit" | "hashline_edit" | "apply_patch" => {
-            for path in extract_file_paths(tool.as_str(), canonical_args) {
-                if is_sensitive_credential_path(&path) {
+        ToolPermissionEffect::MutatingFile => {
+            let fallback_paths;
+            let paths: &[String] = if !eff.target_paths.is_empty() {
+                &eff.target_paths
+            } else {
+                fallback_paths = extract_file_paths(&tool, canonical_args);
+                &fallback_paths
+            };
+            for path in paths {
+                if is_sensitive_credential_path(path) {
                     return Some(format!(
                         "Accessing sensitive path `{}` via `{tool}` requires owner approval.",
-                        summarize_snippet(&path, 80)
+                        summarize_snippet(path, 80)
                     ));
                 }
-                if is_protected_daemon_config_path(&path) {
+                if is_protected_daemon_config_path(path) {
                     return Some(format!(
                         "Modifying protected Pi config `{}` via `{tool}` requires owner approval.",
-                        summarize_snippet(&path, 80)
+                        summarize_snippet(path, 80)
                     ));
                 }
             }
             None
         }
-        "bash" => {
-            let cmd = canonical_args.get("command").and_then(Value::as_str)?;
+        ToolPermissionEffect::Shell => {
+            let cmd = eff
+                .shell_command
+                .as_deref()
+                .or_else(|| canonical_args.get("command").and_then(Value::as_str))?;
             detect_high_risk_bash_command(cmd)
         }
-        _ => None,
+        ToolPermissionEffect::Delegation | ToolPermissionEffect::ExternalSideEffect => None,
     }
 }
 
@@ -697,42 +780,6 @@ pub fn find_protected_daemon_config_mention(cmd: &str) -> Option<&'static str> {
     PROTECTED_DAEMON_CONFIG_FILES
         .into_iter()
         .find(|&file| lower.contains(file))
-}
-
-pub fn is_mutating_file_tool(tool: &str) -> bool {
-    matches!(
-        canonicalize_rule_tool_name(tool).as_str(),
-        "write" | "edit" | "hashline_edit" | "apply_patch"
-    )
-}
-
-pub fn is_core_readonly_builtin(tool: &str) -> bool {
-    matches!(
-        tool,
-        "read"
-            | "grep"
-            | "find"
-            | "ls"
-            | "tool_search"
-            | "outbox_send"
-            | "channel_thread_context"
-            | "mcp_resources"
-    )
-}
-
-pub fn is_owner_always_allowed_builtin(tool: &str) -> bool {
-    is_core_readonly_builtin(tool)
-        || matches!(
-            tool,
-            "workspace_enter" | "checkpoint_save" | "session_search" | "memory_search" | "memory"
-        )
-}
-
-pub fn is_owner_readonly_first_party_builtin(tool: &str) -> bool {
-    matches!(
-        tool,
-        "skill_view" | "skills_list" | "wait_agent" | "list_agents" | "interrupt_agent"
-    )
 }
 
 pub fn summarize_snippet(raw: &str, max_chars: usize) -> String {

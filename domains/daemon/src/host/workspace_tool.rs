@@ -611,6 +611,11 @@ impl WorkspaceEnterTool {
 
 #[async_trait]
 impl Tool for WorkspaceEnterTool {
+    fn permission_profile(&self, _args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        pi_plugin::ToolPermissionProfile::owner_preauthorized_state()
+            .with_rule_name("WorkspaceEnter")
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             output_schema: None,

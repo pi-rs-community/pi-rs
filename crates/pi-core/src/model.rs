@@ -151,6 +151,11 @@ pub struct ModelPromptCache {
     pub short: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long: Option<f64>,
+    /// Set by provider catalogs whose budget-based thinking derives `budget_tokens`
+    /// from `max_tokens` (invalidating 1-token cache-warming replays unless
+    /// `compat.forceAdaptiveThinking == true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub budget_thinking_invalidates_replay: bool,
 }
 
 /// Per-thinking-level request body fields; values remain provider-defined JSON.
@@ -237,6 +242,33 @@ impl ModelSpec {
             sampling_params_by_thinking_level: None,
             compat: None,
         }
+    }
+
+    /// Whether this model declares positive prompt-cache retention windows eligible for cache warming.
+    pub fn supports_prompt_cache_warming(&self) -> bool {
+        self.prompt_cache.as_deref().is_some_and(|cache| {
+            cache.short.is_some_and(|s| s.is_finite() && s > 0.0)
+                || cache.long.is_some_and(|l| l.is_finite() && l > 0.0)
+        })
+    }
+
+    /// Whether a 1-token cache-warming replay preserves the prompt cache at `thinking_level`.
+    pub fn is_prompt_cache_warming_replayable(&self, thinking_level: ThinkingLevel) -> bool {
+        if thinking_level == ThinkingLevel::Off {
+            return true;
+        }
+        if !self
+            .prompt_cache
+            .as_deref()
+            .is_some_and(|cache| cache.budget_thinking_invalidates_replay)
+        {
+            return true;
+        }
+        self.compat
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+            .and_then(|value| value.get("forceAdaptiveThinking")?.as_bool())
+            .unwrap_or(false)
     }
 
     /// Whether this model accepts the product's semantic thinking level.
