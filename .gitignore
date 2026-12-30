@@ -62,3 +62,6 @@ docs/
 !/docs/research/rpc-parity-audit.md
 !/docs/research/rpc-command-parity-audit.md
 .DS_Store
+
+.superpowers/
+.worktrees/
