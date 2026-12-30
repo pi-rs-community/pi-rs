@@ -41,7 +41,7 @@ jobs:
           cargo test --locked -p pi-agent --lib shell_lexer_never_panics
           cargo test --locked -p pi-markdown --test proptest_parsers
           cargo test --locked -p pi-tui-runtime --lib vt_input_decoder_never_panics
-          cargo test --locked -p pi-session-jsonl --test proptest_codec
+          cargo test --locked -p pi-session-store --test proptest_codec
           cargo test --locked -p pi-session --test proptest_invariants
 
       - name: Long-running session soak & FD leak check

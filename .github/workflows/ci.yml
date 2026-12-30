@@ -23,10 +23,11 @@ jobs:
         with:
           fetch-depth: 2
 
-      - name: Check documentation links and benchmark budget schema
+      - name: Check documentation links, benchmark budget schema, and CI package targets
         run: |
           python3 scripts/check-doc-links.py
           python3 scripts/check-bench-budgets.py --check-schema
+          python3 scripts/check-ci-packages.py
 
       - name: Check patch whitespace and classify changed files
         id: filter
@@ -204,8 +205,8 @@ jobs:
       - name: Test session import filesystem behavior
         shell: bash
         run: |
-          cargo test --locked -p pi-session-jsonl --lib import::tests::
-          cargo test --locked -p pi-session-jsonl --test current_import
+          cargo test --locked -p pi-session-store --lib jsonl::import::tests::
+          cargo test --locked -p pi-session-store --test current_import
 
   node-host:
     needs: changes

@@ -8,24 +8,18 @@ pi_core_workspace=$(dirname -- "$pi_core_script_dir")
 cd "$pi_core_workspace"
 exec cargo test --locked \
   -p pi-core \
+  -p pi-plugin \
+  -p pi-provider-core \
   -p pi-agent \
-  -p pi-runtime \
-  -p pi \
-  -p pi-coding \
-  -p pi-provider \
+  -p pi-session-core \
+  -p pi-session-store \
   -p pi-session \
-  -p pi-telemetry \
-  -p pi-workspace \
-  -p pi-tool-support \
   -p pi-shell \
+  -p pi-telemetry \
+  -p pi \
+  -p pi-workspace \
+  -p pi-coding-tools \
+  -p pi-coding \
   -p pi-plugin-prompts \
   -p pi-plugin-skills \
-  -p pi-plugin-read \
-  -p pi-plugin-write \
-  -p pi-plugin-edit \
-  -p pi-plugin-hashline-edit \
-  -p pi-plugin-bash \
-  -p pi-plugin-grep \
-  -p pi-plugin-find \
-  -p pi-plugin-ls \
   "$@"
