@@ -1946,3 +1946,138 @@ async fn slow_reload_hook_on_session_a_does_not_block_session_b_lifecycle() {
 
     manager.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn progress_subscription_resumes_live_text_deltas_after_backpressure_and_orders_before_tokens()
+ {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let repo = InMemorySessionRepository::new();
+    let manager = test_manager_with_repo(&repo, [ScriptedTurn::channel(rx)]);
+    let owner = manager
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("owner-progress"))
+                .await
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let child = manager
+        .create_session(CreateSessionOptions::journal(
+            repo.create(&crate::SessionHeader::new("child-progress"))
+                .await
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+    let id = pi_plugin::IsolatedSessionId::new(child.registration_id().to_string());
+    let _launched_id = manager
+        .inner
+        .isolated_sessions
+        .launch(
+            owner.registration_id().to_string(),
+            child.clone(),
+            CustomMessageContent::Text("stream burst".into()),
+        )
+        .await;
+    let mut sub = owner.children().subscribe_progress(&id).unwrap();
+
+    tx.send(Ok(StreamEvent::start(ResponseMetadata::new(
+        ProviderId::new("scripted"),
+        ModelId::new("test"),
+        "scripted",
+        1_000,
+    ))))
+    .unwrap();
+    tx.send(Ok(StreamEvent::TextStart { content_index: 0 }))
+        .unwrap();
+    for _ in 0..260 {
+        tx.send(Ok(StreamEvent::TextDelta {
+            content_index: 0,
+            delta: "x".to_string(),
+        }))
+        .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    // Drain everything currently queued in `sub`.
+    while let Ok(Some(_)) =
+        tokio::time::timeout(std::time::Duration::from_millis(20), sub.recv()).await
+    {}
+
+    // Emit one more delta while still mid-turn (before MessageEnd / Settled).
+    tx.send(Ok(StreamEvent::TextDelta {
+        content_index: 0,
+        delta: "LIVE_RESUMED".to_string(),
+    }))
+    .unwrap();
+
+    let resumed_event = tokio::time::timeout(std::time::Duration::from_millis(200), sub.recv())
+        .await
+        .expect("progress stream must resume delivering live TextDelta immediately after channel drains")
+        .expect("progress channel must remain open");
+    match resumed_event {
+        pi_plugin::IsolatedSessionProgressEvent::TextDelta { delta } => {
+            assert!(
+                delta.ends_with("LIVE_RESUMED"),
+                "expected coalesced delta ending with LIVE_RESUMED, got {delta:?}"
+            );
+        }
+        other => panic!("expected TextDelta after drain, got {other:?}"),
+    }
+
+    // Overflow again so `coalesced_delta` is non-empty, drain queued slots right before Done/MessageEnd,
+    // and confirm coalesced TextDelta is flushed BEFORE MessageEnd's TokensUpdated(42)!
+    for _ in 0..260 {
+        tx.send(Ok(StreamEvent::TextDelta {
+            content_index: 0,
+            delta: "y".to_string(),
+        }))
+        .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    while let Ok(Some(_)) =
+        tokio::time::timeout(std::time::Duration::from_millis(20), sub.recv()).await
+    {}
+
+    tx.send(Ok(StreamEvent::TextEnd {
+        content_index: 0,
+        text_signature: None,
+    }))
+    .unwrap();
+    tx.send(Ok(StreamEvent::done(
+        StopReason::Stop,
+        Usage {
+            input: 10,
+            output: 32,
+            total_tokens: 42,
+            ..Usage::default()
+        },
+    )))
+    .unwrap();
+    drop(tx);
+
+    let mut saw_tokens_updated = false;
+    let mut saw_text_after_tokens = false;
+    while let Some(ev) = sub.recv().await {
+        match ev {
+            pi_plugin::IsolatedSessionProgressEvent::TokensUpdated { total_tokens }
+                if total_tokens == 42 =>
+            {
+                saw_tokens_updated = true;
+            }
+            pi_plugin::IsolatedSessionProgressEvent::TextDelta { .. } if saw_tokens_updated => {
+                saw_text_after_tokens = true;
+            }
+            pi_plugin::IsolatedSessionProgressEvent::Settled => break,
+            _ => {}
+        }
+    }
+    assert!(saw_tokens_updated, "expected TokensUpdated(42)");
+    assert!(
+        !saw_text_after_tokens,
+        "TextDelta must never be delivered after MessageEnd's TokensUpdated"
+    );
+
+    owner.children().wait(&id).await.unwrap();
+    manager.shutdown().await.unwrap();
+}

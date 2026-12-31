@@ -370,10 +370,17 @@ impl WriterQueue {
 
 type LeaseRefKey = (String, String, String, u32);
 
+#[derive(Default)]
+struct LocalLeaseRefEntry {
+    committed: usize,
+    pending: usize,
+    needs_release_if_zero: bool,
+}
+
 pub struct SqliteWriterHandle {
     db_path: PathBuf,
     queue: Arc<WriterQueue>,
-    local_lease_refs: Mutex<HashMap<LeaseRefKey, usize>>,
+    local_lease_refs: Mutex<HashMap<LeaseRefKey, LocalLeaseRefEntry>>,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -409,23 +416,8 @@ impl Drop for PendingAcquireRefGuard<'_> {
         if self.committed {
             return;
         }
-        if self.enqueued {
-            self.writer.release_lease_ref_detached(
-                self.key.0.clone(),
-                self.holder_kind.clone(),
-                self.key.2.clone(),
-                self.key.3,
-            );
-        } else {
-            let mut refs = self.writer.local_lease_refs.lock();
-            if let Some(count) = refs.get_mut(&self.key) {
-                if *count > 1 {
-                    *count -= 1;
-                } else {
-                    refs.remove(&self.key);
-                }
-            }
-        }
+        self.writer
+            .abort_pending_lease_ref(&self.key, &self.holder_kind, self.enqueued);
     }
 }
 
@@ -594,10 +586,10 @@ impl SqliteWriterHandle {
             holder_id.clone(),
             pid,
         );
-        *self.local_lease_refs.lock().entry(key.clone()).or_insert(0) += 1;
+        self.begin_pending_lease_ref(&key);
         let mut ref_guard = PendingAcquireRefGuard {
             writer: self,
-            key,
+            key: key.clone(),
             holder_kind: holder_kind.clone(),
             enqueued: false,
             committed: false,
@@ -616,12 +608,14 @@ impl SqliteWriterHandle {
         ref_guard.enqueued = true;
         match rx.await.map_err(|_| writer_closed_err())? {
             Ok(info) => {
+                self.commit_pending_lease_ref(&key);
                 ref_guard.committed = true;
                 Ok(info)
             }
             Err(err) => {
                 // `AcquireLease` failed inside SQLite without mutating `session_leases`;
-                // only decrement the pre-reserved local reference count.
+                // mark `enqueued = false` so `PendingAcquireRefGuard` only dispatches
+                // `ReleaseLease` if an earlier committed lease transferred its release duty.
                 ref_guard.enqueued = false;
                 Err(err)
             }
@@ -684,6 +678,16 @@ impl SqliteWriterHandle {
         if self.decrement_local_lease_ref(&session_id, &holder_kind, &holder_id, pid) {
             return;
         }
+        self.enqueue_detached_release_lease(session_id, holder_kind, holder_id, pid);
+    }
+
+    fn enqueue_detached_release_lease(
+        &self,
+        session_id: String,
+        holder_kind: LeaseHolderKind,
+        holder_id: String,
+        pid: u32,
+    ) {
         let in_flight = InFlightReleaseGuard::register(
             &self.db_path,
             &session_id,
@@ -701,6 +705,55 @@ impl SqliteWriterHandle {
         });
     }
 
+    fn begin_pending_lease_ref(&self, key: &LeaseRefKey) {
+        self.local_lease_refs
+            .lock()
+            .entry(key.clone())
+            .or_default()
+            .pending += 1;
+    }
+
+    fn commit_pending_lease_ref(&self, key: &LeaseRefKey) {
+        let mut refs = self.local_lease_refs.lock();
+        let entry = refs.entry(key.clone()).or_default();
+        entry.pending = entry.pending.saturating_sub(1);
+        entry.committed += 1;
+        entry.needs_release_if_zero = false;
+    }
+
+    fn abort_pending_lease_ref(
+        &self,
+        key: &LeaseRefKey,
+        holder_kind: &LeaseHolderKind,
+        enqueued: bool,
+    ) {
+        let must_release = {
+            let mut refs = self.local_lease_refs.lock();
+            let Some(entry) = refs.get_mut(key) else {
+                return;
+            };
+            entry.pending = entry.pending.saturating_sub(1);
+            if enqueued {
+                entry.needs_release_if_zero = true;
+            }
+            if entry.committed == 0 && entry.pending == 0 {
+                let release = entry.needs_release_if_zero;
+                refs.remove(key);
+                release
+            } else {
+                false
+            }
+        };
+        if must_release {
+            self.enqueue_detached_release_lease(
+                key.0.clone(),
+                holder_kind.clone(),
+                key.2.clone(),
+                key.3,
+            );
+        }
+    }
+
     fn decrement_local_lease_ref(
         &self,
         session_id: &str,
@@ -715,9 +768,13 @@ impl SqliteWriterHandle {
             pid,
         );
         let mut refs = self.local_lease_refs.lock();
-        if let Some(count) = refs.get_mut(&key) {
-            if *count > 1 {
-                *count -= 1;
+        if let Some(entry) = refs.get_mut(&key) {
+            entry.committed = entry.committed.saturating_sub(1);
+            if entry.committed > 0 {
+                return true;
+            }
+            if entry.pending > 0 {
+                entry.needs_release_if_zero = true;
                 return true;
             }
             refs.remove(&key);
@@ -2352,5 +2409,74 @@ mod tests {
             1,
             "PRAGMA synchronous must be restored to NORMAL (1) even after COMMIT error"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_concurrent_acquire_lease_still_releases_dropped_committed_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lease_ref_race.db");
+        let writer = SqliteWriterHandle::spawn(&db_path, "sqlite://lease_ref_race.db").unwrap();
+
+        // 1. Holder-1 acquires a real committed SQLite lease (`active = 1`).
+        writer
+            .acquire_lease(
+                "sess-race".to_owned(),
+                LeaseHolderKind::Cli,
+                "holder-1".to_owned(),
+                4242,
+                60_000,
+            )
+            .await
+            .expect("initial lease acquisition must succeed");
+
+        // 2. Simulate a second concurrent `acquire_lease` for the exact same holder
+        // that pre-reserved its local ref guard before enqueueing (or failed inside SQLite
+        // before committing), while Holder-1's active lease drops/releases in between.
+        let key: LeaseRefKey = (
+            "sess-race".to_owned(),
+            LeaseHolderKind::Cli.as_str().to_owned(),
+            "holder-1".to_owned(),
+            4242,
+        );
+        {
+            writer.begin_pending_lease_ref(&key);
+            let pending_guard = PendingAcquireRefGuard {
+                writer: &writer,
+                key: key.clone(),
+                holder_kind: LeaseHolderKind::Cli,
+                enqueued: false,
+                committed: false,
+            };
+
+            // Holder-1 drops its active committed lease while `pending_guard` is still in flight.
+            writer
+                .release_lease_ref(
+                    "sess-race".to_owned(),
+                    LeaseHolderKind::Cli,
+                    "holder-1".to_owned(),
+                    4242,
+                )
+                .await
+                .expect("releasing active lease ref must succeed");
+
+            // Now the concurrent in-flight `acquire_lease` is cancelled before enqueueing!
+            drop(pending_guard);
+        }
+
+        // Flush writer queue so any detached ReleaseLease completes.
+        writer.barrier_sync().await.unwrap();
+
+        // 3. Another holder (`holder-2`) must now be able to acquire `"sess-race"` immediately
+        // without hitting `LeaseConflict` from a leaked `session_leases` row!
+        writer
+            .acquire_lease(
+                "sess-race".to_owned(),
+                LeaseHolderKind::Cli,
+                "holder-2".to_owned(),
+                9999,
+                60_000,
+            )
+            .await
+            .expect("cancelled concurrent acquire must not leak committed lease in SQLite");
     }
 }

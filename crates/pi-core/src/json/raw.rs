@@ -227,7 +227,117 @@ impl From<serde_json::Value> for StackSafeValue {
 
 impl<'de> Deserialize<'de> for StackSafeValue {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        serde_json::Value::deserialize(deserializer).map(Self)
+        struct IterativeDropVec(Vec<serde_json::Value>);
+
+        impl Drop for IterativeDropVec {
+            fn drop(&mut self) {
+                for item in self.0.drain(..) {
+                    drop_json_value(item);
+                }
+            }
+        }
+
+        struct IterativeDropMap(serde_json::Map<String, serde_json::Value>);
+
+        impl Drop for IterativeDropMap {
+            fn drop(&mut self) {
+                for (_, item) in std::mem::take(&mut self.0) {
+                    drop_json_value(item);
+                }
+            }
+        }
+
+        struct StackSafeValueVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StackSafeValueVisitor {
+            type Value = StackSafeValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(StackSafeValue(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(StackSafeValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Self::Value, E> {
+                serde_json::Number::from_i128(value)
+                    .map(|n| StackSafeValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| serde::de::Error::custom("JSON number out of range"))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(StackSafeValue(serde_json::Value::Number(value.into())))
+            }
+
+            fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
+                serde_json::Number::from_u128(value)
+                    .map(|n| StackSafeValue(serde_json::Value::Number(n)))
+                    .ok_or_else(|| serde::de::Error::custom("JSON number out of range"))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(StackSafeValue(serde_json::Number::from_f64(value).map_or(
+                    serde_json::Value::Null,
+                    serde_json::Value::Number,
+                )))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                self.visit_string(String::from(value))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(StackSafeValue(serde_json::Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StackSafeValue(serde_json::Value::Null))
+            }
+
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                deserializer: D2,
+            ) -> Result<Self::Value, D2::Error> {
+                Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StackSafeValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut guard = IterativeDropVec(Vec::new());
+                while let Some(elem) = seq.next_element::<StackSafeValue>()? {
+                    guard.0.push(elem.into_inner());
+                }
+                Ok(StackSafeValue(serde_json::Value::Array(std::mem::take(
+                    &mut guard.0,
+                ))))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut guard = IterativeDropMap(serde_json::Map::new());
+                while let Some((key, value)) = map.next_entry::<String, StackSafeValue>()? {
+                    guard.0.insert(key, value.into_inner());
+                }
+                Ok(StackSafeValue(serde_json::Value::Object(std::mem::take(
+                    &mut guard.0,
+                ))))
+            }
+        }
+
+        deserializer.deserialize_any(StackSafeValueVisitor)
     }
 }
 
@@ -327,5 +437,40 @@ mod tests {
             JsonErrorKind::Syntax(JsonSyntaxCode::TrailingData)
         );
         assert!(deserialize_unbounded_str::<serde_json::Value>("{} trailing").is_err());
+    }
+
+    #[test]
+    fn malformed_20k_deep_stack_safe_value_drops_iteratively_without_stack_overflow_on_2mib_thread()
+    {
+        std::thread::Builder::new()
+            .name("json-stacker-malformed-drop".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 20_000;
+                let mut bad_array = Vec::with_capacity(depth * 2 + 1);
+                bad_array.extend(std::iter::repeat_n(b'[', depth));
+                bad_array.push(b'0');
+                bad_array.extend(std::iter::repeat_n(b']', depth - 1));
+                bad_array.push(b'!');
+                assert!(deserialize_unbounded_slice::<StackSafeValue>(&bad_array).is_err());
+
+                let mut bad_obj = String::with_capacity(depth * 7 + 1);
+                for _ in 0..depth {
+                    bad_obj.push_str("{\"a\":");
+                }
+                bad_obj.push('0');
+                for _ in 0..(depth - 1) {
+                    bad_obj.push('}');
+                }
+                bad_obj.push('!');
+                assert!(deserialize_unbounded_str::<StackSafeValue>(&bad_obj).is_err());
+
+                let mut trailing_array = nested_array_bytes(depth);
+                trailing_array.extend_from_slice(b" trailing");
+                assert!(deserialize_unbounded_slice::<StackSafeValue>(&trailing_array).is_err());
+            })
+            .unwrap()
+            .join()
+            .expect("20k-deep malformed StackSafeValue must not overflow 2 MiB thread stack");
     }
 }

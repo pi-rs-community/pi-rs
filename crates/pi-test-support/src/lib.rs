@@ -45,6 +45,14 @@ pub fn raw_json_wire_eq(left: &RawValue, right: &RawValue) -> bool {
     left.get() == right.get()
 }
 
+pub fn channel_provider_stream(
+    rx: tokio::sync::mpsc::UnboundedReceiver<Result<StreamEvent, ProviderError>>,
+) -> ProviderStream {
+    Box::pin(stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }))
+}
+
 pub trait RawValueExt {
     fn wire_eq(&self, other: &RawValue) -> bool;
     fn root_kind(&self) -> pi_core::json::JsonKind;
@@ -60,7 +68,7 @@ impl RawValueExt for RawValue {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ScriptedTurn {
     Text(String),
     TextWithUsage(String, Usage),
@@ -72,11 +80,51 @@ pub enum ScriptedTurn {
         expires_at: Option<i64>,
     },
     Events(Vec<StreamEvent>),
+    Channel(
+        Arc<
+            Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Result<StreamEvent, ProviderError>>>>,
+        >,
+    ),
     Error(String),
     WaitForAbort,
 }
 
+impl std::fmt::Debug for ScriptedTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(t) => f.debug_tuple("Text").field(t).finish(),
+            Self::TextWithUsage(t, u) => f.debug_tuple("TextWithUsage").field(t).field(u).finish(),
+            Self::ToolCalls(c) => f.debug_tuple("ToolCalls").field(c).finish(),
+            Self::ToolCallsWithUsage(c, u) => f
+                .debug_tuple("ToolCallsWithUsage")
+                .field(c)
+                .field(u)
+                .finish(),
+            Self::Deferred {
+                handle_id,
+                poll_after_ms,
+                expires_at,
+            } => f
+                .debug_struct("Deferred")
+                .field("handle_id", handle_id)
+                .field("poll_after_ms", poll_after_ms)
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::Events(e) => f.debug_tuple("Events").field(e).finish(),
+            Self::Channel(_) => f.write_str("Channel(..)"),
+            Self::Error(e) => f.debug_tuple("Error").field(e).finish(),
+            Self::WaitForAbort => f.write_str("WaitForAbort"),
+        }
+    }
+}
+
 impl ScriptedTurn {
+    pub fn channel(
+        rx: tokio::sync::mpsc::UnboundedReceiver<Result<StreamEvent, ProviderError>>,
+    ) -> Self {
+        Self::Channel(Arc::new(Mutex::new(Some(rx))))
+    }
+
     pub fn deferred(handle_id: impl Into<String>, poll_after_ms: Option<u64>) -> Self {
         Self::Deferred {
             handle_id: handle_id.into(),
@@ -196,6 +244,14 @@ impl ScriptedProvider {
                 StreamEvent::done(StopReason::Deferred, Usage::default()),
             ],
             ScriptedTurn::Events(events) => events,
+            ScriptedTurn::Channel(rx_slot) => {
+                let rx = rx_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .expect("ScriptedTurn::Channel consumed once");
+                return Ok(channel_provider_stream(rx));
+            }
             ScriptedTurn::Error(message) => return Err(ProviderError::Failure(message)),
             ScriptedTurn::WaitForAbort => {
                 return Ok(Box::pin(stream::once(async move {

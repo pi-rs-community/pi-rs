@@ -1274,8 +1274,33 @@ pub(crate) fn spawn_progress_subscription(
                                                 Err(mpsc::error::TrySendError::Full(_)) => {}
                                                 Err(mpsc::error::TrySendError::Closed(_)) => return,
                                             }
-                                        } else if coalesced_delta.len() < 64 * 1024 {
-                                            coalesced_delta.push_str(delta);
+                                        } else {
+                                            const MAX_COALESCED_DELTA_BYTES: usize = 64 * 1024;
+                                            let remaining = MAX_COALESCED_DELTA_BYTES
+                                                .saturating_sub(coalesced_delta.len());
+                                            if remaining > 0 {
+                                                let take = delta.floor_char_boundary(
+                                                    delta.len().min(remaining),
+                                                );
+                                                coalesced_delta.push_str(&delta[..take]);
+                                            }
+                                            let payload = std::mem::take(&mut coalesced_delta);
+                                            match sender.try_send(
+                                                IsolatedSessionProgressEvent::TextDelta {
+                                                    delta: payload,
+                                                },
+                                            ) {
+                                                Ok(()) => {}
+                                                Err(mpsc::error::TrySendError::Full(
+                                                    IsolatedSessionProgressEvent::TextDelta {
+                                                        delta: returned,
+                                                    },
+                                                )) => {
+                                                    coalesced_delta = returned;
+                                                }
+                                                Err(mpsc::error::TrySendError::Full(_)) => {}
+                                                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                            }
                                         }
                                     }
                                 }
@@ -1285,6 +1310,30 @@ pub(crate) fn spawn_progress_subscription(
                                     let delta = usage_total_tokens(&assistant.usage);
                                     if delta > 0 {
                                         cumulative_tokens = cumulative_tokens.saturating_add(delta);
+                                        if !coalesced_delta.is_empty() {
+                                            let payload = std::mem::take(&mut coalesced_delta);
+                                            match sender.try_send(
+                                                IsolatedSessionProgressEvent::TextDelta {
+                                                    delta: payload,
+                                                },
+                                            ) {
+                                                Ok(()) => {}
+                                                Err(mpsc::error::TrySendError::Full(
+                                                    IsolatedSessionProgressEvent::TextDelta {
+                                                        delta: returned,
+                                                    },
+                                                )) => {
+                                                    coalesced_delta = returned;
+                                                    coalesced_tokens = Some(cumulative_tokens);
+                                                    continue;
+                                                }
+                                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                                    coalesced_tokens = Some(cumulative_tokens);
+                                                    continue;
+                                                }
+                                                Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                            }
+                                        }
                                         match sender.try_send(
                                             IsolatedSessionProgressEvent::TokensUpdated {
                                                 total_tokens: cumulative_tokens,
@@ -1304,6 +1353,30 @@ pub(crate) fn spawn_progress_subscription(
                                 let delta = usage_total_tokens(&usage);
                                 if delta > 0 {
                                     cumulative_tokens = cumulative_tokens.saturating_add(delta);
+                                    if !coalesced_delta.is_empty() {
+                                        let payload = std::mem::take(&mut coalesced_delta);
+                                        match sender.try_send(
+                                            IsolatedSessionProgressEvent::TextDelta {
+                                                delta: payload,
+                                            },
+                                        ) {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(
+                                                IsolatedSessionProgressEvent::TextDelta {
+                                                    delta: returned,
+                                                },
+                                            )) => {
+                                                coalesced_delta = returned;
+                                                coalesced_tokens = Some(cumulative_tokens);
+                                                continue;
+                                            }
+                                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                                coalesced_tokens = Some(cumulative_tokens);
+                                                continue;
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => return,
+                                        }
+                                    }
                                     match sender.try_send(
                                         IsolatedSessionProgressEvent::TokensUpdated {
                                             total_tokens: cumulative_tokens,
