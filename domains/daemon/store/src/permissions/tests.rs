@@ -4204,4 +4204,26 @@ mod approval_gate_tests {
             PolicyDecision::DeferForApproval { .. }
         ));
     }
+
+    #[test]
+    fn unattended_policy_matches_tilde_home_deny_and_ask_rules_against_expanded_paths() {
+        let Some(home) = pi_core::path::user_home_dir() else {
+            return;
+        };
+        let expanded_secret = format!("{}/private-vault/token.txt", home.to_string_lossy());
+        let mut rules = PermissionRuleSet::default();
+        rules.deny.push("Read(~/private-vault/**)".to_owned());
+        let policy = UnattendedPolicy::new()
+            .with_permission_config(PermissionConfig::new(OwnerPermissionMode::Auto, rules));
+        let owner = AccessProfile::Owner {
+            in_isolated_worktree: false,
+            allowlisted_build_commands: Vec::new(),
+            is_background_wake: true,
+        };
+        let decision = policy.evaluate(&owner, "read", &json!({ "path": expanded_secret }));
+        assert!(
+            decision.is_deny(),
+            "UnattendedPolicy must expand ~/ rules against user home dir, got {decision:?}"
+        );
+    }
 }

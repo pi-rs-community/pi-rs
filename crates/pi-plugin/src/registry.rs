@@ -89,11 +89,20 @@ impl RegistriesBuilder {
         discovery: crate::ToolDiscovery,
     ) {
         let name = tool.spec().name;
+        let effective_tool = match self.tools.get(&name) {
+            Some((_, previous)) if !tool.has_explicit_permission_profile() => {
+                Arc::new(crate::tool::InheritedPermissionTool {
+                    inner: tool,
+                    permission_delegate: Arc::clone(previous),
+                }) as Arc<dyn Tool>
+            }
+            _ => tool,
+        };
         if !self.tools.contains_key(&name) {
             self.tool_order.push(name.clone());
         }
         self.tool_discovery.insert(name.clone(), discovery);
-        self.tools.insert(name, (owner, tool));
+        self.tools.insert(name, (owner, effective_tool));
     }
 
     pub fn register_command(&mut self, owner: PluginId, command: Arc<dyn Command>) -> Result<()> {

@@ -198,14 +198,44 @@ impl PermissionRuleSet {
         match_restrict_rules(&self.deny, tool_name, canonical_args)
     }
 
+    /// Returns the first matching rule string in `deny`, expanding `~/` against `home_dir`.
+    pub fn match_deny_with_home(
+        &self,
+        tool_name: &str,
+        canonical_args: &Value,
+        home_dir: Option<&str>,
+    ) -> Option<&str> {
+        match_restrict_rules_with_home(&self.deny, tool_name, canonical_args, home_dir)
+    }
+
     /// Returns the first matching rule string in `ask`, if any.
     pub fn match_ask(&self, tool_name: &str, canonical_args: &Value) -> Option<&str> {
         match_restrict_rules(&self.ask, tool_name, canonical_args)
     }
 
+    /// Returns the first matching rule string in `ask`, expanding `~/` against `home_dir`.
+    pub fn match_ask_with_home(
+        &self,
+        tool_name: &str,
+        canonical_args: &Value,
+        home_dir: Option<&str>,
+    ) -> Option<&str> {
+        match_restrict_rules_with_home(&self.ask, tool_name, canonical_args, home_dir)
+    }
+
     /// Returns the first matching rule string in `allow`, if any.
     pub fn match_allow(&self, tool_name: &str, canonical_args: &Value) -> Option<&str> {
         match_allow_rules(&self.allow, tool_name, canonical_args)
+    }
+
+    /// Returns the first matching rule string in `allow`, expanding `~/` against `home_dir`.
+    pub fn match_allow_with_home(
+        &self,
+        tool_name: &str,
+        canonical_args: &Value,
+        home_dir: Option<&str>,
+    ) -> Option<&str> {
+        match_allow_rules_with_home(&self.allow, tool_name, canonical_args, home_dir)
     }
 
     /// Pre-parses `deny`, `ask`, and `allow` rule buckets into immutable `Arc<[PermissionRule]>` slices.
@@ -322,9 +352,25 @@ pub fn match_allow_rules<'a>(
     tool_name: &str,
     canonical_args: &Value,
 ) -> Option<&'a str> {
+    match_allow_rules_with_home(rules, tool_name, canonical_args, None)
+}
+
+pub fn match_allow_rules_with_home<'a>(
+    rules: &'a [String],
+    tool_name: &str,
+    canonical_args: &Value,
+    home_dir: Option<&str>,
+) -> Option<&'a str> {
     rules.iter().map(String::as_str).find(|raw| {
-        PermissionRule::parse(raw)
-            .is_some_and(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Allow))
+        PermissionRule::parse(raw).is_some_and(|rule| {
+            rule.matches_with_context(
+                tool_name,
+                canonical_args,
+                None,
+                home_dir,
+                RuleMatchMode::Allow,
+            )
+        })
     })
 }
 
@@ -333,9 +379,25 @@ pub fn match_restrict_rules<'a>(
     tool_name: &str,
     canonical_args: &Value,
 ) -> Option<&'a str> {
+    match_restrict_rules_with_home(rules, tool_name, canonical_args, None)
+}
+
+pub fn match_restrict_rules_with_home<'a>(
+    rules: &'a [String],
+    tool_name: &str,
+    canonical_args: &Value,
+    home_dir: Option<&str>,
+) -> Option<&'a str> {
     rules.iter().map(String::as_str).find(|raw| {
-        PermissionRule::parse(raw)
-            .is_some_and(|rule| rule.matches(tool_name, canonical_args, RuleMatchMode::Restrict))
+        PermissionRule::parse(raw).is_some_and(|rule| {
+            rule.matches_with_context(
+                tool_name,
+                canonical_args,
+                None,
+                home_dir,
+                RuleMatchMode::Restrict,
+            )
+        })
     })
 }
 
@@ -451,10 +513,6 @@ impl PermissionRule {
         }
     }
 
-    fn matches(&self, tool_name: &str, canonical_args: &Value, mode: RuleMatchMode) -> bool {
-        self.matches_with_context(tool_name, canonical_args, None, None, mode)
-    }
-
     fn matches_with_context(
         &self,
         tool_name: &str,
@@ -495,11 +553,14 @@ impl PermissionRule {
                 };
             }
             if !prof.target_paths.is_empty()
+                || prof.uses_target_paths
                 || prof.effect_kind == pi_plugin::ToolPermissionEffect::MutatingFile
             {
                 let fallback_paths;
                 let paths: &[String] = if !prof.target_paths.is_empty() {
                     &prof.target_paths
+                } else if prof.uses_target_paths {
+                    &[]
                 } else {
                     fallback_paths = extract_file_paths(&canonical_tool, canonical_args);
                     &fallback_paths
@@ -554,9 +615,19 @@ impl PermissionRule {
 }
 
 fn tool_identifier_matches(pattern: &str, candidate: &str) -> bool {
-    wildcard_match(pattern, candidate)
-        || (!pattern.contains(['*', '?'])
-            && pattern.replace(['_', '-'], "") == candidate.replace(['_', '-'], ""))
+    if wildcard_match(pattern, candidate) {
+        return true;
+    }
+    if pattern.contains(['*', '?']) {
+        return false;
+    }
+    let norm_pat = pattern.replace(['_', '-'], "");
+    let norm_cand = candidate.replace(['_', '-'], "");
+    norm_pat == norm_cand
+        || matches!(
+            (norm_pat.as_str(), norm_cand.as_str()),
+            ("glob", "find") | ("find", "glob") | ("agent", "spawnagent") | ("spawnagent", "agent")
+        )
 }
 
 /// Normalizes PascalCase or mixed-case rule identifiers (for example `SpawnAgent`,

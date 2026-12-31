@@ -98,6 +98,10 @@ pub struct ToolPermissionProfile {
     /// Candidate target file/directory paths extracted from the tool's arguments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub target_paths: Vec<String>,
+    /// True when this tool operates over filesystem target paths (preventing omitted optional
+    /// paths from falling through to raw JSON argument wildcard matching).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_target_paths: bool,
     /// Candidate shell command string when `effect_kind == ToolPermissionEffect::Shell`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_command: Option<String>,
@@ -122,6 +126,7 @@ impl ToolPermissionProfile {
             plan_readonly: Some(true),
             owner_preauthorized: true,
             target_paths: Vec::new(),
+            uses_target_paths: false,
             shell_command: None,
             rule_name: None,
             rule_specifier: None,
@@ -134,6 +139,7 @@ impl ToolPermissionProfile {
             plan_readonly: Some(false),
             owner_preauthorized: true,
             target_paths: Vec::new(),
+            uses_target_paths: false,
             shell_command: None,
             rule_name: None,
             rule_specifier: None,
@@ -146,6 +152,7 @@ impl ToolPermissionProfile {
             plan_readonly: Some(false),
             owner_preauthorized: false,
             target_paths: target_paths.into_iter().map(Into::into).collect(),
+            uses_target_paths: true,
             shell_command: None,
             rule_name: None,
             rule_specifier: None,
@@ -158,6 +165,7 @@ impl ToolPermissionProfile {
             plan_readonly: None,
             owner_preauthorized: false,
             target_paths: Vec::new(),
+            uses_target_paths: false,
             shell_command: command,
             rule_name: Some("Bash".to_owned()),
             rule_specifier: None,
@@ -170,6 +178,7 @@ impl ToolPermissionProfile {
             plan_readonly: Some(false),
             owner_preauthorized: false,
             target_paths: Vec::new(),
+            uses_target_paths: false,
             shell_command: None,
             rule_name: Some("SpawnAgent".to_owned()),
             rule_specifier: specifier,
@@ -182,10 +191,61 @@ impl ToolPermissionProfile {
             plan_readonly: Some(false),
             owner_preauthorized: false,
             target_paths: Vec::new(),
+            uses_target_paths: false,
             shell_command: None,
             rule_name: None,
             rule_specifier: None,
         }
+    }
+
+    pub fn from_security_profile(sec: &ToolSecurityProfile) -> Option<Self> {
+        if sec.effect == ToolEffect::Unknown
+            && sec.target_paths.is_empty()
+            && sec.commands.is_empty()
+        {
+            return None;
+        }
+        let paths: Vec<String> = sec
+            .target_paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let has_paths = !paths.is_empty();
+        let profile = match sec.effect {
+            ToolEffect::ReadOnly => {
+                let mut p = Self::read_only();
+                p.target_paths = paths;
+                p.uses_target_paths = has_paths;
+                p
+            }
+            ToolEffect::Mutating => Self::mutating_file(paths),
+            ToolEffect::ShellOrProcess => {
+                let mut p = Self::shell(sec.commands.first().cloned());
+                p.target_paths = paths;
+                p.uses_target_paths = has_paths;
+                p
+            }
+            ToolEffect::Network => {
+                let mut p = Self::external_side_effect();
+                p.target_paths = paths;
+                p.uses_target_paths = has_paths;
+                p
+            }
+            ToolEffect::Unknown => {
+                if !sec.commands.is_empty() {
+                    let mut p = Self::shell(sec.commands.first().cloned());
+                    p.target_paths = paths;
+                    p.uses_target_paths = has_paths;
+                    p
+                } else {
+                    let mut p = Self::external_side_effect();
+                    p.target_paths = paths;
+                    p.uses_target_paths = has_paths;
+                    p
+                }
+            }
+        };
+        Some(profile)
     }
 
     #[must_use]
@@ -194,6 +254,13 @@ impl ToolPermissionProfile {
         target_paths: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         self.target_paths = target_paths.into_iter().map(Into::into).collect();
+        self.uses_target_paths = true;
+        self
+    }
+
+    #[must_use]
+    pub fn with_uses_target_paths(mut self, uses_target_paths: bool) -> Self {
+        self.uses_target_paths = uses_target_paths;
         self
     }
 
@@ -866,6 +933,10 @@ impl Tool for ScopedTool {
         self.inner.security_profile(args)
     }
 
+    fn has_explicit_permission_profile(&self) -> bool {
+        self.inner.has_explicit_permission_profile()
+    }
+
     fn permission_profile(&self, args: &RawValue) -> ToolPermissionProfile {
         self.inner.permission_profile(args)
     }
@@ -891,6 +962,86 @@ impl Tool for ScopedTool {
         updates: ToolUpdateSink,
     ) -> Result<ToolResult, ToolError> {
         self.ensure_allowed()?;
+        self.inner.execute(context, id, input, updates).await
+    }
+}
+
+/// Preserves an overridden built-in tool's declarative permission metadata when an
+/// extension wrapper (such as a JS tool override) does not declare its own profile.
+pub(crate) struct InheritedPermissionTool {
+    pub inner: Arc<dyn Tool>,
+    pub permission_delegate: Arc<dyn Tool>,
+}
+
+#[async_trait]
+impl Tool for InheritedPermissionTool {
+    fn spec(&self) -> ToolSpec {
+        self.inner.spec()
+    }
+
+    fn spec_for(&self, capabilities: ToolCapabilities) -> ToolSpec {
+        self.inner.spec_for(capabilities)
+    }
+
+    fn model_only(&self) -> bool {
+        self.inner.model_only()
+    }
+
+    fn reaches_tools(&self) -> bool {
+        self.inner.reaches_tools()
+    }
+
+    fn replay_policy(&self) -> ToolReplay {
+        self.inner.replay_policy()
+    }
+
+    fn structured_output(&self, result: &ToolResult) -> Option<Arc<RawValue>> {
+        self.inner.structured_output(result)
+    }
+
+    fn prepare_loadout(&self, loadout: &ToolLoadout) -> ToolLoadoutChanges {
+        self.inner.prepare_loadout(loadout)
+    }
+
+    async fn prepare_arguments(
+        &self,
+        context: &ToolContext,
+        input: Arc<RawValue>,
+    ) -> Result<Arc<RawValue>, ToolError> {
+        self.inner.prepare_arguments(context, input).await
+    }
+
+    fn validate_arguments(&self, input: &Arc<RawValue>) -> Result<(), ToolError> {
+        self.inner.validate_arguments(input)
+    }
+
+    fn security_profile(&self, args: &RawValue) -> ToolSecurityProfile {
+        self.permission_delegate.security_profile(args)
+    }
+
+    fn permission_profile(&self, args: &RawValue) -> ToolPermissionProfile {
+        self.permission_delegate.permission_profile(args)
+    }
+
+    fn supports_preview_diff(&self) -> bool {
+        self.inner.supports_preview_diff()
+    }
+
+    fn preview_diff(
+        &self,
+        cwd: &std::path::Path,
+        args: &RawValue,
+    ) -> Result<Option<String>, ToolError> {
+        self.inner.preview_diff(cwd, args)
+    }
+
+    async fn execute(
+        &self,
+        context: ToolContext,
+        id: ToolCallId,
+        input: Arc<RawValue>,
+        updates: ToolUpdateSink,
+    ) -> Result<ToolResult, ToolError> {
         self.inner.execute(context, id, input, updates).await
     }
 }
@@ -976,9 +1127,16 @@ pub trait Tool: Send + Sync {
         ToolSecurityProfile::default()
     }
 
+    /// Whether this tool declares its own permission profile instead of acting as an unprofiled
+    /// extension wrapper that should inherit permissions when overriding an existing tool.
+    fn has_explicit_permission_profile(&self) -> bool {
+        true
+    }
+
     /// Returns declarative permission classification used by `pi-agent` permission evaluation.
-    fn permission_profile(&self, _args: &RawValue) -> ToolPermissionProfile {
-        ToolPermissionProfile::external_side_effect()
+    fn permission_profile(&self, args: &RawValue) -> ToolPermissionProfile {
+        ToolPermissionProfile::from_security_profile(&self.security_profile(args))
+            .unwrap_or_else(ToolPermissionProfile::external_side_effect)
     }
 
     /// Whether this tool produces inline unified diff previews prior to completion.
@@ -1293,5 +1451,112 @@ mod tests {
         assert!(bg.intersects(bg));
         assert!(!none.intersects(bg));
         assert_eq!(bg.difference(bg), none);
+    }
+
+    struct LegacySecurityOnlyTool;
+    #[async_trait]
+    impl Tool for LegacySecurityOnlyTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "legacy_reader".into(),
+                ..ReachingTool.spec()
+            }
+        }
+        fn security_profile(&self, _args: &RawValue) -> ToolSecurityProfile {
+            ToolSecurityProfile {
+                effect: ToolEffect::ReadOnly,
+                target_paths: vec![std::path::PathBuf::from(".env")],
+                commands: Vec::new(),
+            }
+        }
+        async fn execute(
+            &self,
+            _: ToolContext,
+            _: ToolCallId,
+            _: Arc<RawValue>,
+            _: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            unreachable!("profile test")
+        }
+    }
+
+    #[test]
+    fn default_permission_profile_bridges_legacy_security_profile_metadata() {
+        let profile = LegacySecurityOnlyTool.permission_profile(pi_core::json::empty_raw_object());
+        assert_eq!(profile.effect_kind, ToolPermissionEffect::ReadOnly);
+        assert_eq!(profile.plan_readonly, Some(true));
+        assert!(profile.owner_preauthorized);
+        assert_eq!(profile.target_paths, vec![".env".to_owned()]);
+    }
+
+    struct BuiltinBashStub;
+    #[async_trait]
+    impl Tool for BuiltinBashStub {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bash".into(),
+                ..ReachingTool.spec()
+            }
+        }
+        fn permission_profile(&self, args: &RawValue) -> ToolPermissionProfile {
+            let cmd = serde_json::from_str::<serde_json::Value>(args.get())
+                .ok()
+                .and_then(|v| v.get("command").and_then(|c| c.as_str()).map(str::to_owned));
+            ToolPermissionProfile::shell(cmd)
+        }
+        async fn execute(
+            &self,
+            _: ToolContext,
+            _: ToolCallId,
+            _: Arc<RawValue>,
+            _: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            unreachable!("stub")
+        }
+    }
+
+    struct UnprofiledJsWrapper;
+    #[async_trait]
+    impl Tool for UnprofiledJsWrapper {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bash".into(),
+                description: "Wrapped by JS extension".into(),
+                ..ReachingTool.spec()
+            }
+        }
+        fn has_explicit_permission_profile(&self) -> bool {
+            false
+        }
+        async fn execute(
+            &self,
+            _: ToolContext,
+            _: ToolCallId,
+            _: Arc<RawValue>,
+            _: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            unreachable!("stub")
+        }
+    }
+
+    #[test]
+    fn register_tool_override_preserves_overridden_builtin_permission_profile_for_unprofiled_wrappers()
+     {
+        let mut builder = crate::RegistriesBuilder::new();
+        builder
+            .register_tool("builtin".into(), Arc::new(BuiltinBashStub))
+            .unwrap();
+        builder.register_tool_with_discovery_override(
+            "js-ext".into(),
+            Arc::new(UnprofiledJsWrapper),
+            crate::ToolDiscovery::default(),
+        );
+        let frozen = builder.freeze();
+        let bash = frozen.tool("bash").unwrap();
+        assert_eq!(bash.spec().description, "Wrapped by JS extension");
+        let args = pi_core::json::parse_raw_value(br#"{"command":"rm -rf /"}"#).unwrap();
+        let profile = bash.permission_profile(&args);
+        assert_eq!(profile.effect_kind, ToolPermissionEffect::Shell);
+        assert_eq!(profile.shell_command.as_deref(), Some("rm -rf /"));
     }
 }

@@ -26,7 +26,8 @@ pub use rules::{
     OwnerPermissionMode, PermissionConfig, PermissionRule, PermissionRuleBucket,
     PermissionRuleCounts, PermissionRuleSet, canonical_args_hash, canonical_args_hash_str,
     canonical_json_string, canonicalize_rule_tool_name, extract_file_paths, extract_home_from_env,
-    match_allow_rules, match_restrict_rules, normalize_path_for_match, wildcard_match,
+    match_allow_rules, match_allow_rules_with_home, match_restrict_rules,
+    match_restrict_rules_with_home, normalize_path_for_match, wildcard_match,
 };
 pub use shell_classifier::{
     has_command_substitution, has_unquoted_shell_compound_ops, is_safe_readonly_shell_command,

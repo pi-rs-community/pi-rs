@@ -202,20 +202,44 @@ pub(crate) fn infer_fallback_permission_profile(
     canonical_args: &Value,
 ) -> ToolPermissionProfile {
     let canonical = canonicalize_rule_tool_name(tool_name);
-    let paths = extract_file_paths(&canonical, canonical_args);
+    let mut paths = extract_file_paths(&canonical, canonical_args);
     match canonical.as_str() {
-        "read" | "grep" | "find" | "ls" => ToolPermissionProfile::read_only()
+        "read" => ToolPermissionProfile::read_only()
             .with_target_paths(paths)
-            .with_rule_name(pascal_case_rule_name(&canonical)),
-        "write" | "edit" => ToolPermissionProfile::mutating_file(paths)
-            .with_rule_name(pascal_case_rule_name(&canonical)),
+            .with_rule_name("Read"),
+        "grep" | "find" | "ls" => {
+            if paths.is_empty() {
+                paths.push(".".to_owned());
+            }
+            ToolPermissionProfile::read_only()
+                .with_target_paths(paths)
+                .with_rule_name(pascal_case_rule_name(&canonical))
+        }
+        "write" | "edit" | "hashline_edit" | "apply_patch" => {
+            ToolPermissionProfile::mutating_file(paths)
+                .with_rule_name(pascal_case_rule_name(&canonical))
+        }
         "bash" => ToolPermissionProfile::shell(
             canonical_args
                 .get("command")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         ),
-        _ => ToolPermissionProfile::external_side_effect().with_target_paths(paths),
+        "powershell" => ToolPermissionProfile::shell(
+            canonical_args
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        )
+        .with_plan_readonly(Some(false))
+        .with_rule_name("PowerShell"),
+        _ => {
+            let mut p = ToolPermissionProfile::external_side_effect();
+            if !paths.is_empty() {
+                p = p.with_target_paths(paths);
+            }
+            p
+        }
     }
 }
 
@@ -259,7 +283,10 @@ pub fn suggest_allow_rule_with_profile(
         return None;
     }
 
-    if eff.effect_kind == ToolPermissionEffect::Shell && eff.plan_readonly != Some(false) {
+    if eff.effect_kind == ToolPermissionEffect::Shell {
+        if eff.plan_readonly == Some(false) {
+            return None;
+        }
         let cmd = eff
             .shell_command
             .as_deref()
@@ -269,13 +296,14 @@ pub fn suggest_allow_rule_with_profile(
 
     if let Some(ref spec) = eff.rule_specifier {
         let clean = spec.trim();
-        if !clean.is_empty() && !clean.contains(['(', ')', '*', '\n', '\r']) {
-            let prefix = eff
-                .rule_name
-                .clone()
-                .unwrap_or_else(|| pascal_case_rule_name(&canonicalize_rule_tool_name(tool)));
-            return Some(format!("{prefix}({clean})"));
+        if clean.is_empty() || clean.contains(['(', ')', '*', '\n', '\r']) {
+            return None;
         }
+        let prefix = eff
+            .rule_name
+            .clone()
+            .unwrap_or_else(|| pascal_case_rule_name(&canonicalize_rule_tool_name(tool)));
+        return (!prefix.contains(['(', ')', '\n', '\r'])).then(|| format!("{prefix}({clean})"));
     }
 
     if let Some(ref prefix) = eff.rule_name {
@@ -354,13 +382,51 @@ pub fn detect_builtin_high_risk_with_profile(
             None
         }
         ToolPermissionEffect::Shell => {
+            for path in &eff.target_paths {
+                if is_sensitive_credential_path(path) {
+                    return Some(format!(
+                        "Accessing sensitive path `{}` via `{tool}` requires owner approval.",
+                        summarize_snippet(path, 80)
+                    ));
+                }
+                if is_protected_daemon_config_path(path) {
+                    return Some(format!(
+                        "Modifying protected Pi config `{}` via `{tool}` requires owner approval.",
+                        summarize_snippet(path, 80)
+                    ));
+                }
+            }
             let cmd = eff
                 .shell_command
                 .as_deref()
                 .or_else(|| canonical_args.get("command").and_then(Value::as_str))?;
             detect_high_risk_bash_command(cmd)
         }
-        ToolPermissionEffect::Delegation | ToolPermissionEffect::ExternalSideEffect => None,
+        ToolPermissionEffect::ExternalSideEffect => {
+            let fallback_paths;
+            let paths: &[String] = if !eff.target_paths.is_empty() {
+                &eff.target_paths
+            } else {
+                fallback_paths = extract_file_paths(&tool, canonical_args);
+                &fallback_paths
+            };
+            for path in paths {
+                if is_sensitive_credential_path(path) {
+                    return Some(format!(
+                        "Accessing sensitive path `{}` via `{tool}` requires owner approval.",
+                        summarize_snippet(path, 80)
+                    ));
+                }
+                if is_protected_daemon_config_path(path) {
+                    return Some(format!(
+                        "Modifying protected Pi config `{}` via `{tool}` requires owner approval.",
+                        summarize_snippet(path, 80)
+                    ));
+                }
+            }
+            None
+        }
+        ToolPermissionEffect::Delegation => None,
     }
 }
 

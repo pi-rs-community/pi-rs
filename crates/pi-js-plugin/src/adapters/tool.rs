@@ -161,6 +161,10 @@ impl Tool for JsTool {
         self.spec.clone()
     }
 
+    fn has_explicit_permission_profile(&self) -> bool {
+        false
+    }
+
     async fn prepare_arguments(
         &self,
         context: &ToolContext,

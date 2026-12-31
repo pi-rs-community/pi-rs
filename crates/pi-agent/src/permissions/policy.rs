@@ -216,7 +216,13 @@ impl PermissionPolicy {
         let mode = self.mode;
         let rules = &self.compiled_rules;
         let eff: Cow<'_, ToolPermissionProfile> = if self.extra_readonly_tools.contains(tool) {
-            Cow::Owned(ToolPermissionProfile::read_only())
+            let mut base = profile
+                .cloned()
+                .unwrap_or_else(|| infer_fallback_permission_profile(tool, canonical_args));
+            base.effect_kind = ToolPermissionEffect::ReadOnly;
+            base.plan_readonly = Some(true);
+            base.owner_preauthorized = true;
+            Cow::Owned(base)
         } else {
             profile.map(Cow::Borrowed).unwrap_or_else(|| {
                 Cow::Owned(infer_fallback_permission_profile(tool, canonical_args))
@@ -382,5 +388,146 @@ impl PermissionPolicy {
                 false,
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod review_regression_tests {
+    use pi_plugin::ToolPermissionProfile;
+    use serde_json::json;
+
+    use super::*;
+    use crate::permissions::{
+        CompiledPermissionRules, OwnerPermissionMode, PermissionRuleSet, detect_builtin_high_risk,
+        detect_builtin_high_risk_with_profile, suggest_allow_rule_with_profile,
+    };
+
+    #[test]
+    fn suggest_allow_rule_rejects_non_readonly_shell_and_invalid_specifiers() {
+        let ps_profile = ToolPermissionProfile::shell(Some("Remove-Item -Recurse ./tmp".into()))
+            .with_plan_readonly(Some(false))
+            .with_rule_name("PowerShell");
+        assert_eq!(
+            suggest_allow_rule_with_profile(
+                "powershell",
+                &json!({"command": "Remove-Item -Recurse ./tmp"}),
+                Some(&ps_profile),
+            ),
+            None,
+            "non-readonly Shell tools like PowerShell must never suggest a blanket unscoped allow rule"
+        );
+
+        let wildcard_spec_profile = ToolPermissionProfile::external_side_effect()
+            .with_rule_name("Schedule")
+            .with_rule_specifier(Some("create*".into()));
+        assert_eq!(
+            suggest_allow_rule_with_profile(
+                "schedule",
+                &json!({"action": "create*"}),
+                Some(&wildcard_spec_profile),
+            ),
+            None,
+            "invalid rule_specifier must fail closed to None rather than broadening to unscoped rule_name"
+        );
+    }
+
+    #[test]
+    fn detect_high_risk_checks_external_side_effect_paths_and_hashline_fallback() {
+        let ext_profile = ToolPermissionProfile::external_side_effect().with_target_paths([".env"]);
+        assert!(
+            detect_builtin_high_risk_with_profile(
+                "custom_plugin_tool",
+                &json!({"uri": ".env"}),
+                Some(&ext_profile),
+            )
+            .is_some(),
+            "ExternalSideEffect tools declaring sensitive target_paths must trigger high-risk guardrail"
+        );
+
+        assert!(
+            detect_builtin_high_risk("hashline_edit", &json!({"path": ".env"})).is_some(),
+            "standalone detect_builtin_high_risk must guard hashline_edit on .env"
+        );
+        assert!(
+            detect_builtin_high_risk(
+                "apply_patch",
+                &json!({"patch": "*** Update File: ~/.pi/agent/settings.json\n"})
+            )
+            .is_some(),
+            "standalone detect_builtin_high_risk must guard apply_patch on protected daemon config"
+        );
+    }
+
+    #[test]
+    fn rules_preserve_glob_and_agent_aliases_and_do_not_match_pattern_json_when_path_omitted() {
+        let rules = CompiledPermissionRules::from_rule_set(&PermissionRuleSet {
+            deny: vec!["Glob(secrets/**)".into(), "Agent(scout)".into()],
+            allow: vec!["Grep(*docs*)".into()],
+            ask: Vec::new(),
+        });
+
+        let find_profile = ToolPermissionProfile::read_only()
+            .with_target_paths(["secrets/api.key"])
+            .with_rule_name("Find");
+        assert!(
+            rules
+                .match_deny_with_context(
+                    "find",
+                    &json!({"path": "secrets/api.key", "pattern": "*"}),
+                    Some(&find_profile),
+                    None,
+                )
+                .is_some(),
+        );
+
+        let agent_profile = ToolPermissionProfile::delegation(Some("scout".into()));
+        assert!(
+            rules
+                .match_deny_with_context(
+                    "spawn_agent",
+                    &json!({"agent": "scout"}),
+                    Some(&agent_profile),
+                    None,
+                )
+                .is_some(),
+        );
+
+        let omitted_path_grep = ToolPermissionProfile::read_only()
+            .with_target_paths(Vec::<String>::new())
+            .with_rule_name("Grep");
+        assert_eq!(
+            rules.match_allow_with_context(
+                "grep",
+                &json!({"pattern": "PRIVATE_KEY|docs"}),
+                Some(&omitted_path_grep),
+                None,
+            ),
+            None,
+            "path-scoped ReadOnly tools with empty target_paths must not fall back to matching raw JSON pattern text"
+        );
+    }
+
+    #[test]
+    fn extra_readonly_tools_preserve_target_paths_for_high_risk_and_deny_rules() {
+        let policy =
+            PermissionPolicy::new(OwnerPermissionMode::Default, PermissionRuleSet::default())
+                .with_readonly_tools(["mcp__fs__read"]);
+
+        let mcp_profile =
+            ToolPermissionProfile::external_side_effect().with_target_paths(["~/.ssh/id_rsa"]);
+        let (decision, high_risk) = policy.evaluate_with_profile(
+            PermissionExecutionTarget::Interactive,
+            "mcp__fs__read",
+            &json!({"uri": "~/.ssh/id_rsa"}),
+            Some(&mcp_profile),
+        );
+        assert!(
+            high_risk,
+            "extra_readonly_tools must preserve target_paths for high-risk credential checks"
+        );
+        assert!(matches!(
+            decision,
+            PermissionDecision::PromptInteractive { .. }
+        ));
     }
 }

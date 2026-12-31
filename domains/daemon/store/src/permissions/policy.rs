@@ -21,7 +21,7 @@ use super::home_guard::{
 };
 use super::rules::{
     OwnerPermissionMode, PermissionConfig, PermissionRuleSet, canonicalize_rule_tool_name,
-    match_allow_rules, match_restrict_rules,
+    match_allow_rules_with_home, match_restrict_rules_with_home,
 };
 use super::shell_classifier::{is_safe_readonly_shell_command, matches_allowlisted_build_command};
 use crate::{AccessProfile, DaemonHomeMemory, SignalExecutionPolicy, SignalWorkspaceAccess};
@@ -215,6 +215,9 @@ impl UnattendedPolicy {
     ) -> DeterministicPolicyOutcome {
         use DeterministicPolicyOutcome::{Decided, NeedsAutoClassifier};
 
+        let user_home_owned =
+            pi_core::path::user_home_dir().map(|p| p.to_string_lossy().into_owned());
+        let user_home = user_home_owned.as_deref();
         let tool = tool_name.trim();
         match profile {
             AccessProfile::Owner {
@@ -289,7 +292,11 @@ impl UnattendedPolicy {
                         }
                     } else if tool_mutates_daemon_instructions(home, base_cwd, tool, canonical_args)
                     {
-                        if let Some(rule) = self.config.rules.match_deny(tool, canonical_args) {
+                        if let Some(rule) =
+                            self.config
+                                .rules
+                                .match_deny_with_home(tool, canonical_args, user_home)
+                        {
                             return Decided(PolicyDecision::Deny {
                                 reason: format!(
                                     "Tool `{tool}` is denied by `permissions.deny` rule `{rule}`."
@@ -297,7 +304,11 @@ impl UnattendedPolicy {
                             });
                         }
                         if effective_mode != OwnerPermissionMode::Bypass
-                            && let Some(rule) = self.config.rules.match_ask(tool, canonical_args)
+                            && let Some(rule) = self.config.rules.match_ask_with_home(
+                                tool,
+                                canonical_args,
+                                user_home,
+                            )
                         {
                             return Decided(finalize_ask(
                                 effective_mode,
@@ -320,7 +331,11 @@ impl UnattendedPolicy {
                 }
 
                 // Step 3: Explicit user `deny` rules override EVERYTHING (including Bypass and allow).
-                if let Some(rule) = self.config.rules.match_deny(tool, canonical_args) {
+                if let Some(rule) =
+                    self.config
+                        .rules
+                        .match_deny_with_home(tool, canonical_args, user_home)
+                {
                     return Decided(PolicyDecision::Deny {
                         reason: format!(
                             "Tool `{tool}` is denied by `permissions.deny` rule `{rule}`."
@@ -337,8 +352,12 @@ impl UnattendedPolicy {
                                 .to_owned(),
                         });
                     }
-                    if let Some(rule) = match_restrict_rules(&sig.extra_deny, tool, canonical_args)
-                    {
+                    if let Some(rule) = match_restrict_rules_with_home(
+                        &sig.extra_deny,
+                        tool,
+                        canonical_args,
+                        user_home,
+                    ) {
                         return Decided(PolicyDecision::Deny {
                             reason: format!(
                                 "Tool `{tool}` is denied by signal rule `{}` `extraDeny` (`{rule}`).",
@@ -358,7 +377,12 @@ impl UnattendedPolicy {
                             ),
                         });
                     }
-                    if let Some(rule) = match_restrict_rules(&sig.extra_ask, tool, canonical_args) {
+                    if let Some(rule) = match_restrict_rules_with_home(
+                        &sig.extra_ask,
+                        tool,
+                        canonical_args,
+                        user_home,
+                    ) {
                         return Decided(finalize_ask(
                             effective_mode,
                             format!(
@@ -372,7 +396,10 @@ impl UnattendedPolicy {
                 // Step 4: Explicit user `ask` rules override `allow` and mode defaults
                 // (skipped only in Bypass on direct Owner turns; becomes Deny in Plan/DontAsk).
                 if effective_mode != OwnerPermissionMode::Bypass
-                    && let Some(rule) = self.config.rules.match_ask(tool, canonical_args)
+                    && let Some(rule) =
+                        self.config
+                            .rules
+                            .match_ask_with_home(tool, canonical_args, user_home)
                 {
                     return Decided(finalize_ask(
                         effective_mode,
@@ -413,7 +440,7 @@ impl UnattendedPolicy {
                     && self
                         .config
                         .rules
-                        .match_allow(tool, canonical_args)
+                        .match_allow_with_home(tool, canonical_args, user_home)
                         .is_some()
                 {
                     if effective_mode == OwnerPermissionMode::Plan
@@ -462,7 +489,13 @@ impl UnattendedPolicy {
                                 | "powershell"
                         );
                     if !step6b_forbidden
-                        && match_allow_rules(&sig.allow_read_only, tool, canonical_args).is_some()
+                        && match_allow_rules_with_home(
+                            &sig.allow_read_only,
+                            tool,
+                            canonical_args,
+                            user_home,
+                        )
+                        .is_some()
                     {
                         return Decided(PolicyDecision::Allow);
                     }

@@ -138,8 +138,25 @@ impl Tool for FindTool {
     }
 
     fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        let base_path =
+            crate::support::extract_raw_str_arg(args, "path").unwrap_or_else(|| ".".to_owned());
+        let base = base_path.trim_end_matches(['/', '\\']).to_owned();
+        let mut paths = vec![base_path];
+        if let Some(pat) = crate::support::extract_raw_str_arg(args, "pattern") {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('!') {
+                let candidate = if base.is_empty() || base == "." {
+                    trimmed.to_owned()
+                } else {
+                    format!("{base}/{trimmed}")
+                };
+                if !paths.contains(&candidate) {
+                    paths.push(candidate);
+                }
+            }
+        }
         pi_plugin::ToolPermissionProfile::read_only()
-            .with_target_paths(crate::support::extract_raw_str_arg(args, "path"))
+            .with_target_paths(paths)
             .with_rule_name("Find")
     }
 

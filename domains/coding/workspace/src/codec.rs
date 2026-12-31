@@ -151,18 +151,18 @@ pub fn attach_coding_environment(
         builder = builder.metadata_raw(WORKSPACE_METADATA_KEY, raw);
     }
     builder = builder.extension(snapshot);
+    if !builder.contains_metadata("homeDir")
+        && let Some(home) = pi_core::path::user_home_dir()
+        && let Ok(raw) = serde_json::value::to_raw_value(&home)
+    {
+        builder = builder.metadata_raw("homeDir", Arc::from(raw));
+    }
     if let Some(host) = host {
         if let Ok(raw) = serde_json::value::to_raw_value(&host.agent_dir) {
             builder = builder.metadata_raw(AGENT_DIR_ENV_KEY, Arc::from(raw));
         }
         if let Ok(raw) = serde_json::value::to_raw_value(&host.project_trusted) {
             builder = builder.metadata_raw(PROJECT_TRUSTED_ENV_KEY, Arc::from(raw));
-        }
-        if !builder.contains_metadata("homeDir")
-            && let Some(home) = pi_core::path::user_home_dir()
-            && let Ok(raw) = serde_json::value::to_raw_value(&home)
-        {
-            builder = builder.metadata_raw("homeDir", Arc::from(raw));
         }
         if !builder.contains_metadata("PI_CACHE_RETENTION")
             && let Ok(retention) = std::env::var("PI_CACHE_RETENTION")

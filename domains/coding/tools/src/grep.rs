@@ -189,8 +189,25 @@ impl Tool for GrepTool {
     }
 
     fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        let base_path =
+            crate::support::extract_raw_str_arg(args, "path").unwrap_or_else(|| ".".to_owned());
+        let base = base_path.trim_end_matches(['/', '\\']).to_owned();
+        let mut paths = vec![base_path];
+        if let Some(glob) = crate::support::extract_raw_str_arg(args, "glob") {
+            let trimmed = glob.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('!') {
+                let candidate = if base.is_empty() || base == "." {
+                    trimmed.to_owned()
+                } else {
+                    format!("{base}/{trimmed}")
+                };
+                if !paths.contains(&candidate) {
+                    paths.push(candidate);
+                }
+            }
+        }
         pi_plugin::ToolPermissionProfile::read_only()
-            .with_target_paths(crate::support::extract_raw_str_arg(args, "path"))
+            .with_target_paths(paths)
             .with_rule_name("Grep")
     }
 
@@ -1669,5 +1686,19 @@ mod tests {
         .await
         .unwrap_err();
         assert!(missing.to_string().contains("Path not found:"));
+    }
+
+    #[test]
+    fn grep_permission_profile_defaults_to_dot_and_includes_positive_glob_target() {
+        let raw = pi_core::json::parse_raw_value(br#"{"pattern":".*","glob":".env"}"#).unwrap();
+        let profile = GrepTool.permission_profile(&raw);
+        assert!(
+            profile.target_paths.iter().any(|p| p == "."),
+            "omitted path must default to '.' in GrepTool::permission_profile"
+        );
+        assert!(
+            profile.target_paths.iter().any(|p| p == ".env"),
+            "positive glob filter '.env' must be exposed in target_paths for credential guardrails"
+        );
     }
 }

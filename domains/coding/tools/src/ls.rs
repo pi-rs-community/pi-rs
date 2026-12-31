@@ -108,8 +108,10 @@ impl Tool for LsTool {
     }
 
     fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
+        let path =
+            crate::support::extract_raw_str_arg(args, "path").unwrap_or_else(|| ".".to_owned());
         pi_plugin::ToolPermissionProfile::read_only()
-            .with_target_paths(crate::support::extract_raw_str_arg(args, "path"))
+            .with_target_paths([path])
             .with_rule_name("Ls")
     }
 
