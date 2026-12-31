@@ -63,7 +63,7 @@ use crate::native::wire::{ChannelDescribeWire, ChannelInvokeOp, InboxAdmitErrorW
 // ---- Shared owned C-ABI instance with deterministic destroy on Drop ----
 
 pub(super) struct CAbiInstance {
-    _library: Arc<PinnedLibrary>,
+    _library: Option<Arc<PinnedLibrary>>,
     vtable: PluginVTableV1,
     raw: *mut c_void,
     plugin_id: PluginId,
@@ -89,6 +89,16 @@ impl Drop for CAbiInstance {
 impl CAbiInstance {
     pub(super) fn create(
         library: Arc<PinnedLibrary>,
+        vtable: PluginVTableV1,
+        plugin_id: &str,
+        context: &PrepareContext,
+        options: &serde_json::Value,
+    ) -> Result<Option<Arc<Self>>, NativePluginError> {
+        Self::create_inner(Some(library), vtable, plugin_id, context, options)
+    }
+
+    fn create_inner(
+        library: Option<Arc<PinnedLibrary>>,
         vtable: PluginVTableV1,
         plugin_id: &str,
         context: &PrepareContext,
@@ -1305,26 +1315,19 @@ impl Tool for CAbiToolAdapter {
     }
 
     fn permission_profile(&self, args: &RawValue) -> pi_plugin::ToolPermissionProfile {
-        let sec = self.security_profile(args);
-        let paths: Vec<String> = sec
-            .target_paths
-            .into_iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        match sec.effect {
-            pi_plugin::ToolEffect::ReadOnly => {
-                pi_plugin::ToolPermissionProfile::read_only().with_target_paths(paths)
-            }
-            pi_plugin::ToolEffect::Mutating => {
-                pi_plugin::ToolPermissionProfile::mutating_file(paths)
-            }
-            pi_plugin::ToolEffect::ShellOrProcess => {
-                pi_plugin::ToolPermissionProfile::shell(sec.commands.into_iter().next())
-            }
-            pi_plugin::ToolEffect::Network | pi_plugin::ToolEffect::Unknown => {
-                pi_plugin::ToolPermissionProfile::external_side_effect().with_target_paths(paths)
-            }
+        let op = PluginInvokeOp::ToolPermissionProfile {
+            tool_name: self.spec.name.clone(),
+            args: raw_to_json_value(args),
+        };
+        if let Some(res) = self.instance.invoke_sync(&op)
+            && res.status == C_RESULT_OK
+            && let Ok(text) = res.payload_str()
+            && let Ok(profile) = serde_json::from_str::<pi_plugin::ToolPermissionProfile>(text)
+        {
+            return profile;
         }
+        pi_plugin::ToolPermissionProfile::from_security_profile(&self.security_profile(args))
+            .unwrap_or_else(pi_plugin::ToolPermissionProfile::external_side_effect)
     }
 
     async fn prepare_arguments(
@@ -1751,6 +1754,70 @@ impl ChannelPlugin for CAbiChannelAdapter {
         self.describe.capabilities
     }
 
+    fn secret_values_to_redact(&self) -> Vec<String> {
+        let Some(res) = self
+            .instance
+            .invoke_sync(&ChannelInvokeOp::ChannelSecretValuesToRedact)
+        else {
+            return Vec::new();
+        };
+        if res.status != C_RESULT_OK {
+            return Vec::new();
+        }
+        res.payload_str()
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+            .unwrap_or_default()
+    }
+
+    fn watch_conversations(&self) -> Vec<String> {
+        let Some(res) = self
+            .instance
+            .invoke_sync(&ChannelInvokeOp::ChannelWatchConversations)
+        else {
+            return Vec::new();
+        };
+        if res.status != C_RESULT_OK {
+            return Vec::new();
+        }
+        res.payload_str()
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+            .unwrap_or_default()
+    }
+
+    fn merge_watch_conversations(&mut self, conversations: &[String]) {
+        let _ = self
+            .instance
+            .invoke_sync(&ChannelInvokeOp::ChannelMergeWatchConversations {
+                conversations: conversations.to_vec(),
+            });
+    }
+
+    async fn doctor_probe(
+        &self,
+        cancel: AbortSignal,
+    ) -> Option<pi_channel_sdk::ChannelDoctorProbe> {
+        let res = self
+            .instance
+            .invoke_async(
+                &ChannelInvokeOp::ChannelDoctorProbe,
+                HostVTableBox::empty(),
+                &cancel,
+                CStreamSink::noop(),
+            )
+            .await;
+        if res.status != C_RESULT_OK {
+            return None;
+        }
+        res.payload_str()
+            .ok()
+            .and_then(|text| {
+                serde_json::from_str::<Option<pi_channel_sdk::ChannelDoctorProbe>>(text).ok()
+            })
+            .flatten()
+    }
+
     async fn start(
         &self,
         runtime: ChannelRuntimeContext,
@@ -1856,4 +1923,194 @@ fn _adapter_guards(
     _: Option<CommandDescriptorWire>,
     _: Option<ModelSpec>,
 ) {
+}
+
+#[cfg(test)]
+mod cabi_forwarding_tests {
+    use super::*;
+    use pi_core::ToolCallId;
+    use pi_plugin::{
+        RegisterContext, ToolContext, ToolPermissionEffect, ToolPermissionProfile, ToolResult,
+        ToolUpdateSink,
+    };
+
+    struct ProfileOnlyTool;
+    #[async_trait]
+    impl Tool for ProfileOnlyTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                output_schema: None,
+                constrained_sampling: None,
+                name: "native_profile_tool".into(),
+                label: "Native Profile".into(),
+                description: "Tests C-ABI permission_profile forwarding".into(),
+                parameters: pi_core::json::parse_raw_value(br#"{"type":"object"}"#).unwrap(),
+                execution_mode: pi_plugin::ToolExecutionMode::Parallel,
+                prompt_snippet: None,
+                prompt_guidelines: Vec::new(),
+            }
+        }
+
+        fn permission_profile(&self, _args: &RawValue) -> ToolPermissionProfile {
+            ToolPermissionProfile::read_only()
+                .with_target_paths(["docs/guide.md"])
+                .with_rule_name("NativeGuide")
+                .with_rule_specifier(Some("guide".into()))
+        }
+
+        async fn execute(
+            &self,
+            _ctx: ToolContext,
+            _id: ToolCallId,
+            _input: Arc<RawValue>,
+            _updates: ToolUpdateSink,
+        ) -> Result<ToolResult, ToolError> {
+            unreachable!()
+        }
+    }
+
+    struct ProfileGuestPlugin;
+    #[pi_plugin::plugin]
+    impl Plugin for ProfileGuestPlugin {
+        type Options = ();
+        fn prepare(_ctx: &PrepareContext, _opts: ()) -> pi_plugin::PrepareResult<Option<Self>> {
+            Ok(Some(Self))
+        }
+        fn id(&self) -> PluginId {
+            PluginId::new("profile-guest")
+        }
+        fn register(&self, ctx: &mut RegisterContext<'_>) -> pi_plugin::Result<()> {
+            ctx.register_tool(Arc::new(ProfileOnlyTool))?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cabi_tool_adapter_forwards_declarative_permission_profile_across_ffi() {
+        let vtable = crate::native::cabi_guest::plugin_vtable::<ProfileGuestPlugin, false>(
+            "profile-guest",
+            "0.1.0",
+            0,
+        );
+        let prep = PrepareContext::new(pi_core::Environment::default());
+        let inst = CAbiInstance::create_inner(
+            None,
+            vtable,
+            "profile-guest",
+            &prep,
+            &serde_json::Value::Null,
+        )
+        .unwrap()
+        .unwrap();
+        let desc: PluginDescribeWire = inst.describe().unwrap();
+        let td = &desc.tools[0];
+        let adapter = CAbiToolAdapter {
+            instance: inst,
+            spec: ProfileOnlyTool.spec(),
+            replay: td.replay,
+            model_only: td.model_only,
+            reaches_tools: td.reaches_tools,
+        };
+        let prof = adapter.permission_profile(pi_core::json::empty_raw_object());
+        assert_eq!(prof.effect_kind, ToolPermissionEffect::ReadOnly);
+        assert_eq!(prof.plan_readonly, Some(true));
+        assert!(prof.owner_preauthorized);
+        assert_eq!(prof.target_paths, vec!["docs/guide.md".to_owned()]);
+        assert_eq!(prof.rule_name.as_deref(), Some("NativeGuide"));
+        assert_eq!(prof.rule_specifier.as_deref(), Some("guide"));
+    }
+
+    #[cfg(feature = "channel-abi")]
+    #[tokio::test]
+    async fn cabi_channel_adapter_forwards_v5_redaction_watch_and_doctor_hooks() {
+        use pi_channel_sdk::{
+            ChannelDoctorProbe, ChannelDoctorStep, ChannelPlugin, OutboundDelivery, OutboundReceipt,
+        };
+
+        struct GuestV5Channel {
+            watched: Vec<String>,
+        }
+
+        #[pi_channel_sdk::channel_plugin]
+        impl ChannelPlugin for GuestV5Channel {
+            type Options = ();
+            fn prepare(_ctx: &PrepareContext, _opts: ()) -> pi_plugin::PrepareResult<Option<Self>> {
+                Ok(Some(Self {
+                    watched: vec!["oc_init".into()],
+                }))
+            }
+            fn channel_id(&self) -> &str {
+                "extchat"
+            }
+            fn secret_values_to_redact(&self) -> Vec<String> {
+                vec!["ext_secret_token_99".into()]
+            }
+            fn watch_conversations(&self) -> Vec<String> {
+                self.watched.clone()
+            }
+            fn merge_watch_conversations(&mut self, conversations: &[String]) {
+                for c in conversations {
+                    if !self.watched.contains(c) {
+                        self.watched.push(c.clone());
+                    }
+                }
+            }
+            async fn doctor_probe(&self, _cancel: AbortSignal) -> Option<ChannelDoctorProbe> {
+                Some(ChannelDoctorProbe {
+                    check_id: "extchat_online".into(),
+                    ok: true,
+                    base_url: "https://api.extchat.example".into(),
+                    bot_identity: Some("bot_ext_1".into()),
+                    summary_pass: "extchat ok".into(),
+                    summary_fail: "extchat fail".into(),
+                    steps: vec![ChannelDoctorStep {
+                        name: "ping".into(),
+                        ok: true,
+                        latency_ms: 4,
+                        detail: "200 OK".into(),
+                    }],
+                })
+            }
+            async fn deliver(
+                &self,
+                _item: OutboundDelivery,
+                _signal: AbortSignal,
+            ) -> Result<OutboundReceipt, ChannelDeliveryError> {
+                Ok(OutboundReceipt::default())
+            }
+        }
+
+        let vtable = crate::native::cabi_guest::channel_vtable::<GuestV5Channel, false>(
+            "extchat-plugin",
+            "0.1.0",
+        );
+        let prep = PrepareContext::new(pi_core::Environment::default());
+        let inst = CAbiInstance::create_inner(
+            None,
+            vtable,
+            "extchat-plugin",
+            &prep,
+            &serde_json::Value::Null,
+        )
+        .unwrap()
+        .unwrap();
+        let desc: ChannelDescribeWire = inst.describe().unwrap();
+        let mut adapter = CAbiChannelAdapter::new(inst, desc);
+        assert_eq!(
+            adapter.secret_values_to_redact(),
+            vec!["ext_secret_token_99".to_owned()]
+        );
+        adapter.merge_watch_conversations(&["oc_extra".to_owned()]);
+        assert_eq!(
+            adapter.watch_conversations(),
+            vec!["oc_init".to_owned(), "oc_extra".to_owned()]
+        );
+        let (_, cancel) = pi_core::AbortHandle::new();
+        let probe = adapter
+            .doctor_probe(cancel)
+            .await
+            .expect("CAbiChannelAdapter must forward doctor_probe");
+        assert!(probe.ok);
+        assert_eq!(probe.bot_identity.as_deref(), Some("bot_ext_1"));
+    }
 }

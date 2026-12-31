@@ -209,7 +209,7 @@ impl ChannelPlugin for FeishuChannelPlugin {
             })
             .collect();
         Some(ChannelDoctorProbe {
-            check_id: "feishu_online",
+            check_id: "feishu_online".into(),
             ok: report.ok,
             base_url: report.base_url,
             bot_identity: report.bot_open_id,

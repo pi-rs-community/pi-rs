@@ -111,12 +111,11 @@ fn build_prepared_feishu(
         options.app_id, options.domain
     );
 
-    // Populate resolved secret in-memory when `get_env` came from a custom closure in tests
-    // where `std::env::var` may not hold the injected variable.
-    if options.app_secret.is_none() {
-        options.app_secret = Some(resolved_secret);
-        options.app_secret_env = None;
-    }
+    // Always populate `resolved_secret` in-memory and clear `app_secret_env` so
+    // `FeishuChannelPlugin::from_options` uses the secret resolved via `get_env` rather
+    // than re-reading ambient `std::env::var` when both `appSecret` and `appSecretEnv` exist.
+    options.app_secret = Some(resolved_secret);
+    options.app_secret_env = None;
     let channel_id = options.channel_id.trim().to_owned();
     let plugin = FeishuChannelPlugin::from_options(options).map_err(|err| err.to_string())?;
     Ok(ChannelConfigLoadOutcome::Enabled(PreparedChannelAdapter {
@@ -276,23 +275,20 @@ fn detect_feishu_service_env_warning(
             .get("enabled")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        if enabled {
-            let uses_env = feishu
-                .get("appSecretEnv")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            let has_inline = feishu
-                .get("appSecret")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if uses_env && !has_inline {
-                return Some(format!(
-                    "Feishu configuration relies on `appSecretEnv`, which OS user services do not inherit from your shell; consider storing `feishu.appSecret` in `0600` {}.",
-                    channels_path.display()
-                ));
-            }
+        if !enabled {
             return None;
         }
+        let uses_env = feishu
+            .get("appSecretEnv")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if uses_env {
+            return Some(format!(
+                "Feishu configuration relies on `appSecretEnv`, which OS user services do not inherit from your shell; consider storing `feishu.appSecret` (and removing `appSecretEnv`) in `0600` {}.",
+                channels_path.display()
+            ));
+        }
+        return None;
     }
     let env_secret_present = get_env("FEISHU_APP_SECRET").is_some_and(|s| !s.trim().is_empty());
     if env_secret_present {
@@ -395,5 +391,58 @@ mod tests {
         )
         .expect("appSecretEnv must emit service warning");
         assert!(warn.contains("appSecretEnv"));
+
+        // 6. Both `appSecret` and `appSecretEnv` set: `load_config` must still use injected `get_env`
+        //    (without falling back to global `std::env::var`), and `service_env_secret_warning` must still warn!
+        let both_root = json!({
+            "feishu": {
+                "enabled": true,
+                "appId": "cli_both",
+                "appSecret": "stale_inline_unused",
+                "appSecretEnv": "INJECTED_ONLY_FEISHU_SECRET"
+            }
+        });
+        let ChannelConfigLoadOutcome::Enabled(both_prepared) =
+            (adapter.load_config)(agent_dir, both_root.as_object(), true, &|k| match k {
+                "INJECTED_ONLY_FEISHU_SECRET" => Some("resolved_from_injected_closure".to_owned()),
+                _ => None,
+            })
+            .expect("coexisting appSecret + appSecretEnv must honor injected get_env")
+        else {
+            panic!("expected Enabled outcome");
+        };
+        assert_eq!(
+            both_prepared.plugin.secret_values_to_redact(),
+            vec!["resolved_from_injected_closure".to_owned()]
+        );
+        assert!(
+            (adapter.service_env_secret_warning)(
+                &agent_dir.join("channels.json"),
+                both_root.as_object(),
+                &no_env,
+            )
+            .is_some(),
+            "service_env_secret_warning must still warn when appSecretEnv overrides inline appSecret"
+        );
+
+        // 7. Explicitly disabled `feishu` in `channels.json` must NOT emit a false shell env warning.
+        let disabled_root = json!({
+            "feishu": {
+                "enabled": false,
+                "appId": "cli_off"
+            }
+        });
+        assert_eq!(
+            (adapter.service_env_secret_warning)(
+                &agent_dir.join("channels.json"),
+                disabled_root.as_object(),
+                &|k| match k {
+                    "FEISHU_APP_SECRET" => Some("shell_env_present".to_owned()),
+                    _ => None,
+                },
+            ),
+            None,
+            "disabled feishu config must not trigger shell FEISHU_APP_SECRET warning"
+        );
     }
 }

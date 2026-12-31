@@ -898,19 +898,6 @@ impl ChannelDiscoveryConfig {
         }
         let loaded = discovery.plugins;
 
-        let mut factories: Vec<ChannelPluginFactory> = loaded
-            .channel_factories()
-            .iter()
-            .map(|native_factory| {
-                let native_factory = native_factory.clone();
-                ChannelPluginFactory::new(move |ctx: &PrepareContext| {
-                    native_factory
-                        .create(ctx)
-                        .map_err(|err| PrepareError::initialization(err.to_string()))
-                })
-            })
-            .collect();
-
         let loaded_channels =
             load_channels_config(&self.agent_dir).map_err(DaemonError::InvalidInput)?;
         let signal_config =
@@ -930,7 +917,59 @@ impl ChannelDiscoveryConfig {
             }
         }
 
-        let mut candidate_channels = Vec::with_capacity(loaded_channels.channels.len());
+        let mut candidate_channels =
+            Vec::with_capacity(loaded_channels.channels.len() + loaded.channel_factories().len());
+        let native_prep = PrepareContext::new(pi_core::Environment::default());
+        let mut factories: Vec<ChannelPluginFactory> = Vec::with_capacity(
+            loaded.channel_factories().len() + loaded_channels.channels.len() + 1,
+        );
+        for native_factory in loaded.channel_factories() {
+            match native_factory.create(&native_prep) {
+                Ok(Some(mut plugin)) => {
+                    let watch = signal_config.watch_conversations_for_channel(plugin.channel_id());
+                    if !watch.is_empty()
+                        && let Some(plugin_mut) = Arc::get_mut(&mut plugin)
+                    {
+                        plugin_mut.merge_watch_conversations(&watch);
+                    }
+                    if let Some(ref writer) = self.log_writer {
+                        for secret in plugin.secret_values_to_redact() {
+                            writer.register_secret(secret);
+                        }
+                    }
+                    candidate_channels.push(Arc::downgrade(&plugin));
+                    factories.push(ChannelPluginFactory::pinned(plugin));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let native_factory = native_factory.clone();
+                    let signal_cfg = signal_config.clone();
+                    let log_writer = self.log_writer.clone();
+                    write_stderr_line(&format!("pi: [Native channel prepare deferred] {err}"));
+                    factories.push(ChannelPluginFactory::new(move |ctx: &PrepareContext| {
+                        let Some(mut plugin) = native_factory
+                            .create(ctx)
+                            .map_err(|e| PrepareError::initialization(e.to_string()))?
+                        else {
+                            return Ok(None);
+                        };
+                        let watch = signal_cfg.watch_conversations_for_channel(plugin.channel_id());
+                        if !watch.is_empty()
+                            && let Some(plugin_mut) = Arc::get_mut(&mut plugin)
+                        {
+                            plugin_mut.merge_watch_conversations(&watch);
+                        }
+                        if let Some(ref writer) = log_writer {
+                            for secret in plugin.secret_values_to_redact() {
+                                writer.register_secret(secret);
+                            }
+                        }
+                        Ok(Some(plugin))
+                    }));
+                }
+            }
+        }
+
         for mut entry in loaded_channels.channels {
             let watch = signal_config.watch_conversations_for_channel(&entry.prepared.channel_id);
             entry.prepared.plugin.merge_watch_conversations(&watch);

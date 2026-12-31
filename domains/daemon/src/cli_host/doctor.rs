@@ -42,7 +42,7 @@ impl CheckLevel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DoctorCheck {
-    pub(crate) id: &'static str,
+    pub(crate) id: std::borrow::Cow<'static, str>,
     pub(crate) status: CheckLevel,
     pub(crate) summary: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -101,7 +101,7 @@ pub(crate) async fn collect_doctor_report(
     checks.push(check_runtime_process(agent_dir, &known_secrets).await);
 
     if online {
-        checks.extend(check_channel_adapters_online(agent_dir, &known_secrets).await);
+        checks.extend(check_channel_adapters_online(config, &known_secrets).await);
     }
 
     let overall = checks
@@ -350,7 +350,7 @@ fn check_permissions(agent_dir: &Path) -> DoctorCheck {
     };
 
     DoctorCheck {
-        id: "permissions",
+        id: "permissions".into(),
         status,
         summary,
         details,
@@ -427,7 +427,7 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
                 details.push(format!("{SIGNALS_CONFIG_FILE_NAME}: invalid ({safe_sig})"));
             }
             DoctorCheck {
-                id: "channels_config",
+                id: "channels_config".into(),
                 status: CheckLevel::Fail,
                 summary: format!("invalid channel configuration: {safe_err}"),
                 details,
@@ -437,7 +437,7 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
             if let Some(Err(sig_err)) = signals_validation {
                 let safe_err = redact_sensitive_text(&sig_err.to_string(), known_secrets);
                 return DoctorCheck {
-                    id: "channels_config",
+                    id: "channels_config".into(),
                     status: CheckLevel::Fail,
                     summary: format!(
                         "invalid {SIGNALS_CONFIG_FILE_NAME} configuration: {safe_err}"
@@ -484,7 +484,7 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
                     CheckLevel::Pass
                 };
                 DoctorCheck {
-                    id: "channels_config",
+                    id: "channels_config".into(),
                     status,
                     summary: summaries.join("; "),
                     details,
@@ -496,7 +496,7 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
                     CheckLevel::Pass
                 };
                 DoctorCheck {
-                    id: "channels_config",
+                    id: "channels_config".into(),
                     status,
                     summary: loaded
                         .disabled_file_summary
@@ -506,7 +506,7 @@ fn check_channels_config(agent_dir: &Path, known_secrets: &[String]) -> DoctorCh
                 }
             } else {
                 DoctorCheck {
-                    id: "channels_config",
+                    id: "channels_config".into(),
                     status: CheckLevel::Warn,
                     summary: loaded
                         .absent_env_summary
@@ -533,7 +533,7 @@ fn check_state_db(agent_dir: &Path, known_secrets: &[String]) -> DoctorCheck {
                 _ => Vec::new(),
             };
             DoctorCheck {
-                id: "state_db",
+                id: "state_db".into(),
                 status: CheckLevel::Fail,
                 summary: format!("state.db inspection failed: {safe_err}"),
                 details,
@@ -542,7 +542,7 @@ fn check_state_db(agent_dir: &Path, known_secrets: &[String]) -> DoctorCheck {
         Ok(info) => {
             if !info.exists {
                 return DoctorCheck {
-                    id: "state_db",
+                    id: "state_db".into(),
                     status: CheckLevel::Warn,
                     summary: format!(
                         "state.db not created yet at {} (initialized on first daemon start)",
@@ -553,7 +553,7 @@ fn check_state_db(agent_dir: &Path, known_secrets: &[String]) -> DoctorCheck {
             }
             if !info.quick_check.eq_ignore_ascii_case("ok") {
                 return DoctorCheck {
-                    id: "state_db",
+                    id: "state_db".into(),
                     status: CheckLevel::Fail,
                     summary: format!("SQLite PRAGMA quick_check failed: {}", info.quick_check),
                     details: vec![format!("path: {}", info.db_path.display())],
@@ -561,7 +561,7 @@ fn check_state_db(agent_dir: &Path, known_secrets: &[String]) -> DoctorCheck {
             }
             if info.schema_version > SCHEMA_VERSION {
                 return DoctorCheck {
-                    id: "state_db",
+                    id: "state_db".into(),
                     status: CheckLevel::Fail,
                     summary: format!(
                         "unsupported state.db schema v{} (supported <= v{SCHEMA_VERSION})",
@@ -586,7 +586,7 @@ fn check_state_db(agent_dir: &Path, known_secrets: &[String]) -> DoctorCheck {
 
             if info.schema_version < SCHEMA_VERSION {
                 DoctorCheck {
-                    id: "state_db",
+                    id: "state_db".into(),
                     status: CheckLevel::Warn,
                     summary: format!(
                         "SQLite quick_check ok, schema v{} < v{SCHEMA_VERSION} (will migrate on next start), {} paired owner(s)",
@@ -596,7 +596,7 @@ fn check_state_db(agent_dir: &Path, known_secrets: &[String]) -> DoctorCheck {
                 }
             } else {
                 DoctorCheck {
-                    id: "state_db",
+                    id: "state_db".into(),
                     status: CheckLevel::Pass,
                     summary: format!(
                         "SQLite quick_check ok (schema v{}, {} paired owner(s))",
@@ -615,7 +615,7 @@ fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorC
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return DoctorCheck {
-                    id: "models",
+                    id: "models".into(),
                     status: CheckLevel::Fail,
                     summary: format!(
                         "models.json ({}) must not be a symbolic link",
@@ -626,7 +626,7 @@ fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorC
             }
             if !meta.is_file() {
                 return DoctorCheck {
-                    id: "models",
+                    id: "models".into(),
                     status: CheckLevel::Fail,
                     summary: format!(
                         "models.json ({}) is not a regular file",
@@ -639,7 +639,7 @@ fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorC
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => {
             return DoctorCheck {
-                id: "models",
+                id: "models".into(),
                 status: CheckLevel::Fail,
                 summary: format!(
                     "failed inspecting models.json ({}): {err}",
@@ -677,7 +677,7 @@ fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorC
                     || lower.contains("json")
             });
         return DoctorCheck {
-            id: "models",
+            id: "models".into(),
             status: if has_models_file_error {
                 CheckLevel::Fail
             } else {
@@ -694,7 +694,7 @@ fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorC
 
     if !diagnostics.is_empty() {
         return DoctorCheck {
-            id: "models",
+            id: "models".into(),
             status: CheckLevel::Warn,
             summary: format!(
                 "{} offline model(s) loaded with diagnostics{}",
@@ -710,7 +710,7 @@ fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorC
 
     match default_model {
         Some(default) => DoctorCheck {
-            id: "models",
+            id: "models".into(),
             status: CheckLevel::Pass,
             summary: format!(
                 "{} offline model(s) available; default `{default}`",
@@ -719,7 +719,7 @@ fn check_models(config: &pi_coding::Config, known_secrets: &[String]) -> DoctorC
             details,
         },
         None => DoctorCheck {
-            id: "models",
+            id: "models".into(),
             status: CheckLevel::Warn,
             summary: format!(
                 "{} offline model(s) available, but no default model resolved",
@@ -819,7 +819,7 @@ async fn check_os_service(agent_dir: &Path, known_secrets: &[String]) -> DoctorC
     };
 
     DoctorCheck {
-        id: "os_service",
+        id: "os_service".into(),
         status,
         summary,
         details,
@@ -834,7 +834,7 @@ async fn check_runtime_process(agent_dir: &Path, known_secrets: &[String]) -> Do
         && meta.file_type().is_symlink()
     {
         return DoctorCheck {
-            id: "runtime_process",
+            id: "runtime_process".into(),
             status: CheckLevel::Fail,
             summary: format!(
                 "daemon.sock ({}) must not be a symbolic link",
@@ -887,7 +887,7 @@ async fn check_runtime_process(agent_dir: &Path, known_secrets: &[String]) -> Do
                 status.outbox.dead_letter
             );
             DoctorCheck {
-                id: "runtime_process",
+                id: "runtime_process".into(),
                 status: check_status,
                 summary,
                 details,
@@ -908,7 +908,7 @@ async fn check_runtime_process(agent_dir: &Path, known_secrets: &[String]) -> Do
                 Err(_) => (CheckLevel::Warn, ""),
             };
             DoctorCheck {
-                id: "runtime_process",
+                id: "runtime_process".into(),
                 status: check_status,
                 summary: format!("daemon is not running{stale_note}; start with `pi daemon start`"),
                 details: vec![format!("socket: {}", sock_path.display())],
@@ -917,7 +917,7 @@ async fn check_runtime_process(agent_dir: &Path, known_secrets: &[String]) -> Do
         Err(err) => {
             let safe_err = redact_sensitive_text(&err.to_string(), known_secrets);
             DoctorCheck {
-                id: "runtime_process",
+                id: "runtime_process".into(),
                 status: CheckLevel::Fail,
                 summary: format!("failed querying daemon runtime over IPC: {safe_err}"),
                 details: vec![format!("socket: {}", sock_path.display())],
@@ -927,9 +927,10 @@ async fn check_runtime_process(agent_dir: &Path, known_secrets: &[String]) -> Do
 }
 
 async fn check_channel_adapters_online(
-    agent_dir: &Path,
+    config: &pi_coding::Config,
     known_secrets: &[String],
 ) -> Vec<DoctorCheck> {
+    let agent_dir = &config.agent_dir;
     let loaded = match load_channels_config(agent_dir) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -937,7 +938,7 @@ async fn check_channel_adapters_online(
             return BUILT_IN_CHANNEL_ADAPTERS
                 .iter()
                 .map(|adapter| DoctorCheck {
-                    id: adapter.online_check_id,
+                    id: adapter.online_check_id.into(),
                     status: CheckLevel::Fail,
                     summary: format!(
                         "cannot run online {} probe: {safe_err}",
@@ -957,7 +958,7 @@ async fn check_channel_adapters_online(
             .find(|item| item.adapter.channel_id == adapter.channel_id)
         else {
             out.push(DoctorCheck {
-                id: adapter.online_check_id,
+                id: adapter.online_check_id.into(),
                 status: CheckLevel::Warn,
                 summary: format!(
                     "{} channel not configured or disabled; skipped online probe",
@@ -987,7 +988,7 @@ async fn check_channel_adapters_online(
             Err(_) => {
                 abort_handle.abort();
                 out.push(DoctorCheck {
-                    id: adapter.online_check_id,
+                    id: adapter.online_check_id.into(),
                     status: CheckLevel::Fail,
                     summary: format!(
                         "{} online probe timed out after {}s",
@@ -1002,7 +1003,7 @@ async fn check_channel_adapters_online(
 
         let Some(report) = maybe_report else {
             out.push(DoctorCheck {
-                id: adapter.online_check_id,
+                id: adapter.online_check_id.into(),
                 status: CheckLevel::Warn,
                 summary: format!(
                     "{} online probe not supported; skipped",
@@ -1032,7 +1033,80 @@ async fn check_channel_adapters_online(
         };
         let summary = redact_sensitive_text(raw_summary, &all_secrets);
         out.push(DoctorCheck {
-            id: adapter.online_check_id,
+            id: adapter.online_check_id.into(),
+            status,
+            summary,
+            details,
+        });
+    }
+
+    let settings = pi_settings::SettingsManager::new(agent_dir);
+    let project_trusted =
+        super::evaluate_noninteractive_project_trust(agent_dir, &config.cwd, None, &settings)
+            .map(|(_, trusted)| trusted)
+            .unwrap_or(false);
+    let mut loader_opts = pi_plugin_manager::NativePluginLoaderOptions::new(&config.cwd, agent_dir);
+    loader_opts.project_trusted = project_trusted;
+    loader_opts
+        .explicit_paths
+        .clone_from(&config.native_plugins);
+    let native_discovery =
+        pi_plugin_manager::NativePluginLoader::new(loader_opts).discover_with_diagnostics();
+    let prep = pi_plugin::PrepareContext::new(pi_core::Environment::default());
+    for native_factory in native_discovery.plugins.channel_factories() {
+        let Ok(Some(plugin)) = native_factory.create(&prep) else {
+            continue;
+        };
+        let check_id = format!("{}_online", plugin.channel_id());
+        let mut all_secrets = known_secrets.to_vec();
+        for sec in plugin.secret_values_to_redact() {
+            if !all_secrets.iter().any(|existing| existing == &sec) {
+                all_secrets.push(sec);
+            }
+        }
+        let (abort_handle, cancel_signal) = AbortHandle::new();
+        let probe_res =
+            tokio::time::timeout(ONLINE_PROBE_TIMEOUT, plugin.doctor_probe(cancel_signal)).await;
+        let maybe_report = match probe_res {
+            Ok(report) => report,
+            Err(_) => {
+                abort_handle.abort();
+                out.push(DoctorCheck {
+                    id: check_id.into(),
+                    status: CheckLevel::Fail,
+                    summary: format!(
+                        "{} online probe timed out after {}s",
+                        plugin.channel_id(),
+                        ONLINE_PROBE_TIMEOUT.as_secs()
+                    ),
+                    details: Vec::new(),
+                });
+                continue;
+            }
+        };
+        let Some(report) = maybe_report else {
+            continue;
+        };
+        let details: Vec<String> = report
+            .steps
+            .iter()
+            .map(|step| {
+                let clean_detail = redact_sensitive_text(&step.detail, &all_secrets);
+                let outcome = if step.ok { "ok" } else { "FAILED" };
+                format!(
+                    "{}: {outcome} ({}ms) — {clean_detail}",
+                    step.name, step.latency_ms
+                )
+            })
+            .collect();
+        let (status, raw_summary) = if report.ok {
+            (CheckLevel::Pass, &report.summary_pass)
+        } else {
+            (CheckLevel::Fail, &report.summary_fail)
+        };
+        let summary = redact_sensitive_text(raw_summary, &all_secrets);
+        out.push(DoctorCheck {
+            id: report.check_id,
             status,
             summary,
             details,

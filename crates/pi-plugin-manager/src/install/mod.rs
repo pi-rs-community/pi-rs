@@ -132,6 +132,8 @@ pub struct LockedPlugin {
     pub source: String,
     pub target: String,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
     pub artifact: String,
     #[serde(default = "empty_options")]
     pub options: Value,
@@ -212,9 +214,42 @@ pub struct PluginPackageRow {
 }
 
 #[derive(Clone)]
+struct PluginHttpClients {
+    same_origin: reqwest::Client,
+    strict_public: reqwest::Client,
+}
+
+struct PluginDnsResolver {
+    allow_private_non_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for PluginDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().trim_end_matches('.').to_owned();
+        let allow_private = self.allow_private_non_loopback;
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            validate_resolved_domain_ips(
+                &host,
+                addrs.iter().map(std::net::SocketAddr::ip),
+                allow_private,
+            )
+            .map_err(|reason| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    reason,
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+#[derive(Clone)]
 pub struct PluginManager {
     options: PluginManagerOptions,
-    client: Shared<BoxFuture<'static, Result<reqwest::Client, String>>>,
+    client: Shared<BoxFuture<'static, Result<PluginHttpClients, String>>>,
 }
 
 #[must_use = "prepared plugin state must be committed or rolled back"]
@@ -281,13 +316,22 @@ impl PluginManager {
                 // Workspace deliberately uses rustls's `ring` provider to avoid native `aws-lc-sys`/cmake builds.
                 #[allow(deprecated)]
                 let _ = rustls::crypto::ring::default_provider().install_default();
-                reqwest::Client::builder()
-                    .user_agent(concat!("pi-rs/", env!("CARGO_PKG_VERSION")))
-                    .redirect(build_redirect_policy())
-                    .connect_timeout(std::time::Duration::from_secs(10))
-                    .timeout(std::time::Duration::from_secs(120))
-                    .build()
-                    .map_err(|error| error.to_string())
+                let build_with_resolver = |allow_private_non_loopback: bool| {
+                    reqwest::Client::builder()
+                        .user_agent(concat!("pi-rs/", env!("CARGO_PKG_VERSION")))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .dns_resolver(std::sync::Arc::new(PluginDnsResolver {
+                            allow_private_non_loopback,
+                        }))
+                        .connect_timeout(std::time::Duration::from_secs(10))
+                        .timeout(std::time::Duration::from_secs(120))
+                        .build()
+                        .map_err(|error| error.to_string())
+                };
+                Ok(PluginHttpClients {
+                    same_origin: build_with_resolver(true)?,
+                    strict_public: build_with_resolver(false)?,
+                })
             })
             .await
             .map_err(|error| format!("HTTP client initialization task failed: {error}"))?
@@ -779,10 +823,10 @@ impl PluginManager {
             let url = format!(
                 "https://github.com/{repository}/releases/download/{tag}/pi-plugin-release.json"
             );
-            return self.resolve_release_url(&url, requirement).await;
+            return self.resolve_release_url(&url, None, requirement).await;
         }
         if source.starts_with("https://") || source.starts_with("http://") {
-            return self.resolve_release_url(source, requirement).await;
+            return self.resolve_release_url(source, None, requirement).await;
         }
         let path = source.strip_prefix("path:").unwrap_or(source);
         let path = {
@@ -821,7 +865,11 @@ impl PluginManager {
                 .ok_or_else(|| PluginManagerError::RegistryRequired {
                     location: format!("registry:{id}"),
                 })?;
-        let bytes = self.fetch(registry, MAX_MANIFEST_BYTES).await?;
+        let registry_anchor =
+            Url::parse(registry).map_err(|error| invalid_data(registry, error.to_string()))?;
+        let bytes = self
+            .fetch_from_origin(registry, Some(&registry_anchor), MAX_MANIFEST_BYTES)
+            .await?;
         let index: RegistryIndex = parse_json(&bytes, registry)?;
         if index.schema != REGISTRY_SCHEMA {
             return Err(invalid_data(
@@ -858,8 +906,10 @@ impl PluginManager {
                 id: id.to_string(),
                 requirement: requirement.to_string(),
             })?;
-        let manifest = resolve_url(registry, &selected.1.manifest)?;
-        let candidate = self.resolve_release_url(&manifest, requirement).await?;
+        let manifest = resolve_url_with_anchor(&registry_anchor, registry, &selected.1.manifest)?;
+        let candidate = self
+            .resolve_release_url(&manifest, Some(&registry_anchor), requirement)
+            .await?;
         if candidate.id != id || candidate.version != selected.0 {
             return Err(invalid_data(
                 manifest,
@@ -875,9 +925,15 @@ impl PluginManager {
     async fn resolve_release_url(
         &self,
         manifest_url: &str,
+        initial_origin: Option<&Url>,
         requirement: &VersionReq,
     ) -> Result<ResolvedCandidate, PluginManagerError> {
-        let bytes = self.fetch(manifest_url, MAX_MANIFEST_BYTES).await?;
+        let parsed_manifest = Url::parse(manifest_url)
+            .map_err(|error| invalid_data(manifest_url, error.to_string()))?;
+        let anchor = initial_origin.unwrap_or(&parsed_manifest);
+        let bytes = self
+            .fetch_from_origin(manifest_url, Some(anchor), MAX_MANIFEST_BYTES)
+            .await?;
         let release: ReleaseManifest = parse_json(&bytes, manifest_url)?;
         if release.schema != RELEASE_SCHEMA {
             return Err(invalid_data(
@@ -903,8 +959,10 @@ impl PluginManager {
                 target: self.options.target.clone(),
             })?;
         validate_sha256(&artifact.sha256, manifest_url)?;
-        let artifact_url = resolve_url(manifest_url, &artifact.url)?;
-        let artifact_bytes = self.fetch(&artifact_url, MAX_ARTIFACT_BYTES).await?;
+        let artifact_url = resolve_url_with_anchor(anchor, manifest_url, &artifact.url)?;
+        let artifact_bytes = self
+            .fetch_from_origin(&artifact_url, Some(anchor), MAX_ARTIFACT_BYTES)
+            .await?;
         let expected_sha256 = artifact.sha256.clone();
         let artifact_url_for_hash = artifact_url.clone();
         let artifact_bytes = run_blocking_io("plugin artifact hash", move || {
@@ -939,32 +997,103 @@ impl PluginManager {
         })
     }
 
-    async fn fetch(&self, url: &str, limit: u64) -> Result<Vec<u8>, PluginManagerError> {
-        let parsed = Url::parse(url).map_err(|error| invalid_data(url, error.to_string()))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
+    async fn fetch_from_origin(
+        &self,
+        url: &str,
+        initial_origin: Option<&Url>,
+        limit: u64,
+    ) -> Result<Vec<u8>, PluginManagerError> {
+        let mut current = Url::parse(url).map_err(|error| invalid_data(url, error.to_string()))?;
+        if !matches!(current.scheme(), "http" | "https") {
             return Err(PluginManagerError::UnsupportedSource {
                 location: url.to_string(),
             });
         }
-        if parsed.scheme() == "http" && !is_loopback_url_host(&parsed) {
+        if current.scheme() == "http" && !is_loopback_url_host(&current) {
             return Err(invalid_data(
                 url,
                 "remote plugin metadata and artifacts require HTTPS",
             ));
         }
-        let response = self
+        if is_loopback_or_localhost_subdomain(&current) && !is_loopback_url_host(&current) {
+            return Err(invalid_data(
+                url,
+                "refusing connection to non-canonical localhost subdomain",
+            ));
+        }
+        let anchor = initial_origin.cloned().unwrap_or_else(|| current.clone());
+        let mut crossed_origin = !same_url_origin(&anchor, &current);
+        if crossed_origin {
+            validate_redirect_hop(std::slice::from_ref(&anchor), &current).map_err(|reason| {
+                PluginManagerError::Download {
+                    url: url.to_string(),
+                    message: reason.to_string(),
+                }
+            })?;
+        }
+        let clients = self
             .client
             .clone()
             .await
-            .map_err(|message| invalid_data("HTTP client", message))?
-            .get(parsed)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|error| PluginManagerError::Download {
-                url: url.to_string(),
-                message: error.to_string(),
-            })?;
+            .map_err(|message| invalid_data("HTTP client", message))?;
+
+        let mut history = Vec::new();
+        if !same_url_origin(&anchor, &current) {
+            history.push(anchor.clone());
+        }
+        let response = loop {
+            let active_client = if crossed_origin {
+                &clients.strict_public
+            } else {
+                &clients.same_origin
+            };
+            let resp = active_client
+                .get(current.clone())
+                .send()
+                .await
+                .map_err(|error| PluginManagerError::Download {
+                    url: url.to_string(),
+                    message: error.to_string(),
+                })?;
+            if resp.status().is_redirection() {
+                let Some(loc_header) = resp.headers().get(reqwest::header::LOCATION) else {
+                    return Err(PluginManagerError::Download {
+                        url: url.to_string(),
+                        message: "HTTP redirect missing Location header".to_string(),
+                    });
+                };
+                let loc_str =
+                    loc_header
+                        .to_str()
+                        .map_err(|error| PluginManagerError::Download {
+                            url: url.to_string(),
+                            message: format!("invalid redirect Location header: {error}"),
+                        })?;
+                let next_url =
+                    current
+                        .join(loc_str)
+                        .map_err(|error| PluginManagerError::Download {
+                            url: url.to_string(),
+                            message: format!("invalid redirect target `{loc_str}`: {error}"),
+                        })?;
+                history.push(current);
+                validate_redirect_hop(&history, &next_url).map_err(|reason| {
+                    PluginManagerError::Download {
+                        url: url.to_string(),
+                        message: reason.to_string(),
+                    }
+                })?;
+                crossed_origin |= !same_url_origin(&anchor, &next_url);
+                current = next_url;
+                continue;
+            }
+            break resp
+                .error_for_status()
+                .map_err(|error| PluginManagerError::Download {
+                    url: url.to_string(),
+                    message: error.to_string(),
+                })?;
+        };
         if response
             .content_length()
             .is_some_and(|content_length| content_length > limit)
@@ -1021,6 +1150,7 @@ impl PluginManager {
                 source: candidate.source,
                 target: candidate.target,
                 sha256: candidate.sha256,
+                signature: candidate.signature,
                 artifact: candidate.artifact_name,
                 options,
             });
@@ -1822,7 +1952,17 @@ fn link_or_copy(source: &Path, target: &Path) -> Result<(), PluginManagerError> 
         })
 }
 
+#[cfg(test)]
 fn resolve_url(base: &str, reference: &str) -> Result<String, PluginManagerError> {
+    let base_parsed = Url::parse(base).map_err(|error| invalid_data(base, error.to_string()))?;
+    resolve_url_with_anchor(&base_parsed, base, reference)
+}
+
+fn resolve_url_with_anchor(
+    anchor: &Url,
+    base: &str,
+    reference: &str,
+) -> Result<String, PluginManagerError> {
     let base_parsed = Url::parse(base).map_err(|error| invalid_data(base, error.to_string()))?;
     let target_parsed = match Url::parse(reference) {
         Ok(url) => url,
@@ -1830,21 +1970,19 @@ fn resolve_url(base: &str, reference: &str) -> Result<String, PluginManagerError
             .join(reference)
             .map_err(|error| invalid_data(base, error.to_string()))?,
     };
-    validate_redirect_hop(&[base_parsed], &target_parsed)
-        .map_err(|reason| invalid_data(base, reason))?;
+    let history = if same_url_origin(anchor, &base_parsed) {
+        vec![anchor.clone()]
+    } else {
+        vec![anchor.clone(), base_parsed]
+    };
+    validate_redirect_hop(&history, &target_parsed).map_err(|reason| invalid_data(base, reason))?;
     Ok(target_parsed.into())
 }
 
-fn build_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        match validate_redirect_hop(attempt.previous(), attempt.url()) {
-            Ok(()) => attempt.follow(),
-            Err(reason) => attempt.error(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                reason,
-            )),
-        }
-    })
+fn same_url_origin(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host() == right.host()
+        && left.port_or_known_default() == right.port_or_known_default()
 }
 
 fn validate_redirect_hop(previous: &[Url], target: &Url) -> Result<(), &'static str> {
@@ -1864,12 +2002,75 @@ fn validate_redirect_hop(previous: &[Url], target: &Url) -> Result<(), &'static 
     if from_non_loopback && is_loopback_or_localhost_subdomain(target) {
         return Err("refusing redirect from non-loopback host to loopback address");
     }
-    if let Some(ip) = url_host_ip(target)
-        && is_non_public_redirect_ip(ip)
-    {
-        return Err("refusing redirect to non-public IP address");
+    let stays_on_initial_https_origin = target.scheme() == "https"
+        && previous.first().is_some_and(|initial| {
+            same_url_origin(initial, target)
+                && previous.iter().all(|hop| same_url_origin(initial, hop))
+        });
+    if let Some(ip) = url_host_ip(target) {
+        if is_link_local_or_special_ip(ip) {
+            return Err("refusing redirect to non-public IP address");
+        }
+        if !stays_on_initial_https_origin && is_non_public_redirect_ip(ip) {
+            return Err("refusing redirect to non-public IP address");
+        }
     }
     Ok(())
+}
+
+fn validate_resolved_domain_ips(
+    host: &str,
+    ips: impl IntoIterator<Item = IpAddr>,
+    allow_private_non_loopback: bool,
+) -> Result<(), &'static str> {
+    let trimmed = host.trim_end_matches('.');
+    let is_canonical_localhost = trimmed.eq_ignore_ascii_case("localhost");
+    if !is_canonical_localhost && trimmed.to_ascii_lowercase().ends_with(".localhost") {
+        return Err("refusing DNS resolution for *.localhost subdomain");
+    }
+    let mut saw_any = false;
+    for raw_ip in ips {
+        saw_any = true;
+        let ip = match raw_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            other => other,
+        };
+        if is_canonical_localhost {
+            if !allow_private_non_loopback {
+                return Err("refusing redirect from non-loopback host to loopback address");
+            }
+            if !ip.is_loopback() {
+                return Err("localhost resolved to non-loopback IP address");
+            }
+            continue;
+        }
+        if ip.is_loopback() {
+            return Err("refusing DNS resolution to loopback address");
+        }
+        if is_link_local_or_special_ip(ip) {
+            return Err("refusing DNS resolution to link-local or special IP address");
+        }
+        if !allow_private_non_loopback && is_non_public_redirect_ip(ip) {
+            return Err("refusing redirect to non-public IP address");
+        }
+    }
+    if !saw_any {
+        return Err("DNS resolution returned no addresses");
+    }
+    Ok(())
+}
+
+fn is_link_local_or_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local(),
+    }
 }
 
 fn url_host_ip(url: &Url) -> Option<IpAddr> {
@@ -1938,10 +2139,26 @@ fn intent_pins_match_lock(intent: &PluginIntentFile, lock: &PluginLockFile) -> b
         let Some(locked) = locked_by_id.get(plugin.id.as_str()) else {
             return false;
         };
-        plugin
+        let sha_ok = plugin
             .sha256
             .as_ref()
-            .is_none_or(|expected| locked.sha256.eq_ignore_ascii_case(expected))
+            .is_none_or(|expected| locked.sha256.eq_ignore_ascii_case(expected));
+        if !sha_ok {
+            return false;
+        }
+        if let Some(public_key) = &plugin.public_key {
+            return verify_ed25519_plugin_signature(
+                public_key,
+                locked.signature.as_deref(),
+                &locked.id,
+                &locked.version,
+                &locked.target,
+                &locked.sha256,
+                &plugin.source,
+            )
+            .is_ok();
+        }
+        true
     })
 }
 
@@ -1952,6 +2169,44 @@ fn canonical_plugin_signature_message(
     artifact_sha256_lowercase: &str,
 ) -> String {
     format!("pi-plugin-v1:{release_id}:{version}:{artifact_target}:{artifact_sha256_lowercase}")
+}
+
+fn verify_ed25519_plugin_signature(
+    public_key: &str,
+    signature: Option<&str>,
+    plugin_id: &str,
+    version_text: &str,
+    target: &str,
+    sha256_hex_str: &str,
+    source_label: &str,
+) -> Result<(), PluginManagerError> {
+    let pk_bytes = decode_ed25519_public_key(public_key, source_label)?;
+    let Some(signature) = signature else {
+        return Err(invalid_data(
+            source_label,
+            format!(
+                "plugin {plugin_id} requires an Ed25519 artifact signature because public_key is pinned"
+            ),
+        ));
+    };
+    let sig_bytes = decode_ed25519_signature(signature, source_label)?;
+    let artifact_sha256_lowercase = sha256_hex_str.to_ascii_lowercase();
+    let msg = canonical_plugin_signature_message(
+        plugin_id,
+        version_text,
+        target,
+        &artifact_sha256_lowercase,
+    );
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk_bytes)
+        .verify(msg.as_bytes(), &sig_bytes)
+        .map_err(|_| {
+            invalid_data(
+                source_label,
+                format!(
+                    "Ed25519 signature verification failed for plugin {plugin_id}@{version_text}"
+                ),
+            )
+        })
 }
 
 fn verify_intent_pins(
@@ -1972,35 +2227,16 @@ fn verify_intent_pins(
         }
     }
     if let Some(public_key) = &plugin.public_key {
-        let pk_bytes = decode_ed25519_public_key(public_key, &plugin.source)?;
-        let Some(signature) = candidate.signature.as_deref() else {
-            return Err(invalid_data(
-                &plugin.source,
-                format!(
-                    "plugin {} requires an Ed25519 artifact signature because public_key is pinned",
-                    plugin.id
-                ),
-            ));
-        };
-        let sig_bytes = decode_ed25519_signature(signature, &plugin.source)?;
         let version_text = candidate.version.to_string();
-        let msg = canonical_plugin_signature_message(
+        verify_ed25519_plugin_signature(
+            public_key,
+            candidate.signature.as_deref(),
             &candidate.id,
             &version_text,
             &candidate.target,
             &artifact_sha256_lowercase,
-        );
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pk_bytes)
-            .verify(msg.as_bytes(), &sig_bytes)
-            .map_err(|_| {
-                invalid_data(
-                    &plugin.source,
-                    format!(
-                        "Ed25519 signature verification failed for plugin {}@{}",
-                        candidate.id, candidate.version
-                    ),
-                )
-            })?;
+            &plugin.source,
+        )?;
     }
     Ok(())
 }
@@ -3270,5 +3506,136 @@ guidance = "default"
         ));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_url_allows_same_origin_private_https_and_reconcile_verifies_pinned_public_key_against_lock()
+     {
+        // 1. Same-origin relative URL on explicit enterprise/LAN private HTTPS IP must resolve,
+        //    whereas cross-origin jumps to another private IP must still fail closed.
+        let resolved = resolve_url("https://10.0.0.5:8443/releases/v1.json", "plugin.dylib")
+            .expect("same-origin relative URL on explicit private HTTPS origin must resolve");
+        assert_eq!(resolved, "https://10.0.0.5:8443/releases/plugin.dylib");
+        assert!(
+            resolve_url(
+                "https://10.0.0.5:8443/releases/v1.json",
+                "https://10.0.0.6:8443/plugin.dylib"
+            )
+            .is_err(),
+            "cross-origin redirect/reference to another private IP must be rejected"
+        );
+
+        // 1b. DNS resolution validator blocks non-localhost domains resolving to loopback,
+        //     cloud metadata link-local, or cross-origin private RFC1918 addresses.
+        assert!(
+            validate_resolved_domain_ips(
+                "169-254-169-254.attacker.example",
+                ["169.254.169.254".parse().unwrap()],
+                true,
+            )
+            .is_err(),
+            "DNS resolution to cloud metadata link-local must always fail closed"
+        );
+        assert!(
+            validate_resolved_domain_ips(
+                "rebind.attacker.example",
+                ["127.0.0.1".parse().unwrap()],
+                true,
+            )
+            .is_err(),
+            "DNS resolution of external domain to loopback must always fail closed"
+        );
+        assert!(
+            validate_resolved_domain_ips("internal.corp", ["10.0.0.5".parse().unwrap()], false,)
+                .is_err(),
+            "cross-origin DNS resolution to RFC1918 private IP must fail closed"
+        );
+        assert!(
+            validate_resolved_domain_ips("internal.corp", ["10.0.0.5".parse().unwrap()], true,)
+                .is_ok(),
+            "explicit same-origin enterprise HTTPS domain may resolve to private IP"
+        );
+        assert!(
+            validate_resolved_domain_ips(
+                "cdn.example.com",
+                ["93.184.216.34".parse().unwrap()],
+                false,
+            )
+            .is_ok()
+        );
+
+        // 2. When `plugins.json` pins `public_key` (without `sha256`), a pre-populated
+        //    `plugins.lock` + `store/sha256/<sha>` lacking a valid Ed25519 signature MUST NOT
+        //    short-circuit `prepare_reconcile(..., force=false)` into activating an unsigned binary.
+        let sandbox = tempfile::tempdir().unwrap();
+        let project_dir = sandbox.path().join("project");
+        let agent_dir = sandbox.path().join("agent");
+        let pi_dir = project_dir.join(".pi");
+        fs::create_dir_all(pi_dir.join("plugins/store/sha256")).unwrap();
+        fs::create_dir_all(&agent_dir).unwrap();
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key_pair = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key_hex: String = ring::signature::KeyPair::public_key(&key_pair)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let fake_bytes = b"unsigned-tampered-dylib";
+        let fake_sha = sha256_hex(fake_bytes);
+        fs::write(
+            pi_dir.join("plugins/store/sha256").join(&fake_sha),
+            fake_bytes,
+        )
+        .unwrap();
+
+        let intent_val = serde_json::json!({
+            "schema": 1,
+            "plugins": [{
+                "id": "pinned-pub",
+                "source": "http://127.0.0.1:9/unreachable-release.json",
+                "public_key": public_key_hex
+            }]
+        });
+        fs::write(
+            pi_dir.join("plugins.json"),
+            serde_json::to_vec(&intent_val).unwrap(),
+        )
+        .unwrap();
+        let intent_parsed = read_intent(&pi_dir.join("plugins.json")).unwrap();
+        let digest = intent_digest(&intent_parsed).unwrap();
+
+        let target = "aarch64-apple-darwin";
+        let forged_lock = serde_json::json!({
+            "schema": 1,
+            "target": target,
+            "intent_sha256": digest,
+            "plugins": [{
+                "id": "pinned-pub",
+                "version": "0.1.0",
+                "kind": "plugin",
+                "source": "http://127.0.0.1:9/unreachable-release.json",
+                "target": target,
+                "sha256": fake_sha,
+                "artifact": "libpinned_pub.dylib",
+                "options": {}
+            }]
+        });
+        fs::write(
+            pi_dir.join("plugins.lock"),
+            serde_json::to_vec(&forged_lock).unwrap(),
+        )
+        .unwrap();
+
+        let mut opts = PluginManagerOptions::new(&project_dir, &agent_dir);
+        opts.target = target.to_owned();
+        let manager = PluginManager::new(opts).unwrap();
+        let reconcile_res = manager.prepare_reconcile(InstallScope::Project).await;
+        assert!(
+            reconcile_res.is_err(),
+            "prepare_reconcile must reject unsigned lock entry when public_key is pinned"
+        );
     }
 }

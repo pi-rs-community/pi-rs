@@ -21,7 +21,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return DoctorCheck {
-                        id: "budget",
+                        id: "budget".into(),
                         status: CheckLevel::Fail,
                         summary: format!(
                             "{label} ({}) must not be a symbolic link",
@@ -32,7 +32,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
                 }
                 if !meta.is_file() {
                     return DoctorCheck {
-                        id: "budget",
+                        id: "budget".into(),
                         status: CheckLevel::Fail,
                         summary: format!("{label} ({}) is not a regular file", path.display()),
                         details: Vec::new(),
@@ -42,7 +42,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => {
                 return DoctorCheck {
-                    id: "budget",
+                    id: "budget".into(),
                     status: CheckLevel::Fail,
                     summary: format!("failed inspecting {label} ({}): {err}", path.display()),
                     details: Vec::new(),
@@ -56,7 +56,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
 
     match config_store.load() {
         ConfigLoadState::FailedStartup(err) => DoctorCheck {
-            id: "budget",
+            id: "budget".into(),
             status: CheckLevel::Fail,
             summary: format!(
                 "budget config error (budget gate fails closed): {}",
@@ -68,7 +68,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
             if db_exists {
                 if let Err(err) = SqliteBudgetStore::open_readonly(&budget_db) {
                     return DoctorCheck {
-                        id: "budget",
+                        id: "budget".into(),
                         status: CheckLevel::Fail,
                         summary: format!(
                             "budget.db validation failed: {}",
@@ -78,14 +78,14 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
                     };
                 }
                 DoctorCheck {
-                    id: "budget",
+                    id: "budget".into(),
                     status: CheckLevel::Pass,
                     summary: "budget gate inactive (budget.db verified healthy)".to_owned(),
                     details: Vec::new(),
                 }
             } else {
                 DoctorCheck {
-                    id: "budget",
+                    id: "budget".into(),
                     status: CheckLevel::Pass,
                     summary: "budget gate inactive (no budget.json configured)".to_owned(),
                     details: Vec::new(),
@@ -101,7 +101,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
                     Ok(ro) => Arc::new(ro),
                     Err(err) => {
                         return DoctorCheck {
-                            id: "budget",
+                            id: "budget".into(),
                             status: CheckLevel::Fail,
                             summary: format!(
                                 "budget.db validation failed (budget gate fails closed): {}",
@@ -119,7 +119,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
                 Ok(tz) => tz,
                 Err(err) => {
                     return DoctorCheck {
-                        id: "budget",
+                        id: "budget".into(),
                         status: CheckLevel::Fail,
                         summary: format!(
                             "invalid budget timezone: {}",
@@ -168,7 +168,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
                 match resolve_rule_cycle(rule, &tz, now_ms) {
                     Err(err) => {
                         return DoctorCheck {
-                            id: "budget",
+                            id: "budget".into(),
                             status: CheckLevel::Fail,
                             summary: format!(
                                 "invalid budget rule ({scope_label}): {}",
@@ -199,7 +199,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
                             Ok(v) => v,
                             Err(err) => {
                                 return DoctorCheck {
-                                    id: "budget",
+                                    id: "budget".into(),
                                     status: CheckLevel::Fail,
                                     summary: format!(
                                         "budget ledger query failed: {}",
@@ -213,7 +213,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
                             Ok(v) => v,
                             Err(err) => {
                                 return DoctorCheck {
-                                    id: "budget",
+                                    id: "budget".into(),
                                     status: CheckLevel::Fail,
                                     summary: format!(
                                         "budget calibration query failed: {}",
@@ -305,7 +305,7 @@ pub(super) fn check_budget(agent_dir: &Path, known_secrets: &[String]) -> Doctor
             };
 
             DoctorCheck {
-                id: "budget",
+                id: "budget".into(),
                 status,
                 summary,
                 details,

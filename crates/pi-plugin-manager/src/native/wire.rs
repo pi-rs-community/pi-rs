@@ -601,6 +601,11 @@ pub enum PluginInvokeOp {
         #[serde(default = "default_json_object")]
         args: serde_json::Value,
     },
+    ToolPermissionProfile {
+        tool_name: String,
+        #[serde(default = "default_json_object")]
+        args: serde_json::Value,
+    },
     CommandExecute {
         command_name: String,
         #[serde(default)]
@@ -1205,6 +1210,13 @@ pub enum ChannelInvokeOp {
     ChannelReadThreadContext {
         thread: pi_channel_sdk::ThreadKey,
         limit: usize,
+    },
+    ChannelDoctorProbe,
+    ChannelSecretValuesToRedact,
+    ChannelWatchConversations,
+    ChannelMergeWatchConversations {
+        #[serde(default)]
+        conversations: Vec<String>,
     },
 }
 

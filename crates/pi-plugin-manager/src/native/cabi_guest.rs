@@ -604,6 +604,13 @@ unsafe extern "C" fn plugin_invoke_sync_ffi(instance: *mut c_void, op_json: CSli
                 let profile = tool.security_profile(&json_value_to_raw(&args));
                 ok_json(&profile)
             }
+            PluginInvokeOp::ToolPermissionProfile { tool_name, args } => {
+                let Some(tool) = inst.registries.tool(&tool_name) else {
+                    return CResult::error(format!("unknown tool: {tool_name}"));
+                };
+                let profile = tool.permission_profile(&json_value_to_raw(&args));
+                ok_json(&profile)
+            }
             _ => CResult::error("unsupported synchronous plugin operation"),
         }
     })) {
@@ -742,6 +749,13 @@ async fn dispatch_plugin_op(
                 return CResult::error(format!("unknown tool: {tool_name}"));
             };
             let profile = tool.security_profile(&json_value_to_raw(&args));
+            ok_json(&profile)
+        }
+        PluginInvokeOp::ToolPermissionProfile { tool_name, args } => {
+            let Some(tool) = registries.tool(&tool_name) else {
+                return CResult::error(format!("unknown tool: {tool_name}"));
+            };
+            let profile = tool.permission_profile(&json_value_to_raw(&args));
             ok_json(&profile)
         }
         PluginInvokeOp::CommandExecute {
@@ -1674,7 +1688,7 @@ mod channel_guest {
     };
 
     struct GuestChannelInstance {
-        plugin: Arc<dyn ChannelPlugin>,
+        plugin: std::sync::RwLock<Arc<dyn ChannelPlugin>>,
         describe_cache: ChannelDescribeWire,
     }
 
@@ -1745,7 +1759,7 @@ mod channel_guest {
             destroy: channel_destroy_ffi,
             describe: channel_describe_ffi,
             invoke_async: channel_invoke_async_ffi,
-            invoke_sync: None,
+            invoke_sync: Some(channel_invoke_sync_ffi),
         }
     }
 
@@ -1813,7 +1827,7 @@ mod channel_guest {
                 capabilities: plugin.capabilities(),
             };
             let boxed = Box::new(GuestChannelInstance {
-                plugin,
+                plugin: std::sync::RwLock::new(plugin),
                 describe_cache,
             });
             unsafe { *out_instance = Box::into_raw(boxed) as *mut c_void };
@@ -1846,6 +1860,55 @@ mod channel_guest {
         }
     }
 
+    unsafe extern "C" fn channel_invoke_sync_ffi(
+        instance: *mut c_void,
+        op_json: CSlice,
+    ) -> CResult {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if instance.is_null() {
+                return CResult::error("null channel instance");
+            }
+            let op_bytes = unsafe { op_json.as_slice() };
+            let op: ChannelInvokeOp = match serde_json::from_slice(op_bytes) {
+                Ok(op) => op,
+                Err(err) => return CResult::error(format!("invalid channel sync op JSON: {err}")),
+            };
+            let inst = unsafe { &*(instance as *const GuestChannelInstance) };
+            match op {
+                ChannelInvokeOp::ChannelSecretValuesToRedact => {
+                    let guard = inst
+                        .plugin
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ok_json(&guard.secret_values_to_redact())
+                }
+                ChannelInvokeOp::ChannelWatchConversations => {
+                    let guard = inst
+                        .plugin
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    ok_json(&guard.watch_conversations())
+                }
+                ChannelInvokeOp::ChannelMergeWatchConversations { conversations } => {
+                    let mut guard = inst
+                        .plugin
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(plugin_mut) = Arc::get_mut(&mut *guard) {
+                        plugin_mut.merge_watch_conversations(&conversations);
+                        CResult::ok_json("{}")
+                    } else {
+                        CResult::error("cannot mutate channel watch conversations while active")
+                    }
+                }
+                _ => CResult::error("unsupported synchronous channel operation"),
+            }
+        })) {
+            Ok(res) => res,
+            Err(payload) => CResult::panic(panic_payload_message(payload)),
+        }
+    }
+
     unsafe extern "C" fn channel_invoke_async_ffi(
         instance: *mut c_void,
         op_json: CSlice,
@@ -1863,7 +1926,12 @@ mod channel_guest {
                 Err(msg) => return FfiFuture::ready(CResult::error(msg)),
             };
             let inst = unsafe { &*(instance as *const GuestChannelInstance) };
-            let plugin = Arc::clone(&inst.plugin);
+            let plugin = Arc::clone(
+                &inst
+                    .plugin
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
 
             let SpawnedAbortBridge {
                 signal: abort_signal,
@@ -1950,6 +2018,15 @@ mod channel_guest {
                     Ok(messages) => ok_json(&messages),
                     Err(err) => channel_err_to_cresult(err),
                 }
+            }
+            ChannelInvokeOp::ChannelDoctorProbe => {
+                let probe = plugin.doctor_probe(signal).await;
+                ok_json(&probe)
+            }
+            ChannelInvokeOp::ChannelSecretValuesToRedact
+            | ChannelInvokeOp::ChannelWatchConversations
+            | ChannelInvokeOp::ChannelMergeWatchConversations { .. } => {
+                CResult::error("synchronous channel operation dispatched asynchronously")
             }
         }
     }

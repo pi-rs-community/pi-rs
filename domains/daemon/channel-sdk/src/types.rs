@@ -903,7 +903,7 @@ pub struct ChannelDoctorStep {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelDoctorProbe {
-    pub check_id: &'static str,
+    pub check_id: std::borrow::Cow<'static, str>,
     pub ok: bool,
     pub base_url: String,
     pub bot_identity: Option<String>,

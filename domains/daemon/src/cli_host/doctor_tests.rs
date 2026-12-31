@@ -151,7 +151,7 @@ async fn doctor_offline_reports_all_7_checks_and_surfaces_service_error_and_budg
         "offline doctor must finish in <1s, took {elapsed:?}"
     );
 
-    let ids: Vec<&str> = report.checks.iter().map(|c| c.id).collect();
+    let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_ref()).collect();
     assert_eq!(
         ids,
         vec![
