@@ -931,6 +931,55 @@ impl ProductSessionFactory {
         request: NewSessionAllocationRequest<'_>,
     ) -> Result<AllocatedSessionTarget, SessionError> {
         let mut allocated = default_allocate_new_session(request.clone())?;
+        if matches!(
+            request.current_persistence,
+            SessionPersistenceSnapshot::Persistent(_)
+        ) {
+            let cwd = request
+                .current_header
+                .cwd()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.config.cwd.clone());
+            let (header_preset, _) = pi_plugin_workspace::parse_workspace_preset_metadata(
+                request.current_header.metadata.as_deref(),
+            );
+            let current_preset = header_preset.or_else(|| self.config.workspace_preset.clone());
+            let agent_dir = self.config.agent_dir.clone();
+            let settings = self.settings.clone();
+            let cwd_for_settings = cwd.clone();
+            let custom_session_dir = tokio::task::spawn_blocking(move || {
+                let settings_context = crate::host::workspace_settings_context(
+                    &agent_dir,
+                    &cwd_for_settings,
+                    current_preset.as_deref(),
+                    false,
+                );
+                let loaded = settings.load(&settings_context);
+                crate::host::resolve_configured_session_dir(&loaded, &cwd_for_settings)
+            })
+            .await
+            .map_err(|error| {
+                SessionError::storage(format!("session allocation task failed: {error}"))
+            })?;
+
+            if let Some(dir) = custom_session_dir {
+                let sync_policy = self.config.session_sync_policy;
+                let (journal, session_id) = tokio::task::spawn_blocking(move || {
+                    let target = JsonlSessionRepo::allocate_new_in_directory(&dir, &cwd)?;
+                    let journal =
+                        JsonlJournal::deferred_with_sync_policy(target.path, sync_policy)?;
+                    Ok::<_, SessionError>((journal, target.id))
+                })
+                .await
+                .map_err(|error| {
+                    SessionError::storage(format!("session allocation task failed: {error}"))
+                })??;
+                allocated.persistence = SessionPersistenceConfig::Journal(Box::new(journal));
+                allocated.session_id = Some(session_id);
+                return Ok(allocated);
+            }
+        }
         if self.explicit_jsonl_persistence == Some(false) && self.session_repository().is_some() {
             return Ok(allocated);
         }

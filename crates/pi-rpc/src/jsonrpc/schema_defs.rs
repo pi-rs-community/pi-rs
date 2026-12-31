@@ -166,6 +166,8 @@ pub enum SchemaClientMethod {
     },
     #[serde(rename = "session/open")]
     SessionOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "sessionId")]
+        session_id: Option<String>,
         #[serde(alias = "sessionPath")]
         locator: String,
     },

@@ -3044,6 +3044,7 @@ dependencies = [
  "pi-mcp",
  "pi-plugin",
  "pi-session",
+ "pi-session-store",
  "pi-test-support",
  "rustix",
  "serde_json",

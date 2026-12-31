@@ -294,6 +294,8 @@ async fn run_loop(
         .set_images_enabled(surface_requests.show_images);
 
     let (mut clipboard, mut clipboard_receiver) = ClipboardWorker::new();
+    let (host_clipboard_tx, mut host_clipboard_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, u64, Result<Option<String>, String>)>();
     let (login_sender, mut login_receiver) =
         tokio::sync::mpsc::unbounded_channel::<login_dialog::LoginUiEvent>();
     let (background_scan_tx, mut background_scan_rx) =
@@ -761,6 +763,17 @@ async fn run_loop(
                 app.update(AppMessage::ClipboardCopyCompleted(done));
                 sync_snapshot = false;
             }
+            Some((owner, id, result)) = host_clipboard_rx.recv() => {
+                let snapshot = surface_requests
+                    .snapshot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                app.host
+                    .extension_surface
+                    .host_result(&owner, id, result, &snapshot);
+                sync_snapshot = false;
+            }
             Some((epoch, draft, result)) = paste_receiver.recv() => {
                 paste_pending = false;
                 if epoch == app.session.epoch && draft == app.composer.input.text() && can_paste_to_composer(&app) {
@@ -795,6 +808,36 @@ async fn run_loop(
                         any_transcript_dirty = true;
                         match effect {
                             Effect::ClearOwner { owner } => terminal.clear_owner(&owner)?,
+                            Effect::HostOperation {
+                                owner,
+                                id,
+                                operation: pi_plugin::UiHostOperation::Clipboard { text },
+                            } => match clipboard.set_text_awaited(&text) {
+                                Ok(Some(rx)) => {
+                                    let tx = host_clipboard_tx.clone();
+                                    tokio::spawn(async move {
+                                        let result = match rx.await {
+                                            Ok(Ok(())) => Ok(None),
+                                            Ok(Err(error)) => Err(error),
+                                            Err(_) => Err(
+                                                "clipboard worker task terminated unexpectedly"
+                                                    .to_string(),
+                                            ),
+                                        };
+                                        let _ = tx.send((owner, id, result));
+                                    });
+                                }
+                                Ok(None) => {
+                                    app.host
+                                        .extension_surface
+                                        .host_result(&owner, id, Ok(None), &snapshot);
+                                }
+                                Err(error) => {
+                                    app.host
+                                        .extension_surface
+                                        .host_result(&owner, id, Err(error), &snapshot);
+                                }
+                            },
                             Effect::HostOperation {
                                 owner,
                                 id,

@@ -1977,3 +1977,32 @@ async fn taken_over_background_session_lists_and_searches_solely_as_interactive_
 
     pool.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn live_multi_root_session_with_out_of_bounds_additional_directory_is_rejected_by_allowed_roots()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed_dir = dir.path().join("allowed");
+    let forbidden_dir = dir.path().join("forbidden");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&forbidden_dir).unwrap();
+
+    let pool = CodingSessionPool::open_local_for_test(&allowed_dir).unwrap();
+    let mut ws_req = CreateMuxSessionRequest::new(allowed_dir.clone());
+    ws_req.additional_directories = vec![forbidden_dir.clone()];
+    let live_entry = pool
+        .create_session(ws_req, &TransportTrust::LocalTrusted)
+        .await
+        .unwrap();
+    let sid = live_entry.session_id().to_owned();
+
+    let check = pool
+        .ensure_session_allowed(&sid, std::slice::from_ref(&allowed_dir), false)
+        .await;
+    assert!(
+        matches!(check, Err(MuxError::PermissionDenied(_))),
+        "live session with out-of-bounds additionalDirectories must fail ensure_session_allowed, got: {check:?}"
+    );
+
+    pool.shutdown_all().await;
+}

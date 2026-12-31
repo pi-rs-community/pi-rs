@@ -638,6 +638,46 @@ impl BlockingPoolFsContext {
         if let Ok(active_cwd) = entry.session().catalog().env().require_cwd() {
             ensure_dir_within_allowed_roots(&active_cwd, allowed_roots, canonical_allowed)?;
         }
+        if let Some(workspace) = entry.session().catalog().env().workspace() {
+            for root in workspace.roots() {
+                ensure_dir_within_allowed_roots(&root.path, allowed_roots, canonical_allowed)?;
+            }
+        }
+        let header = entry.session().history().header();
+        let parsed_meta = header
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
+        if let Some(ref meta_val) = parsed_meta {
+            if let Some(preset) = meta_val
+                .get("pi-rs.workspace-preset")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_workspace_preset_allowed(
+                    &self.agent_dir,
+                    preset,
+                    allowed_roots,
+                    canonical_allowed,
+                )?;
+            }
+            if let Some(roots) = meta_val
+                .get("pi-rs.workspace")
+                .and_then(|ws| ws.get("roots"))
+                .and_then(Value::as_array)
+            {
+                for root in roots {
+                    if let Some(path_str) = root.get("path").and_then(Value::as_str) {
+                        ensure_dir_within_allowed_roots(
+                            Path::new(path_str),
+                            allowed_roots,
+                            canonical_allowed,
+                        )?;
+                    }
+                }
+            }
+        }
         if let Some(preset) = entry.workspace_preset() {
             validate_workspace_preset_allowed(
                 &self.agent_dir,

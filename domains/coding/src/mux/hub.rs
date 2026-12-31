@@ -721,6 +721,13 @@ impl BackgroundHubRegistry {
         if entries.is_empty() {
             return;
         }
+        let max_next_epoch = entries
+            .iter()
+            .map(|(_, hub)| hub.epoch().saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        self.epoch_counter
+            .fetch_max(max_next_epoch, std::sync::atomic::Ordering::AcqRel);
         let mut guard = self
             .hubs
             .lock()
@@ -728,6 +735,7 @@ impl BackgroundHubRegistry {
         for (id, hub) in entries {
             guard.entry(id).or_insert(hub);
         }
+        self.evict_idle_locked(&mut guard, std::time::Instant::now());
     }
 
     pub fn evict_idle(&self) -> usize {
@@ -863,5 +871,30 @@ mod tests {
         };
         assert_eq!(registry.ensure_published(&stamped), seq);
         assert_eq!(hub.current_seq(), 1);
+    }
+
+    #[test]
+    fn absorb_missing_from_advances_epoch_counter_and_enforces_idle_cap() {
+        let source = BackgroundHubRegistry::with_limits(8, std::time::Duration::from_secs(60));
+        let h1 = source.hub_for_session("bg-1");
+        let h2 = source.hub_for_session("bg-2");
+        let h3 = source.hub_for_session("bg-3");
+        assert_eq!((h1.epoch(), h2.epoch(), h3.epoch()), (1, 2, 3));
+
+        let target = BackgroundHubRegistry::with_limits(1, std::time::Duration::from_secs(60));
+        target.absorb_missing_from(&source);
+        assert!(
+            target.len() <= 1,
+            "absorb_missing_from must enforce max_idle_hubs immediately, got len={}",
+            target.len()
+        );
+
+        // Recreating an evicted hub on `target` must strictly advance past the absorbed max epoch (3).
+        let recreated = target.hub_for_session("bg-1");
+        assert!(
+            recreated.epoch() > 3,
+            "recreated hub after absorb_missing_from must not reuse old epochs <= 3, got {}",
+            recreated.epoch()
+        );
     }
 }

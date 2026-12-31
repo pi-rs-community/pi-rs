@@ -435,6 +435,7 @@ struct StoredSession {
     cwd: Option<PathBuf>,
     title: Option<String>,
     storage_key: String,
+    summary_projected: bool,
 }
 
 impl AcpState {
@@ -649,7 +650,7 @@ impl AcpState {
         let now = std::time::Instant::now();
         let max_active = self.options.max_active_sessions;
         let ttl = self.options.idle_session_ttl;
-        let to_close: Vec<Arc<ManagedSession>> = {
+        let to_close: Vec<(tokio::sync::OwnedMutexGuard<()>, Arc<ManagedSession>)> = {
             let mut guard = self.sessions.lock().await;
             let mut idle_candidates: Vec<(String, std::time::Instant)> = guard
                 .iter()
@@ -667,15 +668,19 @@ impl AcpState {
             for (id, active_at) in idle_candidates {
                 let expired = now.saturating_duration_since(active_at) >= ttl;
                 let over_cap = max_active > 0 && guard.len() >= max_active;
-                if (expired || over_cap)
-                    && let Some(removed) = guard.remove(&id)
-                {
-                    victims.push(removed);
+                if !(expired || over_cap) {
+                    continue;
+                }
+                let Ok(open_guard) = self.session_open_lock(&id).try_lock_owned() else {
+                    continue;
+                };
+                if let Some(removed) = guard.remove(&id) {
+                    victims.push((open_guard, removed));
                 }
             }
             victims
         };
-        for managed in to_close {
+        for (_open_guard, managed) in to_close {
             managed.session.abort();
             let _ = self.manager.close_session(&managed.session).await;
             shutdown_mcp(&managed.mcp).await;
@@ -712,9 +717,8 @@ impl AcpState {
             sessions
                 .entry(id.clone())
                 .and_modify(|stored| {
-                    if active_title.is_some() {
-                        stored.title.clone_from(&active_title);
-                    }
+                    stored.title.clone_from(&active_title);
+                    stored.summary_projected = true;
                 })
                 .or_insert(StoredSession {
                     id,
@@ -722,6 +726,7 @@ impl AcpState {
                     cwd: header_cwd(&header),
                     title: active_title,
                     storage_key,
+                    summary_projected: true,
                 });
         }
         let mut sessions = sessions.into_values().collect::<Vec<_>>();
@@ -744,19 +749,25 @@ impl AcpState {
             });
         }
         let next_offset = offset.saturating_add(LIST_PAGE_SIZE);
-        let page = sessions
-            .iter()
-            .skip(offset)
-            .take(LIST_PAGE_SIZE)
-            .map(|stored| {
-                let title = active
-                    .get(&stored.id)
-                    .and_then(|managed| managed.session.snapshot().name)
-                    .or_else(|| stored.title.clone());
+        let mut page = Vec::with_capacity(LIST_PAGE_SIZE);
+        for stored in sessions.iter().skip(offset).take(LIST_PAGE_SIZE) {
+            let title = if let Some(managed) = active.get(&stored.id) {
+                managed.session.snapshot().name
+            } else if stored.summary_projected || stored.title.is_some() {
+                stored.title.clone()
+            } else {
+                self.options
+                    .session_repository
+                    .read_document(&stored.storage_key)
+                    .await
+                    .ok()
+                    .and_then(|doc| doc.name)
+            };
+            page.push(
                 acp::SessionInfo::new(stored.id.clone(), stored.cwd.clone().unwrap_or_default())
-                    .title(title)
-            })
-            .collect::<Vec<_>>();
+                    .title(title),
+            );
+        }
         let mut response = acp::ListSessionsResponse::new(page);
         if next_offset < sessions.len() {
             response = response.next_cursor(next_offset.to_string());
@@ -769,6 +780,8 @@ impl AcpState {
         request: acp::CloseSessionRequest,
     ) -> agent_client_protocol::Result<acp::CloseSessionResponse> {
         let session_id = request.session_id.0.to_string();
+        let open_lock = self.session_open_lock(&session_id);
+        let _open_guard = open_lock.lock().await;
         let managed = self
             .sessions
             .lock()
@@ -995,6 +1008,7 @@ impl AcpState {
                 cwd,
                 title: summary.title,
                 storage_key,
+                summary_projected: summary.summary_projected,
             }
         }))
     }
@@ -1021,6 +1035,7 @@ impl AcpState {
                     cwd,
                     title: summary.title,
                     storage_key,
+                    summary_projected: summary.summary_projected,
                 },
             );
         }
@@ -2189,5 +2204,214 @@ mod tests {
             "expected streamed text chunk from refreshed generation, got: {updates:#?}"
         );
         assert!(manager.sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_sessions_projects_jsonl_stored_titles_and_respects_cleared_active_title() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let repo = Arc::new(pi_session_store::JsonlSessionRepo::new(
+            directory.path().join("sessions"),
+        ));
+        let manager = test_manager(ScriptedTurn::Text("ok".to_string()));
+        let state = AcpState::new(manager, AcpOptions::new(repo));
+
+        let created = state
+            .new_session(acp::NewSessionRequest::new(cwd.clone()))
+            .await
+            .unwrap();
+        let sid = created.session_id.0.to_string();
+
+        // Materialize the deferred JSONL journal with one turn, set its title, then close it.
+        {
+            let active = state.active_session(&created.session_id).await.unwrap();
+            active
+                .session
+                .prompt(pi_session::SessionInput::new("seed message"))
+                .await
+                .unwrap();
+            active
+                .session
+                .config()
+                .set_name(Some("Persisted JSONL Title".to_string()))
+                .await
+                .unwrap();
+        }
+        state
+            .close_session(acp::CloseSessionRequest::new(created.session_id.clone()))
+            .await
+            .unwrap();
+
+        // 1. Cold JSONL session (`summary_projected == false`) must still project its stored title on the current page.
+        let cold_list = state
+            .list_sessions(acp::ListSessionsRequest::new().cwd(cwd.clone()))
+            .await
+            .unwrap();
+        assert_eq!(cold_list.sessions.len(), 1);
+        assert_eq!(
+            cold_list.sessions[0].title.as_deref(),
+            Some("Persisted JSONL Title"),
+            "cold JsonlSessionRepo session must fall back to reading persisted document title"
+        );
+
+        // 2. Reopen session and clear its active name to `None`; `list_sessions` must NOT fall back to stale stored title.
+        let reopened = state
+            .open_session(&sid, cwd.clone(), Vec::new())
+            .await
+            .unwrap();
+        reopened.session.config().set_name(None).await.unwrap();
+        assert_eq!(reopened.session.snapshot().name, None);
+
+        let active_cleared_list = state
+            .list_sessions(acp::ListSessionsRequest::new().cwd(cwd))
+            .await
+            .unwrap();
+        assert_eq!(active_cleared_list.sessions.len(), 1);
+        assert_eq!(
+            active_cleared_list.sessions[0].title, None,
+            "active session with cleared name must report None instead of falling back to stale stored title"
+        );
+        state.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn evict_idle_and_close_session_serialize_with_concurrent_open_session() {
+        struct PauseOnShutdownPlugin {
+            entered: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            release: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        }
+
+        #[pi_plugin::plugin]
+        impl pi_plugin::Plugin for PauseOnShutdownPlugin {
+            fn id(&self) -> pi_core::PluginId {
+                pi_core::PluginId::new("pause-on-shutdown")
+            }
+
+            async fn session_shutdown(
+                &self,
+                _context: &pi_plugin::SessionPluginContext,
+                _event: &pi_plugin::SessionShutdownEvent,
+            ) -> Result<(), pi_plugin::PluginError> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.release.lock().await.take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path().canonicalize().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let entered_slot = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+
+        let manager = SessionManager::new({
+            let entered_slot = Arc::clone(&entered_slot);
+            let release_slot = Arc::clone(&release_slot);
+            move |request: SessionGenerationRequest| {
+                let entered_slot = Arc::clone(&entered_slot);
+                let release_slot = Arc::clone(&release_slot);
+                async move {
+                    let entered = entered_slot.lock().unwrap().take();
+                    let plugin = PauseOnShutdownPlugin {
+                        entered: StdMutex::new(entered),
+                        release: Arc::clone(&release_slot),
+                    };
+                    let mut builder = PiRuntime::builder()
+                        .provider(ScriptedProviderPlugin::scripted([ScriptedTurn::Text(
+                            "ok".to_string(),
+                        )]))
+                        .plugin(plugin)
+                        .agent_options(AgentOptions {
+                            provider_id: ProviderId::new("scripted"),
+                            model_id: ModelId::new("test"),
+                            ..AgentOptions::default()
+                        });
+                    builder = request.generation_overlay.apply_to(builder);
+                    let runtime = builder.build()?;
+                    Ok(PreparedSessionGeneration::new(
+                        runtime,
+                        SessionOptions::default(),
+                    ))
+                }
+            }
+        });
+
+        let state = Arc::new(AcpState::new(
+            manager.clone(),
+            AcpOptions::in_memory().idle_session_ttl(Duration::from_millis(50)),
+        ));
+        let created_first = state
+            .new_session(acp::NewSessionRequest::new(cwd.clone()))
+            .await
+            .unwrap();
+        {
+            let active = state
+                .active_session(&created_first.session_id)
+                .await
+                .unwrap();
+            active
+                .session
+                .prompt(pi_session::SessionInput::new("seed 1"))
+                .await
+                .unwrap();
+        }
+        // Ensure `created_first` is older so it is closed first in `to_close`, while `created_second`
+        // has already been removed from `state.sessions` and awaits its turn in `to_close`.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let created_second = state
+            .new_session(acp::NewSessionRequest::new(cwd.clone()))
+            .await
+            .unwrap();
+        let sid = created_second.session_id.0.to_string();
+        {
+            let active = state
+                .active_session(&created_second.session_id)
+                .await
+                .unwrap();
+            active
+                .session
+                .prompt(pi_session::SessionInput::new("seed 2"))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Start idle eviction in background; both sessions are removed from `state.sessions`,
+        // and eviction pauses inside `created_first`'s `session_shutdown` before closing `created_second`.
+        let evict_state = Arc::clone(&state);
+        let evict_task = tokio::spawn(async move {
+            evict_state.evict_idle_sessions_before_insert().await;
+        });
+        entered_rx.await.unwrap();
+
+        // Concurrently reopen `created_second` while eviction still holds its unclosed victim handle.
+        let reopen_state = Arc::clone(&state);
+        let reopen_sid = sid.clone();
+        let reopen_cwd = cwd.clone();
+        let reopen_task = tokio::spawn(async move {
+            reopen_state
+                .open_session(&reopen_sid, reopen_cwd, Vec::new())
+                .await
+        });
+        tokio::task::yield_now().await;
+        let _ = release_tx.send(());
+
+        evict_task.await.unwrap();
+        let reopened = reopen_task
+            .await
+            .unwrap()
+            .expect("concurrent reopen succeeds");
+        assert_eq!(reopened.session.id(), sid);
+        assert!(
+            manager.sessions().iter().any(|s| s.id() == sid),
+            "reopened session must remain live in SessionManager instead of reusing and closing the victim handle"
+        );
+        state.shutdown().await.unwrap();
     }
 }

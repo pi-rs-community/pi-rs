@@ -132,8 +132,11 @@ impl SchemaClientMethod {
                 opt_sid(session_id),
                 RpcCommand::NewSession { parent_session },
             )),
-            Self::SessionOpen { locator } => Some((
-                None,
+            Self::SessionOpen {
+                session_id,
+                locator,
+            } => Some((
+                opt_sid(session_id),
                 RpcCommand::SwitchSession {
                     session_path: locator,
                 },
@@ -372,5 +375,31 @@ impl SchemaClientMethod {
             )),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn session_open_preserves_optional_session_id_in_projected_rpc_command() {
+        let mapped = SchemaClientMethod::parse_rpc_command(
+            "session/open",
+            &json!({
+                "sessionId": "mux-session-1",
+                "locator": "/tmp/target-session.jsonl",
+            }),
+        )
+        .expect("parse session/open")
+        .expect("mapped RpcCommand");
+        assert_eq!(mapped.0.as_deref(), Some("mux-session-1"));
+        assert!(matches!(
+            mapped.1,
+            RpcCommand::SwitchSession { ref session_path }
+                if session_path == "/tmp/target-session.jsonl"
+        ));
     }
 }

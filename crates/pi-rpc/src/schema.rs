@@ -184,12 +184,17 @@ impl From<ThinkingLevel> for RpcThinkingLevel {
 #[serde(rename_all = "camelCase")]
 pub enum RpcPermissionMode {
     Default,
-    #[serde(alias = "accept-edits")]
+    #[serde(alias = "accept-edits", alias = "accept_edits")]
     AcceptEdits,
     Plan,
     Auto,
-    #[serde(alias = "dont-ask")]
+    #[serde(alias = "dont-ask", alias = "dont_ask")]
     DontAsk,
+    #[serde(
+        alias = "bypassPermissions",
+        alias = "bypass-permissions",
+        alias = "bypass_permissions"
+    )]
     Bypass,
 }
 
@@ -1103,5 +1108,38 @@ pub fn session_event_to_v2(
             delta: delta.clone(),
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn rpc_permission_mode_accepts_owner_permission_mode_compat_aliases() {
+        for (raw, expected) in [
+            ("accept_edits", RpcPermissionMode::AcceptEdits),
+            ("accept-edits", RpcPermissionMode::AcceptEdits),
+            ("acceptEdits", RpcPermissionMode::AcceptEdits),
+            ("dont_ask", RpcPermissionMode::DontAsk),
+            ("dont-ask", RpcPermissionMode::DontAsk),
+            ("dontAsk", RpcPermissionMode::DontAsk),
+            ("bypassPermissions", RpcPermissionMode::Bypass),
+            ("bypass-permissions", RpcPermissionMode::Bypass),
+            ("bypass_permissions", RpcPermissionMode::Bypass),
+            ("bypass", RpcPermissionMode::Bypass),
+        ] {
+            let cmd: RpcCommand = serde_json::from_value(json!({
+                "type": "set_permission_mode",
+                "mode": raw,
+            }))
+            .unwrap_or_else(|err| panic!("failed to deserialize mode alias `{raw}`: {err}"));
+            assert!(
+                matches!(cmd, RpcCommand::SetPermissionMode { mode } if mode == expected),
+                "unexpected mode for `{raw}`"
+            );
+        }
     }
 }

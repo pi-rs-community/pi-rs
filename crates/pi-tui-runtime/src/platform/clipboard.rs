@@ -77,6 +77,19 @@ pub trait ClipboardWriter: Send {
     ) -> Option<Result<(), String>> {
         Some(self.set_text(text))
     }
+
+    /// Enqueues or executes a copy where the caller awaits the exact backend outcome
+    /// without coalescing away rapid extension requests.
+    ///
+    /// Synchronous writers execute inline and return `Ok(None)` or `Err(error)`.
+    /// Async background workers ([`ClipboardWorker`]) enqueue onto a FIFO queue and return
+    /// `Ok(Some(receiver))`.
+    fn set_text_awaited(
+        &mut self,
+        text: &str,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>, String> {
+        self.set_text(text).map(|()| None)
+    }
 }
 
 struct ClipboardJob {
@@ -84,9 +97,20 @@ struct ClipboardJob {
     feedback: Option<ClipboardCopyFeedback>,
 }
 
+struct AwaitedClipboardJob {
+    text: String,
+    reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+enum NextClipboardJob {
+    Awaited(AwaitedClipboardJob),
+    Coalesced(ClipboardJob),
+}
+
 #[derive(Default)]
 struct ClipboardWorkerSlot {
     pending: Option<ClipboardJob>,
+    awaited: std::collections::VecDeque<AwaitedClipboardJob>,
     worker_running: bool,
 }
 
@@ -160,6 +184,10 @@ impl ClipboardWorker {
                 true
             }
         };
+        self.spawn_worker_if_needed(should_spawn);
+    }
+
+    fn spawn_worker_if_needed(&self, should_spawn: bool) {
         if !should_spawn {
             return;
         }
@@ -177,24 +205,38 @@ impl ClipboardWorker {
                     let mut guard = slot
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match guard.pending.take() {
-                        Some(job) => job,
-                        None => {
-                            guard.worker_running = false;
-                            reset_guard.disarmed = true;
-                            break;
-                        }
+                    if let Some(awaited) = guard.awaited.pop_front() {
+                        NextClipboardJob::Awaited(awaited)
+                    } else if let Some(coalesced) = guard.pending.take() {
+                        NextClipboardJob::Coalesced(coalesced)
+                    } else {
+                        guard.worker_running = false;
+                        reset_guard.disarmed = true;
+                        break;
                     }
                 };
-                let result = {
-                    let mut w = writer
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    w.set_text(&job.text)
-                };
-                let _ = completed_tx.send(ClipboardCopyCompleted {
-                    result: result.map(|()| job.feedback),
-                });
+                match job {
+                    NextClipboardJob::Awaited(job) => {
+                        let result = {
+                            let mut w = writer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            w.set_text(&job.text)
+                        };
+                        let _ = job.reply.send(result);
+                    }
+                    NextClipboardJob::Coalesced(job) => {
+                        let result = {
+                            let mut w = writer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            w.set_text(&job.text)
+                        };
+                        let _ = completed_tx.send(ClipboardCopyCompleted {
+                            result: result.map(|()| job.feedback),
+                        });
+                    }
+                }
             }
         };
 
@@ -221,6 +263,31 @@ impl ClipboardWriter for ClipboardWorker {
     ) -> Option<Result<(), String>> {
         self.enqueue(text, feedback);
         None
+    }
+
+    fn set_text_awaited(
+        &mut self,
+        text: &str,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<Result<(), String>>>, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let should_spawn = {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.awaited.push_back(AwaitedClipboardJob {
+                text: text.to_owned(),
+                reply: tx,
+            });
+            if guard.worker_running {
+                false
+            } else {
+                guard.worker_running = true;
+                true
+            }
+        };
+        self.spawn_worker_if_needed(should_spawn);
+        Ok(Some(rx))
     }
 }
 
@@ -892,6 +959,52 @@ mod tests {
         worker.set_text("FAIL_ME").unwrap();
         let err_done = rx.recv().await.unwrap();
         assert_eq!(err_done.result.unwrap_err(), "backend timed out");
+    }
+
+    #[tokio::test]
+    async fn clipboard_worker_set_text_awaited_preserves_fifo_and_propagates_errors() {
+        struct GatedAwaitedClipboard {
+            started_tx: Option<std::sync::mpsc::Sender<()>>,
+            release_rx: Option<std::sync::mpsc::Receiver<()>>,
+            recorded: Arc<Mutex<Vec<String>>>,
+        }
+        impl ClipboardWriter for GatedAwaitedClipboard {
+            fn set_text(&mut self, text: &str) -> Result<(), String> {
+                if let Some(tx) = self.started_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.take() {
+                    let _ = rx.recv();
+                }
+                if text == "FAIL_ME" {
+                    return Err("backend timed out".to_string());
+                }
+                self.recorded.lock().unwrap().push(text.to_string());
+                Ok(())
+            }
+        }
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (mut worker, _rx) = ClipboardWorker::with_writer(Box::new(GatedAwaitedClipboard {
+            started_tx: Some(started_tx),
+            release_rx: Some(release_rx),
+            recorded: Arc::clone(&recorded),
+        }));
+
+        let rx1 = worker.set_text_awaited("first").unwrap().unwrap();
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let rx2 = worker.set_text_awaited("FAIL_ME").unwrap().unwrap();
+        let rx3 = worker.set_text_awaited("third").unwrap().unwrap();
+        let _ = release_tx.send(());
+
+        assert_eq!(rx1.await.unwrap(), Ok(()));
+        assert_eq!(rx2.await.unwrap(), Err("backend timed out".to_string()));
+        assert_eq!(rx3.await.unwrap(), Ok(()));
+        assert_eq!(*recorded.lock().unwrap(), vec!["first", "third"]);
     }
 
     #[cfg(unix)]

@@ -210,7 +210,13 @@ impl<T: Tool> Tool for WorkspaceBoundTool<T> {
         cwd: &std::path::Path,
         args: &RawValue,
     ) -> Result<Option<String>, ToolError> {
-        self.inner.preview_diff(cwd, args)
+        let active_snapshot = self
+            .guard
+            .explicit_snapshot()
+            .cloned()
+            .unwrap_or_else(|| pi_workspace::WorkspaceSpec::from_cwd(cwd).snapshot());
+        self.enforce_confinement(&active_snapshot, args)?;
+        self.inner.preview_diff(active_snapshot.cwd(), args)
     }
 
     async fn prepare_arguments(
@@ -242,5 +248,72 @@ impl<T: Tool> Tool for WorkspaceBoundTool<T> {
         self.inner
             .execute(rebound, tool_call_id, input, updates)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pi_coding_tools::edit::EditTool;
+    use pi_workspace::WorkspaceSpec;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn preview_diff_rebinds_explicit_workspace_cwd_and_enforces_root_confinement() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_cwd = dir.path().join("host");
+        let ws_root = dir.path().join("workspace");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&host_cwd).unwrap();
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(ws_root.join("app.rs"), "fn main() {\n    old();\n}\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "TOP_SECRET_TOKEN\n").unwrap();
+
+        let snapshot = WorkspaceSpec::from_cwd(&ws_root).snapshot();
+        let tool = WorkspaceBoundTool::new(
+            EditTool,
+            WorkspacePathGuard::new(snapshot, true),
+            PathArgRequirement::Required,
+        );
+
+        // 1. Passing an unrelated `host_cwd` must still preview relative to `ws_root`.
+        let ok_args = RawValue::from_string(
+            json!({
+                "path": "app.rs",
+                "oldText": "old();",
+                "newText": "new();",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let diff = tool
+            .preview_diff(&host_cwd, &ok_args)
+            .expect("in-root preview_diff succeeds")
+            .expect("EditTool produces unified diff");
+        assert!(
+            diff.contains("old();") && diff.contains("new();"),
+            "unexpected diff preview: {diff}"
+        );
+
+        // 2. Confined workspace must reject out-of-bounds `../outside/secret.txt` before reading disk.
+        let escape_args = RawValue::from_string(
+            json!({
+                "path": "../outside/secret.txt",
+                "oldText": "TOP_SECRET_TOKEN",
+                "newText": "REDACTED",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = tool
+            .preview_diff(&host_cwd, &escape_args)
+            .expect_err("preview_diff must reject path escaping confined workspace root");
+        assert!(
+            matches!(err, ToolError::InvalidArguments(_)),
+            "expected InvalidArguments confinement error, got: {err:?}"
+        );
     }
 }

@@ -47,6 +47,17 @@ pub fn theme(name: &str) -> Option<crate::terminal::UiPalette> {
     }
 }
 
+pub async fn execute_clipboard(
+    text: &str,
+    clipboard: &mut impl ClipboardWriter,
+) -> Result<Option<String>, String> {
+    if let Some(rx) = clipboard.set_text_awaited(text)? {
+        rx.await
+            .map_err(|_| "clipboard worker task terminated unexpectedly".to_string())??;
+    }
+    Ok(None)
+}
+
 pub async fn execute(
     operation: UiHostOperation,
     terminal: &mut TerminalSession,
@@ -55,8 +66,7 @@ pub async fn execute(
     default_editor: Option<&str>,
 ) -> Result<Option<String>, String> {
     if let UiHostOperation::Clipboard { text } = &operation {
-        clipboard.set_text(text)?;
-        return Ok(None);
+        return execute_clipboard(text, clipboard).await;
     }
     terminal.restore().map_err(|error| error.to_string())?;
     let result = match operation {

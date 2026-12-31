@@ -2914,3 +2914,74 @@ async fn product_session_factory_surfaces_corrupt_sqlite_db_instead_of_silent_js
         "corrupt sessions.db must fail loudly instead of silently splitting history into .jsonl"
     );
 }
+
+#[tokio::test]
+async fn new_session_honors_configured_session_dir_when_sqlite_preferred() {
+    let directory = tempfile::tempdir().unwrap();
+    let agent_dir = directory.path().join("agent");
+    let project = directory.path().join("project");
+    let custom_session_dir = directory.path().join("workspace-sessions");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&custom_session_dir).unwrap();
+
+    std::fs::write(
+        agent_dir.join("workspaces.json"),
+        serde_json::json!({
+            "workspaces": [
+                {
+                    "name": "custom-ws",
+                    "primaryRoot": project,
+                    "settings": {
+                        "sessionDir": custom_session_dir
+                    }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let config = native_only_config(&project, &agent_dir);
+    let (trust, _) = ProjectTrustService::new(
+        &agent_dir,
+        Some(true),
+        false,
+        pi_settings::DefaultProjectTrust::Always,
+    )
+    .unwrap();
+    let factory = ProductSessionFactory::new(config, trust, SettingsManager::new(&agent_dir))
+        .with_plugin_context(PresentationMode::Rpc, PluginContextBinding::new())
+        .with_explicit_jsonl_persistence(false);
+    assert!(factory.sqlite_session_repository().is_ok());
+    let manager = SessionManager::new(factory);
+
+    let initial_path = custom_session_dir.join("seed.jsonl");
+    let create_opts = crate::CreateSessionOptionsWorkspaceExt::with_cwd(
+        crate::jsonl_session_options(&initial_path).unwrap(),
+        &project,
+    )
+    .unwrap()
+    .metadata_entry("pi-rs.workspace-preset", &"custom-ws")
+    .unwrap();
+    let session = manager.create_session(create_opts).await.unwrap();
+
+    session
+        .new_session(pi_plugin::NewSessionOptions::default())
+        .await
+        .unwrap();
+
+    let rotated_path = session
+        .location()
+        .file_path()
+        .map(std::path::Path::to_path_buf);
+    assert!(
+        rotated_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with(&custom_session_dir) && p != initial_path),
+        "new_session in workspace with custom sessionDir must allocate JSONL in custom_session_dir instead of escaping to sessions.db, got {:?}",
+        session.location()
+    );
+
+    manager.shutdown().await.unwrap();
+}

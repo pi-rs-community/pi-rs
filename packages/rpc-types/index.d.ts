@@ -148,6 +148,7 @@ export type SchemaClientMethod = {
   method: "session/open";
   params: {
     locator: string;
+    sessionId?: string | null;
   };
 } | {
   method: "session/switch";

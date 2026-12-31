@@ -646,6 +646,12 @@
             "params": {
               "type": "object",
               "properties": {
+                "sessionId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "locator": {
                   "type": "string"
                 }
