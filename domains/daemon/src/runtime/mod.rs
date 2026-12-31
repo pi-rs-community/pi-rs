@@ -1410,7 +1410,7 @@ pub struct BoundDaemonRuntime {
     #[cfg(unix)]
     listener: UnixListener,
     recovered_claims: usize,
-    state: Arc<EngineSharedState>,
+    pub(crate) state: Arc<EngineSharedState>,
     // Field drop order is significant: `socket_cleanup` unlinks `daemon.sock` BEFORE `daemon_dir`
     // releases the exclusive OS advisory lock on `daemon.lock`.
     socket_cleanup: SocketFileCleanupGuard,

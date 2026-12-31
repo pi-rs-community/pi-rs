@@ -809,7 +809,7 @@ fn is_daemon_owner_readonly_first_party_builtin(tool: &str) -> bool {
     )
 }
 
-fn daemon_tool_permission_profile(
+pub(super) fn daemon_tool_permission_profile(
     tool_name: &str,
     canonical_args: &Value,
 ) -> ToolPermissionProfile {

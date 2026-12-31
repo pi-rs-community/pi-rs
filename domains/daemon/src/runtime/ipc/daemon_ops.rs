@@ -296,12 +296,7 @@ pub(super) async fn dispatch_daemon_namespace(
                 return Ok(json!({ "resolved": true }));
             }
 
-            if let Some(ref rule_str) = rule
-                && let Some(ref persister) = state.options.rule_persister
-            {
-                let _ = persister(rule_str);
-            }
-            let (resolution, wake_receipt_id) = resolve_and_wake_approval(
+            let (resolution, wake_receipt_id) = resolve_and_wake_approval_with_rule(
                 state,
                 approval_id,
                 if session_wide {
@@ -309,6 +304,7 @@ pub(super) async fn dispatch_daemon_namespace(
                 } else {
                     ApprovalAction::Approve
                 },
+                rule.as_deref(),
                 actor_id,
                 now_ms,
             )?;
@@ -601,14 +597,26 @@ fn resolve_and_wake_approval(
     actor_id: Option<String>,
     now_ms: i64,
 ) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
+    resolve_and_wake_approval_with_rule(state, approval_id, action, None, actor_id, now_ms)
+}
+
+fn resolve_and_wake_approval_with_rule(
+    state: &Arc<EngineSharedState>,
+    approval_id: &str,
+    action: ApprovalAction,
+    custom_rule: Option<&str>,
+    actor_id: Option<String>,
+    now_ms: i64,
+) -> Result<(ApprovalResolution, Option<String>), DaemonError> {
     let actor = actor_id
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "cli:owner".to_owned());
 
-    let (resolution, wake_receipt_id) = state.approvals.resolve_and_enqueue_ipc_wake(
+    let (resolution, wake_receipt_id) = state.approvals.resolve_and_enqueue_ipc_wake_with_rule(
         approval_id,
         action,
+        custom_rule,
         &actor,
         |resolved_approval| {
             state

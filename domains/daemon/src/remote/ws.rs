@@ -26,8 +26,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use uuid::Uuid;
 
 use super::ws_workspace::{
-    required_scopes_for_rpc_command, resolve_daemon_approval_action, validate_remote_rpc_command,
-    ws_handle_workspace_method,
+    required_scopes_for_rpc_command, validate_remote_rpc_command, ws_handle_workspace_method,
 };
 use crate::DaemonSessionHost;
 use crate::mux::{
@@ -958,6 +957,14 @@ async fn ws_subscribe_session(
             from_seq,
             out_queue,
             None,
+            |resolved_id| {
+                let prev = subscriptions.remove(resolved_id);
+                async move {
+                    if let Some(prev) = prev {
+                        prev.abort();
+                    }
+                }
+            },
         )
         .await
         {
@@ -1099,44 +1106,70 @@ async fn ws_handle_approval_method(
         return Ok(resolved_val);
     }
 
-    let (action_str, note) = match method {
+    let (action_str, note, custom_rule, wake) = match method {
         "daemon/approve" => {
-            if params
+            let session_wide = params
                 .get("sessionWide")
                 .and_then(Value::as_bool)
-                .unwrap_or(false)
-            {
-                ("approve_session", None)
-            } else {
-                ("approve", None)
-            }
-        }
-        "daemon/reject" => (
-            "reject",
-            params
-                .get("reason")
+                .unwrap_or(false);
+            let rule = params
+                .get("rule")
                 .and_then(Value::as_str)
-                .map(str::to_owned),
-        ),
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if (session_wide || rule.is_some()) && !auth.has_scope(RemoteScope::PermissionMode) {
+                return Err(JsonRpcError::new(
+                    JsonRpcErrorCode::PermissionDenied,
+                    "missing required scope `permission:mode` for persistent or session-wide approval",
+                ));
+            }
+            let action = if session_wide {
+                "approve_session"
+            } else {
+                "approve"
+            };
+            (action, None, rule, true)
+        }
+        "daemon/reject" => {
+            let wake = params.get("wake").and_then(Value::as_bool).unwrap_or(true);
+            (
+                "reject",
+                params
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                None,
+                wake,
+            )
+        }
         "daemon/revise" => {
             let instruction = params
                 .get("instruction")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     JsonRpcError::new(
                         JsonRpcErrorCode::InvalidParams,
-                        "`daemon/revise` requires `instruction`",
+                        "`daemon/revise` requires non-empty `instruction`",
                     )
                 })?
                 .to_owned();
-            ("revise", Some(instruction))
+            ("revise", Some(instruction), None, true)
         }
         _ => unreachable!(),
     };
-    let status =
-        resolve_daemon_approval_action(state, approval_id, action_str, note, &auth.device_id)
-            .await
-            .map_err(daemon_err_to_jsonrpc)?;
+    let status = super::ws_workspace::resolve_daemon_approval_action_with_options(
+        state,
+        approval_id,
+        action_str,
+        note,
+        custom_rule,
+        wake,
+        &auth.device_id,
+    )
+    .await
+    .map_err(daemon_err_to_jsonrpc)?;
     Ok(json!({
         "resolved": true,
         "approvalId": approval_id,

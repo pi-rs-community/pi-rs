@@ -1386,3 +1386,27 @@ async fn outbox_dispatcher_logs_redacted_retry_and_dead_letter_transitions() {
     assert!(!log_contents.contains("t-g104live999"));
     assert!(!log_contents.contains("SENSITIVE_USER_BODY_MUST_NOT_APPEAR_IN_LOGS"));
 }
+
+#[test]
+fn quiet_hours_active_window_end_resolves_second_dst_fold_offset_in_future() {
+    let cfg = QuietHoursConfig {
+        enabled: true,
+        start_hm: "23:00".to_owned(),
+        end_hm: "01:30".to_owned(),
+        timezone: "America/New_York".to_owned(),
+    };
+    // 2026-11-01 is US fall-back DST transition day in America/New_York:
+    // - 01:30 EDT (UTC-4, first fold pass) = 2026-11-01T05:30:00Z = 1_793_511_000_000
+    // - 01:05 EST (UTC-5, second fold pass) = 2026-11-01T06:05:00Z = 1_793_513_100_000
+    // - 01:30 EST (UTC-5, second fold pass) = 2026-11-01T06:30:00Z = 1_793_514_600_000
+    let now_in_second_fold_ms = 1_793_513_100_000_i64;
+    let expected_end_est_ms = 1_793_514_600_000_i64;
+    let actual_end = cfg
+        .active_window_end_ms(now_in_second_fold_ms)
+        .expect("resolve active_window_end_ms in DST fold");
+    assert_eq!(
+        actual_end,
+        Some(expected_end_est_ms),
+        "DST fall-back second fold pass must resolve 01:30 EST instead of clamping 01:30 EDT to now_ms + 1"
+    );
+}

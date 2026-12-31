@@ -1629,10 +1629,15 @@ impl DaemonSessionRunner {
                 .await
                 .map_err(|err| DaemonError::TransientStorage(err.to_string()))?,
             Some(base_opts) => {
-                let create_opts = base_opts
-                    .overlay(overlay)
-                    .with_cwd(&self.home_dir)
-                    .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
+                let initial_spec = state.active_workspace_spec();
+                let overlaid = base_opts.overlay(overlay);
+                let create_opts = if initial_spec.roots().len() > 1 {
+                    let canonical_spec = canonicalize_workspace_spec(&initial_spec);
+                    overlaid.with_workspace(&canonical_spec)
+                } else {
+                    overlaid.with_cwd(initial_spec.cwd())
+                }
+                .map_err(|err| DaemonError::InvalidInput(err.to_string()))?;
                 self.owner_manager
                     .create_session(create_opts)
                     .await
@@ -1836,8 +1841,8 @@ impl DaemonSessionRunner {
         let source_repo_root = base_spec.cwd().to_path_buf();
         let (instructions, _) = resolve_preset_instructions(&preset, &self.base_config.agent_dir);
         let persisted = PersistedDaemonWorkspaceState {
-            workspace_name: preset.name.clone(),
-            mode: WorkspaceEnterMode::ReadOnly,
+            workspace_name: Some(preset.name.clone()),
+            mode: Some(WorkspaceEnterMode::ReadOnly),
             active_cwd: source_repo_root.clone(),
             source_repo_root: Some(source_repo_root),
             spec: base_spec,
@@ -2584,6 +2589,22 @@ fn build_rule_persister(
             .add_allow_rule(rule);
         Ok(())
     })
+}
+
+pub(super) fn canonicalize_workspace_spec(spec: &WorkspaceSpec) -> WorkspaceSpec {
+    let canonicalize_path = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let roots = spec
+        .roots()
+        .iter()
+        .map(|root| {
+            let mut updated = root.clone();
+            updated.path = canonicalize_path(&root.path);
+            updated
+        })
+        .collect();
+    let execution_dir = canonicalize_path(spec.cwd());
+    WorkspaceSpec::new(roots, spec.primary_root_id().clone(), execution_dir)
+        .unwrap_or_else(|_| spec.clone())
 }
 
 fn remove_regular_file_if_exists(path: &Path) -> Result<(), DaemonError> {

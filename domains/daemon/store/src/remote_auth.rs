@@ -379,6 +379,12 @@ impl RemoteAuthService {
         allow_admin_pair: bool,
         now_ms: i64,
     ) -> Result<IssuedRemotePairingCode, DaemonError> {
+        if allow_admin_pair && role != RemoteDeviceRole::Owner {
+            return Err(DaemonError::InvalidInput(
+                "`allow_admin_pair` (`admin:pair` scope) can only be granted to the `owner` role"
+                    .to_owned(),
+            ));
+        }
         let host_id = self.ensure_host_id(now_ms)?;
         let expires_at_ms = now_ms.saturating_add(PAIRING_CODE_TTL_MS);
         let role_json = serde_json::to_string(&role).map_err(|error| {
@@ -1174,5 +1180,20 @@ mod tests {
 
         // Advance past the 2_000ms ticket TTL -> expired tickets are pruned before checking capacity.
         assert!(auth.mint_ws_ticket(&verified, now + 3_000).is_ok());
+    }
+
+    #[test]
+    fn issue_pairing_code_with_options_rejects_allow_admin_pair_for_non_owner_roles() {
+        let (_sandbox, auth) = test_auth();
+        let now = 1_700_000_000_000_i64;
+        for role in [RemoteDeviceRole::Observer, RemoteDeviceRole::Approver] {
+            let err = auth
+                .issue_pairing_code_with_options(role, true, now)
+                .expect_err("non-owner role must not be issued allow_admin_pair");
+            assert!(
+                matches!(err, DaemonError::InvalidInput(_)),
+                "expected InvalidInput for role {role:?}, got {err:?}"
+            );
+        }
     }
 }

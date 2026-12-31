@@ -433,11 +433,33 @@ pub(super) fn validate_remote_rpc_command(
     }
 }
 
+#[cfg(test)]
 pub(super) async fn resolve_daemon_approval_action(
     state: &RemoteGatewayState,
     approval_id: &str,
     action: &str,
     note: Option<String>,
+    device_id: &str,
+) -> Result<String, pi_daemon_store::DaemonError> {
+    resolve_daemon_approval_action_with_options(
+        state,
+        approval_id,
+        action,
+        note,
+        None,
+        true,
+        device_id,
+    )
+    .await
+}
+
+pub(super) async fn resolve_daemon_approval_action_with_options(
+    state: &RemoteGatewayState,
+    approval_id: &str,
+    action: &str,
+    note: Option<String>,
+    custom_rule: Option<&str>,
+    wake: bool,
     device_id: &str,
 ) -> Result<String, pi_daemon_store::DaemonError> {
     let Some(runner) = state.interactive.daemon_runner() else {
@@ -475,20 +497,28 @@ pub(super) async fn resolve_daemon_approval_action(
         }
     };
     let actor = format!("remote:{device_id}");
-    let (resolution, _wake_receipt) = runner.approvals().resolve_and_enqueue_ipc_wake(
-        approval_id,
-        parsed_action,
-        &actor,
-        |resolved| {
-            runner
-                .thread_for_session(&resolved.session_id)
-                .or_else(|| resolved.thread.clone())
-                .unwrap_or_else(|| {
-                    ThreadKey::new("remote", format!("session:{}", resolved.session_id))
-                })
-        },
-        now_ms,
-    )?;
+    let resolution = if wake {
+        let (res, _wake_receipt) = runner.approvals().resolve_and_enqueue_ipc_wake_with_rule(
+            approval_id,
+            parsed_action,
+            custom_rule,
+            &actor,
+            |resolved| {
+                runner
+                    .thread_for_session(&resolved.session_id)
+                    .or_else(|| resolved.thread.clone())
+                    .unwrap_or_else(|| {
+                        ThreadKey::new("remote", format!("session:{}", resolved.session_id))
+                    })
+            },
+            now_ms,
+        )?;
+        res
+    } else {
+        runner
+            .approvals()
+            .resolve_approval(approval_id, parsed_action, &actor, now_ms)?
+    };
     if let Some(ref tx) = state.daemon_live_events_tx {
         let _ = tx.send(Arc::new(RpcEventFrame {
             session_id: Arc::from(resolution.approval.session_id.as_str()),

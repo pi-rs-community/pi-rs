@@ -3463,3 +3463,479 @@ async fn daemon_sock_session_list_interactive_limit_not_displaced_by_newer_backg
     running.stop_and_join().await.unwrap();
     interactive.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn daemon_approve_validates_pending_approval_and_guardrails_before_persisting_custom_rule() {
+    use pi_daemon_store::{
+        ApprovalStatus, OutboxTarget, OwnerPermissionMode, SignalExecutionPolicy, SignalIsolation,
+        SignalOutputTarget, SignalReplyPolicy, SignalWorkspaceAccess, canonical_args_hash,
+        permissions::DeferApprovalParams,
+    };
+    use pi_rpc::jsonrpc::{IncomingJsonRpc, parse_incoming_jsonrpc};
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(RecordingHost::default());
+    let driver = Arc::new(ChannelPluginDriver::empty());
+
+    let persisted_rules: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let persister: pi_daemon_store::RulePersister = {
+        let persisted_rules = Arc::clone(&persisted_rules);
+        Arc::new(move |rule: &str| {
+            if rule == "Write(disk_fail/**)" {
+                return Err(DaemonError::InvalidInput(
+                    "simulated disk write failure".to_owned(),
+                ));
+            }
+            persisted_rules.lock().unwrap().push(rule.to_owned());
+            Ok(())
+        })
+    };
+
+    let bound = DaemonRuntime::bind_with_dir(
+        daemon_dir,
+        store,
+        driver,
+        host,
+        None,
+        DaemonRuntimeConfig {
+            rule_persister: Some(persister),
+            ..DaemonRuntimeConfig::default()
+        },
+    )
+    .unwrap();
+    let approvals = bound.state.approvals.clone();
+    let sock_path = bound.socket_path().to_path_buf();
+    let running = bound.spawn();
+
+    let stream = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut lines = tokio::io::BufReader::new(r).lines();
+
+    async fn rpc_call(
+        w: &mut tokio::net::unix::OwnedWriteHalf,
+        lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, pi_rpc::jsonrpc::JsonRpcError> {
+        let mut raw = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        raw.push(b'\n');
+        w.write_all(&raw).await.unwrap();
+        w.flush().await.unwrap();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let IncomingJsonRpc::Response {
+                id: resp_id,
+                result,
+            } = parse_incoming_jsonrpc(line.as_bytes())
+                && resp_id.as_key_str() == id
+            {
+                return result;
+            }
+        }
+    }
+
+    let _ = rpc_call(
+        &mut w,
+        &mut lines,
+        "init",
+        "initialize",
+        json!({ "protocolVersion": 1 }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Unknown approvalId MUST NOT persist `rule`.
+    assert!(
+        rpc_call(
+            &mut w,
+            &mut lines,
+            "bad-id",
+            "daemon/approve",
+            json!({ "approvalId": "nonexistent-approval", "rule": "Bash(*)" }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        persisted_rules.lock().unwrap().is_empty(),
+        "nonexistent approvalId must never persist rule"
+    );
+
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    // 2. Signal-triggered approval MUST NOT persist `rule`.
+    let sig_policy = SignalExecutionPolicy {
+        rule_id: "watch-alerts".to_owned(),
+        source_label: None,
+        source_thread: ThreadKey::new("feishu", "oc_group_1"),
+        dispatch: pi_daemon_store::SignalDispatch::Wake,
+        forward_level: pi_channel_sdk::OutboundLevel::Urgent,
+        isolation: SignalIsolation::default(),
+        permission_mode: OwnerPermissionMode::Default,
+        workspace_access: SignalWorkspaceAccess::None,
+        allowed_workspace: None,
+        extra_deny: Vec::new(),
+        extra_ask: Vec::new(),
+        allow_read_only: Vec::new(),
+        model: None,
+        escalate_to_rule: None,
+        reply_policy: SignalReplyPolicy::SilentUnlessActionable,
+        output_target: SignalOutputTarget::OwnerDm,
+        playbook: None,
+        coalesce_key: Some("watch-alerts".to_owned()),
+        coalesce_bucket_id: None,
+    };
+    let sig_args_val = json!({ "content": "x", "path": "notes/a.md" });
+    let sig_args = serde_json::to_string(&sig_args_val).unwrap();
+    let (sig_pending, _) = approvals
+        .defer_and_enqueue(DeferApprovalParams {
+            session_id: "sess-sig",
+            run_id: "run-sig",
+            tool_call_id: "call-sig",
+            tool_name: "write",
+            canonical_args_hash: canonical_args_hash(&sig_args_val),
+            canonical_args_json: sig_args,
+            summary: "write notes/a.md".to_owned(),
+            run_ctx: None,
+            fallback_target: &OutboxTarget::DefaultOwner,
+            fallback_workspace: None,
+            signal_policy: Some(&sig_policy),
+            now_ms,
+        })
+        .unwrap();
+    assert!(
+        rpc_call(
+            &mut w,
+            &mut lines,
+            "sig-rule",
+            "daemon/approve",
+            json!({ "approvalId": sig_pending.approval_id, "rule": "Write(notes/**)" }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        persisted_rules.lock().unwrap().is_empty(),
+        "signal-triggered approval must never persist custom rule"
+    );
+
+    // 3. Built-in high-risk command (`rm -rf`) MUST NOT persist `rule`.
+    let danger_args_val = json!({ "command": "rm -rf /tmp/danger-dir" });
+    let danger_args = serde_json::to_string(&danger_args_val).unwrap();
+    let (danger_pending, _) = approvals
+        .defer_and_enqueue(DeferApprovalParams {
+            session_id: "sess-danger",
+            run_id: "run-danger",
+            tool_call_id: "call-danger",
+            tool_name: "bash",
+            canonical_args_hash: canonical_args_hash(&danger_args_val),
+            canonical_args_json: danger_args,
+            summary: "rm -rf".to_owned(),
+            run_ctx: None,
+            fallback_target: &OutboxTarget::DefaultOwner,
+            fallback_workspace: None,
+            signal_policy: None,
+            now_ms,
+        })
+        .unwrap();
+    assert!(
+        rpc_call(
+            &mut w,
+            &mut lines,
+            "danger-rule",
+            "daemon/approve",
+            json!({ "approvalId": danger_pending.approval_id, "rule": "Bash(*)" }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        persisted_rules.lock().unwrap().is_empty(),
+        "high-risk command approval must never persist custom rule"
+    );
+
+    // 4. Normal approval: non-matching rule, persister failure, and single persistence on success.
+    let ok_args_val = json!({ "content": "hello", "path": "disk_fail/todo.md" });
+    let ok_args = serde_json::to_string(&ok_args_val).unwrap();
+    let (ok_pending, _) = approvals
+        .defer_and_enqueue(DeferApprovalParams {
+            session_id: "sess-ok",
+            run_id: "run-ok",
+            tool_call_id: "call-ok",
+            tool_name: "write",
+            canonical_args_hash: canonical_args_hash(&ok_args_val),
+            canonical_args_json: ok_args,
+            summary: "write disk_fail/todo.md".to_owned(),
+            run_ctx: None,
+            fallback_target: &OutboxTarget::DefaultOwner,
+            fallback_workspace: None,
+            signal_policy: None,
+            now_ms,
+        })
+        .unwrap();
+
+    // Non-matching rule `Read(*)` must fail without resolving `ok_pending`.
+    assert!(
+        rpc_call(
+            &mut w,
+            &mut lines,
+            "mismatch-rule",
+            "daemon/approve",
+            json!({ "approvalId": ok_pending.approval_id, "rule": "Read(*)" }),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        approvals
+            .get_approval(&ok_pending.approval_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+
+    // Persister I/O error must propagate and roll back without resolving `ok_pending`.
+    assert!(
+        rpc_call(
+            &mut w,
+            &mut lines,
+            "io-fail-rule",
+            "daemon/approve",
+            json!({ "approvalId": ok_pending.approval_id, "rule": "Write(disk_fail/**)" }),
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        approvals
+            .get_approval(&ok_pending.approval_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+
+    // Valid matching rule `Write(disk_fail/todo.md)` with `sessionWide: true` persists ONLY the explicit rule once.
+    let approved_val = rpc_call(
+        &mut w,
+        &mut lines,
+        "valid-rule",
+        "daemon/approve",
+        json!({
+            "approvalId": ok_pending.approval_id,
+            "rule": "Write(disk_fail/todo.md)",
+            "sessionWide": true,
+        }),
+    )
+    .await
+    .expect("valid matching custom rule succeeds");
+    assert_eq!(approved_val["resolution"]["approval"]["status"], "approved");
+    assert_eq!(
+        *persisted_rules.lock().unwrap(),
+        vec!["Write(disk_fail/todo.md)".to_owned()],
+        "explicit matching rule must be persisted exactly once"
+    );
+
+    drop(w);
+    running.stop_and_join().await.unwrap();
+}
+
+#[tokio::test]
+async fn resubscribing_background_session_aborts_previous_forwarder_before_enqueueing_new_result() {
+    use serde_json::json;
+
+    struct SnapshotBgHost {
+        summary: DaemonSessionSummary,
+    }
+
+    #[async_trait]
+    impl DaemonSessionHost for SnapshotBgHost {
+        async fn execute_claim(&self, claim: InboxClaim) -> Result<HostClaimOutcome, DaemonError> {
+            Ok(HostClaimOutcome {
+                claim_id: claim.claim_id,
+                thread: claim.thread,
+                session_id: self.summary.session_id.clone(),
+                session_jsonl_path: None,
+                active_cwd: self.summary.cwd.clone(),
+                active_workspace: None,
+                deferred_for_approval: false,
+                diagnostics: Vec::new(),
+            })
+        }
+        async fn evict_idle_sessions(&self) -> usize {
+            0
+        }
+        fn active_in_memory_session_count(&self) -> usize {
+            1
+        }
+        fn thread_for_session(&self, _session_id: &str) -> Option<ThreadKey> {
+            Some(self.summary.thread.clone())
+        }
+        async fn list_sessions(
+            &self,
+            _now_ms: i64,
+        ) -> Result<Vec<DaemonSessionSummary>, DaemonError> {
+            Ok(vec![self.summary.clone()])
+        }
+        async fn session_snapshot_v2(
+            &self,
+            _target: &str,
+            _now_ms: i64,
+        ) -> Result<UnifiedSessionSnapshotV2, DaemonError> {
+            Ok(UnifiedSessionSnapshotV2 {
+                session_id: self.summary.session_id.clone(),
+                epoch: 0,
+                seq: 0,
+                thread: self.summary.thread.clone(),
+                workspace: None,
+                cwd: self.summary.cwd.clone(),
+                worktree_path: None,
+                branch: None,
+                session_jsonl_path: self.summary.session_jsonl_path.clone(),
+                is_running: false,
+                in_memory: true,
+                messages: Vec::new(),
+                pending_approvals: Vec::new(),
+            })
+        }
+        async fn steer_or_resolve_idle_session(
+            &self,
+            target: &str,
+            _text: &str,
+        ) -> Result<(String, ThreadKey, bool), DaemonError> {
+            Err(DaemonError::InvalidInput(target.to_owned()))
+        }
+        async fn interrupt_session(&self, target: &str) -> Result<(String, bool), DaemonError> {
+            Err(DaemonError::InvalidInput(target.to_owned()))
+        }
+        async fn release_session_lease(
+            &self,
+            target: &str,
+        ) -> Result<SessionLeaseRelease, DaemonError> {
+            Err(DaemonError::InvalidInput(target.to_owned()))
+        }
+        async fn handoff_session(
+            &self,
+            thread: &ThreadKey,
+            session_id_or_path: &str,
+        ) -> Result<DaemonHandoffReport, DaemonError> {
+            Ok(DaemonHandoffReport {
+                session_id: session_id_or_path.to_owned(),
+                thread: thread.clone(),
+                session_jsonl_path: PathBuf::from("/tmp/h.jsonl"),
+            })
+        }
+        fn list_worktrees(&self) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+        fn prune_worktrees(
+            &self,
+            _max_idle_ms: i64,
+        ) -> Result<Vec<DaemonWorktreeInfo>, DaemonError> {
+            Ok(Vec::new())
+        }
+        async fn shutdown(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let daemon_dir = PrivateDaemonDir::open(&sandbox.path().join("agent")).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let host: Arc<dyn DaemonSessionHost> = Arc::new(SnapshotBgHost {
+        summary: DaemonSessionSummary {
+            session_id: "bg-resub-1".to_owned(),
+            thread: ThreadKey::new("timer", "job-1"),
+            workspace: None,
+            cwd: sandbox.path().to_path_buf(),
+            worktree_path: None,
+            branch: None,
+            session_jsonl_path: sandbox.path().join("bg-resub-1.jsonl"),
+            is_running: false,
+            in_memory: true,
+            pending_approvals: 0,
+            updated_at_ms: 1_000,
+        },
+    });
+    let bound = DaemonRuntime::bind_with_dir(
+        daemon_dir,
+        store,
+        Arc::new(ChannelPluginDriver::empty()),
+        host,
+        None,
+        DaemonRuntimeConfig::default(),
+    )
+    .unwrap();
+    let shared_state = Arc::clone(&bound.state);
+    let running = bound.spawn();
+
+    // Capacity 1 byte so the first subscribe fills `out_queue` and the second subscribe pauses
+    // right at `enqueue_jsonrpc_result` before returning.
+    let out_queue = Arc::new(pi_rpc::queue::BoundedCoalescingQueue::new(1));
+    let active_subs: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
+    > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
+    assert!(
+        super::server::handle_ipc_subscribe_session(
+            &pi_rpc::jsonrpc::JsonRpcId::from("sub-1"),
+            &json!({ "sessionId": "bg-resub-1" }),
+            &shared_state,
+            &out_queue,
+            &active_subs,
+            "ipc-test",
+        )
+        .await
+    );
+    assert_eq!(active_subs.lock().await.len(), 1);
+
+    let sub2_state = Arc::clone(&shared_state);
+    let sub2_queue = Arc::clone(&out_queue);
+    let sub2_subs = Arc::clone(&active_subs);
+    let sub2_task = tokio::spawn(async move {
+        super::server::handle_ipc_subscribe_session(
+            &pi_rpc::jsonrpc::JsonRpcId::from("sub-2"),
+            &json!({ "sessionId": "bg-resub-1" }),
+            &sub2_state,
+            &sub2_queue,
+            &sub2_subs,
+            "ipc-test",
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Before `sub-2`'s response is popped/flushed, the old subscription forwarder MUST already be removed/aborted!
+    let prev_still_active = active_subs
+        .lock()
+        .await
+        .get("bg-resub-1")
+        .is_some_and(|h| !h.is_finished());
+    assert!(
+        !prev_still_active,
+        "previous background subscription forwarder must be aborted before enqueueing new subscribe response"
+    );
+
+    let _ = out_queue.recv_batch(1).await;
+    assert!(sub2_task.await.unwrap());
+    for (_, h) in active_subs.lock().await.drain() {
+        h.abort();
+    }
+    running.stop_and_join().await.unwrap();
+}

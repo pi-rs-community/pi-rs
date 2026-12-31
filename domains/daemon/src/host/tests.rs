@@ -176,8 +176,8 @@ fn apply_persisted_recomputes_project_trust_from_source_repository_root() {
 
     let wt_spec = WorkspaceSpec::from_cwd(&wt_dir);
     state.apply_persisted(&PersistedDaemonWorkspaceState {
-        workspace_name: "untrusted".to_owned(),
-        mode: WorkspaceEnterMode::IsolatedWorktree,
+        workspace_name: Some("untrusted".to_owned()),
+        mode: Some(WorkspaceEnterMode::IsolatedWorktree),
         active_cwd: wt_dir.clone(),
         source_repo_root: Some(untrusted_repo),
         spec: wt_spec.clone(),
@@ -188,8 +188,8 @@ fn apply_persisted_recomputes_project_trust_from_source_repository_root() {
     assert!(!state.is_project_trusted());
 
     state.apply_persisted(&PersistedDaemonWorkspaceState {
-        workspace_name: "trusted".to_owned(),
-        mode: WorkspaceEnterMode::IsolatedWorktree,
+        workspace_name: Some("trusted".to_owned()),
+        mode: Some(WorkspaceEnterMode::IsolatedWorktree),
         active_cwd: wt_dir,
         source_repo_root: Some(trusted_repo),
         spec: wt_spec,
@@ -261,8 +261,8 @@ fn effective_run_context_updates_allowed_attachment_roots_for_owner() {
     )
     .unwrap();
     owner_state.apply_persisted(&PersistedDaemonWorkspaceState {
-        workspace_name: "ws".to_owned(),
-        mode: WorkspaceEnterMode::IsolatedWorktree,
+        workspace_name: Some("ws".to_owned()),
+        mode: Some(WorkspaceEnterMode::IsolatedWorktree),
         active_cwd: wt_dir.clone(),
         source_repo_root: None,
         spec: wt_spec,

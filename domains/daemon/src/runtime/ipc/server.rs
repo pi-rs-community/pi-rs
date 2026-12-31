@@ -456,7 +456,7 @@ async fn dispatch_jsonrpc_ipc_request(
     Ok(rpc_data_to_jsonrpc_result(data))
 }
 
-async fn handle_ipc_subscribe_session(
+pub(super) async fn handle_ipc_subscribe_session(
     req_id: &JsonRpcId,
     params: &Value,
     state: &Arc<EngineSharedState>,
@@ -566,6 +566,15 @@ async fn handle_ipc_subscribe_session(
         from_seq,
         out_queue,
         Some(state.stop_signal.clone()),
+        |resolved_id| {
+            let rid = resolved_id.to_owned();
+            let subs = Arc::clone(active_subscriptions);
+            async move {
+                if let Some(prev) = subs.lock().await.remove(&rid) {
+                    prev.abort();
+                }
+            }
+        },
     )
     .await
     {

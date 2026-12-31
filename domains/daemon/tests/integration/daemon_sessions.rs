@@ -4346,3 +4346,316 @@ async fn ipc_bare_session_list_returns_12_field_superset_matching_ws_mux() {
     interactive.shutdown_all().await;
     spawned.stop_and_join().await.unwrap();
 }
+
+#[tokio::test]
+async fn timer_wake_merges_cli_active_tools_preserving_daemon_tools_and_schedule_followup() {
+    use pi_daemon::GlobalTimerTicker;
+    use pi_plugin::IsolatedSessionOptions;
+    use std::time::Duration;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = sandbox.path().join("repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        ScriptedTurn::ToolCalls(vec![
+            (
+                "call-followup",
+                "schedule",
+                json!({
+                    "action": "follow_up",
+                    "name": "cli-hop-2",
+                    "prompt": "check second hop",
+                    "schedule": "in 30s"
+                }),
+            ),
+            (
+                "call-notify",
+                "outbox_send",
+                json!({
+                    "level": "urgent",
+                    "title": "CLI Timer Alert",
+                    "body": "Delivered via preserved outbox_send tool.",
+                    "topic_key": "cli:timer"
+                }),
+            ),
+        ]),
+        ScriptedTurn::Reply("Completed CLI timer hop 1."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("settings.json"),
+        json!({ "features": { "schedule": true } }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+    let outbox = DurableOutbox::new(store.clone(), pairing.clone());
+
+    let owner_thread = ThreadKey::new("local-webhook", "dm-owner");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
+        .unwrap();
+
+    let mut cfg = Config::new(repo_dir.clone(), agent_dir.clone());
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+
+    let base_runner = DaemonSessionRunner::new(cfg, store)
+        .unwrap()
+        .with_schedule_enabled(true)
+        .with_idle_ttl(Duration::from_secs(60));
+    let ticker = GlobalTimerTicker::new(Arc::new(base_runner.timer_source()), inbox.clone());
+    let runner = base_runner.with_timer_ticker(ticker.clone());
+
+    // Exact CLI `active_tools` snapshot captured by interactive `ScheduleTool` when `write`/`edit`
+    // were disabled and a CLI-only MCP tool was active, omitting daemon-injected tools.
+    let cli_opts = IsolatedSessionOptions {
+        active_tools: Some(vec![
+            "read".to_owned(),
+            "bash".to_owned(),
+            "schedule".to_owned(),
+            "cli_only_unregistered_mcp_tool".to_owned(),
+        ]),
+        ..IsolatedSessionOptions::default()
+    };
+
+    inbox
+        .admit_trusted(
+            InboundEnvelope::new(
+                ThreadKey::new("timer", "job-cli-tools"),
+                ChannelPrincipal::new("timer:system").with_verified_owner(true),
+                InboundKind::TimerWake {
+                    job_id: "job-cli-tools".to_owned(),
+                    job_name: "CLI Scheduled Check".to_owned(),
+                    prompt: "Run check, schedule follow_up, and send outbox alert".to_owned(),
+                    workspace_hint: None,
+                    chain_depth: 1,
+                    timeout_seconds: None,
+                    cwd: Some(repo_dir.clone()),
+                    workspace: None,
+                    options: Some(Box::new(cli_opts)),
+                },
+            ),
+            2_000,
+        )
+        .unwrap();
+
+    let outcome = runner
+        .execute_next_ready(2_000, 1)
+        .await
+        .unwrap()
+        .expect("claim executed");
+    assert!(!outcome.deferred_for_approval);
+
+    let captured = provider.captured_requests();
+    let advertised_tools: Vec<String> = captured[0]["tools"]
+        .as_array()
+        .expect("OpenAI request tools array")
+        .iter()
+        .filter_map(|t| {
+            t.get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| t.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    for expected_daemon_tool in [
+        "read",
+        "bash",
+        "schedule",
+        "outbox_send",
+        "workspace_enter",
+        "checkpoint_save",
+        "wiki_note_save",
+    ] {
+        assert!(
+            advertised_tools
+                .iter()
+                .any(|name| name == expected_daemon_tool),
+            "TimerWake LLM request must advertise `{expected_daemon_tool}`, got: {advertised_tools:?}"
+        );
+    }
+    assert!(
+        !advertised_tools
+            .iter()
+            .any(|name| name == "write" || name == "edit"),
+        "TimerWake must still honor CLI active_tools deactivation of `write`/`edit`, got: {advertised_tools:?}"
+    );
+
+    let records = outbox.list_records().unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|r| r.body.contains("Delivered via preserved outbox_send tool.")),
+        "TimerWake with CLI active_tools must keep outbox_send active; outbox={records:?}"
+    );
+    let tick_report = ticker
+        .tick_once(pi_core::time::unix_timestamp_ms() + 35_000)
+        .unwrap();
+    assert_eq!(
+        tick_report.claimed_from_source, 1,
+        "TimerWake with CLI active_tools must keep schedule(follow_up) active; tick_report={tick_report:?}"
+    );
+    runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unnamed_timer_wake_persists_direct_workspace_across_idle_eviction_and_approval_resume() {
+    use pi_channel_sdk::ApprovalAction;
+    use pi_daemon::DaemonSessionHost as _;
+    use std::time::Duration;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let repo_dir = fs::canonicalize(sandbox.path())
+        .unwrap()
+        .join("direct-repo");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(
+        repo_dir.join("marker.sh"),
+        "printf ok > approved_in_repo.txt\n",
+    )
+    .unwrap();
+
+    let provider = MockOpenAiServer::start(vec![
+        // Turn 1: non-readonly bash in direct `repo_dir` defers for approval.
+        ScriptedTurn::ToolCalls(vec![(
+            "call-direct-defer",
+            "bash",
+            json!({ "command": "sh marker.sh" }),
+        )]),
+        // Turn 2: after idle eviction, ApprovalDecision reopens cold session and must run inside `repo_dir` (not `daemon/home`).
+        ScriptedTurn::ToolCalls(vec![(
+            "call-direct-approved",
+            "bash",
+            json!({ "command": "sh marker.sh" }),
+        )]),
+        ScriptedTurn::Reply("Direct workspace approved run done."),
+    ])
+    .await;
+
+    write_models_json(&agent_dir, &provider.base_url);
+    fs::write(
+        agent_dir.join("memory.json"),
+        r#"{"version":1,"enabled":false}"#,
+    )
+    .unwrap();
+
+    let daemon_dir = PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = DaemonStore::open(&daemon_dir).unwrap();
+    let pairing = PairingService::new(store.clone());
+    let inbox = DurableInbox::new(store.clone(), pairing.clone());
+
+    let owner_thread = ThreadKey::new("local-webhook", "dm-owner");
+    pairing
+        .bind_owner("local-webhook", "owner-alice", &owner_thread, true, 1_000)
+        .unwrap();
+
+    let mut cfg = Config::new(repo_dir.clone(), agent_dir.clone());
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = Features::none();
+    cfg.trust_override = Some(true);
+
+    let runner = DaemonSessionRunner::new(cfg, store)
+        .unwrap()
+        .with_idle_ttl(Duration::ZERO);
+
+    let timer_thread = ThreadKey::new("timer", "job-direct-cwd");
+    inbox
+        .admit_trusted(
+            InboundEnvelope::new(
+                timer_thread.clone(),
+                ChannelPrincipal::new("timer:system").with_verified_owner(true),
+                InboundKind::TimerWake {
+                    job_id: "job-direct-cwd".to_owned(),
+                    job_name: "Direct Cwd Job".to_owned(),
+                    prompt: "Run marker.sh in direct repo".to_owned(),
+                    workspace_hint: None,
+                    chain_depth: 0,
+                    timeout_seconds: None,
+                    cwd: Some(repo_dir.clone()),
+                    workspace: None,
+                    options: None,
+                },
+            ),
+            2_000,
+        )
+        .unwrap();
+
+    let deferred = runner
+        .execute_next_ready(2_000, 1)
+        .await
+        .unwrap()
+        .expect("turn 1 deferred");
+    assert!(deferred.deferred_for_approval);
+    assert_eq!(deferred.active_cwd, repo_dir);
+
+    // Evict from in-memory cache so all subsequent queries & resumes reload from disk!
+    assert_eq!(runner.evict_idle_sessions().await, 1);
+
+    let cold_sessions = runner.list_sessions(3_000).await.unwrap();
+    let cold_summary = cold_sessions
+        .iter()
+        .find(|s| s.session_id == deferred.session_id)
+        .expect("evicted direct timer session listed");
+    assert_eq!(
+        cold_summary.cwd, repo_dir,
+        "evicted unnamed TimerWake session must report persisted direct job.cwd instead of falling back to daemon/home"
+    );
+    assert_eq!(
+        cold_summary.workspace, None,
+        "unnamed direct TimerWake session must preserve workspace == None"
+    );
+
+    let pending = runner
+        .approvals()
+        .list_pending_approvals(Some(&deferred.session_id), 3_000)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let approval_id = pending[0].approval_id.clone();
+
+    inbox
+        .admit_trusted(
+            InboundEnvelope::new(
+                timer_thread,
+                ChannelPrincipal::new("owner-alice").with_verified_owner(true),
+                InboundKind::ApprovalDecision {
+                    approval_id,
+                    decision: ApprovalAction::Approve,
+                    actor_id: "owner-alice".to_owned(),
+                },
+            ),
+            4_000,
+        )
+        .unwrap();
+
+    let resumed = runner
+        .execute_next_ready(4_000, 1)
+        .await
+        .unwrap()
+        .expect("resumed approval claim");
+    assert!(!resumed.deferred_for_approval);
+    assert_eq!(resumed.active_cwd, repo_dir);
+    assert!(
+        repo_dir.join("approved_in_repo.txt").is_file(),
+        "approved tool after idle eviction must execute inside persisted direct job.cwd"
+    );
+    runner.shutdown().await.unwrap();
+}

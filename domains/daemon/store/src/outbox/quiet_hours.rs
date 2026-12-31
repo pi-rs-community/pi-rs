@@ -97,7 +97,7 @@ impl QuietHoursConfig {
         };
 
         let civil_end = target_date.to_datetime(end);
-        let resolved_end_ms = resolve_local_datetime_earliest_ms(&tz, civil_end)?;
+        let resolved_end_ms = resolve_local_datetime_earliest_ms(&tz, civil_end, now_ms)?;
         Ok(Some(resolved_end_ms.max(now_ms + 1)))
     }
 }
@@ -181,7 +181,11 @@ fn parse_timezone(raw: &str) -> Result<TimeZone, DaemonError> {
     })
 }
 
-fn resolve_local_datetime_earliest_ms(tz: &TimeZone, civil: DateTime) -> Result<i64, DaemonError> {
+fn resolve_local_datetime_earliest_ms(
+    tz: &TimeZone,
+    civil: DateTime,
+    now_ms: i64,
+) -> Result<i64, DaemonError> {
     for minute_offset in 0..=180_i64 {
         let Ok(candidate) = civil.checked_add(minute_offset.minutes()) else {
             break;
@@ -192,9 +196,20 @@ fn resolve_local_datetime_earliest_ms(tz: &TimeZone, civil: DateTime) -> Result<
                     return Ok(ts.as_millisecond());
                 }
             }
-            AmbiguousOffset::Fold { before, .. } => {
-                if let Ok(ts) = before.to_timestamp(candidate) {
-                    return Ok(ts.as_millisecond());
+            AmbiguousOffset::Fold { before, after } => {
+                let before_ms = before
+                    .to_timestamp(candidate)
+                    .ok()
+                    .map(|ts| ts.as_millisecond());
+                let after_ms = after
+                    .to_timestamp(candidate)
+                    .ok()
+                    .map(|ts| ts.as_millisecond());
+                match (before_ms, after_ms) {
+                    (Some(b), Some(a)) if b <= now_ms && a > now_ms => return Ok(a),
+                    (Some(b), _) => return Ok(b),
+                    (None, Some(a)) => return Ok(a),
+                    (None, None) => {}
                 }
             }
             AmbiguousOffset::Gap { .. } => continue,

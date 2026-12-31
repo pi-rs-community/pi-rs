@@ -31,8 +31,14 @@ use super::wakeup_prompt::{
     is_background_timer_or_alert_claim, load_validated_signal_playbook, render_coalesced_alerts,
     render_coalesced_prompts, render_inbound_envelope, render_signal_wake_prompt,
 };
-use super::workspace_tool::{DaemonSessionState, read_persisted_workspace_state};
-use super::{CachedSessionKind, DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest};
+use super::workspace_tool::{
+    DaemonSessionState, PersistedDaemonWorkspaceState, read_persisted_workspace_state,
+    write_persisted_workspace_state,
+};
+use super::{
+    CachedSessionKind, DaemonClaimOutcome, DaemonSessionRunner, DreamRunRequest,
+    canonicalize_workspace_spec,
+};
 use crate::runtime::ipc::{
     DaemonDreamActionReport, DaemonDreamReport, DaemonDreamStatusReport, DaemonHandoffReport,
     DaemonSessionSummary, DaemonWikiRevisionSummary, DaemonWorktreeInfo, SessionLeaseRelease,
@@ -870,6 +876,29 @@ impl DaemonSessionRunner {
         let use_subagent_origin =
             is_background_timer_or_alert_claim(claim) || active_signal_policy.is_some();
 
+        if let Some(ref direct_spec) = timer_direct_workspace {
+            let canonical_spec = canonicalize_workspace_spec(direct_spec);
+            let sidecar_path = self.workspace_sidecar_path_for_thread(&target_thread);
+            let has_named_preset = read_persisted_workspace_state(&sidecar_path)
+                .ok()
+                .flatten()
+                .and_then(|ws| ws.workspace_name)
+                .is_some();
+            if !has_named_preset {
+                let persisted = PersistedDaemonWorkspaceState {
+                    workspace_name: None,
+                    mode: None,
+                    active_cwd: canonical_spec.cwd().to_path_buf(),
+                    source_repo_root: None,
+                    spec: canonical_spec,
+                    confine_to_roots: false,
+                    worktree: None,
+                    allowlisted_build_commands: Vec::new(),
+                };
+                let _ = write_persisted_workspace_state(&sidecar_path, &persisted);
+            }
+        }
+
         let mut cached = self
             .acquire_session_for_thread(
                 &target_thread,
@@ -916,9 +945,33 @@ impl DaemonSessionRunner {
                 let _ = cached.session.config().set_thinking_level(thinking).await;
             }
             if let Some(ref tools) = opts.active_tools {
-                let mut filtered = tools.clone();
-                filtered.retain(|name| name != "schedule");
-                let _ = cached.session.config().set_active_tools(filtered).await;
+                const DAEMON_EXCLUSIVE_TOOLS: &[&str] = &[
+                    "outbox_send",
+                    "workspace_enter",
+                    "checkpoint_save",
+                    "wiki_note_save",
+                    "channel_thread_context",
+                    "schedule",
+                ];
+                let registered: std::collections::HashSet<String> = cached
+                    .session
+                    .catalog()
+                    .tool_specs()
+                    .into_iter()
+                    .map(|spec| spec.name)
+                    .collect();
+                let mut merged: Vec<String> = Vec::new();
+                for name in tools
+                    .iter()
+                    .map(String::as_str)
+                    .chain(DAEMON_EXCLUSIVE_TOOLS.iter().copied())
+                {
+                    if registered.contains(name) && !merged.iter().any(|existing| existing == name)
+                    {
+                        merged.push(name.to_owned());
+                    }
+                }
+                let _ = cached.session.config().set_active_tools(merged).await;
             }
         }
         run_ctx = run_ctx
@@ -1433,7 +1486,7 @@ impl DaemonSessionRunner {
                 let persisted_ws = read_persisted_workspace_state(&sidecar_path).ok().flatten();
                 let (workspace, cwd, worktree_path, branch) = match persisted_ws {
                     Some(ws) => (
-                        Some(ws.workspace_name),
+                        ws.workspace_name,
                         ws.active_cwd,
                         ws.worktree.as_ref().map(|wt| wt.worktree_path.clone()),
                         ws.worktree.map(|wt| wt.branch),

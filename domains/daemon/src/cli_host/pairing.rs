@@ -419,6 +419,9 @@ pub(super) async fn run_pair(
         let parsed_role = role
             .parse::<RemoteDeviceRole>()
             .map_err(|err| err.to_string())?;
+        if allow_admin_pair && parsed_role != RemoteDeviceRole::Owner {
+            return Err("`--allow-admin-pair` can only be granted to `--role owner`".to_owned());
+        }
         let report = client
             .remote_pair_with_options(parsed_role, allow_admin_pair)
             .await
@@ -670,4 +673,27 @@ fn print_worktrees(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_pair_rejects_allow_admin_pair_with_non_owner_role_before_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = DaemonCliEnv {
+            agent_dir: Some(dir.path().join("agent")),
+            ..DaemonCliEnv::default()
+        };
+        for role in ["observer", "approver"] {
+            let err = run_pair(&cli, None, true, role, true, false, false)
+                .await
+                .expect_err("non-owner --allow-admin-pair must fail immediately");
+            assert!(
+                err.contains("owner"),
+                "expected owner role requirement error for `{role}`, got: {err}"
+            );
+        }
+    }
 }

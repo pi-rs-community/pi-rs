@@ -143,6 +143,8 @@ pub async fn subscribe_interactive_entry(
             let pending = entry.ui_bridge().pending_requests_snapshot();
             let snapshot_json = json!({
                 "sessionId": resolved_id,
+                "sessionKind": entry.session_kind(),
+                "parentSessionId": entry.parent_session_id(),
                 "epoch": epoch,
                 "seq": current_seq,
                 "cwd": entry.cwd().to_string_lossy(),
@@ -342,7 +344,7 @@ pub async fn subscribe_interactive_entry(
 
 /// Subscribes `out_queue` to a background Always-On [`DaemonSessionHost`] session via its [`SessionBroadcastHub`].
 #[allow(clippy::too_many_arguments)]
-pub async fn subscribe_background_session(
+pub async fn subscribe_background_session<B, F>(
     host: Arc<dyn DaemonSessionHost>,
     hub_for_session: impl FnOnce(&str) -> Arc<SessionBroadcastHub>,
     target_id: &str,
@@ -351,7 +353,12 @@ pub async fn subscribe_background_session(
     from_seq: Option<u64>,
     out_queue: &Arc<BoundedCoalescingQueue>,
     stop_signal: Option<AbortSignal>,
-) -> Result<(String, tokio::task::JoinHandle<()>), bool> {
+    before_enqueue: B,
+) -> Result<(String, tokio::task::JoinHandle<()>), bool>
+where
+    B: FnOnce(&str) -> F,
+    F: std::future::Future<Output = ()>,
+{
     let now_ms = pi_core::time::unix_timestamp_ms();
     let mut snapshot = match host.session_snapshot_v2(target_id, now_ms).await {
         Ok(s) => s,
@@ -437,6 +444,7 @@ pub async fn subscribe_background_session(
         })
     };
 
+    before_enqueue(&resolved_id).await;
     if !enqueue_jsonrpc_result(out_queue, req_id, Ok(result_val)).await {
         return Err(false);
     }
@@ -515,4 +523,84 @@ pub async fn subscribe_background_session(
     });
 
     Ok((resolved_id, forward_task))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interactive::{
+        CreateInteractiveSessionRequest, InteractiveSessionManager, SessionKind,
+    };
+    use pi_rpc::jsonrpc::{IncomingJsonRpc, parse_incoming_jsonrpc};
+
+    #[tokio::test]
+    async fn subscribe_interactive_entry_replay_snapshot_preserves_session_kind_and_parent_session_id()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let cfg = pi_coding::Config::new(project_dir.clone(), agent_dir);
+        let mgr = InteractiveSessionManager::new_standalone(cfg).unwrap();
+        let sidecar = mgr
+            .create_session(CreateInteractiveSessionRequest {
+                cwd: project_dir,
+                session_kind: SessionKind::Sidecar,
+                parent_session_id: Some("parent-main-1".to_owned()),
+                ..CreateInteractiveSessionRequest::default()
+            })
+            .await
+            .unwrap();
+
+        let epoch = sidecar.hub().epoch();
+        let _seq = sidecar
+            .hub()
+            .publish_rpc_v2_event(RpcStreamEvent::AgentStart {});
+
+        let out_queue = BoundedCoalescingQueue::with_default_budget();
+        let res = subscribe_interactive_entry(
+            Arc::clone(&sidecar),
+            &JsonRpcId::from("sub-replay-1"),
+            Some(epoch),
+            Some(0),
+            &out_queue,
+            None,
+            "test-conn",
+        )
+        .await
+        .expect("subscribe_interactive_entry succeeds");
+        if let Some((_, handle)) = res {
+            handle.abort();
+        }
+
+        let item = out_queue
+            .recv_batch(1)
+            .await
+            .expect("queued subscribe response")
+            .into_iter()
+            .next()
+            .unwrap();
+        let (wire, _) = item.into_wire_bytes().unwrap();
+        let IncomingJsonRpc::Response {
+            result: Ok(val), ..
+        } = parse_incoming_jsonrpc(&wire)
+        else {
+            panic!(
+                "expected JSON-RPC response, got: {}",
+                String::from_utf8_lossy(&wire)
+            );
+        };
+        assert_eq!(val["mode"], "replay");
+        assert_eq!(
+            val["snapshot"]["sessionKind"], "sidecar",
+            "replay snapshot must include sessionKind: {val}"
+        );
+        assert_eq!(
+            val["snapshot"]["parentSessionId"], "parent-main-1",
+            "replay snapshot must include parentSessionId: {val}"
+        );
+        mgr.shutdown_all().await;
+    }
 }

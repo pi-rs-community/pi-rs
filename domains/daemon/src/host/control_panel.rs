@@ -1119,7 +1119,7 @@ impl DaemonSessionRunner {
 
         let sidecar = self.workspace_sidecar_path_for_thread(thread);
         if let Ok(Some(persisted)) = read_persisted_workspace_state(&sidecar) {
-            return (Some(persisted.workspace_name), false);
+            return (persisted.workspace_name, false);
         }
 
         (None, false)

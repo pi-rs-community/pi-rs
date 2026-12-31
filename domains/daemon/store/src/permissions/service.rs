@@ -297,6 +297,7 @@ impl ApprovalService {
                 tx,
                 &existing,
                 &action,
+                None,
                 now_ms,
                 self.grant_ttl_ms,
                 self.rule_persister.as_ref(),
@@ -347,6 +348,28 @@ impl ApprovalService {
         &self,
         approval_id: &str,
         action: ApprovalAction,
+        actor_id: &str,
+        wake_thread_resolver: F,
+        now_ms: i64,
+    ) -> Result<(ApprovalResolution, Option<String>), DaemonError>
+    where
+        F: FnOnce(&PendingApproval) -> ThreadKey,
+    {
+        self.resolve_and_enqueue_ipc_wake_with_rule(
+            approval_id,
+            action,
+            None,
+            actor_id,
+            wake_thread_resolver,
+            now_ms,
+        )
+    }
+
+    pub fn resolve_and_enqueue_ipc_wake_with_rule<F>(
+        &self,
+        approval_id: &str,
+        action: ApprovalAction,
+        custom_rule: Option<&str>,
         actor_id: &str,
         wake_thread_resolver: F,
         now_ms: i64,
@@ -410,6 +433,7 @@ impl ApprovalService {
                 tx,
                 &existing,
                 &action,
+                custom_rule,
                 now_ms,
                 self.grant_ttl_ms,
                 self.rule_persister.as_ref(),
@@ -996,10 +1020,81 @@ fn resolve_action_in_tx(
     tx: &rusqlite::Transaction<'_>,
     existing: &PendingApproval,
     action: &ApprovalAction,
+    custom_rule: Option<&str>,
     now_ms: i64,
     grant_ttl_ms: i64,
     rule_persister: Option<&RulePersister>,
 ) -> Result<(ApprovalStatus, Option<String>, Option<ApprovalGrant>), DaemonError> {
+    if let Some(raw_rule) = custom_rule.map(str::trim).filter(|s| !s.is_empty())
+        && matches!(
+            action,
+            ApprovalAction::Approve | ApprovalAction::ApproveForSession
+        )
+    {
+        if existing.signal_policy.is_some() {
+            return Err(DaemonError::InvalidInput(
+                "remembering a persistent permission rule is not permitted for signal-triggered approvals; approve this call once instead"
+                    .to_owned(),
+            ));
+        }
+        let parsed_args =
+            serde_json::from_str::<Value>(&existing.canonical_args_json).unwrap_or(Value::Null);
+        if suggest_allow_rule(&existing.tool_name, &parsed_args).is_none() {
+            return Err(DaemonError::InvalidInput(format!(
+                "remembering a persistent permission rule is not permitted for `{}` with these arguments; approve this call once instead",
+                existing.tool_name
+            )));
+        }
+        let _ = crate::PermissionRule::parse(raw_rule).ok_or_else(|| {
+            DaemonError::InvalidInput(format!("invalid permission rule syntax: `{raw_rule}`"))
+        })?;
+        let rule_set = crate::PermissionRuleSet {
+            allow: vec![raw_rule.to_owned()],
+            ..crate::PermissionRuleSet::default()
+        };
+        let compiled =
+            pi_agent::permissions::rules::CompiledPermissionRules::from_rule_set(&rule_set);
+        let profile =
+            super::policy::daemon_tool_permission_profile(&existing.tool_name, &parsed_args);
+        let home_dir = pi_core::path::user_home_dir().map(|p| p.to_string_lossy().into_owned());
+        if compiled
+            .match_allow_with_context(
+                &existing.tool_name,
+                &parsed_args,
+                Some(&profile),
+                home_dir.as_deref(),
+            )
+            .is_none()
+        {
+            return Err(DaemonError::InvalidInput(format!(
+                "permission rule `{raw_rule}` does not match pending approval tool `{}`",
+                existing.tool_name
+            )));
+        }
+        let Some(persister) = rule_persister else {
+            return Err(DaemonError::InvalidInput(
+                "persistent permission rule storage is not configured on this daemon".to_owned(),
+            ));
+        };
+        persister(raw_rule)?;
+        let grant = ApprovalGrant {
+            grant_id: Uuid::now_v7().to_string(),
+            approval_id: existing.approval_id.clone(),
+            session_id: existing.session_id.clone(),
+            tool_name: existing.tool_name.clone(),
+            canonical_args_hash: existing.canonical_args_hash.clone(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(grant_ttl_ms),
+            consumed_at_ms: None,
+        };
+        insert_approval_grant_in_tx(tx, &grant)?;
+        return Ok((
+            ApprovalStatus::Approved,
+            Some(format!("remembered rule: {raw_rule}")),
+            Some(grant),
+        ));
+    }
+
     match action {
         ApprovalAction::Approve => {
             let grant = ApprovalGrant {

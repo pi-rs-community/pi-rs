@@ -2356,3 +2356,182 @@ fn gw_cfg_corrupt_blob_metadata(agent_dir: &std::path::Path) -> String {
     fs::write(blobs_dir.join(format!("{blob_id}.json")), b"{corrupt-json").unwrap();
     blob_id.to_owned()
 }
+
+#[tokio::test]
+async fn ws_background_approval_fallback_enforces_permission_mode_on_session_wide_and_honors_wake_false()
+ {
+    use pi_daemon_store::{
+        ApprovalStatus, OutboxTarget, canonical_args_hash, permissions::DeferApprovalParams,
+    };
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let agent_dir = sandbox.path().join("agent");
+    let project_dir = sandbox.path().join("project");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let daemon_dir = pi_daemon::PrivateDaemonDir::open(&agent_dir).unwrap();
+    let store = pi_daemon::DaemonStore::open(&daemon_dir).unwrap();
+    let auth = RemoteAuthService::new(store.clone());
+
+    let mut cfg = pi_coding::Config::new(project_dir.clone(), agent_dir.clone());
+    cfg.discover_extensions = false;
+    cfg.load_mcp_config = false;
+    cfg.features = pi_coding::Features::none();
+    let runner = Arc::new(pi_daemon::DaemonSessionRunner::new(cfg, store).unwrap());
+    let interactive =
+        Arc::new(InteractiveSessionManager::from_daemon_runner(Arc::clone(&runner), None).unwrap());
+
+    let now_ms = pi_core::time::unix_timestamp_ms();
+    let args1_val = json!({ "content": "v1", "path": "notes/one.md" });
+    let args1 = serde_json::to_string(&args1_val).unwrap();
+    let (bg_appr_1, _) = runner
+        .approvals()
+        .defer_and_enqueue(DeferApprovalParams {
+            session_id: "bg-sess-1",
+            run_id: "run-1",
+            tool_call_id: "call-1",
+            tool_name: "write",
+            canonical_args_hash: canonical_args_hash(&args1_val),
+            canonical_args_json: args1,
+            summary: "write notes/one.md".to_owned(),
+            run_ctx: None,
+            fallback_target: &OutboxTarget::DefaultOwner,
+            fallback_workspace: None,
+            signal_policy: None,
+            now_ms,
+        })
+        .unwrap();
+
+    let args2_val = json!({ "content": "v2", "path": "notes/two.md" });
+    let args2 = serde_json::to_string(&args2_val).unwrap();
+    let (bg_appr_2, _) = runner
+        .approvals()
+        .defer_and_enqueue(DeferApprovalParams {
+            session_id: "bg-sess-2",
+            run_id: "run-2",
+            tool_call_id: "call-2",
+            tool_name: "write",
+            canonical_args_hash: canonical_args_hash(&args2_val),
+            canonical_args_json: args2,
+            summary: "write notes/two.md".to_owned(),
+            run_ctx: None,
+            fallback_target: &OutboxTarget::DefaultOwner,
+            fallback_workspace: None,
+            signal_policy: None,
+            now_ms,
+        })
+        .unwrap();
+
+    let gw_cfg = RemoteGatewayConfig::loopback_ephemeral(&agent_dir);
+    let gateway = RemoteGateway::spawn(gw_cfg, auth.clone(), Arc::clone(&interactive), None)
+        .await
+        .unwrap();
+    let base_url = format!("http://{}", gateway.local_addr());
+    let ws_url = format!("ws://{}/v1/ws", gateway.local_addr());
+    let http = test_http_client();
+
+    let (_, approver_token) = pair_device_http(
+        &http,
+        &base_url,
+        &auth,
+        RemoteDeviceRole::Approver,
+        "Approver Watch",
+        RemoteDevicePlatform::Ios,
+    )
+    .await;
+    let ticket = mint_ticket(&http, &base_url, &approver_token).await;
+    let (mut approver_ws, _) = connect_ws_first_frame_auth(&ws_url, &ticket).await;
+
+    // 1. Approver lacks `permission:mode`, so `sessionWide: true` on background fallback MUST be denied (-32003)
+    //    and MUST NOT write any persistent allow rule to global `settings.json`.
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "bg-sw-escalate",
+                "method": "daemon/approve",
+                "params": {
+                    "approvalId": bg_appr_1.approval_id,
+                    "sessionWide": true,
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let sw_reply = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
+    assert_eq!(
+        sw_reply["error"]["code"], -32003,
+        "Approver without permission:mode must be denied on background sessionWide:true: {sw_reply}"
+    );
+    assert_eq!(
+        runner
+            .approvals()
+            .get_approval(&bg_appr_1.approval_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+    let settings_text = fs::read_to_string(agent_dir.join("settings.json")).unwrap_or_default();
+    assert!(
+        !settings_text.contains("Write("),
+        "unauthorized background sessionWide approval must not persist allow rules into settings.json: {settings_text}"
+    );
+
+    // 2. Empty/whitespace `instruction` on `daemon/revise` MUST return InvalidParams (-32602).
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "bg-empty-revise",
+                "method": "daemon/revise",
+                "params": {
+                    "approvalId": bg_appr_1.approval_id,
+                    "instruction": "   ",
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let rev_reply = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
+    assert_eq!(
+        rev_reply["error"]["code"], -32602,
+        "empty revise instruction must return InvalidParams (-32602): {rev_reply}"
+    );
+
+    // 3. `daemon/reject` with `wake: false` MUST settle `bg_appr_2` as `Rejected` WITHOUT enqueueing an inbox wake!
+    let pending_before = runner.inbox().queue_counts().unwrap().pending;
+    approver_ws
+        .send(TungsteniteMsg::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": "bg-silent-reject",
+                "method": "daemon/reject",
+                "params": {
+                    "approvalId": bg_appr_2.approval_id,
+                    "reason": "dismissed silently",
+                    "wake": false,
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let rej_reply = recv_ws_json(&mut approver_ws, Duration::from_secs(3)).await;
+    assert_eq!(rej_reply["result"]["resolved"], true, "{rej_reply}");
+    assert_eq!(rej_reply["result"]["status"], "rejected", "{rej_reply}");
+    let pending_after = runner.inbox().queue_counts().unwrap().pending;
+    assert_eq!(
+        pending_after, pending_before,
+        "daemon/reject with wake:false must not enqueue an inbox wake turn"
+    );
+
+    interactive.shutdown_all().await;
+    gateway.shutdown().await;
+}

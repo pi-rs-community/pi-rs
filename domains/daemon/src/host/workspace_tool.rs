@@ -61,8 +61,10 @@ impl WorkspaceEnterArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PersistedDaemonWorkspaceState {
-    pub workspace_name: String,
-    pub mode: WorkspaceEnterMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<WorkspaceEnterMode>,
     pub active_cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_repo_root: Option<PathBuf>,
@@ -275,6 +277,15 @@ impl DaemonSessionState {
         CodingHostContext::new(&self.agent_dir, self.is_project_trusted())
     }
 
+    pub(super) fn active_workspace_spec(&self) -> WorkspaceSpec {
+        self.workspace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot
+            .spec()
+            .clone()
+    }
+
     pub(super) fn active_cwd(&self) -> PathBuf {
         self.workspace
             .read()
@@ -394,15 +405,32 @@ impl DaemonSessionState {
     }
 
     pub(super) fn apply_persisted(&self, persisted: &PersistedDaemonWorkspaceState) {
-        let instructions = self.load_preset_instructions_best_effort(&persisted.workspace_name);
+        let instructions = persisted
+            .workspace_name
+            .as_deref()
+            .and_then(|name| self.load_preset_instructions_best_effort(name));
         self.apply_persisted_with_instructions(persisted, instructions);
     }
 
     pub(super) fn apply_direct_workspace(&self, spec: WorkspaceSpec) {
+        let active_cwd = spec.cwd().to_path_buf();
         self.set_project_trusted(evaluate_repo_resource_trust(
             &self.project_trust,
-            spec.cwd(),
+            &active_cwd,
         ));
+        if let Some(sidecar_path) = self.state_sidecar_path() {
+            let persisted = PersistedDaemonWorkspaceState {
+                workspace_name: None,
+                mode: None,
+                active_cwd,
+                source_repo_root: None,
+                spec: spec.clone(),
+                confine_to_roots: false,
+                worktree: None,
+                allowlisted_build_commands: Vec::new(),
+            };
+            let _ = write_persisted_workspace_state(&sidecar_path, &persisted);
+        }
         let context_files = discover_workspace_context_files(&spec);
         let mut ws = self
             .workspace
@@ -441,8 +469,8 @@ impl DaemonSessionState {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *ws = DaemonWorkspaceState {
-                workspace_name: Some(persisted.workspace_name.clone()),
-                mode: Some(persisted.mode),
+                workspace_name: persisted.workspace_name.clone(),
+                mode: persisted.mode,
                 snapshot: persisted.spec.clone().snapshot(),
                 confine_to_roots: persisted.confine_to_roots,
                 worktree: persisted.worktree.clone(),
@@ -460,7 +488,7 @@ impl DaemonSessionState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let is_background_wake = profile.is_background_wake();
         *profile = AccessProfile::Owner {
-            in_isolated_worktree: persisted.mode == WorkspaceEnterMode::IsolatedWorktree,
+            in_isolated_worktree: persisted.mode == Some(WorkspaceEnterMode::IsolatedWorktree),
             allowlisted_build_commands: merged_allowlist,
             is_background_wake,
         };
@@ -718,8 +746,8 @@ impl Tool for WorkspaceEnterTool {
         );
 
         let persisted = PersistedDaemonWorkspaceState {
-            workspace_name: preset.name.clone(),
-            mode: args.mode,
+            workspace_name: Some(preset.name.clone()),
+            mode: Some(args.mode),
             active_cwd: target_spec.cwd().to_path_buf(),
             source_repo_root: Some(source_repo_root),
             spec: target_spec.clone(),
