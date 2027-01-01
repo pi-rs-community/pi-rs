@@ -1,5 +1,127 @@
 # Changelog
 
+## [2.0.0](https://github.com/pi-rs-community/pi-rs/compare/v1.0.6...v2.0.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **governance,ci,bench:** modularize architecture docs, enforce zero test retries + pyte + bench budgets, and add parser fuzzing
+* **memory,skills,coding:** modularize Wiki and upgraded Hermes memory, extract session-search FTS5, lazy-load skills, and cache generation discovery
+* **js-host:** slim packages/pi on NAPI with Rust schemars codegen, async pkg manager, native fast path, and daemon/ACP JS extensions
+* **cli,tui,daemon:** unify local and attach TUI on SessionPort, extract daemon-cli, and shrink pi-cli <4.5k LOC
+* **tui:** extract pi-markdown and pi-tui-kit, delete dead Tidy presenters, and pack icon table
+* **daemon:** unify DaemonRuntime on pi-rpc v2, zero-wake scheduler, WAL pool GC, and channel-kit
+* **rpc:** introduce schema-first multiplexed pi-rpc v2 and bounded delta-coalescing output queue
+* **session-sqlite:** adopt SQLite-WAL primary session store with durable leases and lazy JSONL import
+* **events:** unify session streaming onto cross-generation EventRingBuffer
+* **session:** replace 20-lock web and dual state engines with per-session actor and sharded manager
+* **engine,sdk:** unify pi-agent on ArcSwap, single ToolScheduler, async telemetry, and SDK 2.0
+* **session-core:** drop 2x RawValue message retention and add EntryId(u32) compaction checkpoints
+* **providers,mcp:** consolidate 13 provider crates into 4 wire crates, add ProviderAuthFlow, and decouple MCP
+* **coding-tools:** consolidate 11 tool micro-crates into pi-coding-tools and decouple from pi-session
+* **contracts:** split pi-plugin into zero-bloat pi-contract, pi-provider-core, pi-tui-sdk, and pi-channel-sdk
+
+### Features
+
+* **cli,daemon:** split opt-in pi-daemon binary and ship thin native pi launcher ([0ec5d71](https://github.com/pi-rs-community/pi-rs/commit/0ec5d71f8b4ecb0e180f7b12636c1fd3cfac948c))
+* **cli,napi:** add parent-bound --mode jsonrpc-mux and isolate protocol stdout from JS console.log ([545ec32](https://github.com/pi-rs-community/pi-rs/commit/545ec32c46e58a68644a31ab3474b34f6623cdcd))
+* **coding:** extract CodingSessionPool with cold getHistory, local session config, and SQLite sidecars ([1b9f296](https://github.com/pi-rs-community/pi-rs/commit/1b9f2969a9369a4d95c69ec1588a24cc570c7772))
+* **coding:** share pool WorkspaceGenerationCache and persist mux permission rules ([9cbf92a](https://github.com/pi-rs-community/pi-rs/commit/9cbf92afedf204e21f2b3087c14e1a52f98c66e0))
+* **core,cli,tui:** add ttft_ms tracking, daemon-off CLI guards, TUI input improvements, and pi-rs 2.0 plans ([8a32fb7](https://github.com/pi-rs-community/pi-rs/commit/8a32fb74f4af9c5040bb497b6a6f48ac86a748a1))
+* **daemon,cli:** add zero-config auto-TLS, LAN Bonjour advertisement, and terminal QR pairing ([ea92a3c](https://github.com/pi-rs-community/pi-rs/commit/ea92a3cd490dd546e22c21655a46925ce40bb2f5))
+* **daemon,cli:** enable JsPluginHost by default and unify interactive sessions on SQLite ([28dfbf3](https://github.com/pi-rs-community/pi-rs/commit/28dfbf3a15af61d987044f35ac85d0416417bd87))
+* **daemon,rpc:** add unified interactive session pool and Remote Gateway v1 ([bfbf1d8](https://github.com/pi-rs-community/pi-rs/commit/bfbf1d81fbfe8309e6208b594745e746401dab11))
+* **daemon,rpc:** expose full SQLite session CRUD, cold-open, fork, and jsPluginHost over daemon.sock ([493d70d](https://github.com/pi-rs-community/pi-rs/commit/493d70d5ec7db35e39aa1efe3709bceac03d5753))
+* **daemon:** add JSONL session previews, concurrent TLS accept, and WS teardown hardening ([8b2613c](https://github.com/pi-rs-community/pi-rs/commit/8b2613c3914677c2fbb34bb0233db2bb91c5e010))
+* **daemon:** add remote git branch review, deleted-file diff fix, and isolated sidecar sessions ([77ab27c](https://github.com/pi-rs-community/pi-rs/commit/77ab27c1cebd9b10a548a0227f13efebaf8294f9))
+* **mux:** add lazy native notify CatalogWatcher with idle-session parking and catalog/changed push ([4ce6c00](https://github.com/pi-rs-community/pi-rs/commit/4ce6c00cedf601a6b5af34fb5c492d5708d925f6))
+* **mux:** add sessionless commands/list, config/read, and permission rules RPCs ([f454972](https://github.com/pi-rs-community/pi-rs/commit/f454972d40af9d990b53fe2cbef77476896ff4b6))
+* **plugins:** replace Rust-ABI cdylib boundary with Stable C-ABI v1 (pi-plugin-abi) ([4e568bd](https://github.com/pi-rs-community/pi-rs/commit/4e568bdce67c1256ca89e03f59d4c16437ca6c10))
+* **rpc,coding:** add shared CodingMuxDispatcher, 15s/2s/0s SQLite lease auto-park, and schema codegen ([99e66f1](https://github.com/pi-rs-community/pi-rs/commit/99e66f15856b866f3f017af6edffe2c29a24eb8a))
+* **rpc,daemon:** add get_session_inspect RPC command and remote WS forwarding ([4e19e95](https://github.com/pi-rs-community/pi-rs/commit/4e19e95e28ceaff853195598328cb1cb9325e106))
+* **rpc:** introduce schema-first multiplexed pi-rpc v2 and bounded delta-coalescing output queue ([a1e9565](https://github.com/pi-rs-community/pi-rs/commit/a1e9565fd12a4e36cf925ec5c90788686f8ee4f5))
+* **rpc:** introduce unified JSON-RPC 2.0 control plane protocol and codegen ([d37e173](https://github.com/pi-rs-community/pi-rs/commit/d37e1737e0e344654fef09d0d3ef1d3e46a5e37a))
+* **rpc:** support sticky per-turn overrides on turn/prompt with daemon scope guard ([6423c69](https://github.com/pi-rs-community/pi-rs/commit/6423c6997920306b6041b39c2815724dc691aae6))
+* **session-sqlite:** adopt SQLite-WAL primary session store with durable leases and lazy JSONL import ([907bca2](https://github.com/pi-rs-community/pi-rs/commit/907bca27a36f71dd8353bb710344b1917c79b6c5))
+* **session,rpc,cli:** add suspend/pause and continue_suspended/continue_stopped turn controls ([f448c94](https://github.com/pi-rs-community/pi-rs/commit/f448c94c81763cc548825fb7e30c374bae6fedb3))
+* **session:** project durable runs across RPC and TUI ([de2f808](https://github.com/pi-rs-community/pi-rs/commit/de2f8081119f141f8c19e5f80591b8127e24dc7b))
+
+
+### Bug Fixes
+
+* **agent,permissions,telemetry:** enforce post-hook permission gate and zero-alloc disabled spans ([756fe33](https://github.com/pi-rs-community/pi-rs/commit/756fe336f4a22e6d3846d3bc8a6b842982046127))
+* **cli,daemon,session:** fix exit codes, flag tables, api-key handoff, schedule recovery, compaction lane state, and error surfacing ([350b836](https://github.com/pi-rs-community/pi-rs/commit/350b83615096170f0301bd57e5d461619d6406d3))
+* **cli,napi,daemon:** scrub PI_API_KEY_OVERRIDE in native launcher/Node host and redact all catalog env vars ([235e1f7](https://github.com/pi-rs-community/pi-rs/commit/235e1f795955ced8d59614c708351bf0b3b9fd9c))
+* **cli:** avoid slurping stdin when standalone --jsonrpc flag is used ([cc4ad65](https://github.com/pi-rs-community/pi-rs/commit/cc4ad65ef8e582704c303e099f10cd180a0b4b03))
+* **codemode,hashline:** release worker permits during async tool waits, cache catalog, and lock file edits ([32e5c11](https://github.com/pi-rs-community/pi-rs/commit/32e5c11a77b6bd0fc564e7deb70e840dbc8bbb74))
+* **core,mcp,skills,codemode:** confine tilde expansion and guard deep Value drop/serialization ([e2d6a0c](https://github.com/pi-rs-community/pi-rs/commit/e2d6a0c278d0ee507089ccacc2d3c39c7a68c108))
+* **core,session:** guard StackSafeValue error drop, SQLite pending lease release, and progress backpressure ([634ef26](https://github.com/pi-rs-community/pi-rs/commit/634ef26d7dfaf2328a8155cd66b21f70def442d6))
+* **core,tidy:** use char-boundary-safe HTTP prefix checks and user_home_dir in Tidy icons ([dc61d77](https://github.com/pi-rs-community/pi-rs/commit/dc61d7715d1392b7872a2d0b22a73cd244fc45ae))
+* **core:** allow arbitrary-depth serde_stacker JSON parsing and sweep remaining recursion sites ([f3bbfc8](https://github.com/pi-rs-community/pi-rs/commit/f3bbfc815611f4bb63e4a293d04353a613d62ca7))
+* **core:** guard unbounded JSON parsing with serde_stacker depth cap and add cross-platform home helper ([5e2d6ef](https://github.com/pi-rs-community/pi-rs/commit/5e2d6ef4460870f98c8ca3f762ecf4d6e27f7243))
+* **daemon,coding:** harden remote gateway limits, enforce WS permissionMode scope, and pre-filter allowed_roots ([54b0edb](https://github.com/pi-rs-community/pi-rs/commit/54b0edbb5a55dda87b8c413f1545b1ec0170b479))
+* **daemon,coding:** push daemon.sock profile filter pre-limit and partition taken-over live sessions ([a912f52](https://github.com/pi-rs-community/pi-rs/commit/a912f52d442a234f51c0adfa48bd2d2c193ec602))
+* **daemon,rpc:** close RpcRaw RCE bypass, enforce allowed_roots containment, and bound file reads ([7a88458](https://github.com/pi-rs-community/pi-rs/commit/7a884584fe461502ef523be38d091c7801438a56))
+* **daemon,tui,pi:** unify bare IPC session/list 12-field schema, harden ui-frame guards, and flush git branch on settle ([e0dd8d1](https://github.com/pi-rs-community/pi-rs/commit/e0dd8d1bc018fdb82313e32128882246b1da5352))
+* **daemon:** bound untracked git diff read and preserve live sidecar on failed promote ([a724d5a](https://github.com/pi-rs-community/pi-rs/commit/a724d5a8706a85651431305e5cb89d5f849257c2))
+* **daemon:** enforce pre-activation allowed_roots checks and pin canonical session/export paths ([3baaf52](https://github.com/pi-rs-community/pi-rs/commit/3baaf52a7b6b97025d493b9e065bf78a80422c79))
+* **daemon:** enforce ws approval scopes, transactional rules, DST quiet hours, and unnamed timer workspaces ([3c4cd08](https://github.com/pi-rs-community/pi-rs/commit/3c4cd0879853ca58b72490d3aebbbce0511149d3))
+* **daemon:** optimize SQLite list/search, propagate DB errors, strip jsonl fork parentSession, and await graceful shutdown ([5aca9ef](https://github.com/pi-rs-community/pi-rs/commit/5aca9ef4c0caa4c49eeb4e2d104b0c42b5c55689))
+* **daemon:** retain SessionManager for interactive sessions and close displaced background sessions ([4531587](https://github.com/pi-rs-community/pi-rs/commit/45315875ec87d9a7abc52c3de83c006a4143b29d))
+* **memory:** release advisory flock explicitly on lock guard drop ([d346e0b](https://github.com/pi-rs-community/pi-rs/commit/d346e0b11d8b4e0389355c7e8f264524fd536b90))
+* **mux,cli:** enforce remote sidecar/search confinement and harden park, live history, shutdown, and npm discovery ([f01fae8](https://github.com/pi-rs-community/pi-rs/commit/f01fae8c6968215cd3c674055144b9f9d4e9252d))
+* **mux,rpc:** enforce trust on live persisted rules, prevent watcher echo, include parkedSessionIds, and roll back failed prompt overrides ([3cd4c30](https://github.com/pi-rs-community/pi-rs/commit/3cd4c3087c6791719ae6162c7389dd62b4a079a2))
+* **mux,rpc:** preserve partial stdout writes across EAGAIN on Node nonblocking pipes ([82cdf2a](https://github.com/pi-rs-community/pi-rs/commit/82cdf2a4afb0f63382cd3c2b629502a05e6c2fbf))
+* **mux:** diff watcher directory sets to avoid redundant FSEvents stream restarts ([e5647f9](https://github.com/pi-rs-community/pi-rs/commit/e5647f938fb7773fbbbd80134f4ac31ac02b01e4))
+* **mux:** prevent non-existent command roots from watching agent_dir as commands ([ce79040](https://github.com/pi-rs-community/pi-rs/commit/ce79040a5938536db19a904801e946fda78fc76a))
+* **permissions:** bridge legacy security profiles, preserve overridden builtin guards, and harden rule aliases and path scopes ([eab1856](https://github.com/pi-rs-community/pi-rs/commit/eab1856028d07fc3ca7595194cf401a5eb8c2230))
+* **plugins,channels:** enforce DNS SSRF and Ed25519 lock verification and forward C-ABI permission and channel v5 hooks ([71d0d7f](https://github.com/pi-rs-community/pi-rs/commit/71d0d7f0caff78e474e43ae28c5572ffe3a0dfb8))
+* **plugins:** enforce HTTPS on plugin redirects, verify optional Ed25519/SHA-256 pins, and seal FfiFuture::new ([3095deb](https://github.com/pi-rs-community/pi-rs/commit/3095deb740ecbd990c0e29ee719ddaeb4463db62))
+* **rpc,acp,tui,coding:** preserve session/open sessionId, sync ACP lifecycle and titles, await clipboard host ops, and confine multi-root workspaces ([95ba026](https://github.com/pi-rs-community/pi-rs/commit/95ba0263af6f75824d6ce852de6e2d667abb3572))
+* **rpc,daemon,tui:** address whole-branch review findings (live v2 queue, WS v2 auth, linearizable subscribe, attach parity) ([dd8ef37](https://github.com/pi-rs-community/pi-rs/commit/dd8ef37c8fdb621f63382ead683f5a90653fb5b7))
+* **rpc,daemon:** harden JSON-RPC 2.0 pairing roles, concurrent IPC requests, cancel by id, and schema notifications ([7e15450](https://github.com/pi-rs-community/pi-rs/commit/7e1545039c7b0d831a2f3727fc9c4201419e608b))
+* **runtime,daemon,acp:** bound long-lived caches, channels, NAPI generations, C-ABI artifacts, and session-scoped temp files ([2678360](https://github.com/pi-rs-community/pi-rs/commit/267836083f6167d4b37d8051afe486d7e7640865))
+* **sdk,macros,core:** surface PromptOutcome errors, validate #[pi::tool] args, and unify Usage addition ([e6f60a1](https://github.com/pi-rs-community/pi-rs/commit/e6f60a12c74e330544655bd13b6c4f0c57cb936e))
+* **security:** scan full skill documents, default loaders fail-closed, redact credential Debug, and gate !command values ([5587208](https://github.com/pi-rs-community/pi-rs/commit/55872080890b3c63a929e86ace5cda6081d0de71))
+* **session-store:** fence SQLite appends by active lease, roll back failed savepoints, and honor durable commits ([39c5b3f](https://github.com/pi-rs-community/pi-rs/commit/39c5b3f3a734a995f14250db074ae6c54cad5736))
+* **session,jsonl:** hold ActivityGuard across replacement, skip snapshot clone on tool deltas, and recover writer errors ([aeed073](https://github.com/pi-rs-community/pi-rs/commit/aeed07306880ebc9210d4854e7c578bca50f10dc))
+* **session,mux:** isolate sqlite sidecar/subagent storage and cold history checkpoints ([e52738c](https://github.com/pi-rs-community/pi-rs/commit/e52738c3f09479daca7a083392defc730d167485))
+* **tranche-0:** preserve concurrent external journal appends, harden remote RBAC/root checks, chain permission gates, and refresh running tool timers ([0dae8ee](https://github.com/pi-rs-community/pi-rs/commit/0dae8ee465fb57c6911ca1a7f9cfbd90337c055c))
+* **tranche-1:** address whole-branch review findings across ABI fingerprint, YAML/glob bounds, OAuth transport, shell kill escalation, and scope teardown ([1dbb346](https://github.com/pi-rs-community/pi-rs/commit/1dbb346c217d58fbb1db045d9dde19a03c353f12))
+* **tranche-2:** close review findings across ring buffer, shell lexer, SDK stream, and SQLite leases ([8ee33b2](https://github.com/pi-rs-community/pi-rs/commit/8ee33b287a4ec451295b7edb66644b57e463fc00))
+* **tranche-4:** resolve FFI waker/unwind/vtable safety, skill symlink/scope, memory scan, session-search, cache & host review findings ([403632d](https://github.com/pi-rs-community/pi-rs/commit/403632d4e59a8d13ff57a9bc8dd37c6d16f61f58))
+* **tui,coding:** remove cmd.exe browser shell expansion, support Windows USERPROFILE trust, and fix Tidy clipping ([83bb477](https://github.com/pi-rs-community/pi-rs/commit/83bb477ed2b05b2c9bace6c1731eeea6c5dec912))
+* **tui:** align live shell truncation snap on UTF-8 bytes and bound clipboard pipe drain ([d252f52](https://github.com/pi-rs-community/pi-rs/commit/d252f525158ad725a7728b90d36dccedb019c79c))
+
+
+### Performance Improvements
+
+* **core,session,skills,coding:** single-pass wire decode, unified arena index, and parallel skill discovery with watched-path capture ([c2b89b1](https://github.com/pi-rs-community/pi-rs/commit/c2b89b1c29c52d3d1e0f7126395c4f401a2fd8ce))
+* **js-plugin,tui:** eliminate per-token NAPI roundtrips, 100ms OSC startup stall, and O(N^2) tool-delta formatting ([1589f9d](https://github.com/pi-rs-community/pi-rs/commit/1589f9d9857b953b82114a5f41c7c1925bba8a57))
+* **session-core:** drop 2x RawValue message retention and add EntryId(u32) compaction checkpoints ([196be75](https://github.com/pi-rs-community/pi-rs/commit/196be75e8605f053392fc32cea24f416636ba669))
+* **session-store,rpc,mux:** add SQLite summary columns, user_version migration gate, and non-blocking async lease/reader I/O ([d50be5f](https://github.com/pi-rs-community/pi-rs/commit/d50be5ff695ae54b09de76c3f82926406996088b))
+* **tui,daemon,coding:** offload sync disk I/O to spawn_blocking and run TUI clipboard copies with bounded timeouts ([9399734](https://github.com/pi-rs-community/pi-rs/commit/9399734d797070871422eb75fb8d2ff8a810126d))
+
+
+### Miscellaneous Chores
+
+* **governance,ci,bench:** modularize architecture docs, enforce zero test retries + pyte + bench budgets, and add parser fuzzing ([779b2ef](https://github.com/pi-rs-community/pi-rs/commit/779b2ef3d0681536666fdde5db86ddda845820ca))
+
+
+### Code Refactoring
+
+* **cli,tui,daemon:** unify local and attach TUI on SessionPort, extract daemon-cli, and shrink pi-cli &lt;4.5k LOC ([1f61818](https://github.com/pi-rs-community/pi-rs/commit/1f61818b45d5f247e61f4e237633aca666e2208f))
+* **coding-tools:** consolidate 11 tool micro-crates into pi-coding-tools and decouple from pi-session ([202852d](https://github.com/pi-rs-community/pi-rs/commit/202852d3fa8b6781ac73a44df39745d316052cbc))
+* **contracts:** split pi-plugin into zero-bloat pi-contract, pi-provider-core, pi-tui-sdk, and pi-channel-sdk ([c203934](https://github.com/pi-rs-community/pi-rs/commit/c2039345f0ab4121bcb49afd5dc8fa4c7b0a1b25))
+* **daemon:** unify DaemonRuntime on pi-rpc v2, zero-wake scheduler, WAL pool GC, and channel-kit ([b95dc23](https://github.com/pi-rs-community/pi-rs/commit/b95dc231b79d3ad38b859cfcced9ea6cff0c74dc))
+* **engine,sdk:** unify pi-agent on ArcSwap, single ToolScheduler, async telemetry, and SDK 2.0 ([0f855ec](https://github.com/pi-rs-community/pi-rs/commit/0f855ec516b44b671ae26ca1d5ec793650b822a8))
+* **events:** unify session streaming onto cross-generation EventRingBuffer ([60d3e45](https://github.com/pi-rs-community/pi-rs/commit/60d3e451ee911d5b022302f7eee05a925a77f0d8))
+* **js-host:** slim packages/pi on NAPI with Rust schemars codegen, async pkg manager, native fast path, and daemon/ACP JS extensions ([c311fc9](https://github.com/pi-rs-community/pi-rs/commit/c311fc93801991e13c140777a05a98468802e2cb))
+* **memory,skills,coding:** modularize Wiki and upgraded Hermes memory, extract session-search FTS5, lazy-load skills, and cache generation discovery ([74e2994](https://github.com/pi-rs-community/pi-rs/commit/74e299410bdcbacd47dacf2a09787ec65e7ea79f))
+* **providers,mcp:** consolidate 13 provider crates into 4 wire crates, add ProviderAuthFlow, and decouple MCP ([0e80413](https://github.com/pi-rs-community/pi-rs/commit/0e804134a0a0d849d7769865077353bd5a51db8e))
+* **session:** replace 20-lock web and dual state engines with per-session actor and sharded manager ([cab23cd](https://github.com/pi-rs-community/pi-rs/commit/cab23cdf35a36683f698df9419651346ce9b488f))
+* **tui:** extract pi-markdown and pi-tui-kit, delete dead Tidy presenters, and pack icon table ([6b01131](https://github.com/pi-rs-community/pi-rs/commit/6b01131d5e7e6b43ad11ce7e4c8b2329807edb5c))
+
 ## [1.0.6](https://github.com/pi-rs-community/pi-rs/compare/v1.0.5...v1.0.6) (2026-12-21)
 
 
